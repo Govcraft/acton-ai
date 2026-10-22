@@ -33,6 +33,8 @@ pub struct OpenAIClient {
 /// Request body for OpenAI chat completions API.
 #[derive(Debug, Clone, Serialize)]
 struct ChatCompletionRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<super::config::ReasoningEffort>,
     model: String,
     messages: Vec<OpenAIMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -544,6 +546,7 @@ impl LLMClient for OpenAIClient {
         let api_messages = self.convert_messages(messages);
 
         let request_body = ChatCompletionRequest {
+            reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
             max_tokens: Some(self.max_tokens),
             messages: api_messages,
@@ -634,6 +637,7 @@ impl LLMClient for OpenAIClient {
         let api_messages = self.convert_messages(messages);
 
         let request_body = ChatCompletionRequest {
+            reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
             max_tokens: Some(self.max_tokens),
             messages: api_messages,
@@ -901,6 +905,7 @@ mod tests {
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
         let request = ChatCompletionRequest {
+            reasoning_effort: None,
             model: "gpt-test".to_string(),
             messages: Vec::new(),
             max_tokens: Some(16),
@@ -916,6 +921,35 @@ mod tests {
             stop: None,
         };
         serde_json::to_value(&request).unwrap()
+    }
+
+    #[test]
+    fn reasoning_effort_serializes_on_wire_only_when_set() {
+        let mut request = ChatCompletionRequest {
+            reasoning_effort: None,
+            model: "gpt-test".to_string(),
+            messages: Vec::new(),
+            max_tokens: Some(16),
+            tools: None,
+            tool_choice: None,
+            stream: false,
+            stream_options: None,
+            temperature: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            seed: None,
+            stop: None,
+        };
+        assert!(serde_json::to_value(&request)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+        request.reasoning_effort = Some(crate::llm::ReasoningEffort::None);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["reasoning_effort"],
+            "none"
+        );
     }
 
     #[test]

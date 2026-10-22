@@ -988,6 +988,15 @@ impl PromptBuilder {
         self
     }
 
+    /// Sets reasoning effort for an OpenAI-compatible endpoint.
+    #[must_use]
+    pub fn reasoning_effort(mut self, effort: crate::llm::ReasoningEffort) -> Self {
+        self.sampling
+            .get_or_insert_with(SamplingParams::default)
+            .reasoning_effort = Some(effort);
+        self
+    }
+
     /// Sets the frequency penalty for this prompt.
     #[must_use]
     pub fn frequency_penalty(mut self, penalty: f64) -> Self {

@@ -18,8 +18,8 @@ mod streaming;
 pub use anthropic::AnthropicClient;
 pub use client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 pub use config::{
-    CircuitBreakerConfig, ProviderConfig, ProviderType, RateLimitConfig, RetryConfig,
-    SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+    CircuitBreakerConfig, ProviderConfig, ProviderType, RateLimitConfig, ReasoningEffort,
+    RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
 pub(crate) use error::describes_model_tool_fault;
 pub use error::{LLMError, LLMErrorKind};

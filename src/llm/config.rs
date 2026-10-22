@@ -45,6 +45,23 @@ impl ProviderType {
     }
 }
 
+/// Reasoning budget requested from a compatible OpenAI endpoint.
+/// Support depends on the model/server. Ollama maps `None` to disabled thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    /// Disable reasoning where supported.
+    None,
+    /// Minimal reasoning budget.
+    Minimal,
+    /// Low reasoning budget.
+    Low,
+    /// Medium reasoning budget.
+    Medium,
+    /// High reasoning budget.
+    High,
+}
+
 /// Sampling parameters for LLM text generation.
 ///
 /// These parameters control the randomness and creativity of the model's output.
@@ -53,6 +70,9 @@ impl ProviderType {
 /// The merge order is: per-prompt overrides > per-provider defaults > API defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
+    /// Optional OpenAI-compatible reasoning control; ignored by Anthropic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Controls randomness in generation.
     ///
     /// - Anthropic: 0.0 to 1.0 (default 1.0)
@@ -108,6 +128,13 @@ impl SamplingParams {
         Self::default()
     }
 
+    /// Sets the reasoning budget for compatible endpoints.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
     /// Sets the temperature.
     #[must_use]
     pub fn with_temperature(mut self, temperature: f64) -> Self {
@@ -160,7 +187,8 @@ impl SamplingParams {
     /// Returns true if no parameters are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.temperature.is_none()
+        self.reasoning_effort.is_none()
+            && self.temperature.is_none()
             && self.top_k.is_none()
             && self.top_p.is_none()
             && self.frequency_penalty.is_none()
@@ -175,6 +203,7 @@ impl SamplingParams {
     #[must_use]
     pub fn merge_with(&self, overrides: &SamplingParams) -> SamplingParams {
         SamplingParams {
+            reasoning_effort: overrides.reasoning_effort.or(self.reasoning_effort),
             temperature: overrides.temperature.or(self.temperature),
             top_k: overrides.top_k.or(self.top_k),
             top_p: overrides.top_p.or(self.top_p),
@@ -823,6 +852,38 @@ impl Default for RetryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_effort_omission_serialization_and_override() {
+        use super::{ReasoningEffort, SamplingParams};
+        let empty = SamplingParams::default();
+        assert!(empty.is_empty());
+        assert!(serde_json::to_value(&empty)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+        let disabled = empty.with_reasoning_effort(ReasoningEffort::None);
+        assert!(!disabled.is_empty());
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["reasoning_effort"],
+            "none"
+        );
+        assert_eq!(
+            disabled
+                .merge_with(&SamplingParams::default())
+                .reasoning_effort,
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            disabled
+                .merge_with(&SamplingParams::default().with_reasoning_effort(ReasoningEffort::High))
+                .reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        let decoded: SamplingParams =
+            serde_json::from_str(r#"{"reasoning_effort":"none"}"#).unwrap();
+        assert_eq!(decoded, disabled);
+    }
+
     use super::*;
 
     // ProviderType tests
