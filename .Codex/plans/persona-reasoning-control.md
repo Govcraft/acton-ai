@@ -1,2 +1,5 @@
 # Typed OpenAI reasoning effort
 Confirmed installed Ollama accepts reasoning_effort:none and returns no thinking tokens. Add optional typed field to SamplingParams, preserving omission when unset and prompt/provider override semantics. Serialize in both streaming and nonstreaming OpenAI requests; Anthropic ignores it. Export enum and prompt setter. Unit coverage for serde, override precedence and wire omission. No generic body overrides or sampling changes. Public struct field is source-breaking for exhaustive literals; next pre-1.0 release requires minor consideration, no release/tag in this task. Existing connector compatibility edit is preserved separately.
+
+## Structured output boundary
+Live Ollama trial with identical failing birth prompt succeeds using response_format json_schema. Add typed optional ResponseFormat::JsonSchema { json_schema: JsonSchemaFormat { name, schema } } in SamplingParams and prompt builder, preserve merge/omission semantics, serialize both OpenAI wire paths. Actual schema remains intact including defs. Tests cover serialization and overrides; no text repair. No release/tag.

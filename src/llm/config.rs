@@ -62,6 +62,37 @@ pub enum ReasoningEffort {
     High,
 }
 
+/// JSON schema supplied to an OpenAI-compatible structured-output endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonSchemaFormat {
+    /// Short schema name identifying the requested result.
+    pub name: String,
+    /// Complete JSON schema, including referenced definitions.
+    pub schema: serde_json::Value,
+}
+/// Requested response representation for a compatible endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Constrain generated content to the supplied JSON schema.
+    JsonSchema {
+        /// Schema descriptor sent as the `json_schema` object.
+        json_schema: JsonSchemaFormat,
+    },
+}
+impl ResponseFormat {
+    /// Creates a schema-constrained response format.
+    #[must_use]
+    pub fn json_schema(name: impl Into<String>, schema: serde_json::Value) -> Self {
+        Self::JsonSchema {
+            json_schema: JsonSchemaFormat {
+                name: name.into(),
+                schema,
+            },
+        }
+    }
+}
+
 /// Sampling parameters for LLM text generation.
 ///
 /// These parameters control the randomness and creativity of the model's output.
@@ -70,6 +101,9 @@ pub enum ReasoningEffort {
 /// The merge order is: per-prompt overrides > per-provider defaults > API defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
+    /// Structured-output control for compatible OpenAI endpoints; ignored by Anthropic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
     /// Optional OpenAI-compatible reasoning control; ignored by Anthropic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -126,6 +160,13 @@ impl SamplingParams {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the structured response representation.
+    #[must_use]
+    pub fn with_response_format(mut self, format: ResponseFormat) -> Self {
+        self.response_format = Some(format);
+        self
     }
 
     /// Sets the reasoning budget for compatible endpoints.
@@ -187,7 +228,8 @@ impl SamplingParams {
     /// Returns true if no parameters are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.reasoning_effort.is_none()
+        self.response_format.is_none()
+            && self.reasoning_effort.is_none()
             && self.temperature.is_none()
             && self.top_k.is_none()
             && self.top_p.is_none()
@@ -203,6 +245,10 @@ impl SamplingParams {
     #[must_use]
     pub fn merge_with(&self, overrides: &SamplingParams) -> SamplingParams {
         SamplingParams {
+            response_format: overrides
+                .response_format
+                .clone()
+                .or_else(|| self.response_format.clone()),
             reasoning_effort: overrides.reasoning_effort.or(self.reasoning_effort),
             temperature: overrides.temperature.or(self.temperature),
             top_k: overrides.top_k.or(self.top_k),
@@ -852,6 +898,32 @@ impl Default for RetryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn response_format_preserves_schema_and_override() {
+        use super::{ResponseFormat, SamplingParams};
+        let schema = serde_json::json!({"type":"object","properties":{"moments":{"type":"array"}},"$defs":{"Moment":{"type":"object"}}});
+        let format = ResponseFormat::json_schema("chapter", schema.clone());
+        let empty = SamplingParams::default();
+        assert!(serde_json::to_value(&empty)
+            .unwrap()
+            .get("response_format")
+            .is_none());
+        let configured = empty.with_response_format(format.clone());
+        assert!(!configured.is_empty());
+        let merged = configured.merge_with(&SamplingParams::default().with_temperature(0.7));
+        assert_eq!(merged.response_format, Some(format));
+        let wire = serde_json::to_value(&merged).unwrap();
+        assert_eq!(wire["response_format"]["type"], "json_schema");
+        assert_eq!(wire["response_format"]["json_schema"]["schema"], schema);
+        let different = ResponseFormat::json_schema("other", serde_json::json!({"type":"string"}));
+        assert_eq!(
+            merged
+                .merge_with(&SamplingParams::default().with_response_format(different.clone()))
+                .response_format,
+            Some(different)
+        );
+    }
+
     #[test]
     fn reasoning_effort_omission_serialization_and_override() {
         use super::{ReasoningEffort, SamplingParams};

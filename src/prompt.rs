@@ -988,6 +988,15 @@ impl PromptBuilder {
         self
     }
 
+    /// Requests schema-constrained output from a compatible endpoint.
+    #[must_use]
+    pub fn response_format(mut self, format: crate::llm::ResponseFormat) -> Self {
+        self.sampling
+            .get_or_insert_with(SamplingParams::default)
+            .response_format = Some(format);
+        self
+    }
+
     /// Sets reasoning effort for an OpenAI-compatible endpoint.
     #[must_use]
     pub fn reasoning_effort(mut self, effort: crate::llm::ReasoningEffort) -> Self {

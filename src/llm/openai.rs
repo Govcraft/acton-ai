@@ -34,6 +34,8 @@ pub struct OpenAIClient {
 #[derive(Debug, Clone, Serialize)]
 struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<super::config::ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<super::config::ReasoningEffort>,
     model: String,
     messages: Vec<OpenAIMessage>,
@@ -546,6 +548,7 @@ impl LLMClient for OpenAIClient {
         let api_messages = self.convert_messages(messages);
 
         let request_body = ChatCompletionRequest {
+            response_format: sampling.and_then(|s| s.response_format.clone()),
             reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
             max_tokens: Some(self.max_tokens),
@@ -637,6 +640,7 @@ impl LLMClient for OpenAIClient {
         let api_messages = self.convert_messages(messages);
 
         let request_body = ChatCompletionRequest {
+            response_format: sampling.and_then(|s| s.response_format.clone()),
             reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
             max_tokens: Some(self.max_tokens),
@@ -905,6 +909,7 @@ mod tests {
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
         let request = ChatCompletionRequest {
+            response_format: None,
             reasoning_effort: None,
             model: "gpt-test".to_string(),
             messages: Vec::new(),
@@ -926,6 +931,7 @@ mod tests {
     #[test]
     fn reasoning_effort_serializes_on_wire_only_when_set() {
         let mut request = ChatCompletionRequest {
+            response_format: None,
             reasoning_effort: None,
             model: "gpt-test".to_string(),
             messages: Vec::new(),
@@ -945,6 +951,18 @@ mod tests {
             .unwrap()
             .get("reasoning_effort")
             .is_none());
+        assert!(serde_json::to_value(&request)
+            .unwrap()
+            .get("response_format")
+            .is_none());
+        request.response_format = Some(crate::llm::ResponseFormat::json_schema(
+            "chapter",
+            serde_json::json!({"type":"object"}),
+        ));
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["response_format"]["json_schema"]["name"],
+            "chapter"
+        );
         request.reasoning_effort = Some(crate::llm::ReasoningEffort::None);
         assert_eq!(
             serde_json::to_value(&request).unwrap()["reasoning_effort"],
