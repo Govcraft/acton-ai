@@ -3,9 +3,9 @@
 //! HTTP client for communicating with the Anthropic Claude API,
 //! including streaming SSE response handling.
 
-use crate::llm::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
-use crate::llm::config::{ProviderConfig, SamplingParams};
-use crate::llm::error::LLMError;
+use crate::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+use crate::config::{ProviderConfig, SamplingParams};
+use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -311,6 +311,8 @@ impl AnthropicClient {
     ///
     /// Returns an error if the HTTP client cannot be created.
     pub fn new(config: ProviderConfig) -> Result<Self, LLMError> {
+        #[cfg(feature = "fips")]
+        crate::ensure_fips()?;
         let client = Client::builder()
             .timeout(config.timeout)
             .build()
@@ -426,7 +428,7 @@ impl AnthropicClient {
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
-        let stream = crate::llm::sse::lines(response.bytes_stream())
+        let stream = crate::sse::lines(response.bytes_stream())
             .map(|result| result.and_then(|lines| Self::parse_sse_events(&lines.join("\n"))));
 
         // Flatten the nested stream
@@ -441,7 +443,7 @@ impl AnthropicClient {
     /// Converts internal messages to API format.
     ///
     /// The history is structurally repaired first (see
-    /// [`crate::llm::sanitize`]), so this only has the wire format to worry
+    /// [`crate::sanitize_history`]), so this only has the wire format to worry
     /// about. Two Anthropic rules shape what follows:
     ///
     /// - A text block must be non-empty, so a tool-calling turn with no
@@ -451,7 +453,7 @@ impl AnthropicClient {
     ///   same-role messages are therefore coalesced rather than pushed
     ///   individually.
     fn convert_messages(&self, messages: &[Message]) -> (Option<String>, Vec<ApiMessage>) {
-        let messages = crate::llm::sanitize::sanitize_history(messages);
+        let messages = crate::sanitize::sanitize_history(messages);
         let mut system = None;
         let mut api_messages: Vec<ApiMessage> = Vec::new();
 

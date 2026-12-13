@@ -51,39 +51,7 @@ use crate::error::ActonAIError;
 /// in FIPS mode.
 #[cfg(feature = "fips")]
 pub fn install_crypto_provider() -> Result<(), ActonAIError> {
-    let provider = rustls::crypto::default_fips_provider();
-
-    // Asked, not assumed. The provider type is the same either way; only this
-    // flag distinguishes a module running its validated algorithms from one
-    // that fell back.
-    if !provider.fips() {
-        return Err(ActonAIError::configuration(
-            "fips",
-            "the aws-lc-rs provider reports that it is not running in FIPS mode; this build \
-             claims FIPS-validated cryptography and must not start without it",
-        ));
-    }
-
-    match provider.install_default() {
-        Ok(()) => {
-            tracing::info!("installed the FIPS crypto provider as the process-wide rustls default");
-            Ok(())
-        }
-        // Already installed. Ours or somebody else's — the only question that
-        // matters is whether what is installed is FIPS.
-        Err(existing) => {
-            if existing.fips() {
-                Ok(())
-            } else {
-                Err(ActonAIError::configuration(
-                    "fips",
-                    "a non-FIPS rustls crypto provider was already installed in this process; \
-                     call acton_ai::fips::install_crypto_provider() before anything opens a TLS \
-                     connection",
-                ))
-            }
-        }
-    }
+    acton_llm::ensure_fips().map_err(|error| ActonAIError::configuration("fips", error.to_string()))
 }
 
 /// Installs the process-wide rustls crypto provider.

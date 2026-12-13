@@ -1,7 +1,6 @@
 //! LLM provider configuration.
 //!
-//! Configuration types for the LLM Provider actor including API settings,
-//! rate limiting, and retry behavior.
+//! Provider settings and policies for applications that manage dispatch.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -264,7 +263,10 @@ impl SamplingParams {
     }
 }
 
-/// Configuration for the LLM Provider actor.
+/// Provider configuration shared by HTTP clients and their callers.
+///
+/// The client uses connection and model settings. Callers manage rate
+/// limits, retries, circuit breaking and selection of fallback providers.
 ///
 /// Construct via [`ProviderConfig::new`], [`anthropic`](Self::anthropic),
 /// [`openai`](Self::openai), [`ollama`](Self::ollama), or
@@ -343,7 +345,7 @@ const fn default_streaming() -> bool {
 /// with [`ProviderConfig::without_circuit_breaker`] or `enabled = false`.
 ///
 /// ```
-/// use acton_ai::llm::CircuitBreakerConfig;
+/// use acton_llm::CircuitBreakerConfig;
 /// use std::time::Duration;
 ///
 /// let breaker = CircuitBreakerConfig::new(3, Duration::from_secs(10));
@@ -409,7 +411,7 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::new("sk-ant-api03-...");
     /// assert!(!config.api_key.is_empty());
@@ -428,7 +430,7 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::anthropic("sk-ant-api03-...");
     /// assert!(!config.api_key.is_empty());
@@ -464,7 +466,7 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::ollama("llama3.2");
     /// assert!(config.api_key.is_empty());
@@ -498,7 +500,7 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::openai("sk-...");
     /// assert!(!config.api_key.is_empty());
@@ -533,7 +535,7 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "custom-model");
     /// assert!(config.api_key.is_empty());
@@ -591,6 +593,9 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        if let ProviderType::OpenAI { base_url } = &mut self.provider_type {
+            base_url.clone_from(&self.base_url);
+        }
         self
     }
 
@@ -635,7 +640,7 @@ impl ProviderConfig {
     /// Sets the circuit breaker configuration.
     ///
     /// ```
-    /// use acton_ai::llm::{CircuitBreakerConfig, ProviderConfig};
+    /// use acton_llm::{CircuitBreakerConfig, ProviderConfig};
     /// use std::time::Duration;
     ///
     /// let config = ProviderConfig::new("key")
@@ -652,7 +657,7 @@ impl ProviderConfig {
     /// Turns the circuit breaker off, so consecutive failures never trip it.
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::new("key").without_circuit_breaker();
     ///
@@ -666,13 +671,11 @@ impl ProviderConfig {
 
     /// Sets the providers to fall back to, in order, when this one fails.
     ///
-    /// Every name must be another provider configured in the same runtime;
-    /// [`launch`](crate::facade::ActonAIBuilder::launch) refuses a chain that
-    /// names an unknown provider, this provider itself, or the same fallback
-    /// twice.
+    /// The caller validates the chain. Each fallback must name a distinct
+    /// provider configured in the same runtime.
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::new("key").with_failover(["backup", "local"]);
     ///
@@ -690,12 +693,11 @@ impl ProviderConfig {
 
     /// Sets a cheaper model to serve from while this provider is rate limited.
     ///
-    /// Must differ from [`model`](Self::model); launch refuses a fallback that
-    /// names the primary model, because degrading to the same model would do
-    /// nothing but hide the rate limit.
+    /// A fallback should differ from [`model`](Self::model). The caller
+    /// decides when to apply it.
     ///
     /// ```
-    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_llm::ProviderConfig;
     ///
     /// let config = ProviderConfig::new("key").with_fallback_model("claude-haiku-4-5");
     ///
@@ -1071,6 +1073,17 @@ mod tests {
         assert_eq!(
             config.messages_endpoint(),
             "https://custom.api.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn overriding_the_openai_endpoint_changes_the_dispatch_url() {
+        let custom = "http://127.0.0.1:8080/v1";
+        let config = ProviderConfig::openai("test-key").with_base_url(custom);
+        assert_eq!(config.base_url, custom);
+        assert_eq!(
+            config.provider_type,
+            ProviderType::openai_compatible(custom)
         );
     }
 

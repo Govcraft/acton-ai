@@ -1,11 +1,7 @@
-//! Configuration for the [`ProcessSandbox`](super) layer.
+//! Acton-AI compatibility type for the standalone process sandbox.
 //!
-//! Mirrors the shape of the retiring Hyperlight config but drops VM-specific
-//! fields (pool warmup, guest binary source) and adds OS hardening knobs.
-//!
-//! Duration fields are serialized as whole seconds (`u64`) on disk. This
-//! matches the pattern already used in `crate::config::types` and avoids
-//! pulling in a new dependency solely for human-friendly durations.
+//! Keeping the public fields allows existing struct literals. The shared
+//! config owns serialization, defaults, validation and enforcement.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,52 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::tools::ToolError;
 
-/// Default execution timeout applied when none is specified. 30 seconds is
-/// the same ceiling Hyperlight used and matches the LLM tool-call budget.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-
-/// Default address-space ceiling enforced via `setrlimit(RLIMIT_AS/DATA)`
-/// inside the child. 256 MiB keeps builtin tools comfortable without
-/// allowing runaway allocations.
-pub const DEFAULT_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
-
-/// Default CPU-time ceiling (wall time is enforced separately by the parent
-/// via `tokio::time::timeout`).
-pub const DEFAULT_CPU_LIMIT_SECS: u64 = 30;
-
-/// Default maximum file-size ceiling. 128 MiB is enough for typical artifact
-/// writes while preventing log/temp file blowouts.
-pub const DEFAULT_FSIZE_LIMIT: u64 = 128 * 1024 * 1024;
-
-/// Environment variables forwarded to the child process by default.
-///
-/// Anything not in this list is stripped before `execve`, reducing the
-/// blast radius of leaked secrets. A deployment whose tools need more —
-/// `UV_CACHE_DIR`, `CARGO_HOME`, a proxy variable — replaces the whole list
-/// via [`ProcessSandboxConfig::with_env_allowlist`] or the `env_allowlist`
-/// key in the `[sandbox]` config section. Replacing means replacing: name
-/// every variable the child still needs, `PATH` and `HOME` included.
-pub const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "HOME", "TMPDIR"];
-
-/// OS-hardening policy applied to the child process.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HardeningMode {
-    /// Do not apply landlock/seccomp restrictions. Useful for local
-    /// debugging; unsafe in production.
-    Off,
-    /// Apply hardening, but tolerate failures (e.g. kernels without
-    /// landlock support) by logging a warning and continuing.
-    ///
-    /// `rename_all` spells this `besteffort`, which nobody writes by hand;
-    /// the aliases accept the two spellings an operator actually reaches for
-    /// rather than failing a deployment over a hyphen.
-    #[default]
-    #[serde(alias = "best-effort", alias = "best_effort")]
-    BestEffort,
-    /// Apply hardening, and abort child startup if any step fails.
-    Enforce,
-}
+pub use acton_sandbox::config::{
+    HardeningMode, DEFAULT_CPU_LIMIT_SECS, DEFAULT_ENV_ALLOWLIST, DEFAULT_FSIZE_LIMIT,
+    DEFAULT_MEMORY_LIMIT, DEFAULT_TIMEOUT_SECS,
+};
+use acton_sandbox::ProcessSandboxConfig as ProcessConfig;
 
 /// Configuration for a [`ProcessSandbox`](super) instance.
 ///
@@ -76,10 +31,9 @@ pub enum HardeningMode {
 /// assert!(cfg.validate().is_ok());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "ProcessConfig", into = "ProcessConfig")]
 pub struct ProcessSandboxConfig {
     /// Wall-clock timeout enforced by the parent.
-    #[serde(with = "duration_secs")]
     pub timeout: Duration,
 
     /// Address-space ceiling in bytes; `None` disables the limit.
@@ -125,18 +79,36 @@ pub struct ProcessSandboxConfig {
 
 impl Default for ProcessSandboxConfig {
     fn default() -> Self {
+        ProcessConfig::default().into()
+    }
+}
+
+impl From<ProcessConfig> for ProcessSandboxConfig {
+    fn from(config: ProcessConfig) -> Self {
         Self {
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            memory_limit: Some(DEFAULT_MEMORY_LIMIT),
-            cpu_limit_secs: Some(DEFAULT_CPU_LIMIT_SECS),
-            fsize_limit: Some(DEFAULT_FSIZE_LIMIT),
-            env_allowlist: DEFAULT_ENV_ALLOWLIST
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            hardening: HardeningMode::default(),
-            read_exec_paths: Vec::new(),
-            read_write_paths: Vec::new(),
+            timeout: config.timeout,
+            memory_limit: config.memory_limit,
+            cpu_limit_secs: config.cpu_limit_secs,
+            fsize_limit: config.fsize_limit,
+            env_allowlist: config.env_allowlist,
+            hardening: config.hardening,
+            read_exec_paths: config.read_exec_paths,
+            read_write_paths: config.read_write_paths,
+        }
+    }
+}
+
+impl From<ProcessSandboxConfig> for ProcessConfig {
+    fn from(config: ProcessSandboxConfig) -> Self {
+        Self {
+            timeout: config.timeout,
+            memory_limit: config.memory_limit,
+            cpu_limit_secs: config.cpu_limit_secs,
+            fsize_limit: config.fsize_limit,
+            env_allowlist: config.env_allowlist,
+            hardening: config.hardening,
+            read_exec_paths: config.read_exec_paths,
+            read_write_paths: config.read_write_paths,
         }
     }
 }
@@ -237,85 +209,32 @@ impl ProcessSandboxConfig {
     ///   `PATH` separator (which the parent uses to carry the list to the
     ///   child, and so cannot appear inside one entry).
     pub fn validate(&self) -> Result<(), ToolError> {
-        if self.timeout.is_zero() {
-            return Err(ToolError::sandbox_error(
-                "process sandbox timeout must be greater than zero",
-            ));
-        }
-        if let Some(0) = self.memory_limit {
-            return Err(ToolError::sandbox_error(
-                "process sandbox memory_limit must be greater than zero when set",
-            ));
-        }
-        if let Some(0) = self.cpu_limit_secs {
-            return Err(ToolError::sandbox_error(
-                "process sandbox cpu_limit_secs must be greater than zero when set",
-            ));
-        }
-        if let Some(0) = self.fsize_limit {
-            return Err(ToolError::sandbox_error(
-                "process sandbox fsize_limit must be greater than zero when set",
-            ));
-        }
-        if self.env_allowlist.is_empty() {
-            return Err(ToolError::sandbox_error(
-                "process sandbox env_allowlist must not be empty",
-            ));
-        }
-        validate_paths(&self.read_exec_paths, "read_exec_paths")?;
-        validate_paths(&self.read_write_paths, "read_write_paths")?;
-        Ok(())
-    }
-}
-
-/// Checks one declared path list.
-///
-/// Pure, and deliberately strict. A relative path would be resolved against
-/// whatever directory the child was started in — the session root, or a
-/// throwaway tempdir — which is never what an operator writing
-/// `~/.local/bin` meant, and would fail as an unexplained denial rather than
-/// as a configuration error.
-fn validate_paths(paths: &[PathBuf], field: &str) -> Result<(), ToolError> {
-    for path in paths {
-        if !path.is_absolute() {
-            return Err(ToolError::sandbox_error(format!(
-                "process sandbox {field} entry '{}' must be an absolute path",
-                path.display()
-            )));
-        }
-        if path.as_os_str().to_string_lossy().contains(SEPARATOR) {
-            return Err(ToolError::sandbox_error(format!(
-                "process sandbox {field} entry '{}' must not contain '{SEPARATOR}'",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The character [`std::env::join_paths`] uses to separate entries, and so
-/// the one character a declared path may not contain.
-const SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
-
-/// Serde adapter that represents a [`Duration`] as whole seconds (`u64`).
-mod duration_secs {
-    use std::time::Duration;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(value.as_secs())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        let secs = u64::deserialize(deserializer)?;
-        Ok(Duration::from_secs(secs))
+        ProcessConfig::from(self.clone())
+            .validate()
+            .map_err(Into::into)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_policy_round_trip_preserves_every_field() {
+        let config = ProcessSandboxConfig::new()
+            .with_timeout(Duration::from_secs(11))
+            .with_memory_limit(Some(128 * 1024 * 1024))
+            .with_cpu_limit_secs(Some(7))
+            .with_fsize_limit(None)
+            .with_env_allowlist(["PATH"])
+            .with_hardening(HardeningMode::Enforce)
+            .with_read_exec_paths([std::env::temp_dir().join("bin")])
+            .with_read_write_paths([std::env::temp_dir().join("cache")]);
+        let shared = ProcessConfig::from(config.clone());
+        assert_eq!(shared.read_exec_paths, config.read_exec_paths);
+        assert_eq!(shared.read_write_paths, config.read_write_paths);
+        assert_eq!(ProcessSandboxConfig::from(shared), config);
+    }
 
     #[test]
     fn declared_paths_are_empty_by_default() {

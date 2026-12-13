@@ -50,6 +50,25 @@ Five lines to an interactive chat with file access and command execution.
 - **Rate limiting** — Built-in request and token limits per provider
 - **Actor-based architecture** — Fault-tolerant, concurrent design via [acton-reactive](https://docs.rs/acton-reactive)
 
+## Standalone libraries
+
+Use the full `acton-ai` crate for conversations, tool execution, supervision and
+checkpoint recovery. For a single capability, add the corresponding library
+directly. Each has its own version and works without the Acton actor runtime.
+
+| Crate | What it provides |
+| --- | --- |
+| [acton-llm](https://docs.rs/acton-llm) | One model request, streaming, message and usage types, and circuit breaker transitions |
+| [acton-inference-accounting](https://docs.rs/acton-inference-accounting) | Token pricing, spend snapshots, budget decisions and threshold events |
+| [acton-mcp](https://docs.rs/acton-mcp) | MCP transport selection, credentials and client connections over stdio or streamable HTTP |
+| [acton-sandbox](https://docs.rs/acton-sandbox) | Subprocess protocol, timeouts, Unix resource limits and optional Linux hardening |
+| [acton-audit](https://docs.rs/acton-audit) | Redaction, trail identity, exclusive writer claims and hash chain verification |
+
+For example, `cargo add acton-llm` gives a worker a model client. The worker
+receives tool calls as data and decides what to do next. A separate consumer
+can use `cargo add acton-inference-accounting` to price the same usage records
+without pulling in the HTTP clients.
+
 ## Installation
 
 ### CLI (Arch Linux)
@@ -70,10 +89,10 @@ cargo install acton-ai
 cargo add acton-ai
 ```
 
-The default features are `sandbox-hardening` (Linux landlock + seccomp for the
-process sandbox; a no-op elsewhere), `derive` (the [`#[tool]`](#deriving-tools-with-tool)
-attribute macro), and `otel` ([OpenTelemetry export](#observability)). All three are
-independent — `--no-default-features --features derive` gets you the macro with no OS
+The default features are `sandbox-hardening` (Linux Landlock and seccomp),
+`derive` (the [`#[tool]`](#deriving-tools-with-tool) attribute macro), `otel`
+([OpenTelemetry export](#observability)), `ipc` (Unix introspection) and
+`tls-ring` (HTTPS). Use `--no-default-features --features derive` for macros without OS
 hardening and no telemetry stack.
 
 The minimum supported Rust is **1.89**. That is where `std::fs::File::try_lock`

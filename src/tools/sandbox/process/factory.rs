@@ -7,7 +7,6 @@
 //! (useful with `env!("CARGO_BIN_EXE_<name>")`).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use super::config::ProcessSandboxConfig;
 use super::sandbox::ProcessSandbox;
@@ -76,11 +75,7 @@ impl SandboxFactory for ProcessSandboxFactory {
         let exe = self.exe.clone();
         let config = self.config.clone();
         Box::pin(async move {
-            let sandbox: Box<dyn Sandbox> = Box::new(ProcessSandbox {
-                exe,
-                config,
-                destroyed: AtomicBool::new(false),
-            });
+            let sandbox: Box<dyn Sandbox> = Box::new(ProcessSandbox::new(exe, config));
             Ok(sandbox)
         })
     }

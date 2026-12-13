@@ -96,7 +96,7 @@ pub mod chain;
 pub mod config;
 pub mod entry;
 pub mod health;
-pub mod redact;
+pub use acton_audit::redact;
 
 pub use actor::{
     claim_trail, AppendReceipt, AuditHealthChanged, AuditLog, GetAuditHealth, GetChainHead,

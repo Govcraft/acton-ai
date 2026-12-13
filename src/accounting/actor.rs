@@ -216,25 +216,12 @@ impl CostAccountant {
     /// Uses the same snapshot-time pricing [`Self::snapshot`] does, so a cap
     /// is compared against exactly the figure `usage()` reports.
     fn spend(&self) -> Spend {
-        let mut spend = Spend::default();
-
-        for (name, tally) in &self.by_provider {
-            match self.pricing.cost_for(name, &tally.usage) {
-                Some(cost) => {
-                    spend.by_provider.insert(name.clone(), cost.total_microusd);
-                    spend.total_microusd = spend.total_microusd.saturating_add(cost.total_microusd);
-                }
-                // Tokens with no rate are a blind spot; zero tokens are not,
-                // since no rate could make them cost anything.
-                None if !tally.usage.is_empty() => spend.unpriced.push(name.clone()),
-                None => {}
-            }
-        }
-
-        // `by_provider` is a HashMap, so without this the reason a request was
-        // refused would name its providers in a different order each run.
-        spend.unpriced.sort_unstable();
-        spend
+        Spend::from_usage(
+            &self.pricing,
+            self.by_provider
+                .iter()
+                .map(|(name, tally)| (name.as_str(), tally.usage)),
+        )
     }
 
     /// Decides whether one more request to `provider` may go out.

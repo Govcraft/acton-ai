@@ -35,7 +35,7 @@ const EMPTY_TOOL_RESULT: &str = "(no output)";
 /// This never invents content. It removes what cannot be sent and merges
 /// what must not be adjacent; a history that is already well formed comes
 /// back unchanged.
-pub(crate) fn sanitize_history(messages: &[Message]) -> Vec<Message> {
+pub fn sanitize_history(messages: &[Message]) -> Vec<Message> {
     // Unidentified results first: every later pass keys off `tool_call_id`,
     // and a result with no id can never be matched to anything.
     let stage = drop_unidentified_tool_results(messages.to_vec());

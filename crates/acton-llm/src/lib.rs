@@ -1,0 +1,104 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+pub mod breaker;
+mod config;
+mod error;
+mod messages;
+pub mod sanitize;
+
+pub use config::{
+    CircuitBreakerConfig, JsonSchemaFormat, ProviderConfig, ProviderType, RateLimitConfig,
+    ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
+    DEFAULT_FAILURE_THRESHOLD,
+};
+pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
+pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
+pub use sanitize::sanitize_history;
+
+#[cfg(feature = "transport")]
+mod anthropic;
+#[cfg(feature = "transport")]
+mod client;
+#[cfg(feature = "transport")]
+mod openai;
+#[cfg(feature = "transport")]
+mod sse;
+
+#[cfg(feature = "transport")]
+pub use anthropic::AnthropicClient;
+#[cfg(feature = "transport")]
+pub use client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+#[cfg(feature = "transport")]
+pub use openai::OpenAIClient;
+#[cfg(feature = "transport")]
+use std::sync::Arc;
+
+/// Construct a client from a provider configuration. Reuse it across requests.
+///
+/// [`ProviderConfig::openai_compatible`] selects the OpenAI protocol for a
+/// custom endpoint. [`ProviderConfig::anthropic`] selects the Messages API.
+/// Pass [`ProviderConfig::sampling`] to each request that should use those
+/// parameters. The client does not execute tools or apply retry policy.
+///
+/// # Errors
+///
+/// Returns an [`LLMError`] if the HTTP client cannot be initialized.
+#[cfg(feature = "transport")]
+pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMError> {
+    match &config.provider_type {
+        ProviderType::Anthropic => {
+            AnthropicClient::new(config.clone()).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
+        }
+        ProviderType::OpenAI { base_url } => {
+            OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
+        }
+    }
+}
+
+/// Select AWS-LC on first use and verify the process-wide rustls provider.
+///
+/// FIPS builds check this automatically when constructing their clients.
+/// Applications with other rustls users can call it during startup, before
+/// their first TLS connection.
+///
+/// # Errors
+///
+/// Returns a configuration error if the active provider does not report
+/// FIPS mode. A process-wide default cannot be replaced once installed.
+#[cfg(feature = "fips")]
+pub fn ensure_fips() -> Result<(), LLMError> {
+    use rustls::crypto::CryptoProvider;
+    if CryptoProvider::get_default().is_none() {
+        // Another thread may install the provider concurrently. Always check
+        // the active provider, even when this thread lost that race.
+        let _ = rustls::crypto::default_fips_provider().install_default();
+    }
+    if CryptoProvider::get_default().is_some_and(|provider| provider.fips()) {
+        Ok(())
+    } else {
+        Err(LLMError::invalid_config(
+            "fips",
+            "the active rustls provider is not operating in FIPS mode",
+        ))
+    }
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_client_selects_the_providers_wire_protocol() -> Result<(), LLMError> {
+        let custom = ProviderConfig::openai_compatible("http://127.0.0.1:8080/v1", "model");
+        for (config, protocol) in [
+            (ProviderConfig::anthropic("key"), "anthropic"),
+            (ProviderConfig::openai("key"), "openai"),
+            (ProviderConfig::ollama("model"), "openai"),
+            (custom, "openai"),
+        ] {
+            assert_eq!(build_client(&config)?.provider_name(), protocol);
+        }
+        Ok(())
+    }
+}

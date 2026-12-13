@@ -3,9 +3,9 @@
 //! HTTP client for communicating with OpenAI-compatible APIs including
 //! OpenAI, Ollama, vLLM, LocalAI, and other compatible endpoints.
 
-use crate::llm::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
-use crate::llm::config::{ProviderConfig, SamplingParams};
-use crate::llm::error::LLMError;
+use crate::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+use crate::config::{ProviderConfig, SamplingParams};
+use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -167,8 +167,8 @@ struct OpenAIFunctionCall {
 /// Non-streaming response from OpenAI API.
 #[derive(Debug, Clone, Deserialize)]
 struct ChatCompletionResponse {
-    #[allow(dead_code)]
-    id: String,
+    #[serde(rename = "id")]
+    _id: String,
     choices: Vec<ChatCompletionChoice>,
     #[serde(default)]
     usage: Option<OpenAIUsage>,
@@ -177,8 +177,8 @@ struct ChatCompletionResponse {
 /// A choice in the response.
 #[derive(Debug, Clone, Deserialize)]
 struct ChatCompletionChoice {
-    #[allow(dead_code)]
-    index: usize,
+    #[serde(rename = "index")]
+    _index: usize,
     message: OpenAIMessage,
     finish_reason: Option<String>,
 }
@@ -200,8 +200,8 @@ struct ChatCompletionChunk {
 /// A choice in a streaming chunk.
 #[derive(Debug, Clone, Deserialize)]
 struct ChatCompletionChunkChoice {
-    #[allow(dead_code)]
-    index: usize,
+    #[serde(rename = "index")]
+    _index: usize,
     delta: ChatCompletionDelta,
     finish_reason: Option<String>,
 }
@@ -291,6 +291,8 @@ impl OpenAIClient {
     ///
     /// Returns `LLMError::network` if the HTTP client cannot be created.
     pub fn new(base_url: String, config: &ProviderConfig) -> Result<Self, LLMError> {
+        #[cfg(feature = "fips")]
+        crate::ensure_fips()?;
         let client = Client::builder()
             .timeout(config.timeout)
             .build()
@@ -346,11 +348,11 @@ impl OpenAIClient {
     /// Converts internal messages to API format.
     ///
     /// The history is structurally repaired first (see
-    /// [`crate::llm::sanitize`]) so that no `tool` message arrives without the
+    /// [`crate::sanitize_history`]) so that no `tool` message arrives without the
     /// `tool_call_id` this format requires, and no `tool_calls` array is left
     /// without its answering messages.
     fn convert_messages(&self, messages: &[Message]) -> Vec<OpenAIMessage> {
-        crate::llm::sanitize::sanitize_history(messages)
+        crate::sanitize::sanitize_history(messages)
             .iter()
             .map(|msg| match msg.role {
                 MessageRole::System => OpenAIMessage {
@@ -672,7 +674,7 @@ impl LLMClient for OpenAIClient {
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
-        let stream = crate::llm::sse::lines(response.bytes_stream());
+        let stream = crate::sse::lines(response.bytes_stream());
 
         // State carried through the unfold iteration.
         // This eliminates the need for Arc<Mutex<>> by owning state directly.
@@ -955,7 +957,7 @@ mod tests {
             .unwrap()
             .get("response_format")
             .is_none());
-        request.response_format = Some(crate::llm::ResponseFormat::json_schema(
+        request.response_format = Some(crate::ResponseFormat::json_schema(
             "chapter",
             serde_json::json!({"type":"object"}),
         ));
@@ -963,7 +965,7 @@ mod tests {
             serde_json::to_value(&request).unwrap()["response_format"]["json_schema"]["name"],
             "chapter"
         );
-        request.reasoning_effort = Some(crate::llm::ReasoningEffort::None);
+        request.reasoning_effort = Some(crate::ReasoningEffort::None);
         assert_eq!(
             serde_json::to_value(&request).unwrap()["reasoning_effort"],
             "none"

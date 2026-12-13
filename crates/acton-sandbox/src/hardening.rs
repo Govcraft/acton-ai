@@ -20,10 +20,10 @@
 //!   `kexec_load`, `init_module`, `finit_module`, `delete_module`, `bpf`,
 //!   `perf_event_open`).
 //!
-//! Each step is best-effort. When [`HardeningMode::BestEffort`] is in
+//! Each step is best-effort. When [`crate::HardeningMode::BestEffort`] is in
 //! effect, individual failures are logged and execution continues. When
-//! [`HardeningMode::Enforce`] is in effect, any failure propagates as a
-//! `ToolError::sandbox_error`. [`HardeningMode::Off`] short-circuits the
+//! [`crate::HardeningMode::Enforce`] is in effect, any failure propagates as a
+//! [`SandboxError`]. [`crate::HardeningMode::Off`] short-circuits the
 //! entire routine.
 //!
 //! Note what the built-in list does *not* cover: anything a user installed
@@ -42,10 +42,15 @@
 #[cfg(feature = "sandbox-hardening")]
 use super::config::HardeningMode;
 use super::config::ProcessSandboxConfig;
-use crate::tools::ToolError;
+use crate::SandboxError;
 
+/// Apply Landlock and seccomp policy on the calling thread.
+///
+/// # Errors
+///
+/// Returns an error when an installation step fails in enforce mode.
 #[cfg(feature = "sandbox-hardening")]
-pub fn apply(cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
+pub fn apply(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     if cfg.hardening == HardeningMode::Off {
         return Ok(());
     }
@@ -54,13 +59,14 @@ pub fn apply(cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Hardening is disabled in this build. This function always succeeds.
 #[cfg(not(feature = "sandbox-hardening"))]
-pub fn apply(_cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
+pub fn apply(_cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
 #[cfg(feature = "sandbox-hardening")]
-fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
+fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     use std::path::Path;
 
     use landlock::{Access, AccessFs, Ruleset, RulesetAttr, RulesetStatus, ABI};
@@ -185,7 +191,7 @@ fn declared_path_exists(path: &std::path::Path, field: &str) -> bool {
         return true;
     }
     tracing::warn!(
-        target: "acton_ai::sandbox::process",
+        target: "acton_sandbox",
         "landlock: {field} names '{}', which does not exist; skipping the rule",
         path.display(),
     );
@@ -199,7 +205,7 @@ fn add_landlock_rule<A>(
     path: &std::path::Path,
     access: A,
     label: &str,
-) -> Result<(), ToolError>
+) -> Result<(), SandboxError>
 where
     A: Into<landlock::BitFlags<landlock::AccessFs>>,
 {
@@ -221,7 +227,7 @@ where
 }
 
 #[cfg(feature = "sandbox-hardening")]
-fn apply_seccomp(cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
+fn apply_seccomp(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     use std::convert::TryInto;
 
     use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
@@ -285,11 +291,11 @@ fn apply_seccomp(cfg: &ProcessSandboxConfig) -> Result<(), ToolError> {
 }
 
 #[cfg(feature = "sandbox-hardening")]
-fn hardening_failure(cfg: &ProcessSandboxConfig, message: String) -> Result<(), ToolError> {
+fn hardening_failure(cfg: &ProcessSandboxConfig, message: String) -> Result<(), SandboxError> {
     match cfg.hardening {
-        HardeningMode::Enforce => Err(ToolError::sandbox_error(message)),
+        HardeningMode::Enforce => Err(SandboxError::new(message)),
         HardeningMode::BestEffort => {
-            tracing::warn!(target: "acton_ai::sandbox::process", "{}", message);
+            tracing::warn!(target: "acton_sandbox", "{}", message);
             Ok(())
         }
         HardeningMode::Off => Ok(()),
@@ -302,7 +308,10 @@ mod tests {
 
     #[test]
     fn apply_off_is_ok() {
-        let cfg = ProcessSandboxConfig::new().with_hardening(HardeningMode::Off);
+        let cfg = ProcessSandboxConfig {
+            hardening: HardeningMode::Off,
+            ..Default::default()
+        };
         assert!(apply(&cfg).is_ok());
     }
 
@@ -312,7 +321,10 @@ mod tests {
         // restrict the test runner. HardeningMode::Off exercises the
         // dispatch path without touching the kernel. End-to-end coverage
         // lives in an integration test that spawns a child process.
-        let cfg = ProcessSandboxConfig::new().with_hardening(HardeningMode::Off);
+        let cfg = ProcessSandboxConfig {
+            hardening: HardeningMode::Off,
+            ..Default::default()
+        };
         assert!(apply(&cfg).is_ok());
     }
 }

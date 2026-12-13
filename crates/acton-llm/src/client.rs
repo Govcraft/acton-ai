@@ -1,11 +1,7 @@
-//! LLM client trait abstraction.
-//!
-//! This module defines the `LLMClient` trait which abstracts over different
-//! LLM providers (Anthropic, OpenAI, Ollama, etc.) allowing the LLMProvider
-//! actor to work with any backend.
+//! One request or stream per call, shared across provider implementations.
 
-use crate::llm::config::SamplingParams;
-use crate::llm::error::LLMError;
+use crate::config::SamplingParams;
+use crate::error::LLMError;
 use crate::messages::{Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
 use async_trait::async_trait;
 use futures::Stream;
@@ -69,19 +65,21 @@ pub type LLMEventStream = Pin<Box<dyn Stream<Item = Result<LLMStreamEvent, LLMEr
 
 /// Trait for LLM API clients.
 ///
-/// This trait abstracts over different LLM providers (Anthropic, OpenAI, Ollama, etc.)
-/// allowing the LLMProvider actor to work with any backend.
+/// Implementations translate provider-specific formats into shared messages.
 ///
 /// # Example
 ///
-/// ```ignore
-/// use acton_ai::llm::{LLMClient, ProviderConfig, AnthropicClient};
+/// ```no_run
+/// use acton_llm::{LLMClient, ProviderConfig, Message, AnthropicClient};
+/// # async fn example() -> Result<(), acton_llm::LLMError> {
 ///
 /// let config = ProviderConfig::anthropic("api-key");
 /// let client = AnthropicClient::new(config)?;
 ///
 /// let messages = vec![Message::user("Hello!")];
 /// let response = client.send_request(&messages, None, None, None).await?;
+/// # Ok(())
+/// # }
 /// ```
 #[async_trait]
 pub trait LLMClient: Send + Sync + std::fmt::Debug {

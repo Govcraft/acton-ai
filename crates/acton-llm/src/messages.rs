@@ -1,0 +1,448 @@
+//! Shared conversation, tool and usage types.
+
+use serde::{Deserialize, Serialize};
+
+// =============================================================================
+// Conversation Messages
+// =============================================================================
+
+/// A message in a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// The role of the message sender
+    pub role: MessageRole,
+    /// The content of the message
+    pub content: String,
+    /// Optional tool calls in this message
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// ID of the tool call this message responds to
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    /// Creates a new user message.
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: MessageRole::User,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// Creates a new assistant message.
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// Creates a new assistant message with tool calls.
+    #[must_use]
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: content.into(),
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+
+    /// Creates a new tool response message.
+    #[must_use]
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: MessageRole::Tool,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+
+    /// Creates a new system message.
+    #[must_use]
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: MessageRole::System,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+}
+
+/// The role of a message sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageRole {
+    /// System instructions
+    System,
+    /// User input
+    User,
+    /// Assistant response
+    Assistant,
+    /// Tool response
+    Tool,
+}
+
+impl std::fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::System => write!(f, "system"),
+            Self::User => write!(f, "user"),
+            Self::Assistant => write!(f, "assistant"),
+            Self::Tool => write!(f, "tool"),
+        }
+    }
+}
+
+// =============================================================================
+// LLM Messages
+// =============================================================================
+
+/// How the model should choose among the offered tools.
+///
+/// This is a closed protocol concept shared by the Anthropic Messages API and
+/// the OpenAI chat-completions API, so it is deliberately **not**
+/// `#[non_exhaustive]` — the four variants below cover the whole space both
+/// wire formats express, and callers benefit from exhaustive `match`es.
+///
+/// Each client maps the variants onto its own wire encoding:
+///
+/// | Variant        | Anthropic                        | OpenAI-compatible                                    |
+/// |----------------|----------------------------------|------------------------------------------------------|
+/// | [`Self::Auto`] | `{"type":"auto"}`                | `"auto"`                                             |
+/// | [`Self::Any`]  | `{"type":"any"}`                 | `"required"`                                         |
+/// | [`Self::Tool`] | `{"type":"tool","name":…}`       | `{"type":"function","function":{"name":…}}`          |
+/// | [`Self::None`] | `{"type":"none"}`                | `"none"`                                             |
+///
+/// When the tool choice argument is `Option::None` the key is omitted from
+/// the request body entirely, leaving the provider's own default in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Let the model decide whether to call a tool or answer directly.
+    Auto,
+    /// Require the model to call one of the offered tools, its choice which.
+    Any,
+    /// Require the model to call the named tool specifically.
+    Tool(String),
+    /// Forbid tool calls; the model must answer with text.
+    None,
+}
+
+/// The reason the LLM stopped generating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// Normal completion
+    EndTurn,
+    /// Reached maximum tokens
+    MaxTokens,
+    /// Model wants to call tools
+    ToolUse,
+    /// User-initiated stop
+    StopSequence,
+    /// The request failed terminally and will not be retried.
+    ///
+    /// Emitted by the provider when a request errors without a retry (or
+    /// after retries are exhausted), so collectors can distinguish a failed
+    /// round from an empty successful one. Details are in the provider logs.
+    Error,
+}
+
+// =============================================================================
+// Token Usage
+// =============================================================================
+
+/// Token counts reported by a provider for one request.
+///
+/// This is the framework's single canonical usage type; each client converts
+/// its own wire shape into it. Fields a provider does not report stay `0` —
+/// a zeroed `Usage` means "the provider told us nothing", not "no tokens were
+/// spent", so never render it as a definitive figure.
+///
+/// `input_tokens` counts **uncached** input only, matching Anthropic's wire
+/// semantics. The OpenAI client subtracts `cached_tokens` from `prompt_tokens`
+/// so both providers agree, which keeps per-rate cost arithmetic uniform.
+///
+/// Deliberately not `#[non_exhaustive]`: tests and callers legitimately
+/// construct it. New fields may still arrive in a minor bump of this 0.x
+/// crate, so prefer `..Usage::default()` when constructing it literally.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Uncached input (prompt) tokens.
+    pub input_tokens: u64,
+    /// Generated output (completion) tokens.
+    pub output_tokens: u64,
+    /// Input tokens served from a prompt cache. `0` when unreported.
+    pub cache_read_tokens: u64,
+    /// Input tokens written into a prompt cache. `0` when unreported.
+    pub cache_creation_tokens: u64,
+}
+
+impl Usage {
+    /// Returns true when every counter is zero, i.e. the provider reported
+    /// nothing usable.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_creation_tokens == 0
+    }
+
+    /// Total tokens across every counter.
+    #[must_use]
+    pub const fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+}
+
+impl core::ops::Add for Usage {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.saturating_add(rhs.cache_read_tokens),
+            cache_creation_tokens: self
+                .cache_creation_tokens
+                .saturating_add(rhs.cache_creation_tokens),
+        }
+    }
+}
+
+impl core::ops::AddAssign for Usage {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl core::iter::Sum for Usage {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |acc, usage| acc + usage)
+    }
+}
+
+// =============================================================================
+// Tool Messages
+// =============================================================================
+
+/// Definition of a tool that can be called by the LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// The name of the tool
+    pub name: String,
+    /// Description of what the tool does
+    pub description: String,
+    /// JSON Schema for the tool's input parameters
+    pub input_schema: serde_json::Value,
+    /// Whether re-running a completed invocation with the same arguments is
+    /// safe.
+    ///
+    /// Checkpoint resume consults this after a crash: a tool that *may* have
+    /// run before the process died is only re-executed when it declares
+    /// itself idempotent (`read_file` trivially is; `bash` never is by
+    /// default). The declaration is metadata for the loop, not for the model
+    /// — providers never see it on the wire.
+    ///
+    /// Defaults to `false`: a tool that says nothing is assumed to have side
+    /// effects, because the cost of wrongly re-running one is a double
+    /// execution the checkpoint exists to prevent.
+    #[serde(default)]
+    pub idempotent: bool,
+}
+
+impl ToolDefinition {
+    /// Declares this tool safe to re-run after an uncertain first execution.
+    #[must_use]
+    pub fn idempotent(mut self) -> Self {
+        self.idempotent = true;
+        self
+    }
+}
+
+/// A tool call requested by the LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Unique ID for this tool call
+    pub id: String,
+    /// The name of the tool to call
+    pub name: String,
+    /// The arguments to pass to the tool (as JSON)
+    pub arguments: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Usage` with a distinct value in every field, so a fold that drops or
+    /// crosses a field is visible in the assertion.
+    fn usage(input: u64, output: u64, read: u64, creation: u64) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: read,
+            cache_creation_tokens: creation,
+        }
+    }
+
+    #[test]
+    fn usage_default_is_all_zeros() {
+        assert_eq!(Usage::default(), usage(0, 0, 0, 0));
+        assert!(Usage::default().is_empty());
+    }
+
+    #[test]
+    fn usage_add_sums_each_field_independently() {
+        let total = usage(1, 2, 3, 4) + usage(10, 20, 30, 40);
+
+        assert_eq!(total, usage(11, 22, 33, 44));
+    }
+
+    #[test]
+    fn usage_add_assign_accumulates_in_place() {
+        let mut total = Usage::default();
+
+        total += usage(1, 2, 3, 4);
+        total += usage(10, 20, 30, 40);
+
+        assert_eq!(total, usage(11, 22, 33, 44));
+    }
+
+    #[test]
+    fn usage_add_saturates_instead_of_overflowing() {
+        let max = usage(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+        assert_eq!(max + usage(1, 1, 1, 1), max);
+    }
+
+    #[test]
+    fn usage_sums_over_an_iterator() {
+        let rounds = vec![usage(1, 2, 0, 0), usage(3, 4, 0, 0), usage(5, 6, 0, 0)];
+
+        let total: Usage = rounds.into_iter().sum();
+
+        assert_eq!(total, usage(9, 12, 0, 0));
+    }
+
+    #[test]
+    fn usage_total_tokens_counts_every_field() {
+        assert_eq!(usage(1, 2, 3, 4).total_tokens(), 10);
+    }
+
+    #[test]
+    fn usage_is_empty_only_when_every_field_is_zero() {
+        assert!(!usage(0, 0, 0, 1).is_empty());
+        assert!(!usage(0, 0, 1, 0).is_empty());
+        assert!(!usage(0, 1, 0, 0).is_empty());
+        assert!(!usage(1, 0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn usage_round_trips_through_json() {
+        let original = usage(7, 8, 9, 10);
+
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: Usage = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(original, parsed);
+    }
+
+    #[test]
+    fn message_user_creation() {
+        let msg = Message::user("Hello, agent!");
+
+        assert_eq!(msg.role, MessageRole::User);
+        assert_eq!(msg.content, "Hello, agent!");
+        assert!(msg.tool_calls.is_none());
+        assert!(msg.tool_call_id.is_none());
+    }
+
+    #[test]
+    fn message_assistant_creation() {
+        let msg = Message::assistant("I can help with that.");
+
+        assert_eq!(msg.role, MessageRole::Assistant);
+        assert_eq!(msg.content, "I can help with that.");
+    }
+
+    #[test]
+    fn message_assistant_with_tools() {
+        let tool_calls = vec![ToolCall {
+            id: "tc_123".to_string(),
+            name: "search".to_string(),
+            arguments: serde_json::json!({"query": "Rust actors"}),
+        }];
+
+        let msg = Message::assistant_with_tools("Let me search for that.", tool_calls);
+
+        assert_eq!(msg.role, MessageRole::Assistant);
+        assert!(msg.tool_calls.is_some());
+        assert_eq!(msg.tool_calls.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn message_tool_response() {
+        let msg = Message::tool("tc_123", "Search results: ...");
+
+        assert_eq!(msg.role, MessageRole::Tool);
+        assert_eq!(msg.tool_call_id, Some("tc_123".to_string()));
+    }
+
+    #[test]
+    fn message_role_display() {
+        assert_eq!(MessageRole::System.to_string(), "system");
+        assert_eq!(MessageRole::User.to_string(), "user");
+        assert_eq!(MessageRole::Assistant.to_string(), "assistant");
+        assert_eq!(MessageRole::Tool.to_string(), "tool");
+    }
+
+    #[test]
+    fn tool_definition_serialization() {
+        let tool = ToolDefinition {
+            idempotent: false,
+            name: "calculator".to_string(),
+            description: "Performs basic arithmetic".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "expression": {"type": "string"}
+                },
+                "required": ["expression"]
+            }),
+        };
+
+        let json = serde_json::to_string(&tool).unwrap();
+        let deserialized: ToolDefinition = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(tool, deserialized);
+    }
+
+    #[test]
+    fn stop_reason_serialization() {
+        let reasons = vec![
+            StopReason::EndTurn,
+            StopReason::MaxTokens,
+            StopReason::ToolUse,
+            StopReason::StopSequence,
+        ];
+
+        for reason in reasons {
+            let json = serde_json::to_string(&reason).unwrap();
+            let deserialized: StopReason = serde_json::from_str(&json).unwrap();
+            assert_eq!(reason, deserialized);
+        }
+    }
+}

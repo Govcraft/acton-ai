@@ -12,12 +12,7 @@ use crate::types::{ConversationId, CorrelationId, TrailId, TurnId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// The `prev_hash` of the first entry in a chain.
-///
-/// A fixed, well-known value rather than an absent field, so the first entry
-/// is hashed by exactly the same rule as every other one and verification has
-/// no special case to get wrong.
-pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub use acton_audit::GENESIS_HASH;
 
 /// How a tool invocation ended.
 ///
@@ -395,11 +390,7 @@ fn hash_preimage(preimage: &HashPreimage<'_>) -> String {
     let encoded = serde_json::to_vec(preimage)
         .expect("an audit pre-image is plain data and always serializes");
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(preimage.prev_hash.as_bytes());
-    hasher.update(b"\x00");
-    hasher.update(&encoded);
-    hasher.finalize().to_hex().to_string()
+    acton_audit::hash_link(preimage.prev_hash, &encoded)
 }
 
 impl AuditEntry {
@@ -655,6 +646,31 @@ mod tests {
             response_size_bytes: Some(4),
             resumed: false,
         }
+    }
+
+    #[test]
+    fn legacy_invocation_preimage_keeps_its_original_bytes() {
+        // Before extraction, absent conversation_id was null in the hashed
+        // input while other absent fields were omitted. Keep this fixture
+        // independent of both the serde struct and the shared link helper.
+        let record = InvocationRecord {
+            correlation_id: "corr_01h455vb4pex5vsknk084sn02q".parse().unwrap(),
+            turn_id: "turn_01h455vb4pex5vsknk084sn02q".parse().unwrap(),
+            ..record("bash")
+        };
+        let preimage = concat!(
+            r#"{"sequence":1,"timestamp":"2026-08-19T12:00:00Z","#,
+            r#""correlation_id":"corr_01h455vb4pex5vsknk084sn02q","conversation_id":null,"#,
+            r#""turn_id":"turn_01h455vb4pex5vsknk084sn02q","tool_call_id":"toolu_01","#,
+            r#""tool_name":"bash","arguments":{"value":1},"outcome":{"kind":"success","summary":"ok"},"#,
+            r#""decision":{"approved":true,"decided_by":"no_policy"},"duration_ms":5,"#,
+            r#""response_size_bytes":4,"prev_hash":"0000000000000000000000000000000000000000000000000000000000000000"}"#
+        );
+        let original = format!("{}\0{preimage}", "0".repeat(64));
+        let digest = blake3::hash(original.as_bytes()).to_hex().to_string();
+        let entry = AuditEntry::seal(record, 1, GENESIS_HASH, None);
+        assert_eq!(entry.hash, digest);
+        assert_eq!(entry.recompute_hash(), digest);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! configured pricing therefore yields `None` — never a fabricated `$0.00` —
 //! while its tokens are still counted.
 
-use crate::messages::Usage;
+use acton_llm::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -55,7 +55,7 @@ pub fn dollars_per_mtok_to_microusd(dollars: f64) -> u64 {
 /// callers that must reject nonsense (budgets do) validate before converting.
 ///
 /// ```rust
-/// use acton_ai::prelude::dollars_to_microusd;
+/// use acton_inference_accounting::dollars_to_microusd;
 ///
 /// assert_eq!(dollars_to_microusd(5.0), 5_000_000);
 /// assert_eq!(dollars_to_microusd(0.25), 250_000);
@@ -68,7 +68,6 @@ pub fn dollars_to_microusd(dollars: f64) -> u64 {
     }
     // Rounded, then clamped: `as u64` on an out-of-range float saturates in
     // Rust, but being explicit documents the intent.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let micro = (dollars * MICRO_USD_PER_USD as f64).round() as u128;
     u64::try_from(micro).unwrap_or(u64::MAX)
 }
@@ -78,11 +77,8 @@ pub fn dollars_to_microusd(dollars: f64) -> u64 {
 /// Lossy by construction, exactly as [`CostBreakdown::total_usd`] is: render
 /// with it, never accumulate with it.
 #[must_use]
-pub(crate) fn microusd_to_usd(microusd: u64) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    {
-        microusd as f64 / MICRO_USD_PER_USD as f64
-    }
+pub fn microusd_to_usd(microusd: u64) -> f64 {
+    microusd as f64 / MICRO_USD_PER_USD as f64
 }
 
 /// What one model costs, in integer micro-USD per million tokens.
@@ -189,10 +185,7 @@ impl CostBreakdown {
     /// [`Self::total_microusd`] instead.
     #[must_use]
     pub fn total_usd(&self) -> f64 {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            self.total_microusd as f64 / MICRO_USD_PER_USD as f64
-        }
+        microusd_to_usd(self.total_microusd)
     }
 }
 

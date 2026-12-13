@@ -3,6 +3,21 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.38.0 (unreleased)
+
+### Added
+
+- Five independently versioned libraries now supply the runtime's provider clients
+  (`acton-llm`), pricing and budget checks (`acton-inference-accounting`), MCP
+  connections (`acton-mcp`), subprocess isolation (`acton-sandbox`) and
+  tamper-evident trails (`acton-audit`). Existing Acton-AI imports remain available.
+
+### Changed
+
+- OpenAI-compatible requests support typed reasoning effort and schema-constrained
+  responses. Callers constructing `SamplingParams` with a struct literal should
+  supply the new fields or use `..Default::default()`.
+
 ## 0.37.0 - 2026-08-30
 
 ### Added

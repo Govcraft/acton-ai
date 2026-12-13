@@ -9,7 +9,7 @@
 //! complete lines come out, and the unterminated tail waits for the next
 //! chunk (or the end of the stream).
 
-use crate::llm::error::LLMError;
+use crate::error::LLMError;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 

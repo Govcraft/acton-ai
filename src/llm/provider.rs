@@ -3,18 +3,15 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
-use crate::llm::anthropic::AnthropicClient;
-use crate::llm::client::{LLMClient, LLMStreamEvent};
-use crate::llm::config::{ProviderConfig, ProviderType, SamplingParams};
-use crate::llm::error::LLMError;
-use crate::llm::failover::{
-    next_state, phase, BreakerPhase, BreakerState, CheckHealth, FailoverEvent, ProviderHealth,
-};
-use crate::llm::openai::OpenAIClient;
+use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::llm::streaming::StreamAccumulator;
 use crate::messages::{
     LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
     StopReason, SystemEvent, Usage, UsageReport,
+};
+use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
+use acton_llm::{
+    build_client, LLMClient, LLMError, LLMStreamEvent, ProviderConfig, SamplingParams,
 };
 use acton_reactive::prelude::*;
 use futures::StreamExt;
@@ -167,7 +164,7 @@ impl RateLimiterState {
 /// Returns whether another request fits in the queue.
 ///
 /// `max_queue_size == 0` means unlimited, as documented on
-/// [`RateLimitConfig::max_queue_size`](crate::llm::config::RateLimitConfig).
+/// [`RateLimitConfig::max_queue_size`](crate::llm::RateLimitConfig).
 const fn queue_has_room(queue_len: usize, max_queue_size: usize) -> bool {
     max_queue_size == 0 || queue_len < max_queue_size
 }
@@ -300,22 +297,6 @@ impl LLMProvider {
     }
 }
 
-/// Builds the API client a provider config asks for.
-///
-/// Split out because a provider with a `fallback_model` builds two of them —
-/// the same config with a different model — and they must be constructed the
-/// same way or the degraded path would silently differ from the primary one.
-fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMError> {
-    match &config.provider_type {
-        ProviderType::Anthropic => {
-            AnthropicClient::new(config.clone()).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
-        }
-        ProviderType::OpenAI { base_url } => {
-            OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
-        }
-    }
-}
-
 /// Configures message handlers for the LLM Provider actor.
 fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // Handle initialization
@@ -363,7 +344,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     // Handle LLM requests with fallible handler pattern
     builder
-        .try_mutate_on::<LLMRequest, (), crate::llm::error::LLMError>(|actor, envelope| {
+        .try_mutate_on::<LLMRequest, (), LLMError>(|actor, envelope| {
             let request = envelope.message().clone();
             let correlation_id = request.correlation_id.clone();
 
@@ -372,11 +353,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     correlation_id = %correlation_id,
                     "Rejecting request - provider is shutting down"
                 );
-                return Reply::try_err(crate::llm::error::LLMError::shutting_down());
+                return Reply::try_err(LLMError::shutting_down());
             }
 
             let Some(config) = actor.model.config.clone() else {
-                return Reply::try_err(crate::llm::error::LLMError::invalid_config(
+                return Reply::try_err(LLMError::invalid_config(
                     "provider",
                     "Provider not configured",
                 ));
@@ -402,7 +383,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     remaining_secs = remaining.as_secs_f64(),
                     "Refusing request - circuit breaker is open"
                 );
-                return Reply::try_err(crate::llm::error::LLMError::circuit_open(
+                return Reply::try_err(LLMError::circuit_open(
                     remaining,
                     config.circuit_breaker.failure_threshold,
                 ));
@@ -432,7 +413,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 }
 
                 if !config.rate_limit.queue_when_limited {
-                    return Reply::try_err(crate::llm::error::LLMError::rate_limited(
+                    return Reply::try_err(LLMError::rate_limited(
                         available_at.saturating_duration_since(now),
                     ));
                 }
@@ -443,7 +424,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         queue_size = actor.model.queue.len(),
                         "Request queue full, rejecting request"
                     );
-                    return Reply::try_err(crate::llm::error::LLMError::api_error(
+                    return Reply::try_err(LLMError::api_error(
                         429,
                         "Request queue full",
                         Some("queue_full".to_string()),
@@ -480,7 +461,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
             Reply::try_ok(())
         })
-        .on_error::<LLMRequest, crate::llm::error::LLMError>(|actor, envelope, error| {
+        .on_error::<LLMRequest, LLMError>(|actor, envelope, error| {
             let correlation_id = envelope.message().correlation_id.clone();
 
             tracing::error!(
@@ -1261,7 +1242,7 @@ fn estimate_tokens(request: &LLMRequest) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::config::RateLimitConfig;
+    use crate::llm::{OpenAIClient, RateLimitConfig};
 
     /// A config whose per-minute budget is small enough to exhaust in a test.
     fn config_with_request_budget(requests_per_minute: u32) -> ProviderConfig {
@@ -1527,7 +1508,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_rate_limited_request_closes_its_stream() {
-        use crate::llm::config::RetryConfig;
+        use crate::llm::RetryConfig;
         use crate::messages::Message;
         use crate::types::{AgentId, CorrelationId};
 

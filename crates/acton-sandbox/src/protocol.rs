@@ -23,8 +23,8 @@ pub struct Request {
     pub tool_name: String,
     /// JSON arguments to pass to the tool.
     pub args: Value,
-    /// Absolute deadline in milliseconds since the UNIX epoch. When the child
-    /// observes the current time has exceeded this value it aborts execution.
+    /// Absolute deadline in milliseconds since the UNIX epoch. The child
+    /// callback can check this before starting work.
     pub deadline_ms: u64,
 }
 

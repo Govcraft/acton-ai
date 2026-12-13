@@ -102,7 +102,7 @@ pub enum LLMErrorKind {
 /// what the model wrote, not because the provider is struggling — so they
 /// must not trip the circuit breaker, and the useful retry is one that
 /// feeds the diagnostic back to the model, not a blind re-dispatch.
-pub(crate) fn describes_model_tool_fault(message: &str) -> bool {
+pub fn describes_model_tool_fault(message: &str) -> bool {
     message.contains("not in request.tools")
         || message.contains("Tool call validation failed")
         || message.contains("Failed to parse tool call arguments")
@@ -207,7 +207,7 @@ impl LLMError {
     /// Creates a circuit-open error.
     ///
     /// ```
-    /// use acton_ai::llm::LLMError;
+    /// use acton_llm::LLMError;
     /// use std::time::Duration;
     ///
     /// let err = LLMError::circuit_open(Duration::from_secs(30), 5);

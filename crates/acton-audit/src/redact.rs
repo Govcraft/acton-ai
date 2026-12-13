@@ -1,19 +1,11 @@
-//! Redaction of secret-bearing arguments before they reach the trail.
+//! Redact sensitive keys recursively before logging JSON data.
 //!
-//! Pure, and applied at the boundary: the prompt loop redacts before it sends
-//! the record, so an unredacted argument never enters the writer's state and
-//! cannot be written by a later change to the actor.
-//!
-//! This is key-based, not value-based. A value is replaced when its *key*
-//! looks secret-bearing, because guessing at values is how a redactor either
-//! misses a token that does not look like one or mangles ordinary prose.
+//! Matching uses keys. Values in free text and arguments under keys that do
+//! not match a pattern remain visible.
 
 use serde_json::{Map, Value};
 
 /// What a redacted value is replaced with.
-///
-/// The same literal `acton-ai config` already uses, so a reader who has seen
-/// one has seen both.
 pub const REDACTED: &str = "[redacted]";
 
 /// The key fragments treated as secret-bearing when none are configured.
@@ -29,7 +21,7 @@ pub const DEFAULT_REDACT_PATTERNS: &[&str] = &[
     "private_key",
 ];
 
-/// Replaces secret-bearing values in tool arguments.
+/// Replaces values under keys that match the configured patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redactor {
     /// Lowercased key fragments. A key containing any of them is redacted.

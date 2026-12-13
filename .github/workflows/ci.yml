@@ -42,7 +42,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Check each library without workspace feature unification
+        run: |
+          for crate in acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit; do
+            cargo check -p "$crate" --all-targets
+          done
+          cargo check -p acton-llm --no-default-features
+          cargo check -p acton-sandbox --no-default-features
+          cargo check -p acton-ai --no-default-features
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -50,10 +59,10 @@ jobs:
           tool: cargo-nextest
 
       - name: Run tests (nextest)
-        run: cargo nextest run
+        run: cargo nextest run --workspace
 
       - name: Run doctests
-        run: cargo test --doc
+        run: cargo test --workspace --doc
 
   # Full cross-platform matrix: compile + test on every supported target.
   # Only runs on push to main (expensive).
@@ -104,4 +113,4 @@ jobs:
       - name: Run tests (nextest)
         # --no-fail-fast: a red lane should report every failure it has in
         # one run, not one per push.
-        run: cargo nextest run --no-fail-fast --target ${{ matrix.target }}
+        run: cargo nextest run --workspace --no-fail-fast --target ${{ matrix.target }}

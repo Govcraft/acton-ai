@@ -56,7 +56,7 @@ jobs:
           sudo apt-get install -y clang
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build -p acton-ai --release --target ${{ matrix.target }}
 
       - name: Determine version from tag
         id: version
@@ -131,7 +131,7 @@ jobs:
 
       - name: Generate checksums
         working-directory: release
-        run: sha256sum * > checksums-sha256.txt
+        run: sha256sum -- * > checksums-sha256.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -248,16 +248,17 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          # acton-ai depends on acton-ai-macros, so the macros crate must
-          # land first. Skip any crate whose version is already published
-          # so re-running a release tag stays idempotent.
-          for crate in acton-ai-macros acton-ai; do
-            version=$(cargo metadata --no-deps --format-version 1 \
-              | jq -r ".packages[] | select(.name == \"$crate\") | .version")
-            if curl -fsSL -A "acton-ai-ci (roland@govcraft.ai)" \
-              "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null 2>&1; then
-              echo "${crate}@${version} already on crates.io; skipping"
-            else
-              cargo publish -p "$crate"
-            fi
+          # Accounting uses the LLM wire types. The agent runtime depends on
+          # all five libraries and the macro crate. Retry only missing releases.
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          for crate in acton-ai-macros acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit acton-ai; do
+            version=$(jq -er --arg crate "$crate" '.packages[] | select(.name == $crate) | .version' <<<"$metadata")
+            status=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 \
+              -A "acton-ai-ci (roland@govcraft.ai)" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            case "$status" in
+              200) echo "${crate}@${version} already published" ;;
+              404) cargo publish -p "$crate" ;;
+              *) echo "crates.io returned $status for $crate" >&2; exit 1 ;;
+            esac
           done

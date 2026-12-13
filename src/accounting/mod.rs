@@ -61,7 +61,7 @@
 
 mod actor;
 pub mod budget;
-pub mod pricing;
+pub use acton_inference_accounting::pricing;
 
 pub(crate) use actor::BudgetEventListener;
 pub use actor::{CostAccountant, GetUsage, ModelUsage, ProviderUsage, UsageSnapshot};

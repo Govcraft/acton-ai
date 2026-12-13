@@ -1,258 +1,53 @@
-//! Walking a chain and reporting where it breaks.
-//!
-//! Pure: entries in, verdict out. The CLI reads the file and hands the parsed
-//! entries here, which is what lets the interesting cases — a tampered middle
-//! entry, a reordering, a truncation, a relabelled trail — be tested without
-//! touching a disk.
-//!
-//! The walk is one step, [`verify_next`], folded over the entries. Exposing
-//! the step is deliberate: a verifier that holds the head somewhere else — a
-//! control plane checking entries as they arrive, one at a time — applies
-//! exactly the rule the file walk applies, rather than a reimplementation
-//! that could drift.
+//! Verify Acton-AI entries using the shared chain rules.
 
-use crate::audit::entry::{AuditEntry, GENESIS_HASH};
+use crate::audit::entry::AuditEntry;
 use crate::types::TrailId;
-use serde::{Deserialize, Serialize};
-use std::fmt;
+pub use acton_audit::{ChainBreak, ChainBreakKind, ChainHead};
 
-/// Where a verified chain ends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChainHead {
-    /// The sequence number of the last entry, or 0 for an empty chain.
-    pub sequence: u64,
-    /// The hash of the last entry, or [`GENESIS_HASH`] for an empty chain.
-    pub hash: String,
-    /// How many entries the chain holds.
-    pub entries: u64,
-    /// The identity the chain is sealed under, once one has been seen.
-    ///
-    /// `None` for an empty chain and for a chain written entirely before
-    /// trails had an identity. Once an entry carries an identity, every
-    /// later entry must carry the same one, and the head reports it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trail_id: Option<TrailId>,
-}
-
-impl ChainHead {
-    /// The head of a chain with nothing in it yet.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            sequence: 0,
-            hash: GENESIS_HASH.to_string(),
-            entries: 0,
-            trail_id: None,
-        }
+impl acton_audit::ChainEntry for AuditEntry {
+    fn sequence(&self) -> u64 {
+        self.sequence
     }
-
-    /// Whether the chain holds no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries == 0
+    fn prev_hash(&self) -> &str {
+        &self.prev_hash
+    }
+    fn hash(&self) -> &str {
+        &self.hash
+    }
+    fn trail_id(&self) -> Option<&TrailId> {
+        self.trail_id.as_ref()
+    }
+    fn recompute_hash(&self) -> String {
+        AuditEntry::recompute_hash(self)
     }
 }
 
-/// What is wrong at the first broken link.
-///
-/// Marked `#[non_exhaustive]` so further integrity checks can be added without
-/// breaking downstream `match`es.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-#[non_exhaustive]
-pub enum ChainBreakKind {
-    /// The entry's contents do not hash to the hash it carries: it was edited.
-    HashMismatch {
-        /// What the contents actually hash to.
-        expected: String,
-        /// What the entry claims.
-        found: String,
-    },
-    /// The entry does not point at its predecessor: one was removed,
-    /// reordered, or spliced in.
-    PrevHashMismatch {
-        /// The predecessor's real hash.
-        expected: String,
-        /// What this entry points at.
-        found: String,
-    },
-    /// Sequence numbers are not consecutive: an entry was removed.
-    SequenceGap {
-        /// The sequence number this position should hold.
-        expected: u64,
-        /// What it holds.
-        found: u64,
-    },
-    /// The entry names a different trail than the chain it sits in, or no
-    /// trail at all where the chain already has one: an entry from another
-    /// trail was spliced in, or the trail was relabelled.
-    TrailMismatch {
-        /// The identity the chain is sealed under, rendered; `None` never
-        /// occurs today (a chain without an identity accepts anything) but
-        /// is kept so the two sides read alike.
-        expected: Option<String>,
-        /// The identity this entry carries, rendered; `None` for an entry
-        /// with no identity at all.
-        found: Option<String>,
-    },
-}
-
-impl fmt::Display for ChainBreakKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::HashMismatch { expected, found } => write!(
-                f,
-                "entry contents hash to {expected} but the entry carries {found} \
-                 — the entry was modified",
-            ),
-            Self::PrevHashMismatch { expected, found } => write!(
-                f,
-                "entry points at predecessor {found} but the preceding entry hashes to \
-                 {expected} — an entry was removed, reordered, or inserted",
-            ),
-            Self::SequenceGap { expected, found } => write!(
-                f,
-                "expected sequence {expected} but found {found} — an entry is missing",
-            ),
-            Self::TrailMismatch { expected, found } => write!(
-                f,
-                "the chain is sealed under trail {} but the entry carries {} \
-                 — an entry from another trail was spliced in, or the trail was relabelled",
-                expected.as_deref().unwrap_or("unidentified"),
-                found.as_deref().unwrap_or("unidentified"),
-            ),
-        }
-    }
-}
-
-/// The first broken link in a chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChainBreak {
-    /// The 1-based line the broken entry sits on in the file.
-    pub line: usize,
-    /// The sequence number the broken entry carries.
-    pub sequence: u64,
-    /// What is wrong.
-    pub kind: ChainBreakKind,
-}
-
-impl fmt::Display for ChainBreak {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "line {}, sequence {}: {}",
-            self.line, self.sequence, self.kind
-        )
-    }
-}
-
-/// Checks that `entry` is the next link after `head`, and returns the head it
-/// advances to.
-///
-/// Four things are checked, in the order that gives the most specific
-/// diagnosis first: that the sequence number is the next one, that the entry
-/// points at the entry before it, that the entry's contents still hash to the
-/// hash it carries, and that the entry belongs to the trail the chain is
-/// sealed under.
-///
-/// The identity rule: an entry without an identity is accepted only while
-/// the chain has not seen one — the prefix written before trails had
-/// identities. Once an identity has been seen, every later entry must carry
-/// exactly that identity. A chain can gain an identity once and never change
-/// or lose it.
-///
-/// `line` is the 1-based position of the entry in the file, reported on a
-/// break; a verifier without a file passes the sequence number.
+/// Verify one entry against an existing head.
 ///
 /// # Errors
 ///
-/// Returns the [`ChainBreak`] describing why `entry` does not follow `head`.
+/// Returns the first failed integrity check, annotated with the supplied line number.
 pub fn verify_next(
     head: &ChainHead,
     entry: &AuditEntry,
     line: usize,
 ) -> Result<ChainHead, ChainBreak> {
-    let broken = |kind| ChainBreak {
-        line,
-        sequence: entry.sequence,
-        kind,
-    };
-
-    let expected_sequence = head.sequence.saturating_add(1);
-    if entry.sequence != expected_sequence {
-        return Err(broken(ChainBreakKind::SequenceGap {
-            expected: expected_sequence,
-            found: entry.sequence,
-        }));
-    }
-
-    if entry.prev_hash != head.hash {
-        return Err(broken(ChainBreakKind::PrevHashMismatch {
-            expected: head.hash.clone(),
-            found: entry.prev_hash.clone(),
-        }));
-    }
-
-    let recomputed = entry.recompute_hash();
-    if recomputed != entry.hash {
-        return Err(broken(ChainBreakKind::HashMismatch {
-            expected: recomputed,
-            found: entry.hash.clone(),
-        }));
-    }
-
-    let trail_id = match (&head.trail_id, &entry.trail_id) {
-        // Legacy prefix: nothing identified yet, and this entry does not
-        // change that.
-        (None, None) => None,
-        // The first identified entry: the chain takes on its identity.
-        (None, Some(found)) => Some(found.clone()),
-        (Some(expected), Some(found)) if expected == found => Some(expected.clone()),
-        (Some(expected), found) => {
-            return Err(broken(ChainBreakKind::TrailMismatch {
-                expected: Some(expected.to_string()),
-                found: found.as_ref().map(ToString::to_string),
-            }));
-        }
-    };
-
-    Ok(ChainHead {
-        sequence: entry.sequence,
-        hash: entry.hash.clone(),
-        entries: head.entries.saturating_add(1),
-        trail_id,
-    })
+    acton_audit::verify_next(head, entry, line)
 }
 
-/// Walks a chain from the genesis hash and reports the first break.
-///
-/// A fold of [`verify_next`] over the entries, starting from
-/// [`ChainHead::empty`]; see there for what is checked.
+/// Verify a trail from genesis. Compare the result to a trusted head to detect truncation.
 ///
 /// # Errors
 ///
-/// Returns the first [`ChainBreak`] found. An intact chain returns its
-/// [`ChainHead`].
-///
-/// # Note on truncation
-///
-/// Removing entries from the *end* leaves a chain that is internally
-/// consistent — every remaining link still verifies. That is inherent to
-/// hash chaining: detecting it needs the head compared against a value kept
-/// somewhere the writer cannot reach. [`ChainHead`] is what to compare.
+/// Returns the first broken link.
 pub fn verify_chain(entries: &[AuditEntry]) -> Result<ChainHead, ChainBreak> {
-    entries
-        .iter()
-        .enumerate()
-        .try_fold(ChainHead::empty(), |head, (index, entry)| {
-            verify_next(&head, entry, index + 1)
-        })
+    acton_audit::verify_chain(entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::entry::{AuditDecision, AuditOutcome, InvocationRecord};
+    use crate::audit::entry::{AuditDecision, AuditOutcome, InvocationRecord, GENESIS_HASH};
     use crate::policy::Decider;
     use crate::types::{CorrelationId, TurnId};
     use serde_json::json;

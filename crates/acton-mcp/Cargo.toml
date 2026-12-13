@@ -1,0 +1,23 @@
+[package]
+name = "acton-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "MCP client connections over stdio and streamable HTTP with transport validation"
+repository = "https://github.com/Govcraft/acton-ai"
+readme = "README.md"
+
+[dependencies]
+rmcp = { version = "3.13.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["std"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["rt", "process", "sync"] }
+
+[features]
+default = ["tls"]
+tls = ["rmcp/reqwest"]
+tls-custom = ["dep:rustls", "rmcp/reqwest-tls-no-provider"]
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt", "macros"] }
