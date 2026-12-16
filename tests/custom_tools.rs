@@ -16,7 +16,7 @@ mod mock_llm;
 
 use acton_ai::prelude::*;
 use acton_ai::tools::ToolExecutionFuture;
-use mock_llm::{contains_ref, tool_named, MockServer, Round};
+use mock_llm::{tool_named, MockServer, Round};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -504,11 +504,13 @@ async fn a_tool_executor_object_registered_on_the_builder_runs() {
 }
 
 /// Adds two numbers.
+#[cfg(feature = "derive")]
 #[tool]
 async fn add(a: i64, b: i64) -> Result<Value, acton_ai::tools::ToolError> {
     Ok(json!({ "sum": a + b }))
 }
 
+#[cfg(feature = "derive")]
 #[tokio::test]
 async fn a_tool_macro_value_registered_on_the_builder_runs() {
     let server = MockServer::start(vec![
@@ -543,7 +545,7 @@ async fn a_tool_macro_value_registered_on_the_builder_runs() {
     let first = server.requests().remove(0);
     let offered = tool_named(&first, "add").expect("the macro tool must be offered to the model");
     assert!(
-        !contains_ref(&offered["function"]["parameters"]),
+        !mock_llm::contains_ref(&offered["function"]["parameters"]),
         "{offered:#}"
     );
 
