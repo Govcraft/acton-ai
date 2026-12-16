@@ -10,6 +10,11 @@ keywords = ["ai", "agents", "actors", "llm", "async"]
 categories = ["asynchronous", "concurrency"]
 include = [
     "src/**/*",
+    "examples/**/*.rs",
+    "examples/skills/*.md",
+    "examples/acton-ai.toml",
+    "tests/**/*.rs",
+    "tests/ui/*.stderr",
     "build.rs",
     "README.md",
     "LICENSE-MIT",
@@ -108,7 +113,7 @@ async-trait = "0.1.89"
 
 # Configuration
 toml = "0.8"
-libsql = "0.9"
+libsql = { version = "0.9", default-features = false, features = ["core"] }
 dirs = "6"
 chrono = "0.4.43"
 
@@ -117,7 +122,7 @@ glob = "0.3"
 walkdir = "2"
 fasteval = "0.2"
 regex = "1"
-url = "2"
+url = "2.5.9"
 
 agent-skills = "0.2.0"
 clap = { version = "4.6.0", features = ["derive", "env"] }

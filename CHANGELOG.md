@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - OpenAI-compatible requests support typed reasoning effort and schema-constrained
   responses. Callers constructing `SamplingParams` with a struct literal should
   supply the new fields or use `..Default::default()`.
+- Local persistence uses libSQL 0.9's core feature. Applications using remote
+  libSQL connections should enable the features they need in their own dependency.
+- The crate includes the examples and integration tests alongside the library.
+  The AUR release step validates the Linux checksum before signing its commit.
 
 ## 0.37.0 - 2026-08-30
 
