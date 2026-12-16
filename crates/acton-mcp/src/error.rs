@@ -17,6 +17,13 @@ pub struct McpError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum McpErrorKind {
+    /// Discovery failed on an Events connection.
+    EventDiscovery {
+        /// Configured name of the server.
+        server: String,
+        /// Safe failure category, without the peer's message or headers.
+        error: crate::EventError,
+    },
     /// The transport could not be established, or the MCP handshake failed.
     ConnectFailed {
         /// Configured name of the server.
@@ -145,7 +152,8 @@ impl McpError {
     #[must_use]
     pub fn server(&self) -> &str {
         match self.kind.as_ref() {
-            McpErrorKind::ConnectFailed { server, .. }
+            McpErrorKind::EventDiscovery { server, .. }
+            | McpErrorKind::ConnectFailed { server, .. }
             | McpErrorKind::ToolDiscoveryFailed { server, .. }
             | McpErrorKind::CallFailed { server, .. }
             | McpErrorKind::InvalidConfig { server, .. }
@@ -163,7 +171,9 @@ impl McpError {
     pub fn is_connection_fatal(&self) -> bool {
         matches!(
             self.kind.as_ref(),
-            McpErrorKind::ConnectFailed { .. } | McpErrorKind::NotConnected { .. }
+            McpErrorKind::EventDiscovery { .. }
+                | McpErrorKind::ConnectFailed { .. }
+                | McpErrorKind::NotConnected { .. }
         )
     }
 }
@@ -171,6 +181,9 @@ impl McpError {
 impl fmt::Display for McpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind.as_ref() {
+            McpErrorKind::EventDiscovery { server, error } => {
+                write!(f, "MCP server '{server}' event discovery failed: {error}")
+            }
             McpErrorKind::ConnectFailed { server, reason } => {
                 write!(f, "MCP server '{server}' failed to connect: {reason}")
             }

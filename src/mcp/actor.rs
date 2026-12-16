@@ -52,25 +52,84 @@ use serde_json::{Map, Value};
 use crate::mcp::connector::{detached, McpConnector, McpService};
 use crate::mcp::error::McpError;
 use crate::mcp::tools::{call_result_to_value, prefixed_tool_name, tool_definition};
+use crate::mcp::{EventError, EventPlan, EventUpdate, McpEvent, RunningEvents};
 use crate::messages::ToolDefinition;
 use crate::tools::ToolError;
 
 /// A live connection, wrapped so the actor state stays `Debug` without
 /// printing the whole rmcp service graph on every trace line.
 #[derive(Clone)]
-pub struct Connection(Arc<McpService>);
+pub struct Connection {
+    service: Arc<McpService>,
+    events: Option<Arc<RunningEvents>>,
+}
 
 impl Connection {
     /// Wraps an established session.
     #[must_use]
     pub fn new(service: McpService) -> Self {
-        Self(Arc::new(service))
+        Self {
+            service: Arc::new(service),
+            events: None,
+        }
     }
 
     /// The underlying session.
     #[must_use]
     pub fn service(&self) -> &McpService {
-        &self.0
+        &self.service
+    }
+
+    async fn subscribe(
+        mut self,
+        plan: EventPlan,
+        broker: ActorHandle,
+        owner: ActorHandle,
+    ) -> Result<Self, EventError> {
+        let events = plan
+            .start(self.service(), move |event| {
+                let broker = broker.clone();
+                let owner = owner.clone();
+                async move {
+                    let disconnected = matches!(
+                        event.update,
+                        EventUpdate::Error {
+                            error: EventError::Disconnected,
+                            ..
+                        }
+                    );
+                    broker.broadcast(event).await;
+                    // Wait until the broker has forwarded the update to subscriber
+                    // inboxes before committing its cursor or sending a webhook 2xx.
+                    let accepted = broker.ask(FlushBroadcasts).await.is_ok();
+                    if disconnected {
+                        owner.send(SystemSignal::Terminate).await;
+                    }
+                    accepted
+                }
+            })
+            .await?;
+        self.events = Some(Arc::new(events));
+        Ok(self)
+    }
+}
+
+/// Subscribe before the first connection so an initial replay reaches the host.
+#[acton_actor]
+pub(crate) struct McpEventListener;
+
+impl McpEventListener {
+    pub(crate) async fn spawn(
+        runtime: &mut ActorRuntime,
+        callback: Arc<dyn Fn(McpEvent) + Send + Sync>,
+    ) {
+        let mut builder = runtime.new_actor_with_name::<Self>("mcp_event_listener".to_string());
+        builder.mutate_on::<McpEvent>(move |_, ctx| {
+            callback(ctx.message().clone());
+            Reply::ready()
+        });
+        builder.handle().subscribe::<McpEvent>().await;
+        builder.start().await;
     }
 }
 
@@ -296,15 +355,14 @@ pub fn build_server_actor(
         // server is what makes rmcp reap the child process.
         actor.before_stop(|actor| {
             let server = actor.model.server_name.clone();
-            let token = actor
-                .model
-                .connection
-                .as_ref()
-                .map(|c| c.service().cancellation_token());
+            let connection = actor.model.connection.clone();
             async move {
-                if let Some(token) = token {
+                if let Some(connection) = connection {
+                    if let Some(events) = &connection.events {
+                        events.shutdown().await;
+                    }
                     tracing::debug!(server = %server, "cancelling MCP session");
-                    token.cancel();
+                    connection.service().cancellation_token().cancel();
                 }
             }
         });
@@ -320,6 +378,7 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let server = actor.model.server_name.clone();
         let connector = actor.model.connector.clone();
         let handle = actor.handle().clone();
+        let broker = actor.broker().clone();
 
         Reply::pending(async move {
             let Some(connector) = connector else {
@@ -335,14 +394,21 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
                 return;
             };
 
-            match connector.connect().await {
-                Ok(service) => {
+            let result = async {
+                let connection = Connection::new(connector.connect().await?);
+                let Some(plan) = connector.events().cloned() else {
+                    return Ok(connection);
+                };
+                detached(connection.subscribe(plan, broker, handle.clone()))
+                    .await
+                    .unwrap_or(Err(EventError::Disconnected))
+                    .map_err(|e| McpError::connect_failed(&server, e.to_string()))
+            }
+            .await;
+            match result {
+                Ok(connection) => {
                     tracing::info!(server = %server, "MCP session established");
-                    handle
-                        .send(ConnectionReady {
-                            connection: Connection::new(service),
-                        })
-                        .await;
+                    handle.send(ConnectionReady { connection }).await;
                 }
                 Err(err) => {
                     tracing::warn!(server = %server, error = %err, "MCP connection failed");
@@ -497,6 +563,20 @@ async fn discover(
             error: Some(McpError::not_connected(server).to_string()),
         };
     };
+
+    // An event-only peer need not implement tools/list.
+    if connection.events.is_some()
+        && (allowlist.is_some_and(Vec::is_empty)
+            || connection
+                .service()
+                .peer_info()
+                .is_some_and(|info| info.capabilities.tools.is_none()))
+    {
+        return DiscoveredTools {
+            tools: Vec::new(),
+            error: None,
+        };
+    }
 
     // `list_all_tools` runs the `next_cursor` pagination loop for us.
     let listing = detached(async move { connection.service().list_all_tools().await }).await;

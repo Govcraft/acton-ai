@@ -4,6 +4,12 @@
 mod config;
 mod connector;
 mod error;
+pub mod events;
+
+pub use events::{
+    EventDescriptor, EventError, EventMode, EventOccurrence, EventPlan, EventSubscription,
+    EventUpdate, McpEvent, RunningEvents, WebhookConfig,
+};
 
 pub use config::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 pub use connector::{

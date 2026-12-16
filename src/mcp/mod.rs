@@ -42,11 +42,28 @@
 //!     .await?;
 //! ```
 //!
+//! ## Event subscriptions
+//!
+//! [`EventSubscription`] enables SEP-3415 discovery for its server. Each
+//! configured subscription sends [`McpEvent`] to the broker. Register
+//! [`on_mcp_event`](crate::facade::ActonAIBuilder::on_mcp_event) to receive
+//! initial replay and later occurrences, gaps and errors. No payload enters a
+//! model prompt automatically.
+//!
+//! ```toml
+//! [mcp_servers.tracker.events.issues]
+//! name = "issue.opened"
+//! arguments = { project = "docs" }
+//! mode = "auto"
+//! cursor_file = "./issues.cursor"
+//! ```
+//!
 //! ## Shutdown
 //!
 //! [`ActonAI::shutdown`](crate::facade::ActonAI::shutdown) stops the
 //! supervising actor, which cascades to each server actor. Their `before_stop`
-//! cancels the rmcp session, closing the transport; rmcp then kills the stdio
+//! cancels streams and webhook registrations before closing the rmcp session.
+//! Closing the transport also stops the stdio
 //! child process. Dropping `ActonAI` **without** calling `shutdown()` leaves
 //! that to rmcp's own drop guard, which spawns the kill on the Tokio runtime —
 //! so it happens only if the runtime outlives the drop. Call `shutdown()`.
@@ -57,6 +74,10 @@ pub mod error;
 pub mod launch;
 pub mod tools;
 
+pub use acton_mcp::events::{
+    list_events, EventDescriptor, EventError, EventMode, EventOccurrence, EventPlan,
+    EventSubscription, EventUpdate, McpEvent, RunningEvents, WebhookConfig,
+};
 pub use actor::{
     build_server_actor, AwaitReady, CallMcpTool, Connect, ConnectionStatus, DiscoverTools,
     DiscoveredTool, DiscoveredTools, McpCallOutcome, McpServerState, ReadyStatus,

@@ -30,7 +30,7 @@ Five lines to an interactive chat with file access and command execution.
 - **Multi-provider support** — Anthropic Claude, OpenAI, Ollama, and any OpenAI-compatible API
 - **Streaming responses** — Token-by-token callbacks for real-time output
 - **Built-in tools** — File operations, bash, grep, glob, web fetch, and calculations
-- **MCP client** — Consume tools from external Model Context Protocol servers (stdio or streamable HTTP) under supervised, self-reconnecting connections
+- **MCP client** with supervised [tools and event subscriptions](#mcp-servers) over stdio or Streamable HTTP
 - **Project instructions** — Discover and hierarchically layer cross-vendor `AGENTS.md` files with auditable structured sources
 - **Tool execution loop** — Automatic tool calling and result handling until completion
 - **Derived tools** — `#[tool]` turns an `async fn` into a tool: name, description, and JSON Schema all come from the signature and doc comment
@@ -60,7 +60,7 @@ directly. Each has its own version and works without the Acton actor runtime.
 | --- | --- |
 | [acton-llm](https://docs.rs/acton-llm) | One model request, streaming, message and usage types, and circuit breaker transitions |
 | [acton-inference-accounting](https://docs.rs/acton-inference-accounting) | Token pricing, spend snapshots, budget decisions and threshold events |
-| [acton-mcp](https://docs.rs/acton-mcp) | MCP transport selection, credentials and client connections over stdio or streamable HTTP |
+| [acton-mcp](crates/acton-mcp) | MCP client connections, credentials and SEP-3415 events over stdio or Streamable HTTP |
 | [acton-sandbox](https://docs.rs/acton-sandbox) | Subprocess protocol, timeouts, Unix resource limits and optional Linux hardening |
 | [acton-audit](https://docs.rs/acton-audit) | Redaction, trail identity, exclusive writer claims and hash chain verification |
 
@@ -848,6 +848,80 @@ so nothing downstream has to notice.
 `ActonAI::shutdown()` stops those actors, which closes the sessions and kills
 any stdio child processes. Dropping the runtime without calling `shutdown()`
 leaves that cleanup to a best-effort drop guard — call `shutdown()`.
+
+### Receive MCP events
+
+Add a named subscription to a server that advertises the
+[SEP-3415 Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md).
+Use the exact event name and arguments from its `events/list` catalog.
+Event subscriptions opt that server into MCP 2026-07-28 discovery. Existing
+tool-only entries keep their original handshake.
+
+```toml
+[mcp_servers.tracker]
+url = "https://tracker.example.org/mcp"
+auth_token_env = "TRACKER_TOKEN"
+enabled_tools = []  # receive events only
+
+[mcp_servers.tracker.events.issues]
+name = "issue.opened"
+arguments = { project = "docs" }
+mode = "auto"
+cursor_file = "./issues.cursor"
+```
+
+Register the callback **before launch** to receive the first batch. The
+builder can also configure the same subscription directly.
+
+```rust,ignore
+use acton_ai::prelude::*;
+
+let mut issues = EventSubscription::new("issue.opened");
+issues.arguments.insert("project".into(), "docs".into());
+issues.cursor_file = Some("./issues.cursor".into());
+let ai = ActonAI::builder()
+    .app_name("tracker")
+    .ollama("qwen2.5:7b")
+    .with_mcp_server("tracker", McpServerConfig::http("https://tracker.example.org/mcp")
+        .with_auth_token_env("TRACKER_TOKEN")
+        .with_enabled_tools(Vec::<String>::new())
+        .with_event("issues", issues))
+    .on_mcp_event(|event| match event.update {
+        EventUpdate::Occurrence(issue) => println!("New issue event {}", issue.event_id),
+        EventUpdate::Gap => eprintln!("Reconcile issues against the tracker"),
+        EventUpdate::Error { error, .. } => eprintln!("Tracker error {error}"),
+        _ => {}
+    })
+    .launch()
+    .await?;
+// Run the application, then release the subscriptions and connections.
+ai.shutdown().await?;
+```
+
+Actors can also subscribe to `McpEvent` through the broker. Delivery advances
+the cursor when the broker finishes forwarding to subscriber inboxes.
+The broker does not retain earlier broadcasts for subscribers that join
+later. Keep callbacks short. Treat payloads as untrusted data and decide explicitly
+which fields to use in prompts or actions. Acton-AI never invokes a tool
+or sends a prompt just because an event arrived.
+
+Use `auto` to prefer push and fall back to polling, or require `push` or
+`poll`. For a signed webhook, use `mode = "webhook"` and add the following
+table. Forward HTTPS POSTs to the indicated private port without changing
+the path, headers or raw body.
+
+```toml
+[mcp_servers.tracker.events.issues.webhook]
+url = "https://hooks.example.org/issues"
+listen = "127.0.0.1:9081"
+ttl_ms = 3600000
+```
+
+Cursor files are optional. Use a separate file for each subscription you
+want to resume across process restarts. Give each webhook its own callback
+route and loopback port. See the
+[client guide](crates/acton-mcp/README.md#event-subscriptions) for replay,
+authentication and delivery guarantees.
 
 ## Structured Output
 

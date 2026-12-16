@@ -1571,6 +1571,7 @@ pub struct ActonAIBuilder {
     /// and by `[mcp_servers.*]` in TOML. Each becomes one supervised
     /// connection actor at launch.
     mcp_servers: HashMap<String, crate::config::McpServerConfig>,
+    mcp_event_callback: Option<Arc<dyn Fn(crate::mcp::McpEvent) + Send + Sync>>,
     /// Whether to spawn the cost accountant at launch.
     ///
     /// `None` means "not decided here", which lets `[defaults]
@@ -2514,6 +2515,21 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Receive SEP-3415 events, replay gaps, and errors from all configured
+    /// MCP subscriptions, including updates received during launch.
+    ///
+    /// The listener runs on an actor. Keep callbacks short and nonblocking.
+    /// Treat occurrence data as untrusted input. Nothing is added to a prompt
+    /// or executed automatically. Each call replaces the previous callback.
+    #[must_use]
+    pub fn on_mcp_event<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(crate::mcp::McpEvent) + Send + Sync + 'static,
+    {
+        self.mcp_event_callback = Some(Arc::new(callback));
+        self
+    }
+
     /// Applies sandbox configuration from file to this builder.
     ///
     /// Only applies if no programmatic sandbox mode is already configured.
@@ -3000,7 +3016,23 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
-    pub async fn launch(mut self) -> Result<ActonAI, ActonAIError> {
+    pub async fn launch(self) -> Result<ActonAI, ActonAIError> {
+        let mut starting = None;
+        let result = self.launch_inner(&mut starting).await;
+        // A later failure (for example a tool name collision) must also
+        // unsubscribe already running webhooks and stop stdio children.
+        if result.is_err() {
+            if let Some(mut runtime) = starting {
+                let _ = runtime.shutdown_all().await;
+            }
+        }
+        result
+    }
+
+    async fn launch_inner(
+        mut self,
+        starting: &mut Option<ActorRuntime>,
+    ) -> Result<ActonAI, ActonAIError> {
         // Validate we have at least one provider
         if self.providers.is_empty() {
             return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
@@ -3081,6 +3113,7 @@ impl ActonAIBuilder {
 
         // Launch the actor runtime
         let mut runtime = ActonApp::launch_async().await;
+        *starting = Some(runtime.clone());
 
         // Install journald logging if no other subscriber has claimed the
         // global slot yet. Non-Linux hosts and environments without a
@@ -3195,6 +3228,9 @@ impl ActonAIBuilder {
         let mcp = if mcp_specs.is_empty() {
             None
         } else {
+            if let Some(callback) = self.mcp_event_callback.take() {
+                crate::mcp::actor::McpEventListener::spawn(&mut runtime, callback).await;
+            }
             let tools = crate::mcp::launch::launch_mcp_servers(&mut runtime, &mcp_specs)
                 .await
                 .map_err(ActonAIError::from)?;

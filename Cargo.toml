@@ -22,6 +22,9 @@ members = [".", "macros", "crates/*"]
 default-members = [".", "macros", "crates/*"]
 resolver = "2"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [features]
 default = ["sandbox-hardening", "derive", "otel", "ipc", "tls-ring"]
 # Enables Linux-specific OS hardening (landlock + seccomp) for the process
@@ -135,7 +138,7 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = ["
 blake3 = "1.8.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "blocking"] }
 sync_wrapper = "1.0.2"
-acton-mcp = { version = "0.1.0", path = "crates/acton-mcp", default-features = false }
+acton-mcp = { version = "0.1.1", path = "crates/acton-mcp", default-features = false }
 acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features = false }
 acton-inference-accounting = { version = "0.1.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }

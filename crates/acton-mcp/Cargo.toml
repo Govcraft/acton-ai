@@ -1,18 +1,32 @@
 [package]
 name = "acton-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-description = "MCP client connections over stdio and streamable HTTP with transport validation"
+description = "MCP client connections and SEP-3415 event subscriptions over stdio and Streamable HTTP"
 repository = "https://github.com/Govcraft/acton-ai"
 readme = "README.md"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
-rmcp = { version = "3.13.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23.1"
+futures = "0.3.34"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false }
+rmcp = { version = "3.15.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.54.2", features = ["rt", "process", "sync"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["rt", "process", "sync", "time", "macros", "net"] }
+zeroize = "1.9.2"
 
 [features]
 default = ["tls"]
@@ -21,3 +35,4 @@ tls-custom = ["dep:rustls", "rmcp/reqwest-tls-no-provider"]
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["rt", "macros"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

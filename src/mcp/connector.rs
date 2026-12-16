@@ -27,6 +27,12 @@ impl ConfigConnector {
         Self(acton_mcp::ConfigConnector::new(server_name, config).with_client(client_info()))
     }
 
+    /// Negotiate [`crate::mcp::list_events`] before configuring subscriptions.
+    #[must_use]
+    pub fn with_event_discovery(self) -> Self {
+        Self(self.0.with_event_discovery())
+    }
+
     /// Share the connector across supervisor restarts.
     #[must_use]
     pub fn shared(self) -> Arc<dyn McpConnector> {
@@ -35,6 +41,10 @@ impl ConfigConnector {
 }
 
 impl McpConnector for ConfigConnector {
+    fn events(&self) -> Option<&acton_mcp::EventPlan> {
+        self.0.events()
+    }
+
     fn server_name(&self) -> &str {
         self.0.server_name()
     }

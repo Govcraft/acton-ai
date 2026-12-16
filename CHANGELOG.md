@@ -3,10 +3,16 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.38.0 (unreleased)
+## 0.38.0 - 2026-12-16
 
 ### Added
 
+- Subscribe to [MCP events](README.md#receive-mcp-events) by polling, push
+  stream or signed webhook. Register `ActonAIBuilder::on_mcp_event` before
+  launch to receive the first batch, replay gaps and errors. Tool-only
+  connections keep their existing handshake.
+- The standalone `acton-mcp` 0.1.1 client discovers event types, resumes
+  from accepted cursors and verifies signed callbacks behind an HTTPS proxy.
 - Five independently versioned libraries now supply the runtime's provider clients
   (`acton-llm`), pricing and budget checks (`acton-inference-accounting`), MCP
   connections (`acton-mcp`), subprocess isolation (`acton-sandbox`) and

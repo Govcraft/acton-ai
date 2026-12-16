@@ -8,14 +8,17 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::events::{EventError, EventHttp, EventPlan, EventTransport, EXTENSION};
+use rmcp::model::ProtocolVersion;
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
-use rmcp::service::RunningService;
+use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::Transport;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{RoleClient, ServiceExt};
+use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
 
 use crate::config::McpServerConfig;
-use crate::error::McpError;
+use crate::error::{McpError, McpErrorKind};
 
 /// A live MCP client session.
 pub type McpService = RunningService<RoleClient, ClientConfig>;
@@ -37,6 +40,11 @@ pub trait McpConnector: fmt::Debug + Send + Sync + 'static {
 
     /// Opens a fresh connection.
     fn connect(&self) -> ConnectFuture;
+
+    /// Subscriptions whose checkpoint state survives reconnections.
+    fn events(&self) -> Option<&EventPlan> {
+        None
+    }
 }
 
 /// Runs `fut` on its own task and yields its output through a oneshot channel.
@@ -179,16 +187,24 @@ pub struct ConfigConnector {
     server_name: String,
     config: McpServerConfig,
     client: ClientConfig,
+    discover_events: bool,
+    events: Result<Option<EventPlan>, McpError>,
 }
 
 impl ConfigConnector {
     /// Creates a connector for a configured server.
     #[must_use]
     pub fn new(server_name: impl Into<String>, config: McpServerConfig) -> Self {
+        let server_name = server_name.into();
+        let events = (!config.events.is_empty())
+            .then(|| EventPlan::new(&server_name, &config))
+            .transpose();
         Self {
-            server_name: server_name.into(),
+            server_name,
             config,
             client: client_info(),
+            discover_events: false,
+            events,
         }
     }
 
@@ -196,6 +212,18 @@ impl ConfigConnector {
     #[must_use]
     pub fn with_client(mut self, client: ClientConfig) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Negotiate Events even without a preconfigured subscription. Call
+    /// [`crate::events::list_events`] on the connected peer to discover names
+    /// and schemas before building an [`EventPlan`].
+    #[must_use]
+    pub fn with_event_discovery(mut self) -> Self {
+        self.discover_events = true;
+        if let Err(error) = crate::events::validate_endpoint(&self.server_name, &self.config) {
+            self.events = Err(error);
+        }
         self
     }
 
@@ -207,6 +235,10 @@ impl ConfigConnector {
 }
 
 impl McpConnector for ConfigConnector {
+    fn events(&self) -> Option<&EventPlan> {
+        self.events.as_ref().ok()?.as_ref()
+    }
+
     fn server_name(&self) -> &str {
         &self.server_name
     }
@@ -214,14 +246,20 @@ impl McpConnector for ConfigConnector {
     fn connect(&self) -> ConnectFuture {
         let server = self.server_name.clone();
         let client = self.client.clone();
+        let events = self
+            .events
+            .as_ref()
+            .map(|plan| self.discover_events || plan.is_some())
+            .map_err(Clone::clone);
         // Planned per attempt, not once at launch, so a reconnect picks up a
         // token that was rotated in the environment since the last one.
         let plan = plan_transport(&server, &self.config, |var| std::env::var(var).ok());
 
         Box::pin(async move {
             let plan = plan?;
+            let events = events?;
             let owned_server = server.clone();
-            let attempt = async move { open(&owned_server, plan, client).await };
+            let attempt = async move { open(&owned_server, plan, client, events).await };
             detached(attempt)
                 .await
                 .unwrap_or_else(|| Err(McpError::connect_failed(&server, "connect task cancelled")))
@@ -243,11 +281,54 @@ fn prepare_tls(server: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+async fn serve_events(
+    server: &str,
+    mut client: ClientConfig,
+    transport: impl Transport<RoleClient> + 'static,
+) -> Result<McpService, McpError> {
+    client
+        .capabilities
+        .extensions
+        .get_or_insert_with(Default::default)
+        .entry(EXTENSION.to_owned())
+        .or_default();
+    let mode = ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    };
+    let failure = |error| {
+        McpError::new(McpErrorKind::EventDiscovery {
+            server: server.to_owned(),
+            error,
+        })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        client.serve_with_lifecycle(EventTransport::new(transport), mode),
+    )
+    .await
+    .map_err(|_| failure(EventError::Timeout))?
+    .map_err(|error| {
+        failure(match error {
+            e if e.is_authorization_required() || e.auth_challenge().is_some() => {
+                EventError::Forbidden
+            }
+            ClientInitializeError::JsonRpcError(e) => EventError::from_rpc(e),
+            ClientInitializeError::TransportError { error, .. } => {
+                EventError::from_transport(&error)
+            }
+            ClientInitializeError::ConnectionClosed(_) => EventError::Disconnected,
+            ClientInitializeError::NoCompatibleProtocolVersion { .. } => EventError::Unavailable,
+            _ => EventError::InvalidResponse,
+        })
+    })
+}
+
 /// Builds the transport described by `plan` and completes the MCP handshake.
 async fn open(
     server: &str,
     plan: TransportPlan,
     client: ClientConfig,
+    events: bool,
 ) -> Result<McpService, McpError> {
     match plan {
         TransportPlan::Stdio {
@@ -265,6 +346,14 @@ async fn open(
                 cmd.current_dir(dir);
             }
 
+            if events {
+                cmd.kill_on_drop(true);
+                let (transport, _) = TokioChildProcess::builder(cmd)
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|_| McpError::connect_failed(server, "failed to start MCP server"))?;
+                return serve_events(server, client, transport).await;
+            }
             let transport = TokioChildProcess::new(cmd).map_err(|e| {
                 McpError::connect_failed(server, format!("failed to spawn '{command}': {e}"))
             })?;
@@ -279,6 +368,20 @@ async fn open(
             prepare_tls(server)?;
             let mut http_config = StreamableHttpClientTransportConfig::with_uri(url.clone());
             http_config.auth_header = token;
+            if events {
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .map_err(|_| {
+                        McpError::connect_failed(server, "could not create HTTP client")
+                    })?;
+                let transport = StreamableHttpClientTransport::with_client(
+                    EventHttp(http),
+                    http_config.reinit_on_expired_session(false),
+                );
+                return serve_events(server, client, transport).await;
+            }
             let transport = StreamableHttpClientTransport::from_config(http_config);
 
             client

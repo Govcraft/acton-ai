@@ -1,5 +1,10 @@
+use crate::events::EventSubscription;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    time::Duration,
+};
 
 /// Configuration for a single external MCP server.
 ///
@@ -76,6 +81,11 @@ pub struct McpServerConfig {
     /// `None` exposes every discovered tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_tools: Option<Vec<String>>,
+
+    /// Opt-in SEP-3415 subscriptions, keyed by a local name. Empty keeps
+    /// the original MCP initialization and tool-only behavior.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, EventSubscription>,
 }
 
 /// Default per-call timeout applied when a server sets no `tool_timeout_secs`.
@@ -147,6 +157,13 @@ impl McpServerConfig {
         S: Into<String>,
     {
         self.enabled_tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Subscribe to one upstream event under a stable, local name.
+    #[must_use]
+    pub fn with_event(mut self, alias: impl Into<String>, event: EventSubscription) -> Self {
+        self.events.insert(alias.into(), event);
         self
     }
 

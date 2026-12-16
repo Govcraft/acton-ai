@@ -156,7 +156,10 @@ pub mod prelude {
         AgentInstructions, InstructionLayer, InstructionScope, InstructionsError,
     };
     pub use crate::introspection::{AdmissionGate, AdmissionState, IntrospectionConfig};
-    pub use crate::mcp::{McpError, McpErrorKind, McpTools};
+    pub use crate::mcp::{
+        EventError, EventMode, EventOccurrence, EventSubscription, EventUpdate, McpError,
+        McpErrorKind, McpEvent, McpTools, WebhookConfig,
+    };
     pub use crate::policy::{
         ApprovalDecision, ApprovalFuture, ApprovalHookFn, Decider, DenialReason,
         ToolClassification, ToolInvocation, ToolPolicy, TurnCounts,

@@ -5,7 +5,7 @@
 //! sessions. Servers are brought up concurrently; any failure names the
 //! server that caused it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +66,7 @@ impl McpServerSpec {
     /// transports.
     pub fn from_config(name: &str, config: &McpServerConfig) -> Result<Self, McpError> {
         validate_transport_shape(name, config)?;
+        acton_mcp::EventPlan::new(name, config)?;
         Ok(Self {
             name: name.to_string(),
             enabled_tools: config.enabled_tools.clone(),
@@ -117,10 +118,40 @@ pub fn specs_from_config(
     let mut names: Vec<&String> = servers.keys().collect();
     names.sort();
 
-    names
-        .into_iter()
-        .map(|name| McpServerSpec::from_config(name, &servers[name]))
-        .collect()
+    // A plan protects subscriptions on one peer. Servers in this process
+    // also share a filesystem and one set of callback routes.
+    let mut files = HashSet::new();
+    let mut listeners = HashSet::new();
+    let mut callbacks = HashSet::new();
+    let mut specs = Vec::with_capacity(names.len());
+    for name in names {
+        let config = &servers[name];
+        specs.push(McpServerSpec::from_config(name, config)?);
+        for sub in config.events.values() {
+            if let Some(file) = &sub.cursor_file {
+                let path = std::path::absolute(file).map_err(|_| {
+                    McpError::invalid_config(name, "could not resolve event cursor file")
+                })?;
+                if !files.insert(path) {
+                    return Err(McpError::invalid_config(
+                        name,
+                        "use a separate cursor file per event subscription",
+                    ));
+                }
+            }
+            if let Some(hook) = &sub.webhook {
+                let route = reqwest::Url::parse(&hook.url)
+                    .map_err(|_| McpError::invalid_config(name, "invalid webhook callback URL"))?;
+                if !listeners.insert(hook.listen) || !callbacks.insert(route) {
+                    return Err(McpError::invalid_config(
+                        name,
+                        "webhooks require distinct listeners and callback URLs",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(specs)
 }
 
 /// Starts the actor that supervises every MCP server connection.
@@ -236,10 +267,24 @@ pub async fn launch_mcp_servers(
     }
 
     let supervisor = spawn_mcp_supervisor(runtime).await?;
+    let result = register_servers(runtime, &supervisor, specs, &mut tools).await;
+    if let Err(error) = result {
+        // A sibling can already be receiving events when a later server fails.
+        let _ = supervisor.stop().await;
+        return Err(error);
+    }
+    Ok(tools)
+}
 
+async fn register_servers(
+    runtime: &ActorRuntime,
+    supervisor: &ActorHandle,
+    specs: &[McpServerSpec],
+    tools: &mut McpTools,
+) -> Result<(), McpError> {
     let mut children = Vec::with_capacity(specs.len());
     for spec in specs {
-        let child = spawn_mcp_server(runtime, &supervisor, spec).await?;
+        let child = spawn_mcp_server(runtime, supervisor, spec).await?;
         children.push(child);
     }
 
@@ -277,7 +322,7 @@ pub async fn launch_mcp_servers(
         }
     }
 
-    Ok(tools)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,6 +339,51 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].name, "alpha");
         assert_eq!(specs[1].name, "zebra");
+    }
+
+    #[test]
+    fn subscriptions_on_different_servers_cannot_share_a_checkpoint_or_webhook() {
+        let first: McpServerConfig = toml::from_str(
+            r#"
+            command = "server"
+            [events.issues]
+            name = "issue.opened"
+            mode = "webhook"
+            cursor_file = "./issues.json"
+            arguments = { project = "docs" }
+            [events.issues.webhook]
+            url = "https://hooks.example.org/issues"
+            listen = "127.0.0.1:9081"
+            ttl_ms = 3600000
+        "#,
+        )
+        .unwrap();
+        let encoded = toml::to_string(&first).unwrap();
+        assert_eq!(toml::from_str::<McpServerConfig>(&encoded).unwrap(), first);
+        let mut second = first.clone();
+        let sub = second.events.get_mut("issues").unwrap();
+        sub.cursor_file = Some("issues.json".into());
+        let hook = sub.webhook.as_mut().unwrap();
+        hook.listen.set_port(9082);
+        let check = |candidate: &McpServerConfig| {
+            specs_from_config(&HashMap::from([
+                ("a".to_owned(), first.clone()),
+                ("b".to_owned(), candidate.clone()),
+            ]))
+        };
+        assert!(check(&second).unwrap_err().to_string().contains("cursor"));
+        second.events.get_mut("issues").unwrap().cursor_file = None;
+        assert!(check(&second).unwrap_err().to_string().contains("webhook"));
+        second
+            .events
+            .get_mut("issues")
+            .unwrap()
+            .webhook
+            .as_mut()
+            .unwrap()
+            .url
+            .push_str("-other");
+        assert_eq!(check(&second).unwrap().len(), 2);
     }
 
     #[test]
