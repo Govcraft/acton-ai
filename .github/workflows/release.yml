@@ -32,7 +32,7 @@ jobs:
             archive_ext: tar.gz
             binary_ext: ""
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             archive_ext: tar.gz
             binary_ext: ""
           - target: x86_64-pc-windows-msvc
