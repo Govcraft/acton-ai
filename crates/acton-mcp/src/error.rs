@@ -17,13 +17,6 @@ pub struct McpError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum McpErrorKind {
-    /// Discovery failed on an Events connection.
-    EventDiscovery {
-        /// Configured name of the server.
-        server: String,
-        /// Safe failure category, without the peer's message or headers.
-        error: crate::EventError,
-    },
     /// The transport could not be established, or the MCP handshake failed.
     ConnectFailed {
         /// Configured name of the server.
@@ -71,6 +64,13 @@ pub enum McpErrorKind {
     NotConnected {
         /// Configured name of the server.
         server: String,
+    },
+    /// Discovery failed on an Events connection.
+    EventDiscovery {
+        /// Configured name of the server.
+        server: String,
+        /// Safe failure category, without the peer's message or headers.
+        error: crate::EventError,
     },
 }
 
