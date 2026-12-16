@@ -79,7 +79,7 @@ jobs:
           for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
             if [ -f "$f" ]; then cp "$f" "staging/${ARCHIVE_NAME}/"; fi
           done
-          cd staging
+          \cd staging
           tar czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
 
       - name: Package binary (zip)
@@ -158,8 +158,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          curl -sL "https://github.com/Govcraft/acton-ai/releases/download/v${VERSION}/checksums-sha256.txt" -o checksums.txt
-          SHA_X86=$(grep x86_64-unknown-linux-gnu checksums.txt | awk '{print $1}')
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/Govcraft/acton-ai/releases/download/v${VERSION}/checksums-sha256.txt" -o checksums.txt
+          SHA_X86=$(awk -v name="acton-ai-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" '$2 == name {print $1}' checksums.txt)
+          [[ "$SHA_X86" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid Linux release checksum" >&2; exit 1; }
           echo "SHA256_X86_64=${SHA_X86}" >> "$GITHUB_ENV"
 
       - name: Configure SSH for AUR
@@ -181,7 +183,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           git clone ssh://aur@aur.archlinux.org/acton-ai-bin.git aur-pkg
-          cd aur-pkg
+          \cd aur-pkg
 
           T=$(printf '\t')
 
@@ -190,7 +192,7 @@ jobs:
           pkgname=acton-ai-bin
           pkgver=${VERSION}
           pkgrel=1
-          pkgdesc="An agentic AI framework built on the actor model — scriptable CLI with persistent sessions"
+          pkgdesc="Actor-based AI framework with a scriptable CLI and persistent sessions"
           arch=('x86_64')
           url="https://github.com/Govcraft/acton-ai"
           license=('MIT')
@@ -207,7 +209,7 @@ jobs:
 
           cat > .SRCINFO <<SRCINFO_EOF
           pkgbase = acton-ai-bin
-          ${T}pkgdesc = An agentic AI framework built on the actor model — scriptable CLI with persistent sessions
+          ${T}pkgdesc = Actor-based AI framework with a scriptable CLI and persistent sessions
           ${T}pkgver = ${VERSION}
           ${T}pkgrel = 1
           ${T}url = https://github.com/Govcraft/acton-ai
@@ -224,7 +226,8 @@ jobs:
           git config user.name "Roland Rodriguez"
           git config user.email "roland@govcraft.ai"
           git add PKGBUILD .SRCINFO
-          git commit -m "Update to ${VERSION}"
+          git -c gpg.format=ssh -c user.signingkey="$HOME/.ssh/aur" \
+            commit -S -m "chore(aur): update acton-ai-bin to ${VERSION}"
           git push origin master
 
   publish:
