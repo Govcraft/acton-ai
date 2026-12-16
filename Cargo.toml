@@ -148,6 +148,7 @@ acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features
 acton-inference-accounting = { version = "0.1.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }
 acton-llm = { version = "0.1.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
+tokio = { version = "1.54.2", features = ["signal"] }
 
 [dev-dependencies]
 anyhow = "1.0.100"

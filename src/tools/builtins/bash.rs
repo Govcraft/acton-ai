@@ -360,7 +360,6 @@ impl ToolActor for BashToolActor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     // The spawning tests need a real POSIX bash on PATH, which Windows
     // does not guarantee (System32 carries a WSL stub named bash.exe).
@@ -413,7 +412,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_with_cwd() {
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
 
         let tool = BashTool::new();
         let result = tool

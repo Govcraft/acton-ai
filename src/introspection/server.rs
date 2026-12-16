@@ -19,6 +19,7 @@ pub const SOCKET_MODE: u32 = 0o600;
 
 /// Permissions on the containing directory: owner only, so the socket cannot
 /// be reached by traversing in from outside.
+#[cfg(unix)]
 const SOCKET_DIR_MODE: u32 = 0o700;
 
 /// Resolves the socket path for a process, given its configuration.

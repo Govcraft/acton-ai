@@ -10,9 +10,11 @@
 
 use acton_ai::prelude::*;
 use acton_ai::tools::builtins;
+#[cfg(unix)]
 use acton_ai::tools::sandbox::{HardeningMode, ProcessSandboxConfig, SandboxedExecution};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// A workspace and the places just outside it.
