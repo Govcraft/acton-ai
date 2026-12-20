@@ -3,6 +3,49 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.39.0 - 2026-12-20
+
+### Added
+
+- `acton-llm` 0.2.0 separates provider reasoning from answer text in
+  `LLMClientResponse::reasoning` and `LLMStreamEvent::Reasoning`.
+  `Usage::reasoning_tokens` reports the part of output used for reasoning
+  when the provider supplies it. `acton-inference-accounting` 0.2.0
+  counts those tokens once. CLI answers and conversation history still
+  contain only the answer. [#22](https://github.com/Govcraft/acton-ai/issues/22)
+- Set `reasoning_effort` under `[providers.<name>]` for each role. Omitting
+  it preserves the model default. Setting `"none"` sends an explicit
+  request to disable reasoning. [#26](https://github.com/Govcraft/acton-ai/issues/26)
+
+### Fixed
+
+- An OpenAI-compatible stream with repeated finish markers now delivers
+  each tool call once and still captures trailing usage.
+  [#20](https://github.com/Govcraft/acton-ai/issues/20)
+- Configured `top_k` reaches Ollama and OpenAI-compatible endpoints for
+  both streaming and complete responses. The OpenAI provider omits it.
+  [#21](https://github.com/Govcraft/acton-ai/issues/21)
+- `run-job` honors each job's `tools` list. Omit it for the existing
+  defaults, use `[]` to disable tools or `["*"]` for all built-ins.
+  Unknown names fail before the first model request.
+  [#23](https://github.com/Govcraft/acton-ai/issues/23)
+- Static allow and deny rules hide unavailable tools from the model.
+  Execution still checks policy, including per-turn caps and approval
+  hooks. [#24](https://github.com/Govcraft/acton-ai/issues/24)
+- Ollama and OpenAI-compatible providers default to unlimited local
+  requests. Set `requests_per_minute = 0` to disable an explicit client
+  limit. The runtime still respects provider backoff.
+  [#25](https://github.com/Govcraft/acton-ai/issues/25)
+
+### Upgrading
+
+- The runtime now uses Acton Reactive 10.0.0. Each runtime shares one
+  stream collector across prompts, keeps concurrent responses separate
+  and cancels outstanding provider I/O at shutdown.
+- Update exhaustive Rust matches and literals for `LLMStreamEvent`,
+  `LLMClientResponse`, `Usage` and `NamedProviderConfig`. See the
+  [0.39 migration guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39/).
+
 ## 0.38.0 - 2026-12-16
 
 ### Added

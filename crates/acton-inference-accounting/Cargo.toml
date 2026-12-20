@@ -1,6 +1,6 @@
 [package]
 name = "acton-inference-accounting"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -9,5 +9,5 @@ repository = "https://github.com/Govcraft/acton-ai"
 readme = "README.md"
 
 [dependencies]
-acton-llm = { version = "0.1.0", path = "../acton-llm", default-features = false }
+acton-llm = { version = "0.2.0", path = "../acton-llm", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
