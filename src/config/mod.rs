@@ -13,6 +13,8 @@
 //! # Example Configuration
 //!
 //! ```toml
+//! default_provider = "ollama"
+//!
 //! # Define multiple providers by name
 //! [providers.claude]
 //! type = "anthropic"
@@ -34,9 +36,6 @@
 //! type = "openai"
 //! model = "gpt-4o-mini"
 //! api_key_env = "OPENAI_API_KEY"
-//!
-//! # Which provider to use when none specified
-//! default_provider = "ollama"
 //!
 //! # Sandbox configuration (optional). Tool calls that write run in a
 //! # re-exec'd child of this binary, hardened with landlock and seccomp

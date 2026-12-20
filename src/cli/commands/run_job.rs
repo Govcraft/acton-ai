@@ -3,6 +3,7 @@
 //! Jobs are defined in the config file and support autonomous tool use
 //! until the agent decides the work is complete.
 
+use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
@@ -27,6 +28,10 @@ pub struct RunJobArgs {
     /// Template parameters as KEY=VALUE pairs.
     #[arg(long = "param", value_parser = parse_param)]
     pub params: Vec<(String, String)>,
+
+    /// Sampling settings that override this job and its provider.
+    #[command(flatten)]
+    pub sampling: SamplingArgs,
 
     /// JSON object of extra model request fields. Each top-level key
     /// overrides the corresponding job or provider default for this run.
@@ -142,7 +147,7 @@ pub async fn execute(
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Step 1: Load config to find the job definition
-    let (loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
+    let (mut loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
 
     // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
@@ -152,6 +157,9 @@ pub async fn execute(
         .and_then(|jobs| jobs.get(&args.name))
         .ok_or_else(|| CliError::job_not_found(&args.name, available))?
         .clone();
+    let sampling = job
+        .sampling()
+        .merge_with(&args.sampling.params(args.extra_body.as_ref()));
 
     // Config parsing guarantees exactly one source. Read a file only once,
     // keeping the prompt sent to the model and saved in a new session identical.
@@ -199,6 +207,11 @@ pub async fn execute(
     // Step 5: Determine the effective provider override
     // Job-level provider takes precedence, then CLI-level override
     let effective_provider = job.provider.as_deref().or(provider_override);
+    apply_completion_limit(
+        &mut loaded_config,
+        effective_provider,
+        args.sampling.max_tokens.or(job.max_tokens),
+    );
 
     // Step 6: Bootstrap runtime
     let tools = job.tools.as_deref().map(expand_tools);
@@ -213,12 +226,8 @@ pub async fn execute(
 
     // Step 7: Build and execute the prompt
     let mut prompt = rt.ai.prompt(&message).system(&system_prompt);
-    let fields = match &args.extra_body {
-        Some(overrides) => job.extra_body.merge_with(overrides),
-        None => job.extra_body,
-    };
-    if !fields.is_empty() {
-        prompt = prompt.extra_body(fields);
+    if !sampling.is_empty() {
+        prompt = prompt.sampling(sampling);
     }
     if let Some(names) = tools {
         prompt = prompt.only_tools(&names);
@@ -389,6 +398,15 @@ mod tests {
                 message_template: None,
                 output_schema: None,
                 provider: None,
+                max_tokens: None,
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                frequency_penalty: None,
+                presence_penalty: None,
+                seed: None,
+                stop_sequences: None,
+                reasoning_effort: None,
                 extra_body: crate::llm::ExtraBody::default(),
                 tools: None,
                 max_tool_rounds: None,
