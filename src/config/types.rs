@@ -914,7 +914,8 @@ pub struct NamedProviderConfig {
     #[serde(default)]
     pub max_tokens: Option<u32>,
 
-    /// Rate limiting configuration.
+    /// Override the provider's rate limits. Ollama and OpenAI-compatible
+    /// providers have no client-side limit by default.
     #[serde(default)]
     pub rate_limit: Option<RateLimitFileConfig>,
 
@@ -1125,10 +1126,7 @@ impl NamedProviderConfig {
             base_url: Some("http://localhost:11434/v1".to_string()),
             timeout_secs: Some(300),
             max_tokens: None,
-            rate_limit: Some(RateLimitFileConfig {
-                requests_per_minute: 1000,
-                tokens_per_minute: 1_000_000,
-            }),
+            rate_limit: None,
             temperature: None,
             top_k: None,
             top_p: None,
@@ -1617,10 +1615,11 @@ impl SandboxLimitsConfig {
 /// This is a simplified version of RateLimitConfig for TOML serialization.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RateLimitFileConfig {
-    /// Maximum requests per minute.
+    /// Maximum requests per minute. Zero disables the client-side request cap.
     pub requests_per_minute: u32,
 
-    /// Maximum tokens per minute (input + output).
+    /// Token budget per minute. Zero means unlimited. The runtime currently
+    /// tracks estimated tokens but only gates dispatch on request count.
     pub tokens_per_minute: u32,
 }
 
@@ -1864,6 +1863,11 @@ mod tests {
             Some("http://localhost:11434/v1".to_string())
         );
         assert_eq!(config.timeout_secs, Some(300));
+        assert!(config.rate_limit.is_none());
+        assert_eq!(
+            config.to_provider_config().rate_limit,
+            RateLimitConfig::unlimited()
+        );
     }
 
     #[test]
@@ -1952,6 +1956,44 @@ mod tests {
             expand_home(std::path::Path::new("~other/keys")),
             PathBuf::from("~other/keys")
         );
+    }
+
+    #[test]
+    fn provider_rate_limits_default_by_type_and_preserve_explicit_settings() {
+        let config = crate::config::from_str(
+            r#"
+            [providers.local]
+            type = "ollama"
+            model = "local-model"
+
+            [providers.custom]
+            type = "openai-compatible"
+            model = "remote-model"
+            base_url = "https://example.com/v1"
+
+            [providers.capped]
+            type = "openai-compatible"
+            model = "capped-model"
+            [providers.capped.rate_limit]
+            requests_per_minute = 7
+            tokens_per_minute = 12500
+
+            [providers.cloud]
+            type = "openai"
+            model = "hosted-model"
+
+            [providers.other]
+            type = "anthropic"
+            model = "hosted-model"
+            "#,
+        )
+        .unwrap();
+        let limit = |name: &str| config.providers[name].to_provider_config().rate_limit;
+        assert_eq!(limit("local"), RateLimitConfig::new(0, 0));
+        assert_eq!(limit("custom"), RateLimitConfig::new(0, 0));
+        assert_eq!(limit("capped"), RateLimitConfig::new(7, 12_500));
+        assert_eq!(limit("cloud"), RateLimitConfig::default());
+        assert_eq!(limit("other"), RateLimitConfig::default());
     }
 
     #[test]

@@ -493,7 +493,7 @@ impl ProviderConfig {
             base_url: "http://localhost:11434/v1".to_string(),
             api_version: String::new(),
             timeout: Duration::from_secs(300), // Longer timeout for local inference
-            rate_limit: RateLimitConfig::new(1000, 1_000_000), // High limits for local
+            rate_limit: RateLimitConfig::unlimited(),
             retry: RetryConfig::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
@@ -563,7 +563,7 @@ impl ProviderConfig {
             base_url: base_url_string,
             api_version: String::new(),
             timeout: Duration::from_secs(300),
-            rate_limit: RateLimitConfig::new(1000, 1_000_000),
+            rate_limit: RateLimitConfig::unlimited(),
             retry: RetryConfig::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
@@ -766,9 +766,10 @@ impl ProviderConfig {
 /// Rate limiting configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimitConfig {
-    /// Maximum requests per minute
+    /// Maximum requests per minute. Zero disables the client-side request cap.
     pub requests_per_minute: u32,
-    /// Maximum tokens per minute (input + output)
+    /// Token budget per minute. Zero means unlimited. The acton-ai runtime
+    /// tracks estimated tokens but only gates dispatch on request count.
     pub tokens_per_minute: u32,
     /// Whether to queue requests when rate limited
     pub queue_when_limited: bool,
@@ -777,6 +778,12 @@ pub struct RateLimitConfig {
 }
 
 impl RateLimitConfig {
+    /// No client-side rate limits. Server-reported limits still apply.
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self::new(0, 0)
+    }
+
     /// Creates a new rate limit configuration.
     #[must_use]
     pub fn new(requests_per_minute: u32, tokens_per_minute: u32) -> Self {

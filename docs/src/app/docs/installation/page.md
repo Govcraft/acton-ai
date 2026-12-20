@@ -165,9 +165,10 @@ model = "qwen2.5:7b"
 base_url = "http://localhost:11434/v1"
 timeout_secs = 300
 
-[providers.ollama.rate_limit]
-requests_per_minute = 1000
-tokens_per_minute = 1000000
+# Optional. Ollama and OpenAI-compatible providers have no client-side cap by default.
+# [providers.ollama.rate_limit]
+# requests_per_minute = 100
+# tokens_per_minute = 0
 
 [providers.claude]
 type = "anthropic"

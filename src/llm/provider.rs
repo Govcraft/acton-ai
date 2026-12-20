@@ -107,6 +107,11 @@ impl RateLimiterState {
             }
         }
 
+        let budget = config.rate_limit.requests_per_minute;
+        if budget == 0 || self.requests_in_window < budget {
+            return None;
+        }
+
         let Some(start) = self.window_start else {
             return None; // No window started yet
         };
@@ -115,10 +120,6 @@ impl RateLimiterState {
 
         if now >= window_ends_at {
             return None; // Window expired, counters will be reset on next record
-        }
-
-        if self.requests_in_window < config.rate_limit.requests_per_minute {
-            return None;
         }
 
         Some(window_ends_at)
@@ -139,8 +140,8 @@ impl RateLimiterState {
             self.window_start = Some(now);
         }
 
-        self.requests_in_window += 1;
-        self.tokens_in_window += estimated_tokens;
+        self.requests_in_window = self.requests_in_window.saturating_add(1);
+        self.tokens_in_window = self.tokens_in_window.saturating_add(estimated_tokens);
     }
 
     /// Records a rate limit reported by the provider API.
@@ -1315,6 +1316,46 @@ mod tests {
         state.clear_expired_rate_limit();
 
         assert!(state.rate_limited_until.is_some());
+    }
+
+    #[test]
+    fn local_providers_allow_unlimited_requests_but_observe_server_backoff() {
+        let now = Instant::now();
+        let mut state = RateLimiterState {
+            window_start: Some(now),
+            requests_in_window: u32::MAX,
+            tokens_in_window: u32::MAX,
+            ..RateLimiterState::default()
+        };
+        // Even saturating the counters must not create a local deadline.
+        state.record_request(1);
+        let configs = [
+            ProviderConfig::ollama("local"),
+            ProviderConfig::openai_compatible("http://localhost:8080/v1", "local"),
+            config_with_request_budget(0),
+        ];
+        for config in &configs {
+            assert_eq!(state.next_available_at(config, now), None);
+        }
+
+        state.record_rate_limit(Duration::from_secs(5));
+        let retry_at = state.rate_limited_until.unwrap();
+        for config in &configs {
+            assert_eq!(state.next_available_at(config, now), Some(retry_at));
+            assert_eq!(state.next_available_at(config, retry_at), None);
+        }
+    }
+
+    #[test]
+    fn explicit_local_request_budget_is_enforced() {
+        let config = ProviderConfig::ollama("local").with_rate_limit(RateLimitConfig::new(1, 0));
+        let mut state = RateLimiterState::default();
+        state.record_request(100);
+        let start = state.window_start.unwrap();
+        assert_eq!(
+            state.next_available_at(&config, start),
+            Some(start + RATE_LIMIT_WINDOW)
+        );
     }
 
     #[test]

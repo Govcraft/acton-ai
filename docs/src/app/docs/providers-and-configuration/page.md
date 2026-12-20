@@ -143,7 +143,7 @@ Available builder methods:
 | `.with_timeout(duration)` | Request timeout | `120s` (Anthropic/OpenAI), `300s` (Ollama) |
 | `.with_api_key(key)` | Set/override API key | From constructor |
 | `.with_base_url(url)` | Override the API base URL | Provider-dependent |
-| `.with_rate_limit(config)` | Rate limiting settings | 50 req/min, 40k tokens/min |
+| `.with_rate_limit(config)` | Client-side request budget | Unlimited for Ollama and OpenAI-compatible providers, 50 req/min for Anthropic and OpenAI |
 | `.without_streaming()` | Deliver one complete response instead of tokens | Streaming on |
 | `.with_retry(config)` | Retry settings | 3 retries, exponential backoff |
 | `.with_sampling(params)` | Set all sampling parameters at once | None |
@@ -245,14 +245,24 @@ When set, this value wins over the global `[context] max_tokens` fallback. Leave
 
 ## Rate limiting configuration
 
-Each provider has its own rate limiter. The default settings match Anthropic's Tier 1 limits:
+Each provider has its own rate limiter. `ollama` and `openai-compatible` have no client-side limit by default. `anthropic` and `openai` default to 50 requests per minute. All providers still honor server-reported rate limits, including HTTP 429 responses.
+
+To cap requests for a local model, add a `rate_limit` table under its provider. Set `requests_per_minute = 0` to disable the local request cap. The TOML table requires both keys. The runtime tracks estimated tokens but only the request count controls queueing.
+
+```toml
+[providers.ollama.rate_limit]
+requests_per_minute = 100
+tokens_per_minute = 0
+```
+
+In Rust, use `RateLimitConfig::unlimited()` to disable the client-side limit or supply a custom budget.
 
 ```rust
 use acton_ai::prelude::*;
 
 // Custom rate limits
-let rate_limit = RateLimitConfig::new(100, 200_000) // 100 req/min, 200k tokens/min
-    .with_max_queue_size(50);                        // Queue up to 50 when rate-limited
+let rate_limit = RateLimitConfig::new(100, 0) // 100 requests per minute
+    .with_max_queue_size(50);                 // Queue up to 50 when rate-limited
 
 // Disable queueing (requests fail immediately when rate-limited)
 let strict = RateLimitConfig::new(50, 40_000)
