@@ -130,6 +130,8 @@ pub const DEFAULT_PROVIDER_NAME: &str = "default";
 pub(crate) struct ActonAIInner {
     /// The underlying actor runtime
     pub(crate) runtime: ActorRuntime,
+    /// Routes each stream to its waiting prompt by correlation ID.
+    pub(crate) stream_collector: ActorHandle,
     /// Named LLM provider handles
     pub(crate) providers: HashMap<String, ActorHandle>,
     /// The name of the default provider
@@ -3361,9 +3363,12 @@ impl ActonAIBuilder {
             self.context_config.as_ref(),
         )?;
 
+        // Subscribe once before any caller or resumed turn can dispatch.
+        let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
         let ai = ActonAI {
             inner: Arc::new(ActonAIInner {
                 runtime,
+                stream_collector,
                 providers,
                 default_provider: default_provider_name,
                 provider_models,
