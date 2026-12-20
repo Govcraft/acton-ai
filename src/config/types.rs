@@ -1772,6 +1772,11 @@ pub struct JobConfig {
     #[serde(default)]
     pub message_template: Option<String>,
 
+    /// Path to a JSON Schema for the job's final answer. Relative paths use
+    /// the directory containing the configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<PathBuf>,
+
     /// Provider name override for this job.
     #[serde(default)]
     pub provider: Option<String>,
