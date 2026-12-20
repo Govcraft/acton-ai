@@ -10,48 +10,25 @@ Acton-ai is an agentic AI framework where each agent is an actor. This page desc
 
 The framework is built on three principles:
 
-1. **Actors all the way down.** Every long-lived component (kernel, agents, LLM providers, tool executors, memory store) is an actor managed by [acton-reactive](https://github.com/acton-reactive/acton-reactive). This gives you supervision, fault isolation, and message-based concurrency for free.
+1. **Actor ownership.** [acton-reactive 10](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, agents, tool actors and the memory store.
 
 2. **Two API levels.** A high-level facade (`ActonAI`) hides actor plumbing for common use cases. The low-level API exposes the full actor system for advanced scenarios. Both levels are first-class citizens.
 
-3. **Streaming-first.** LLM responses are streamed token-by-token through the actor system using a pub/sub broker. Consumers (agents, prompt builders, conversation handles) subscribe to the stream events they care about.
+3. **Streaming.** A shared collector subscribes to the broker at launch. It routes each event by correlation ID to the prompt that requested it.
 
 ---
 
 ## High-level architecture
 
 ```text
-+------------------------------------------------------------------+
-|                         ActonAI (Facade)                         |
-|   Builder pattern, PromptBuilder, ConversationBuilder            |
-+------------------------------------------------------------------+
-        |                    |                    |
-        v                    v                    v
-+----------------+  +------------------+  +-------------------+
-| ActorRuntime   |  | LLM Provider(s)  |  | BuiltinTools      |
-| (acton-reactive|  | (actor per       |  | (tool definitions |
-|  tokio-based)  |  |  provider)       |  |  + executors)     |
-+----------------+  +------------------+  +-------------------+
-        |                    |
-        v                    v
-+----------------+  +------------------+
-| Kernel         |  | Pub/Sub Broker   |
-| (supervisor)   |  | (event routing)  |
-+----------------+  +------------------+
-        |
-        v
-+------------------------------------------------------------------+
-|                        Agent(s)                                   |
-|   State machine, conversation history, tool handles,             |
-|   delegation tracker                                              |
-+------------------------------------------------------------------+
-        |                    |                    |
-        v                    v                    v
-+----------------+  +------------------+  +-------------------+
-| Tool Actors    |  | Memory Store     |  | ProcessSandbox    |
-| (per-agent,    |  | (libSQL/Turso    |  | (subprocess +     |
-|  supervised)   |  |  persistence)    |  |  rlimits/landlock)|
-+----------------+  +------------------+  +-------------------+
+ActonAI
+  +-- PromptBuilder and Conversation
+  +-- ActorRuntime
+  |     +-- StreamCollector shared across rounds and prompts
+  |     +-- LLMProvider per configured provider
+  |     +-- CostAccountant
+  |     +-- MCP supervision and persistence when configured
+  +-- Tool definitions, executors and policy
 ```
 
 ---
@@ -69,16 +46,6 @@ Key types:
 - `ActonAIBuilder` -- configures providers, builtins, and sandbox before launch
 - `DEFAULT_PROVIDER_NAME` -- the name used for single-provider setups (`"default"`)
 
-### `kernel` (`src/kernel/`)
-
-The central supervisor. The Kernel actor manages agent lifecycles, routes inter-agent messages, maintains a capability registry for agent discovery, and tracks system-wide metrics.
-
-Key types:
-- `Kernel` -- the supervisor actor
-- `KernelConfig` -- configuration (max agents, enable metrics, default system prompt, logging)
-- `CapabilityRegistry` -- maps capabilities to agents for discovery
-- `KernelMetrics` -- counters for agents spawned, stopped, and messages routed
-
 ### `agent` (`src/agent/`)
 
 Individual AI agents. Each agent is an actor with its own conversation history, state machine, tool handles, and delegation tracker. The agent processes user prompts by sending LLM requests, handling streaming responses, and executing tool calls in a reasoning loop.
@@ -91,7 +58,7 @@ Key types:
 
 ### `llm` (`src/llm/`)
 
-LLM provider actor and API clients. The provider actor manages rate limiting, request queuing, retry logic, and streaming. Two client implementations are included: `AnthropicClient` for the Anthropic Messages API and `OpenAIClient` for OpenAI-compatible chat completions endpoints (including Ollama).
+The provider actor manages request limits, queueing, retries and streaming. The [acton-llm](https://docs.rs/acton-llm) crate implements the Anthropic and OpenAI-compatible HTTP clients. The [acton-inference-accounting](https://docs.rs/acton-inference-accounting) crate prices usage and checks spending limits.
 
 Key types:
 - `LLMProvider` -- the provider actor
@@ -108,7 +75,7 @@ Key types:
 The tool system. Provides infrastructure for tool registration, execution, and sandboxing. Tools can be registered runtime-wide (via `ActonAIBuilder::with_tool`), per conversation, per prompt, or per-agent (via `ToolActor`). The per-agent approach is recommended for multi-agent systems because each tool actor is supervised as a child of its owning agent.
 
 Key submodules:
-- `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, update_plan)
+- `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, get_context_remaining, update_plan)
 - `sandbox/` -- `Sandbox`/`SandboxFactory` traits plus the `process/` implementation (re-exec + rlimits + optional landlock/seccomp). See [Process Sandbox](/docs/sandbox).
 - `security/` -- path validation and sanitization (`PathValidator`)
 - `actor.rs` -- per-agent `ToolActor` implementation and the `ToolExecutor` trait
@@ -162,25 +129,7 @@ Core newtypes providing strong typing for identifiers. Each type has its own fil
 
 ## Actor hierarchy
 
-When you call `ActonAI::builder().launch()`, the following actors are spawned:
-
-```text
-ActorRuntime (tokio-based)
-  |
-  +-- Kernel (supervisor, one per runtime)
-  |     |
-  |     +-- Agent (one per spawned agent)
-  |     |     |
-  |     |     +-- ToolActor (one per tool registered with the agent)
-  |     |
-  |     +-- Agent ...
-  |
-  +-- LLMProvider "default" (one per registered provider)
-  +-- LLMProvider "claude" ...
-  +-- MemoryStore (optional, for persistence)
-```
-
-The Kernel supervises agents. Each agent supervises its own tool actors. LLM providers are top-level actors managed directly by the runtime. The ProcessSandbox, when enabled, is a stateless factory: each sandboxed tool call spawns a child process on demand. This hierarchy ensures that when an agent fails, only its tools are affected -- other agents and the rest of the system continue operating.
+`ActonAI::builder().launch()` starts the runtime and its configured providers. Applications using the low-level API can also launch agents. Each agent supervises its own tool actors. When enabled, the process sandbox creates a child process on demand for each sandboxed tool call.
 
 ---
 
@@ -197,77 +146,45 @@ The `PromptBuilder` (returned by `ActonAI::prompt()`) assembles a `LLMRequest` m
 - Tool definitions (if builtins or custom tools are configured)
 - A unique `CorrelationId` for tracking this request through the system
 
-### 2. PromptBuilder spawns a collector actor
+### 2. The prompt registers a round
 
-Before sending the request, the builder spawns a temporary actor that subscribes to the pub/sub broker for:
-- `LLMStreamStart` -- marks the beginning of a streaming response
-- `LLMStreamToken` -- individual tokens as they arrive
-- `LLMStreamEnd` -- marks the end of streaming
-- `LLMStreamToolCall` -- tool call requests from the LLM
-- `LLMResponse` -- the complete accumulated response
+At launch, the runtime subscribes one `StreamCollector` actor to `LLMStreamStart`, `LLMStreamToken`, `LLMStreamToolCall` and `LLMStreamEnd`. Each prompt registers a new `CorrelationId` before dispatch. The collector tracks active rounds independently, so concurrent prompts can share the subscription.
 
-The collector filters events by `CorrelationId` so it only processes events for its own request.
+### 3. The provider decides when to dispatch
 
-### 3. Request is sent to the LLM Provider
-
-The `LLMRequest` message is sent to the target LLM Provider actor. The provider:
-1. Checks rate limits (queues if limited, rejects if queue is full)
-2. Records the request in its metrics
-3. Spawns a `tokio::spawn` task to make the HTTP API call (avoids blocking the actor mailbox)
+The provider actor owns request admission, including its rate limit, queue and backoff state. It uses scheduled messages to revisit queued requests. The actor tracks HTTP work with `tracker()` and cancels outstanding requests when it shuts down.
 
 ### 4. LLM Provider streams the response
 
-The spawned task calls the `LLMClient::send_streaming_request()` method, which returns an async stream of `LLMStreamEvent` items. As events arrive:
+The runtime calls the `LLMClient::send_streaming_request()` method, which returns an async stream of `LLMStreamEvent` items. As events arrive:
 - Each `Token` event is broadcast via the pub/sub broker as `LLMStreamToken`
 - `Reasoning` events stay with the direct `acton_llm` client. The actor keeps this text out of answer callbacks and conversation history.
-- Each `ToolCall` event is broadcast as `LLMStreamToolCall`
+- Each `ToolCall` event is broadcast as `LLMStreamToolCall`. A repeated finish marker on an OpenAI-compatible usage chunk leaves completed calls intact.
 - The `End` event triggers `LLMStreamEnd` and the accumulated `LLMResponse`
 
-### 5. Collector actor receives events
+### 5. The prompt processes events
 
-The collector actor's message handlers fire for each broadcast event:
-- `on_token` callbacks are invoked for each `LLMStreamToken` (this is how `print!("{t}")` works in the streaming API)
-- Tool calls are collected and optionally auto-executed
-- When `LLMStreamEnd` arrives, the collector assembles the final `CollectedResponse`
+The collector routes each event to the matching round. The prompt future runs its own `on_start`, `on_token` and `on_end` callbacks. Each callback sees only events for that prompt. A slow callback can delay its own turn while other prompts continue to receive events.
 
-### 6. Tool execution loop (if tools are present)
+### 6. The prompt handles tool calls
 
-If the LLM response includes tool calls and the `StopReason` is `ToolUse`:
-1. Each tool call is executed (either via a `ToolActor` or inline executor)
-2. Tool results are appended to the message history
-3. A new `LLMRequest` is sent with the updated history (continuing the conversation)
-4. Steps 3-6 repeat until the LLM returns `EndTurn` or `MaxTokens`
+The runtime checks each requested call against the [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job). It appends tool results or refusals to the message history and starts the next round with a fresh correlation ID. The turn ID remains the same across rounds.
 
-### 7. Response is returned
+### 7. The prompt returns the result
 
-The `collect().await` call resolves with a `CollectedResponse` containing:
-- `text` -- the full accumulated text
-- `stop_reason` -- why the LLM stopped (`EndTurn`, `MaxTokens`, `ToolUse`, `StopSequence`)
-- `token_count` -- number of tokens received
-- `usage` records provider counts across rounds. When available, `reasoning_tokens` is a subset of `output_tokens` and is already included in the total.
-- `tool_calls` -- details of any tool calls that were executed (as `Vec<ExecutedToolCall>`)
+`collect().await` returns a [CollectedResponse](/docs/api-prompt-builder#collected-response). Read `text` for the answer and `tool_calls` for the calls made during the turn. Use `usage` for provider-reported counts across all rounds. The output total already includes any reported reasoning tokens. The separate `token_count` field counts streamed answer events.
 
 ---
 
 ## How streaming works internally
 
-Streaming in acton-ai is broker-based rather than channel-based. This is a key architectural decision:
-
-1. The **LLM Provider** broadcasts stream events (`LLMStreamToken`, `LLMStreamStart`, `LLMStreamEnd`, `LLMStreamToolCall`) to the pub/sub broker.
-
-2. Any actor that subscribes to these message types receives them. The `CorrelationId` field on each event allows receivers to filter for their specific request.
-
-3. The **PromptBuilder** spawns a temporary collector actor that subscribes to these events, invokes user callbacks (like `on_token`), and accumulates the response.
-
-4. The **Conversation** handle works similarly -- it spawns its own internal actor that subscribes to stream events.
-
-This design means multiple consumers can observe the same stream simultaneously, and adding new stream consumers does not require changes to the provider or agent code.
+A custom actor can subscribe to the same broker messages as the shared collector. Check `CorrelationId` before combining events from a round. For high-level callbacks, [StreamContext](/docs/api-prompt-builder#streaming-callbacks) identifies the turn and round. A conversation retains its own history across turns while sharing the runtime's collector.
 
 ---
 
 ## How tool execution flows
 
-The tool system supports two architectures:
+The prompt loop filters definitions using the static [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job) and checks each call before execution. The tool system supports these execution paths.
 
 ### Per-agent tool actors (recommended)
 
@@ -293,7 +210,7 @@ Each tool actor is a supervised child of its owning agent. If a tool actor crash
 
 ### Inline executors (via PromptBuilder)
 
-When tools are registered directly on a `PromptBuilder` via `.tool()`, they run as inline async closures within the collector actor. This is simpler but provides less isolation.
+The prompt loop executes tools registered with `.tool()` as asynchronous closures and sends their results back to the model. The shared stream collector only routes events.
 
 ---
 
@@ -316,7 +233,7 @@ The facade provides three main entry points:
 
 All three ultimately construct `LLMRequest` messages and send them to the appropriate `LLMProvider` actor. The facade insulates users from needing to understand actor handles, message types, or pub/sub subscription mechanics.
 
-For users who need full control, the `runtime()` method provides an escape hatch to the underlying `ActorRuntime`, from which you can spawn custom actors, access the broker directly, or interact with the kernel.
+For users who need full control, the `runtime()` method provides an escape hatch to the underlying `ActorRuntime`, from which you can spawn custom actors and access the broker directly.
 
 ---
 

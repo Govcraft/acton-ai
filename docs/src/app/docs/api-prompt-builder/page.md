@@ -14,7 +14,7 @@ pub struct PromptBuilder { /* fields omitted */ }
 
 A fluent builder for constructing and sending LLM prompts. Created via [`ActonAI::prompt()`](/docs/api-acton-ai) or [`ActonAI::continue_with()`](/docs/api-acton-ai), this builder lets you configure the request, register tools, set up streaming callbacks, and then execute the prompt.
 
-`PromptBuilder` is **not** `Clone` or `Send` (it contains `FnMut` callbacks). It is designed to be built and consumed in a single expression chain ending with `.collect().await`.
+A `PromptBuilder` is `Send + Sync`. Each call to `collect()` consumes its builder. Create a new builder for another request.
 
 ### System prompt
 
@@ -70,14 +70,14 @@ For multi-turn conversations, consider using [`Conversation`](/docs/api-conversa
 ```rust
 pub fn on_start<F>(self, f: F) -> Self
 where
-    F: FnMut() + Send + 'static,
+    F: FnMut(&StreamContext) + Send + 'static,
 ```
 
-Sets a callback invoked when the LLM stream starts. Useful for displaying a "thinking" indicator.
+Receives the stream context when each model round starts.
 
 ```rust
 runtime.prompt("Hello")
-    .on_start(|| println!("Thinking..."))
+    .on_start(|_ctx| println!("Thinking..."))
     .collect()
     .await?;
 ```
@@ -90,7 +90,7 @@ where
     F: FnMut(&str) + Send + 'static,
 ```
 
-Sets a callback invoked for each token as it arrives from the LLM. Tokens are delivered in order. This is the primary way to stream output to the user.
+Receives answer fragments in order. To consume reasoning separately, use the [low-level model client](/docs/providers-and-configuration#reading-provider-reasoning).
 
 ```rust
 runtime.prompt("Tell me a story.")
@@ -104,16 +104,14 @@ runtime.prompt("Tell me a story.")
 ```rust
 pub fn on_end<F>(self, f: F) -> Self
 where
-    F: FnMut(StopReason) + Send + 'static,
+    F: FnMut(&StreamContext, StopReason) + Send + 'static,
 ```
 
-Sets a callback invoked when the LLM stream ends. The callback receives the `StopReason` indicating why the LLM stopped generating.
-
-`StopReason` variants: `EndTurn`, `MaxTokens`, `StopSequence`, `ToolUse`.
+Receives the stream context and the round's stop reason. A turn involving tools can have multiple rounds. The stop reason is one of `EndTurn`, `MaxTokens`, `StopSequence`, `ToolUse`, or `Error`.
 
 ```rust
 runtime.prompt("Hello")
-    .on_end(|reason| println!("\n[Finished: {reason:?}]"))
+    .on_end(|_ctx, reason| println!("\n[Finished: {reason:?}]"))
     .collect()
     .await?;
 ```
@@ -177,6 +175,14 @@ pub fn top_k(self, value: u32) -> Self
 
 Sets top-k sampling. The model considers only the `k` most likely tokens at each step. The client sends this setting to Anthropic, Ollama, and OpenAI-compatible providers. It omits the field for OpenAI.
 
+#### `reasoning_effort()`
+
+```rust
+pub fn reasoning_effort(self, effort: ReasoningEffort) -> Self
+```
+
+Override the provider's setting for one prompt. Use `.reasoning_effort(ReasoningEffort::High)` to request more reasoning or `ReasoningEffort::None` to request that the model disable it. Omitting the override preserves the provider setting. See [supported values](/docs/providers-and-configuration#available-parameters).
+
 #### `frequency_penalty()`
 
 ```rust
@@ -235,6 +241,8 @@ Per-prompt sampling parameters are merged with provider defaults. Only the field
 {% /callout %}
 
 ### Tool registration
+
+The runtime filters registered definitions using the [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job) before sending each request. It enforces the policy again before execution.
 
 There are three ways to register tools on a prompt, each offering a different level of control.
 
@@ -400,14 +408,9 @@ pub async fn collect(self) -> Result<CollectedResponse, ActonAIError>
 
 Sends the prompt and collects the complete response. This is the terminal method that consumes the builder and executes the request.
 
-The method:
-1. Creates a temporary actor to collect tokens
-2. Subscribes to streaming events
-3. Sends the request to the LLM provider
-4. If tools are registered and the LLM requests them, executes the tools, sends results back, and repeats until the LLM completes or `max_tool_rounds` is exceeded
-5. Returns the collected response
+The runtime subscribes one stream collector at launch. Before sending each request, the prompt registers that round with the collector by correlation ID. The prompt future handles the matching events and invokes `on_start`, `on_token` and `on_end`.
 
-Callbacks (`on_start`, `on_token`, `on_end`) fire during streaming.
+If the model asks for tools, the runtime checks policy, runs the admitted calls, and sends results back in a new round. The loop ends when the model finishes or the prompt reaches its round limit.
 
 **Errors:**
 - The runtime has been shut down
@@ -423,7 +426,7 @@ let response = runtime
     .await?;
 
 println!("\nFull response: {}", response.text);
-println!("Tokens: {}", response.token_count);
+println!("Tokens: {}", response.usage.total_tokens());
 println!("Stop reason: {:?}", response.stop_reason);
 ```
 
@@ -436,7 +439,11 @@ pub struct CollectedResponse {
     pub text: String,
     pub stop_reason: StopReason,
     pub token_count: usize,
+    pub usage: Usage,
     pub tool_calls: Vec<ExecutedToolCall>,
+    pub plan: Option<Plan>,
+    pub compactions: Vec<CompactionRecord>,
+    pub turn_id: TurnId,
 }
 ```
 
@@ -446,8 +453,12 @@ Response collected from a completed stream. Returned by `PromptBuilder::collect(
 |---|---|---|
 | `text` | `String` | The complete text generated by the LLM |
 | `stop_reason` | `StopReason` | Why the LLM stopped generating |
-| `token_count` | `usize` | Number of tokens in the response |
+| `token_count` | `usize` | Number of streamed answer events, zero for a non-streaming response |
+| `usage` | `Usage` | Provider-reported token totals across all rounds. The output count includes `reasoning_tokens`. |
 | `tool_calls` | `Vec<ExecutedToolCall>` | Tool calls executed during the conversation loop |
+| `plan` | `Option<Plan>` | Last plan recorded with `update_plan` |
+| `compactions` | `Vec<CompactionRecord>` | History compactions in chronological order |
+| `turn_id` | `TurnId` | Identifier shared with this turn's lifecycle events |
 
 ### Methods
 
@@ -528,6 +539,7 @@ pub enum StopReason {
     MaxTokens,     // Reached token limit
     StopSequence,  // Hit a stop sequence
     ToolUse,       // Model wants to call tools
+    Error,         // Terminal provider error
 }
 ```
 

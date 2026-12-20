@@ -2,63 +2,49 @@
 title: Installation
 ---
 
-Add acton-ai to your Rust project and configure your first LLM provider.
-
----
+Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.39](/docs/upgrading-to-0-39).
 
 ## Prerequisites
 
-- **Rust** edition 2021 or later (install via [rustup](https://rustup.rs))
-- **Tokio** async runtime (acton-ai depends on `acton-reactive`, which re-exports Tokio)
-- An LLM provider: [Ollama](https://ollama.com) running locally, or an API key for Anthropic or OpenAI
+Use a current stable [Rust toolchain](https://rustup.rs) and choose a model provider. Ollama can serve models locally. Anthropic and OpenAI require an API key. You can also connect to a server that supports OpenAI chat completions.
 
-{% callout type="note" title="Hypervisor for sandboxing" %}
-If you plan to use sandboxed tool execution, you need a hypervisor: KVM on Linux or Hyper-V on Windows. This is optional -- acton-ai works fine without sandboxing for development and many production use cases.
-{% /callout %}
-
----
-
-## Add the dependency
+## Install the CLI
 
 ```bash
-cargo add acton-ai
+cargo install acton-ai --version 0.39.0
+acton-ai --version
 ```
 
-Or add it manually to your `Cargo.toml`:
+## Add the library
 
-```toml
-[dependencies]
-acton-ai = "0.25"
+```bash
+cargo add acton-ai@0.39.0
+cargo add tokio --features macros,rt-multi-thread
 ```
 
-You do not need to add `tokio` as a direct dependency. Acton AI re-exports it through `acton-reactive`, and the prelude includes everything you need. However, you still need the `#[tokio::main]` macro on your entry point, so add Tokio to your dev or direct dependencies if your IDE needs it for completion:
-
-```toml
-[dependencies]
-acton-ai = "0.25"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
-
----
+The examples use Tokio's `#[tokio::main]` macro to start the async runtime.
 
 ## Feature flags
 
-| Feature | Default | Description |
+| Feature | Default | Purpose |
 | --- | --- | --- |
-| `sandbox-hardening` | on | Enables Linux-specific OS hardening (landlock + seccomp) for the process sandbox child. A no-op on non-Linux platforms; safe to disable if you're not running the sandbox. |
+| `sandbox-hardening` | on | Apply Landlock and seccomp to sandbox subprocesses on Linux. The process sandbox requires no hypervisor. |
+| `derive` | on | Define a tool with the `#[tool]` macro. |
+| `otel` | on | Export telemetry over OTLP. |
+| `ipc` | on | Inspect and control the runtime on Unix. |
+| `tls-ring` | on | Use rustls with ring for HTTPS. |
+| `fips` | off | Use the AWS-LC provider in a release build with default features disabled. |
 
-Skills (`SkillRegistry`, `LoadedSkill`, `ActivateSkillTool`, `ListSkillsTool`) are always included — no feature flag required. To disable the sandbox hardening feature:
+To keep HTTPS and disable the other default features, use this dependency declaration.
 
 ```toml
 [dependencies]
-acton-ai = { version = "0.25", default-features = false }
+acton-ai = { version = "0.39", default-features = false, features = ["tls-ring"] }
 ```
-
----
 
 ## Provider setup
 
-Acton AI supports three provider types out of the box. You can configure them in a config file, in code, or with a combination of both.
+Acton AI supports four provider types out of the box. You can configure them in a config file, in code, or with a combination of both.
 
 ### Ollama (local, no API key)
 
@@ -183,13 +169,11 @@ api_key_env = "OPENAI_API_KEY"
 # --- Sandbox (optional) ---
 
 [sandbox]
-pool_warmup = 4
-pool_max_per_type = 32
-max_executions_before_recycle = 1000
+hardening = "besteffort"
 
 [sandbox.limits]
 max_execution_ms = 30000
-max_memory_mb = 64
+max_memory_mb = 256
 ```
 
 ### Provider fields
@@ -198,13 +182,19 @@ Each `[providers.<name>]` section supports these fields:
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `type` | yes | Provider type: `"anthropic"`, `"openai"`, or `"ollama"`. Unknown types are treated as OpenAI-compatible. |
+| `type` | yes | Choose `"anthropic"`, `"openai"`, `"ollama"`, or `"openai-compatible"`. |
 | `model` | yes | Model identifier (e.g., `"claude-sonnet-4-20250514"`, `"gpt-4o"`, `"qwen2.5:7b"`). |
 | `api_key_env` | no | Name of the environment variable holding the API key. Recommended over `api_key`. |
+| `api_key_file` | no | Path to a file containing the API key. |
 | `api_key` | no | Direct API key value. Discouraged -- use `api_key_env` instead. |
-| `base_url` | no | Custom API base URL. Required for Ollama; optional for Anthropic and OpenAI. |
+| `base_url` | no | Overrides the endpoint. Ollama defaults to `http://localhost:11434/v1` and OpenAI-compatible providers default to `http://localhost:8080/v1`. |
 | `timeout_secs` | no | Request timeout in seconds. Defaults to 120 for cloud providers, 300 for local. |
 | `max_tokens` | no | Maximum tokens to generate per response. Defaults to 4096. |
+| `top_k` | no | Sample from the most likely k tokens. OpenAI omits this field. |
+| `reasoning_effort` | no | Request a reasoning level on supported OpenAI and compatible models. |
+| `rate_limit` | no | Set a request cap. Ollama and OpenAI-compatible providers default to unlimited. |
+
+See [Providers and Configuration](/docs/providers-and-configuration) for sampling levels, limits and per-prompt overrides.
 
 ### API key resolution order
 
@@ -212,8 +202,9 @@ When resolving the API key for a provider, acton-ai checks in this order:
 
 1. The environment variable named in `api_key_env`
 2. The standard environment variable for the provider type (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`)
-3. The `api_key` field in the config file
-4. Empty string (appropriate for Ollama and other local providers)
+3. The trimmed contents of `api_key_file`
+4. The `api_key` field in the config file
+5. Empty string (appropriate for Ollama and other local providers)
 
 {% callout type="warning" title="Never commit API keys" %}
 Always use `api_key_env` to reference an environment variable rather than putting keys directly in your config file. If you must use `api_key`, make sure your config file is in `.gitignore`.
@@ -300,7 +291,7 @@ async fn main() -> Result<(), ActonAIError> {
         .await?;
 
     println!("Response: {}", response.text);
-    println!("Tokens: {}", response.token_count);
+    println!("Tokens: {}", response.usage.total_tokens());
 
     runtime.shutdown().await?;
     Ok(())

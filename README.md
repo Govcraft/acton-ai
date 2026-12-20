@@ -69,6 +69,16 @@ receives tool calls as data and decides what to do next. A separate consumer
 can use `cargo add acton-inference-accounting` to price the same usage records
 without pulling in the HTTP clients.
 
+## Upgrading to 0.39
+
+The runtime now uses `acton-reactive` 10.0.0, `acton-llm` 0.2.0 and
+`acton-inference-accounting` 0.2.0. If you use those crates directly,
+update them alongside `acton-ai` 0.39.0. The
+[upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39)
+covers new fields in `NamedProviderConfig`, `LLMClientResponse` and `Usage`,
+the new `LLMStreamEvent::Reasoning` variant, and changes to
+[job tool selection](#jobs) and [tool visibility](#tool-approval-policy).
+
 ## Installation
 
 ### CLI (Arch Linux)
@@ -324,6 +334,7 @@ type = "ollama"
 model = "qwen2.5:7b"
 base_url = "http://localhost:11434/v1"
 timeout_secs = 300
+top_k = 40
 
 # Optional. Ollama and OpenAI-compatible providers have no client-side cap by default.
 # [providers.ollama.rate_limit]
@@ -334,6 +345,11 @@ timeout_secs = 300
 type = "anthropic"
 model = "claude-sonnet-4-20250514"
 api_key_env = "ANTHROPIC_API_KEY"
+
+# Uncomment to route failed requests to the configured local provider
+# or to try a cheaper model when the current one is rate limited.
+# failover = ["ollama"]
+# fallback_model = "claude-haiku-4-5"
 
 # Optional: ProcessSandbox for tool isolation
 # Runs sandboxed tools in a subprocess with rlimits, timeouts, and
@@ -354,6 +370,10 @@ read_write = ["~/.cache/uv"]
 
 # Optional: rates for usage costs. Dollars per million tokens, copied
 # straight off a vendor pricing page. Required for budgets.
+[providers.ollama.pricing]
+input_per_mtok = 0.0
+output_per_mtok = 0.0
+
 [providers.claude.pricing]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
@@ -365,11 +385,6 @@ warn_at_percent = 80        # default 80; 0 disables warnings
 
 [budget.providers]
 claude = 2.00               # per configured provider name
-
-# Optional: where a round goes when this provider cannot serve it, and a
-# cheaper model to use when it is merely rate limited.
-failover = ["claude-backup", "local"]
-fallback_model = "claude-haiku-4-5"
 
 # The circuit breaker is ON by default (5 failures, 30s). This block only
 # changes the numbers, or switches it off.
@@ -389,6 +404,37 @@ let runtime = ActonAI::builder()
     .launch()
     .await?;
 ```
+
+### Sampling and rate limits
+
+For llama-server, vLLM or a similar endpoint, choose `type = "openai-compatible"`.
+That provider, Ollama and Anthropic receive `top_k` when set. The OpenAI
+provider omits it even if you override the URL.
+
+```toml
+[providers.judge]
+type = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+model = "thinking-model"
+top_k = 64
+reasoning_effort = "high"
+```
+
+Both `chat` and `run-job` use the selected provider's settings. Supported
+OpenAI and compatible models accept `"none"`, `"minimal"`, `"low"`,
+`"medium"` or `"high"`. Omit `reasoning_effort` to keep the server default.
+Anthropic ignores this option.
+
+The runtime keeps provider reasoning out of answer text and conversation
+history. To read it separately, use the [acton-llm client](crates/acton-llm).
+Reported `reasoning_tokens` already count toward `output_tokens`. On streams
+with repeated finish markers, the client records trailing usage and processes
+each tool call once.
+
+Ollama and OpenAI-compatible providers have no default client-side request
+cap. Anthropic and OpenAI default to 50 requests per minute. An explicit
+`rate_limit` table requires both fields. Only `requests_per_minute` controls
+queueing, and zero disables that cap. The runtime still backs off on HTTP 429.
 
 ### Programmatic Configuration
 
@@ -417,7 +463,7 @@ so a refusal costs nothing:
 use acton_ai::prelude::*;
 
 let runtime = ActonAI::builder()
-    .anthropic_from_env()
+    .anthropic(std::env::var("ANTHROPIC_API_KEY")?)
     .pricing(DEFAULT_PROVIDER_NAME, ModelPricing::from_dollars_per_mtok(3.0, 15.0))
     .budget_usd(5.00)                                 // or .budget(Budget::usd(5.00)
     .on_budget_event(|e| eprintln!("budget: {e}"))    //      .provider("claude", 2.00)
@@ -488,7 +534,7 @@ alongside metrics for tokens, latency, and rate limits:
 use acton_ai::prelude::*;
 
 let runtime = ActonAI::builder()
-    .anthropic_from_env()
+    .anthropic(std::env::var("ANTHROPIC_API_KEY")?)
     .telemetry_otlp("http://localhost:4318")
     .launch()
     .await?;
@@ -536,7 +582,7 @@ question: what is this process doing *right now*, and can I safely restart it?
 use acton_ai::prelude::*;
 
 let runtime = ActonAI::builder()
-    .anthropic_from_env()
+    .anthropic(std::env::var("ANTHROPIC_API_KEY")?)
     .introspection_at("/run/my-agent/control.sock")
     .drain_on_sigterm()
     .launch()
@@ -602,10 +648,11 @@ unconfigured runtime behaves exactly as it always did.
 use acton_ai::prelude::*;
 
 let ai = ActonAI::builder()
-    .anthropic_from_env()
+    .ollama("qwen2.5:7b")
+    .with_builtins()
     .tool_policy(
         ToolPolicy::new()
-            .allow(["read_file", "glob", "grep", "mcp__docs__*"])
+            .allow(["read_file", "write_file", "glob", "grep", "mcp__docs__*"])
             .deny(["bash"])
             .cap_per_turn("read_file", 20),
     )
@@ -645,7 +692,7 @@ The TOML twin, for the rules half:
 
 ```toml
 [tool_policy]
-allow = ["read_file", "glob", "grep", "mcp__docs__*"]
+allow = ["read_file", "write_file", "glob", "grep", "mcp__docs__*"]
 deny = ["bash"]
 
 [tool_policy.per_turn_caps]
@@ -783,14 +830,14 @@ Available when you call `.with_builtins()`:
 | `bash` | Execute shell commands |
 | `calculate` | Evaluate mathematical expressions |
 | `web_fetch` | Fetch content from URLs |
+| `get_context_remaining` | Estimate how much of the conversation context window remains |
 | `update_plan` | Record the plan for the current task and its progress |
 
 Select specific tools with `.with_builtin_tools(&["read_file", "glob", "bash"])`.
 
-`update_plan` is the odd one out: it runs no code and touches nothing. The
-model sends its whole plan — `{steps: [{title, status}], note?}`, two or more
-steps, at most one of them `in_progress` — the plan is validated, recorded as
-the turn's state, and broadcast as a `PlanUpdated` message. Single-step plans
+`update_plan` records a complete plan as `{steps: [{title, status}], note?}`.
+The plan must have two or more steps and at most one `in_progress` step.
+The runtime validates it, records it for the turn and broadcasts a `PlanUpdated` message. Single-step plans
 are refused with a corrective message, and the tool's description tells the
 model to skip planning for trivial tasks. The chat REPL renders each update as
 an inline checklist; the turn's final plan is on `CollectedResponse::plan`; and
@@ -1093,6 +1140,8 @@ ActonAI (Facade)
     │
     ├── ActorRuntime (acton-reactive)
     │       │
+    │       ├── StreamCollector ─ Routes each round by correlation ID
+    │       │
     │       ├── LLMProvider(s) ─── API calls, streaming, rate limiting
     │       │
     │       ├── Agent(s) ───────── Individual AI agents with reasoning
@@ -1105,6 +1154,11 @@ ActonAI (Facade)
     │
     └── BuiltinTools ──────────── File ops, bash, web fetch, etc.
 ```
+
+The runtime subscribes one stream collector at launch. Each prompt runs
+its own callbacks. Provider actors manage admission, track HTTP requests
+and cancel outstanding work on shutdown. Await the responses you need
+before shutting down the runtime.
 
 **Two API levels:**
 
@@ -1148,6 +1202,7 @@ cargo run --example telemetry
 
 ## Documentation
 
+- [Guides and API reference](https://govcraft.github.io/acton-ai/)
 - [API Documentation (docs.rs)](https://docs.rs/acton-ai)
 - [acton-reactive](https://docs.rs/acton-reactive) — The underlying actor framework
 

@@ -17,6 +17,12 @@ assert!(matches!(decide(&cap, &spend, "local"), BudgetDecision::Denied { .. }));
 # Ok::<(), acton_inference_accounting::BudgetError>(())
 ```
 
+Version 0.2 uses `acton-llm` 0.2's `Usage` type. When upgrading a struct
+literal, add `reasoning_tokens: 0` or use `..Usage::default()`. Existing
+serialized reports default this field to zero. A provider that reports
+800 output tokens including 300 reasoning tokens incurs the price of
+800 output tokens. Pass the provider's totals directly to `Spend::from_usage`.
+
 The caller stores the tallies and checks the budget before dispatch. A missing
 rate for nonzero usage blocks new requests unless you opt into `allow_unpriced`.
 Use `crossings` to detect threshold events between two snapshots and `status`

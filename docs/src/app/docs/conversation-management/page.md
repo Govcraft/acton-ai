@@ -86,7 +86,8 @@ println!("Assistant: {}", response.text);
 The returned `CollectedResponse` includes:
 
 - `text` -- the full response text
-- `token_count` -- number of tokens used
+- `token_count` counts streamed answer events
+- `usage` contains provider-reported token counts for billing
 - `stop_reason` -- why the LLM stopped generating
 - `tool_calls` -- any tools the LLM invoked
 

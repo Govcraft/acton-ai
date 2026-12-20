@@ -217,7 +217,6 @@ All error types are `Clone + PartialEq`, making them easy to construct and asser
 ```rust
 use acton_ai::error::{
     ActonAIError, ActonAIErrorKind,
-    KernelError, KernelErrorKind,
     AgentError, AgentErrorKind,
 };
 use acton_ai::tools::error::{ToolError, ToolErrorKind};
@@ -269,11 +268,11 @@ fn tool_error_retry_classification() {
 
 #[test]
 fn errors_support_equality_comparison() {
-    let err1 = KernelError::shutting_down();
-    let err2 = KernelError::shutting_down();
+    let err1 = ActonAIError::runtime_shutdown();
+    let err2 = ActonAIError::runtime_shutdown();
     assert_eq!(err1, err2);
 
-    let err3 = KernelError::spawn_failed("reason");
+    let err3 = ActonAIError::configuration("provider", "missing");
     assert_ne!(err1, err3);
 }
 
@@ -524,7 +523,7 @@ For end-to-end tests that verify actual LLM interaction, use a local Ollama inst
 use acton_ai::prelude::*;
 
 /// Integration test requiring Ollama running locally.
-/// Run with: cargo test -- --ignored
+/// Run with: cargo nextest run --run-ignored only
 #[tokio::test]
 #[ignore = "requires running Ollama instance"]
 async fn basic_prompt_returns_response() {
@@ -606,7 +605,7 @@ async fn tool_execution_works() {
 Integration tests that require Ollama are marked with `#[ignore]`. Run them explicitly with:
 
 ```bash
-cargo test -- --ignored
+cargo nextest run --run-ignored only
 ```
 
 Make sure Ollama is running locally on port 11434 with the `qwen2.5:7b` model pulled.

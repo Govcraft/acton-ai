@@ -1,18 +1,18 @@
 # acton-ai Documentation
 
-Documentation site for [acton-ai](https://github.com/acton-ai/acton-ai) - an agentic AI framework built on the actor model.
+Documentation site for [acton-ai](https://github.com/Govcraft/acton-ai) - an agentic AI framework built on the actor model.
 
 Built with [Tailwind CSS](https://tailwindcss.com) and [Next.js](https://nextjs.org).
 
 ## Getting started
 
-Install dependencies:
+From the `docs/` directory, install dependencies with pnpm 10 on Node.js 20.
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-Run the development server:
+Start the development server.
 
 ```bash
 pnpm dev
@@ -22,8 +22,10 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 ## Building
 
+To reproduce the GitHub Pages export in `out/`, set the project base path.
+
 ```bash
-pnpm build
+NEXT_PUBLIC_BASE_PATH=/acton-ai pnpm build
 ```
 
 ## Customizing

@@ -42,7 +42,7 @@ function isH3Node(node: Node): node is H3Node {
 function getNodeText(node: Node): string {
   let text = ''
   for (let child of node.children ?? []) {
-    if (child.type === 'text') {
+    if (child.type === 'text' || child.type === 'code') {
       text += child.attributes.content ?? ''
     }
     text += getNodeText(child)
@@ -72,7 +72,7 @@ export function collectSections(
     if (isH2Node(node) || isH3Node(node)) {
       let title = getNodeText(node)
       if (title) {
-        let id = slugify(title)
+        let id = node.attributes.id ?? slugify(title)
         if (isH3Node(node)) {
           if (!sections[sections.length - 1]) {
             throw new Error(

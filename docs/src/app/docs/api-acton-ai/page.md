@@ -24,7 +24,7 @@ The name assigned to providers registered via the single-provider convenience me
 pub struct ActonAI { /* fields omitted */ }
 ```
 
-High-level facade for interacting with the ActonAI runtime. `ActonAI` encapsulates the actor runtime, kernel, and LLM providers, providing a simplified API for common operations. It handles actor setup and subscription management automatically.
+High-level facade for interacting with the ActonAI runtime. `ActonAI` manages the actor runtime, stream collector and model providers. It handles actor setup and subscription management automatically.
 
 `ActonAI` is **cheaply cloneable** via internal `Arc` -- cloning shares the same underlying runtime, providers, and configuration. All methods take `&self`.
 
@@ -218,7 +218,7 @@ Returns whether the runtime has been shut down.
 pub async fn shutdown(self) -> Result<(), ActonAIError>
 ```
 
-Shuts down the runtime gracefully, stopping all actors and releasing resources. Consumes the `ActonAI` instance.
+Consumes this `ActonAI` handle and shuts down the runtime. Provider actors cancel outstanding HTTP work when they stop. Await prompts that need to complete before calling `shutdown()`.
 
 ```rust
 runtime.shutdown().await?;
@@ -404,6 +404,8 @@ Attempts to load from a config file, ignoring errors if no config exists. Parse 
 
 ### Built-in tools configuration
 
+The [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job) filters the definitions sent to the model and applies to every call at execution time.
+
 #### `with_builtins()`
 
 ```rust
@@ -513,7 +515,7 @@ ActonAI::builder()
 pub async fn launch(self) -> Result<ActonAI, ActonAIError>
 ```
 
-Launches the ActonAI runtime with the configured settings. This spawns the actor runtime, kernel, and all LLM providers.
+Starts the actor runtime and configured providers. One stream collector subscribes to the broker at launch and routes events to each active prompt by correlation ID.
 
 **Errors:**
 
