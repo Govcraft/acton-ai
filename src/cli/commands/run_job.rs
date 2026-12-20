@@ -6,7 +6,7 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
-use crate::extract::StructuredSpec;
+use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
 use acton_reactive::prelude::tokio;
@@ -37,11 +37,18 @@ pub struct RunJobArgs {
     #[arg(long)]
     pub max_rounds: Option<usize>,
 
-    /// Validate the result against a JSON Schema file, overriding the job's
-    /// output_schema. Relative flag paths use the current directory. Print
+    /// Validate the result against a JSON Schema file, replacing the job's
+    /// answer mode. Relative flag paths use the current directory. Print
     /// the checked JSON directly or in the value field with --json.
     #[arg(long, value_name = "FILE")]
     pub schema: Option<PathBuf>,
+
+    /// Return one validated choice from a JSON array of tools with name,
+    /// description and input_schema. No tools execute. Replaces the job's
+    /// answer mode. Resolve FILE from the current directory. With --json
+    /// the choice appears in tool_call.
+    #[arg(long, value_name = "FILE", conflicts_with = "schema")]
+    pub tools: Option<PathBuf>,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -67,12 +74,49 @@ struct JobResponse<'a> {
 #[serde(rename_all = "snake_case")]
 enum Answer<'a> {
     Text(&'a str),
-    Value(&'a serde_json::Value),
+    Value(serde_json::Value),
+    ToolCall(serde_json::Value),
+}
+
+/// A flag replaces the entire answer mode. Never open a shadowed file.
+async fn answer_spec(
+    args: &RunJobArgs,
+    job: &crate::config::JobConfig,
+    config_dir: &Path,
+) -> Result<Option<AnswerSpec>, CliError> {
+    if let Some(path) = &args.tools {
+        return read_proposals(path).await.map(Some);
+    }
+    if let Some(path) = &args.schema {
+        return read_schema(path).await.map(Some);
+    }
+    if let Some(path) = &job.proposal_tools {
+        return read_proposals(&config_dir.join(path)).await.map(Some);
+    }
+    if let Some(path) = &job.output_schema {
+        return read_schema(&config_dir.join(path)).await.map(Some);
+    }
+    Ok(None)
+}
+
+async fn read_proposals(path: &Path) -> Result<AnswerSpec, CliError> {
+    let bytes = tokio::fs::read(path).await.map_err(|err| {
+        CliError::configuration(format!(
+            "cannot read proposal tools {}: {err}",
+            path.display()
+        ))
+    })?;
+    let tools = serde_json::from_slice(&bytes).map_err(|err| {
+        CliError::configuration(format!("invalid proposal tools {}: {err}", path.display()))
+    })?;
+    AnswerSpec::proposals(tools).map_err(|err| {
+        CliError::configuration(format!("invalid proposal tools {}: {err}", path.display()))
+    })
 }
 
 /// Load only the selected job's schema, before the runtime can start tools
 /// or issue a model request. Tool parameters must be a JSON object.
-async fn read_schema(path: &Path) -> Result<StructuredSpec, CliError> {
+async fn read_schema(path: &Path) -> Result<AnswerSpec, CliError> {
     let bytes = tokio::fs::read(path).await.map_err(|err| {
         CliError::configuration(format!(
             "cannot read output schema {}: {err}",
@@ -83,13 +127,15 @@ async fn read_schema(path: &Path) -> Result<StructuredSpec, CliError> {
         .map_err(|err| {
             CliError::configuration(format!("invalid output schema {}: {err}", path.display()))
         })?;
-    StructuredSpec::for_schema(schema.into()).map_err(|err| {
-        CliError::configuration(format!(
-            "invalid output schema {} at #{}: {err}",
-            path.display(),
-            err.instance_path()
-        ))
-    })
+    StructuredSpec::for_schema(schema.into())
+        .map(AnswerSpec::Value)
+        .map_err(|err| {
+            CliError::configuration(format!(
+                "invalid output schema {} at #{}: {err}",
+                path.display(),
+                err.instance_path()
+            ))
+        })
 }
 
 /// Apply template substitution to a message template.
@@ -142,7 +188,7 @@ pub async fn execute(
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Step 1: Load config to find the job definition
-    let (loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
+    let (mut loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
 
     // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
@@ -155,6 +201,7 @@ pub async fn execute(
 
     // Config parsing guarantees exactly one source. Read a file only once,
     // keeping the prompt sent to the model and saved in a new session identical.
+    let answer = answer_spec(args, &job, &config_dir).await?;
     let system_prompt = if let Some(file) = &job.system_prompt_file {
         let path = config_dir.join(file);
         tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -166,11 +213,6 @@ pub async fn execute(
         })?
     } else {
         job.system_prompt.unwrap_or_default()
-    };
-    let schema = match (&args.schema, &job.output_schema) {
-        (Some(path), _) => Some(read_schema(path).await?),
-        (None, Some(path)) => Some(read_schema(&config_dir.join(path)).await?),
-        (None, None) => None,
     };
 
     // Step 3: Read stdin as {{input}} if not a TTY
@@ -201,7 +243,15 @@ pub async fn execute(
     let effective_provider = job.provider.as_deref().or(provider_override);
 
     // Step 6: Bootstrap runtime
-    let tools = job.tools.as_deref().map(expand_tools);
+    let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
+        // A proposal is data. Avoid launching external programs or loading
+        // skills even if the normal tool set includes an executable namesake.
+        loaded_config.mcp_servers.clear();
+        loaded_config.skills = None;
+        Some(Vec::new())
+    } else {
+        job.tools.as_deref().map(expand_tools)
+    };
     let rt = CliRuntime::from_config(
         loaded_config,
         config_path,
@@ -234,7 +284,7 @@ pub async fn execute(
         prompt = prompt.max_tool_rounds(max);
     }
 
-    let result = finish_job(&rt, prompt, schema, args, output, &message, &system_prompt).await;
+    let result = finish_job(&rt, prompt, answer, args, output, &message, &system_prompt).await;
     // A failed extraction still needs to drain the runtime. Keep the
     // original diagnostic if shutdown also fails.
     result.and(rt.shutdown().await)
@@ -243,18 +293,24 @@ pub async fn execute(
 async fn finish_job(
     rt: &CliRuntime,
     prompt: PromptBuilder,
-    schema: Option<StructuredSpec>,
+    spec: Option<AnswerSpec>,
     args: &RunJobArgs,
     output: &OutputWriter,
     message: &str,
     system_prompt: &str,
 ) -> Result<(), CliError> {
-    let (response, value) = match schema {
+    let (response, answer) = match spec {
         Some(spec) => {
+            let proposal = spec.is_proposal();
             let (mut response, value) = prompt.extract_with_spec(spec).await?;
             // Plain output and session history both use the validated answer.
             response.text = value.to_string();
-            (response, Some(value))
+            let answer = if proposal {
+                Answer::ToolCall(value)
+            } else {
+                Answer::Value(value)
+            };
+            (response, Some(answer))
         }
         None => (prompt.collect().await?, None),
     };
@@ -264,9 +320,7 @@ async fn finish_job(
             output.write_json(&JobResponse {
                 metadata: ResponseMetadata::from(&response),
                 job: &args.name,
-                answer: value
-                    .as_ref()
-                    .map_or(Answer::Text(&response.text), Answer::Value),
+                answer: answer.unwrap_or(Answer::Text(&response.text)),
                 token_count: response.token_count,
             })?;
         }
@@ -388,6 +442,7 @@ mod tests {
                 system_prompt_file: None,
                 message_template: None,
                 output_schema: None,
+                proposal_tools: None,
                 provider: None,
                 extra_body: crate::llm::ExtraBody::default(),
                 tools: None,

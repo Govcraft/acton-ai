@@ -1,5 +1,6 @@
 //! Exercise CLI schema delivery, provider feedback and the final output contract.
 mod mock_llm;
+mod run_job_proposals;
 
 use acton_ai::extract::STRUCTURED_OUTPUT_TOOL;
 use mock_llm::{provider_toml, runtime_pointed_at, tool_named, MockServer, Round};
