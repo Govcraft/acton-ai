@@ -49,6 +49,11 @@ pub struct Cli {
     pub command: Commands,
 }
 
+const RESPONSE_HELP: &str = "With --json, schemaVersion 2 reports the final stop_reason. \
+    A value of max_tokens signals a truncated response.\n\
+    Usage sums all rounds. input_tokens excludes cached input. output_tokens includes \
+    reasoning_tokens. Unreported counts are zero.";
+
 /// Available CLI commands.
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -70,14 +75,15 @@ pub enum Commands {
                               Resume session: acton-ai chat --session work\n\n\
                             JSON OUTPUT:\n  \
                               With --json, single-shot responses are one line:\n    \
-                              {\"schemaVersion\":1,\"session\":\"main\",\"role\":\"assistant\",\n     \
-                               \"text\":\"...\",\"tokenCount\":42}\n  \
-                              Schema is versioned — consumers should branch on schemaVersion."
+                              {\"schemaVersion\":2,\"session\":\"main\",\"role\":\"assistant\",\n     \
+                               \"text\":\"...\",\"tokenCount\":42,\"stop_reason\":\"end_turn\",\n     \
+                               \"input_tokens\":90,\"output_tokens\":60,\"reasoning_tokens\":12}",
+        after_long_help = RESPONSE_HELP
     )]
     Chat(commands::chat::ChatArgs),
 
     /// Execute a named job from the configuration file.
-    #[command(name = "run-job")]
+    #[command(name = "run-job", after_long_help = RESPONSE_HELP)]
     RunJob(commands::run_job::RunJobArgs),
 
     /// Manage persistent sessions (list, show, delete).
