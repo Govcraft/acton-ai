@@ -29,7 +29,7 @@ Single-shot chat and jobs now include `schemaVersion`, `stop_reason` and three u
 
 ## Run a job with a prompt and schema on disk
 
-Copy [the three starter files](https://github.com/Govcraft/acton-ai/tree/main/skills/acton-ai/assets) together. In `jobs.toml`, choose your server and a model that supports named tool calls. The judge needs only these settings.
+Copy [the 0.40 starter files](https://github.com/Govcraft/acton-ai/tree/v0.40.0/skills/acton-ai/assets) together. In `jobs.toml`, choose your server and a model that supports named tool calls. The judge needs only these settings.
 
 ```toml
 default_provider = "local"
@@ -69,7 +69,7 @@ The validated result replaces `text` with `value` in the version 2 response. Wit
 }
 ```
 
-The [Acton AI CLI skill](https://github.com/Govcraft/acton-ai/tree/main/skills/acton-ai) includes a complete rewrite and judge pipeline. See [Installation](/docs/installation#install-the-cli-skill) to use it in a coding agent.
+The [0.40 CLI skill](https://github.com/Govcraft/acton-ai/tree/v0.40.0/skills/acton-ai) includes a complete rewrite and judge pipeline. See [Installation](/docs/installation#install-the-cli-skill) to use it in a coding agent.
 
 ## Pass model-specific fields
 

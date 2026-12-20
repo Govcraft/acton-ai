@@ -28,6 +28,8 @@ cp -R skills/acton-ai "$HOME/.codex/skills/"
 
 Start a new session and ask `$acton-ai` to run the starter jobs with your provider. The [upgrade guide](/docs/upgrading-to-0-40#run-a-job-with-a-prompt-and-schema-on-disk) also walks through the judge job step by step.
 
+For [tool proposals and per-call settings](/docs/running-jobs), use the CLI and skill from the same checkout after 0.40.0. Run `cargo run -p acton-ai --bin acton-ai -- run-job --help` from the repository root to see the available options without replacing your installed CLI.
+
 ## Add the library
 
 ```bash

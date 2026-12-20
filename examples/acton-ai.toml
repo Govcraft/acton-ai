@@ -21,6 +21,15 @@ timeout_secs = 300
 # requests_per_minute = 100
 # tokens_per_minute = 0
 
+# Set sampling defaults per job and override them for a single attempt.
+# acton-ai --set providers.ollama.timeout_secs=90 run-job write --seed 43 < brief.txt
+# [jobs.write]
+# system_prompt = "Write a short story from this brief."
+# temperature = 1.0
+# seed = 42
+# max_tokens = 800
+# tools = []
+
 # Uncomment and add your API key to enable Claude
 # [providers.claude]
 # type = "anthropic"
