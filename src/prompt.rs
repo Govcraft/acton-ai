@@ -604,8 +604,11 @@ impl PromptBuilder {
 
     /// Sets a callback to be called for each token.
     ///
-    /// Tokens are delivered in order as they are received from the LLM.
-    /// This is the primary way to stream output to the user.
+    /// Tokens arrive in stream order. Keep the callback short. When this
+    /// callback or a [`token_target`](Self::token_target) is set, the prompt
+    /// queues token copies separately from the collected text. The queue
+    /// has no fixed capacity, so memory grows with the number of unprocessed
+    /// tokens if the consumer falls behind.
     ///
     /// # Example
     ///
@@ -1030,6 +1033,8 @@ impl PromptBuilder {
     /// Forwards each token to the target actor in stream order.
     ///
     /// The actor must handle [`StreamToken`](crate::conversation::StreamToken).
+    /// If its inbox fills, tokens wait in this prompt's queue as described
+    /// in [`on_token`](Self::on_token). Other prompts can keep streaming.
     ///
     /// This is used internally by [`Conversation::send_streaming`](crate::conversation::Conversation::send_streaming).
     #[must_use]
