@@ -27,6 +27,7 @@ use crate::config;
 use crate::facade::ActonAI;
 use crate::memory::persistence::{initialize_schema, open_database};
 use crate::memory::PersistenceConfig;
+use crate::tools::builtins::BuiltinTools;
 use libsql::Connection;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -56,62 +57,62 @@ impl CliRuntime {
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
     ) -> Result<Self, CliError> {
-        // Load config — try explicit path first, then default search paths.
-        // Track the source path so we can log it at info level for operators
-        // trying to understand which file wins.
-        let (loaded_config, resolved_config_path) = if let Some(path) = config_path {
-            let cfg = config::from_path(path).map_err(|e| {
-                CliError::configuration(format!(
-                    "failed to load config from {}: {e}",
-                    path.display()
-                ))
-            })?;
-            (Some(cfg), Some(path.clone()))
-        } else {
-            let found = config::search_paths().into_iter().find(|p| p.exists());
-            match &found {
-                Some(p) => (
-                    Some(config::from_path(p).map_err(|e| {
-                        CliError::configuration(format!(
-                            "failed to load config from {}: {e}",
-                            p.display()
-                        ))
-                    })?),
-                    found.clone(),
-                ),
-                None => (None, None),
-            }
+        let config = Self::load_config(config_path)?;
+        Self::from_config(config, config_path, provider_override, skill_paths, None).await
+    }
+
+    /// Resolve the file once so job selection and launch use the same settings.
+    pub(super) fn load_config(
+        config_path: Option<&PathBuf>,
+    ) -> Result<config::ActonAIConfig, CliError> {
+        let resolved = config_path.cloned().or_else(|| {
+            config::search_paths()
+                .into_iter()
+                .find(|path| path.exists())
+        });
+        let Some(path) = resolved else {
+            tracing::info!("no config file found; using defaults");
+            return Ok(config::ActonAIConfig::default());
         };
+        let config = config::from_path(&path).map_err(|e| {
+            CliError::configuration(format!(
+                "failed to load config from {}: {e}",
+                path.display()
+            ))
+        })?;
+        tracing::info!(path = %path.display(), "loaded config");
+        Ok(config)
+    }
 
-        match &resolved_config_path {
-            Some(p) => tracing::info!(path = %p.display(), "loaded config"),
-            None => tracing::info!("no config file found; using defaults"),
+    /// Launch with an optional list of the exact tool names a job requested.
+    pub(super) async fn from_config(
+        config: config::ActonAIConfig,
+        config_path: Option<&PathBuf>,
+        provider_override: Option<&str>,
+        skill_paths: &[PathBuf],
+        tools: Option<&[&str]>,
+    ) -> Result<Self, CliError> {
+        for (name, p) in &config.providers {
+            tracing::info!(
+                provider = %name,
+                provider_type = %p.provider_type,
+                model = %p.model,
+                base_url = %p.base_url.as_deref().unwrap_or(""),
+                "provider configured",
+            );
         }
-
-        if let Some(cfg) = &loaded_config {
-            for (name, p) in &cfg.providers {
-                tracing::info!(
-                    provider = %name,
-                    provider_type = %p.provider_type,
-                    model = %p.model,
-                    base_url = %p.base_url.as_deref().unwrap_or(""),
-                    "provider configured",
-                );
-            }
-            if let Some(default) = &cfg.default_provider {
-                let model = cfg
-                    .providers
-                    .get(default)
-                    .map(|p| p.model.as_str())
-                    .unwrap_or("?");
-                tracing::info!(
-                    default_provider = %default,
-                    model = %model,
-                    "config default provider",
-                );
-            }
+        if let Some(default) = &config.default_provider {
+            let model = config
+                .providers
+                .get(default)
+                .map(|p| p.model.as_str())
+                .unwrap_or("?");
+            tracing::info!(
+                default_provider = %default,
+                model = %model,
+                "config default provider",
+            );
         }
-
         if let Some(provider) = provider_override {
             tracing::info!(provider = %provider, "provider override from CLI");
         }
@@ -130,15 +131,23 @@ impl CliRuntime {
             builder = builder.with_skill_paths(skill_paths);
         }
 
-        if let Some(cfg) = loaded_config {
-            builder = builder.apply_config(cfg)?;
-        }
+        builder = builder.apply_config(config)?;
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
         }
 
-        builder = builder.with_builtins();
+        builder = if let Some(names) = tools {
+            let mut builtins = BuiltinTools::available();
+            builtins.retain(|name| names.contains(name));
+            if builtins.is_empty() {
+                builder
+            } else {
+                builder.with_builtin_tools(&builtins)
+            }
+        } else {
+            builder.with_builtins()
+        };
 
         // Unconditional, and not something the config file can switch off: the
         // alternative to draining on SIGTERM is dying mid-turn, and a turn that
@@ -147,6 +156,22 @@ impl CliRuntime {
         builder = builder.drain_on_sigterm();
 
         let ai = builder.launch().await?;
+
+        // Skill and MCP tool names are only known after discovery. An
+        // unavailable name must never silently widen the job's tool set.
+        if let Some(names) = tools {
+            let available = ai.injected_tool_names();
+            if let Some(name) = names
+                .iter()
+                .copied()
+                .find(|&name| !available.iter().any(|tool| tool == name))
+            {
+                ai.shutdown().await?;
+                return Err(CliError::configuration(format!(
+                    "unknown job tool '{name}'"
+                )));
+            }
+        }
 
         // Only now: with `Type=notify`, systemd holds `systemctl start` open
         // until this arrives, so it has to mean "providers resolved, tools

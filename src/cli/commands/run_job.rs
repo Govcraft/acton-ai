@@ -6,6 +6,7 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::runtime::CliRuntime;
+use crate::tools::builtins::BuiltinTools;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
@@ -73,6 +74,20 @@ fn available_job_names(
         .unwrap_or_default()
 }
 
+/// Expand the job wildcard to built-ins only. MCP and skill tools use
+/// their exact provider-facing names.
+fn expand_tools(names: &[String]) -> Vec<&str> {
+    let mut tools = Vec::new();
+    for name in names {
+        if name == "*" {
+            tools.extend(BuiltinTools::available());
+        } else {
+            tools.push(name.as_str());
+        }
+    }
+    tools
+}
+
 /// Execute the run-job command.
 pub async fn execute(
     args: &RunJobArgs,
@@ -81,17 +96,7 @@ pub async fn execute(
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Step 1: Load config to find the job definition
-    let loaded_config = if let Some(path) = config_path {
-        crate::config::from_path(path).map_err(|e| {
-            CliError::configuration(format!(
-                "failed to load config from {}: {e}",
-                path.display()
-            ))
-        })?
-    } else {
-        crate::config::load()
-            .map_err(|e| CliError::configuration(format!("failed to load config: {e}")))?
-    };
+    let loaded_config = CliRuntime::load_config(config_path)?;
 
     // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
@@ -130,10 +135,21 @@ pub async fn execute(
     let effective_provider = job.provider.as_deref().or(provider_override);
 
     // Step 6: Bootstrap runtime
-    let rt = CliRuntime::new(config_path, effective_provider, &[]).await?;
+    let tools = job.tools.as_deref().map(expand_tools);
+    let rt = CliRuntime::from_config(
+        loaded_config,
+        config_path,
+        effective_provider,
+        &[],
+        tools.as_deref(),
+    )
+    .await?;
 
     // Step 7: Build and execute the prompt
     let mut prompt = rt.ai.prompt(&message).system(&job.system_prompt);
+    if let Some(names) = tools {
+        prompt = prompt.only_tools(&names);
+    }
 
     // Apply provider override if the job specifies one and it differs from default
     if let Some(provider_name) = &job.provider {
