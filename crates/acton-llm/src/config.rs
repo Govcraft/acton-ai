@@ -117,7 +117,8 @@ pub struct SamplingParams {
 
     /// Limits sampling to the top K most likely tokens.
     ///
-    /// Supported by Anthropic. Not supported by OpenAI (ignored).
+    /// Sent to Anthropic, Ollama, and custom OpenAI-compatible providers.
+    /// Omitted for the OpenAI provider, which rejects this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
 
@@ -278,6 +279,10 @@ impl SamplingParams {
 pub struct ProviderConfig {
     /// The type of LLM provider
     pub provider_type: ProviderType,
+    /// The OpenAI wire protocol is shared by OpenAI and compatible servers.
+    /// Keep the latter's sampling extensions independent of URL overrides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) openai_extensions: bool,
     /// The API key for authentication (may be empty for local providers)
     pub api_key: String,
     /// The model to use (e.g., "claude-sonnet-4-20250514")
@@ -439,6 +444,7 @@ impl ProviderConfig {
     pub fn anthropic(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Anthropic,
+            openai_extensions: false,
             api_key: api_key.into(),
             model: "claude-sonnet-4-20250514".to_string(),
             max_tokens: 4096,
@@ -475,6 +481,7 @@ impl ProviderConfig {
     pub fn ollama(model: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::ollama(),
+            openai_extensions: true,
             api_key: String::new(),
             model: model.into(),
             max_tokens: 4096,
@@ -509,6 +516,7 @@ impl ProviderConfig {
     pub fn openai(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::openai(),
+            openai_extensions: false,
             api_key: api_key.into(),
             model: "gpt-4o".to_string(),
             max_tokens: 4096,
@@ -545,6 +553,7 @@ impl ProviderConfig {
         let base_url_string = base_url.into();
         Self {
             provider_type: ProviderType::openai_compatible(&base_url_string),
+            openai_extensions: true,
             api_key: String::new(),
             model: model.into(),
             max_tokens: 4096,
@@ -564,6 +573,8 @@ impl ProviderConfig {
     /// Sets the provider type.
     #[must_use]
     pub fn with_provider_type(mut self, provider_type: ProviderType) -> Self {
+        self.openai_extensions = matches!(provider_type, ProviderType::OpenAI { .. })
+            && provider_type != ProviderType::openai();
         self.provider_type = provider_type;
         self
     }

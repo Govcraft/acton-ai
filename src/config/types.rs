@@ -4,9 +4,7 @@
 //! and sandbox settings in configuration files.
 
 use crate::error::ActonAIError;
-use crate::llm::{
-    CircuitBreakerConfig, ProviderConfig, ProviderType, RateLimitConfig, SamplingParams,
-};
+use crate::llm::{CircuitBreakerConfig, ProviderConfig, RateLimitConfig, SamplingParams};
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -921,7 +919,7 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
 
-    /// Limits sampling to the top K most likely tokens (Anthropic only).
+    /// Limits sampling to the top K tokens on Anthropic, Ollama, and OpenAI-compatible providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
 
@@ -1312,9 +1310,8 @@ impl NamedProviderConfig {
 
         // Apply overrides
         if let Some(ref url) = self.base_url {
-            config = config
-                .with_base_url(url)
-                .with_provider_type(ProviderType::openai_compatible(url));
+            // A proxy changes the endpoint without changing the provider's protocol.
+            config = config.with_base_url(url);
         }
 
         if let Some(secs) = self.timeout_secs {
@@ -1873,6 +1870,33 @@ mod tests {
         assert_eq!(provider.model, "claude-3-haiku-20240307");
         assert_eq!(provider.max_tokens, 1024);
         assert_eq!(provider.timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn proxy_url_preserves_the_configured_protocol_and_sampling_defaults() {
+        let url = "http://127.0.0.1:8080/v1";
+        for (kind, expected) in [
+            ("openai", ProviderConfig::openai("")),
+            (
+                "openai-compatible",
+                ProviderConfig::openai_compatible(url, "local"),
+            ),
+            ("ollama", ProviderConfig::ollama("local")),
+            ("anthropic", ProviderConfig::anthropic("")),
+        ] {
+            let file: NamedProviderConfig = toml::from_str(&format!(
+                "type = '{kind}'\nmodel = 'local'\nbase_url = '{url}'\ntop_k = 64"
+            ))
+            .unwrap();
+            assert_eq!(
+                file.to_provider_config(),
+                expected
+                    .with_model("local")
+                    .with_base_url(url)
+                    .with_top_k(64),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
