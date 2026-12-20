@@ -19,6 +19,8 @@ use std::time::Duration;
 /// This structure maps directly to the TOML configuration file format:
 ///
 /// ```toml
+/// default_provider = "ollama"
+///
 /// [providers.claude]
 /// type = "anthropic"
 /// model = "claude-sonnet-4-20250514"
@@ -28,8 +30,6 @@ use std::time::Duration;
 /// type = "ollama"
 /// model = "qwen2.5:7b"
 /// base_url = "http://localhost:11434/v1"
-///
-/// default_provider = "ollama"
 ///
 /// [sandbox]
 /// hardening = "besteffort"    # "off" | "besteffort" | "enforce"
@@ -831,8 +831,8 @@ impl ActonAIConfig {
 
     /// Returns the effective default provider name.
     ///
-    /// Returns the explicitly set default, or if exactly one provider
-    /// is defined, returns that provider's name.
+    /// Use an explicit default, the only provider, or the provider named
+    /// `default`, in the same order as the runtime.
     #[must_use]
     pub fn effective_default(&self) -> Option<&str> {
         if let Some(ref name) = self.default_provider {
@@ -843,7 +843,9 @@ impl ActonAIConfig {
             return self.providers.keys().next().map(String::as_str);
         }
 
-        None
+        self.providers
+            .contains_key(crate::facade::DEFAULT_PROVIDER_NAME)
+            .then_some(crate::facade::DEFAULT_PROVIDER_NAME)
     }
 
     /// Returns true if the configuration has no providers defined.
@@ -861,11 +863,22 @@ impl ActonAIConfig {
 
 pub use acton_mcp::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 
+// TOML accepts NaN and infinity. A JSON request would silently turn either
+// into null, losing the requested setting.
+fn finite_sample<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(de)?;
+    if value.is_some_and(|v| !v.is_finite()) {
+        return Err(serde::de::Error::custom("expected a finite number"));
+    }
+    Ok(value)
+}
+
 /// Configuration for a single named provider.
 ///
 /// Anthropic, OpenAI, Ollama and OpenAI-compatible endpoints share this
 /// format. The selected type determines sampling support and rate defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamedProviderConfig {
     /// Choose `anthropic`, `openai`, `ollama` or `openai-compatible`.
     #[serde(rename = "type")]
@@ -923,7 +936,11 @@ pub struct NamedProviderConfig {
     pub rate_limit: Option<RateLimitFileConfig>,
 
     /// Controls randomness in generation (0.0 to 1.0 for Anthropic, 0.0 to 2.0 for OpenAI).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
 
     /// Limits sampling to the top K tokens on Anthropic, Ollama, and OpenAI-compatible providers.
@@ -931,15 +948,27 @@ pub struct NamedProviderConfig {
     pub top_k: Option<u32>,
 
     /// Nucleus sampling threshold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub top_p: Option<f64>,
 
     /// Penalizes tokens based on frequency (OpenAI only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency_penalty: Option<f64>,
 
     /// Penalizes tokens based on presence (OpenAI only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub presence_penalty: Option<f64>,
 
     /// Seed for deterministic generation (OpenAI only).
@@ -1735,6 +1764,19 @@ pub struct PersistenceFileConfig {
     pub db_path: Option<String>,
 }
 
+impl PersistenceFileConfig {
+    /// Resolve relative paths from the selected TOML directory. SQLite's
+    /// in-memory database uses a special name rather than a path.
+    pub(crate) fn resolve_path(&mut self, config_dir: &std::path::Path) {
+        if let Some(path) = &mut self.db_path {
+            if path != ":memory:" {
+                let expanded = expand_home(std::path::Path::new(path));
+                *path = config_dir.join(expanded).to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
 /// CLI-specific configuration for the `[cli]` section.
 ///
 /// ```toml
@@ -1769,6 +1811,7 @@ pub struct CliFileConfig {
 /// max_tool_rounds = 10
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobConfig {
     /// Literal system prompt for this job, including an explicit empty string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1798,6 +1841,58 @@ pub struct JobConfig {
     #[serde(default)]
     pub provider: Option<String>,
 
+    /// Maximum tokens to generate per model call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// Sampling temperature.
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub temperature: Option<f64>,
+
+    /// Limit sampling to the K most likely tokens on supporting endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+
+    /// Nucleus sampling threshold.
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub top_p: Option<f64>,
+
+    /// Frequency penalty on compatible endpoints.
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frequency_penalty: Option<f64>,
+
+    /// Presence penalty on compatible endpoints.
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub presence_penalty: Option<f64>,
+
+    /// Sampling seed for reproducible attempts on supporting endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+
+    /// Replace the provider's stop sequences. An empty array clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+
+    /// Reasoning budget. Use `"none"` to request no reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+
     /// Provider-specific request fields for this job. Top-level keys override
     /// those in the selected provider's `extra_body` for this job only.
     #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
@@ -1814,6 +1909,24 @@ pub struct JobConfig {
     /// Default: 10
     #[serde(default)]
     pub max_tool_rounds: Option<usize>,
+}
+
+impl JobConfig {
+    /// Request settings for this job, before any CLI or provider defaults.
+    pub(crate) fn sampling(&self) -> SamplingParams {
+        SamplingParams {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            stop_sequences: self.stop_sequences.clone(),
+            reasoning_effort: self.reasoning_effort,
+            extra_body: self.extra_body.clone(),
+            ..SamplingParams::default()
+        }
+    }
 }
 
 /// Validate the prompt source while the job name is available for diagnostics.

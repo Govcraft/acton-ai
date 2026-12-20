@@ -1,6 +1,6 @@
 [package]
 name = "acton-ai"
-version = "0.40.0"
+version = "0.41.0"
 rust-version = "1.89"
 edition = "2021"
 description = "An agentic AI framework where each agent is an actor"
@@ -151,6 +151,7 @@ acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-feat
 acton-llm = { version = "0.3.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
 tokio = { version = "1.54.2", features = ["signal"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
+serde_ignored = "0.1.14"
 
 [dev-dependencies]
 anyhow = "1.0.100"

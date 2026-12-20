@@ -3,6 +3,31 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Offer native tools with `proposal_tools` or `run-job --tools FILE`.
+  Acton returns one validated `tool_call` without executing any tools.
+  [#31](https://github.com/Govcraft/acton-ai/issues/31)
+- Set `seed`, `max_tokens`, sampling settings and reasoning effort on jobs
+  or pass them directly to `chat` and `run-job`. Each flag overrides the
+  corresponding job and provider setting for the current invocation.
+  [#32](https://github.com/Govcraft/acton-ai/issues/32)
+- Use `--set PATH=VALUE` and `--unset PATH` to change TOML settings in
+  memory for one invocation. Preview the result with `config --json`.
+
+### Changed
+
+- Job and provider tables reject unknown fields. Correct misspelled keys
+  or place model-specific request fields under `extra_body`.
+- `run-job --provider` overrides a job's configured provider. Chat honors
+  `cli.default_session` and `cli.default_system_prompt`. Sessions use
+  `persistence.db_path` when set, resolving relative paths beside the TOML.
+- Update exhaustive Rust literals for `Cli`, `ChatArgs`, `RunJobArgs` and
+  `JobConfig`. See the [job and configuration guide](docs/src/app/docs/running-jobs/page.md)
+  for examples and migration details.
+
 ## 0.40.0 - 2026-12-20
 
 ### Added

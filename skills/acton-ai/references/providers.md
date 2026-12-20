@@ -24,6 +24,29 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 Use the provider's actual model identifier. Check support for sampling and reasoning options. Omitting `reasoning_effort` uses the server default. `"none"` explicitly requests no reasoning on compatible models. Anthropic ignores this specific setting. Use `api_key_env` or `api_key_file` for credentials. Avoid printing the full config, messages or request body in diagnostics.
 
+## Change one invocation
+
+Check for `--seed` and `--set` in the command help. For each attempt, pass a seed directly. With the starter files, the first retry can use seed 43.
+
+```sh
+attempt=1
+acton-ai --config jobs.toml --set providers.local.timeout_secs=90 \
+  run-job rewrite --param audience=editors --temperature 1 --seed "$((42 + attempt))" --json < draft.txt
+```
+
+For `chat` and `run-job` use `--max-tokens`, `--temperature`, `--top-k`, `--top-p`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--reasoning-effort` and repeatable `--stop-sequence TEXT`. The same fields on a job use snake case, including `stop_sequences` for the whole list. Flags win per field, then the job, then the selected provider. A seed helps reproduce a sample only on servers that honor it.
+
+Use repeatable `--set PATH=VALUE` for other config fields. It edits the named TOML layer in memory before those precedence rules apply. A job seed still wins over `--set providers.local.seed=43`. Use `--seed 43` to override both. Values accept TOML scalars, arrays and inline tables. Quote the whole assignment in the shell to keep TOML quotes intact. Keep credentials out of command arguments.
+
+```sh
+acton-ai --config jobs.toml --set 'jobs.rewrite.tools=[]' --set 'jobs.rewrite.stop_sequences=["END"]' --json config |
+  jq '.config.jobs.rewrite | {tools,stop_sequences}'
+acton-ai --config jobs.toml --unset jobs.judge.system_prompt_file \
+  --set 'jobs.judge.system_prompt="Check factual accuracy."' run-job judge --json < draft.txt
+```
+
+`--unset PATH` removes an existing key first. Assignments then apply in order. Use this to switch between mutually exclusive sources, or to fall back to a provider setting. Misspelled provider and job keys fail at load time. Files stay unchanged.
+
 ## Pass a model-specific option
 
 Use an existing setting for standard fields such as `temperature` or `top_k`. For other fields, use the exact wire key and the JSON type the server documents. A named provider can set defaults for all of its requests. Jobs and invocations can overlay them. For example, to use an already loaded adapter only for rewriting, add this key under `[jobs.rewrite]` in the [starter](../assets/jobs.toml).

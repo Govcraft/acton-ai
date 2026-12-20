@@ -23,6 +23,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
+use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::ActonAI;
 use crate::memory::persistence::{initialize_schema, open_database};
@@ -52,35 +53,33 @@ impl CliRuntime {
     /// `skill_paths` appends to whatever `[skills] paths` the loaded config
     /// supplied — CLI and config union. Passing `&[]` is equivalent to
     /// supplying no programmatic skill paths.
-    pub async fn new(
-        config_path: Option<&PathBuf>,
+    pub async fn new<'a>(
+        config_path: impl Into<ConfigSource<'a>>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
     ) -> Result<Self, CliError> {
-        let (config, _) = Self::load_config(config_path)?;
-        Self::from_config(config, config_path, provider_override, skill_paths, None).await
+        let source = config_path.into();
+        let (config, _) = Self::load_config(source)?;
+        Self::from_config(
+            config,
+            source.explicit,
+            provider_override,
+            skill_paths,
+            None,
+        )
+        .await
     }
 
     /// Return the config and its directory so job files resolve relative to
     /// the same source, including when the config was discovered automatically.
     pub(super) fn load_config(
-        config_path: Option<&PathBuf>,
+        source: ConfigSource<'_>,
     ) -> Result<(config::ActonAIConfig, PathBuf), CliError> {
-        let resolved = config_path.cloned().or_else(|| {
-            config::search_paths()
-                .into_iter()
-                .find(|path| path.exists())
-        });
+        let (config, resolved) = source.load()?;
         let Some(path) = resolved else {
-            tracing::info!("no config file found; using defaults");
-            return Ok((config::ActonAIConfig::default(), PathBuf::new()));
+            tracing::info!("no config file found");
+            return Ok((config, PathBuf::new()));
         };
-        let config = config::from_path(&path).map_err(|e| {
-            CliError::configuration(format!(
-                "failed to load config from {}: {e}",
-                path.display()
-            ))
-        })?;
         tracing::info!(path = %path.display(), "loaded config");
         let config_dir = path.parent().map(PathBuf::from).unwrap_or_default();
         Ok((config, config_dir))
@@ -133,6 +132,7 @@ impl CliRuntime {
             builder = builder.with_skill_paths(skill_paths);
         }
 
+        let db_path = resolve_db_path(config_path, &config);
         builder = builder.apply_config(config)?;
 
         if let Some(provider) = provider_override {
@@ -184,7 +184,6 @@ impl CliRuntime {
             tracing::info!(socket = %socket.display(), "introspection socket listening");
         }
 
-        let db_path = resolve_db_path(config_path);
         tracing::info!(
             default_provider = %ai.default_provider_name(),
             provider_count = ai.provider_count(),
@@ -221,7 +220,13 @@ impl CliRuntime {
 }
 
 /// Resolve the database path from config or XDG data directory.
-pub(crate) fn resolve_db_path(config_path: Option<&PathBuf>) -> String {
+pub(crate) fn resolve_db_path(
+    config_path: Option<&PathBuf>,
+    config: &config::ActonAIConfig,
+) -> String {
+    if let Some(path) = config.persistence.as_ref().and_then(|p| p.db_path.as_ref()) {
+        return path.clone();
+    }
     // If a config path is given, put the DB next to it
     if let Some(path) = config_path {
         if let Some(parent) = path.parent() {

@@ -301,6 +301,23 @@ runtime.conversation()
     .await;
 ```
 
+#### `sampling()`
+
+```rust
+pub fn sampling(self, params: SamplingParams) -> Self
+```
+
+Apply [sampling parameters](/docs/providers-and-configuration#available-parameters) to every turn of this conversation. Unset fields inherit the provider defaults. The conversation actor keeps the settings separate from persisted message history.
+
+```rust
+let conv = runtime.conversation()
+    .sampling(SamplingParams::default().with_seed(43).with_temperature(1.0))
+    .build()
+    .await;
+```
+
+`sampling` replaces the whole set, including any extra request fields. Call `.extra_body(fields)` afterward to replace just those fields.
+
 #### `restore()`
 
 ```rust

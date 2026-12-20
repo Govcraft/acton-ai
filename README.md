@@ -426,6 +426,24 @@ OpenAI and compatible models accept `"none"`, `"minimal"`, `"low"`,
 `"medium"` or `"high"`. Omit `reasoning_effort` to keep the server default.
 Anthropic ignores this option.
 
+### Override settings for one call
+
+On main after 0.40.0, pass `--seed`, `--temperature`, `--max-tokens` and
+other sampling options directly to `chat` or `run-job`. A flag wins over the
+job's setting, then the provider's. `--provider` also overrides the job.
+For other settings, use `--set` to edit a TOML key for this invocation.
+`--unset` removes an existing key before assignments are applied.
+
+```bash
+acton-ai --set providers.judge.timeout_secs=90 chat --provider judge --seed 43 -m "Check this claim."
+acton-ai --set 'jobs.write.tools=[]' run-job write --temperature 1 --seed 43 < draft.txt
+```
+
+Use `config --json` with the same `--set` and `--unset` options to preview
+the settings. The file stays unchanged. See the
+[job and configuration guide](docs/src/app/docs/running-jobs/page.md)
+for supported flags, precedence and a retry example.
+
 ### Model-specific request fields
 
 Add an `extra_body` object using the server's own field names. For example,
@@ -1146,6 +1164,23 @@ Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
 and `reasoning_tokens` cover all rounds. The existing `tokenCount` (chat)
 and `token_count` (jobs) count streamed events.
 
+### Let the model propose an action
+
+On main after 0.40.0, `proposal_tools` points to a
+[JSON array of native tool definitions](skills/acton-ai/assets/outline-tools.json).
+Acton returns one validated choice and executes no tools. Use the
+`edit-outline` job in the starter files to try it.
+
+```bash
+printf '%s\n' 'Remove passage 3 because it repeats passage 1.' |
+  acton-ai --config skills/acton-ai/assets/jobs.toml run-job edit-outline --json
+```
+
+Look for `"tool_call":{"name":"drop_passage","arguments":{"passage":3}}`.
+The caller decides whether to apply it. Use `--tools FILE` to replace the
+choices for one call. A missing call or exhausted validation repairs exits
+nonzero without an answer.
+
 ### Heartbeat
 
 Autonomous wake-up cycle for scheduled tasks. During chat, the agent can create heartbeat entries (recurring tasks). A systemd timer triggers `acton-ai heartbeat` to review and execute due tasks:
@@ -1196,6 +1231,8 @@ acton-ai session delete work --force   # Delete session and history
 ```
 --json         Machine-readable JSON output
 --config PATH  Override config file path
+--set PATH=VALUE  Set a TOML key for one invocation (repeatable)
+--unset PATH   Remove a configured key before applying --set (repeatable)
 --provider NAME Override default LLM provider
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output

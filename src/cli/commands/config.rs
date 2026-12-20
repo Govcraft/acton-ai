@@ -8,9 +8,10 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::runtime::resolve_db_path;
+use crate::cli::ConfigSource;
 use crate::config::{self, ActonAIConfig, NamedProviderConfig};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Options for the config command.
 #[derive(Debug, clap::Args)]
@@ -27,6 +28,8 @@ enum DefaultSource {
     CliOverride,
     /// Only one provider was defined, so it's the de-facto default.
     InferredSingle,
+    /// Multiple providers, including one named `default`.
+    InferredNamed,
     /// No default could be resolved.
     None,
 }
@@ -60,13 +63,13 @@ struct ConfigReport {
 const SCHEMA_VERSION: u32 = 1;
 
 /// Execute the config command.
-pub fn execute(
+pub fn execute<'a>(
     _args: &ConfigArgs,
     output: &OutputWriter,
-    config_path: Option<&PathBuf>,
+    config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
-    let report = build_report(config_path, provider_override)?;
+    let report = build_report(config_path.into(), provider_override)?;
 
     match output.mode() {
         OutputMode::Json => output.write_json(&report)?,
@@ -77,15 +80,13 @@ pub fn execute(
 }
 
 fn build_report(
-    config_path: Option<&PathBuf>,
+    source: ConfigSource<'_>,
     provider_override: Option<&str>,
 ) -> Result<ConfigReport, CliError> {
     let search = config::search_paths();
-    let resolved: Option<PathBuf> = if let Some(path) = config_path {
-        Some(path.clone())
-    } else {
-        search.iter().find(|p| p.exists()).cloned()
-    };
+    let (config, resolved) = source.load()?;
+    let cfg = scrub_secrets(config);
+    let db_path = resolve_db_path(source.explicit, &cfg);
 
     let search_paths = search
         .into_iter()
@@ -96,25 +97,13 @@ fn build_report(
         })
         .collect::<Vec<_>>();
 
-    // Load the file (if any) and scrub embedded api_key values so the
-    // report is safe to paste into a bug report.
-    let cfg = match &resolved {
-        Some(path) => scrub_secrets(config::from_path(path).map_err(|e| {
-            CliError::configuration(format!(
-                "failed to load config from {}: {e}",
-                path.display()
-            ))
-        })?),
-        None => ActonAIConfig::default(),
-    };
-
     let (effective, source) = resolve_default_provider(&cfg, provider_override);
 
     Ok(ConfigReport {
         schema_version: SCHEMA_VERSION,
         config_path: resolved.as_ref().map(|p| p.to_string_lossy().into_owned()),
         search_paths,
-        db_path: resolve_db_path(config_path),
+        db_path,
         default_provider: DefaultProviderInfo {
             effective,
             source,
@@ -140,6 +129,12 @@ fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
             provider.api_key = Some("[redacted]".to_string());
         }
     }
+    // A child process may receive credentials through any env variable.
+    for server in cfg.mcp_servers.values_mut() {
+        for value in server.env.values_mut() {
+            "[redacted]".clone_into(value);
+        }
+    }
     // Telemetry headers are how a collector is authenticated, so their values
     // are bearer tokens as surely as `api_key` is. Scrubbed here as well as at
     // the render site, so the secret is gone from the value itself rather than
@@ -159,16 +154,17 @@ fn resolve_default_provider(
     if let Some(name) = provider_override {
         return (Some(name.to_string()), DefaultSource::CliOverride);
     }
-    if let Some(name) = &cfg.default_provider {
-        return (Some(name.clone()), DefaultSource::Config);
-    }
-    if cfg.providers.len() == 1 {
-        return (
-            cfg.providers.keys().next().cloned(),
-            DefaultSource::InferredSingle,
-        );
-    }
-    (None, DefaultSource::None)
+    let Some(name) = cfg.effective_default() else {
+        return (None, DefaultSource::None);
+    };
+    let source = if cfg.default_provider.is_some() {
+        DefaultSource::Config
+    } else if cfg.providers.len() == 1 {
+        DefaultSource::InferredSingle
+    } else {
+        DefaultSource::InferredNamed
+    };
+    (Some(name.to_owned()), source)
 }
 
 fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliError> {
@@ -198,6 +194,7 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         DefaultSource::Config => "from config",
         DefaultSource::CliOverride => "from --provider",
         DefaultSource::InferredSingle => "inferred (single provider)",
+        DefaultSource::InferredNamed => "inferred (provider named default)",
         DefaultSource::None => "unresolved",
     };
     output.write_line(&format!(

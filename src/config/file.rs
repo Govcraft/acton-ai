@@ -110,20 +110,28 @@ pub fn from_path(path: &Path) -> Result<ActonAIConfig, ActonAIError> {
 /// use acton_ai::config::from_str;
 ///
 /// let toml = r#"
+/// default_provider = "ollama"
+///
 /// [providers.ollama]
 /// type = "ollama"
 /// model = "qwen2.5:7b"
-///
-/// default_provider = "ollama"
 /// "#;
 ///
 /// let config = from_str(toml)?;
 /// ```
 pub fn from_str(toml_str: &str) -> Result<ActonAIConfig, ActonAIError> {
-    toml::from_str(toml_str).map_err(|e| {
+    // Report schema errors by path without echoing a source line that could
+    // contain a credential under a misspelled key. Keep syntax diagnostics
+    // when deserialization failed before reaching a named field.
+    serde_path_to_error::deserialize(toml::Deserializer::new(toml_str)).map_err(|e| {
+        let reason = if e.path().iter().next().is_some() {
+            format!("invalid TOML at {}: {}", e.path(), e.inner().message())
+        } else {
+            format!("invalid TOML: {e}")
+        };
         ActonAIError::new(ActonAIErrorKind::Configuration {
             field: "config".to_string(),
-            reason: format!("invalid TOML: {e}"),
+            reason,
         })
     })
 }
