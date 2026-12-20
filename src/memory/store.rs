@@ -1,7 +1,7 @@
 //! Memory Store actor for persistence operations.
 //!
-//! The `MemoryStore` actor manages all database operations asynchronously,
-//! spawning tokio tasks for database operations to avoid Sync constraints.
+//! The `MemoryStore` actor awaits database operations in its handlers.
+//! Writes run in mailbox order while independent reads may overlap.
 //!
 //! # Replies are `ask`-oriented
 //!
@@ -792,31 +792,8 @@ impl MemoryStore {
 // Handler plumbing
 // =============================================================================
 
-/// The future type acton-reactive expects back from a handler.
-///
-/// Mirrors the crate's internal `FutureBox`, which is not publicly exported.
-/// The `Sync` bound is what forces database work onto a task: libsql's futures
-/// are `Send` but not `Sync`.
-type ReplyFuture = Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>;
-
-/// Runs database work on a task while keeping it attached to the handler.
-///
-/// libsql's futures are not `Sync`, but acton-reactive's reply futures must be
-/// `Send + Sync`. A `JoinHandle` is both, so the work is spawned and the handle
-/// awaited inside the reply future — the work stays tied to the handler's
-/// lifetime rather than being detached and forgotten.
-fn attached<F>(work: F) -> ReplyFuture
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let task = tokio::spawn(work);
-
-    Reply::pending(async move {
-        if let Err(e) = task.await {
-            tracing::error!(error = %e, "Memory store task did not complete");
-        }
-    })
-}
+/// Both immediate replies and database operations run in the actor.
+type ReplyFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Sends a reply that is already known without touching the database.
 fn reply_now<M>(reply: OutboundEnvelope, message: M) -> ReplyFuture
@@ -868,7 +845,7 @@ fn configure_checkpoint_write_handlers(builder: &mut ManagedActor<Idle, MemorySt
             Err(e) => return reply_now(reply, CheckpointSaved { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::save_checkpoint(&conn, &record).await;
             log_failure("save_checkpoint", &result);
             reply.send(CheckpointSaved { result }).await;
@@ -910,7 +887,7 @@ fn configure_checkpoint_write_handlers(builder: &mut ManagedActor<Idle, MemorySt
             }
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::delete_checkpoint(&conn, &id).await;
             log_failure("delete_checkpoint", &result);
             reply
@@ -934,7 +911,7 @@ fn configure_checkpoint_read_handlers(builder: &mut ManagedActor<Idle, MemorySto
             Err(e) => return reply_now(reply, CheckpointLoaded { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::load_checkpoint(&conn, &id).await;
             log_failure("load_checkpoint", &result);
             reply.send(CheckpointLoaded { result }).await;
@@ -956,7 +933,7 @@ fn configure_checkpoint_read_handlers(builder: &mut ManagedActor<Idle, MemorySto
             Err(e) => return reply_now(reply, CheckpointList { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::list_checkpoints(&conn, status).await;
             log_failure("list_checkpoints", &result);
             reply.send(CheckpointList { result }).await;
@@ -978,7 +955,7 @@ fn configure_init_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
         let actor_handle = actor.handle().clone();
         actor.model.config = Some(config.clone());
 
-        attached(async move {
+        Reply::pending(async move {
             match initialize_database(&config).await {
                 Ok((_db, conn)) => {
                     // Send connection back to actor via message
@@ -1032,7 +1009,7 @@ fn configure_conversation_write_handlers(builder: &mut ManagedActor<Idle, Memory
             .conversations_created
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::create_conversation(&conn, &agent_id).await;
             log_failure("create_conversation", &result);
             reply.send(ConversationCreated { result }).await;
@@ -1057,7 +1034,7 @@ fn configure_conversation_write_handlers(builder: &mut ManagedActor<Idle, Memory
             .messages_saved
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::save_message(&conn, &conversation_id, &message).await;
             log_failure("save_message", &result);
             reply.send(MessageSaved { result }).await;
@@ -1081,7 +1058,7 @@ fn configure_conversation_write_handlers(builder: &mut ManagedActor<Idle, Memory
             }
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::delete_conversation(&conn, &conversation_id).await;
             log_failure("delete_conversation", &result);
             reply
@@ -1127,7 +1104,7 @@ fn configure_conversation_read_handlers(builder: &mut ManagedActor<Idle, MemoryS
             .conversations_loaded
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::load_conversation_messages(&conn, &conversation_id).await;
             log_failure("load_conversation", &result);
             reply
@@ -1148,7 +1125,7 @@ fn configure_conversation_read_handlers(builder: &mut ManagedActor<Idle, MemoryS
             Err(e) => return reply_now(reply, LatestConversationResponse { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::get_latest_conversation(&conn, &agent_id).await;
             log_failure("get_latest_conversation", &result);
             reply.send(LatestConversationResponse { result }).await;
@@ -1164,7 +1141,7 @@ fn configure_conversation_read_handlers(builder: &mut ManagedActor<Idle, MemoryS
             Err(e) => return reply_now(reply, ConversationList { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::list_conversations(&conn, &agent_id).await;
             log_failure("list_conversations", &result);
             reply.send(ConversationList { result }).await;
@@ -1207,7 +1184,7 @@ where
         }
     };
 
-    attached(async move {
+    Reply::pending(async move {
         let result = work(conn).await;
         log_failure(operation, &result);
         reply.send(OperationCompleted { operation, result }).await;
@@ -1236,7 +1213,7 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             .sessions_created
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::create_session(
                 &conn,
                 &name,
@@ -1302,7 +1279,7 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             Err(e) => return reply_now(reply, SessionResolved { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::resolve_session(&conn, &name).await;
             log_failure("resolve_session", &result);
             reply.send(SessionResolved { result }).await;
@@ -1317,7 +1294,7 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             Err(e) => return reply_now(reply, SessionList { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::list_sessions(&conn).await;
             log_failure("list_sessions", &result);
             reply.send(SessionList { result }).await;
@@ -1357,7 +1334,7 @@ fn configure_state_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
             .state_saves
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::save_agent_state(&conn, &snapshot).await;
             log_failure("save_agent_state", &result);
             reply
@@ -1385,7 +1362,7 @@ fn configure_state_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
             .state_loads
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::load_agent_state(&conn, &agent_id).await;
             log_failure("load_agent_state", &result);
             reply.send(AgentStateLoaded { result }).await;
@@ -1418,7 +1395,7 @@ fn configure_memory_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             .memories_stored
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let memory = match embedding {
                 Some(emb) => Memory::with_embedding(agent_id, content, emb),
                 None => Memory::new(agent_id, content),
@@ -1447,7 +1424,7 @@ fn configure_memory_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             }
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::delete_memory(&conn, &memory_id).await;
             log_failure("delete_memory", &result);
             reply
@@ -1476,7 +1453,7 @@ fn configure_memory_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             }
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::delete_memories_for_agent(&conn, &agent_id).await;
             log_failure("delete_agent_memories", &result);
             reply
@@ -1515,7 +1492,7 @@ fn configure_memory_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>)
             .memory_searches
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::search_memories_by_embedding(
                 &conn,
                 &agent_id,
@@ -1540,7 +1517,7 @@ fn configure_memory_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>)
             Err(e) => return reply_now(reply, MemoriesLoaded { result: Err(e) }),
         };
 
-        attached(async move {
+        Reply::pending(async move {
             let result = persistence::load_memories_for_agent(&conn, &agent_id, limit).await;
             log_failure("load_memories", &result);
             reply.send(MemoriesLoaded { result }).await;
@@ -1563,7 +1540,7 @@ fn configure_memory_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>)
             .context_windows_built
             .fetch_add(1, Ordering::Relaxed);
 
-        attached(async move {
+        Reply::pending(async move {
             let result = build_context_window(&conn, request).await;
             log_failure("get_context_window", &result);
             reply.send(ContextWindowResponse { result }).await;

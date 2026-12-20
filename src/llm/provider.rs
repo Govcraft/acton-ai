@@ -4,7 +4,6 @@
 //! rate limiting, retry logic, and streaming support.
 
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
-use crate::llm::streaming::StreamAccumulator;
 use crate::messages::{
     LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
     StopReason, SystemEvent, Usage, UsageReport,
@@ -14,10 +13,11 @@ use acton_llm::{
     build_client, LLMClient, LLMError, LLMStreamEvent, ProviderConfig, SamplingParams,
 };
 use acton_reactive::prelude::*;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Message to initialize the LLM Provider with configuration.
 #[acton_message]
@@ -197,8 +197,9 @@ pub struct LLMProvider {
     queue: VecDeque<PendingRequest>,
     /// Rate limiter state
     rate_limiter: RateLimiterState,
-    /// Active streams (for future correlation-based stream management)
-    _streams: StreamAccumulator,
+    /// Only the provider owns this sender. Dropping the actor after its
+    /// mailbox drains wakes outstanding HTTP requests, even on a forced stop.
+    lifetime: watch::Sender<()>,
     /// Whether the provider is shutting down
     shutting_down: bool,
     /// The queue-drain timer currently armed, if any.
@@ -251,10 +252,6 @@ impl LLMProvider {
     ) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<LLMProvider>("llm_provider".to_string());
 
-        // Store config for initialization
-        let provider_name = name.into();
-        let provider_config = config.clone();
-
         // Set up lifecycle hooks
         builder
             .before_start(|_actor| {
@@ -288,8 +285,8 @@ impl LLMProvider {
         // Initialize with config
         handle
             .send(InitLLMProvider {
-                name: provider_name,
-                config: provider_config,
+                name: name.into(),
+                config,
             })
             .await;
 
@@ -757,11 +754,11 @@ fn arm_drain_timer(actor: &mut ManagedActor<Started, LLMProvider>, at: Instant) 
     actor.model.drain_timer = Some(actor.handle().send_at(ProcessQueue, at));
 }
 
-/// Sends a request to the provider API on a detached task.
+/// Start independent HTTP work on the provider's task tracker.
 ///
-/// The work runs on a task rather than in the reply future because the
-/// underlying HTTP client's response stream is not `Sync`, while
-/// acton-reactive's `FutureBox` requires `Send + Sync`.
+/// The actor owns admission and receives outcomes as messages. Waiting for
+/// the stream in a handler would stall later requests, even in an `act_on`
+/// batch. Acton's `stop()` waits for tracked work to finish.
 fn dispatch_request(
     actor: &ManagedActor<Started, LLMProvider>,
     request: LLMRequest,
@@ -833,7 +830,8 @@ fn dispatch_request(
         pending_event,
     };
 
-    tokio::spawn(async move {
+    let mut lifetime = actor.model.lifetime.subscribe();
+    ctx.provider.tracker().spawn(async move {
         // Published from inside the dispatch task, before the request goes
         // out, so it is on the broker strictly before this round's terminal
         // event — a subscriber that sees the round finish has necessarily
@@ -843,9 +841,9 @@ fn dispatch_request(
         }
 
         if streaming {
-            process_streaming_request(&ctx, &request).await;
+            process_streaming_request(&ctx, &request, &mut lifetime).await;
         } else {
-            process_non_streaming_request(&ctx, &request).await;
+            process_non_streaming_request(&ctx, &request, &mut lifetime).await;
         }
     });
 }
@@ -975,8 +973,24 @@ fn in_band_error_is_transient(error_type: &str) -> bool {
     )
 }
 
+/// Cancel only the network wait. The caller still publishes one terminal
+/// event for an interrupted stream and finishes any accounting in progress.
+async fn await_http<T>(
+    lifetime: &mut watch::Receiver<()>,
+    operation: impl std::future::Future<Output = Result<T, LLMError>>,
+) -> Result<T, LLMError> {
+    tokio::select! {
+        _ = lifetime.changed() => Err(LLMError::shutting_down()),
+        result = operation => result,
+    }
+}
+
 /// Processes a streaming request using the unified LLMClient trait.
-async fn process_streaming_request(ctx: &DispatchContext, request: &LLMRequest) {
+async fn process_streaming_request(
+    ctx: &DispatchContext,
+    request: &LLMRequest,
+    lifetime: &mut watch::Receiver<()>,
+) {
     let correlation_id = &request.correlation_id;
     let DispatchContext { client, broker, .. } = ctx;
     let sampling = ctx.sampling.as_ref();
@@ -998,14 +1012,16 @@ async fn process_streaming_request(ctx: &DispatchContext, request: &LLMRequest) 
     let stream_started = std::time::Instant::now();
 
     // Start streaming request
-    match client
-        .send_streaming_request(
+    match await_http(
+        lifetime,
+        client.send_streaming_request(
             &request.messages,
             tools,
             sampling,
             request.tool_choice.as_ref(),
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(mut stream) => {
             let mut accumulated_text = String::new();
@@ -1021,7 +1037,7 @@ async fn process_streaming_request(ctx: &DispatchContext, request: &LLMRequest) 
             // what keeps a long stream from re-recording on every chunk.
             let mut awaiting_first_token = Some(stream_started);
 
-            while let Some(result) = stream.next().await {
+            while let Some(result) = await_http(lifetime, stream.try_next()).await.transpose() {
                 match result {
                     Ok(event) => {
                         match event {
@@ -1183,21 +1199,27 @@ async fn process_streaming_request(ctx: &DispatchContext, request: &LLMRequest) 
 }
 
 /// Processes a non-streaming request using the unified LLMClient trait.
-async fn process_non_streaming_request(ctx: &DispatchContext, request: &LLMRequest) {
+async fn process_non_streaming_request(
+    ctx: &DispatchContext,
+    request: &LLMRequest,
+    lifetime: &mut watch::Receiver<()>,
+) {
     let correlation_id = &request.correlation_id;
     let DispatchContext { client, broker, .. } = ctx;
 
     // Convert tools if present
     let tools = request.tools.as_deref();
 
-    match client
-        .send_request(
+    match await_http(
+        lifetime,
+        client.send_request(
             &request.messages,
             tools,
             ctx.sampling.as_ref(),
             request.tool_choice.as_ref(),
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(response) => {
             let usage = response.usage;
