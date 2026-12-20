@@ -178,8 +178,12 @@ pub enum StopReason {
 pub struct Usage {
     /// Uncached input (prompt) tokens.
     pub input_tokens: u64,
-    /// Generated output (completion) tokens.
+    /// Generated output (completion) tokens, including reasoning.
     pub output_tokens: u64,
+    /// Subset of [`Self::output_tokens`] spent on reasoning, or `0` if unreported.
+    /// This breakdown does not add to total tokens or cost.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// Input tokens served from a prompt cache. `0` when unreported.
     pub cache_read_tokens: u64,
     /// Input tokens written into a prompt cache. `0` when unreported.
@@ -193,11 +197,12 @@ impl Usage {
     pub const fn is_empty(&self) -> bool {
         self.input_tokens == 0
             && self.output_tokens == 0
+            && self.reasoning_tokens == 0
             && self.cache_read_tokens == 0
             && self.cache_creation_tokens == 0
     }
 
-    /// Total tokens across every counter.
+    /// Total input, cache and output tokens, counting reasoning once.
     #[must_use]
     pub const fn total_tokens(&self) -> u64 {
         self.input_tokens
@@ -214,6 +219,7 @@ impl core::ops::Add for Usage {
         Self {
             input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
             output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
             cache_read_tokens: self.cache_read_tokens.saturating_add(rhs.cache_read_tokens),
             cache_creation_tokens: self
                 .cache_creation_tokens
@@ -287,14 +293,14 @@ pub struct ToolCall {
 mod tests {
     use super::*;
 
-    /// A `Usage` with a distinct value in every field, so a fold that drops or
-    /// crosses a field is visible in the assertion.
+    /// A count for each billable category.
     fn usage(input: u64, output: u64, read: u64, creation: u64) -> Usage {
         Usage {
             input_tokens: input,
             output_tokens: output,
             cache_read_tokens: read,
             cache_creation_tokens: creation,
+            ..Usage::default()
         }
     }
 
@@ -338,8 +344,36 @@ mod tests {
     }
 
     #[test]
-    fn usage_total_tokens_counts_every_field() {
+    fn usage_total_tokens_counts_every_billable_category() {
         assert_eq!(usage(1, 2, 3, 4).total_tokens(), 10);
+    }
+
+    #[test]
+    fn reasoning_sums_without_inflating_output_or_totals() {
+        let round = Usage {
+            reasoning_tokens: 3,
+            ..usage(1, 5, 2, 0)
+        };
+        let total: Usage = [round, round].into_iter().sum();
+        assert_eq!(total.reasoning_tokens, 6);
+        assert_eq!(total.output_tokens, 10);
+        assert_eq!(total.total_tokens(), 16);
+
+        let max = Usage {
+            reasoning_tokens: u64::MAX,
+            ..Usage::default()
+        };
+        assert!(!max.is_empty());
+        assert_eq!((max + round).reasoning_tokens, u64::MAX);
+    }
+
+    #[test]
+    fn usage_from_older_checkpoints_defaults_to_no_reasoning_count() {
+        let legacy = r#"{"input_tokens":1,"output_tokens":2,"cache_read_tokens":3,"cache_creation_tokens":4}"#;
+        assert_eq!(
+            serde_json::from_str::<Usage>(legacy).unwrap(),
+            usage(1, 2, 3, 4)
+        );
     }
 
     #[test]
@@ -352,7 +386,10 @@ mod tests {
 
     #[test]
     fn usage_round_trips_through_json() {
-        let original = usage(7, 8, 9, 10);
+        let original = Usage {
+            reasoning_tokens: 2,
+            ..usage(7, 8, 9, 10)
+        };
 
         let json = serde_json::to_string(&original).unwrap();
         let parsed: Usage = serde_json::from_str(&json).unwrap();

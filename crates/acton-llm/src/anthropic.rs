@@ -136,6 +136,11 @@ pub struct MessagesResponse {
 pub enum ResponseContentBlock {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String },
+    // Opaque encrypted data never forms part of an answer or reasoning.
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking,
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -160,12 +165,21 @@ pub struct ApiUsage {
     /// Output tokens generated so far (cumulative within a stream).
     #[serde(default)]
     pub output_tokens: Option<u64>,
+    /// Breakdown of the cumulative output, if reported.
+    pub output_tokens_details: Option<OutputTokensDetails>,
     /// Input tokens served from the prompt cache.
     #[serde(default)]
     pub cache_read_input_tokens: Option<u64>,
     /// Input tokens written into the prompt cache.
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
+}
+
+/// Reasoning tokens are included in the provider's output count.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OutputTokensDetails {
+    /// Tokens spent on reasoning, independent of visible summary length.
+    pub thinking_tokens: Option<u64>,
 }
 
 impl ApiUsage {
@@ -183,6 +197,13 @@ impl ApiUsage {
         }
         if let Some(output) = self.output_tokens {
             total.output_tokens = output;
+        }
+        if let Some(thinking) = self
+            .output_tokens_details
+            .as_ref()
+            .and_then(|details| details.thinking_tokens)
+        {
+            total.reasoning_tokens = thinking;
         }
         if let Some(read) = self.cache_read_input_tokens {
             total.cache_read_tokens = read;
@@ -236,6 +257,8 @@ pub enum StreamEvent {
         tool_id: Option<String>,
         /// Tool name (for tool_use blocks)
         tool_name: Option<String>,
+        /// Initial reasoning text (for thinking blocks)
+        thinking: Option<String>,
     },
     /// Text delta in content
     ContentBlockDelta {
@@ -245,6 +268,8 @@ pub enum StreamEvent {
         delta_type: String,
         /// Text content (for text deltas)
         text: Option<String>,
+        /// Reasoning text (for thinking deltas)
+        thinking: Option<String>,
         /// Partial JSON (for tool input deltas)
         partial_json: Option<String>,
     },
@@ -632,51 +657,23 @@ impl AnthropicClient {
                 Ok(Some(StreamEvent::MessageStart { id, usage }))
             }
             "content_block_start" => {
-                let index = raw.index.unwrap_or(0);
-                let (block_type, tool_id, tool_name) = raw
-                    .content_block
-                    .map(|cb| {
-                        let block_type = cb
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("text")
-                            .to_string();
-                        let tool_id = cb.get("id").and_then(|v| v.as_str().map(String::from));
-                        let tool_name = cb.get("name").and_then(|v| v.as_str().map(String::from));
-                        (block_type, tool_id, tool_name)
-                    })
-                    .unwrap_or(("text".to_string(), None, None));
-
+                let block = raw.content_block.unwrap_or_default();
                 Ok(Some(StreamEvent::ContentBlockStart {
-                    index,
-                    block_type,
-                    tool_id,
-                    tool_name,
+                    index: raw.index.unwrap_or(0),
+                    block_type: block["type"].as_str().unwrap_or("text").to_owned(),
+                    tool_id: block["id"].as_str().map(String::from),
+                    tool_name: block["name"].as_str().map(String::from),
+                    thinking: block["thinking"].as_str().map(String::from),
                 }))
             }
             "content_block_delta" => {
-                let index = raw.index.unwrap_or(0);
-                let (delta_type, text, partial_json) = raw
-                    .delta
-                    .map(|d| {
-                        let delta_type = d
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("text_delta")
-                            .to_string();
-                        let text = d.get("text").and_then(|v| v.as_str().map(String::from));
-                        let partial_json = d
-                            .get("partial_json")
-                            .and_then(|v| v.as_str().map(String::from));
-                        (delta_type, text, partial_json)
-                    })
-                    .unwrap_or(("text_delta".to_string(), None, None));
-
+                let delta = raw.delta.unwrap_or_default();
                 Ok(Some(StreamEvent::ContentBlockDelta {
-                    index,
-                    delta_type,
-                    text,
-                    partial_json,
+                    index: raw.index.unwrap_or(0),
+                    delta_type: delta["type"].as_str().unwrap_or("text_delta").to_owned(),
+                    text: delta["text"].as_str().map(String::from),
+                    thinking: delta["thinking"].as_str().map(String::from),
+                    partial_json: delta["partial_json"].as_str().map(String::from),
                 }))
             }
             "content_block_stop" => {
@@ -743,6 +740,7 @@ impl LLMClient for AnthropicClient {
             .await?;
         Ok(LLMClientResponse {
             content: extract_text_content(&response),
+            reasoning: extract_reasoning(&response),
             tool_calls: extract_tool_calls(&response),
             stop_reason: response
                 .stop_reason
@@ -870,10 +868,23 @@ fn convert_one_event(
             Some(Ok(LLMStreamEvent::Start { id }))
         }
         StreamEvent::ContentBlockStart {
+            block_type: kind,
+            thinking,
+            ..
+        }
+        | StreamEvent::ContentBlockDelta {
+            delta_type: kind,
+            thinking,
+            ..
+        } if kind == "thinking" || kind == "thinking_delta" => thinking
+            .filter(|text| !text.is_empty())
+            .map(|text| Ok(LLMStreamEvent::Reasoning { text })),
+        StreamEvent::ContentBlockStart {
             index,
             block_type,
             tool_id,
             tool_name,
+            ..
         } => {
             // Only `tool_use` blocks carry an id and a name; a text block
             // opens with neither and needs no state.
@@ -893,6 +904,7 @@ fn convert_one_event(
         }
         StreamEvent::ContentBlockDelta {
             index,
+            delta_type,
             text,
             partial_json,
             ..
@@ -903,6 +915,9 @@ fn convert_one_event(
                 if let Some(block) = state.tools.get_mut(&index) {
                     block.json.push_str(&fragment);
                 }
+                return None;
+            }
+            if delta_type != "text_delta" {
                 return None;
             }
             text.map(|t| Ok(LLMStreamEvent::Token { text: t }))
@@ -983,6 +998,19 @@ pub fn extract_text_content(response: &MessagesResponse) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// Concatenate only the thinking text the provider chose to return.
+fn extract_reasoning(response: &MessagesResponse) -> Option<String> {
+    let reasoning: String = response
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ResponseContentBlock::Thinking { thinking } => Some(thinking.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!reasoning.is_empty()).then_some(reasoning)
 }
 
 /// Extracts tool calls from a response.
@@ -1478,6 +1506,9 @@ mod tests {
         let api = ApiUsage {
             input_tokens: Some(3),
             output_tokens: Some(4),
+            output_tokens_details: Some(OutputTokensDetails {
+                thinking_tokens: Some(2),
+            }),
             cache_read_input_tokens: Some(5),
             cache_creation_input_tokens: Some(6),
         };
@@ -1487,6 +1518,7 @@ mod tests {
             Usage {
                 input_tokens: 3,
                 output_tokens: 4,
+                reasoning_tokens: 2,
                 cache_read_tokens: 5,
                 cache_creation_tokens: 6,
             }

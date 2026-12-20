@@ -23,6 +23,24 @@ Use a Tokio runtime for the HTTP clients. For incremental responses, use
 `send_streaming_request` and consume the returned stream of `LLMStreamEvent`
 values. The `End` event includes the stop reason and reported usage.
 
+## Read reasoning separately from the answer
+
+`LLMClientResponse.content` and `LLMStreamEvent::Token` contain answer text.
+When a provider shares reasoning, read `response.reasoning.as_deref()` or
+append the `text` of each `LLMStreamEvent::Reasoning` in arrival order.
+Providers can return a summary, withhold the text, or produce no reasoning.
+In the last two cases the field is `None` and the stream has no reasoning
+events. Reasoning can contain sensitive information. `LLMClientResponse`
+and `LLMStreamEvent` omit it from debug output, and the client keeps it
+out of outgoing message history.
+
+OpenAI-compatible endpoints may use `reasoning_content` or `reasoning`.
+The first nonempty string in that order wins. Anthropic supplies `thinking`
+blocks, with signatures and encrypted blocks excluded from the text.
+`Usage.reasoning_tokens` reports the provider's breakdown when available
+and defaults to zero. These tokens already count toward `output_tokens`
+and `total_tokens()`, even if the provider withholds the reasoning text.
+
 ## Features
 
 * `tls-ring` (default) enables HTTP clients with rustls and ring.

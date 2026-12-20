@@ -89,6 +89,14 @@ struct OpenAIUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    completion_tokens_details: Option<CompletionTokensDetails>,
+    // Some compatible servers report this directly on usage.
+    reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CompletionTokensDetails {
+    reasoning_tokens: Option<u64>,
 }
 
 /// Breakdown of `prompt_tokens`. Only OpenAI proper reports this; compatible
@@ -116,6 +124,12 @@ impl OpenAIUsage {
         Usage {
             input_tokens: self.prompt_tokens.saturating_sub(cache_read),
             output_tokens: self.completion_tokens,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens)
+                .or(self.reasoning_tokens)
+                .unwrap_or_default(),
             cache_read_tokens: cache_read,
             // OpenAI-compatible servers do not report cache writes.
             cache_creation_tokens: 0,
@@ -123,8 +137,8 @@ impl OpenAIUsage {
     }
 }
 
-/// A message in OpenAI format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An outgoing message. Reasoning is never replayed in the history.
+#[derive(Debug, Clone, Serialize)]
 struct OpenAIMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,7 +196,7 @@ struct ChatCompletionResponse {
 struct ChatCompletionChoice {
     #[serde(rename = "index")]
     _index: usize,
-    message: OpenAIMessage,
+    message: AssistantOutput<OpenAIToolCall>,
     finish_reason: Option<String>,
 }
 
@@ -205,17 +219,33 @@ struct ChatCompletionChunk {
 struct ChatCompletionChunkChoice {
     #[serde(rename = "index")]
     _index: usize,
-    delta: ChatCompletionDelta,
+    delta: AssistantOutput<OpenAIToolCallDelta>,
     finish_reason: Option<String>,
 }
 
-/// Delta content in a streaming chunk.
+/// Shared fields of a complete reply and a stream delta. The tool call
+/// format differs because streaming may split arguments across chunks.
 #[derive(Debug, Clone, Deserialize)]
-struct ChatCompletionDelta {
-    #[serde(default)]
+struct AssistantOutput<Call> {
     content: Option<String>,
+    tool_calls: Option<Vec<Call>>,
     #[serde(default)]
-    tool_calls: Option<Vec<OpenAIToolCallDelta>>,
+    reasoning_content: serde_json::Value,
+    #[serde(default)]
+    reasoning: serde_json::Value,
+}
+
+impl<Call> AssistantOutput<Call> {
+    // Gateways can send both names, or a structured object in place of
+    // plain text. Take at most one string and preserve fragment whitespace.
+    fn take_reasoning(&mut self) -> Option<String> {
+        [self.reasoning_content.take(), self.reasoning.take()]
+            .into_iter()
+            .find_map(|value| match value {
+                serde_json::Value::String(text) if !text.is_empty() => Some(text),
+                _ => None,
+            })
+    }
 }
 
 /// Tool call delta in streaming.
@@ -609,12 +639,13 @@ impl LLMClient for OpenAIClient {
             .await
             .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))?;
 
-        let choice = completion
-            .choices
-            .first()
-            .ok_or_else(|| LLMError::parse_error("response contained no choices".to_string()))?;
+        let mut choice =
+            completion.choices.into_iter().next().ok_or_else(|| {
+                LLMError::parse_error("response contained no choices".to_string())
+            })?;
 
-        let content = choice.message.content.clone().unwrap_or_default();
+        let reasoning = choice.message.take_reasoning();
+        let content = choice.message.content.unwrap_or_default();
 
         // A call whose arguments will not parse is an error, not something to
         // quietly leave out: dropping it strands the model mid-plan and the
@@ -650,6 +681,7 @@ impl LLMClient for OpenAIClient {
 
         Ok(LLMClientResponse {
             content,
+            reasoning,
             tool_calls,
             stop_reason,
             usage: completion.usage.map(|u| u.to_usage()).unwrap_or_default(),
@@ -755,13 +787,18 @@ impl LLMClient for OpenAIClient {
                                                 state.usage = usage.to_usage();
                                             }
 
-                                            for choice in chunk.choices {
+                                            for mut choice in chunk.choices {
                                                 // We request one choice. Its first finish seals
                                                 // both the calls and their stop reason. A repeat
                                                 // on the usage chunk must not replay a call or
                                                 // turn ToolUse back into EndTurn.
                                                 if state.pending_end.is_some() {
                                                     break;
+                                                }
+                                                if let Some(text) = choice.delta.take_reasoning() {
+                                                    state.pending_events.push_back(Ok(
+                                                        LLMStreamEvent::Reasoning { text },
+                                                    ));
                                                 }
 
                                                 // Handle content delta

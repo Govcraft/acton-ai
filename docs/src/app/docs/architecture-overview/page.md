@@ -99,7 +99,8 @@ Key types:
 - `AnthropicClient`, `OpenAIClient` -- concrete implementations of `LLMClient`
 - `ProviderConfig` -- model, API key, base URL, rate limits, timeouts
 - `ProviderType` -- enum distinguishing Anthropic from OpenAI-compatible
-- `LLMStreamEvent` -- token, tool call, start, end, and error events
+- `LLMClientResponse` carries the answer in `content` and any provider-supplied reasoning in `reasoning`
+- `LLMStreamEvent` distinguishes answer tokens, reasoning, tool calls, start, end, and error events
 - `StreamAccumulator` -- accumulates streaming tokens into complete responses
 
 ### `tools` (`src/tools/`)
@@ -218,6 +219,7 @@ The `LLMRequest` message is sent to the target LLM Provider actor. The provider:
 
 The spawned task calls the `LLMClient::send_streaming_request()` method, which returns an async stream of `LLMStreamEvent` items. As events arrive:
 - Each `Token` event is broadcast via the pub/sub broker as `LLMStreamToken`
+- `Reasoning` events stay with the direct `acton_llm` client. The actor keeps this text out of answer callbacks and conversation history.
 - Each `ToolCall` event is broadcast as `LLMStreamToolCall`
 - The `End` event triggers `LLMStreamEnd` and the accumulated `LLMResponse`
 
@@ -242,6 +244,7 @@ The `collect().await` call resolves with a `CollectedResponse` containing:
 - `text` -- the full accumulated text
 - `stop_reason` -- why the LLM stopped (`EndTurn`, `MaxTokens`, `ToolUse`, `StopSequence`)
 - `token_count` -- number of tokens received
+- `usage` records provider counts across rounds. When available, `reasoning_tokens` is a subset of `output_tokens` and is already included in the total.
 - `tool_calls` -- details of any tool calls that were executed (as `Vec<ExecutedToolCall>`)
 
 ---

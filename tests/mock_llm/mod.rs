@@ -84,6 +84,7 @@ pub struct ScriptedFailure {
 #[derive(Clone, Default)]
 pub struct Round {
     text: Option<String>,
+    reasoning: Option<(String, u64)>,
     tool_calls: Vec<ScriptedToolCall>,
     usage: Option<ScriptedUsage>,
     usage_finish_reason: Option<&'static str>,
@@ -154,6 +155,14 @@ impl Round {
         }
     }
 
+    /// Sends private reasoning before the answer. With usage enabled, the
+    /// given count is the portion of completion tokens spent on reasoning.
+    #[must_use]
+    pub fn with_reasoning(mut self, text: &str, tokens: u64) -> Self {
+        self.reasoning = Some((text.to_string(), tokens));
+        self
+    }
+
     /// Makes this round report token usage in a final `stream_options` chunk.
     ///
     /// Without this the round sends no usage at all, standing in for an
@@ -212,6 +221,13 @@ impl Round {
             body.push_str(&serde_json::to_string(&chunk).expect("chunk must serialize"));
             body.push_str("\n\n");
         };
+
+        if let Some((text, _)) = &self.reasoning {
+            push(json!({
+                "id": "chatcmpl-mock",
+                "choices": [{"index": 0, "delta": {"reasoning_content": text}}],
+            }));
+        }
 
         if let Some(ref text) = self.text {
             push(json!({
@@ -277,6 +293,9 @@ impl Round {
                     "completion_tokens": usage.completion_tokens,
                     "total_tokens": usage.prompt_tokens + usage.completion_tokens,
                     "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
+                    "completion_tokens_details": self.reasoning.as_ref().map(
+                        |(_, tokens)| json!({"reasoning_tokens": tokens})
+                    ),
                 },
             }));
         }
@@ -503,7 +522,15 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     );
 
     // `Round::with_usage` is the same path with no cache split.
-    let plain = Round::text("hi").with_usage(7, 8).to_sse();
+    let plain = Round::text("hi")
+        .with_usage(7, 8)
+        .with_reasoning("plan", 3)
+        .to_sse();
+    assert!(plain.contains(r#""reasoning_content":"plan""#), "{plain}");
+    assert!(
+        plain.contains(r#""completion_tokens_details":{"reasoning_tokens":3}"#),
+        "{plain}"
+    );
     assert!(plain.contains(r#""prompt_tokens":7"#), "{plain}");
     let repeated = Round::text("hi")
         .with_usage(7, 8)
