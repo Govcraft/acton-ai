@@ -1,0 +1,23 @@
+[
+  {
+    "name": "drop_passage",
+    "description": "Suggest removing a single numbered passage from the outline.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "passage": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["passage"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "decline",
+    "description": "Keep the outline as it is.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  }
+]

@@ -53,6 +53,8 @@ An unknown name stops the job before the first model request. Use exact names fo
 
 A [schema-checked job](/docs/upgrading-to-0-40#run-a-job-with-a-prompt-and-schema-on-disk) also has a `structured_output` tool for its final answer. Its arguments are the result. Even with `tools = []`, the model can supply that answer without gaining access to any executable tools.
 
+When a separate program decides whether to apply the action, use a [proposal job](/docs/running-jobs#return-one-proposed-action). The model sees a list of native tools. Acton validates the selected arguments and returns `tool_call` without dispatching any tool.
+
 Policy rules accept an exact name or a prefix ending in `*`, such as `mcp__docs__*`. If you omit `allow`, every selected tool is eligible. An empty `allow` list hides all tools. A matching `deny` rule always wins. These rules also filter definitions for tools registered in Rust.
 
 Per-turn caps and `on_tool_approval` hooks run at execution time, so those tools stay visible if the static rules allow them. The runtime checks the rules again even if a model requests a tool it never saw.

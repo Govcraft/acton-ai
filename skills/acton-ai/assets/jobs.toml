@@ -16,3 +16,9 @@ system_prompt_file = "judge.md"
 message_template = "Assess this draft.\n\n{{input}}"
 output_schema = "score.json"
 tools = []
+
+[jobs.edit-outline]
+system_prompt = "Choose one proposed edit. Decline if no numbered passage should be removed."
+message_template = "{{input}}"
+proposal_tools = "outline-tools.json"
+tools = []
