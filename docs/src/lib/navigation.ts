@@ -23,6 +23,7 @@ export const navigation = [
   {
     title: 'Guides',
     links: [
+      { title: 'Running Jobs', href: '/docs/running-jobs' },
       {
         title: 'Multi-Agent Collaboration',
         href: '/docs/multi-agent-collaboration',
