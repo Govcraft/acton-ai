@@ -2,19 +2,58 @@
 title: Tools and Streaming
 ---
 
-acton-ai gives LLMs the ability to call **tools** (also called function calling) and delivers responses via **streaming** so your users see output as it is generated. This page covers the tool system, built-in tools, and the three streaming layers.
+Register tools in Rust or select them in a job. The runtime filters their definitions before each model request and checks each call again before execution.
 
 ## How LLM tool calling works
 
-When tools are registered on a prompt, their definitions (name, description, JSON schema) are sent to the LLM alongside the conversation. The LLM can then decide to call a tool instead of (or in addition to) generating text:
+1. The runtime sends the conversation and the permitted tool definitions to the model.
+2. The model can request one or more tool calls with a `ToolUse` stop reason.
+3. The runtime checks each call against the tool policy and returns the result or refusal to the model.
+4. `PromptBuilder::collect()` repeats the loop until the model finishes or reaches the configured round limit.
 
-1. You send a prompt with tool definitions to the LLM
-2. The LLM responds with a `ToolUse` stop reason and one or more tool call requests
-3. acton-ai executes the tools and sends the results back to the LLM
-4. The LLM generates a final text response incorporating the tool results
-5. Steps 2-4 repeat until the LLM responds with `EndTurn` (or the max rounds limit is reached)
+Some OpenAI-compatible servers repeat `finish_reason` when they send usage at the end of a stream. The client finalizes the pending tool calls once and still records the trailing usage.
 
-This loop is handled automatically by `PromptBuilder::collect()`.
+## Selecting tools for a job
+
+This job can read a file and make one edit per turn. Save it in `acton-ai.toml` and set the model and URL to match your server.
+
+```toml
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+model = "my-model"
+
+[jobs.edit-prose]
+system_prompt = "Read the file and apply the requested edit once."
+message_template = "{{input}}"
+tools = ["read_file", "edit_file"]
+
+[tool_policy]
+allow = ["read_file", "edit_file"]
+deny = ["bash"]
+
+[tool_policy.per_turn_caps]
+edit_file = 1
+```
+
+```bash
+echo "Change teh to the in draft.txt" | acton-ai run-job edit-prose
+```
+
+| Job configuration | Tools selected before policy checks |
+| --- | --- |
+| Omit `tools` | All built-ins and configured skill and MCP tools |
+| `tools = ["*"]` | All built-ins |
+| `tools = []` | No tools |
+| `tools = ["read_file", "list_skills", "mcp__docs__search"]` | Only those names, assuming the skill tools and MCP server are configured |
+
+An unknown name stops the job before the first model request. Use exact names for individual tools in a job.
+
+Policy rules accept an exact name or a prefix ending in `*`, such as `mcp__docs__*`. If you omit `allow`, every selected tool is eligible. An empty `allow` list hides all tools. A matching `deny` rule always wins. These rules also filter definitions for tools registered in Rust.
+
+Per-turn caps and `on_tool_approval` hooks run at execution time, so those tools stay visible if the static rules allow them. The runtime checks the rules again even if a model requests a tool it never saw.
 
 ## Registering tools with `.tool()`
 
@@ -166,6 +205,7 @@ let runtime = ActonAI::builder()
 | `bash` | Execute shell commands |
 | `calculate` | Evaluate mathematical expressions |
 | `web_fetch` | Fetch content from URLs |
+| `get_context_remaining` | Estimate how much room remains in the context window |
 | `update_plan` | Record the task plan and its progress |
 
 ### Auto-builtins vs manual builtins
@@ -209,16 +249,16 @@ The simplest approach. Set callbacks directly on the `PromptBuilder`:
 ```rust
 runtime
     .prompt("Tell me a story")
-    .on_start(|| eprintln!("Thinking..."))
+    .on_start(|_ctx| eprintln!("Thinking..."))
     .on_token(|token| print!("{token}"))
-    .on_end(|reason| eprintln!("\n[Done: {reason:?}]"))
+    .on_end(|_ctx, reason| eprintln!("\n[Done: {reason:?}]"))
     .collect()
     .await?;
 ```
 
-- `on_start(|| ...)` -- Called once when the LLM begins responding
-- `on_token(|token| ...)` -- Called for each token as it arrives
-- `on_end(|reason| ...)` -- Called when the response finishes, with the `StopReason`
+- `on_start(|ctx| ...)` receives the context at the start of each round.
+- `on_token(|token| ...)` receives each answer fragment. Provider reasoning stays separate.
+- `on_end(|ctx, reason| ...)` receives the same context and the round's stop reason.
 
 This is sufficient for most applications, including terminal UIs and web streaming.
 
@@ -288,7 +328,11 @@ All streaming in acton-ai works through the actor message broker. The `LLMProvid
 - `LLMStreamToolCall` -- A tool call request from the LLM
 - `LLMStreamEnd` -- Stream has ended (contains correlation ID and stop reason)
 
-When you call `.collect()`, a temporary `StreamCollector` actor is spawned that subscribes to these messages, collects tokens into a buffer, and signals completion. The collector owns all mutable state internally, so no external locks are needed during streaming.
+The runtime subscribes a single `StreamCollector` at launch. Before dispatch, `collect()` registers the current round by correlation ID. The collector routes events for each round to the matching prompt. The prompt future runs its own callbacks and forwards tokens to any configured target actor.
+
+## Lifecycle and shutdown
+
+The provider actor manages request admission and tracks ongoing HTTP requests. Calling `runtime.shutdown().await?` cancels outstanding provider HTTP work. If your application needs the final response, await the prompt before shutting down.
 
 ## Next steps
 

@@ -9,12 +9,12 @@ import blurPurpleImage from '@/images/blur-purple.png'
 import blurVioletImage from '@/images/blur-violet.png'
 
 const codeLanguage = 'toml'
-const code = `[default]
-provider = "anthropic"
-model = "claude-sonnet-4-20250514"
+const code = `default_provider = "ollama"
 
-[providers.anthropic]
-api_key_env = "ANTHROPIC_API_KEY"`
+[providers.ollama]
+type = "ollama"
+model = "qwen2.5:7b"
+top_k = 40`
 
 const tabs = [
   { name: 'acton-ai.toml', isActive: true },
@@ -55,8 +55,11 @@ export function Hero() {
                 resilient, and composable.
               </p>
               <div className="mt-8 flex gap-4 md:justify-center lg:justify-start">
-                <Button href="/">Get started</Button>
-                <Button href="https://github.com/Govcraft/acton-ai" variant="secondary">
+                <Button href="/docs/installation">Get started</Button>
+                <Button
+                  href="https://github.com/Govcraft/acton-ai"
+                  variant="secondary"
+                >
                   View on GitHub
                 </Button>
               </div>

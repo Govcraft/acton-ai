@@ -203,6 +203,7 @@ presence_penalty = 0.3
 type = "openai-compatible"
 base_url = "http://localhost:8080/v1"
 model = "thinking-model"
+top_k = 64
 reasoning_effort = "high"
 ```
 
@@ -224,6 +225,30 @@ The `chat` and `run-job` commands use the selected provider's `reasoning_effort`
 {% callout type="note" title="Provider-specific parameters" %}
 Set `type = "openai-compatible"` for servers such as llama-server or vLLM that accept `top_k`. With `type = "openai"`, the client omits `top_k` even if you set a custom base URL. If you leave `top_k` unset, the server chooses its default.
 {% /callout %}
+
+## Reading provider reasoning
+
+Use the [acton-llm](https://docs.rs/acton-llm) client directly when your application needs the reasoning text a provider chooses to share. The answer and reasoning arrive in separate fields.
+
+```rust
+use acton_llm::{build_client, Message, ProviderConfig, ReasoningEffort, SamplingParams};
+
+let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "thinking-model");
+let client = build_client(&config)?;
+let messages = [Message::user("How many minutes are in three days?")];
+let sampling = SamplingParams::default()
+    .with_top_k(64)
+    .with_reasoning_effort(ReasoningEffort::High);
+let response = client.send_request(&messages, None, Some(&sampling), None).await?;
+println!("{}", response.content);
+let reasoning = response.reasoning.as_deref();
+```
+
+For a stream, collect `LLMStreamEvent::Reasoning { text }` fragments in order, separately from answer tokens. The `End` event carries the reported usage. The high-level runtime keeps reasoning out of `on_token`, collected answer text and message history. Treat any reasoning you store as sensitive.
+
+OpenAI-compatible servers can send `reasoning_content` or `reasoning`. The client takes the first nonempty value in that order. Anthropic can return `thinking` blocks. The client excludes signatures and redacted blocks. A provider may withhold reasoning even when it reports a token count.
+
+`Usage.reasoning_tokens` defaults to zero when the provider omits the breakdown. The count is already included in `output_tokens` and `total_tokens()`. Use the totals directly for cost accounting.
 
 ## Context window size
 

@@ -4,7 +4,9 @@ title: Getting started
 
 An agentic AI framework where each agent is an actor, built in Rust.
 
-Acton AI combines the [actor model](https://en.wikipedia.org/wiki/Actor_model) with large language models to give you concurrent, fault-isolated AI agents with a simple, ergonomic API. Connect to Anthropic, OpenAI, or local models through Ollama -- all with streaming responses, built-in tool use, multi-turn conversations, and hardware-sandboxed code execution.
+Acton AI combines the [actor model](https://en.wikipedia.org/wiki/Actor_model) with large language models. Connect to Anthropic, OpenAI, Ollama, or another OpenAI-compatible server. Stream responses, run tools in a process sandbox, and keep a conversation across turns.
+
+Already using 0.38? [Upgrade to 0.39](/docs/upgrading-to-0-39) to configure reasoning effort and choose which tools each job can use.
 
 {% quick-links %}
 

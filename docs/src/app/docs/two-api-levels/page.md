@@ -2,7 +2,7 @@
 title: The Two API Levels
 ---
 
-acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Kernel`, `Agent`, `ToolActor`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
+acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Agent`, `ToolActor`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
 
 ## High-level API
 
@@ -40,7 +40,7 @@ async fn main() -> Result<(), ActonAIError> {
         .collect()
         .await?;
 
-    println!("\n[{} tokens]", response.token_count);
+    println!("\n[{} tokens]", response.usage.total_tokens());
 
     // Multi-turn conversation
     let conv = runtime.conversation()
@@ -61,9 +61,9 @@ async fn main() -> Result<(), ActonAIError> {
 
 ### What the high-level API handles for you
 
-- Spawns the `ActorRuntime`, `Kernel`, and `LLMProvider` actors
-- Creates temporary `StreamCollector` actors for each `collect()` call
-- Subscribes collectors to the correct broadcast messages
+- Starts the `ActorRuntime` and the configured `LLMProvider` actors
+- Subscribes one shared `StreamCollector` at launch
+- Registers each round by correlation ID and runs callbacks in the prompt future
 - Runs the tool execution loop (send prompt, execute tools, send results, repeat)
 - Manages conversation history in `Conversation` via an actor mailbox
 - Resolves named providers when `.provider("name")` is used
@@ -82,7 +82,6 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 
 | Type | Role |
 |---|---|
-| `Kernel` | Central supervisor. Manages agent lifecycles, routes inter-agent messages, capability discovery. |
 | `Agent` | Individual AI agent actor. Owns conversation history, state machine, tool handles. |
 | `LLMProvider` | LLM API client actor. Handles rate limiting, retries, streaming. |
 | `ToolActor` | Per-agent tool actor, supervised by its owning agent. |
@@ -91,7 +90,7 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 
 ### A complete low-level example
 
-This example is equivalent to the high-level version but uses actors directly:
+This single-request example creates its own subscriber. For concurrent requests, filter events by correlation ID before adding them to a response.
 
 ```rust
 use acton_ai::prelude::*;
@@ -99,23 +98,19 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Launch the actor runtime
     let mut runtime = ActonApp::launch_async().await;
 
-    // 2. Spawn the kernel
-    let kernel_config = KernelConfig::default().with_app_name("my-app");
-    let _kernel = Kernel::spawn_with_config(&mut runtime, kernel_config).await;
-
-    // 3. Spawn the LLM provider
+    // 2. Spawn the named provider
     let provider_config = ProviderConfig::ollama("qwen2.5:7b");
-    let provider_handle = LLMProvider::spawn(&mut runtime, provider_config).await;
+    let provider_handle = LLMProvider::spawn(&mut runtime, "default", provider_config).await;
 
-    // 4. Set up a completion signal
+    // 3. Set up a completion signal
     let done = Arc::new(Notify::new());
     let done_signal = done.clone();
 
-    // 5. Create a custom actor to collect the response
+    // 4. Create a custom actor to collect the response
     let mut collector = runtime.new_actor::<ResponseCollector>();
 
     // Handle stream tokens
@@ -135,11 +130,10 @@ async fn main() -> anyhow::Result<()> {
     // Subscribe to streaming events
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamEnd>().await;
-    collector.handle().subscribe::<LLMStreamStart>().await;
 
     let _collector_handle = collector.start().await;
 
-    // 6. Build and send the request
+    // 5. Build and send the request
     let request = LLMRequest::builder()
         .system("You are a helpful assistant.")
         .user("What is the capital of France?")
@@ -147,10 +141,10 @@ async fn main() -> anyhow::Result<()> {
 
     provider_handle.send(request).await;
 
-    // 7. Wait for completion
+    // 6. Wait for completion
     done.notified().await;
 
-    // 8. Shutdown
+    // 7. Shutdown
     runtime.shutdown_all().await?;
     Ok(())
 }
@@ -173,7 +167,7 @@ With the low-level API, you are responsible for creating actors, subscribing to 
 | One-shot prompt with tools | High-level (`PromptBuilder` + `collect()`) |
 | Multiple providers, simple routing | High-level (`.provider("name")`) |
 | Custom stateful stream processing | Low-level (`StreamHandler` trait or custom actor) |
-| Multi-agent collaboration | Low-level (`Kernel` + multiple `Agent` actors) |
+| Multi-agent collaboration | Low-level (multiple `Agent` actors) |
 | Custom tool execution dispatch | Low-level (`ToolActor` + `Agent`) |
 | Persistent memory and embeddings | Low-level (`MemoryStore`) |
 | Integration with existing actor system | Low-level (share `ActorRuntime`) |
@@ -184,8 +178,8 @@ Understanding the mapping helps if you ever need to migrate:
 
 | High-level | Low-level equivalent |
 |---|---|
-| `ActonAI::builder().launch()` | `ActonApp::launch_async()` + `Kernel::spawn()` + `LLMProvider::spawn()` |
-| `.prompt("...").collect()` | Spawn `StreamCollector` actor, subscribe to `LLMStream*` messages, send `LLMRequest`, wait for `LLMStreamEnd` |
+| `ActonAI::builder().launch()` | `ActonApp::launch_async()` + `LLMProvider::spawn()` |
+| `.prompt("...").collect()` | Register a round with the runtime collector, send `LLMRequest` and handle events until `LLMStreamEnd` |
 | `.tool(name, desc, schema, executor)` | Build `ToolDefinition`, execute in the `collect()` loop, send results as `Message::tool()` |
 | `.with_builtins()` | `BuiltinTools::all()`, register each tool as a `ToolSpec` on the prompt |
 | `.provider("claude")` | Resolve `ActorHandle` from the provider map, send `LLMRequest` to that specific handle |

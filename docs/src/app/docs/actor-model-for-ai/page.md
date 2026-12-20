@@ -10,7 +10,7 @@ In the actor model, each **actor** is a lightweight concurrent entity that:
 
 - Owns private, mutable state that no other actor can access directly
 - Communicates with other actors only by sending and receiving messages
-- Processes messages one at a time from its **mailbox** (a queue)
+- Receives messages through its **mailbox** and serializes updates to its state
 - Can create new actors, send messages, and update its own state in response to a message
 
 This stands in contrast to shared-state concurrency (mutexes, locks, atomics), which is error-prone and difficult to reason about -- especially in async Rust.
@@ -25,11 +25,11 @@ AI agent systems have several properties that make the actor model an excellent 
 
 3. **Message-driven workflows** -- The LLM request/response cycle is inherently message-based: send a prompt, receive streamed tokens, receive tool call requests, send tool results back. Actors model this directly.
 
-4. **No shared mutable state** -- When multiple agents and providers are running, shared state (protected by `Mutex` or `RwLock`) becomes a bottleneck and a source of deadlocks. Actors eliminate this class of bugs entirely.
+4. **No shared mutable state** -- When multiple agents and providers are running, shared state (protected by `Mutex` or `RwLock`) becomes a bottleneck and a source of deadlocks. Actor ownership keeps changes to a given resource in one place.
 
 ## The acton-reactive foundation
 
-acton-ai is built on [**acton-reactive**](https://crates.io/crates/acton-reactive), a Rust actor framework designed for async message-passing on top of Tokio. acton-reactive provides:
+Acton AI 0.39 is built on [**acton-reactive 10**](https://crates.io/crates/acton-reactive), a Rust actor framework designed for async message-passing on top of Tokio. acton-reactive provides:
 
 - **`#[acton_actor]`** -- A derive macro for defining actor state
 - **`ManagedActor`** -- A builder for configuring message handlers and lifecycle hooks
@@ -43,15 +43,11 @@ acton-ai uses these primitives to build its entire runtime. You never need to us
 
 The system is composed of several actor types that communicate through the message broker:
 
-### Kernel
-
-The **Kernel** is the central supervisor. It manages agent lifecycles, routes inter-agent messages, and maintains a capability registry for agent discovery. There is one Kernel per runtime.
-
 ### LLMProvider
 
 Each **LLMProvider** actor wraps a single LLM API connection (Anthropic, OpenAI, Ollama, or any OpenAI-compatible endpoint). It handles:
 
-- Rate limiting with configurable requests-per-minute and tokens-per-minute
+- Configurable [request limits](/docs/providers-and-configuration#rate-limiting-configuration) and server-directed backoff
 - Request queuing when rate-limited
 - Streaming token delivery via broadcast messages
 - Retry logic with exponential backoff
@@ -72,47 +68,11 @@ The **MemoryStore** actor handles persistent conversation storage, context windo
 
 ## Message-passing vs shared state
 
-Here is the key difference in practice. With shared state, you might write:
-
-```rust
-// Shared-state approach (problematic)
-let history = Arc::new(Mutex::new(Vec::new()));
-let history_clone = history.clone();
-
-// In the streaming handler:
-let mut guard = history_clone.lock().await; // Can deadlock!
-guard.push(new_message);
-// guard held across .await -- undefined behavior risk
-```
-
-With the actor model, the same operation is safe by construction:
-
-```rust
-// Actor approach (used by acton-ai)
-// The ConversationActor owns history -- no locks needed
-actor.model.conversation.push(new_message);
-// Only one message is processed at a time
-```
-
-{% callout type="note" title="Zero mutexes in Conversation" %}
-The `Conversation` type in acton-ai v0.25.0 is backed by a `ConversationActor` that owns the history. Concurrency safety comes from mailbox serialization, not from locks. The public `Conversation` handle is `Clone + Send + 'static`, and all methods take `&self`.
-{% /callout %}
+The `ConversationActor` owns conversation history. Clone a `Conversation` handle to send requests from multiple tasks. The actor serializes changes to history.
 
 ## Mailbox serialization
 
-Each actor processes messages **one at a time** from its mailbox queue. This is the fundamental safety guarantee:
-
-1. A message arrives and is placed in the actor's mailbox
-2. The actor picks up the message and runs its handler
-3. The handler can mutate actor state freely -- no other code is running against this state
-4. When the handler completes, the actor picks up the next message
-
-This means:
-
-- **No data races** -- Only one handler runs against actor state at a time
-- **No deadlocks** -- There are no locks to contend over
-- **Deterministic ordering** -- Messages from a single sender arrive in order
-- **Async-safe** -- Handlers can use `Reply::pending(async { ... })` to perform async work without holding state across await points
+Use `mutate_on` for handlers that update actor state. The runtime waits for the handler's reply future before proceeding. Read-only `act_on` work can overlap with other reads. The next mutation waits for those reads to finish.
 
 ```rust
 // Inside an actor handler -- safe direct state mutation
@@ -127,8 +87,8 @@ collector.mutate_on::<LLMStreamToken>(move |actor, envelope| {
 });
 ```
 
-{% callout type="warning" title="Mailbox blocks during Reply::pending" %}
-When a handler returns `Reply::pending(async { ... })`, the actor's mailbox is blocked until the future completes. This serializes message processing for that actor. For long-running operations, consider spawning a separate tokio task and communicating the result back via a message.
+{% callout type="warning" title="Avoid circular waits" %}
+A handler awaiting a message that only its own mailbox can process can stall the actor. Use a follow-up message for the result of long-running work and a scheduled send for delayed retries.
 {% /callout %}
 
 ## The broadcast pattern
@@ -141,10 +101,10 @@ LLMProvider --broadcast(LLMStreamToken)--> Broker
                                     +---------+---------+
                                     |                   |
                                Agent actor        StreamCollector
-                              (updates history)   (calls on_token callback)
+                              (updates history)   (routes events by ID)
 ```
 
-This decoupling means the provider does not need to know who is listening. New subscribers can be added without modifying the provider.
+The runtime subscribes one collector at launch and tracks each active round by correlation ID. Callbacks run in the prompt future. The provider actor owns request admission and uses its `tracker()` to track HTTP work until completion or shutdown.
 
 ## Next steps
 

@@ -70,7 +70,7 @@ pub async fn send_streaming(
 ) -> Result<CollectedResponse, ActonAIError>
 ```
 
-Sends a message with streaming tokens delivered to a user-provided actor. The `token_handle` actor must have a handler registered for [`StreamToken`](#streamtoken) messages. Tokens are delivered in order as they arrive.
+Sends a message with streaming tokens delivered to a user-provided actor. The `token_handle` actor must have a handler registered for [`StreamToken`](#stream-token) messages. Tokens are delivered in order as they arrive.
 
 ```rust
 // Create a token-handling actor

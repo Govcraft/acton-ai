@@ -13,11 +13,7 @@ The framework is organized into domain-specific error types, each with a `kind` 
 ```text
 ActonAIError          -- High-level API (builder, prompt, stream)
   |
-KernelError           -- Kernel operations (spawn, routing)
-  |
 AgentError            -- Agent lifecycle and processing
-  |
-MultiAgentError       -- Cross-agent delegation and routing
   |
 LLMError              -- LLM provider communication
   |
@@ -237,48 +233,6 @@ let error = ToolError::with_correlation(
 
 ---
 
-## KernelError
-
-Errors from the Kernel actor that manages agent lifecycles.
-
-### Error kinds
-
-```rust
-use acton_ai::error::{KernelError, KernelErrorKind};
-
-match error.kind {
-    KernelErrorKind::AgentNotFound { agent_id } => {
-        // Agent with this ID is not running
-    }
-    KernelErrorKind::SpawnFailed { reason } => {
-        // Could not create the agent
-    }
-    KernelErrorKind::AgentAlreadyExists { agent_id } => {
-        // An agent with this ID is already running
-    }
-    KernelErrorKind::ShuttingDown => {
-        // Kernel is shutting down
-    }
-    KernelErrorKind::InvalidConfig { field, reason } => {
-        // Bad kernel configuration
-    }
-}
-```
-
-### Convenience predicates
-
-```rust
-if error.is_not_found() {
-    // Agent doesn't exist -- spawn it first
-}
-
-if error.is_shutting_down() {
-    // Cannot recover -- system is stopping
-}
-```
-
----
-
 ## AgentError
 
 Errors from individual agent operations.
@@ -318,39 +272,6 @@ if let Some(ref id) = error.agent_id {
     eprintln!("Agent {} failed: {}", id, error);
 } else {
     eprintln!("Unknown agent failed: {}", error);
-}
-```
-
----
-
-## MultiAgentError
-
-Errors from multi-agent operations -- delegation, routing, and capability lookup.
-
-### Error kinds
-
-```rust
-use acton_ai::error::{MultiAgentError, MultiAgentErrorKind};
-
-match error.kind {
-    MultiAgentErrorKind::AgentNotFound { agent_id } => {
-        // Target agent is not running
-    }
-    MultiAgentErrorKind::TaskNotFound { task_id } => {
-        // Task ID is not recognized
-    }
-    MultiAgentErrorKind::TaskAlreadyAccepted { task_id } => {
-        // Cannot accept a task twice
-    }
-    MultiAgentErrorKind::NoCapableAgent { capability } => {
-        // No running agent has the required capability
-    }
-    MultiAgentErrorKind::DelegationFailed { task_id, reason } => {
-        // Task delegation failed
-    }
-    MultiAgentErrorKind::RoutingFailed { to, reason } => {
-        // Message could not be delivered to the target agent
-    }
 }
 ```
 
@@ -539,8 +460,7 @@ if llm_error.is_retriable() {
 ### 3. Use convenience predicates for common checks
 
 ```rust
-if kernel_error.is_not_found() { /* agent not registered */ }
-if kernel_error.is_shutting_down() { /* system stopping */ }
+if error.is_runtime_shutdown() { /* system stopping */ }
 if agent_error.is_stopping() { /* agent stopping */ }
 if tool_error.is_not_found() { /* tool not registered */ }
 if persistence_error.is_not_found() { /* record missing */ }
@@ -551,7 +471,7 @@ if persistence_error.is_not_found() { /* record missing */ }
 You can clone errors for logging, compare them in tests, and store them in collections:
 
 ```rust
-let error1 = KernelError::shutting_down();
+let error1 = ActonAIError::runtime_shutdown();
 let error2 = error1.clone();
 assert_eq!(error1, error2);
 ```
@@ -572,6 +492,6 @@ async fn my_function(runtime: &ActonAI) -> Result<(), ActonAIError> {
 
 ## Next steps
 
-- [Multi-Agent Collaboration](/docs/multi-agent-collaboration) -- handle `MultiAgentError` in delegation workflows
+- [Multi-Agent Collaboration](/docs/multi-agent-collaboration) covers delegation workflows.
 - [Secure Tool Execution](/docs/secure-tool-execution) -- understand `SandboxErrorKind` and `ToolError`
 - [Testing Your Agents](/docs/testing) -- assert on specific error kinds in tests

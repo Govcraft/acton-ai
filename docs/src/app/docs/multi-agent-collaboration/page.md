@@ -8,15 +8,9 @@ This guide covers the high-level prompt-chaining pattern, the low-level agent ac
 
 ---
 
-## How agents collaborate through the Kernel
+## How agents collaborate
 
-Every agent in Acton AI is an actor managed by a central **Kernel**. The Kernel handles:
-
-- **Agent lifecycle** -- spawning, initializing, and stopping agents
-- **Message routing** -- delivering messages between agents
-- **Tool registration** -- ensuring each agent only accesses its configured tools
-
-Agents communicate by sending messages through the actor system. The Kernel routes these messages and tracks agent states, enabling patterns like sequential pipelines, fan-out/fan-in, and delegation hierarchies.
+Use distinct system prompts to assign roles to successive requests. For independently running actors, send messages between agents and register tools with each agent. The application coordinates the workflow.
 
 ---
 
@@ -88,9 +82,9 @@ async fn main() -> anyhow::Result<()> {
     println!("Final answer: {}", final_answer.text);
 
     // Token usage summary
-    let total = research_result.token_count
-        + analysis_result.token_count
-        + final_answer.token_count;
+    let total = research_result.usage.total_tokens()
+        + analysis_result.usage.total_tokens()
+        + final_answer.usage.total_tokens();
     println!("Total tokens used: {}", total);
 
     Ok(())
@@ -392,5 +386,5 @@ async fn main() -> anyhow::Result<()> {
 
 - [Secure Tool Execution](/docs/secure-tool-execution) -- sandbox agent tool calls with the portable ProcessSandbox
 - [Conversation Management](/docs/conversation-management) -- manage multi-turn state across agents
-- [Error Handling](/docs/error-handling) -- handle errors from multi-agent operations with `MultiAgentError`
+- [Error Handling](/docs/error-handling) covers errors in agent workflows
 - [Testing Your Agents](/docs/testing) -- test multi-agent workflows with mock providers

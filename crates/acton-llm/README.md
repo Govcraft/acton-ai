@@ -8,12 +8,15 @@ request or continue the conversation.
 ```no_run
 # #[cfg(feature = "transport")]
 # async fn example() -> Result<(), acton_llm::LLMError> {
-use acton_llm::{build_client, Message, ProviderConfig};
+use acton_llm::{build_client, Message, ProviderConfig, ReasoningEffort, SamplingParams};
 
-let config = ProviderConfig::ollama("llama3.2");
+let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "thinking-model");
 let client = build_client(&config)?;
 let messages = [Message::user("What is a circuit breaker?")];
-let response = client.send_request(&messages, None, None, None).await?;
+let sampling = SamplingParams::default()
+    .with_top_k(64)
+    .with_reasoning_effort(ReasoningEffort::High);
+let response = client.send_request(&messages, None, Some(&sampling), None).await?;
 println!("{}", response.content);
 # Ok(())
 # }
@@ -22,6 +25,22 @@ println!("{}", response.content);
 Use a Tokio runtime for the HTTP clients. For incremental responses, use
 `send_streaming_request` and consume the returned stream of `LLMStreamEvent`
 values. The `End` event includes the stop reason and reported usage.
+
+Replace the endpoint and model with your server's values. Both request
+methods send `top_k` to OpenAI-compatible servers, Ollama and Anthropic.
+The OpenAI provider omits it, including when you override its base URL.
+Leave reasoning effort unset to accept the server default or pass
+`ReasoningEffort::None` to request that a supported model disable reasoning.
+Anthropic ignores this setting.
+
+## Upgrading to 0.2
+
+Add `reasoning: None` to `LLMClientResponse` literals and
+`reasoning_tokens: 0` to `Usage` literals. Include a
+`LLMStreamEvent::Reasoning { text }` arm when matching stream events
+exhaustively. A repeated finish marker on the final usage chunk of an
+OpenAI-compatible stream now leaves the original tool calls intact
+without emitting them twice.
 
 ## Read reasoning separately from the answer
 

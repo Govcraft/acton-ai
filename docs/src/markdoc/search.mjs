@@ -11,7 +11,8 @@ const slugify = slugifyWithCounter()
 
 function toString(node) {
   let str =
-    node.type === 'text' && typeof node.attributes?.content === 'string'
+    (node.type === 'text' || node.type === 'code') &&
+    typeof node.attributes?.content === 'string'
       ? node.attributes.content
       : ''
   if ('children' in node) {

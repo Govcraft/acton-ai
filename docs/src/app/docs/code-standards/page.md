@@ -22,15 +22,15 @@ Conventions, patterns, and processes for contributing to acton-ai.
 - Actor state structs use the `#[acton_actor]` derive macro.
 - Actor messages use the `#[acton_message]` derive macro, which requires `Any + Send + Sync + Debug + Clone + 'static`. In practice, `#[derive(Clone, Debug)]` on your message struct is sufficient since the blanket impl covers the rest.
 - The public field for user state in actor handlers is `actor.model`.
-- `Reply::pending(async move { ... })` blocks the mailbox -- use it intentionally to serialize message processing. Use `tokio::spawn` inside `Reply::pending` only when the awaited work must release the mailbox *and* no framework facility covers it (e.g. the HTTP dispatch in the LLM provider, whose response stream is not `Sync`).
-- Never hand-roll timers with `tokio::spawn` + `sleep`. acton-reactive 9.1+ provides scheduled sends -- `handle.send_after(msg, delay)`, `send_at(msg, deadline)`, and `send_every(msg, interval, cadence)` -- which return a cancellable `ScheduledSend`, end with the target actor, and are testable via an injected `Clock`. See `arm_drain_timer` in the LLM provider for the pattern.
-- Keep handler closures focused. Extract complex logic into standalone `async fn` helpers (as seen in `process_streaming_request` in the LLM provider).
+- Use `mutate_on` for state changes. Read-only `act_on` handlers may overlap until the next mutation. Avoid waiting on messages that need the current handler to finish.
+- Use the scheduled sends available in acton-reactive 10 for delayed or recurring messages. Keep scheduling decisions with the actor that owns the state.
+- Keep handlers focused and extract pure functions for decisions that can be tested independently.
 
 ### Naming conventions
 
 - Actor modules follow a consistent structure: `mod.rs` (public exports), `actor.rs` (actor implementation), `config.rs` (configuration types).
 - Error types are named `{Module}Error` with a `{Module}ErrorKind` enum (e.g., `LLMError` / `LLMErrorKind`).
-- Message types describe the action or event: `SpawnAgent`, `LLMStreamToken`, `InitKernel`.
+- Name messages after an action or event, such as `LLMRequest`, `LLMStreamToken` or `InitAgent`.
 - ID types use the `{Entity}Id` pattern: `AgentId`, `CorrelationId`, `TaskId`.
 
 ### Function parameter limits
@@ -54,14 +54,6 @@ ActonAIError          -- High-level facade API errors
     StreamError
     ProviderError
     RuntimeShutdown
-
-KernelError           -- Kernel actor errors
-  KernelErrorKind
-    AgentNotFound
-    SpawnFailed
-    AgentAlreadyExists
-    ShuttingDown
-    InvalidConfig
 
 AgentError            -- Agent actor errors
   AgentErrorKind
@@ -96,15 +88,6 @@ ToolError             -- Tool system errors
     SandboxError
     ShuttingDown
     Internal
-
-MultiAgentError       -- Multi-agent coordination errors
-  MultiAgentErrorKind
-    AgentNotFound
-    TaskNotFound
-    TaskAlreadyAccepted
-    NoCapableAgent
-    DelegationFailed
-    RoutingFailed
 
 PersistenceError      -- Database/storage errors
   PersistenceErrorKind
@@ -172,17 +155,10 @@ All unit tests live alongside the code they test, inside `#[cfg(test)] mod tests
 ### Running tests
 
 ```bash
-# Full test suite
-cargo test
-
-# Tests for a single module
-cargo test --lib llm::error
-
-# Single test
-cargo test rate_limiter_allows_initial_request
-
-# With output
-cargo test -- --nocapture
+cargo nextest run --workspace
+cargo test --workspace --doc
+cargo nextest run -p acton-llm
+cargo nextest run -p acton-ai --test run_job_tools
 ```
 
 ---
@@ -214,12 +190,12 @@ The project does not use a `clippy.toml` or `.clippy.toml` file. All Clippy conf
 Run Clippy with:
 
 ```bash
-cargo clippy --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 ### Clippy policy
 
-The tree is expected to build clean under `cargo clippy --all-targets --all-features -- -D warnings`. Any existing or new lint should be fixed rather than suppressed.
+The tree is expected to build clean under `cargo clippy --workspace --all-targets --all-features -- -D warnings`. Any existing or new lint should be fixed rather than suppressed.
 
 {% callout type="warning" title="Do not suppress Clippy warnings" %}
 Do not add `#[allow(clippy::...)]` attributes without discussion. If Clippy flags something in new code, fix it. If you believe a lint is a false positive, raise it in the PR.
@@ -231,7 +207,7 @@ Do not add `#[allow(clippy::...)]` attributes without discussion. If Clippy flag
 
 Acton-ai follows [Semantic Versioning](https://semver.org/) with the pre-1.0 convention:
 
-- **Patch** (0.25.x): Bug fixes and non-breaking changes
+- **Patch** releases such as 0.39.1 include compatible fixes.
 - **Minor** (0.x.0): Breaking changes (since we are pre-1.0)
 - **Major**: Reserved for 1.0 release
 
@@ -241,17 +217,7 @@ While the version is below 1.0, breaking changes bump the minor version. This is
 
 ### Release process
 
-Releases are managed with `cargo release`:
-
-```bash
-# Dry run
-cargo release patch --dry-run
-
-# Actual release (bumps version, tags, publishes)
-cargo release patch
-```
-
-Commits are signed with SSH (`-S` flag), and tags are signed (`tag -s`). GitHub verifies signatures automatically.
+Sign commits with `git commit -S` and release tags with `git tag -s`. A version tag such as `v0.39.0` triggers the release workflow. It builds platform archives and publishes the workspace crates that have a new version. Include migration instructions for breaking changes in the [upgrade guide](/docs/upgrading-to-0-39).
 
 ---
 
@@ -297,9 +263,10 @@ refactor!: make Conversation an actor for concurrency safety
 1. **Run the full check suite:**
 
 ```bash
-cargo fmt -- --check
-cargo clippy --all-targets --all-features
-cargo test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace
+cargo test --workspace --doc
 ```
 
 2. **Verify documentation builds:**

@@ -16,11 +16,12 @@ Install Rust via [rustup](https://rustup.rs):
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Acton-ai targets **Rust edition 2021**. Any stable toolchain that supports edition 2021 will work. Verify your installation:
+Use a current stable Rust toolchain. The main crate targets edition 2021 and declares Rust 1.89 as its minimum. Verify your installation and install cargo-nextest.
 
 ```bash
 rustc --version
 cargo --version
+cargo install cargo-nextest --locked
 ```
 
 ### System dependencies
@@ -71,7 +72,7 @@ git clone https://github.com/Govcraft/acton-ai.git
 cd acton-ai
 ```
 
-The repository is a single-crate Rust project (no workspace). The main source lives under `src/`, with examples in `examples/` and documentation in `docs/`.
+The Rust workspace contains the main runtime in `src/`, standalone libraries in `crates/`, examples in `examples/` and a Next.js site in `docs/`.
 
 ---
 
@@ -83,54 +84,35 @@ The repository is a single-crate Rust project (no workspace). The main source li
 cargo build
 ```
 
-### Build with all features
-
-```bash
-cargo build --all-features
-```
-
-The only optional feature flag is `sandbox-hardening` (on by default), which enables Linux landlock + seccomp filters for the process sandbox. See the [Installation](/docs/installation) page for details.
+See [Installation](/docs/installation#feature-flags) for the default features and TLS options.
 
 ### Build the documentation
 
+Generate API documentation with `cargo doc --workspace --no-deps`. Build the website from the repository root with Node.js 20 and pnpm 10.
+
 ```bash
-cargo doc --open
+pnpm --dir docs install --frozen-lockfile
+NEXT_PUBLIC_BASE_PATH=/acton-ai pnpm --dir docs build
 ```
 
-This generates rustdoc output and opens it in your browser.
+The static export goes to `docs/out/`.
 
 ---
 
 ## Running tests
 
-### Run the full test suite
+Run the workspace tests and documentation examples separately.
 
 ```bash
-cargo test
+cargo nextest run --workspace
+cargo test --workspace --doc
 ```
 
-This runs all unit tests embedded in source files and any integration tests. The crate has extensive unit tests co-located with each module.
-
-### Run tests for a specific module
+To focus on the model client or job selection, run one of these commands.
 
 ```bash
-cargo test --lib kernel
-cargo test --lib llm
-cargo test --lib tools
-cargo test --lib memory
-cargo test --lib error
-```
-
-### Run tests with output visible
-
-```bash
-cargo test -- --nocapture
-```
-
-### Run a specific test by name
-
-```bash
-cargo test builder_ollama_sets_provider
+cargo nextest run -p acton-llm
+cargo nextest run -p acton-ai --test run_job_tools
 ```
 
 ---
@@ -171,7 +153,7 @@ Most examples require a running Ollama instance or an API key for Anthropic/Open
 Always run Clippy before submitting changes:
 
 ```bash
-cargo clippy --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 See the [Code Standards](/docs/code-standards) page for Clippy configuration details and known warnings.
@@ -187,7 +169,7 @@ cargo fmt
 Check formatting without modifying files:
 
 ```bash
-cargo fmt -- --check
+cargo fmt --all -- --check
 ```
 
 ### Watch mode
@@ -202,7 +184,7 @@ cargo watch -x check
 Or run tests on every save:
 
 ```bash
-cargo watch -x test
+cargo watch -x 'nextest run --workspace'
 ```
 
 ### Logging during development
@@ -217,7 +199,7 @@ RUST_LOG=acton_ai=debug cargo run --example ollama_chat
 RUST_LOG=acton_ai::llm=trace cargo run --example ollama_chat
 
 # See all logs at info level
-RUST_LOG=info cargo test
+RUST_LOG=info cargo nextest run --workspace --no-capture
 ```
 
 ### Useful cargo commands
@@ -249,18 +231,18 @@ acton-ai/
   src/
     lib.rs            # Crate root, module declarations, prelude
     facade.rs         # High-level ActonAI facade (builder pattern)
-    kernel/           # Kernel actor (central supervisor)
     agent/            # Agent actor (individual AI agents)
-    llm/              # LLM provider actor and API clients
+    llm/              # LLM provider actor and shared client types
     tools/            # Tool registry, executors, builtins, sandbox
     memory/           # Persistence and context window management
     conversation.rs   # Actor-backed Conversation handle
     prompt.rs         # Fluent PromptBuilder API
     stream.rs         # Stream handling traits
-    messages.rs       # Actor message definitions
-    types.rs          # Core type aliases (AgentId, CorrelationId, etc.)
+    messages/         # Actor message definitions
+    types/            # Identifiers for agents, turns and requests
     error.rs          # Error type hierarchy
-    config.rs         # Configuration file loading
+    config/           # Configuration file loading
+  crates/             # Standalone libraries including acton-llm and acton-inference-accounting
   examples/           # Runnable example programs
   docs/               # Documentation site (Next.js + Markdoc)
   Cargo.toml          # Package manifest

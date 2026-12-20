@@ -22,7 +22,7 @@ Registry of built-in tools. Provides methods to access tool configurations and e
 pub fn all() -> Self
 ```
 
-Creates a registry containing all built-in tools. Returns 9 tools.
+Creates a registry containing all 11 built-in tools. See [job selection and policy](/docs/tools-and-streaming#selecting-tools-for-a-job) for how the runtime chooses which definitions to send.
 
 #### `select()`
 
@@ -502,6 +502,14 @@ Fetches content from a URL. Supports GET and POST methods with custom headers.
 
 ---
 
+### get_context_remaining
+
+Reports the context window budget for the current conversation. Call it with `{}`. The prompt loop estimates usage from the current history and supplies that measurement to the tool.
+
+The result includes `total_tokens`, `used_tokens`, `remaining_tokens`, and `percent_used`. Use these estimates to decide when to compact history. For billing, use the provider's reported [usage](/docs/api-prompt-builder#collected-response).
+
+---
+
 ### update_plan
 
 Maintains the model's structured plan for the current task. The only built-in
@@ -661,6 +669,7 @@ let skill_tools = spawn_skill_tool_actors(&mut runtime, registry).await;
 | `bash` | Yes | Execution | Execute shell commands |
 | `calculate` | No | Computation | Evaluate math expressions |
 | `web_fetch` | No | Web | Fetch content from URLs |
+| `get_context_remaining` | No | Context | Estimate the remaining context window |
 | `update_plan` | No | Coordination | Record the task plan and its progress |
 | `list_skills` | No | Skills | List available agent skills |
 | `activate_skill` | No | Skills | Activate a skill for the agent |
