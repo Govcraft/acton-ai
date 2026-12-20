@@ -32,7 +32,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Override the default LLM provider.
+    /// Override the job or default LLM provider for this invocation.
     #[arg(long, global = true)]
     pub provider: Option<String>,
 

@@ -192,10 +192,8 @@ pub async fn execute(
     config_path: Option<&PathBuf>,
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
-    // Step 1: Load config to find the job definition
     let (mut loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
 
-    // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
     let job = loaded_config
         .jobs
@@ -207,9 +205,9 @@ pub async fn execute(
         .sampling()
         .merge_with(&args.sampling.params(args.extra_body.as_ref()));
 
-    // Config parsing guarantees exactly one source. Read a file only once,
-    // keeping the prompt sent to the model and saved in a new session identical.
     let answer = answer_spec(args, &job, &config_dir).await?;
+    // Config parsing guarantees exactly one prompt source. Read a file only
+    // once so the model and a new session receive identical text.
     let system_prompt = if let Some(file) = &job.system_prompt_file {
         let path = config_dir.join(file);
         tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -223,7 +221,7 @@ pub async fn execute(
         job.system_prompt.unwrap_or_default()
     };
 
-    // Step 3: Read stdin as {{input}} if not a TTY
+    // Only consume stdin when piped or redirected.
     let stdin_input = if !OutputWriter::stdin_is_tty() {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
@@ -237,7 +235,6 @@ pub async fn execute(
         None
     };
 
-    // Step 4: Build the message from template substitution
     let message = if let Some(ref template) = job.message_template {
         apply_template(template, stdin_input.as_deref(), &args.params)
     } else if let Some(ref input) = stdin_input {
@@ -246,16 +243,14 @@ pub async fn execute(
         return Err(CliError::no_input());
     };
 
-    // Step 5: Determine the effective provider override
-    // Job-level provider takes precedence, then CLI-level override
-    let effective_provider = job.provider.as_deref().or(provider_override);
+    // Select the provider once for the completion limit, context and prompt.
+    let effective_provider = provider_override.or(job.provider.as_deref());
     apply_completion_limit(
         &mut loaded_config,
         effective_provider,
         args.sampling.max_tokens.or(job.max_tokens),
     );
 
-    // Step 6: Bootstrap runtime
     let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
         // A proposal is data. Avoid launching external programs or loading
         // skills even if the normal tool set includes an executable namesake.
@@ -274,7 +269,6 @@ pub async fn execute(
     )
     .await?;
 
-    // Step 7: Build and execute the prompt
     let mut prompt = rt.ai.prompt(&message).system(&system_prompt);
     if !sampling.is_empty() {
         prompt = prompt.sampling(sampling);
@@ -283,12 +277,6 @@ pub async fn execute(
         prompt = prompt.only_tools(&names);
     }
 
-    // Apply provider override if the job specifies one and it differs from default
-    if let Some(provider_name) = &job.provider {
-        prompt = prompt.provider(provider_name);
-    }
-
-    // Apply max_tool_rounds from args, then job config
     if let Some(max) = args.max_rounds.or(job.max_tool_rounds) {
         prompt = prompt.max_tool_rounds(max);
     }

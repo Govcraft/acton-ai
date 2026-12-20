@@ -106,6 +106,54 @@ async fn the_job_overrides_only_the_settings_it_names_for_that_run() {
 }
 
 #[tokio::test]
+async fn provider_flag_routes_the_job_and_its_sampling_for_just_one_run() {
+    let server = MockServer::start(vec![Round::text("done"); 3]).await;
+    let dir = fixture(
+        &server,
+        &format!(
+            r#"
+            provider = "local"
+            seed = 7
+
+            [providers.other]
+            type = "openai-compatible"
+            model = "backup"
+            base_url = "{}"
+            seed = 0
+            max_tokens = 500
+            "#,
+            server.base_url()
+        ),
+    );
+    success(&dir, &["run-job", "write"]).await;
+    success(
+        &dir,
+        &[
+            "run-job",
+            "write",
+            "--provider",
+            "other",
+            "--seed",
+            "43",
+            "--max-tokens",
+            "77",
+        ],
+    )
+    .await;
+    success(&dir, &["run-job", "write"]).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["model"], "gemma");
+    assert_eq!(requests[0]["seed"], 7);
+    assert_eq!(requests[0]["max_tokens"], 2048);
+    assert_eq!(requests[1]["model"], "backup");
+    assert_eq!(requests[1]["seed"], 43);
+    assert_eq!(requests[1]["max_tokens"], 77);
+    assert!(requests[1].get("user_setting").is_none());
+    assert_eq!(requests[2], requests[0]);
+}
+
+#[tokio::test]
 async fn flags_override_job_and_provider_defaults_for_jobs_and_chat() {
     let server = MockServer::start(vec![Round::text("ok"); 3]).await;
     let dir = fixture(&server, "seed = 7\ntop_k = 12\nmax_tokens = 1000");
