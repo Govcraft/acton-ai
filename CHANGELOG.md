@@ -44,7 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and cancels outstanding provider I/O at shutdown.
 - Update exhaustive Rust matches and literals for `LLMStreamEvent`,
   `LLMClientResponse`, `Usage` and `NamedProviderConfig`. See the
-  [0.39 migration guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39/).
+  [0.39 migration guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39).
 
 ## 0.38.0 - 2026-12-16
 

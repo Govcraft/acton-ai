@@ -862,11 +862,11 @@ pub use acton_mcp::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 
 /// Configuration for a single named provider.
 ///
-/// This structure supports all provider types (Anthropic, OpenAI, Ollama)
-/// through a unified configuration format.
+/// Anthropic, OpenAI, Ollama and OpenAI-compatible endpoints share this
+/// format. The selected type determines sampling support and rate defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamedProviderConfig {
-    /// The provider type: "anthropic", "openai", or "ollama".
+    /// Choose `anthropic`, `openai`, `ollama` or `openai-compatible`.
     #[serde(rename = "type")]
     pub provider_type: String,
 
@@ -896,14 +896,17 @@ pub struct NamedProviderConfig {
 
     /// Custom base URL for the API.
     ///
-    /// Required for Ollama and custom OpenAI-compatible endpoints.
-    /// Optional for Anthropic and OpenAI (uses default URLs).
+    /// Overrides the endpoint without changing the provider type. Ollama
+    /// defaults to `http://localhost:11434/v1` and OpenAI-compatible
+    /// providers to `http://localhost:8080/v1`. Anthropic and OpenAI use
+    /// their hosted endpoints by default.
     #[serde(default)]
     pub base_url: Option<String>,
 
     /// Request timeout in seconds.
     ///
-    /// Defaults to 120 seconds for cloud providers, 300 for local.
+    /// Defaults to 120 seconds for Anthropic and OpenAI, 300 for Ollama
+    /// and OpenAI-compatible endpoints.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 

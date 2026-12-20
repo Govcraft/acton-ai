@@ -17,9 +17,15 @@ cargo add acton-reactive@10.0.0
 
 Use the same release series across your application when you pass `Usage` or actor handles between crates. If you use the CLI alone, install it with `cargo install acton-ai --version 0.39.0`.
 
+## Update Acton handlers and IPC
+
+Acton Reactive 10 accepts handler and lifecycle futures that implement `Send + 'static`. If you wrote an explicit return type such as `Pin<Box<dyn Future<Output = ()> + Send + Sync>>` for an Acton handler, remove `Sync` from that return type. Handler closures still require `Send + Sync`. Inline `Reply::pending` calls usually need no changes.
+
+If you configure Acton IPC directly, add `admission` to complete `IpcTimeoutsConfig` literals and patterns. The new `admission_timeout_ms` setting defaults to 60000. Set it explicitly to preserve a custom 9.x admission deadline. The `read_timeout_ms` setting now governs established connections without subscriptions.
+
 ## Review stream handling
 
-The runtime starts one stream collector at launch and routes each round by correlation ID. Prompt callbacks run in the prompt future. If you subscribe to broker events directly, keep simultaneous rounds separate by correlation ID. Provider actors cancel unfinished HTTP requests at shutdown, so await any response you still need before calling `shutdown()`.
+The runtime starts one stream collector at launch and routes each round by correlation ID. Prompt callbacks run in the prompt future. A slow token callback or token target can accumulate queued tokens for that round, so keep callbacks short. If you subscribe to broker events directly, keep simultaneous rounds separate by correlation ID. Provider actors cancel unfinished HTTP requests at shutdown, so await any response you still need before calling `shutdown()`.
 
 ## Update struct literals and matches
 
@@ -37,6 +43,8 @@ For exhaustive struct patterns, bind the new field or add `..`. The provider alr
 Select `type = "openai-compatible"` for servers such as llama-server or vLLM. Anthropic, Ollama, and OpenAI-compatible servers receive `top_k` when you set it. The `openai` provider omits it even with a custom URL. The client applies these rules to both streamed and complete responses.
 
 `ollama` and `openai-compatible` now have unlimited client-side requests by default. Keep any explicit `rate_limit` table you still need. Anthropic and OpenAI keep their 50-request-per-minute defaults, and the runtime still honors HTTP 429 responses.
+
+If you serialized a low-level `ProviderConfig` with `acton-llm` 0.1, the saved data retains the old rate settings and lacks the flag for compatible sampling extensions. Rebuild the config with `ProviderConfig::ollama` or `ProviderConfig::openai_compatible` to use the new defaults. Named providers loaded from TOML pick up these defaults automatically.
 
 See [provider settings](/docs/providers-and-configuration) for the supported `reasoning_effort` values and how to [read reasoning separately](/docs/providers-and-configuration#reading-provider-reasoning).
 

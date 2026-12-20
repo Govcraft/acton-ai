@@ -140,7 +140,7 @@ Available builder methods:
 |---|---|---|
 | `.with_model(model)` | Set the model name | Provider-dependent |
 | `.with_max_tokens(n)` | Maximum tokens to generate | `4096` |
-| `.with_timeout(duration)` | Request timeout | `120s` (Anthropic/OpenAI), `300s` (Ollama) |
+| `.with_timeout(duration)` | Request timeout | `120s` for Anthropic and OpenAI, `300s` for Ollama and OpenAI-compatible providers |
 | `.with_api_key(key)` | Set/override API key | From constructor |
 | `.with_base_url(url)` | Override the API base URL | Provider-dependent |
 | `.with_rate_limit(config)` | Client-side request budget | Unlimited for Ollama and OpenAI-compatible providers, 50 req/min for Anthropic and OpenAI |
