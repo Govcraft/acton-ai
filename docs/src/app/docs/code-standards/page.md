@@ -207,7 +207,7 @@ Do not add `#[allow(clippy::...)]` attributes without discussion. If Clippy flag
 
 Acton-ai follows [Semantic Versioning](https://semver.org/) with the pre-1.0 convention:
 
-- **Patch** releases such as 0.39.1 include compatible fixes.
+- **Patch** releases such as 0.40.1 include compatible fixes.
 - **Minor** (0.x.0): Breaking changes (since we are pre-1.0)
 - **Major**: Reserved for 1.0 release
 
@@ -217,7 +217,7 @@ While the version is below 1.0, breaking changes bump the minor version. This is
 
 ### Release process
 
-Sign commits with `git commit -S` and release tags with `git tag -s`. A version tag such as `v0.39.0` triggers the release workflow. It builds platform archives and publishes the workspace crates that have a new version. Include migration instructions for breaking changes in the [upgrade guide](/docs/upgrading-to-0-39).
+Sign commits with `git commit -S` and release tags with `git tag -s`. A version tag such as `v0.40.0` triggers the release workflow. It builds platform archives and publishes the workspace crates that have a new version. Include migration instructions for breaking changes in the [upgrade guide](/docs/upgrading-to-0-40).
 
 ---
 

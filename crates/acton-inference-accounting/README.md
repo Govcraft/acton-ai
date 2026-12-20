@@ -4,6 +4,9 @@ Price model usage and check spending limits with deterministic functions.
 The library uses integer micro-USD for comparisons and the shared `acton-llm`
 usage type. It requires no network client, database or actor runtime.
 
+Version 0.3 shares `Usage` with `acton-llm` 0.3. Update both dependencies
+together when passing provider usage into the accounting library.
+
 ```rust
 use acton_inference_accounting::{Budget, BudgetDecision, ModelPricing, PricingTable, Spend, Usage, decide};
 

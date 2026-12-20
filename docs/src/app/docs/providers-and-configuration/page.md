@@ -147,6 +147,7 @@ Available builder methods:
 | `.without_streaming()` | Deliver one complete response instead of tokens | Streaming on |
 | `.with_retry(config)` | Retry settings | 3 retries, exponential backoff |
 | `.with_sampling(params)` | Set all sampling parameters at once | None |
+| `.with_extra_body(json)` | Validate and set model-specific request fields | Empty object |
 | `.with_temperature(f64)` | Set sampling temperature | Provider default |
 | `.with_top_p(f64)` | Set nucleus sampling (top-p) | Provider default |
 | `.with_top_k(u32)` | Set top-k sampling (Anthropic, Ollama, OpenAI-compatible) | Provider default |
@@ -225,6 +226,49 @@ The `chat` and `run-job` commands use the selected provider's `reasoning_effort`
 {% callout type="note" title="Provider-specific parameters" %}
 Set `type = "openai-compatible"` for servers such as llama-server or vLLM that accept `top_k`. With `type = "openai"`, the client omits `top_k` even if you set a custom base URL. If you leave `top_k` unset, the server chooses its default.
 {% /callout %}
+
+## Model-specific request fields
+
+Use `extra_body` for a field the server accepts beyond the typed settings. Match the server's key and value type. The client adds each field to the top level of the request in both streaming and non-streaming modes. The server decides which extensions it supports.
+
+For example, a local provider can set template options while only the writing job activates a loaded adapter.
+
+```toml
+[providers.local]
+type = "openai-compatible"
+model = "local-model"
+base_url = "http://127.0.0.1:8080/v1"
+extra_body = { chat_template_kwargs = { enable_thinking = false } }
+
+[jobs.write]
+provider = "local"
+system_prompt = "Edit the paragraph. Return only the revision."
+message_template = "{{input}}"
+tools = []
+extra_body = { lora = [{ id = 0, scale = 1 }] }
+```
+
+Pass `--extra-body` to `run-job` or `chat` for a single invocation. Here the server receives the provider's `chat_template_kwargs` and the new `lora` array.
+
+```bash
+acton-ai run-job write --extra-body '{"lora":[{"id":0,"scale":0.5}]}' < draft.txt
+```
+
+The flag takes precedence over the job, which takes precedence over the provider. A matching key replaces the entire value. During failover the next provider uses its own defaults. Job and request overrides follow the request, so use fields suitable for every possible destination.
+
+In Rust, set provider defaults with `ProviderConfig` and per-request overrides with `SamplingParams`. Both builders reject non-objects and reserved keys such as `messages`, `tools`, `model`, `temperature` and `stream`, even if a key would otherwise be omitted.
+
+```rust
+use acton_ai::prelude::*;
+use serde_json::json;
+
+let provider = ProviderConfig::openai_compatible("http://127.0.0.1:8080/v1", "local-model")
+    .with_extra_body(json!({"chat_template_kwargs": {"enable_thinking": false}}))?;
+let writing = SamplingParams::new()
+    .with_extra_body(json!({"lora": [{"id": 0, "scale": 1}]}))?;
+```
+
+Pass `writing` to `.sampling(writing)` or set fields on the [prompt builder](/docs/api-prompt-builder#sampling-parameters).
 
 ## Reading provider reasoning
 

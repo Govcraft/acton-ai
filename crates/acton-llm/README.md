@@ -33,6 +33,41 @@ Leave reasoning effort unset to accept the server default or pass
 `ReasoningEffort::None` to request that a supported model disable reasoning.
 Anthropic ignores this setting.
 
+## Model-specific request fields
+
+Use `extra_body` for request keys supported by your server. Both response
+modes send these fields at the top level. Choose the wire names and types
+from your model server's request schema.
+
+```no_run
+# #[cfg(feature = "transport")]
+# async fn example() -> Result<(), acton_llm::LLMError> {
+use acton_llm::{build_client, Message, ProviderConfig, SamplingParams};
+use serde_json::json;
+
+let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "local-model")
+    .with_extra_body(json!({"chat_template_kwargs": {"enable_thinking": false}}))?;
+let client = build_client(&config)?;
+let writing = SamplingParams::new()
+    .with_extra_body(json!({"lora": [{"id": 0, "scale": 1}]}))?;
+let messages = [Message::user("Rewrite the opening paragraph.")];
+let answer = client.send_request(&messages, None, Some(&writing), None).await?;
+println!("{}", answer.content);
+# Ok(())
+# }
+```
+
+An override replaces a whole top-level value. Omit it on the next request
+to reuse the provider defaults. Acton rejects non-objects and collisions
+with typed fields, including `messages` and `tools`, even when omitted.
+All clients accept extensions. The server determines which ones it supports.
+
+## Upgrading to 0.3
+
+Add `extra_body: acton_llm::ExtraBody::default()` to exhaustive
+`SamplingParams` literals or use `..Default::default()`. Use
+`acton-inference-accounting` 0.3 with this version to share `Usage`.
+
 ## Upgrading to 0.2
 
 Add `reasoning: None` to `LLMClientResponse` literals and
