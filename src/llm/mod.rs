@@ -10,10 +10,10 @@ mod streaming;
 
 pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
 pub use acton_llm::{
-    AnthropicClient, CircuitBreakerConfig, JsonSchemaFormat, LLMClient, LLMClientResponse,
-    LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent, OpenAIClient, ProviderConfig,
-    ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams,
-    DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+    AnthropicClient, CircuitBreakerConfig, ExtraBody, JsonSchemaFormat, LLMClient,
+    LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent, OpenAIClient,
+    ProviderConfig, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig,
+    SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};
 pub use provider::{InitLLMProvider, LLMProvider};

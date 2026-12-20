@@ -28,6 +28,11 @@ pub struct RunJobArgs {
     #[arg(long = "param", value_parser = parse_param)]
     pub params: Vec<(String, String)>,
 
+    /// JSON object of extra model request fields. Each top-level key
+    /// overrides the corresponding job or provider default for this run.
+    #[arg(long, value_name = "JSON", value_parser = super::parse_extra_body)]
+    pub extra_body: Option<crate::llm::ExtraBody>,
+
     /// Maximum tool execution rounds.
     #[arg(long)]
     pub max_rounds: Option<usize>,
@@ -207,6 +212,13 @@ pub async fn execute(
 
     // Step 7: Build and execute the prompt
     let mut prompt = rt.ai.prompt(&message).system(&system_prompt);
+    let fields = match &args.extra_body {
+        Some(overrides) => job.extra_body.merge_with(overrides),
+        None => job.extra_body,
+    };
+    if !fields.is_empty() {
+        prompt = prompt.extra_body(fields);
+    }
     if let Some(names) = tools {
         prompt = prompt.only_tools(&names);
     }
@@ -376,6 +388,7 @@ mod tests {
                 message_template: None,
                 output_schema: None,
                 provider: None,
+                extra_body: crate::llm::ExtraBody::default(),
                 tools: None,
                 max_tool_rounds: None,
             },

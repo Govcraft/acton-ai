@@ -66,7 +66,18 @@ async fn config_schema_repairs_an_out_of_range_score_and_only_prints_the_valid_v
     .await;
     let dir = fixture(&server);
     std::fs::write(dir.path().join("config/score.json"), schema().to_string()).unwrap();
-    let output = run(&dir, &["judge", "--json", "--session", "scored"]).await;
+    let output = run(
+        &dir,
+        &[
+            "judge",
+            "--json",
+            "--session",
+            "scored",
+            "--extra-body",
+            r#"{"judge_tuning":{"min_p":0.2}}"#,
+        ],
+    )
+    .await;
     assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["job"], "judge");
@@ -101,6 +112,7 @@ async fn config_schema_repairs_an_out_of_range_score_and_only_prints_the_valid_v
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
+        assert_eq!(request["judge_tuning"], json!({"min_p":0.2}));
         assert_eq!(request["tools"].as_array().unwrap().len(), 1);
         let tool = tool_named(request, STRUCTURED_OUTPUT_TOOL).unwrap();
         let sent = &tool["function"]["parameters"];

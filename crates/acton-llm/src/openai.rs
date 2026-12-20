@@ -9,6 +9,7 @@ use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
@@ -29,6 +30,7 @@ pub struct OpenAIClient {
     /// Maximum tokens to generate
     max_tokens: u32,
     openai_extensions: bool,
+    extra_body: ExtraBody,
 }
 
 /// Request body for OpenAI chat completions API.
@@ -67,6 +69,8 @@ struct ChatCompletionRequest {
     seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
+    #[serde(flatten)]
+    extra_body: ExtraBody,
 }
 
 /// Streaming-only options block.
@@ -352,6 +356,7 @@ impl OpenAIClient {
             model: config.model.clone(),
             max_tokens: config.max_tokens,
             openai_extensions,
+            extra_body: config.extra_body.clone(),
         })
     }
 
@@ -518,6 +523,7 @@ impl OpenAIClient {
             presence_penalty: sampling.and_then(|s| s.presence_penalty),
             seed: sampling.and_then(|s| s.seed),
             stop: sampling.and_then(|s| s.stop_sequences.clone()),
+            extra_body: self.extra_body.for_request(sampling),
         }
     }
 

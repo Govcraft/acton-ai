@@ -51,7 +51,7 @@ use crate::extract::{
     MAX_VALIDATION_REPAIRS, STRUCTURED_OUTPUT_TOOL,
 };
 use crate::facade::ActonAI;
-use crate::llm::{CheckHealth, FailoverEvent, ProviderHealth, SamplingParams};
+use crate::llm::{CheckHealth, ExtraBody, FailoverEvent, ProviderHealth, SamplingParams};
 use crate::messages::{
     LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition,
     TurnLifecycle, TurnOutcome, Usage,
@@ -944,6 +944,17 @@ impl PromptBuilder {
     #[must_use]
     pub fn sampling(mut self, params: SamplingParams) -> Self {
         self.sampling = Some(params);
+        self
+    }
+
+    /// Set provider-specific JSON fields for every model round of this prompt.
+    /// Each key replaces the corresponding provider default. Other sampling
+    /// settings on this prompt are preserved.
+    #[must_use]
+    pub fn extra_body(mut self, fields: ExtraBody) -> Self {
+        self.sampling
+            .get_or_insert_with(SamplingParams::default)
+            .extra_body = fields;
         self
     }
 

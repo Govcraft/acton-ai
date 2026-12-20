@@ -34,6 +34,7 @@
 
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::llm::ExtraBody;
 use crate::messages::{Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::stream::CollectedResponse;
@@ -322,6 +323,7 @@ struct StdoutTokenPrinter;
 /// function signature clean.
 struct HandlerState {
     runtime: ActonAI,
+    extra_body: ExtraBody,
     /// Identifies this conversation on every audit entry its turns produce.
     conversation_id: ConversationId,
     self_handle: ActorHandle,
@@ -344,6 +346,7 @@ struct HandlerState {
 fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state: HandlerState) {
     let HandlerState {
         runtime,
+        extra_body,
         conversation_id,
         self_handle,
         history_tx,
@@ -382,6 +385,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
             let history = actor.model.history.clone();
             let history = fit_history_for_request(&context_window, history);
             let system_prompt = system_prompt_rx.borrow().clone();
+            let extra_body = extra_body.clone();
             let runtime = runtime.clone();
             let conversation_id = conversation_id.clone();
             let exit_requested = exit_requested.clone();
@@ -401,6 +405,9 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
 
                 if let Some(ref system) = system_prompt {
                     builder = builder.system(system);
+                }
+                if !extra_body.is_empty() {
+                    builder = builder.extra_body(extra_body);
                 }
 
                 // Per-conversation tools ride on every turn, in the same
@@ -1031,6 +1038,7 @@ impl std::fmt::Debug for Conversation {
 /// ```
 pub struct ConversationBuilder {
     runtime: ActonAI,
+    extra_body: ExtraBody,
     system_prompt: Option<String>,
     history: Vec<Message>,
     /// Whether to enable the built-in exit tool
@@ -1050,6 +1058,7 @@ impl ConversationBuilder {
     pub(crate) fn new(runtime: ActonAI) -> Self {
         Self {
             runtime,
+            extra_body: ExtraBody::default(),
             system_prompt: None,
             history: Vec::new(),
             exit_tool_enabled: false,
@@ -1074,6 +1083,14 @@ impl ConversationBuilder {
     #[must_use]
     pub fn system(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Set provider-specific JSON fields for every turn in this conversation.
+    /// The fields stay with this actor and never become conversation history.
+    #[must_use]
+    pub fn extra_body(mut self, fields: ExtraBody) -> Self {
+        self.extra_body = fields;
         self
     }
 
@@ -1359,6 +1376,7 @@ impl ConversationBuilder {
             &mut actor_builder,
             HandlerState {
                 runtime: self.runtime.clone(),
+                extra_body: self.extra_body,
                 conversation_id: conversation_id.clone(),
                 self_handle: actor_handle.clone(),
                 history_tx: Arc::new(history_tx),
