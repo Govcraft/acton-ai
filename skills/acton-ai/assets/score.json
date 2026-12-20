@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "score": { "type": "integer", "minimum": 1, "maximum": 5 },
+    "reason": { "type": "string", "minLength": 1 }
+  },
+  "required": ["score", "reason"],
+  "additionalProperties": false
+}

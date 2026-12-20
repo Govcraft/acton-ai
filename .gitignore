@@ -12,6 +12,7 @@
 !CHANGELOG.md
 !examples/skills/*.md
 !docs/**/*.md
+!/skills/acton-ai/**/*.md
 
 # Rust
 /target/

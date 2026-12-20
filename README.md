@@ -1024,6 +1024,25 @@ no answer recorded, the model is asked once more with the choice forced. Add
 
 Acton-ai ships a scriptable CLI with persistent sessions, autonomous task execution, and stdin/stdout piping.
 
+### Agent skill
+
+The [`acton-ai` skill](skills/acton-ai/SKILL.md) teaches a coding agent how to
+choose between chat and jobs, supply provider fields, and check a response
+before passing it to another step. Its [starter files](skills/acton-ai/assets)
+pair a text rewrite with a schema-checked review.
+
+The repository and 0.40 platform archives include the whole skill. To install it
+for Codex, run these commands from the repository or unpacked archive root.
+
+```bash
+mkdir -p "$HOME/.codex/skills"
+cp -R skills/acton-ai "$HOME/.codex/skills/"
+```
+
+Start a new session and ask `$acton-ai` to configure a job. Other agents that
+support `SKILL.md` can load the same directory. The skill uses the
+`acton-ai` executable on your path.
+
 ### Chat
 
 ```bash

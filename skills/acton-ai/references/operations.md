@@ -1,0 +1,24 @@
+# Sessions and operations
+
+## Find a conversation
+
+```sh
+acton-ai --config jobs.toml --json session list
+acton-ai --config jobs.toml --json session show review
+```
+
+Use the same path selection as the original command. With an explicit `--config FILE` the CLI places `acton-ai.db` beside that file. Automatic discovery uses the platform data directory. If a session appears missing, check `db_path` in `acton-ai --json config` before creating another one. `session show` returns a recent window in `recent_messages`.
+
+`chat` creates `main` automatically. Supply `--create` the first time you use a different session name. A chat `--system` override wins over the session's stored system prompt for that invocation. A job using `--session` appends its exchange and creates the session if necessary. Deleting a session removes its history and requires `session delete NAME --force`. Use it only for an authorized deletion.
+
+## Diagnose a runtime
+
+`acton-ai status --json` queries an already running process with introspection enabled on Unix. Use `--socket PATH` to select the intended listener when several are active. Check admission state, in-flight work, provider health and usage.
+
+For an authorized control change, target that same socket. `pause` stops new turns and lets current work finish. `drain --wait --timeout 60` stops admission and waits up to 60 seconds for active turns. A drained process can still be running. `resume` reopens admission. Verify the resulting state with `status`.
+
+## Audit or run scheduled work
+
+`acton-ai audit verify --file PATH --json` checks an existing audit trail. Exit code 3 indicates a broken chain. Keep the evidence unchanged and distinguish that outcome from an unreadable file or invocation error.
+
+`acton-ai heartbeat` executes due entries and can invoke tools. It is an action, so use it only when the user wants the tasks run. With `--session NAME` it selects active entries for that session, including ones whose due time is later. Inspect `entries_deferred` and each `results[].status` in the JSON report. A successful process exit can still contain individual errors.
