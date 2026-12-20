@@ -35,7 +35,7 @@
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::{Message, ToolDefinition};
-use crate::prompt::{build_stream_collector, SharedToolSpec, StreamCollectorSession};
+use crate::prompt::SharedToolSpec;
 use crate::stream::CollectedResponse;
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
@@ -334,10 +334,6 @@ struct HandlerState {
     /// Optional truncator applied to `history.clone()` before each LLM call.
     /// `None` means unbounded history (explicit opt-out at build time).
     context_window: Option<crate::memory::ContextWindow>,
-    /// Long-lived stream collector. Subscribes once at Conversation build
-    /// time and is reused by every turn so we don't stack dead broker
-    /// subscribers (acton-reactive's `UnsubscribeBroker` is a no-op).
-    stream_session: StreamCollectorSession,
     /// Per-conversation tools, staged on the [`ConversationBuilder`] and
     /// re-registered on the prompt of every turn. Callback-free and behind
     /// shared executors, so cloning one per turn shares the executor.
@@ -357,7 +353,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
         system_prompt_rx,
         system_prompt_tx,
         context_window,
-        stream_session,
         tools,
     } = state;
     // ----- ConvSend: push user msg, run LLM call, await it -----
@@ -371,7 +366,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
         let exit_tool_enabled = exit_tool_enabled.clone();
         let system_prompt_rx = system_prompt_rx.clone();
         let context_window = context_window.clone();
-        let stream_session = stream_session.clone();
         let tools = tools.clone();
 
         builder.mutate_on::<ConvSend>(move |actor, ctx| {
@@ -395,7 +389,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
             let result_tx = msg.result_tx;
             let token_target = msg.token_target;
             let self_handle = self_handle.clone();
-            let stream_session = stream_session.clone();
             let turn_tools = tools.clone();
 
             // Await the turn inline so the actor owns its lifetime and
@@ -438,11 +431,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
                     builder = builder.token_target(target);
                 }
 
-                // Reuse the Conversation's long-lived stream collector
-                // so every turn shares one broker subscription — avoids
-                // stacking `Recipient channel is closed` spam as turns
-                // accumulate.
-                let result = builder.collect_with_session(&stream_session).await;
+                let result = builder.collect().await;
 
                 // On success, send assistant message back to actor
                 // (queued BEFORE result is sent to caller → FIFO guarantees ordering)
@@ -563,11 +552,6 @@ pub struct Conversation {
     history_len: Arc<AtomicUsize>,
     /// Broadcast receiver for system prompt changes.
     system_prompt_rx: watch::Receiver<Option<String>>,
-    /// Long-lived stream collector shared with the ConversationActor's
-    /// ConvSend handler. Held here (and cloned through `Clone`) so the
-    /// session outlives the actor and is cleanly stopped when the last
-    /// `Conversation` clone drops.
-    stream_session: StreamCollectorSession,
 }
 
 // Compile-time assertion: Conversation is Clone + Send + 'static.
@@ -591,7 +575,6 @@ impl Clone for Conversation {
             history_rx: self.history_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
-            stream_session: self.stream_session.clone(),
         }
     }
 }
@@ -1357,11 +1340,6 @@ impl ConversationBuilder {
         let exit_requested = Arc::new(AtomicBool::new(false));
         let exit_tool_enabled = Arc::new(AtomicBool::new(self.exit_tool_enabled));
 
-        // One long-lived stream collector per Conversation. Subscribes
-        // once and is reused by every turn, so the broker never
-        // accumulates dead subscribers across turns.
-        let stream_session = build_stream_collector(&self.runtime).await;
-
         // Minted here rather than by the audit trail, so every turn this
         // conversation runs carries the same identity even across a restart
         // of the trail itself.
@@ -1390,7 +1368,6 @@ impl ConversationBuilder {
                 system_prompt_rx: system_prompt_rx.clone(),
                 system_prompt_tx,
                 context_window,
-                stream_session: stream_session.clone(),
                 tools: self.tools,
             },
         );
@@ -1407,7 +1384,6 @@ impl ConversationBuilder {
             history_rx,
             history_len,
             system_prompt_rx,
-            stream_session,
         }
     }
 

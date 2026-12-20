@@ -45,7 +45,6 @@ use crate::checkpoint::{
     PendingCallAction, PendingCallState, PendingRound, PendingToolCall, ResumePlan, RoundProgress,
     TurnFingerprint, TurnInputs,
 };
-use crate::conversation::StreamToken;
 use crate::error::ActonAIError;
 use crate::extract::{
     ensure_name_is_available, repairs_exhausted_error, validation_feedback, StructuredSpec,
@@ -54,9 +53,8 @@ use crate::extract::{
 use crate::facade::ActonAI;
 use crate::llm::{CheckHealth, FailoverEvent, ProviderHealth, SamplingParams};
 use crate::messages::{
-    LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall, Message,
-    MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, TurnLifecycle, TurnOutcome,
-    Usage,
+    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition,
+    TurnLifecycle, TurnOutcome, Usage,
 };
 use crate::stream::{CollectedResponse, ExecutedToolCall, StreamContext};
 use crate::tools::ToolError;
@@ -66,7 +64,11 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use sync_wrapper::SyncWrapper;
+
+mod collector;
+use collector::run_stream_round;
+pub(crate) use collector::start_stream_collector;
 
 /// Framework fallback for the agentic tool-call loop.
 ///
@@ -259,9 +261,7 @@ impl Clone for ToolSpec {
 /// A tool staged outside any single prompt: a definition plus a shared
 /// executor, with no per-prompt result callback.
 ///
-/// [`ToolSpec`] carries an optional `FnMut` callback slot, which makes it
-/// `Send` but not `Sync` — fine inside one `PromptBuilder`, fatal inside
-/// `ActonAIInner`, which lives behind an `Arc` and must stay `Send + Sync`.
+/// A [`ToolSpec`] can carry a mutable callback that belongs to one turn.
 /// Runtime-wide tools (staged with
 /// [`ActonAIBuilder::with_tool`](crate::facade::ActonAIBuilder::with_tool))
 /// and per-conversation tools (staged with
@@ -375,14 +375,15 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
     }
 }
 
-/// Type alias for wrapped start callback (shared across rounds).
-type WrappedStartCallback = Arc<std::sync::Mutex<StartCallback>>;
-
-/// Type alias for wrapped token callback (shared across rounds).
-type WrappedTokenCallback = Arc<std::sync::Mutex<TokenCallback>>;
-
-/// Type alias for wrapped end callback (shared across rounds).
-type WrappedEndCallback = Arc<std::sync::Mutex<EndCallback>>;
+/// Only the prompt future runs its callbacks. A slow token target must not
+/// hold up other prompts sharing the same collector.
+#[derive(Default)]
+struct StreamCallbacks {
+    on_start: Option<SyncWrapper<StartCallback>>,
+    on_token: Option<SyncWrapper<TokenCallback>>,
+    on_end: Option<SyncWrapper<EndCallback>>,
+    token_target: Option<ActorHandle>,
+}
 
 /// A fluent builder for constructing and sending LLM prompts.
 ///
@@ -431,12 +432,9 @@ type WrappedEndCallback = Arc<std::sync::Mutex<EndCallback>>;
 /// });
 /// ```
 ///
-/// What keeps it true: the `FnMut` callbacks are stored pre-wrapped in the
-/// `Arc<Mutex<_>>` the stream collector needs anyway. Send-only futures
-/// for collector startup, tool execution, and the approval hook are
-/// polled through `sync_wrapper::SyncFuture`. The
-/// `tests/prompt_builder_sync.rs` suite turns a regression here into a
-/// compile error.
+/// Each turn has exclusive access to its callbacks via `SyncWrapper`.
+/// Send-only tool and approval futures are polled through `SyncFuture`.
+/// The `tests/prompt_builder_sync.rs` suite checks this guarantee.
 pub struct PromptBuilder {
     /// The ActonAI runtime (cheaply cloned via Arc)
     runtime: ActonAI,
@@ -446,25 +444,14 @@ pub struct PromptBuilder {
     system_prompt: Option<String>,
     /// Optional conversation history (replaces user_content when set)
     conversation_history: Option<Vec<Message>>,
-    /// Callback for stream start.
-    ///
-    /// Stored pre-wrapped in the `Arc<Mutex<_>>` the stream collector needs
-    /// anyway, rather than as a bare `Box<dyn FnMut>`, because a boxed
-    /// `FnMut` is `!Sync` and would make the whole builder `!Sync` — see the
-    /// "Sending a turn through an actor handler" section on [`PromptBuilder`].
-    on_start: Option<WrappedStartCallback>,
-    /// Callback for each token. Wrapped for the same reason as `on_start`.
-    on_token: Option<WrappedTokenCallback>,
-    /// Callback for stream end. Wrapped for the same reason as `on_start`.
-    on_end: Option<WrappedEndCallback>,
+    /// Callbacks and token target shared across this prompt's rounds.
+    callbacks: StreamCallbacks,
     /// Registered tools with inline executors
     tools: Vec<ToolSpec>,
     /// Maximum tool execution rounds (default: 10)
     max_tool_rounds: usize,
     /// Name of the provider to use (None = default provider)
     provider_name: Option<String>,
-    /// Optional actor handle to receive [`StreamToken`] messages
-    token_target: Option<ActorHandle>,
     /// Optional sampling parameters for this prompt
     sampling: Option<SamplingParams>,
     /// Set by [`PromptBuilder::extract`]: the schema the model must fill in
@@ -509,13 +496,10 @@ impl PromptBuilder {
             user_content,
             system_prompt: None,
             conversation_history: None,
-            on_start: None,
-            on_token: None,
-            on_end: None,
+            callbacks: StreamCallbacks::default(),
             tools: Vec::new(),
             max_tool_rounds,
             provider_name: None,
-            token_target: None,
             sampling: None,
             structured: None,
             conversation_id: None,
@@ -614,7 +598,7 @@ impl PromptBuilder {
     where
         F: FnMut(&StreamContext) + Send + 'static,
     {
-        self.on_start = Some(Arc::new(std::sync::Mutex::new(Box::new(f))));
+        self.callbacks.on_start = Some(SyncWrapper::new(Box::new(f)));
         self
     }
 
@@ -637,7 +621,7 @@ impl PromptBuilder {
     where
         F: FnMut(&str) + Send + 'static,
     {
-        self.on_token = Some(Arc::new(std::sync::Mutex::new(Box::new(f))));
+        self.callbacks.on_token = Some(SyncWrapper::new(Box::new(f)));
         self
     }
 
@@ -661,7 +645,7 @@ impl PromptBuilder {
     where
         F: FnMut(&StreamContext, StopReason) + Send + 'static,
     {
-        self.on_end = Some(Arc::new(std::sync::Mutex::new(Box::new(f))));
+        self.callbacks.on_end = Some(SyncWrapper::new(Box::new(f)));
         self
     }
 
@@ -1043,16 +1027,14 @@ impl PromptBuilder {
         self
     }
 
-    /// Sets a target actor to receive [`StreamToken`] messages during streaming.
+    /// Forwards each token to the target actor in stream order.
     ///
-    /// When set, each token received from the LLM is forwarded as a [`StreamToken`]
-    /// message to the target actor. The target actor must have a handler registered
-    /// for `StreamToken`.
+    /// The actor must handle [`StreamToken`](crate::conversation::StreamToken).
     ///
     /// This is used internally by [`Conversation::send_streaming`](crate::conversation::Conversation::send_streaming).
     #[must_use]
     pub fn token_target(mut self, handle: ActorHandle) -> Self {
-        self.token_target = Some(handle);
+        self.callbacks.token_target = Some(handle);
         self
     }
 
@@ -1328,10 +1310,9 @@ impl PromptBuilder {
         ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
         self.structured = Some(StructuredSpec::for_type::<T>());
 
-        let session = build_stream_collector(&self.runtime).await;
-        let result = self.collect_structured(&session).await;
-        session.shutdown().await;
-        let (value, _response) = result?;
+        let (_, captured) = self.run_prompt_loop().await?;
+        let value = captured
+            .ok_or_else(|| ActonAIError::extraction("the model never called structured_output"))?;
 
         // The loop already ran `from_value::<T>` on this exact value, so
         // reaching the error arm means something is deeply wrong rather than
@@ -1343,35 +1324,11 @@ impl PromptBuilder {
         })
     }
 
-    /// Runs the prompt loop in extraction mode and returns the recorded
-    /// answer alongside the usual collected response.
-    ///
-    /// Kept non-generic so the loop itself never has to know `T`; the caller
-    /// ([`Self::extract`]) owns the type parameter.
-    pub(crate) async fn collect_structured(
-        self,
-        session: &StreamCollectorSession,
-    ) -> Result<(serde_json::Value, CollectedResponse), ActonAIError> {
-        let (response, captured) = self.run_prompt_loop(session).await?;
-        match captured {
-            Some(value) => Ok((value, response)),
-            None => Err(ActonAIError::extraction(
-                "the model never called structured_output",
-            )),
-        }
-    }
-
     /// Sends the prompt and collects the complete response.
     ///
-    /// This method:
-    /// 1. Creates a temporary actor to collect tokens
-    /// 2. Subscribes to streaming events
-    /// 3. Sends the request to the LLM provider
-    /// 4. If tools are registered and the LLM requests them:
-    ///    - Executes the requested tools
-    ///    - Sends tool results back to the LLM
-    ///    - Repeats until the LLM completes (EndTurn)
-    /// 5. Returns the collected response
+    /// Each round registers with the runtime's stream collector before
+    /// dispatch. If the model requests tools, their results are sent back
+    /// in the next round until the model finishes.
     ///
     /// Callbacks (`on_start`, `on_token`, `on_end`) are called during streaming.
     ///
@@ -1398,36 +1355,7 @@ impl PromptBuilder {
             return Err(ActonAIError::runtime_shutdown());
         }
 
-        // Build a session scoped to this one-off `collect()` call. Callers
-        // that issue many `collect()`s in sequence (like Conversation)
-        // should use `collect_with_session` instead so the subscription
-        // lives across all calls — that avoids stacking dead subscribers
-        // in the acton-reactive broker.
-        let session = build_stream_collector(&self.runtime).await;
-        let result = self.collect_inner(&session).await;
-        session.shutdown().await;
-        result
-    }
-
-    /// Run `collect()`'s core tool/streaming loop against a caller-owned
-    /// [`StreamCollectorSession`]. Used by long-lived callers such as
-    /// [`crate::conversation::Conversation`] that want one persistent
-    /// subscriber for every turn instead of a fresh one per call.
-    pub(crate) async fn collect_with_session(
-        self,
-        session: &StreamCollectorSession,
-    ) -> Result<CollectedResponse, ActonAIError> {
-        if self.runtime.is_shutdown() {
-            return Err(ActonAIError::runtime_shutdown());
-        }
-        self.collect_inner(session).await
-    }
-
-    async fn collect_inner(
-        self,
-        session: &StreamCollectorSession,
-    ) -> Result<CollectedResponse, ActonAIError> {
-        let (response, _captured) = self.run_prompt_loop(session).await?;
+        let (response, _) = self.run_prompt_loop().await?;
         Ok(response)
     }
 
@@ -1440,7 +1368,6 @@ impl PromptBuilder {
     /// state travels as a [`StructuredSpec`], never as a type parameter.
     async fn run_prompt_loop(
         self,
-        session: &StreamCollectorSession,
     ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
         // The turn span brackets the whole run, so it is opened out here and
         // closed on every exit path — including the failures, which are the
@@ -1542,7 +1469,7 @@ impl PromptBuilder {
                 // checkpoint's claim until the process died, and the record
                 // it left behind could never be resumed or abandoned.
                 let claim = ClaimGuard::new(checkpoint.clone());
-                let result = self.run_rounds(session, &turn, &mut stats, &turn_id).await;
+                let result = self.run_rounds(&turn, &mut stats, &turn_id).await;
 
                 // A failed turn's record stays exactly as it was, so it is still
                 // resumable; only its status changes, which is what lets an operator
@@ -1592,7 +1519,6 @@ impl PromptBuilder {
     /// returns are early errors.
     async fn run_rounds(
         self,
-        session: &StreamCollectorSession,
         turn: &crate::telemetry::spans::TurnSpan,
         stats: &mut TurnStats,
         turn_id: &TurnId,
@@ -1603,13 +1529,10 @@ impl PromptBuilder {
             user_content,
             system_prompt,
             conversation_history,
-            on_start,
-            on_token,
-            on_end,
+            mut callbacks,
             mut tools,
             max_tool_rounds,
             provider_name,
-            token_target,
             sampling,
             structured,
             conversation_id,
@@ -1986,10 +1909,6 @@ impl PromptBuilder {
         // the loop itself publishes, and it can only happen with one.
         let broker = chained.then(|| runtime.runtime().broker());
 
-        // The callbacks arrive already wrapped in the Arc<Mutex> the stream
-        // collector shares across rounds; the builder stores them that way so
-        // that it stays `Sync` (a bare boxed FnMut is not).
-
         loop {
             iteration += 1;
             if iteration > max_tool_rounds {
@@ -2005,7 +1924,7 @@ impl PromptBuilder {
             if let Some(ref mut gate) = compaction {
                 if let Some(record) = gate
                     .apply(
-                        session,
+                        &runtime.inner.stream_collector,
                         turn_id,
                         &mut messages,
                         stats,
@@ -2103,14 +2022,14 @@ impl PromptBuilder {
                         // Generate new IDs for this dispatch. A second candidate
                         // is a second request, so it gets its own correlation ID
                         // rather than reusing the failed one's.
-                        let correlation_id = CorrelationId::new();
+                        let round_correlation_id = CorrelationId::new();
                         let agent_id = AgentId::new();
                         // Kept for the round span, which is opened after the
                         // request has taken ownership of the original.
                         let round_agent_id = agent_id.to_string();
 
                         let request = LLMRequest {
-                            correlation_id: correlation_id.clone(),
+                            correlation_id: round_correlation_id.clone(),
                             agent_id,
                             messages: messages.clone(),
                             tools: if has_tools {
@@ -2122,20 +2041,6 @@ impl PromptBuilder {
                             tool_choice: tool_choice.clone(),
                         };
 
-                        // Collect stream response — reuses the caller-owned
-                        // collector. Keep a clone so we can tag tool-result
-                        // broadcasts with the round's correlation ID further down.
-                        let round_correlation_id = correlation_id.clone();
-                        let round_callbacks = StreamRoundCallbacks {
-                            context: Some(StreamContext::new(
-                                turn_id.clone(),
-                                round_correlation_id.clone(),
-                            )),
-                            on_start: on_start.clone(),
-                            on_token: on_token.clone(),
-                            on_end: on_end.clone(),
-                            token_target: token_target.clone(),
-                        };
                         // Counted here rather than at the top of the loop, so a
                         // turn refused by the budget check reports the rounds that
                         // actually dispatched — not the iteration that never got
@@ -2154,11 +2059,11 @@ impl PromptBuilder {
                         let round_started = std::time::Instant::now();
 
                         let round = run_stream_round(
-                            session,
+                            &runtime.inner.stream_collector,
                             handle,
-                            &request,
-                            correlation_id,
-                            round_callbacks,
+                            request,
+                            turn_id,
+                            &mut callbacks,
                         )
                         .await;
 
@@ -2666,17 +2571,10 @@ impl std::fmt::Display for DisplayId<'_> {
 /// `Drop` is synchronous and usually runs inside an async context, so it can
 /// neither `.await` the broadcast nor block on it without risking a deadlock
 /// on the very runtime that is dropping the future. It therefore hands the
-/// send to a spawned task — the same fire-and-forget shape
-/// [`StreamCollectorSessionInner`]'s `Drop` already uses — on the runtime
-/// handle captured when the guard was built. Captured, not looked up at
-/// drop time: `Drop` can run on a thread with no Tokio context at all — an
-/// embedder stores the `Send + Sync` `collect()` future in its own session
-/// table and a UI thread, a C-FFI callback, or a watchdog `std::thread`
-/// drops the entry — and on that thread `Handle::try_current()` offers
-/// nothing while the runtime that started the turn is still healthy and
-/// still counting the turn in-flight. The ambient handle remains the
-/// fallback for the degenerate case of a guard built with no handle
-/// current.
+/// send to the runtime handle captured when the guard was built. An
+/// embedder can drop a stored prompt future on a thread outside Tokio,
+/// where `Handle::try_current()` cannot find that runtime. The ambient
+/// handle is a fallback for guards built outside Tokio.
 ///
 /// # Why the normal path cannot double-fire
 ///
@@ -3004,7 +2902,7 @@ impl CompactionGate {
     /// proceeding with a hole where its history used to be.
     async fn apply(
         &mut self,
-        session: &StreamCollectorSession,
+        collector: &ActorHandle,
         turn_id: &TurnId,
         messages: &mut Vec<Message>,
         stats: &mut TurnStats,
@@ -3035,9 +2933,8 @@ impl CompactionGate {
         // A fresh correlation ID: this is its own request, not part of any
         // round's stream. Default callbacks keep the caller's token hooks
         // quiet — the summary is framework traffic, not the model's answer.
-        let correlation_id = CorrelationId::new();
         let request = LLMRequest {
-            correlation_id: correlation_id.clone(),
+            correlation_id: CorrelationId::new(),
             agent_id: AgentId::new(),
             messages: crate::memory::summarization_messages(&plan),
             tools: None,
@@ -3047,11 +2944,11 @@ impl CompactionGate {
 
         stats.rounds += 1;
         let round = match run_stream_round(
-            session,
+            collector,
             &self.provider,
-            &request,
-            correlation_id,
-            StreamRoundCallbacks::default(),
+            request,
+            turn_id,
+            &mut StreamCallbacks::default(),
         )
         .await
         {
@@ -3152,247 +3049,6 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
     }
 }
 
-/// Callbacks and token target that apply to a single stream round.
-///
-/// Sent into the long-lived [`StreamCollectorSession`] via
-/// [`ResetStreamRound`] before each round so the collector's event handlers
-/// dispatch to the correct caller-supplied hooks without needing to rebuild
-/// broker subscriptions.
-///
-/// Implements `Debug` manually because the boxed `FnMut` callbacks inside
-/// the wrapped slots don't themselves implement `Debug`, and
-/// `#[acton_actor]` auto-derives `Debug` on any actor model that holds
-/// this type.
-#[derive(Clone, Default)]
-pub(crate) struct StreamRoundCallbacks {
-    /// The turn+round identity handed to the start and end callbacks.
-    ///
-    /// `Some` whenever the round loop installed this set; `None` only in the
-    /// idle state between rounds, where no callback can fire because the
-    /// correlation filter is also clear.
-    pub(crate) context: Option<StreamContext>,
-    pub(crate) on_start: Option<WrappedStartCallback>,
-    pub(crate) on_token: Option<WrappedTokenCallback>,
-    pub(crate) on_end: Option<WrappedEndCallback>,
-    pub(crate) token_target: Option<ActorHandle>,
-}
-
-impl std::fmt::Debug for StreamRoundCallbacks {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamRoundCallbacks")
-            .field("context", &self.context)
-            .field("on_start", &self.on_start.is_some())
-            .field("on_token", &self.on_token.is_some())
-            .field("on_end", &self.on_end.is_some())
-            .field("token_target", &self.token_target.is_some())
-            .finish()
-    }
-}
-
-/// Long-lived stream collector. Owns broker subscriptions for a whole
-/// [`crate::conversation::Conversation`] (or a single `collect()` call when
-/// used ad-hoc); each tool round sends a [`ResetStreamRound`] to swap the
-/// correlation-ID filter and the round's callbacks before firing the next
-/// request.
-///
-/// Reusing one session across all turns avoids stacking dead broker
-/// subscribers — `acton-reactive`'s `UnsubscribeBroker` ships as a no-op,
-/// so every new subscriber that later stops leaves a closed channel in the
-/// broker's table, producing `Recipient channel is closed` errors on every
-/// subsequent broadcast.
-///
-/// The session is cheap to clone (it's an [`Arc`] under the hood) so it can
-/// be shared between the owner and transient handler closures. The inner
-/// actor handle is stopped exactly once when the last clone drops.
-#[derive(Clone)]
-pub(crate) struct StreamCollectorSession {
-    inner: Arc<StreamCollectorSessionInner>,
-}
-
-struct StreamCollectorSessionInner {
-    /// `None` after [`StreamCollectorSession::shutdown`] runs. `Drop`
-    /// treats that as a no-op so we never double-stop the actor.
-    handle: std::sync::Mutex<Option<ActorHandle>>,
-    completion: Arc<Notify>,
-    result_container: Arc<std::sync::Mutex<Option<CollectorResultData>>>,
-}
-
-impl StreamCollectorSession {
-    /// Stop the underlying actor explicitly.
-    ///
-    /// Callers that want deterministic shutdown (like one-off `collect()`)
-    /// should call this; long-lived owners (like Conversation) can just
-    /// drop the last clone and rely on the best-effort cleanup in `Drop`.
-    pub(crate) async fn shutdown(self) {
-        let handle = self.inner.handle.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = handle {
-            let _ = h.stop().await;
-        }
-    }
-
-    fn handle(&self) -> Option<ActorHandle> {
-        self.inner.handle.lock().ok().and_then(|g| g.clone())
-    }
-}
-
-impl Drop for StreamCollectorSessionInner {
-    // Best-effort async stop. If we're inside a tokio runtime, spawn a
-    // task to stop the actor so the broker prunes its subscription slot;
-    // otherwise the runtime-level shutdown will reap it.
-    fn drop(&mut self) {
-        let handle = self.handle.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = handle {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
-                    let _ = h.stop().await;
-                });
-            }
-        }
-    }
-}
-
-/// Build and start a long-lived `StreamCollector` actor subscribed to all
-/// four streaming event types. The caller drives individual rounds via
-/// [`run_stream_round`], which reuses this handle — and its subscriptions —
-/// for every round of every turn.
-pub(crate) async fn build_stream_collector(runtime: &ActonAI) -> StreamCollectorSession {
-    let completion = Arc::new(Notify::new());
-    let completion_signal = completion.clone();
-
-    let result_container: Arc<std::sync::Mutex<Option<CollectorResultData>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let result_container_for_handler = result_container.clone();
-
-    let mut actor_runtime = runtime.runtime().clone();
-    let mut collector = actor_runtime.new_actor::<StreamCollector>();
-
-    // Stream start — fire the caller's on_start callback for the current round.
-    collector.mutate_on::<LLMStreamStart>(move |actor, envelope| {
-        if actor.model.expected_correlation_id.as_ref() != Some(&envelope.message().correlation_id)
-        {
-            return Reply::ready();
-        }
-        if let (Some(callback), Some(context)) =
-            (&actor.model.round.on_start, &actor.model.round.context)
-        {
-            if let Ok(mut f) = callback.lock() {
-                f(context);
-            }
-        }
-        Reply::ready()
-    });
-
-    // Stream token — accumulate, fire caller's callback, forward to target.
-    collector.mutate_on::<LLMStreamToken>(move |actor, envelope| {
-        if actor.model.expected_correlation_id.as_ref() != Some(&envelope.message().correlation_id)
-        {
-            return Reply::ready();
-        }
-        let token = envelope.message().token.clone();
-        actor.model.buffer.push_str(&token);
-        actor.model.token_count += 1;
-
-        if let Some(ref callback) = actor.model.round.on_token {
-            if let Ok(mut f) = callback.lock() {
-                f(&token);
-            }
-        }
-
-        if let Some(ref target) = actor.model.round.token_target {
-            let target = target.clone();
-            return Reply::pending(async move {
-                target.send(StreamToken { text: token }).await;
-            });
-        }
-        Reply::ready()
-    });
-
-    // Stream tool call — accumulate into per-round state.
-    collector.mutate_on::<LLMStreamToolCall>(move |actor, envelope| {
-        if actor.model.expected_correlation_id.as_ref() != Some(&envelope.message().correlation_id)
-        {
-            return Reply::ready();
-        }
-        actor
-            .model
-            .tool_calls
-            .push(envelope.message().tool_call.clone());
-        Reply::ready()
-    });
-
-    // Stream end — take the accumulated state into the shared result slot
-    // and signal completion so the caller can pick up the round result.
-    collector.mutate_on::<LLMStreamEnd>(move |actor, envelope| {
-        if actor.model.expected_correlation_id.as_ref() != Some(&envelope.message().correlation_id)
-        {
-            return Reply::ready();
-        }
-        actor.model.stop_reason = Some(envelope.message().stop_reason);
-        actor.model.usage = envelope.message().usage;
-        if let (Some(callback), Some(context)) =
-            (&actor.model.round.on_end, &actor.model.round.context)
-        {
-            if let Ok(mut f) = callback.lock() {
-                f(context, envelope.message().stop_reason);
-            }
-        }
-
-        if let Ok(mut container) = result_container_for_handler.lock() {
-            *container = Some(CollectorResultData {
-                buffer: std::mem::take(&mut actor.model.buffer),
-                stop_reason: actor.model.stop_reason,
-                token_count: actor.model.token_count,
-                usage: actor.model.usage,
-                tool_calls: std::mem::take(&mut actor.model.tool_calls),
-                model: envelope.message().model.clone(),
-                transient_error: envelope.message().transient_error.clone(),
-            });
-        }
-        // Clear the correlation-ID filter and drop callbacks + target so
-        // late stray events from the just-finished round don't land in
-        // the next round's state.
-        actor.model.expected_correlation_id = None;
-        actor.model.round = StreamRoundCallbacks::default();
-
-        completion_signal.notify_one();
-        Reply::ready()
-    });
-
-    // Reset per-round state — reliably delivered BEFORE any event for the
-    // new correlation_id because the provider is only told to send the
-    // request after this message has been acknowledged. Installs the new
-    // round's callbacks and token target so event handlers dispatch to
-    // the right place.
-    collector.mutate_on::<ResetStreamRound>(move |actor, envelope| {
-        let msg = envelope.message();
-        actor.model.buffer.clear();
-        actor.model.token_count = 0;
-        actor.model.usage = Usage::default();
-        actor.model.stop_reason = None;
-        actor.model.tool_calls.clear();
-        actor.model.expected_correlation_id = Some(msg.expected_id.clone());
-        actor.model.round = msg.callbacks.clone();
-        Reply::ready()
-    });
-
-    // Subscribe BEFORE starting so no broadcast can slip past us.
-    collector.handle().subscribe::<LLMStreamStart>().await;
-    collector.handle().subscribe::<LLMStreamToken>().await;
-    collector.handle().subscribe::<LLMStreamToolCall>().await;
-    collector.handle().subscribe::<LLMStreamEnd>().await;
-
-    // Actor startup can await Send-only hooks. Poll it in place while
-    // retaining the public Sync guarantee on the enclosing prompt future.
-    let handle = sync_wrapper::SyncFuture::new(collector.start()).await;
-    StreamCollectorSession {
-        inner: Arc::new(StreamCollectorSessionInner {
-            handle: std::sync::Mutex::new(Some(handle)),
-            completion,
-            result_container,
-        }),
-    }
-}
-
 /// Asks the accountant whether one more request to `provider` may go out.
 ///
 /// Called before every provider dispatch, so a refusal costs nothing beyond
@@ -3437,60 +3093,6 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
     }
 }
 
-/// Run a single stream round on the supplied long-lived collector.
-///
-/// Installs `callbacks` for this round before firing the request so the
-/// collector's event handlers dispatch to the right hooks, then waits on
-/// the completion notify for the round's final result.
-pub(crate) async fn run_stream_round(
-    session: &StreamCollectorSession,
-    provider_handle: &ActorHandle,
-    request: &LLMRequest,
-    correlation_id: CorrelationId,
-    callbacks: StreamRoundCallbacks,
-) -> Result<RoundResult, ActonAIError> {
-    // Resolve the collector's live actor handle. Returns an error if the
-    // session was already shut down — defensive, but shouldn't happen on
-    // any normal path.
-    let handle = session.handle().ok_or_else(|| {
-        ActonAIError::prompt_failed("stream collector session is shut down".to_string())
-    })?;
-
-    // Ack: reset state and install the new round's correlation ID + callbacks.
-    handle
-        .send(ResetStreamRound {
-            expected_id: correlation_id,
-            callbacks,
-        })
-        .await;
-
-    // Fire the request.
-    provider_handle.send(request.clone()).await;
-
-    // Wait for the stream-end handler to fill the result slot.
-    session.inner.completion.notified().await;
-
-    let result = session
-        .inner
-        .result_container
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take())
-        .ok_or_else(|| {
-            ActonAIError::prompt_failed("failed to retrieve collected stream data".to_string())
-        })?;
-
-    Ok(RoundResult {
-        text: result.buffer,
-        stop_reason: result.stop_reason.unwrap_or(StopReason::EndTurn),
-        token_count: result.token_count,
-        usage: result.usage,
-        tool_calls: result.tool_calls,
-        model: result.model,
-        transient_error: result.transient_error,
-    })
-}
-
 /// What one provider dispatch produced.
 ///
 /// A struct rather than a tuple because `model` is the sixth field and the
@@ -3511,7 +3113,7 @@ pub(crate) struct RoundResult {
     /// Why the round failed, when re-dispatching it may succeed.
     ///
     /// `Some` only alongside [`StopReason::Error`]; see
-    /// [`LLMStreamEnd::transient_error`]. The prompt loop keys its bounded
+    /// [`crate::messages::LLMStreamEnd::transient_error`]. The prompt loop keys its bounded
     /// re-dispatch off this, so a permanent failure is never retried.
     pub(crate) transient_error: Option<String>,
 }
@@ -4054,11 +3656,8 @@ async fn execute_tool_with_callback(
         return Err(ToolError::not_found(&tool_call.name));
     };
 
-    // `SyncFuture` because `ToolFuture` is a `dyn Future + Send` without
-    // `Sync`, and a `!Sync` future held across this await would make the
-    // whole turn future `!Sync` — which would force embedders back onto a
-    // spawned task instead of `Reply::pending`. The wrapper is sound because
-    // a future being polled is never shared, and it costs nothing at runtime.
+    // Poll the Send-only tool future exclusively so the turn future
+    // remains Sync for embedders storing it in shared state.
     let result = sync_wrapper::SyncFuture::new(spec.executor.call(arguments)).await;
 
     // Invoke the result callback if present. `get_mut` rather than `lock`:
@@ -4078,77 +3677,6 @@ async fn execute_tool_with_callback(
     }
 
     result
-}
-
-/// Internal actor for collecting stream tokens.
-///
-/// This actor owns all state for collecting streaming responses plus the
-/// caller-supplied per-round callbacks. Handlers read callbacks from
-/// `actor.model`; the caller updates them per round via
-/// [`ResetStreamRound`]. No external Mutex-protected shared state is
-/// needed.
-///
-/// The collector is **long-lived across every round of every turn it
-/// serves** — subscribing once at construction and swapping per-round
-/// callbacks + correlation filter through [`ResetStreamRound`]. Spawning
-/// a fresh collector per round leaks broker subscriptions because
-/// `acton-reactive`'s `UnsubscribeBroker` ships as a no-op (see
-/// `common/src/message/unsubscribe_broker.rs`), so every stopped
-/// subscriber leaves a dead channel that the broker still broadcasts to.
-#[acton_actor]
-struct StreamCollector {
-    /// Accumulated response buffer for the current round
-    buffer: String,
-    /// Count of tokens received in the current round
-    token_count: usize,
-    /// Provider-reported usage for the current round, taken from the round's
-    /// terminal `LLMStreamEnd`.
-    usage: Usage,
-    /// Stop reason when the current round's stream ends
-    stop_reason: Option<StopReason>,
-    /// Accumulated tool calls from the current round
-    tool_calls: Vec<ToolCall>,
-    /// Correlation ID of the round currently being collected. Handlers
-    /// ignore any event whose correlation ID doesn't match — protects the
-    /// collector from stray events emitted by other concurrent streams
-    /// that the provider may broadcast to the same broker channel.
-    expected_correlation_id: Option<CorrelationId>,
-    /// Caller-supplied callbacks + token target for the current round.
-    /// Swapped in at the start of each round by [`ResetStreamRound`].
-    round: StreamRoundCallbacks,
-}
-
-/// Per-round reset message. Sent to the collector before starting each
-/// round's LLM request: clears accumulated state, installs the new
-/// correlation-ID filter, and swaps in the new round's callbacks +
-/// token target so the event handlers dispatch to the correct caller.
-#[derive(Clone, Debug)]
-struct ResetStreamRound {
-    expected_id: CorrelationId,
-    callbacks: StreamRoundCallbacks,
-}
-
-/// Collected stream data returned from the actor.
-#[derive(Debug, Clone, Default)]
-struct CollectorResultData {
-    /// Accumulated text from tokens
-    buffer: String,
-    /// Reason the stream stopped
-    stop_reason: Option<StopReason>,
-    /// Number of tokens received
-    token_count: usize,
-    /// Provider-reported usage for the round
-    usage: Usage,
-    /// Tool calls received during streaming
-    tool_calls: Vec<ToolCall>,
-    /// The model the provider reported as having served this round.
-    ///
-    /// Not the configured model when a rate limit degraded the round onto a
-    /// `fallback_model`, which is exactly why it is carried out of the
-    /// terminal event rather than read back from configuration.
-    model: String,
-    /// The provider's transient-failure note, carried through verbatim.
-    transient_error: Option<String>,
 }
 
 #[cfg(test)]
