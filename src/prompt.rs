@@ -782,6 +782,16 @@ impl PromptBuilder {
         self
     }
 
+    /// Limit a job's registrations, including injected skill and MCP tools.
+    /// Removing each full spec keeps unlisted executors unreachable even
+    /// when the provider proposes a call outside the advertised set.
+    #[must_use]
+    pub(crate) fn only_tools(mut self, names: &[&str]) -> Self {
+        self.tools
+            .retain(|tool| names.contains(&tool.definition.name.as_str()));
+        self
+    }
+
     /// Registers a value implementing the [`Tool`](crate::tools::Tool) trait.
     ///
     /// [`Tool`](crate::tools::Tool) bundles the name, description, schema, and executor that

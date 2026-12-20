@@ -1763,7 +1763,9 @@ pub struct JobConfig {
     #[serde(default)]
     pub provider: Option<String>,
 
-    /// Tool names to enable. Use `["*"]` for all builtins.
+    /// Exact tool names to register for this job. Omit for all configured
+    /// tools, use `["*"]` for all built-ins, or `[]` for no tools.
+    /// Name MCP tools as `mcp__{server}__{tool}`.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
 

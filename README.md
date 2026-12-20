@@ -1003,7 +1003,19 @@ message_template = "Summarize:\n\n{{input}}"
 [jobs.translate]
 system_prompt = "Translate to the requested language. Output ONLY the translation."
 message_template = "Translate to {{lang}}: {{input}}"
+tools = []
+
+[jobs.edit-prose]
+system_prompt = "Apply one recommended edit to the given file."
+message_template = "{{input}}"
+tools = ["read_file", "edit_file"]
 ```
+
+Each job registers only the tools it names. Omit `tools` to include all
+built-ins and configured skill and MCP tools. Use `tools = ["*"]` for
+all built-ins or `tools = []` for none. Name skill and MCP tools explicitly,
+for example `["list_skills", "mcp__docs__search"]`. Unknown names fail
+before the first model request. The global tool policy still applies.
 
 ```bash
 cat document.txt | acton-ai run-job summarize
