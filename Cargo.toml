@@ -94,7 +94,7 @@ fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest/rustls-tls-webpki-roo
 
 [dependencies]
 # Actor framework (re-exports tokio)
-acton-reactive = "9.2"
+acton-reactive = "10.0.0"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -192,4 +192,4 @@ nix = { version = "0.31.2", features = ["signal", "user"] }
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
-acton-reactive = { version = "9.2", features = ["ipc"] }
+acton-reactive = { version = "10.0.0", features = ["ipc"] }

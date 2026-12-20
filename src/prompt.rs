@@ -413,14 +413,11 @@ type WrappedEndCallback = Arc<std::sync::Mutex<EndCallback>>;
 ///
 /// # Sending a turn through an actor handler
 ///
-/// The builder — and the future [`collect`](Self::collect) /
-/// [`extract`](Self::extract) returns — is `Send + Sync`. This is a
-/// deliberate contract, not an accident of the fields: acton-reactive's
-/// `Reply::pending` stores handler futures as
-/// `Pin<Box<dyn Future + Send + Sync>>`, so an embedder driving turns from
-/// inside its own actors (an ACP agent daemon, a per-session actor) can
-/// await a turn directly in a handler instead of spawning a detached task
-/// and losing cancellation and supervision:
+/// The builder and the futures returned by [`collect`](Self::collect) and
+/// [`extract`](Self::extract) are `Send + Sync`. Acton Reactive 10 only
+/// requires a `Send` future in `Reply::pending`. We retain the stronger
+/// guarantee for embedders that store these futures in shared state.
+/// An actor can await the turn directly in its handler:
 ///
 /// ```rust,ignore
 /// session.act_on::<UserTurn>(|actor, ctx| {
@@ -435,9 +432,9 @@ type WrappedEndCallback = Arc<std::sync::Mutex<EndCallback>>;
 /// ```
 ///
 /// What keeps it true: the `FnMut` callbacks are stored pre-wrapped in the
-/// `Arc<Mutex<_>>` the stream collector needs anyway, and the two `dyn
-/// Future + Send` trait objects the loop awaits (tool executions, the
-/// approval hook) are polled through `sync_wrapper::SyncFuture`. The
+/// `Arc<Mutex<_>>` the stream collector needs anyway. Send-only futures
+/// for collector startup, tool execution, and the approval hook are
+/// polled through `sync_wrapper::SyncFuture`. The
 /// `tests/prompt_builder_sync.rs` suite turns a regression here into a
 /// compile error.
 pub struct PromptBuilder {
@@ -3367,7 +3364,9 @@ pub(crate) async fn build_stream_collector(runtime: &ActonAI) -> StreamCollector
     collector.handle().subscribe::<LLMStreamToolCall>().await;
     collector.handle().subscribe::<LLMStreamEnd>().await;
 
-    let handle = collector.start().await;
+    // Actor startup can await Send-only hooks. Poll it in place while
+    // retaining the public Sync guarantee on the enclosing prompt future.
+    let handle = sync_wrapper::SyncFuture::new(collector.start()).await;
     StreamCollectorSession {
         inner: Arc::new(StreamCollectorSessionInner {
             handle: std::sync::Mutex::new(Some(handle)),
