@@ -5,7 +5,8 @@
 
 use crate::error::ActonAIError;
 use crate::llm::{
-    CircuitBreakerConfig, ProviderConfig, RateLimitConfig, ReasoningEffort, SamplingParams,
+    CircuitBreakerConfig, ExtraBody, ProviderConfig, RateLimitConfig, ReasoningEffort,
+    SamplingParams,
 };
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 use serde::{Deserialize, Serialize};
@@ -954,6 +955,12 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 
+    /// Additional JSON fields sent on every request to this provider.
+    /// Request fields override defaults one top-level key at a time.
+    /// Typed request fields such as `messages` and `tools` are reserved.
+    #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
+    pub extra_body: ExtraBody,
+
     /// Native context window size for this model, in tokens.
     ///
     /// Overrides the global `[context] max_tokens` when set. Use to reflect
@@ -1079,6 +1086,7 @@ impl NamedProviderConfig {
             seed: None,
             stop_sequences: None,
             reasoning_effort: None,
+            extra_body: ExtraBody::default(),
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1108,6 +1116,7 @@ impl NamedProviderConfig {
             seed: None,
             stop_sequences: None,
             reasoning_effort: None,
+            extra_body: ExtraBody::default(),
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1137,6 +1146,7 @@ impl NamedProviderConfig {
             seed: None,
             stop_sequences: None,
             reasoning_effort: None,
+            extra_body: ExtraBody::default(),
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1325,6 +1335,7 @@ impl NamedProviderConfig {
         };
 
         let mut config = base_config;
+        config.extra_body = self.extra_body.clone();
 
         // Apply overrides
         if let Some(ref url) = self.base_url {
@@ -2352,6 +2363,51 @@ max_executions_before_recycle = 500
         .unwrap_err();
         assert!(error.is_configuration());
         assert!(error.to_string().contains("reasoning_effort"));
+    }
+
+    #[test]
+    fn provider_extra_body_round_trips_without_becoming_request_defaults() {
+        let config = crate::config::from_str(
+            r#"
+            [providers.gemma]
+            type = "openai-compatible"
+            model = "gemma"
+            extra_body = { lora = [{ id = 0, scale = 0.5 }], chat_template_kwargs = { enable_thinking = false } }
+            top_k = 50
+            "#,
+        ).unwrap();
+        let named = &config.providers["gemma"];
+        let encoded = toml::to_string(named).unwrap();
+        let decoded: NamedProviderConfig = toml::from_str(&encoded).unwrap();
+        let runtime = decoded.to_provider_config();
+        assert_eq!(runtime.extra_body, named.extra_body);
+        assert_eq!(
+            runtime.extra_body.as_object()["lora"],
+            serde_json::json!([{"id": 0, "scale": 0.5}])
+        );
+        assert_eq!(
+            runtime.extra_body.as_object()["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+        assert!(runtime.sampling.extra_body.is_empty());
+        assert_eq!(runtime.sampling.top_k, Some(50));
+    }
+
+    #[test]
+    fn malformed_provider_extra_body_fails_at_config_load() {
+        for fields in ["[1, 2]", "{ tools = [] }", "{ messages = [] }"] {
+            let error = crate::config::from_str(&format!(
+                r#"
+                [providers.gemma]
+                type = "ollama"
+                model = "gemma"
+                extra_body = {fields}
+                "#,
+            ))
+            .unwrap_err();
+            assert!(error.is_configuration());
+            assert!(error.to_string().contains("extra_body"));
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 pub mod breaker;
 mod config;
 mod error;
+mod extra_body;
 mod messages;
 pub mod sanitize;
 
@@ -13,6 +14,7 @@ pub use config::{
     DEFAULT_FAILURE_THRESHOLD,
 };
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
+pub use extra_body::ExtraBody;
 pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
 pub use sanitize::sanitize_history;
 
@@ -39,7 +41,9 @@ use std::sync::Arc;
 /// [`ProviderConfig::openai_compatible`] selects the OpenAI protocol for a
 /// custom endpoint. [`ProviderConfig::anthropic`] selects the Messages API.
 /// Pass [`ProviderConfig::sampling`] to each request that should use those
-/// parameters. The client does not execute tools or apply retry policy.
+/// parameters. Provider-level [`extra_body`](ProviderConfig::extra_body) fields
+/// apply to every request, even when no sampling parameters are supplied.
+/// The client does not execute tools or apply retry policy.
 ///
 /// # Errors
 ///

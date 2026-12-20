@@ -2,6 +2,7 @@
 //!
 //! Provider settings and policies for applications that manage dispatch.
 
+use crate::{ExtraBody, LLMError};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -112,6 +113,10 @@ impl ResponseFormat {
 /// The merge order is: per-prompt overrides > per-provider defaults > API defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
+    /// Provider-specific request fields. Each top-level key overrides the
+    /// corresponding key in [`ProviderConfig::extra_body`] for this call.
+    #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
+    pub extra_body: ExtraBody,
     /// Structured-output control for compatible OpenAI endpoints; ignored by Anthropic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
@@ -172,6 +177,16 @@ impl SamplingParams {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the request-specific JSON fields sent alongside typed parameters.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-objects and fields managed by the client, such as `tools`.
+    pub fn with_extra_body(mut self, body: serde_json::Value) -> Result<Self, LLMError> {
+        self.extra_body = ExtraBody::try_from(body)?;
+        Ok(self)
     }
 
     /// Sets the structured response representation.
@@ -240,7 +255,8 @@ impl SamplingParams {
     /// Returns true if no parameters are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.response_format.is_none()
+        self.extra_body.is_empty()
+            && self.response_format.is_none()
             && self.reasoning_effort.is_none()
             && self.temperature.is_none()
             && self.top_k.is_none()
@@ -253,10 +269,12 @@ impl SamplingParams {
 
     /// Merges two `SamplingParams`, with `overrides` taking precedence.
     ///
-    /// Fields set in `overrides` replace fields in `self`.
+    /// Fields set in `overrides` replace fields in `self`. The `extra_body`
+    /// objects merge by top-level key, with each override replacing one value.
     #[must_use]
     pub fn merge_with(&self, overrides: &SamplingParams) -> SamplingParams {
         SamplingParams {
+            extra_body: self.extra_body.merge_with(&overrides.extra_body),
             response_format: overrides
                 .response_format
                 .clone()
@@ -311,6 +329,10 @@ pub struct ProviderConfig {
     pub rate_limit: RateLimitConfig,
     /// Retry configuration
     pub retry: RetryConfig,
+    /// Additional request fields sent on every call to this provider.
+    /// Request-specific [`SamplingParams::extra_body`] keys take precedence.
+    #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
+    pub extra_body: ExtraBody,
     /// Default sampling parameters for this provider
     #[serde(default, skip_serializing_if = "SamplingParams::is_empty")]
     pub sampling: SamplingParams,
@@ -465,6 +487,7 @@ impl ProviderConfig {
             timeout: Duration::from_secs(120),
             rate_limit: RateLimitConfig::default(),
             retry: RetryConfig::default(),
+            extra_body: ExtraBody::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -502,6 +525,7 @@ impl ProviderConfig {
             timeout: Duration::from_secs(300), // Longer timeout for local inference
             rate_limit: RateLimitConfig::unlimited(),
             retry: RetryConfig::default(),
+            extra_body: ExtraBody::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -537,6 +561,7 @@ impl ProviderConfig {
             timeout: Duration::from_secs(120),
             rate_limit: RateLimitConfig::default(),
             retry: RetryConfig::default(),
+            extra_body: ExtraBody::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -574,6 +599,7 @@ impl ProviderConfig {
             timeout: Duration::from_secs(300),
             rate_limit: RateLimitConfig::unlimited(),
             retry: RetryConfig::default(),
+            extra_body: ExtraBody::default(),
             sampling: SamplingParams::default(),
             streaming: default_streaming(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -730,6 +756,32 @@ impl ProviderConfig {
     pub fn with_fallback_model(mut self, model: impl Into<String>) -> Self {
         self.fallback_model = Some(model.into());
         self
+    }
+
+    /// Sets JSON fields for every request sent to this provider.
+    ///
+    /// The client merges request-specific keys over these defaults without
+    /// changing the provider or subsequent requests.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-objects and fields managed by the client, such as `messages`.
+    ///
+    /// ```
+    /// use acton_llm::{LLMError, ProviderConfig, SamplingParams};
+    /// use serde_json::json;
+    ///
+    /// # fn main() -> Result<(), LLMError> {
+    /// let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "gemma")
+    ///     .with_extra_body(json!({"chat_template_kwargs": {"enable_thinking": false}}))?;
+    /// let writing = SamplingParams::new()
+    ///     .with_extra_body(json!({"lora": [{"id": 0, "scale": 1}]}))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_extra_body(mut self, body: serde_json::Value) -> Result<Self, LLMError> {
+        self.extra_body = ExtraBody::try_from(body)?;
+        Ok(self)
     }
 
     /// Sets the default sampling parameters for this provider.
@@ -1200,6 +1252,34 @@ mod tests {
     }
 
     // SamplingParams tests
+
+    #[test]
+    fn extra_body_merges_by_key_and_survives_config_serialization() -> Result<(), LLMError> {
+        use serde_json::json;
+        let base = SamplingParams::new().with_extra_body(json!({"a": 1, "b": [2]}))?;
+        assert!(!base.is_empty());
+        let overrides = SamplingParams::new().with_extra_body(json!({"b": [], "c": null}))?;
+        let merged = base.merge_with(&overrides);
+        assert_eq!(
+            serde_json::to_value(&merged).unwrap(),
+            json!({"extra_body": {"a": 1, "b": [], "c": null}})
+        );
+        assert_eq!(base.extra_body.as_object()["b"], json!([2]));
+
+        let provider = ProviderConfig::ollama("local");
+        assert!(serde_json::to_value(&provider)
+            .unwrap()
+            .get("extra_body")
+            .is_none());
+        let provider = provider
+            .with_extra_body(json!({"a": 1}))?
+            .with_sampling(merged);
+        let encoded = serde_json::to_value(&provider).unwrap();
+        assert_eq!(encoded["extra_body"], json!({"a": 1}));
+        let decoded: ProviderConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, provider);
+        Ok(())
+    }
 
     #[test]
     fn sampling_params_default_is_all_none() {

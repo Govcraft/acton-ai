@@ -173,11 +173,11 @@ pub mod prelude {
     };
     pub use crate::error::AgentError;
     pub use crate::llm::{
-        AnthropicClient, CheckHealth, CircuitBreakerConfig, FailoverEvent, InitLLMProvider,
-        JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream,
-        LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig, ProviderHealth, ProviderType,
-        RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams,
-        DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        AnthropicClient, CheckHealth, CircuitBreakerConfig, ExtraBody, FailoverEvent,
+        InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind,
+        LLMEventStream, LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig, ProviderHealth,
+        ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig,
+        SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,

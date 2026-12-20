@@ -9,6 +9,7 @@ use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
@@ -45,6 +46,8 @@ struct MessagesRequest {
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_sequences: Option<Vec<String>>,
+    #[serde(flatten)]
+    extra_body: ExtraBody,
 }
 
 /// A message in the API format.
@@ -346,6 +349,43 @@ impl AnthropicClient {
         Ok(Self { client, config })
     }
 
+    /// Build a single wire format for both response modes.
+    async fn send(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+        sampling: Option<&SamplingParams>,
+        tool_choice: Option<&ToolChoice>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LLMError> {
+        let (system, api_messages) = self.convert_messages(messages);
+
+        let request_body = MessagesRequest {
+            model: self.config.model.clone(),
+            max_tokens: self.config.max_tokens,
+            system,
+            messages: api_messages,
+            tools: tools.map(|t| self.convert_tools(t)),
+            tool_choice: tool_choice.map(ApiToolChoice::from),
+            stream,
+            temperature: sampling.and_then(|s| s.temperature),
+            top_k: sampling.and_then(|s| s.top_k),
+            top_p: sampling.and_then(|s| s.top_p),
+            stop_sequences: sampling.and_then(|s| s.stop_sequences.clone()),
+            extra_body: self.config.extra_body.for_request(sampling),
+        };
+
+        self.client
+            .post(self.config.messages_endpoint())
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", &self.config.api_version)
+            .header("content-type", "application/json")
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(|e| self.map_reqwest_error(e))
+    }
+
     /// Sends a messages request to the Anthropic API (non-streaming).
     ///
     /// # Arguments
@@ -367,33 +407,9 @@ impl AnthropicClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<MessagesResponse, LLMError> {
-        let (system, api_messages) = self.convert_messages(messages);
-
-        let request_body = MessagesRequest {
-            model: self.config.model.clone(),
-            max_tokens: self.config.max_tokens,
-            system,
-            messages: api_messages,
-            tools: tools.map(|t| self.convert_tools(t)),
-            tool_choice: tool_choice.map(ApiToolChoice::from),
-            stream: false,
-            temperature: sampling.and_then(|s| s.temperature),
-            top_k: sampling.and_then(|s| s.top_k),
-            top_p: sampling.and_then(|s| s.top_p),
-            stop_sequences: sampling.and_then(|s| s.stop_sequences.clone()),
-        };
-
         let response = self
-            .client
-            .post(self.config.messages_endpoint())
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", &self.config.api_version)
-            .header("content-type", "application/json")
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
-
+            .send(messages, tools, sampling, tool_choice, false)
+            .await?;
         self.handle_response(response).await
     }
 
@@ -418,33 +434,9 @@ impl AnthropicClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<impl futures::Stream<Item = Result<StreamEvent, LLMError>>, LLMError> {
-        let (system, api_messages) = self.convert_messages(messages);
-
-        let request_body = MessagesRequest {
-            model: self.config.model.clone(),
-            max_tokens: self.config.max_tokens,
-            system,
-            messages: api_messages,
-            tools: tools.map(|t| self.convert_tools(t)),
-            tool_choice: tool_choice.map(ApiToolChoice::from),
-            stream: true,
-            temperature: sampling.and_then(|s| s.temperature),
-            top_k: sampling.and_then(|s| s.top_k),
-            top_p: sampling.and_then(|s| s.top_p),
-            stop_sequences: sampling.and_then(|s| s.stop_sequences.clone()),
-        };
-
         let response = self
-            .client
-            .post(self.config.messages_endpoint())
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", &self.config.api_version)
-            .header("content-type", "application/json")
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
-
+            .send(messages, tools, sampling, tool_choice, true)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             let error = self.parse_error_response(response).await;
@@ -1047,6 +1039,7 @@ mod tests {
             top_k: None,
             top_p: None,
             stop_sequences: None,
+            extra_body: ExtraBody::default(),
         };
         serde_json::to_value(&request).unwrap()
     }
