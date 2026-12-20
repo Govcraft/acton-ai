@@ -1682,11 +1682,18 @@ impl PromptBuilder {
             messages.push(Message::user(&user_content));
         }
 
-        // Collect tool definitions. In extraction mode the synthetic
-        // `structured_output` tool rides along with the caller's own tools;
-        // its name was checked for collisions back in `extract`.
-        let mut tool_definitions: Vec<ToolDefinition> =
-            tools.iter().map(|t| t.definition.clone()).collect();
+        // Filter the offer, keeping the executor list intact for the gate
+        // and audit trail if the provider invents a hidden call. The synthetic
+        // extraction tool carries the answer and has no executor to gate.
+        let mut tool_definitions: Vec<ToolDefinition> = tools
+            .iter()
+            .filter(|tool| {
+                tool_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.permits_name(&tool.definition.name))
+            })
+            .map(|tool| tool.definition.clone())
+            .collect();
         let has_caller_tools = !tool_definitions.is_empty();
         if let Some(ref spec) = structured {
             tool_definitions.push(spec.tool_definition());

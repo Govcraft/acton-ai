@@ -10,6 +10,10 @@
 //! callback that can ask a human, and exists only in code because a callback
 //! cannot be written in a config file.
 //!
+//! Only tools matching the static allow and deny rules are advertised.
+//! Every call still goes through the gate, including calls the provider
+//! invents. Caps and the approval hook apply only at call time.
+//!
 //! # Denial is an outcome, not an error
 //!
 //! When the gate refuses a call, the tool does not run, the reason is fed back
@@ -176,6 +180,11 @@ impl ToolPolicy {
     #[must_use]
     pub fn has_hook(&self) -> bool {
         self.hook.is_some()
+    }
+
+    /// Whether a tool can be offered before any call has been proposed.
+    pub(crate) fn permits_name(&self, tool_name: &str) -> bool {
+        rules::evaluate_name(self.allow.as_deref(), &self.deny, tool_name).is_ok()
     }
 
     /// Classifies one tool call the way the gate itself would, without

@@ -93,6 +93,42 @@ fn structured_tool_in(request: &Value) -> Option<&Value> {
 // =============================================================================
 
 #[tokio::test]
+async fn extraction_still_forces_the_answer_when_policy_removes_all_caller_tools() {
+    let server = MockServer::start(vec![Round::tool_call(
+        "answer",
+        STRUCTURED_OUTPUT_TOOL,
+        valid_invoice_arguments(),
+    )])
+    .await;
+    let runtime = ActonAI::builder()
+        .app_name("structured-output-policy")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_builtins()
+        .tool_policy(ToolPolicy::new().allow(Vec::<String>::new()))
+        .launch()
+        .await
+        .unwrap();
+
+    let invoice = runtime
+        .prompt("Extract the invoice.")
+        .extract::<Invoice>()
+        .await
+        .unwrap();
+    assert_eq!(invoice, expected_invoice());
+    let request = server.requests().remove(0);
+    assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+    assert!(structured_tool_in(&request).is_some());
+    assert_eq!(
+        request["tool_choice"]["function"]["name"],
+        STRUCTURED_OUTPUT_TOOL
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn extract_returns_a_typed_value_and_forces_the_synthetic_tool() {
     let server = MockServer::start(vec![Round::tool_call(
         "call_1",
