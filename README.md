@@ -47,7 +47,7 @@ Five lines to an interactive chat with file access and command execution.
 - **Durable audit and writer health** — `durability = "strict"` acknowledges every entry before the next tool runs, and a trail that has started failing refuses mutating tools through the ordinary refusal path instead of quietly losing evidence; the writer's state is readable as `AuditHealth`
 - **Persistent sessions** — Named sessions with their messages, an opaque metadata column for the embedder's own per-session state, and checkpoint recovery that lists the turns a crash interrupted
 - **FIPS mode** — An optional `fips` build routes every TLS connection through the FIPS 140-3 validated AWS-LC module
-- **Rate limiting** — Built-in request and token limits per provider
+- **Rate limiting** supports per-provider request caps and respects server backoff.
 - **Actor-based architecture** — Fault-tolerant, concurrent design via [acton-reactive](https://docs.rs/acton-reactive)
 
 ## Standalone libraries
@@ -325,9 +325,10 @@ model = "qwen2.5:7b"
 base_url = "http://localhost:11434/v1"
 timeout_secs = 300
 
-[providers.ollama.rate_limit]
-requests_per_minute = 1000
-tokens_per_minute = 1000000
+# Optional. Ollama and OpenAI-compatible providers have no client-side cap by default.
+# [providers.ollama.rate_limit]
+# requests_per_minute = 100
+# tokens_per_minute = 0
 
 [providers.claude]
 type = "anthropic"
