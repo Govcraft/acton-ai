@@ -87,6 +87,7 @@ pub struct Round {
     reasoning: Option<(String, u64)>,
     tool_calls: Vec<ScriptedToolCall>,
     usage: Option<ScriptedUsage>,
+    finish_reason: Option<&'static str>,
     usage_finish_reason: Option<&'static str>,
     failure: Option<ScriptedFailure>,
     /// An in-band `data: {"error": …}` event that kills the stream after
@@ -174,6 +175,13 @@ impl Round {
             completion_tokens,
             cached_tokens: 0,
         });
+        self
+    }
+
+    /// Override the finish chunk, for example when output is cut off at a token limit.
+    #[must_use]
+    pub fn with_finish_reason(mut self, reason: &'static str) -> Self {
+        self.finish_reason = Some(reason);
         self
     }
 
@@ -269,11 +277,11 @@ impl Round {
             return body;
         }
 
-        let finish_reason = if self.tool_calls.is_empty() {
+        let finish_reason = self.finish_reason.unwrap_or(if self.tool_calls.is_empty() {
             "stop"
         } else {
             "tool_calls"
-        };
+        });
         push(json!({
             "id": "chatcmpl-mock",
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
@@ -537,6 +545,11 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
         .with_usage_finish_reason("stop")
         .to_sse();
     assert_eq!(repeated.matches(r#""finish_reason":"stop""#).count(), 2);
+    let truncated = Round::text("partial").with_finish_reason("length").to_sse();
+    assert!(
+        truncated.contains(r#""finish_reason":"length""#),
+        "{truncated}"
+    );
     assert!(
         plain.ends_with("data: [DONE]\n\n"),
         "the stream must terminate"

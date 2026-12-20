@@ -6,7 +6,7 @@
 //! can then discover them via `list_skills` / `activate_skill`.
 
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::persistence;
@@ -55,22 +55,17 @@ pub struct ChatArgs {
     pub render: bool,
 }
 
-/// Versioned JSON response envelope for `--json` mode. Bumping
-/// `schema_version` is the signal to consumers that the shape has changed.
+/// Keep the original chat fields in camelCase alongside the shared metadata.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatResponse {
-    /// Schema version for this envelope. Start at 1 — bump on breaking
-    /// changes (renamed fields, removed fields, changed types).
-    schema_version: u32,
+    #[serde(flatten)]
+    metadata: ResponseMetadata,
     session: String,
     role: String,
     text: String,
     token_count: usize,
 }
-
-/// Current `--json` envelope version.
-const CHAT_RESPONSE_SCHEMA_VERSION: u32 = 1;
 
 /// Execute the chat command.
 pub async fn execute(
@@ -187,7 +182,7 @@ pub async fn execute(
             match output.mode() {
                 OutputMode::Json => {
                     output.write_json(&ChatResponse {
-                        schema_version: CHAT_RESPONSE_SCHEMA_VERSION,
+                        metadata: ResponseMetadata::from(&response),
                         session: session_name,
                         role: "assistant".to_string(),
                         text: response.text,

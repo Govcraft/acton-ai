@@ -4,7 +4,7 @@
 //! until the agent decides the work is complete.
 
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
 use crate::tools::builtins::BuiltinTools;
 use serde::Serialize;
@@ -41,6 +41,8 @@ fn parse_param(s: &str) -> Result<(String, String), String> {
 /// JSON response envelope for `--json` mode.
 #[derive(Serialize)]
 struct JobResponse {
+    #[serde(flatten)]
+    metadata: ResponseMetadata,
     job: String,
     text: String,
     token_count: usize,
@@ -167,6 +169,7 @@ pub async fn execute(
     match output.mode() {
         OutputMode::Json => {
             output.write_json(&JobResponse {
+                metadata: ResponseMetadata::from(&response),
                 job: args.name.clone(),
                 text: response.text.clone(),
                 token_count: response.token_count,

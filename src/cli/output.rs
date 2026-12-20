@@ -2,8 +2,36 @@
 //!
 //! Handles JSON vs plain text output, NO_COLOR support, and stdout/stderr separation.
 
+use crate::messages::StopReason;
+use crate::stream::CollectedResponse;
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
+
+/// Fields shared by single-shot chat and job JSON responses.
+///
+/// The final round determines the stop reason. Usage covers the entire turn,
+/// including tool rounds, independently of each command's stream event count.
+#[derive(Serialize)]
+pub(super) struct ResponseMetadata {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    stop_reason: StopReason,
+    input_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+impl From<&CollectedResponse> for ResponseMetadata {
+    fn from(response: &CollectedResponse) -> Self {
+        Self {
+            schema_version: 2,
+            stop_reason: response.stop_reason,
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            reasoning_tokens: response.usage.reasoning_tokens,
+        }
+    }
+}
 
 /// Output mode for CLI responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
