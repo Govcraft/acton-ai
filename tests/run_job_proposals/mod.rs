@@ -68,6 +68,66 @@ const JOB: &[&str] = &["run-job", "edit-outline", "--json"];
 const PROPOSALS: &str = r#"proposal_tools = "tools.json""#;
 
 #[tokio::test]
+async fn shipped_editor_validates_the_choice_and_keeps_per_run_settings_during_repair() {
+    let server = MockServer::start(vec![
+        Round::tool_call("bad", "drop_passage", json!({"passage":0})),
+        Round::tool_call("valid", "drop_passage", json!({"passage":3})),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("acton-ai.toml"),
+        include_str!("../../skills/acton-ai/assets/jobs.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("outline-tools.json"),
+        include_str!("../../skills/acton-ai/assets/outline-tools.json"),
+    )
+    .unwrap();
+    let input = dir.path().join("brief.txt");
+    std::fs::write(&input, "Remove passage 3 because it repeats passage 1.\n").unwrap();
+    let output = crate::run_with_input(
+        &dir,
+        &[
+            "edit-outline",
+            "--json",
+            "--set",
+            &format!("providers.local.base_url={}", server.base_url()),
+            "--set",
+            "providers.local.seed=42",
+            "--set",
+            "jobs.edit-outline.seed=7",
+            "--set",
+            "jobs.edit-outline.top_k=20",
+            "--seed",
+            "43",
+        ],
+        Stdio::from(std::fs::File::open(input).unwrap()),
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["tool_call"],
+        json!({"name":"drop_passage", "arguments":{"passage":3}})
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for req in requests {
+        assert_eq!(req["seed"], 43);
+        assert_eq!(req["top_k"], 20);
+        assert_eq!(
+            req["messages"][1]["content"],
+            "Remove passage 3 because it repeats passage 1."
+        );
+        assert!(tool_named(&req, "drop_passage").is_some());
+        assert!(tool_named(&req, "decline").is_some());
+    }
+}
+
+#[tokio::test]
 async fn proposes_one_native_tool_after_repair_and_only_records_the_valid_choice() {
     let server = MockServer::start(vec![
         Round::tool_call("bad", "drop_passage", json!({"passage":0})).with_usage(18, 6),

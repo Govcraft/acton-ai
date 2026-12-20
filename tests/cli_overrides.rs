@@ -231,6 +231,16 @@ async fn bad_overrides_fail_before_dispatch_and_do_not_echo_the_value() {
     for (flag, assignment, key) in [
         (
             "--set",
+            "jobs.write.sead=sensitive-test-key",
+            "jobs.write.sead",
+        ),
+        (
+            "--set",
+            "providers.local.api_kye=sensitive-test-key",
+            "providers.local.api_kye",
+        ),
+        (
+            "--set",
             "defaults.unknown=sensitive-test-key",
             "defaults.unknown",
         ),
