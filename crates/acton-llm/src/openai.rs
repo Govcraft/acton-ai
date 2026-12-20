@@ -28,6 +28,7 @@ pub struct OpenAIClient {
     model: String,
     /// Maximum tokens to generate
     max_tokens: u32,
+    openai_extensions: bool,
 }
 
 /// Request body for OpenAI chat completions API.
@@ -56,6 +57,8 @@ struct ChatCompletionRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frequency_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,6 +294,14 @@ impl OpenAIClient {
     ///
     /// Returns `LLMError::network` if the HTTP client cannot be created.
     pub fn new(base_url: String, config: &ProviderConfig) -> Result<Self, LLMError> {
+        Self::with_extensions(base_url, config, config.openai_extensions)
+    }
+
+    fn with_extensions(
+        base_url: String,
+        config: &ProviderConfig,
+        openai_extensions: bool,
+    ) -> Result<Self, LLMError> {
         #[cfg(feature = "fips")]
         crate::ensure_fips()?;
         let client = Client::builder()
@@ -310,6 +321,7 @@ impl OpenAIClient {
             api_key,
             model: config.model.clone(),
             max_tokens: config.max_tokens,
+            openai_extensions,
         })
     }
 
@@ -323,7 +335,7 @@ impl OpenAIClient {
     ///
     /// Returns an error if the HTTP client cannot be created.
     pub fn for_ollama(config: &ProviderConfig) -> Result<Self, LLMError> {
-        Self::new("http://localhost:11434/v1".to_string(), config)
+        Self::with_extensions("http://localhost:11434/v1".to_string(), config, true)
     }
 
     /// Creates a client configured for OpenAI.
@@ -336,7 +348,7 @@ impl OpenAIClient {
     ///
     /// Returns an error if the HTTP client cannot be created.
     pub fn for_openai(config: &ProviderConfig) -> Result<Self, LLMError> {
-        Self::new("https://api.openai.com/v1".to_string(), config)
+        Self::with_extensions("https://api.openai.com/v1".to_string(), config, false)
     }
 
     /// Returns the chat completions endpoint URL.
@@ -446,6 +458,39 @@ impl OpenAIClient {
         }
     }
 
+    /// Both response modes use the same sampling and tool settings.
+    fn chat_request(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+        sampling: Option<&SamplingParams>,
+        tool_choice: Option<&ToolChoice>,
+        stream: bool,
+    ) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            response_format: sampling.and_then(|s| s.response_format.clone()),
+            reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
+            model: self.model.clone(),
+            max_tokens: Some(self.max_tokens),
+            messages: self.convert_messages(messages),
+            tools: tools.map(|t| self.convert_tools(t)),
+            tool_choice: tool_choice.map(Self::convert_tool_choice),
+            stream,
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: true,
+            }),
+            temperature: sampling.and_then(|s| s.temperature),
+            top_p: sampling.and_then(|s| s.top_p),
+            top_k: sampling
+                .and_then(|s| s.top_k)
+                .filter(|_| self.openai_extensions),
+            frequency_penalty: sampling.and_then(|s| s.frequency_penalty),
+            presence_penalty: sampling.and_then(|s| s.presence_penalty),
+            seed: sampling.and_then(|s| s.seed),
+            stop: sampling.and_then(|s| s.stop_sequences.clone()),
+        }
+    }
+
     /// Builds the request with optional authorization header.
     fn build_request(
         &self,
@@ -547,26 +592,7 @@ impl LLMClient for OpenAIClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<LLMClientResponse, LLMError> {
-        let api_messages = self.convert_messages(messages);
-
-        let request_body = ChatCompletionRequest {
-            response_format: sampling.and_then(|s| s.response_format.clone()),
-            reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
-            model: self.model.clone(),
-            max_tokens: Some(self.max_tokens),
-            messages: api_messages,
-            tools: tools.map(|t| self.convert_tools(t)),
-            tool_choice: tool_choice.map(Self::convert_tool_choice),
-            stream: false,
-            stream_options: None,
-            temperature: sampling.and_then(|s| s.temperature),
-            top_p: sampling.and_then(|s| s.top_p),
-            frequency_penalty: sampling.and_then(|s| s.frequency_penalty),
-            presence_penalty: sampling.and_then(|s| s.presence_penalty),
-            seed: sampling.and_then(|s| s.seed),
-            stop: sampling.and_then(|s| s.stop_sequences.clone()),
-        };
-
+        let request_body = self.chat_request(messages, tools, sampling, tool_choice, false);
         let request = self.build_request(&request_body)?;
 
         let response = request
@@ -639,28 +665,7 @@ impl LLMClient for OpenAIClient {
     ) -> Result<LLMEventStream, LLMError> {
         use std::collections::{HashMap, VecDeque};
 
-        let api_messages = self.convert_messages(messages);
-
-        let request_body = ChatCompletionRequest {
-            response_format: sampling.and_then(|s| s.response_format.clone()),
-            reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
-            model: self.model.clone(),
-            max_tokens: Some(self.max_tokens),
-            messages: api_messages,
-            tools: tools.map(|t| self.convert_tools(t)),
-            tool_choice: tool_choice.map(Self::convert_tool_choice),
-            stream: true,
-            stream_options: Some(StreamOptions {
-                include_usage: true,
-            }),
-            temperature: sampling.and_then(|s| s.temperature),
-            top_p: sampling.and_then(|s| s.top_p),
-            frequency_penalty: sampling.and_then(|s| s.frequency_penalty),
-            presence_penalty: sampling.and_then(|s| s.presence_penalty),
-            seed: sampling.and_then(|s| s.seed),
-            stop: sampling.and_then(|s| s.stop_sequences.clone()),
-        };
-
+        let request_body = self.chat_request(messages, tools, sampling, tool_choice, true);
         let request = self.build_request(&request_body)?;
 
         let response = request
@@ -910,45 +915,13 @@ mod tests {
     }
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
-        let request = ChatCompletionRequest {
-            response_format: None,
-            reasoning_effort: None,
-            model: "gpt-test".to_string(),
-            messages: Vec::new(),
-            max_tokens: Some(16),
-            tools: None,
-            tool_choice: choice.map(OpenAIClient::convert_tool_choice),
-            stream: false,
-            stream_options: None,
-            temperature: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            seed: None,
-            stop: None,
-        };
+        let request = create_test_client().chat_request(&[], None, None, choice, false);
         serde_json::to_value(&request).unwrap()
     }
 
     #[test]
     fn reasoning_effort_serializes_on_wire_only_when_set() {
-        let mut request = ChatCompletionRequest {
-            response_format: None,
-            reasoning_effort: None,
-            model: "gpt-test".to_string(),
-            messages: Vec::new(),
-            max_tokens: Some(16),
-            tools: None,
-            tool_choice: None,
-            stream: false,
-            stream_options: None,
-            temperature: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            seed: None,
-            stop: None,
-        };
+        let mut request = create_test_client().chat_request(&[], None, None, None, false);
         assert!(serde_json::to_value(&request)
             .unwrap()
             .get("reasoning_effort")

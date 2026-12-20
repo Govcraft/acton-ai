@@ -175,7 +175,7 @@ Sets nucleus sampling. The model considers only tokens within this cumulative pr
 pub fn top_k(self, value: u32) -> Self
 ```
 
-Sets top-k sampling. The model considers only the `k` most likely tokens at each step. Supported by Anthropic and Ollama; ignored by OpenAI.
+Sets top-k sampling. The model considers only the `k` most likely tokens at each step. The client sends this setting to Anthropic, Ollama, and OpenAI-compatible providers. It omits the field for OpenAI.
 
 #### `frequency_penalty()`
 

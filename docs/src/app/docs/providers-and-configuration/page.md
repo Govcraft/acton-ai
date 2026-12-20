@@ -149,7 +149,7 @@ Available builder methods:
 | `.with_sampling(params)` | Set all sampling parameters at once | None |
 | `.with_temperature(f64)` | Set sampling temperature | Provider default |
 | `.with_top_p(f64)` | Set nucleus sampling (top-p) | Provider default |
-| `.with_top_k(u32)` | Set top-k sampling (Anthropic/Ollama) | Provider default |
+| `.with_top_k(u32)` | Set top-k sampling (Anthropic, Ollama, OpenAI-compatible) | Provider default |
 | `.with_stop_sequences(vec)` | Set custom stop sequences | None |
 
 ## Sampling parameters
@@ -214,7 +214,7 @@ The `chat` and `run-job` commands use the selected provider's `reasoning_effort`
 |---|---|---|---|
 | `temperature` | `f64` | All providers | Controls randomness (0.0 = deterministic, higher = more random) |
 | `top_p` | `f64` | All providers | Nucleus sampling -- consider tokens within this cumulative probability |
-| `top_k` | `u32` | Anthropic, Ollama | Only consider the top-k most likely tokens |
+| `top_k` | `u32` | Anthropic, Ollama, OpenAI-compatible | Only consider the top-k most likely tokens |
 | `frequency_penalty` | `f64` | OpenAI | Penalize tokens based on their frequency in the text so far |
 | `presence_penalty` | `f64` | OpenAI | Penalize tokens that have appeared at all in the text so far |
 | `seed` | `u64` | OpenAI | Seed for deterministic sampling (best-effort) |
@@ -222,7 +222,7 @@ The `chat` and `run-job` commands use the selected provider's `reasoning_effort`
 | `reasoning_effort` | `ReasoningEffort` | OpenAI and compatible endpoints, including Ollama | `"none"`, `"minimal"`, `"low"`, `"medium"`, or `"high"` |
 
 {% callout type="note" title="Provider-specific parameters" %}
-Parameters not supported by a provider are silently ignored. For example, setting `top_k` on an OpenAI provider has no effect. This lets you share a `SamplingParams` across providers without errors.
+Set `type = "openai-compatible"` for servers such as llama-server or vLLM that accept `top_k`. With `type = "openai"`, the client omits `top_k` even if you set a custom base URL. If you leave `top_k` unset, the server chooses its default.
 {% /callout %}
 
 ## Context window size
