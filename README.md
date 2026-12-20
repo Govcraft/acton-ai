@@ -69,15 +69,16 @@ receives tool calls as data and decides what to do next. A separate consumer
 can use `cargo add acton-inference-accounting` to price the same usage records
 without pulling in the HTTP clients.
 
-## Upgrading to 0.39
+## Upgrading to 0.40
 
-The runtime now uses `acton-reactive` 10.0.0, `acton-llm` 0.2.0 and
-`acton-inference-accounting` 0.2.0. If you use those crates directly,
-update them alongside `acton-ai` 0.39.0. The
-[upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39)
-covers new fields in `NamedProviderConfig`, `LLMClientResponse` and `Usage`,
-the new `LLMStreamEvent::Reasoning` variant, and changes to
-[job tool selection](#jobs) and [tool visibility](#tool-approval-policy).
+Acton AI 0.40.0 uses `acton-reactive` 10.0.0, `acton-llm` 0.3.0 and
+`acton-inference-accounting` 0.3.0. Update both inference libraries together
+if you share `Usage` values between them. The
+[upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
+covers Rust struct literals, version 2 CLI responses, and [jobs](#jobs)
+that load prompts and validate results from files. Coming from 0.38?
+Read the [0.39 changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39)
+for the actor upgrade, reasoning events and tool policy.
 
 ## Installation
 
@@ -424,6 +425,33 @@ Both `chat` and `run-job` use the selected provider's settings. Supported
 OpenAI and compatible models accept `"none"`, `"minimal"`, `"low"`,
 `"medium"` or `"high"`. Omit `reasoning_effort` to keep the server default.
 Anthropic ignores this option.
+
+### Model-specific request fields
+
+Add an `extra_body` object using the server's own field names. For example,
+on a server with an adapter loaded at scale zero, enable it only for one job.
+
+```toml
+[jobs.write]
+system_prompt = "Edit the supplied paragraph. Return only the revision."
+message_template = "{{input}}"
+tools = []
+extra_body = { lora = [{ id = 0, scale = 1 }] }
+```
+
+```bash
+acton-ai run-job write --extra-body '{"lora":[{"id":0,"scale":0.5}]}' < draft.txt
+```
+
+The key `lora` goes directly into the provider request. A flag on `chat` or
+`run-job` wins over job settings, then provider settings. Each key replaces
+the entire value, including nested objects and arrays. Fields managed by the
+client, including `model`, `messages`, `tools` and `stream`, are reserved.
+Use [`ProviderConfig::with_extra_body` or `SamplingParams::with_extra_body`](crates/acton-llm/README.md#model-specific-request-fields)
+in Rust. `PromptBuilder::extra_body` and `ConversationBuilder::extra_body`
+accept a validated `ExtraBody`.
+
+### Reasoning and rate limits
 
 The runtime keeps provider reasoning out of answer text and conversation
 history. To read it separately, use the [acton-llm client](crates/acton-llm).
@@ -1094,6 +1122,30 @@ cat document.txt | acton-ai run-job summarize
 echo "Hello" | acton-ai run-job translate --param lang=Spanish
 ```
 
+### Checked job results
+
+Use the [starter files](skills/acton-ai/assets) together. Edit the provider
+in `jobs.toml` to use a server with tool calling, then run the judge.
+
+```bash
+acton-ai --config skills/acton-ai/assets/jobs.toml run-job judge --json < draft.txt
+```
+
+`system_prompt_file` and `output_schema` are relative to the config file
+and are read for each invocation. Choose one of `system_prompt` and
+`system_prompt_file`. `run-job --schema FILE` overrides `output_schema`
+with a path relative to the current directory. The model receives the schema
+through the `structured_output` tool even when `tools = []`. Acton checks
+the answer locally, allows two validation repairs, and exits nonzero with
+the last error if the answer still fails.
+
+With `--json`, single-shot chat and jobs report `schemaVersion: 2` and a
+final `stop_reason`. Check for `max_tokens` before forwarding prose. A
+schema job returns `value` in place of `text` and can finish with `tool_use`.
+Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
+and `reasoning_tokens` cover all rounds. The existing `tokenCount` (chat)
+and `token_count` (jobs) count streamed events.
+
 ### Heartbeat
 
 Autonomous wake-up cycle for scheduled tasks. During chat, the agent can create heartbeat entries (recurring tasks). A systemd timer triggers `acton-ai heartbeat` to review and execute due tasks:
@@ -1110,8 +1162,7 @@ Output is a JSON activity report to stdout, suitable for monitoring pipelines.
 
 ### Status, Pause, Resume, Drain
 
-The only commands that do not start a runtime: they talk to one that is already
-running, over its introspection socket.
+These commands talk to an existing runtime over its introspection socket.
 
 ```bash
 acton-ai status                        # what a running process is doing

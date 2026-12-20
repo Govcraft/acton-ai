@@ -46,10 +46,12 @@ echo "Change teh to the in draft.txt" | acton-ai run-job edit-prose
 | --- | --- |
 | Omit `tools` | All built-ins and configured skill and MCP tools |
 | `tools = ["*"]` | All built-ins |
-| `tools = []` | No tools |
+| `tools = []` | No executable tools |
 | `tools = ["read_file", "list_skills", "mcp__docs__search"]` | Only those names, assuming the skill tools and MCP server are configured |
 
 An unknown name stops the job before the first model request. Use exact names for individual tools in a job.
+
+A [schema-checked job](/docs/upgrading-to-0-40#run-a-job-with-a-prompt-and-schema-on-disk) also has a `structured_output` tool for its final answer. Its arguments are the result. Even with `tools = []`, the model can supply that answer without gaining access to any executable tools.
 
 Policy rules accept an exact name or a prefix ending in `*`, such as `mcp__docs__*`. If you omit `allow`, every selected tool is eligible. An empty `allow` list hides all tools. A matching `deny` rule always wins. These rules also filter definitions for tools registered in Rust.
 

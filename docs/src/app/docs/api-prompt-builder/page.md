@@ -215,6 +215,27 @@ pub fn stop_sequences(self, sequences: Vec<String>) -> Self
 
 Sets custom stop sequences that cause the model to stop generating when encountered.
 
+#### `extra_body()`
+
+```rust
+pub fn extra_body(self, fields: ExtraBody) -> Self
+```
+
+Send validated [model-specific request fields](/docs/providers-and-configuration#model-specific-request-fields) on every round of this prompt. The conversation builder also accepts `extra_body` to apply fields across turns.
+
+```rust
+use acton_ai::prelude::*;
+use serde_json::json;
+
+let fields = ExtraBody::try_from(json!({"chat_template_kwargs": {"enable_thinking": false}}))?;
+let answer = runtime.prompt("Summarize the report.")
+    .extra_body(fields)
+    .collect()
+    .await?;
+```
+
+Set `.sampling(...)` first if you also use that method. It replaces all prompt sampling parameters, including `extra_body`.
+
 #### `sampling()`
 
 ```rust

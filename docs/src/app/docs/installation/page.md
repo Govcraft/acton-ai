@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.39](/docs/upgrading-to-0-39).
+Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.40](/docs/upgrading-to-0-40).
 
 ## Prerequisites
 
@@ -11,14 +11,27 @@ Use a current stable [Rust toolchain](https://rustup.rs) and choose a model prov
 ## Install the CLI
 
 ```bash
-cargo install acton-ai --version 0.39.0
+cargo install acton-ai --version 0.40.0
 acton-ai --version
 ```
+
+## Install the CLI skill
+
+The [Acton AI skill](https://github.com/Govcraft/acton-ai/tree/main/skills/acton-ai) teaches a coding agent to run jobs, choose providers and check results. Each [platform archive](https://github.com/Govcraft/acton-ai/releases) includes the skill beside the CLI. Keep the references and starter files with `SKILL.md`.
+
+For Codex, run these commands from an unpacked archive or repository root with `acton-ai` on your path.
+
+```bash
+mkdir -p "$HOME/.codex/skills"
+cp -R skills/acton-ai "$HOME/.codex/skills/"
+```
+
+Start a new session and ask `$acton-ai` to run the starter jobs with your provider. The [upgrade guide](/docs/upgrading-to-0-40#run-a-job-with-a-prompt-and-schema-on-disk) also walks through the judge job step by step.
 
 ## Add the library
 
 ```bash
-cargo add acton-ai@0.39.0
+cargo add acton-ai@0.40.0
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -39,7 +52,7 @@ To keep HTTPS and disable the other default features, use this dependency declar
 
 ```toml
 [dependencies]
-acton-ai = { version = "0.39", default-features = false, features = ["tls-ring"] }
+acton-ai = { version = "0.40", default-features = false, features = ["tls-ring"] }
 ```
 
 ## Provider setup

@@ -3,6 +3,34 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.40.0 - 2026-12-20
+
+### Added
+
+- Send provider-specific JSON fields through `extra_body` on a provider,
+  a job or a request. `chat` and `run-job` accept `--extra-body`. More
+  specific settings replace whole values by key. Acton rejects collisions
+  with typed fields before dispatch. [#27](https://github.com/Govcraft/acton-ai/issues/27)
+- Set `output_schema` on a job or pass `run-job --schema FILE`. The runtime
+  validates the final tool arguments offline and can ask for two repairs.
+  A checked answer appears under `value` in JSON mode.
+  [#28](https://github.com/Govcraft/acton-ai/issues/28)
+- A job can read its system prompt from `system_prompt_file` on each run.
+  Both file settings resolve relative to the loaded TOML.
+  [#30](https://github.com/Govcraft/acton-ai/issues/30)
+- Platform archives and the source package include the
+  [Acton AI CLI skill](skills/acton-ai/SKILL.md), example jobs and a scoring schema.
+
+### Upgrading
+
+- Single-shot `chat` and `run-job` now return `schemaVersion: 2` in JSON
+  mode, with `stop_reason` and input, output and reasoning counts across
+  rounds. Treat `max_tokens` as a truncated answer.
+  [#29](https://github.com/Govcraft/acton-ai/issues/29)
+- Use `acton-llm` 0.3.0 and `acton-inference-accounting` 0.3.0 together.
+  See the [0.40 upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
+  for the new public Rust fields and JSON examples.
+
 ## 0.39.0 - 2026-12-20
 
 ### Added
