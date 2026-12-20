@@ -109,6 +109,39 @@ async fn no_file_is_required_to_configure_a_named_provider_with_a_quoted_key() {
 }
 
 #[tokio::test]
+async fn unsetting_the_default_reports_the_same_fallback_used_for_completion_limits() {
+    let server = MockServer::start(vec![Round::text("ok")]).await;
+    let dir = fixture(&format!(
+        r#"default_provider = "other"
+        {}
+        {}
+        [jobs.write]
+        system_prompt = "Write."
+        message_template = "Draft"
+        tools = []
+        "#,
+        provider_toml("default", &server, "fallback"),
+        provider_toml("other", &server, "original"),
+    ));
+    let root = dir.path();
+    let flags = ["--unset", "default_provider"];
+    let report = result(&invoke(root, &[flags[0], flags[1], "config"]).await);
+    assert_eq!(report["default_provider"]["effective"], "default");
+    assert_eq!(report["default_provider"]["source"], "inferred-named");
+    result(
+        &invoke(
+            root,
+            &[flags[0], flags[1], "run-job", "write", "--max-tokens", "77"],
+        )
+        .await,
+    );
+    assert_eq!(server.requests()[0]["model"], "fallback");
+    assert_eq!(server.requests()[0]["max_tokens"], 77);
+    let original = result(&invoke(root, &["config"]).await);
+    assert_eq!(original["default_provider"]["effective"], "other");
+}
+
+#[tokio::test]
 async fn nonfinite_sampling_cannot_become_a_null_request_field() {
     for (path, raw) in [
         ("jobs.write.temperature", "nan"),

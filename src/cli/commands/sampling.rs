@@ -1,6 +1,5 @@
 //! Per-invocation model settings common to chat and jobs.
 use crate::config::ActonAIConfig;
-use crate::facade::DEFAULT_PROVIDER_NAME;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
 use serde::de::value::{Error, StrDeserializer};
 use serde::Deserialize;
@@ -83,12 +82,14 @@ pub(super) fn apply_completion_limit(
     limit: Option<u32>,
 ) {
     let Some(limit) = limit else { return };
-    let name = provider
+    let Some(name) = provider
         .or_else(|| config.effective_default())
-        .unwrap_or(DEFAULT_PROVIDER_NAME)
-        .to_owned();
+        .map(str::to_owned)
+    else {
+        // Launch reports ambiguous defaults and unknown provider names.
+        return;
+    };
     let Some(selected) = config.providers.get_mut(&name) else {
-        // Launch reports unknown provider names and ambiguous defaults.
         return;
     };
     selected.max_tokens = Some(limit);

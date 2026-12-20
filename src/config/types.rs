@@ -831,8 +831,8 @@ impl ActonAIConfig {
 
     /// Returns the effective default provider name.
     ///
-    /// Returns the explicitly set default, or if exactly one provider
-    /// is defined, returns that provider's name.
+    /// Use an explicit default, the only provider, or the provider named
+    /// `default`, in the same order as the runtime.
     #[must_use]
     pub fn effective_default(&self) -> Option<&str> {
         if let Some(ref name) = self.default_provider {
@@ -843,7 +843,9 @@ impl ActonAIConfig {
             return self.providers.keys().next().map(String::as_str);
         }
 
-        None
+        self.providers
+            .contains_key(crate::facade::DEFAULT_PROVIDER_NAME)
+            .then_some(crate::facade::DEFAULT_PROVIDER_NAME)
     }
 
     /// Returns true if the configuration has no providers defined.

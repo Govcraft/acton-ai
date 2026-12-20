@@ -28,6 +28,8 @@ enum DefaultSource {
     CliOverride,
     /// Only one provider was defined, so it's the de-facto default.
     InferredSingle,
+    /// Multiple providers, including one named `default`.
+    InferredNamed,
     /// No default could be resolved.
     None,
 }
@@ -152,16 +154,17 @@ fn resolve_default_provider(
     if let Some(name) = provider_override {
         return (Some(name.to_string()), DefaultSource::CliOverride);
     }
-    if let Some(name) = &cfg.default_provider {
-        return (Some(name.clone()), DefaultSource::Config);
-    }
-    if cfg.providers.len() == 1 {
-        return (
-            cfg.providers.keys().next().cloned(),
-            DefaultSource::InferredSingle,
-        );
-    }
-    (None, DefaultSource::None)
+    let Some(name) = cfg.effective_default() else {
+        return (None, DefaultSource::None);
+    };
+    let source = if cfg.default_provider.is_some() {
+        DefaultSource::Config
+    } else if cfg.providers.len() == 1 {
+        DefaultSource::InferredSingle
+    } else {
+        DefaultSource::InferredNamed
+    };
+    (Some(name.to_owned()), source)
 }
 
 fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliError> {
@@ -191,6 +194,7 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         DefaultSource::Config => "from config",
         DefaultSource::CliOverride => "from --provider",
         DefaultSource::InferredSingle => "inferred (single provider)",
+        DefaultSource::InferredNamed => "inferred (provider named default)",
         DefaultSource::None => "unresolved",
     };
     output.write_line(&format!(
