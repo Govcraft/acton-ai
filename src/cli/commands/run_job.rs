@@ -7,6 +7,7 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
+use crate::cli::ConfigSource;
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
@@ -186,13 +187,14 @@ fn expand_tools(names: &[String]) -> Vec<&str> {
 }
 
 /// Execute the run-job command.
-pub async fn execute(
+pub async fn execute<'a>(
     args: &RunJobArgs,
     output: &OutputWriter,
-    config_path: Option<&PathBuf>,
+    config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
-    let (mut loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
+    let source = config_path.into();
+    let (mut loaded_config, config_dir) = CliRuntime::load_config(source)?;
 
     let available = available_job_names(&loaded_config.jobs);
     let job = loaded_config
@@ -262,7 +264,7 @@ pub async fn execute(
     };
     let rt = CliRuntime::from_config(
         loaded_config,
-        config_path,
+        source.explicit,
         effective_provider,
         &[],
         tools.as_deref(),
