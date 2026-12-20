@@ -277,10 +277,8 @@ impl ToolPolicy {
                 };
 
                 let proposed = invocation.arguments.clone();
-                // `SyncFuture` because `ApprovalFuture` is `dyn Future +
-                // Send` without `Sync`, and holding it bare across this
-                // await would make every turn future that consults a hook
-                // `!Sync` — unusable inside acton-reactive's `Reply::pending`.
+                // Keep the prompt future's public Send + Sync guarantee
+                // even when the approval hook returns a Send-only future.
                 match sync_wrapper::SyncFuture::new(hook.call(invocation)).await {
                     ApprovalDecision::Approve => GateOutcome::Allow {
                         arguments: proposed,

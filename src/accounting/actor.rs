@@ -153,9 +153,8 @@ pub struct CostAccountant {
 impl CostAccountant {
     /// Spawns the accountant and subscribes it to [`UsageReport`].
     ///
-    /// The subscription is registered on the **builder**, before `start()`:
-    /// subscribing afterwards is silently ignored, which would leave an
-    /// accountant that runs happily and tallies nothing.
+    /// Register on the builder so the first usage report is counted.
+    /// The broker does not replay reports sent before registration.
     ///
     /// `budget` is `None` when no caps are configured, which is the only
     /// thing that switches enforcement off — there is no separate flag.
@@ -363,8 +362,7 @@ pub(crate) struct BudgetEventListener {
 impl BudgetEventListener {
     /// Spawns the listener, subscribed to [`BudgetEvent`] **on the builder**.
     ///
-    /// Subscribing after `start()` is silently ignored, which would leave a
-    /// listener that runs happily and never fires.
+    /// The broker only forwards events published after registration.
     pub(crate) async fn spawn(
         runtime: &mut ActorRuntime,
         callback: Arc<dyn Fn(BudgetEvent) + Send + Sync>,

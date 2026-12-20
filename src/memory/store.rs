@@ -14,9 +14,9 @@
 //! let memories = loaded.result?;
 //! ```
 //!
-//! A plain `send` discards the reply. acton-reactive points a handler's reply
-//! envelope back at the *receiving* actor unless the caller used `ask`, so a
-//! reply to a `send` goes nowhere.
+//! A plain `store.send(...)` sets the store itself as the return address.
+//! Use `ask` for a direct result, or send through an envelope created by
+//! the calling actor to receive the reply in its mailbox.
 
 use crate::checkpoint::{CheckpointRecord, CheckpointStatus};
 use crate::memory::context::{ContextStats, ContextWindow, ContextWindowConfig};

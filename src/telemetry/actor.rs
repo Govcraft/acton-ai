@@ -35,8 +35,7 @@ impl TelemetryActor {
     /// Spawns the actor, subscribed **on the builder** to every broadcast it
     /// records.
     ///
-    /// Subscribing after `start()` is silently ignored by acton-reactive,
-    /// which would leave an actor that runs happily and counts nothing.
+    /// Register before the first request because broadcasts are never replayed.
     pub(crate) async fn spawn(runtime: &mut ActorRuntime) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<TelemetryActor>("telemetry".to_string());
 

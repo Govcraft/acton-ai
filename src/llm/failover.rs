@@ -270,8 +270,8 @@ impl FailoverEventListener {
     /// Spawns the listener, subscribed to [`FailoverEvent`] **on the
     /// builder**.
     ///
-    /// Subscribing after `start()` is silently ignored, which would leave a
-    /// listener that runs happily and never fires.
+    /// Register before the first request so even an immediate failover
+    /// reaches the listener.
     pub(crate) async fn spawn(
         runtime: &mut ActorRuntime,
         callback: std::sync::Arc<dyn Fn(FailoverEvent) + Send + Sync>,

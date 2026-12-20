@@ -25,8 +25,8 @@ pub type McpService = RunningService<RoleClient, ClientConfig>;
 
 /// A future that yields a connection attempt's outcome.
 ///
-/// `Sync` is required because acton-reactive's `FutureBox` is
-/// `Send + Sync + 'static`; see [`detached`] for how that is guaranteed.
+/// This API retains its `Send + Sync` contract for callers that share
+/// futures. Acton Reactive 10 also accepts Send-only handler futures.
 pub type ConnectFuture =
     Pin<Box<dyn Future<Output = Result<McpService, McpError>> + Send + Sync + 'static>>;
 
@@ -49,10 +49,9 @@ pub trait McpConnector: fmt::Debug + Send + Sync + 'static {
 
 /// Runs `fut` on its own task and yields its output through a oneshot channel.
 ///
-/// Every future acton-reactive accepts from a handler must be `Sync`, and the
-/// futures rmcp hands back are only guaranteed `Send`. Awaiting a
-/// [`tokio::sync::oneshot::Receiver`] — which *is* `Sync` whenever its payload
-/// is `Send` — bridges the gap without constraining rmcp.
+/// The receiver provides a `Sync` future for Send-only operations. Dropping
+/// the receiver leaves the spawned task running. Prefer awaiting an operation
+/// directly when its lifetime should follow the caller.
 ///
 /// `None` means the task was cancelled or panicked before producing a value.
 pub fn detached<F, T>(fut: F) -> impl Future<Output = Option<T>> + Send + Sync + 'static

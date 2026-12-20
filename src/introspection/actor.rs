@@ -156,9 +156,8 @@ impl IntrospectionActor {
 
     /// Spawns the actor, subscribed **on the builder** to [`TurnLifecycle`].
     ///
-    /// Subscribing after `start()` is silently ignored by acton-reactive,
-    /// which would leave an actor that runs happily and reports every process
-    /// as idle — the most dangerous possible lie for a drain to tell.
+    /// Register before admitting turns. Missing an early start event could
+    /// make the process appear idle during a drain.
     pub(crate) async fn spawn(
         runtime: &mut ActorRuntime,
         gate: AdmissionGate,
