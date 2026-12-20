@@ -1305,19 +1305,13 @@ impl PromptBuilder {
     ///
     /// println!("{} owes {} cents", invoice.vendor, invoice.total_cents);
     /// ```
-    pub async fn extract<T>(mut self) -> Result<T, ActonAIError>
+    pub async fn extract<T>(self) -> Result<T, ActonAIError>
     where
         T: DeserializeOwned + JsonSchema,
     {
-        if self.runtime.is_shutdown() {
-            return Err(ActonAIError::runtime_shutdown());
-        }
-        ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
-        self.structured = Some(StructuredSpec::for_type::<T>());
-
-        let (_, captured) = self.run_prompt_loop().await?;
-        let value = captured
-            .ok_or_else(|| ActonAIError::extraction("the model never called structured_output"))?;
+        let (_, value) = self
+            .extract_with_spec(StructuredSpec::for_type::<T>())
+            .await?;
 
         // The loop already ran `from_value::<T>` on this exact value, so
         // reaching the error arm means something is deeply wrong rather than
@@ -1327,6 +1321,22 @@ impl PromptBuilder {
                 "an answer that passed validation failed to deserialize: {e}"
             ))
         })
+    }
+
+    /// Retain the turn's usage, stop reason and compactions for CLI jobs.
+    pub(crate) async fn extract_with_spec(
+        mut self,
+        spec: StructuredSpec,
+    ) -> Result<(CollectedResponse, serde_json::Value), ActonAIError> {
+        if self.runtime.is_shutdown() {
+            return Err(ActonAIError::runtime_shutdown());
+        }
+        ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
+        self.structured = Some(spec);
+        let (response, captured) = self.run_prompt_loop().await?;
+        let value = captured
+            .ok_or_else(|| ActonAIError::extraction("the model never called structured_output"))?;
+        Ok((response, value))
     }
 
     /// Sends the prompt and collects the complete response.

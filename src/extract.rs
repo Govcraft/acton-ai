@@ -1,4 +1,4 @@
-//! Typed structured output: schema generation and answer validation.
+//! Structured output from Rust types and user-supplied JSON Schemas.
 //!
 //! This module holds the pure, IO-free half of [`PromptBuilder::extract`](crate::prompt::PromptBuilder::extract)
 //! (see [`crate::prompt`]): turning a Rust type into a JSON Schema the model
@@ -62,19 +62,14 @@ pub const MAX_VALIDATION_REPAIRS: usize = 2;
 /// Longest raw-argument dump included in an exhausted-repair error.
 const RAW_ARGUMENTS_DUMP_LIMIT: usize = 500;
 
-/// Type-erased check that a candidate answer deserializes into the caller's
-/// target type.
+/// Check a candidate answer against a Rust type or a compiled JSON Schema.
 type Validator = Arc<dyn Fn(&serde_json::Value) -> Result<(), String> + Send + Sync>;
 
-/// A monomorphic description of "the caller wants a `T` back".
-///
-/// The prompt loop is deliberately non-generic: it holds one of these instead
-/// of a type parameter, so a single `collect`-shaped code path serves both
-/// plain and typed prompts. The type parameter survives only inside
-/// [`Self::validate`], which closes over `T` without naming it.
+/// The tool description and its validation rule travel through the same
+/// prompt loop, regardless of how the schema was supplied.
 #[derive(Clone)]
 pub(crate) struct StructuredSpec {
-    /// JSON Schema of the target type, with subschemas inlined.
+    /// JSON Schema for the answer tool's parameters.
     schema: serde_json::Value,
     /// Checks a candidate answer without the loop knowing the target type.
     validate: Validator,
@@ -89,6 +84,35 @@ impl std::fmt::Debug for StructuredSpec {
 }
 
 impl StructuredSpec {
+    /// Compile once before dispatch. Even if another dependency enables a
+    /// network or file resolver, only resources inside this schema are used.
+    pub(crate) fn for_schema(
+        mut schema: serde_json::Value,
+    ) -> Result<Self, jsonschema::ValidationError<'static>> {
+        let validator = jsonschema::options()
+            .offline()
+            .should_validate_formats(true)
+            .build(&schema)?;
+
+        // The validator needs the dialect, but some tool APIs reject this key.
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("$schema");
+        }
+        Ok(Self {
+            schema,
+            validate: Arc::new(move |value| {
+                validator.validate(value).map_err(|error| {
+                    let path = error.instance_path();
+                    if path.is_empty() {
+                        error.to_string()
+                    } else {
+                        format!("{path}: {error}")
+                    }
+                })
+            }),
+        })
+    }
+
     /// Builds the spec for a target type.
     pub(crate) fn for_type<T>() -> Self
     where
@@ -114,8 +138,7 @@ impl StructuredSpec {
         }
     }
 
-    /// Reports whether `value` deserializes into the target type, returning
-    /// the serde error message when it does not.
+    /// Return a diagnostic the model can use to repair an invalid answer.
     pub(crate) fn validate(&self, value: &serde_json::Value) -> Result<(), String> {
         (self.validate)(value)
     }
@@ -197,27 +220,27 @@ pub(crate) fn ensure_name_is_available<'a>(
 /// Kept next to the validator so the wording the model reacts to lives with
 /// the code that decides to send it.
 #[must_use]
-pub(crate) fn validation_feedback(serde_error: &str) -> String {
+pub(crate) fn validation_feedback(error: &str) -> String {
     format!(
-        "Validation failed: {serde_error}. \
+        "Validation failed: {error}. \
          Call {STRUCTURED_OUTPUT_TOOL} again with corrected arguments."
     )
 }
 
 /// Builds the error returned when the repair budget is exhausted.
 ///
-/// Includes both the last serde error and a truncated dump of the arguments
+/// Includes both the last validation error and a truncated dump of the arguments
 /// the model actually produced, so the caller can see the mismatch without
 /// re-running with logging turned up.
 #[must_use]
 pub(crate) fn repairs_exhausted_error(
-    serde_error: &str,
+    error: &str,
     last_arguments: &serde_json::Value,
 ) -> ActonAIError {
     let rendered =
         serde_json::to_string(last_arguments).unwrap_or_else(|_| "<unrenderable>".to_string());
     ActonAIError::extraction(format!(
-        "validation exhausted after {attempts} attempts: {serde_error}; \
+        "validation exhausted after {attempts} attempts: {error}; \
          last arguments were {dump}",
         attempts = MAX_VALIDATION_REPAIRS + 1,
         dump = truncate(&rendered, RAW_ARGUMENTS_DUMP_LIMIT),

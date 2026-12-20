@@ -6,10 +6,12 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::runtime::CliRuntime;
+use crate::extract::StructuredSpec;
+use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
 use serde::Serialize;
 use std::io::{self, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Options for the run-job command.
 #[derive(Debug, clap::Args)]
@@ -28,6 +30,11 @@ pub struct RunJobArgs {
     /// Maximum tool execution rounds.
     #[arg(long)]
     pub max_rounds: Option<usize>,
+
+    /// Validate the result against a JSON Schema file, overriding the job's
+    /// output_schema. Relative flag paths use the current directory.
+    #[arg(long, value_name = "FILE")]
+    pub schema: Option<PathBuf>,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -40,10 +47,40 @@ fn parse_param(s: &str) -> Result<(String, String), String> {
 
 /// JSON response envelope for `--json` mode.
 #[derive(Serialize)]
-struct JobResponse {
-    job: String,
-    text: String,
+struct JobResponse<'a> {
+    job: &'a str,
+    #[serde(flatten)]
+    answer: Answer<'a>,
     token_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Answer<'a> {
+    Text(&'a str),
+    Value(&'a serde_json::Value),
+}
+
+/// Load only the selected job's schema, before the runtime can start tools
+/// or issue a model request. Tool parameters must be a JSON object.
+fn read_schema(path: &Path) -> Result<StructuredSpec, CliError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        CliError::configuration(format!(
+            "cannot read output schema {}: {err}",
+            path.display()
+        ))
+    })?;
+    let schema: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+        .map_err(|err| {
+            CliError::configuration(format!("invalid output schema {}: {err}", path.display()))
+        })?;
+    StructuredSpec::for_schema(schema.into()).map_err(|err| {
+        CliError::configuration(format!(
+            "invalid output schema {} at #{}: {err}",
+            path.display(),
+            err.instance_path()
+        ))
+    })
 }
 
 /// Apply template substitution to a message template.
@@ -96,7 +133,7 @@ pub async fn execute(
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Step 1: Load config to find the job definition
-    let (loaded_config, _) = CliRuntime::load_config(config_path)?;
+    let (loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
 
     // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
@@ -106,6 +143,14 @@ pub async fn execute(
         .and_then(|jobs| jobs.get(&args.name))
         .ok_or_else(|| CliError::job_not_found(&args.name, available))?
         .clone();
+
+    let schema = args
+        .schema
+        .clone()
+        .or_else(|| job.output_schema.as_ref().map(|path| config_dir.join(path)))
+        .as_deref()
+        .map(read_schema)
+        .transpose()?;
 
     // Step 3: Read stdin as {{input}} if not a TTY
     let stdin_input = if !OutputWriter::stdin_is_tty() {
@@ -161,14 +206,47 @@ pub async fn execute(
         prompt = prompt.max_tool_rounds(max);
     }
 
-    let response = prompt.collect().await?;
+    let result = finish_job(
+        &rt,
+        prompt,
+        schema,
+        args,
+        output,
+        &message,
+        &job.system_prompt,
+    )
+    .await;
+    // A failed extraction still needs to drain the runtime. Keep the
+    // original diagnostic if shutdown also fails.
+    result.and(rt.shutdown().await)
+}
 
-    // Step 8: Output the result
+async fn finish_job(
+    rt: &CliRuntime,
+    prompt: PromptBuilder,
+    schema: Option<StructuredSpec>,
+    args: &RunJobArgs,
+    output: &OutputWriter,
+    message: &str,
+    system_prompt: &str,
+) -> Result<(), CliError> {
+    let (response, value) = match schema {
+        Some(spec) => {
+            let (mut response, value) = prompt.extract_with_spec(spec).await?;
+            // Plain output and session history both use the validated answer.
+            response.text = value.to_string();
+            (response, Some(value))
+        }
+        None => (prompt.collect().await?, None),
+    };
+
     match output.mode() {
         OutputMode::Json => {
             output.write_json(&JobResponse {
-                job: args.name.clone(),
-                text: response.text.clone(),
+                job: &args.name,
+                answer: value
+                    .as_ref()
+                    .map_or(Answer::Text(&response.text), Answer::Value),
                 token_count: response.token_count,
             })?;
         }
@@ -177,7 +255,6 @@ pub async fn execute(
         }
     }
 
-    // Step 9: Persist to session if requested
     if let Some(ref session_name) = args.session {
         let conn = rt.connection().await?;
         let session = crate::memory::persistence::resolve_session(&conn, session_name).await?;
@@ -190,13 +267,13 @@ pub async fn execute(
                 &conn,
                 session_name,
                 &agent_id,
-                Some(&job.system_prompt),
+                Some(system_prompt),
                 None,
             )
             .await?
         };
 
-        let user_msg = crate::messages::Message::user(&message);
+        let user_msg = crate::messages::Message::user(message);
         let assistant_msg = crate::messages::Message::assistant(&response.text);
         crate::memory::persistence::save_message(&conn, &conversation_id, &user_msg).await?;
         // Compaction summaries are stored where they happened, so the
@@ -209,8 +286,6 @@ pub async fn execute(
         crate::memory::persistence::touch_session(&conn, session_name).await?;
     }
 
-    // Step 10: Shutdown
-    rt.shutdown().await?;
     Ok(())
 }
 
@@ -291,6 +366,7 @@ mod tests {
             crate::config::JobConfig {
                 system_prompt: String::new(),
                 message_template: None,
+                output_schema: None,
                 provider: None,
                 tools: None,
                 max_tool_rounds: None,

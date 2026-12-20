@@ -149,6 +149,7 @@ acton-inference-accounting = { version = "0.2.0", path = "crates/acton-inference
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }
 acton-llm = { version = "0.2.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
 tokio = { version = "1.54.2", features = ["signal"] }
+jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 
 [dev-dependencies]
 anyhow = "1.0.100"
