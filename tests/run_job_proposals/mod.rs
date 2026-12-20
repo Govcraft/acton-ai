@@ -178,14 +178,18 @@ async fn unknown_and_parallel_calls_require_correction_without_running_any_sibli
     );
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    for (request, id, reason) in [
-        (&requests[1], "unknown", "calculate"),
-        (&requests[2], "first", "exactly one"),
+    for (request, ids, reason) in [
+        (&requests[1], &["unknown"][..], "calculate"),
+        (&requests[2], &["first", "second"][..], "exactly one"),
     ] {
         let messages = request["messages"].as_array().unwrap();
         let call = &messages[messages.len() - 2];
         assert_eq!(call["tool_calls"].as_array().unwrap().len(), 1);
         let feedback = messages.last().unwrap();
+        // A parallel round has no winning call. Whichever call the stream
+        // yields first, its echoed ID must match the single correction.
+        let id = call["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(ids.contains(&id));
         assert_eq!(feedback["tool_call_id"], id);
         assert!(
             feedback["content"].as_str().unwrap().contains(reason),
