@@ -1,0 +1,4 @@
+interface:
+  display_name: "Acton AI CLI"
+  short_description: "Run Acton AI jobs, configure models, and check results"
+  default_prompt: "Use $acton-ai to turn a prompt into a repeatable CLI job and verify its JSON output."

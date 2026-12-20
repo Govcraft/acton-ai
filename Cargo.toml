@@ -12,6 +12,7 @@ include = [
     "src/**/*",
     "examples/**/*.rs",
     "examples/skills/*.md",
+    "skills/acton-ai/**/*",
     "examples/acton-ai.toml",
     "tests/**/*.rs",
     "tests/ui/*.stderr",
