@@ -7,6 +7,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
 use crate::tools::builtins::BuiltinTools;
+use acton_reactive::prelude::tokio;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
@@ -98,7 +99,7 @@ pub async fn execute(
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Step 1: Load config to find the job definition
-    let loaded_config = CliRuntime::load_config(config_path)?;
+    let (loaded_config, config_dir) = CliRuntime::load_config(config_path)?;
 
     // Step 2: Look up the job by name
     let available = available_job_names(&loaded_config.jobs);
@@ -108,6 +109,21 @@ pub async fn execute(
         .and_then(|jobs| jobs.get(&args.name))
         .ok_or_else(|| CliError::job_not_found(&args.name, available))?
         .clone();
+
+    // Config parsing guarantees exactly one source. Read a file only once,
+    // keeping the prompt sent to the model and saved in a new session identical.
+    let system_prompt = if let Some(file) = &job.system_prompt_file {
+        let path = config_dir.join(file);
+        tokio::fs::read_to_string(&path).await.map_err(|error| {
+            CliError::configuration(format!(
+                "job '{}' failed to read system_prompt_file '{}': {error}",
+                args.name,
+                path.display()
+            ))
+        })?
+    } else {
+        job.system_prompt.unwrap_or_default()
+    };
 
     // Step 3: Read stdin as {{input}} if not a TTY
     let stdin_input = if !OutputWriter::stdin_is_tty() {
@@ -148,7 +164,7 @@ pub async fn execute(
     .await?;
 
     // Step 7: Build and execute the prompt
-    let mut prompt = rt.ai.prompt(&message).system(&job.system_prompt);
+    let mut prompt = rt.ai.prompt(&message).system(&system_prompt);
     if let Some(names) = tools {
         prompt = prompt.only_tools(&names);
     }
@@ -193,7 +209,7 @@ pub async fn execute(
                 &conn,
                 session_name,
                 &agent_id,
-                Some(&job.system_prompt),
+                Some(&system_prompt),
                 None,
             )
             .await?
@@ -292,7 +308,8 @@ mod tests {
         jobs.insert(
             "summarize".to_string(),
             crate::config::JobConfig {
-                system_prompt: String::new(),
+                system_prompt: Some(String::new()),
+                system_prompt_file: None,
                 message_template: None,
                 provider: None,
                 tools: None,

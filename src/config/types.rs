@@ -69,7 +69,7 @@ pub struct ActonAIConfig {
     pub cli: Option<CliFileConfig>,
 
     /// Named job definitions for `acton-ai run-job`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_jobs")]
     pub jobs: Option<HashMap<String, JobConfig>>,
 
     /// Framework-wide defaults applied to every prompt unless overridden.
@@ -1746,6 +1746,9 @@ pub struct CliFileConfig {
 
 /// Job configuration for `acton-ai run-job`.
 ///
+/// Set exactly one of `system_prompt` and `system_prompt_file`. A file is
+/// read only when the job runs, so edits apply to the next invocation.
+///
 /// ```toml
 /// [jobs.summarize]
 /// system_prompt = "You are a summarization expert."
@@ -1756,8 +1759,14 @@ pub struct CliFileConfig {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobConfig {
-    /// System prompt for this job.
-    pub system_prompt: String,
+    /// Literal system prompt for this job, including an explicit empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+
+    /// UTF-8 file containing the literal system prompt. Relative paths start
+    /// in the directory containing the selected configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_file: Option<PathBuf>,
 
     /// Message template with `{{input}}` and `{{key}}` placeholders.
     #[serde(default)]
@@ -1778,6 +1787,23 @@ pub struct JobConfig {
     /// Default: 10
     #[serde(default)]
     pub max_tool_rounds: Option<usize>,
+}
+
+/// Validate the prompt source while the job name is available for diagnostics.
+/// Defer all file I/O until the caller has selected a job.
+fn deserialize_jobs<'de, D>(deserializer: D) -> Result<Option<HashMap<String, JobConfig>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let jobs = Option::<HashMap<String, JobConfig>>::deserialize(deserializer)?;
+    for (name, job) in jobs.iter().flatten() {
+        if job.system_prompt.is_some() == job.system_prompt_file.is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "job '{name}' must set exactly one of system_prompt and system_prompt_file"
+            )));
+        }
+    }
+    Ok(jobs)
 }
 
 #[cfg(test)]
