@@ -1028,6 +1028,9 @@ async fn process_streaming_request(ctx: &DispatchContext, request: &LLMRequest) 
                             LLMStreamEvent::Start { .. } => {
                                 // Stream already started, no action needed
                             }
+                            // Reasoning is available from the direct client.
+                            // Keep it out of answer broadcasts and history.
+                            LLMStreamEvent::Reasoning { .. } => {}
                             LLMStreamEvent::Token { text } => {
                                 if let Some(started) = awaiting_first_token.take() {
                                     crate::telemetry::metrics::record_time_to_first_token(

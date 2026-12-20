@@ -269,6 +269,7 @@ mod tests {
             output_tokens: output,
             cache_read_tokens: read,
             cache_creation_tokens: creation,
+            ..Usage::default()
         }
     }
 
@@ -317,6 +318,16 @@ mod tests {
         assert_eq!(cost.input_microusd, 3_000_000);
         assert_eq!(cost.output_microusd, 15_000_000);
         assert_eq!(cost.total_microusd, 18_000_000);
+    }
+
+    #[test]
+    fn reporting_reasoning_within_output_does_not_charge_for_it_twice() {
+        let pricing = ModelPricing::from_dollars_per_mtok(3.0, 15.0);
+        let reported = Usage {
+            reasoning_tokens: 750,
+            ..usage(100, 1_000, 0, 0)
+        };
+        assert_eq!(pricing.cost_of(&reported).output_microusd, 15_000);
     }
 
     #[test]

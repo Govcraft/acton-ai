@@ -5,10 +5,11 @@ use crate::error::LLMError;
 use crate::messages::{Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
 use async_trait::async_trait;
 use futures::Stream;
+use std::fmt;
 use std::pin::Pin;
 
 /// A streaming event from an LLM provider.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum LLMStreamEvent {
     /// Stream has started with the given response ID
     Start {
@@ -18,6 +19,11 @@ pub enum LLMStreamEvent {
     /// A text token was generated
     Token {
         /// The text content of the token
+        text: String,
+    },
+    /// Provider-supplied reasoning, separate from the answer in [`Self::Token`].
+    Reasoning {
+        /// Append in arrival order. May contain sensitive information.
         text: String,
     },
     /// A tool call was generated
@@ -45,11 +51,44 @@ pub enum LLMStreamEvent {
     },
 }
 
+// Do not expose reasoning through diagnostics. Only consumers explicitly
+// handling the reasoning event should see its text.
+impl fmt::Debug for LLMStreamEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start { id } => f.debug_struct("Start").field("id", id).finish(),
+            Self::Token { text } => f.debug_struct("Token").field("text", text).finish(),
+            Self::Reasoning { .. } => f.debug_struct("Reasoning").finish_non_exhaustive(),
+            Self::ToolCall { tool_call } => f
+                .debug_struct("ToolCall")
+                .field("tool_call", tool_call)
+                .finish(),
+            Self::End { stop_reason, usage } => f
+                .debug_struct("End")
+                .field("stop_reason", stop_reason)
+                .field("usage", usage)
+                .finish(),
+            Self::Error {
+                error_type,
+                message,
+            } => f
+                .debug_struct("Error")
+                .field("error_type", error_type)
+                .field("message", message)
+                .finish(),
+        }
+    }
+}
+
 /// Response from a non-streaming LLM request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LLMClientResponse {
-    /// The generated text content
+    /// The generated answer, separate from [`Self::reasoning`].
     pub content: String,
+    /// Reasoning text the provider chose to share. May be a summary.
+    ///
+    /// `None` when absent, empty or redacted. Treat as sensitive data.
+    pub reasoning: Option<String>,
     /// Tool calls requested by the model
     pub tool_calls: Vec<ToolCall>,
     /// The reason the model stopped generating
@@ -58,6 +97,18 @@ pub struct LLMClientResponse {
     ///
     /// [`Usage::default()`] when the provider reported none.
     pub usage: Usage,
+}
+
+impl fmt::Debug for LLMClientResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LLMClientResponse")
+            .field("content", &self.content)
+            .field("reasoning", &self.reasoning.as_ref().map(|_| "[redacted]"))
+            .field("tool_calls", &self.tool_calls)
+            .field("stop_reason", &self.stop_reason)
+            .field("usage", &self.usage)
+            .finish()
+    }
 }
 
 /// Type alias for boxed stream of LLM events.
@@ -166,6 +217,7 @@ mod tests {
     fn llm_client_response_is_debug() {
         let response = LLMClientResponse {
             content: "Hello".to_string(),
+            reasoning: Some("private reasoning".to_string()),
             tool_calls: vec![],
             stop_reason: StopReason::EndTurn,
             usage: Usage::default(),
@@ -173,12 +225,18 @@ mod tests {
         let debug_str = format!("{:?}", response);
         assert!(debug_str.contains("Hello"));
         assert!(debug_str.contains("EndTurn"));
+        assert!(!debug_str.contains("private reasoning"));
+        let event = LLMStreamEvent::Reasoning {
+            text: "private reasoning".to_string(),
+        };
+        assert!(!format!("{event:?}").contains("private reasoning"));
     }
 
     #[test]
     fn llm_client_response_is_clone() {
         let response = LLMClientResponse {
             content: "Hello".to_string(),
+            reasoning: None,
             tool_calls: vec![],
             stop_reason: StopReason::EndTurn,
             usage: Usage {

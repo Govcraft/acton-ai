@@ -133,6 +133,38 @@ async fn cached_prompt_tokens_are_split_out_of_the_input_count() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+#[tokio::test]
+async fn reasoning_counts_are_preserved_but_the_text_stays_out_of_answers_and_history() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "echo", json!({"value": "hi"}))
+            .with_usage(100, 10)
+            .with_reasoning("private planning", 4),
+        Round::text("done")
+            .with_usage(200, 20)
+            .with_reasoning("private review", 8),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "usage-reasoning").await;
+    let response = ai
+        .prompt("use the tool")
+        .with_tool(echo_tool(), |args| async move { Ok(args) })
+        .collect()
+        .await
+        .expect("both scripted rounds must complete");
+
+    assert_eq!(response.text, "done");
+    assert_eq!(response.usage.reasoning_tokens, 12);
+    assert_eq!(response.usage.total_tokens(), 330);
+    assert!(!server.requests()[1]["messages"]
+        .to_string()
+        .contains("private planning"));
+
+    flush_broadcasts(&ai).await;
+    let usage = ai.usage().await.expect("tracking is on by default");
+    assert_eq!(usage.totals, response.usage);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 // =============================================================================
 // 2. The request actually asks for usage
 // =============================================================================
