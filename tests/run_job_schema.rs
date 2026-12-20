@@ -42,17 +42,95 @@ fn fixture(server: &MockServer) -> TempDir {
 }
 
 async fn run(dir: &TempDir, args: &[&str]) -> Output {
+    run_with_input(dir, args, Stdio::null()).await
+}
+
+async fn run_with_input(dir: &TempDir, args: &[&str], stdin: Stdio) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir.path())
         .args(["--config", "config/acton-ai.toml", "run-job"])
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .kill_on_drop(true)
         .output()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn shipped_skill_rewrites_then_checks_the_revision_with_the_judge_role() {
+    let answer = json!({"score":4,"reason":"The point comes first."});
+    let server = MockServer::start(vec![
+        Round::text("Revised text."),
+        Round::tool_call("bad", STRUCTURED_OUTPUT_TOOL, json!({"score":6})),
+        Round::tool_call("good", STRUCTURED_OUTPUT_TOOL, answer.clone()),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let jobs = include_str!("../skills/acton-ai/assets/jobs.toml")
+        .replace("http://127.0.0.1:8080/v1", server.base_url());
+    let role = include_str!("../skills/acton-ai/assets/judge.md");
+    std::fs::write(config.join("acton-ai.toml"), jobs).unwrap();
+    std::fs::write(config.join("judge.md"), role).unwrap();
+    std::fs::write(
+        config.join("score.json"),
+        include_str!("../skills/acton-ai/assets/score.json"),
+    )
+    .unwrap();
+    let input = |text: &str| {
+        let path = dir.path().join("input.txt");
+        std::fs::write(&path, text).unwrap();
+        Stdio::from(std::fs::File::open(path).unwrap())
+    };
+    let rewrite = run_with_input(
+        &dir,
+        &[
+            "rewrite",
+            "--json",
+            "--param",
+            "audience=editors",
+            "--extra-body",
+            r#"{"lora":[{"id":0,"scale":0.5}]}"#,
+        ],
+        input("Draft text."),
+    )
+    .await;
+    assert!(rewrite.status.success(), "{rewrite:?}");
+    let revision: Value = serde_json::from_slice(&rewrite.stdout).unwrap();
+    assert_eq!(revision["stop_reason"], "end_turn");
+    let judge = run_with_input(
+        &dir,
+        &["judge", "--json"],
+        input(revision["text"].as_str().unwrap()),
+    )
+    .await;
+    assert!(judge.status.success(), "{judge:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&judge.stdout).unwrap()["value"],
+        answer
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["lora"], json!([{"id":0,"scale":0.5}]));
+    assert!(requests[0].get("tools").is_none());
+    let prompt = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("editors") && prompt.contains("Draft text."));
+    for request in &requests[1..] {
+        assert!(request.get("lora").is_none());
+        assert_eq!(request["messages"][0]["content"], role);
+        assert!(request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Revised text."));
+        assert_eq!(
+            request["tool_choice"]["function"]["name"],
+            STRUCTURED_OUTPUT_TOOL
+        );
+    }
 }
 
 #[tokio::test]

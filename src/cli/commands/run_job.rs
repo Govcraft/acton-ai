@@ -38,7 +38,8 @@ pub struct RunJobArgs {
     pub max_rounds: Option<usize>,
 
     /// Validate the result against a JSON Schema file, overriding the job's
-    /// output_schema. Relative flag paths use the current directory.
+    /// output_schema. Relative flag paths use the current directory. Print
+    /// the checked JSON directly or in the value field with --json.
     #[arg(long, value_name = "FILE")]
     pub schema: Option<PathBuf>,
 }

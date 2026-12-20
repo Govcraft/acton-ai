@@ -70,7 +70,7 @@ pub enum Commands {
                             EXAMPLES:\n  \
                               Single-shot:    acton-ai chat -m \"what is rust?\"\n  \
                               From file:      acton-ai chat < question.txt\n  \
-                              From pipe:      git log | acton-ai chat -m \"summarize\"\n  \
+                              From pipe:      git log -5 --oneline | acton-ai chat --system \"Summarize these commits.\"\n  \
                               Interactive:    acton-ai chat\n  \
                               Resume session: acton-ai chat --session work\n\n\
                             JSON OUTPUT:\n  \
