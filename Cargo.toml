@@ -1,6 +1,6 @@
 [package]
 name = "acton-ai"
-version = "0.39.0"
+version = "0.40.0"
 rust-version = "1.89"
 edition = "2021"
 description = "An agentic AI framework where each agent is an actor"
@@ -145,9 +145,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 sync_wrapper = "1.0.2"
 acton-mcp = { version = "0.1.1", path = "crates/acton-mcp", default-features = false }
 acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features = false }
-acton-inference-accounting = { version = "0.2.0", path = "crates/acton-inference-accounting", default-features = false }
+acton-inference-accounting = { version = "0.3.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }
-acton-llm = { version = "0.2.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
+acton-llm = { version = "0.3.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
 tokio = { version = "1.54.2", features = ["signal"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 
