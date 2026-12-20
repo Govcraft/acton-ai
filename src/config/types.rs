@@ -1735,6 +1735,19 @@ pub struct PersistenceFileConfig {
     pub db_path: Option<String>,
 }
 
+impl PersistenceFileConfig {
+    /// Resolve relative paths from the selected TOML directory. SQLite's
+    /// in-memory database uses a special name rather than a path.
+    pub(crate) fn resolve_path(&mut self, config_dir: &std::path::Path) {
+        if let Some(path) = &mut self.db_path {
+            if path != ":memory:" {
+                let expanded = expand_home(std::path::Path::new(path));
+                *path = config_dir.join(expanded).to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
 /// CLI-specific configuration for the `[cli]` section.
 ///
 /// ```toml

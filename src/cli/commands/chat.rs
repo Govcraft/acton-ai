@@ -8,6 +8,7 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
+use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::persistence;
 use crate::messages::Message;
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 /// Options for the chat command.
 #[derive(Debug, clap::Args)]
 pub struct ChatArgs {
-    /// Session name to use (default: "main").
+    /// Session name to use (defaults to cli.default_session or "main").
     #[arg(long, env = "ACTON_SESSION")]
     pub session: Option<String>,
 
@@ -73,10 +74,10 @@ struct ChatResponse {
 }
 
 /// Execute the chat command.
-pub async fn execute(
+pub async fn execute<'a>(
     args: &ChatArgs,
     output: &OutputWriter,
-    config_path: Option<&PathBuf>,
+    config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     // Pre-validate skill paths so a typo surfaces as a friendly CliError
@@ -90,10 +91,23 @@ pub async fn execute(
         }
     }
 
-    let rt = CliRuntime::new(config_path, provider_override, &args.skill_dirs).await?;
+    let source = config_path.into();
+    let (mut config, _) = CliRuntime::load_config(source)?;
+    let defaults = config.cli.take().unwrap_or_default();
+    let rt = CliRuntime::from_config(
+        config,
+        source.explicit,
+        provider_override,
+        &args.skill_dirs,
+        None,
+    )
+    .await?;
 
-    // Determine session name
-    let session_name = args.session.clone().unwrap_or_else(|| "main".to_string());
+    let session_name = args
+        .session
+        .clone()
+        .or(defaults.default_session)
+        .unwrap_or_else(|| "main".to_string());
 
     // Resolve or create session
     let conn = rt.connection().await?;
@@ -101,10 +115,14 @@ pub async fn execute(
 
     let (conversation_id, system_prompt, session_origin) = if let Some(info) = session {
         (info.conversation_id, info.system_prompt, "resumed")
-    } else if args.create || session_name == "main" {
-        // Auto-create for "main" or when --create is specified
+    } else if args.create || args.session.is_none() || session_name == "main" {
+        // The default session is created on first use.
         let agent_id = AgentId::new();
-        let system = args.system.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
+        let system = args
+            .system
+            .as_deref()
+            .or(defaults.default_system_prompt.as_deref())
+            .unwrap_or(DEFAULT_SYSTEM_PROMPT);
         let conv_id =
             persistence::create_session(&conn, &session_name, &agent_id, Some(system), None)
                 .await?;
@@ -120,12 +138,14 @@ pub async fn execute(
     // Load conversation history
     let history = persistence::load_conversation_messages(&conn, &conversation_id).await?;
 
-    // Determine system prompt — CLI flag wins, then whatever was persisted
-    // on the session, then the library-canonical default.
+    // The CLI flag wins, followed by any prompt persisted
+    // on the session, then the configured or library default.
     let (system, system_source) = if let Some(s) = args.system.clone() {
         (s, "cli-flag")
     } else if let Some(s) = system_prompt {
         (s, "session-persisted")
+    } else if let Some(s) = defaults.default_system_prompt {
+        (s, "config-default")
     } else {
         (DEFAULT_SYSTEM_PROMPT.to_string(), "default")
     };

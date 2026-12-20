@@ -7,9 +7,9 @@
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
+use crate::cli::ConfigSource;
 use crate::memory::persistence;
 use serde::Serialize;
-use std::path::PathBuf;
 
 /// Options for the heartbeat command.
 #[derive(Debug, clap::Args)]
@@ -59,10 +59,10 @@ struct HeartbeatReport {
 }
 
 /// Execute the heartbeat command.
-pub async fn execute(
+pub async fn execute<'a>(
     args: &HeartbeatArgs,
     output: &OutputWriter,
-    config_path: Option<&PathBuf>,
+    config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     let rt = CliRuntime::new(config_path, provider_override, &[]).await?;

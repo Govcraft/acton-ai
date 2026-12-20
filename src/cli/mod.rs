@@ -7,17 +7,20 @@ pub mod chat_ui;
 pub mod commands;
 pub mod error;
 pub mod output;
+mod overrides;
 pub mod runtime;
 
 use clap::{Parser, Subcommand};
 use error::exit_code;
 use output::{OutputMode, OutputWriter};
+pub use overrides::{ConfigOverrides, ConfigSource};
 use std::path::PathBuf;
 
 /// Acton-AI: An agentic AI framework built on the actor model.
 #[derive(Parser, Debug)]
 #[command(
     name = "acton-ai",
+    mut_subcommands(overrides::command_args),
     version,
     about = "An agentic AI framework built on the actor model",
     long_about = "Acton-AI provides scriptable AI agents with persistent sessions,\n\
@@ -31,6 +34,10 @@ pub struct Cli {
     /// Path to configuration file (overrides default search paths).
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
+
+    /// Configuration edits that apply only to this invocation.
+    #[command(flatten)]
+    pub overrides: ConfigOverrides,
 
     /// Override the default LLM provider.
     #[arg(long, global = true)]
@@ -146,21 +153,26 @@ pub async fn run(cli: Cli) -> i32 {
     let output = OutputWriter::new(mode).with_quiet(cli.quiet);
 
     let config_path = cli.config.as_ref();
+    let source = ConfigSource::new(config_path, &cli.overrides);
     let provider = cli.provider.as_deref();
 
     let result = match &cli.command {
+        Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_)
+            if !cli.overrides.is_empty() => Err(error::CliError::configuration(
+                "--set and --unset require a runtime, config or session command. Use --file for audit or --socket for runtime controls.",
+            )),
         Commands::Heartbeat(args) => {
-            commands::heartbeat::execute(args, &output, config_path, provider).await
+            commands::heartbeat::execute(args, &output, source, provider).await
         }
         Commands::Audit(args) => commands::audit::execute(args, &output, config_path),
-        Commands::Chat(args) => commands::chat::execute(args, &output, config_path, provider).await,
+        Commands::Chat(args) => commands::chat::execute(args, &output, source, provider).await,
         Commands::RunJob(args) => {
-            commands::run_job::execute(args, &output, config_path, provider).await
+            commands::run_job::execute(args, &output, source, provider).await
         }
         Commands::Session(args) => {
-            commands::session::execute(args, &output, config_path, provider).await
+            commands::session::execute(args, &output, source, provider).await
         }
-        Commands::Config(args) => commands::config::execute(args, &output, config_path, provider),
+        Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Status(args) => {
             commands::introspect::execute_status(args, &output, config_path).await
         }

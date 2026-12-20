@@ -4,7 +4,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::runtime::resolve_db_path;
+use crate::cli::ConfigSource;
 use crate::memory::persistence::{
     self, initialize_schema, list_sessions, load_conversation_messages, open_database,
     resolve_session, SessionInfo,
@@ -13,7 +13,6 @@ use crate::memory::PersistenceConfig;
 use crate::messages::Message;
 use libsql::Connection;
 use serde::Serialize;
-use std::path::PathBuf;
 
 /// Maximum number of recent messages to display in `session show`.
 const SHOW_MESSAGE_LIMIT: usize = 10;
@@ -70,13 +69,14 @@ impl From<&Message> for MessageSummary {
 }
 
 /// Execute the session command.
-pub async fn execute(
+pub async fn execute<'a>(
     args: &SessionArgs,
     output: &OutputWriter,
-    config_path: Option<&PathBuf>,
+    config_path: impl Into<ConfigSource<'a>>,
     _provider_override: Option<&str>,
 ) -> Result<(), CliError> {
-    let conn = open_session_db(config_path).await?;
+    let db_path = config_path.into().session_db()?;
+    let conn = open_session_db(&db_path).await?;
 
     match &args.command {
         SessionCommand::List => execute_list(&conn, output).await,
@@ -86,9 +86,8 @@ pub async fn execute(
 }
 
 /// Open a database connection without bootstrapping the full LLM runtime.
-async fn open_session_db(config_path: Option<&PathBuf>) -> Result<Connection, CliError> {
-    let db_path = resolve_db_path(config_path);
-    let config = PersistenceConfig::new(&db_path);
+async fn open_session_db(db_path: &str) -> Result<Connection, CliError> {
+    let config = PersistenceConfig::new(db_path);
     let db = open_database(&config).await?;
     let conn = db
         .connect()
