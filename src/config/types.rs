@@ -1778,6 +1778,11 @@ pub struct JobConfig {
     #[serde(default)]
     pub provider: Option<String>,
 
+    /// Provider-specific request fields for this job. Top-level keys override
+    /// those in the selected provider's `extra_body` for this job only.
+    #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
+    pub extra_body: ExtraBody,
+
     /// Exact tool names to register for this job. Omit for all configured
     /// tools, use `["*"]` for all built-ins, or `[]` for no tools.
     /// Name MCP tools as `mcp__{server}__{tool}`.

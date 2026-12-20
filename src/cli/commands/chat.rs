@@ -31,6 +31,11 @@ pub struct ChatArgs {
     #[arg(long)]
     pub system: Option<String>,
 
+    /// JSON object of extra model request fields for this chat invocation.
+    /// Each top-level key overrides its provider default.
+    #[arg(long, value_name = "JSON", value_parser = super::parse_extra_body)]
+    pub extra_body: Option<crate::llm::ExtraBody>,
+
     /// Create the session if it doesn't exist.
     #[arg(long)]
     pub create: bool,
@@ -151,6 +156,7 @@ pub async fn execute(
         .ai
         .conversation()
         .system(&system)
+        .extra_body(args.extra_body.clone().unwrap_or_default())
         .restore(history)
         .with_exit_tool()
         .build()
