@@ -210,7 +210,7 @@ reasoning_effort = "high"
 
 The `chat` and `run-job` commands inherit the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels depend on the server and model. Anthropic ignores this setting.
 
-On main after 0.40.0, [override sampling and configuration per call](/docs/running-jobs#change-one-invocation) with options such as `--seed 43`, `--reasoning-effort none` or `--set providers.judge.timeout_secs=90`. Jobs can supply defaults for the same sampling fields.
+In 0.41 and later, [override sampling and configuration per call](/docs/running-jobs#change-one-invocation) with options such as `--seed 43`, `--reasoning-effort none` or `--set providers.judge.timeout_secs=90`. Jobs can supply defaults for the same sampling fields.
 
 ### Available parameters
 

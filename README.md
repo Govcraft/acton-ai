@@ -69,16 +69,17 @@ receives tool calls as data and decides what to do next. A separate consumer
 can use `cargo add acton-inference-accounting` to price the same usage records
 without pulling in the HTTP clients.
 
-## Upgrading to 0.40
+## Upgrading to 0.41
 
-Acton AI 0.40.0 uses `acton-reactive` 10.0.0, `acton-llm` 0.3.0 and
-`acton-inference-accounting` 0.3.0. Update both inference libraries together
-if you share `Usage` values between them. The
-[upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
-covers Rust struct literals, version 2 CLI responses, and [jobs](#jobs)
-that load prompts and validate results from files. Coming from 0.38?
-Read the [0.39 changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39)
-for the actor upgrade, reasoning events and tool policy.
+Acton AI 0.41.0 lets a job return a validated tool proposal and lets you
+change settings for a single invocation. Job and provider tables now reject
+unknown keys. See the [migration notes](https://govcraft.github.io/acton-ai/docs/running-jobs#migrate-from-0-40)
+for provider selection, session defaults and new Rust struct fields.
+
+The runtime uses `acton-reactive` 10.0.0, `acton-llm` 0.3.0 and
+`acton-inference-accounting` 0.3.0. If you are upgrading from an earlier
+version, review the [0.40 CLI and library changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
+and the [0.39 actor upgrade](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39).
 
 ## Installation
 
@@ -428,7 +429,7 @@ Anthropic ignores this option.
 
 ### Override settings for one call
 
-On main after 0.40.0, pass `--seed`, `--temperature`, `--max-tokens` and
+Pass `--seed`, `--temperature`, `--max-tokens` and
 other sampling options directly to `chat` or `run-job`. A flag wins over the
 job's setting, then the provider's. `--provider` also overrides the job.
 For other settings, use `--set` to edit a TOML key for this invocation.
@@ -441,7 +442,7 @@ acton-ai --set 'jobs.write.tools=[]' run-job write --temperature 1 --seed 43 < d
 
 Use `config --json` with the same `--set` and `--unset` options to preview
 the settings. The file stays unchanged. See the
-[job and configuration guide](docs/src/app/docs/running-jobs/page.md)
+[job and configuration guide](https://govcraft.github.io/acton-ai/docs/running-jobs)
 for supported flags, precedence and a retry example.
 
 ### Model-specific request fields
@@ -1077,7 +1078,7 @@ choose between chat and jobs, supply provider fields, and check a response
 before passing it to another step. Its [starter files](skills/acton-ai/assets)
 pair a text rewrite with a schema-checked review.
 
-The repository and 0.40 platform archives include the whole skill. To install it
+The repository and platform archives include the whole skill. To install it
 for Codex, run these commands from the repository or unpacked archive root.
 
 ```bash
@@ -1166,7 +1167,7 @@ and `token_count` (jobs) count streamed events.
 
 ### Let the model propose an action
 
-On main after 0.40.0, `proposal_tools` points to a
+The job's `proposal_tools` field points to a
 [JSON array of native tool definitions](skills/acton-ai/assets/outline-tools.json).
 Acton returns one validated choice and executes no tools. Use the
 `edit-outline` job in the starter files to try it.

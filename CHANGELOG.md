@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.41.0 - 2026-12-20
 
 ### Added
 
@@ -25,7 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cli.default_session` and `cli.default_system_prompt`. Sessions use
   `persistence.db_path` when set, resolving relative paths beside the TOML.
 - Update exhaustive Rust literals for `Cli`, `ChatArgs`, `RunJobArgs` and
-  `JobConfig`. See the [job and configuration guide](docs/src/app/docs/running-jobs/page.md)
+  `JobConfig`. See the [job and configuration guide](https://govcraft.github.io/acton-ai/docs/running-jobs#migrate-from-0-40)
   for examples and migration details.
 
 ## 0.40.0 - 2026-12-20

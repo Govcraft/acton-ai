@@ -4,7 +4,7 @@ title: Running Jobs
 
 Define an endpoint once and give each job its own prompt, model settings and answer format. For an individual attempt, override only what changes. A job starts with a fresh prompt. Add `--session NAME` to record the exchange without replaying the session's history.
 
-The proposal, sampling and configuration flags below arrived on main after 0.40.0. Check `acton-ai run-job --help` for `--tools`, `--seed` and `--set`. Older CLIs can silently ignore unfamiliar job keys. See [the 0.40 guide](/docs/upgrading-to-0-40) for the text and schema modes available in that release.
+The proposal, sampling and configuration flags below require Acton AI 0.41.0 or later. Check `acton-ai run-job --help` for `--tools`, `--seed` and `--set`. Older CLIs can silently ignore unfamiliar job keys. See [the 0.40 guide](/docs/upgrading-to-0-40) for the text and schema modes available in that release.
 
 ## Share one endpoint across jobs
 

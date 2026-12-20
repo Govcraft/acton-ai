@@ -6,7 +6,7 @@ An agentic AI framework where each agent is an actor, built in Rust.
 
 Acton AI combines the [actor model](https://en.wikipedia.org/wiki/Actor_model) with large language models. Connect to Anthropic, OpenAI, Ollama, or another OpenAI-compatible server. Stream responses, run tools in a process sandbox, and keep a conversation across turns.
 
-Already using 0.39? [Upgrade to 0.40](/docs/upgrading-to-0-40) to load prompts from disk, pass model-specific fields, check JSON answers and detect truncated output.
+In Acton AI 0.41, [run a job](/docs/running-jobs) with a different seed on each attempt or ask the model to propose an action for your application to review. See [what changed since 0.40](/docs/running-jobs#migrate-from-0-40) before upgrading existing scripts.
 
 {% quick-links %}
 

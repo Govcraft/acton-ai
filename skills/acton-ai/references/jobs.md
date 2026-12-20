@@ -25,7 +25,7 @@ The example accepts only normal prose completion for the rewrite. A job that int
 
 - Set exactly one of `system_prompt` and `system_prompt_file`. File contents are read as literal UTF-8 each run. Put request variables in `message_template`.
 - `{{input}}` receives nonempty, trimmed stdin. `--param key=value` is repeatable and substitutes `{{key}}` as a string. Omit `message_template` to send stdin directly. Supply every placeholder the template needs. An unresolved placeholder remains literal.
-- Set `provider` for the job's usual model. Starting after 0.40.0, `--provider` overrides that choice. Set `tools = []` for a pure transformation. See [providers and tools](providers.md) for sampling and other overrides.
+- Set `provider` for the job's usual model. In 0.41.0 and later, `--provider` overrides that choice. Set `tools = []` for a pure transformation. See [providers and tools](providers.md) for sampling and other overrides.
 - `output_schema` names a JSON Schema file. It and `system_prompt_file` resolve relative to the loaded TOML. The override `--schema FILE` resolves relative to the caller's working directory, even if the TOML is elsewhere.
 
 Use a self-contained object schema with explicit `required` properties. Set `additionalProperties` to `false` for a closed shape. Validation resolves local references offline. The provider receives the schema in the synthetic `structured_output` tool. Check provider support before using advanced schema keywords.
