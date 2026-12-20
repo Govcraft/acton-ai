@@ -1,19 +1,16 @@
-//! Structured output from Rust types and user-supplied JSON Schemas.
+//! Structured output from Rust types, JSON Schemas and caller-defined tools.
 //!
-//! This module holds the pure, IO-free half of [`PromptBuilder::extract`](crate::prompt::PromptBuilder::extract)
-//! (see [`crate::prompt`]): turning a Rust type into a JSON Schema the model
-//! can be pointed at, and turning the model's answer back into a checked
-//! [`serde_json::Value`].
+//! [`PromptBuilder::extract`](crate::prompt::PromptBuilder::extract) uses
+//! this module to derive a JSON Schema from a Rust type and check the model's
+//! answer before returning it to the caller.
 //!
 //! # How extraction works
 //!
-//! Rather than asking the model to emit JSON as prose and hoping it parses,
-//! acton-ai appends a synthetic tool named [`STRUCTURED_OUTPUT_TOOL`] whose
-//! input schema *is* the schema of your type, then constrains the request
-//! with [`ToolChoice`](crate::messages::ToolChoice) so the model has to call
-//! it. The arguments of that call are the answer. If they don't deserialize
-//! into your type, the loop feeds the serde error back to the model as a tool
-//! result and asks it to try again, up to [`MAX_VALIDATION_REPAIRS`] times.
+//! Acton AI adds a synthetic tool named [`STRUCTURED_OUTPUT_TOOL`] with
+//! the requested schema. [`ToolChoice`] controls when the model must call
+//! it. The arguments of that call are the answer. If validation fails, the
+//! loop returns the error as a tool result and asks the model to try again,
+//! up to [`MAX_VALIDATION_REPAIRS`] times.
 //!
 //! In a proposal job the caller supplies the answer tools. Each tool has a
 //! separate argument schema. Their calls are data for the caller and have no
