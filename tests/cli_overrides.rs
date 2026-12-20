@@ -226,6 +226,44 @@ async fn overrides_reach_model_and_job_but_never_the_next_call_or_file() {
 }
 
 #[tokio::test]
+async fn every_config_section_accepts_the_same_values_from_file_and_flags() {
+    // Use dotted assignments as both valid TOML and command arguments.
+    // Inspection must not launch providers, MCP processes or local services.
+    let settings = r#"default_provider="local"
+providers.local.type="openai-compatible"
+providers.local.model="test"
+providers.local.rate_limit={ requests_per_minute = 10, tokens_per_minute = 5000 }
+jobs.write.system_prompt="Write."
+jobs.write.seed=43
+cli.default_session="editor"
+defaults.max_tool_rounds=4
+persistence.db_path="review.db"
+skills.paths=["skills"]
+context.reserved_for_response=800
+sandbox.limits.max_memory_mb=256
+budget.providers.local=1.5
+telemetry.service_name="writer"
+introspection.enabled=true
+audit.durability="strict"
+checkpoint.policy="resume_on_request"
+tool_policy.per_turn_caps.read_file=2
+mcp_servers.docs.command="unused"
+mcp_servers.docs.enabled_tools=["search"]"#;
+    let dir = fixture(settings);
+    let path = dir.path().join("settings/model.toml");
+    let from_file = result(&invoke(dir.path(), &["config"]).await);
+    std::fs::write(&path, "").unwrap();
+    let mut args = vec!["config"];
+    for assignment in settings.lines() {
+        args.extend(["--set", assignment]);
+    }
+    let from_flags = result(&invoke(dir.path(), &args).await);
+    assert_eq!(from_flags, from_file);
+    assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+    assert!(!path.with_file_name("review.db").exists());
+}
+
+#[tokio::test]
 async fn config_checks_types_and_redacts_secrets_after_applying_settings() {
     let dir = fixture(
         r#"
