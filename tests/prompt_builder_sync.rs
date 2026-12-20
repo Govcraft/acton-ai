@@ -1,12 +1,8 @@
 //! Compile-time contract: a turn can live inside `Reply::pending`.
 //!
-//! acton-reactive's handler futures are `Pin<Box<dyn Future + Send + Sync>>`
-//! (its `FutureBox`), so an embedder that drives a turn from inside one of
-//! its own actor handlers needs `PromptBuilder` — and the future `collect()`
-//! / `extract()` returns — to be `Send + Sync`. Before this contract existed,
-//! every such embedder had to `tokio::task::spawn` the turn and shuttle the
-//! result back, giving up structured cancellation and supervision for a
-//! trait bound.
+//! Acton Reactive 10 accepts Send-only handler futures. The stronger
+//! `Send + Sync` guarantee on prompts still matters to embedders that
+//! store their turn futures in shared state.
 //!
 //! `assert_send_sync` makes the contract a compile error rather than a
 //! runtime discovery: if a future field or a callback slot regresses to

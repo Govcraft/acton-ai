@@ -396,67 +396,53 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state
             let token_target = msg.token_target;
             let self_handle = self_handle.clone();
             let stream_session = stream_session.clone();
-            // Cloned in the shared (Sync) shape; converted to per-prompt
-            // specs only inside the spawned task, because `ToolSpec` is not
-            // `Sync` and the `Reply::pending` future must be.
-            let turn_tools: Vec<SharedToolSpec> = tools.clone();
+            let turn_tools = tools.clone();
 
-            // The LLM call runs in a spawned task because PromptBuilder
-            // contains non-Sync callbacks (FnMut). The spawned task only
-            // requires Send. JoinHandle is Send+Sync, satisfying the
-            // FutureBox = Pin<Box<dyn Future + Send + Sync>> requirement.
+            // Await the turn inline so the actor owns its lifetime and
+            // subsequent history mutations stay in mailbox order.
             Reply::pending(async move {
-                let llm_result = tokio::spawn(async move {
-                    // Build prompt with full history
-                    let mut builder = runtime
-                        .continue_with(history)
-                        .conversation_id(conversation_id);
+                // Build prompt with full history
+                let mut builder = runtime
+                    .continue_with(history)
+                    .conversation_id(conversation_id);
 
-                    if let Some(ref system) = system_prompt {
-                        builder = builder.system(system);
-                    }
+                if let Some(ref system) = system_prompt {
+                    builder = builder.system(system);
+                }
 
-                    // Per-conversation tools ride on every turn, in the same
-                    // spec list as the injected built-ins/MCP tools — which
-                    // is what keeps them behind the same policy gate and on
-                    // the same audit trail.
-                    builder = builder
-                        .with_tool_specs(turn_tools.iter().map(SharedToolSpec::to_tool_spec));
+                // Per-conversation tools ride on every turn, in the same
+                // spec list as the injected built-ins/MCP tools — which
+                // is what keeps them behind the same policy gate and on
+                // the same audit trail.
+                builder =
+                    builder.with_tool_specs(turn_tools.iter().map(SharedToolSpec::to_tool_spec));
 
-                    // Inject exit tool if enabled
-                    if exit_tool_enabled_val {
-                        let exit_flag = exit_requested.clone();
-                        builder = builder.with_tool_callback(
-                            exit_tool_definition(),
-                            move |_args| {
-                                let flag = exit_flag.clone();
-                                async move {
-                                    flag.store(true, Ordering::SeqCst);
-                                    Ok(serde_json::json!({"status": "goodbye"}))
-                                }
-                            },
-                            |_result| {},
-                        );
-                    }
+                // Inject exit tool if enabled
+                if exit_tool_enabled_val {
+                    let exit_flag = exit_requested.clone();
+                    builder = builder.with_tool_callback(
+                        exit_tool_definition(),
+                        move |_args| {
+                            let flag = exit_flag.clone();
+                            async move {
+                                flag.store(true, Ordering::SeqCst);
+                                Ok(serde_json::json!({"status": "goodbye"}))
+                            }
+                        },
+                        |_result| {},
+                    );
+                }
 
-                    // Add token target if provided
-                    if let Some(target) = token_target {
-                        builder = builder.token_target(target);
-                    }
+                // Add token target if provided
+                if let Some(target) = token_target {
+                    builder = builder.token_target(target);
+                }
 
-                    // Reuse the Conversation's long-lived stream collector
-                    // so every turn shares one broker subscription — avoids
-                    // stacking `Recipient channel is closed` spam as turns
-                    // accumulate.
-                    builder.collect_with_session(&stream_session).await
-                })
-                .await;
-
-                // Unwrap the JoinHandle result
-                let result = match llm_result {
-                    Ok(r) => r,
-                    Err(join_err) => Err(ActonAIError::prompt_failed(join_err.to_string())),
-                };
+                // Reuse the Conversation's long-lived stream collector
+                // so every turn shares one broker subscription — avoids
+                // stacking `Recipient channel is closed` spam as turns
+                // accumulate.
+                let result = builder.collect_with_session(&stream_session).await;
 
                 // On success, send assistant message back to actor
                 // (queued BEFORE result is sent to caller → FIFO guarantees ordering)
