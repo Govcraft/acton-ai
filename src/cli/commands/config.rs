@@ -519,6 +519,9 @@ fn write_provider_plain(
     if let Some(seqs) = &p.stop_sequences {
         sampling.push(format!("stop={seqs:?}"));
     }
+    if let Some(effort) = p.reasoning_effort {
+        sampling.push(format!("reasoning_effort={effort}"));
+    }
     if !sampling.is_empty() {
         output.write_line(&format!("      sampling:    {}", sampling.join(", ")))?;
     }

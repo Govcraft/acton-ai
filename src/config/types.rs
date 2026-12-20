@@ -5,7 +5,8 @@
 
 use crate::error::ActonAIError;
 use crate::llm::{
-    CircuitBreakerConfig, ProviderConfig, ProviderType, RateLimitConfig, SamplingParams,
+    CircuitBreakerConfig, ProviderConfig, ProviderType, RateLimitConfig, ReasoningEffort,
+    SamplingParams,
 };
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 use serde::{Deserialize, Serialize};
@@ -945,6 +946,11 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
 
+    /// OpenAI-compatible reasoning budget. Omit for the model's default or
+    /// set to `"none"` to request no reasoning on supporting models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+
     /// Native context window size for this model, in tokens.
     ///
     /// Overrides the global `[context] max_tokens` when set. Use to reflect
@@ -1069,6 +1075,7 @@ impl NamedProviderConfig {
             presence_penalty: None,
             seed: None,
             stop_sequences: None,
+            reasoning_effort: None,
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1097,6 +1104,7 @@ impl NamedProviderConfig {
             presence_penalty: None,
             seed: None,
             stop_sequences: None,
+            reasoning_effort: None,
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1128,6 +1136,7 @@ impl NamedProviderConfig {
             presence_penalty: None,
             seed: None,
             stop_sequences: None,
+            reasoning_effort: None,
             context_window_tokens: None,
             pricing: None,
             circuit_breaker: None,
@@ -1220,6 +1229,13 @@ impl NamedProviderConfig {
     #[must_use]
     pub fn with_stop_sequences(mut self, sequences: Vec<String>) -> Self {
         self.stop_sequences = Some(sequences);
+        self
+    }
+
+    /// Sets the provider's default reasoning effort for compatible models.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
         self
     }
 
@@ -1341,29 +1357,17 @@ impl NamedProviderConfig {
             config = config.with_fallback_model(model);
         }
 
-        // Build sampling params from individual fields
-        let mut sampling = SamplingParams::default();
-        if let Some(temp) = self.temperature {
-            sampling.temperature = Some(temp);
-        }
-        if let Some(k) = self.top_k {
-            sampling.top_k = Some(k);
-        }
-        if let Some(p) = self.top_p {
-            sampling.top_p = Some(p);
-        }
-        if let Some(fp) = self.frequency_penalty {
-            sampling.frequency_penalty = Some(fp);
-        }
-        if let Some(pp) = self.presence_penalty {
-            sampling.presence_penalty = Some(pp);
-        }
-        if let Some(s) = self.seed {
-            sampling.seed = Some(s);
-        }
-        if let Some(ref seqs) = self.stop_sequences {
-            sampling.stop_sequences = Some(seqs.clone());
-        }
+        let sampling = SamplingParams {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            stop_sequences: self.stop_sequences.clone(),
+            reasoning_effort: self.reasoning_effort,
+            ..SamplingParams::default()
+        };
         if !sampling.is_empty() {
             config = config.with_sampling(sampling);
         }
@@ -2237,6 +2241,48 @@ max_executions_before_recycle = 500
     }
 
     #[test]
+    fn provider_reasoning_effort_accepts_each_wire_value() {
+        for (value, effort) in [
+            ("none", ReasoningEffort::None),
+            ("minimal", ReasoningEffort::Minimal),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+        ] {
+            let config: NamedProviderConfig = toml::from_str(&format!(
+                r#"
+                type = "ollama"
+                model = "thinking-model"
+                reasoning_effort = "{value}"
+                "#
+            ))
+            .unwrap();
+            let provider = config.to_provider_config();
+            assert_eq!(provider.sampling.reasoning_effort, Some(effort));
+            assert_eq!(effort.to_string(), value);
+            assert_eq!(
+                serde_json::to_value(config).unwrap()["reasoning_effort"],
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn provider_reasoning_effort_rejects_unsupported_values() {
+        let error = crate::config::from_str(
+            r#"
+            [providers.judge]
+            type = "openai-compatible"
+            model = "thinking-model"
+            reasoning_effort = "huge"
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.is_configuration());
+        assert!(error.to_string().contains("reasoning_effort"));
+    }
+
+    #[test]
     fn named_provider_config_sampling_fields_default_to_none() {
         let config = NamedProviderConfig::anthropic("claude-sonnet-4-20250514");
         assert!(config.temperature.is_none());
@@ -2246,6 +2292,11 @@ max_executions_before_recycle = 500
         assert!(config.presence_penalty.is_none());
         assert!(config.seed.is_none());
         assert!(config.stop_sequences.is_none());
+        assert!(config.reasoning_effort.is_none());
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
     }
 
     #[test]
@@ -2257,6 +2308,18 @@ max_executions_before_recycle = 500
         let provider = config.to_provider_config();
         assert_eq!(provider.sampling.temperature, Some(0.7));
         assert_eq!(provider.sampling.top_p, Some(0.9));
+    }
+
+    #[test]
+    fn provider_reasoning_effort_builder_round_trips_with_other_sampling_fields() {
+        let config = NamedProviderConfig::openai("thinking-model")
+            .with_reasoning_effort(ReasoningEffort::Low)
+            .with_temperature(1.0);
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: NamedProviderConfig = toml::from_str(&encoded).unwrap();
+        let sampling = decoded.to_provider_config().sampling;
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(sampling.reasoning_effort, Some(ReasoningEffort::Low));
     }
 
     #[test]

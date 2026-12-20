@@ -198,7 +198,15 @@ api_key_env = "OPENAI_API_KEY"
 temperature = 0.8
 frequency_penalty = 0.5
 presence_penalty = 0.3
+
+[providers.judge]
+type = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+model = "thinking-model"
+reasoning_effort = "high"
 ```
+
+The `chat` and `run-job` commands use the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels depend on the server and model. Anthropic ignores this setting.
 
 ### Available parameters
 
@@ -211,6 +219,7 @@ presence_penalty = 0.3
 | `presence_penalty` | `f64` | OpenAI | Penalize tokens that have appeared at all in the text so far |
 | `seed` | `u64` | OpenAI | Seed for deterministic sampling (best-effort) |
 | `stop_sequences` | `Vec<String>` | All providers | Custom sequences that cause the model to stop generating |
+| `reasoning_effort` | `ReasoningEffort` | OpenAI and compatible endpoints, including Ollama | `"none"`, `"minimal"`, `"low"`, `"medium"`, or `"high"` |
 
 {% callout type="note" title="Provider-specific parameters" %}
 Parameters not supported by a provider are silently ignored. For example, setting `top_k` on an OpenAI provider has no effect. This lets you share a `SamplingParams` across providers without errors.
