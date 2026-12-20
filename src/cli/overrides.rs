@@ -205,10 +205,11 @@ impl ConfigOverrides {
     }
 
     fn session_only(&self) -> bool {
-        self.set.iter().all(|item| {
-            item.split_once('=')
-                .is_some_and(|(key, _)| key == "persistence.db_path")
-        }) && self.unset.iter().all(|key| key == "persistence.db_path")
+        let is_db = |key: &str| key_parts(key).is_ok_and(|p| p == ["persistence", "db_path"]);
+        self.set
+            .iter()
+            .all(|item| split_assignment(item).is_some_and(|(key, _)| is_db(key)))
+            && self.unset.iter().all(|key| is_db(key))
     }
 
     fn apply(&self, mut table: Table) -> Result<ActonAIConfig, CliError> {
@@ -217,7 +218,7 @@ impl ConfigOverrides {
         }
         let mut changed = Vec::with_capacity(self.set.len());
         for assignment in &self.set {
-            let (key, raw) = assignment.split_once('=').ok_or_else(|| {
+            let (key, raw) = split_assignment(assignment).ok_or_else(|| {
                 CliError::configuration("--set requires a dotted PATH=VALUE assignment")
             })?;
             let value = parse_value(key, raw)?;
@@ -225,6 +226,25 @@ impl ConfigOverrides {
         }
         decode(table, &changed)
     }
+}
+
+/// Find the first equals sign outside a quoted TOML key. Leave the value
+/// untouched, including further equals signs in plain strings and tables.
+fn split_assignment(input: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut chars = input.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match (quote, ch) {
+            (None, '=') => return Some((&input[..index], &input[index + 1..])),
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some('"'), '\\') => {
+                chars.next();
+            }
+            (Some(delimiter), _) if ch == delimiter => quote = None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_value(key: &str, raw: &str) -> Result<Value, CliError> {
@@ -336,6 +356,7 @@ fn decode(table: Table, changed: &[Vec<String>]) -> Result<ActonAIConfig, CliErr
             || message.starts_with("invalid configuration for 'extra_body'")
             || message.starts_with("missing field")
             || message.starts_with("unknown field")
+            || message == "expected a finite number"
         {
             message.to_owned()
         } else if let Some((_, expected)) = message.rsplit_once(", expected ") {

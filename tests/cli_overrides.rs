@@ -91,6 +91,8 @@ async fn no_file_is_required_to_configure_a_named_provider_with_a_quoted_key() {
             "config",
             "--set",
             "providers.'local.dev'.model='001'",
+            "--set",
+            r#"providers.'local.dev'.extra_body."adapter=\"v1\""=a=b"#,
         ])
         .output()
         .await
@@ -98,8 +100,41 @@ async fn no_file_is_required_to_configure_a_named_provider_with_a_quoted_key() {
     let report = result(&output);
     assert!(report["config_path"].is_null());
     assert_eq!(report["config"]["providers"]["local.dev"]["model"], "001");
+    assert_eq!(
+        report["config"]["providers"]["local.dev"]["extra_body"]["adapter=\"v1\""],
+        "a=b"
+    );
     assert_eq!(report["default_provider"]["effective"], "local.dev");
     assert!(!dir.path().join("acton-ai.toml").exists());
+}
+
+#[tokio::test]
+async fn nonfinite_sampling_cannot_become_a_null_request_field() {
+    for (path, raw) in [
+        ("jobs.write.temperature", "nan"),
+        ("providers.local.top_p", "inf"),
+        ("jobs.write.frequency_penalty", "+inf"),
+        ("providers.local.presence_penalty", "-inf"),
+    ] {
+        let assignment = format!("{path}={raw}");
+        let config = "providers.local.type='ollama'\nproviders.local.model='test'\njobs.write.system_prompt='Write.'\n";
+        let file = fixture(&format!("{config}{assignment}"));
+        let clean = fixture(config);
+        for output in [
+            invoke(file.path(), &["config"]).await,
+            invoke(clean.path(), &["config", "--set", &assignment]).await,
+        ] {
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            assert!(
+                diagnostic.contains(path) && diagnostic.contains("finite"),
+                "{diagnostic}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

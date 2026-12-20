@@ -861,6 +861,16 @@ impl ActonAIConfig {
 
 pub use acton_mcp::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 
+// TOML accepts NaN and infinity. A JSON request would silently turn either
+// into null, losing the requested setting.
+fn finite_sample<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(de)?;
+    if value.is_some_and(|v| !v.is_finite()) {
+        return Err(serde::de::Error::custom("expected a finite number"));
+    }
+    Ok(value)
+}
+
 /// Configuration for a single named provider.
 ///
 /// Anthropic, OpenAI, Ollama and OpenAI-compatible endpoints share this
@@ -924,7 +934,11 @@ pub struct NamedProviderConfig {
     pub rate_limit: Option<RateLimitFileConfig>,
 
     /// Controls randomness in generation (0.0 to 1.0 for Anthropic, 0.0 to 2.0 for OpenAI).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
 
     /// Limits sampling to the top K tokens on Anthropic, Ollama, and OpenAI-compatible providers.
@@ -932,15 +946,27 @@ pub struct NamedProviderConfig {
     pub top_k: Option<u32>,
 
     /// Nucleus sampling threshold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub top_p: Option<f64>,
 
     /// Penalizes tokens based on frequency (OpenAI only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency_penalty: Option<f64>,
 
     /// Penalizes tokens based on presence (OpenAI only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub presence_penalty: Option<f64>,
 
     /// Seed for deterministic generation (OpenAI only).
@@ -1818,7 +1844,11 @@ pub struct JobConfig {
     pub max_tokens: Option<u32>,
 
     /// Sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
 
     /// Limit sampling to the K most likely tokens on supporting endpoints.
@@ -1826,15 +1856,27 @@ pub struct JobConfig {
     pub top_k: Option<u32>,
 
     /// Nucleus sampling threshold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub top_p: Option<f64>,
 
     /// Frequency penalty on compatible endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency_penalty: Option<f64>,
 
     /// Presence penalty on compatible endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "finite_sample",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub presence_penalty: Option<f64>,
 
     /// Sampling seed for reproducible attempts on supporting endpoints.
