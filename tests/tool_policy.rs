@@ -105,15 +105,11 @@ async fn a_denied_call_never_runs_and_the_turn_carries_on() {
         "the loop must send a second round carrying the denial"
     );
 
-    // The gate is enforcement, not negotiation: the model is never told a
-    // tool is restricted, so the denied tool must still be advertised exactly
-    // as it was before any policy existed.
-    let first = server.requests().remove(0);
-    let offered = tool_named(&first, "bash").expect("a denied tool is still offered to the model");
-    assert!(
-        !contains_ref(&offered["function"]["parameters"]),
-        "tool schemas must be self-contained on the wire: {offered}"
-    );
+    // The provider can still invent a call to an unadvertised tool. The
+    // policy must enforce the denial even when no tools were offered.
+    for request in server.requests() {
+        assert!(request.get("tools").is_none(), "{request}");
+    }
 
     let second = server.requests().remove(1);
     let results = tool_results(&second);
@@ -173,6 +169,9 @@ async fn a_per_turn_cap_admits_exactly_its_limit_and_then_refuses() {
         "a cap of 1 must admit exactly one call"
     );
     assert_eq!(response.text, "stopped");
+    for request in server.requests() {
+        assert!(tool_named(&request, "echo").is_some(), "{request}");
+    }
 
     let third = server.requests().remove(2);
     let results = tool_results(&third);
@@ -228,6 +227,7 @@ async fn an_allowlist_refuses_an_mcp_tool_from_a_server_it_does_not_name() {
         0,
         "a tool outside the allowlist must never run"
     );
+    assert!(server.requests()[0].get("tools").is_none());
 
     let second = server.requests().remove(1);
     let results = tool_results(&second);
@@ -273,6 +273,12 @@ async fn an_allowlist_admits_the_server_it_does_name() {
         ran.load(Ordering::SeqCst),
         1,
         "a prefix pattern must admit its own server's tools"
+    );
+    let first = server.requests().remove(0);
+    let offered = tool_named(&first, "mcp__docs__search").expect("the allowlist matches");
+    assert!(
+        !contains_ref(&offered["function"]["parameters"]),
+        "tool schemas must be self-contained on the wire: {offered}"
     );
 
     ai.shutdown().await.expect("clean shutdown");
@@ -355,6 +361,7 @@ async fn a_hook_denial_reaches_the_model_with_its_own_reason() {
         .await
         .expect("the turn must complete");
 
+    assert!(tool_named(&server.requests()[0], "echo").is_some());
     let second = server.requests().remove(1);
     let results = tool_results(&second);
     assert!(
@@ -401,6 +408,7 @@ async fn without_a_policy_every_tool_still_runs() {
         "an unconfigured runtime must gate nothing"
     );
     assert_eq!(response.text, "listed");
+    assert!(tool_named(&server.requests()[0], "bash").is_some());
 
     let second = server.requests().remove(1);
     let results = tool_results(&second);
@@ -426,7 +434,7 @@ async fn a_toml_policy_is_in_force_at_launch() {
     .await;
 
     let toml = format!(
-        "{}\n[tool_policy]\ndeny = [\"bash\"]\n",
+        "{}\n[tool_policy]\nallow = [\"read_*\", \"edit_file\", \"bash\"]\ndeny = [\"ba*\"]\n",
         mock_llm::provider_toml("mock", &server, "mock-model")
     );
     let config = acton_ai::config::from_str(&toml).expect("the config must parse");
@@ -434,6 +442,7 @@ async fn a_toml_policy_is_in_force_at_launch() {
         .app_name("policy-toml")
         .apply_config(config)
         .expect("the config must apply")
+        .with_builtin_tools(&["read_file", "edit_file", "glob"])
         .launch()
         .await
         .expect("launching the runtime must succeed");
@@ -458,6 +467,14 @@ async fn a_toml_policy_is_in_force_at_launch() {
         0,
         "a `[tool_policy]` section must bite without any builder call"
     );
+    for request in server.requests() {
+        let tools = request["tools"].as_array().expect("two tools are admitted");
+        assert_eq!(tools.len(), 2, "{request}");
+        assert!(tool_named(&request, "read_file").is_some());
+        assert!(tool_named(&request, "edit_file").is_some());
+        assert!(tool_named(&request, "glob").is_none());
+        assert!(tool_named(&request, "bash").is_none());
+    }
 
     ai.shutdown().await.expect("clean shutdown");
 }

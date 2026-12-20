@@ -222,23 +222,12 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Applies the rule-based half of the gate.
-///
-/// Precedence is denylist, then allowlist, then per-turn cap. The denylist
-/// wins over the allowlist because when a tool is named by both, refusing is
-/// the reading that cannot cause harm.
-///
-/// The cap compares against `used + 1`, so `limit = 3` admits exactly three
-/// calls per turn.
-///
-/// Returns `Ok(())` when the rules admit the call, or the reason and the rule
-/// that refused it.
-pub(crate) fn evaluate_rules(
+/// The static rules shared by tool advertisement and execution.
+/// A deny pattern wins even when an allow pattern also matches.
+pub(super) fn evaluate_name(
     allow: Option<&[String]>,
     deny: &[String],
-    caps: &BTreeMap<String, u32>,
     tool_name: &str,
-    counts: &TurnCounts,
 ) -> Result<(), (DenialReason, Decider)> {
     if deny.iter().any(|pattern| name_matches(pattern, tool_name)) {
         return Err((
@@ -259,6 +248,19 @@ pub(crate) fn evaluate_rules(
             ));
         }
     }
+
+    Ok(())
+}
+
+/// Applies the static rules, then checks the per-turn cap at call time.
+pub(crate) fn evaluate_rules(
+    allow: Option<&[String]>,
+    deny: &[String],
+    caps: &BTreeMap<String, u32>,
+    tool_name: &str,
+    counts: &TurnCounts,
+) -> Result<(), (DenialReason, Decider)> {
+    evaluate_name(allow, deny, tool_name)?;
 
     // The cap is keyed by pattern too, so `mcp__fs__* = 5` caps a server as a
     // whole. The tightest matching cap wins, which keeps a specific entry

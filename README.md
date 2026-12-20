@@ -625,6 +625,11 @@ be misread. Precedence is denylist, then allowlist, then cap; the denylist
 wins over the allowlist because when a tool is named by both, refusing is the
 reading that cannot cause harm.
 
+The model receives definitions only for tools the allowlist and denylist
+admit. The runtime still checks every call, even if the model asks for a
+hidden tool. Tools with per-turn caps or an approval hook stay visible
+because those checks run at call time.
+
 The hook is consulted only for calls the rules already admitted, and it can
 approve, refuse with a reason, or rewrite the arguments
 (`ApprovalDecision::approve_with(..)`). It is `async`, so "ask a human" is a
