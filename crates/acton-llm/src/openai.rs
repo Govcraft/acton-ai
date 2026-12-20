@@ -189,8 +189,8 @@ struct ChatCompletionChunk {
     /// Compatible providers do not all send an id on every chunk.
     #[serde(default)]
     id: String,
-    /// Empty on the final usage chunk when `stream_options.include_usage` is
-    /// set — the parser must tolerate that rather than index `choices[0]`.
+    /// Usually empty on the final usage chunk. Some providers repeat
+    /// the finished choice there.
     #[serde(default)]
     choices: Vec<ChatCompletionChunkChoice>,
     #[serde(default)]
@@ -690,10 +690,11 @@ impl LLMClient for OpenAIClient {
             /// `finish_reason`, so emitting `End` on sight of the finish
             /// reason would publish a round whose usage had not arrived yet.
             pending_end: Option<StopReason>,
-            /// Set by the `data: [DONE]` sentinel, which is the last thing on
-            /// the wire and therefore the cue to release `pending_end`
-            /// without waiting for the socket to close.
-            saw_done: bool,
+            /// Each network batch can repeat the same response ID.
+            started: bool,
+            /// Both [DONE] and EOF seal the stream. Drain pending events
+            /// without polling the completed line stream again.
+            finished: bool,
         }
 
         let event_stream = futures::stream::unfold(
@@ -703,7 +704,8 @@ impl LLMClient for OpenAIClient {
                 pending_events: VecDeque::new(),
                 usage: Usage::default(),
                 pending_end: None,
-                saw_done: false,
+                started: false,
+                finished: false,
             },
             |mut state| async move {
                 loop {
@@ -711,11 +713,15 @@ impl LLMClient for OpenAIClient {
                     if let Some(event) = state.pending_events.pop_front() {
                         return Some((event, state));
                     }
+                    if state.finished {
+                        return None;
+                    }
 
                     // Get next chunk from stream. A stream that ends
                     // without a `[DONE]` sentinel still has to close its
                     // round, so flush any held terminal event first.
                     let Some(result) = state.stream.next().await else {
+                        state.finished = true;
                         let stop_reason = state.pending_end.take()?;
                         let usage = state.usage;
                         return Some((Ok(LLMStreamEvent::End { stop_reason, usage }), state));
@@ -727,25 +733,32 @@ impl LLMClient for OpenAIClient {
 
                             for line in &lines {
                                 if line.trim() == "data: [DONE]" {
-                                    state.saw_done = true;
+                                    state.finished = true;
+                                    break;
                                 }
                                 if let Some(chunk_result) = OpenAIClient::parse_sse_line(line) {
                                     match chunk_result {
                                         Ok(chunk) => {
                                             // Capture first ID for Start event
-                                            if first_id.is_none() && !chunk.id.is_empty() {
-                                                first_id = Some(chunk.id.clone());
+                                            if !state.started && !chunk.id.is_empty() {
+                                                state.started = true;
+                                                first_id = Some(chunk.id);
                                             }
 
-                                            // The final `include_usage` chunk
-                                            // carries usage and an EMPTY
-                                            // `choices` array; the loop below
-                                            // simply runs zero times for it.
+                                            // Usage can arrive after the choice has finished.
                                             if let Some(usage) = chunk.usage {
                                                 state.usage = usage.to_usage();
                                             }
 
                                             for choice in chunk.choices {
+                                                // We request one choice. Its first finish seals
+                                                // both the calls and their stop reason. A repeat
+                                                // on the usage chunk must not replay a call or
+                                                // turn ToolUse back into EndTurn.
+                                                if state.pending_end.is_some() {
+                                                    break;
+                                                }
+
                                                 // Handle content delta
                                                 if let Some(content) = choice.delta.content {
                                                     if !content.is_empty() {
@@ -782,9 +795,10 @@ impl LLMClient for OpenAIClient {
                                                 if let Some(ref reason) = choice.finish_reason {
                                                     // Emit any accumulated tool calls
                                                     let mut emitted_tool_calls = false;
-                                                    for acc in state.tool_accumulators.values() {
+                                                    for (_, acc) in state.tool_accumulators.drain()
+                                                    {
                                                         if let (Some(id), Some(name)) =
-                                                            (&acc.id, &acc.name)
+                                                            (acc.id, acc.name)
                                                         {
                                                             // A stream cut mid-JSON leaves a
                                                             // fragment. Defaulting it to `{}`
@@ -793,7 +807,7 @@ impl LLMClient for OpenAIClient {
                                                             // round fails instead.
                                                             let arguments =
                                                                 match parse_tool_arguments(
-                                                                    name,
+                                                                    &name,
                                                                     &acc.arguments,
                                                                 ) {
                                                                     Ok(arguments) => arguments,
@@ -808,8 +822,8 @@ impl LLMClient for OpenAIClient {
                                                             state.pending_events.push_back(Ok(
                                                                 LLMStreamEvent::ToolCall {
                                                                     tool_call: ToolCall {
-                                                                        id: id.clone(),
-                                                                        name: name.clone(),
+                                                                        id,
+                                                                        name,
                                                                         arguments,
                                                                     },
                                                                 },
@@ -852,7 +866,7 @@ impl LLMClient for OpenAIClient {
 
                             // `[DONE]` is the last thing the server sends, so
                             // whatever usage was going to arrive has arrived.
-                            if state.saw_done {
+                            if state.finished {
                                 if let Some(stop_reason) = state.pending_end.take() {
                                     let usage = state.usage;
                                     state

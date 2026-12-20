@@ -86,6 +86,7 @@ pub struct Round {
     text: Option<String>,
     tool_calls: Vec<ScriptedToolCall>,
     usage: Option<ScriptedUsage>,
+    usage_finish_reason: Option<&'static str>,
     failure: Option<ScriptedFailure>,
     /// An in-band `data: {"error": …}` event that kills the stream after
     /// any scripted text, standing in for a provider whose 200 response
@@ -164,6 +165,13 @@ impl Round {
             completion_tokens,
             cached_tokens: 0,
         });
+        self
+    }
+
+    /// Some compatible servers repeat the finish choice on the usage chunk.
+    #[must_use]
+    pub fn with_usage_finish_reason(mut self, reason: &'static str) -> Self {
+        self.usage_finish_reason = Some(reason);
         self
     }
 
@@ -255,13 +263,15 @@ impl Round {
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
         }));
 
-        // The `stream_options` usage chunk: usage populated, `choices` EMPTY,
-        // and sent *after* the finish chunk. A client that closes the round on
-        // the finish chunk never sees it.
+        // Usage arrives after the finish chunk, usually with no choices.
         if let Some(usage) = self.usage {
+            let choices = match self.usage_finish_reason {
+                Some(reason) => json!([{"index": 0, "delta": {}, "finish_reason": reason}]),
+                None => json!([]),
+            };
             push(json!({
                 "id": "chatcmpl-mock",
-                "choices": [],
+                "choices": choices,
                 "usage": {
                     "prompt_tokens": usage.prompt_tokens,
                     "completion_tokens": usage.completion_tokens,
@@ -495,6 +505,11 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     // `Round::with_usage` is the same path with no cache split.
     let plain = Round::text("hi").with_usage(7, 8).to_sse();
     assert!(plain.contains(r#""prompt_tokens":7"#), "{plain}");
+    let repeated = Round::text("hi")
+        .with_usage(7, 8)
+        .with_usage_finish_reason("stop")
+        .to_sse();
+    assert_eq!(repeated.matches(r#""finish_reason":"stop""#).count(), 2);
     assert!(
         plain.ends_with("data: [DONE]\n\n"),
         "the stream must terminate"

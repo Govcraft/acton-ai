@@ -118,6 +118,56 @@ async fn usage_is_summed_across_every_round_of_the_tool_loop() {
 }
 
 #[tokio::test]
+async fn repeated_finish_preserves_usage_and_executes_each_tool_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // OpenRouter can repeat "tool_calls". A trailing "stop" must not
+    // downgrade the original ToolUse either.
+    for reason in ["tool_calls", "stop"] {
+        let server = MockServer::start(vec![
+            Round::tool_call("first", "echo", json!({"value": "one"}))
+                .with_tool_call("second", "echo", json!({"value": "two"}))
+                .with_usage(90, 12)
+                .with_usage_finish_reason(reason),
+            Round::text("done").with_usage(100, 4),
+        ])
+        .await;
+        let ai = runtime_pointed_at(&server, "usage-repeat-finish").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let response = ai
+            .prompt("echo both values")
+            .with_tool(echo_tool(), move |args| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(args) }
+            })
+            .collect()
+            .await
+            .expect("both rounds complete");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(response.text, "done");
+        assert_eq!(response.usage.input_tokens, 190);
+        assert_eq!(response.usage.output_tokens, 16);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let history = requests[1]["messages"].as_array().unwrap();
+        let assistant = history.iter().find(|m| m["role"] == "assistant").unwrap();
+        let advertised = assistant["tool_calls"].as_array().unwrap();
+        assert_eq!(advertised.len(), 2);
+        for id in ["first", "second"] {
+            assert_eq!(advertised.iter().filter(|m| m["id"] == id).count(), 1);
+            assert_eq!(
+                history.iter().filter(|m| m["tool_call_id"] == id).count(),
+                1
+            );
+        }
+        ai.shutdown().await.expect("clean shutdown");
+    }
+}
+
+#[tokio::test]
 async fn cached_prompt_tokens_are_split_out_of_the_input_count() {
     // OpenAI reports `prompt_tokens` inclusive of `cached_tokens`; the client
     // subtracts so `input_tokens` means "uncached input" on every provider.
