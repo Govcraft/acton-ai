@@ -57,14 +57,15 @@ impl CliRuntime {
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
     ) -> Result<Self, CliError> {
-        let config = Self::load_config(config_path)?;
+        let (config, _) = Self::load_config(config_path)?;
         Self::from_config(config, config_path, provider_override, skill_paths, None).await
     }
 
-    /// Resolve the file once so job selection and launch use the same settings.
+    /// Return the config and its directory so job files resolve relative to
+    /// the same source, including when the config was discovered automatically.
     pub(super) fn load_config(
         config_path: Option<&PathBuf>,
-    ) -> Result<config::ActonAIConfig, CliError> {
+    ) -> Result<(config::ActonAIConfig, PathBuf), CliError> {
         let resolved = config_path.cloned().or_else(|| {
             config::search_paths()
                 .into_iter()
@@ -72,7 +73,7 @@ impl CliRuntime {
         });
         let Some(path) = resolved else {
             tracing::info!("no config file found; using defaults");
-            return Ok(config::ActonAIConfig::default());
+            return Ok((config::ActonAIConfig::default(), PathBuf::new()));
         };
         let config = config::from_path(&path).map_err(|e| {
             CliError::configuration(format!(
@@ -81,7 +82,8 @@ impl CliRuntime {
             ))
         })?;
         tracing::info!(path = %path.display(), "loaded config");
-        Ok(config)
+        let config_dir = path.parent().map(PathBuf::from).unwrap_or_default();
+        Ok((config, config_dir))
     }
 
     /// Launch with an optional list of the exact tool names a job requested.
