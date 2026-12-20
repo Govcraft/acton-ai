@@ -1788,6 +1788,12 @@ pub struct JobConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<PathBuf>,
 
+    /// JSON file containing alternative tools for the answer. A proposal job
+    /// returns one validated call and never executes tools. Relative paths
+    /// start in the directory containing the loaded configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_tools: Option<PathBuf>,
+
     /// Provider name override for this job.
     #[serde(default)]
     pub provider: Option<String>,
@@ -1818,6 +1824,11 @@ where
 {
     let jobs = Option::<HashMap<String, JobConfig>>::deserialize(deserializer)?;
     for (name, job) in jobs.iter().flatten() {
+        if job.proposal_tools.is_some() && job.output_schema.is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "job '{name}' cannot combine proposal_tools and output_schema"
+            )));
+        }
         if job.system_prompt.is_some() == job.system_prompt_file.is_some() {
             return Err(serde::de::Error::custom(format!(
                 "job '{name}' must set exactly one of system_prompt and system_prompt_file"

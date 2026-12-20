@@ -47,14 +47,14 @@ use crate::checkpoint::{
 };
 use crate::error::ActonAIError;
 use crate::extract::{
-    ensure_name_is_available, repairs_exhausted_error, validation_feedback, StructuredSpec,
-    MAX_VALIDATION_REPAIRS, STRUCTURED_OUTPUT_TOOL,
+    ensure_name_is_available, repairs_exhausted_error, AnswerSpec, Capture, StructuredSpec,
+    MAX_VALIDATION_REPAIRS,
 };
 use crate::facade::ActonAI;
 use crate::llm::{CheckHealth, ExtraBody, FailoverEvent, ProviderHealth, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition,
-    TurnLifecycle, TurnOutcome, Usage,
+    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, TurnLifecycle,
+    TurnOutcome, Usage,
 };
 use crate::stream::{CollectedResponse, ExecutedToolCall, StreamContext};
 use crate::tools::ToolError;
@@ -454,9 +454,8 @@ pub struct PromptBuilder {
     provider_name: Option<String>,
     /// Optional sampling parameters for this prompt
     sampling: Option<SamplingParams>,
-    /// Set by [`PromptBuilder::extract`]: the schema the model must fill in
-    /// and the type-erased check that its answer really parses.
-    structured: Option<StructuredSpec>,
+    /// The answer tool or proposal list and the checks for its arguments.
+    structured: Option<AnswerSpec>,
     /// The conversation this turn belongs to, when it belongs to one.
     ///
     /// Carried for the audit trail: a one-shot `prompt()` has no conversation
@@ -1321,7 +1320,7 @@ impl PromptBuilder {
         T: DeserializeOwned + JsonSchema,
     {
         let (_, value) = self
-            .extract_with_spec(StructuredSpec::for_type::<T>())
+            .extract_with_spec(AnswerSpec::Value(StructuredSpec::for_type::<T>()))
             .await?;
 
         // The loop already ran `from_value::<T>` on this exact value, so
@@ -1337,16 +1336,22 @@ impl PromptBuilder {
     /// Retain the turn's usage, stop reason and compactions for CLI jobs.
     pub(crate) async fn extract_with_spec(
         mut self,
-        spec: StructuredSpec,
+        spec: AnswerSpec,
     ) -> Result<(CollectedResponse, serde_json::Value), ActonAIError> {
         if self.runtime.is_shutdown() {
             return Err(ActonAIError::runtime_shutdown());
         }
-        ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
+        if spec.is_proposal() {
+            // Drop every executor, including injected tools and any tool
+            // whose name happens to coincide with a proposal.
+            self.tools.clear();
+        } else {
+            ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
+        }
         self.structured = Some(spec);
         let (response, captured) = self.run_prompt_loop().await?;
         let value = captured
-            .ok_or_else(|| ActonAIError::extraction("the model never called structured_output"))?;
+            .ok_or_else(|| ActonAIError::extraction("the model never recorded its answer"))?;
         Ok((response, value))
     }
 
@@ -1389,9 +1394,8 @@ impl PromptBuilder {
     /// [`Self::extract`].
     ///
     /// Returns the collected response plus, when the builder is in
-    /// extraction mode, the arguments of the `structured_output` call that
-    /// passed validation. The loop is deliberately non-generic: extraction
-    /// state travels as a [`StructuredSpec`], never as a type parameter.
+    /// extraction mode, the validated answer or proposed operation.
+    /// [`AnswerSpec`] keeps the loop independent of the target Rust type.
     async fn run_prompt_loop(
         self,
     ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
@@ -1652,7 +1656,7 @@ impl PromptBuilder {
             .collect();
         let has_caller_tools = !tool_definitions.is_empty();
         if let Some(ref spec) = structured {
-            tool_definitions.push(spec.tool_definition());
+            tool_definitions.extend(spec.definitions());
         }
         let has_tools = !tool_definitions.is_empty();
 
@@ -1689,9 +1693,7 @@ impl PromptBuilder {
             .iter()
             .map(|definition| definition.name.clone())
             .collect();
-        let checkpoint_schema = structured
-            .as_ref()
-            .map(|spec| spec.tool_definition().input_schema.to_string());
+        let checkpoint_schema = structured.as_ref().map(AnswerSpec::checkpoint_schema);
         let checkpoint_inputs = TurnInputs {
             system_prompt: system_prompt.as_deref(),
             user_content: &fingerprint_content,
@@ -1986,13 +1988,9 @@ impl PromptBuilder {
             // Constrain the choice only while extracting. Plain `collect()`
             // keeps sending no `tool_choice` at all, so nothing changes for
             // callers who never ask for a typed answer.
-            let tool_choice = structured.as_ref().map(|_| {
-                if force_structured {
-                    ToolChoice::Tool(STRUCTURED_OUTPUT_TOOL.to_string())
-                } else {
-                    ToolChoice::Auto
-                }
-            });
+            let tool_choice = structured
+                .as_ref()
+                .map(|spec| spec.tool_choice(force_structured));
 
             // Walk the chain until one provider serves this round. Without a
             // chain the walk is one candidate long and every failure returns
@@ -2273,38 +2271,31 @@ impl PromptBuilder {
             // providers are not consistent about reporting `ToolUse` when the
             // only call they emit is the terminal one.
             if let Some(ref spec) = structured {
-                if let Some(call) = tool_calls
-                    .iter()
-                    .find(|call| call.name == STRUCTURED_OUTPUT_TOOL)
-                {
-                    match spec.validate(&call.arguments) {
-                        Ok(()) => {
-                            if tool_calls.len() > 1 {
-                                tracing::debug!(
-                                    skipped = tool_calls.len() - 1,
-                                    "structured_output captured; sibling tool calls in the \
-                                     same round were not executed"
-                                );
-                            }
-                            captured = Some(call.arguments.clone());
-                            final_stop_reason = stop_reason;
-                            break;
+                match spec.capture(&tool_calls)? {
+                    Capture::Continue => {}
+                    Capture::Complete(answer) => {
+                        if tool_calls.len() > 1 {
+                            tracing::debug!(
+                                skipped = tool_calls.len() - 1,
+                                "structured_output captured, skipping sibling tools"
+                            );
                         }
-                        Err(message) => {
-                            repairs += 1;
-                            if repairs > MAX_VALIDATION_REPAIRS {
-                                return Err(repairs_exhausted_error(&message, &call.arguments));
-                            }
+                        captured = Some(answer);
+                        final_stop_reason = stop_reason;
+                        break;
+                    }
+                    Capture::Repair { call, error } => {
+                        repairs += 1;
+                        if repairs > MAX_VALIDATION_REPAIRS {
+                            return Err(repairs_exhausted_error(&error, &call.arguments));
+                        }
 
-                            // Echo back only the offending call, not its
-                            // siblings: every tool call in an assistant
-                            // message needs a matching tool result, and the
-                            // siblings deliberately never ran.
-                            messages.push(Message::assistant_with_tools(text, vec![call.clone()]));
-                            messages.push(Message::tool(&call.id, validation_feedback(&message)));
-                            force_structured = true;
-                            continue;
-                        }
+                        // Echo one call with one matching tool result. Sibling
+                        // calls did not run and cannot receive a result.
+                        messages.push(Message::assistant_with_tools(text, vec![call.clone()]));
+                        messages.push(Message::tool(&call.id, spec.feedback(&error)));
+                        force_structured = true;
+                        continue;
                     }
                 }
             }

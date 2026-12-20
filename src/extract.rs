@@ -15,6 +15,10 @@
 //! into your type, the loop feeds the serde error back to the model as a tool
 //! result and asks it to try again, up to [`MAX_VALIDATION_REPAIRS`] times.
 //!
+//! In a proposal job the caller supplies the answer tools. Each tool has a
+//! separate argument schema. Their calls are data for the caller and have no
+//! executor in the prompt loop.
+//!
 //! # schemars API notes
 //!
 //! Pinned against **schemars 1.2.2** (verified in
@@ -35,10 +39,12 @@
 //! reference for, since inlining them would not terminate.
 
 use crate::error::ActonAIError;
-use crate::messages::ToolDefinition;
+use crate::messages::{ToolCall, ToolChoice, ToolDefinition};
 use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Name of the synthetic tool the model calls to record its final answer.
@@ -69,8 +75,7 @@ type Validator = Arc<dyn Fn(&serde_json::Value) -> Result<(), String> + Send + S
 /// prompt loop, regardless of how the schema was supplied.
 #[derive(Clone)]
 pub(crate) struct StructuredSpec {
-    /// JSON Schema for the answer tool's parameters.
-    schema: serde_json::Value,
+    definition: ToolDefinition,
     /// Checks a candidate answer without the loop knowing the target type.
     validate: Validator,
 }
@@ -78,28 +83,41 @@ pub(crate) struct StructuredSpec {
 impl std::fmt::Debug for StructuredSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StructuredSpec")
-            .field("schema", &self.schema)
+            .field("definition", &self.definition)
             .finish_non_exhaustive()
     }
 }
 
 impl StructuredSpec {
+    fn answer_tool(schema: Value) -> ToolDefinition {
+        ToolDefinition {
+            idempotent: false,
+            name: STRUCTURED_OUTPUT_TOOL.to_owned(),
+            description: STRUCTURED_OUTPUT_DESCRIPTION.to_owned(),
+            input_schema: schema,
+        }
+    }
+
+    pub(crate) fn for_schema(schema: Value) -> Result<Self, jsonschema::ValidationError<'static>> {
+        Self::for_tool(Self::answer_tool(schema))
+    }
+
     /// Compile once before dispatch. Even if another dependency enables a
     /// network or file resolver, only resources inside this schema are used.
-    pub(crate) fn for_schema(
-        mut schema: serde_json::Value,
+    fn for_tool(
+        mut definition: ToolDefinition,
     ) -> Result<Self, jsonschema::ValidationError<'static>> {
         let validator = jsonschema::options()
             .offline()
             .should_validate_formats(true)
-            .build(&schema)?;
+            .build(&definition.input_schema)?;
 
         // The validator needs the dialect, but some tool APIs reject this key.
-        if let Some(object) = schema.as_object_mut() {
+        if let Some(object) = definition.input_schema.as_object_mut() {
             object.remove("$schema");
         }
         Ok(Self {
-            schema,
+            definition,
             validate: Arc::new(move |value| {
                 validator.validate(value).map_err(|error| {
                     let path = error.instance_path();
@@ -119,7 +137,7 @@ impl StructuredSpec {
         T: DeserializeOwned + JsonSchema,
     {
         Self {
-            schema: inlined_schema_for::<T>(),
+            definition: Self::answer_tool(inlined_schema_for::<T>()),
             // `T` is not `Clone`, so the parsed value is simply dropped; all
             // this closure reports is whether parsing would succeed.
             validate: Arc::new(|value: &serde_json::Value| {
@@ -128,19 +146,171 @@ impl StructuredSpec {
         }
     }
 
-    /// The synthetic tool definition to append to the request.
-    pub(crate) fn tool_definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            idempotent: false,
-            name: STRUCTURED_OUTPUT_TOOL.to_string(),
-            description: STRUCTURED_OUTPUT_DESCRIPTION.to_string(),
-            input_schema: self.schema.clone(),
-        }
+    fn tool_definition(&self) -> ToolDefinition {
+        self.definition.clone()
     }
 
     /// Return a diagnostic the model can use to repair an invalid answer.
     pub(crate) fn validate(&self, value: &serde_json::Value) -> Result<(), String> {
         (self.validate)(value)
+    }
+}
+
+/// The answer contract for a turn. Only a single structured value can be
+/// combined with executable tools. A proposal always ends the turn itself.
+#[derive(Clone, Debug)]
+pub(crate) enum AnswerSpec {
+    Value(StructuredSpec),
+    Proposals(Vec<StructuredSpec>),
+}
+
+/// Only ordinary structured extraction can yield to an executable tool.
+pub(crate) enum Capture<'a> {
+    Continue,
+    Complete(Value),
+    Repair { call: &'a ToolCall, error: String },
+}
+
+impl AnswerSpec {
+    /// Preserve the order of the caller's tools on the wire. Check every
+    /// schema here so an invalid option cannot fail midway through a job.
+    pub(crate) fn proposals(tools: Vec<ToolDefinition>) -> Result<Self, ActonAIError> {
+        let invalid = |reason: String| ActonAIError::configuration("proposal_tools", reason);
+        if tools.is_empty() {
+            return Err(invalid("the proposal tool list cannot be empty".into()));
+        }
+        let mut seen = HashSet::new();
+        let mut specs = Vec::with_capacity(tools.len());
+        for (index, tool) in tools.into_iter().enumerate() {
+            let name = tool.name.clone();
+            if name.trim().is_empty() || name.trim() != name {
+                return Err(invalid(format!(
+                    "invalid name for proposal tool at index {index}"
+                )));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(invalid(format!("duplicate proposal tool '{name}'")));
+            }
+            // Tool arguments are objects. Allow schemas without a root type
+            // (for example a local $ref), but reject an incompatible type.
+            if !tool.input_schema.is_object()
+                || tool.input_schema.get("type").is_some_and(|ty| match ty {
+                    Value::Array(types) => !types.iter().any(|t| t == "object"),
+                    other => other != "object",
+                })
+            {
+                return Err(invalid(format!(
+                    "'{name}' needs an input_schema that accepts an object"
+                )));
+            }
+            let spec = StructuredSpec::for_tool(tool).map_err(|err| {
+                invalid(format!(
+                    "invalid input_schema for '{name}' at #{}: {err}",
+                    err.instance_path()
+                ))
+            })?;
+            specs.push(spec);
+        }
+        Ok(Self::Proposals(specs))
+    }
+
+    pub(crate) fn is_proposal(&self) -> bool {
+        matches!(self, Self::Proposals(_))
+    }
+
+    fn tools(&self) -> &[StructuredSpec] {
+        match self {
+            Self::Value(tool) => std::slice::from_ref(tool),
+            Self::Proposals(tools) => tools,
+        }
+    }
+
+    pub(crate) fn definitions(&self) -> impl Iterator<Item = ToolDefinition> + '_ {
+        self.tools().iter().map(StructuredSpec::tool_definition)
+    }
+
+    pub(crate) fn checkpoint_schema(&self) -> String {
+        match self {
+            // Preserve the fingerprint of existing structured checkpoints.
+            Self::Value(spec) => spec.definition.input_schema.to_string(),
+            Self::Proposals(_) => json!(self.definitions().collect::<Vec<_>>()).to_string(),
+        }
+    }
+
+    pub(crate) fn tool_choice(&self, force: bool) -> ToolChoice {
+        match self {
+            Self::Proposals(_) => ToolChoice::Any,
+            Self::Value(_) if force => ToolChoice::Tool(STRUCTURED_OUTPUT_TOOL.to_owned()),
+            Self::Value(_) => ToolChoice::Auto,
+        }
+    }
+
+    /// Inspect a complete round before dispatching any tool. In proposal
+    /// mode even a fabricated name is a validation error, never a command.
+    pub(crate) fn capture<'a>(&self, calls: &'a [ToolCall]) -> Result<Capture<'a>, ActonAIError> {
+        let (spec, call) = match self {
+            Self::Value(spec) => {
+                let Some(call) = calls
+                    .iter()
+                    .find(|call| call.name == STRUCTURED_OUTPUT_TOOL)
+                else {
+                    return Ok(Capture::Continue);
+                };
+                (spec, call)
+            }
+            Self::Proposals(tools) => {
+                let Some(call) = calls.first() else {
+                    return Err(ActonAIError::extraction(
+                        "expected one proposal tool call, received none",
+                    ));
+                };
+                if calls.len() != 1 {
+                    return Ok(Capture::Repair {
+                        call,
+                        error: format!(
+                            "expected exactly one proposal tool call, received {}",
+                            calls.len()
+                        ),
+                    });
+                }
+                let Some(spec) = tools.iter().find(|spec| spec.definition.name == call.name) else {
+                    return Ok(Capture::Repair {
+                        call,
+                        error: format!("unknown proposal tool '{}'", call.name),
+                    });
+                };
+                if !call.arguments.is_object() {
+                    return Ok(Capture::Repair {
+                        call,
+                        error: format!("'{}' requires an object of arguments", call.name),
+                    });
+                }
+                (spec, call)
+            }
+        };
+        Ok(match spec.validate(&call.arguments) {
+            Ok(()) if self.is_proposal() => Capture::Complete(json!({
+                "name": call.name, "arguments": call.arguments,
+            })),
+            Ok(()) => Capture::Complete(call.arguments.clone()),
+            Err(error) => Capture::Repair {
+                call,
+                error: if self.is_proposal() {
+                    format!("{}: {error}", call.name)
+                } else {
+                    error
+                },
+            },
+        })
+    }
+
+    pub(crate) fn feedback(&self, error: &str) -> String {
+        match self {
+            Self::Value(_) => validation_feedback(error),
+            Self::Proposals(_) => format!(
+                "Validation failed: {error}. Call exactly one of the offered proposal tools with corrected arguments."
+            ),
+        }
     }
 }
 
