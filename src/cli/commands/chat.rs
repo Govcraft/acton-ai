@@ -5,6 +5,7 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
+use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
@@ -30,6 +31,10 @@ pub struct ChatArgs {
     /// System prompt override.
     #[arg(long)]
     pub system: Option<String>,
+
+    /// Sampling settings for every turn of this chat invocation.
+    #[command(flatten)]
+    pub sampling: SamplingArgs,
 
     /// JSON object of extra model request fields for this chat invocation.
     /// Each top-level key overrides its provider default.
@@ -90,7 +95,16 @@ pub async fn execute(
         }
     }
 
-    let rt = CliRuntime::new(config_path, provider_override, &args.skill_dirs).await?;
+    let (mut config, _) = CliRuntime::load_config(config_path)?;
+    apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
+    let rt = CliRuntime::from_config(
+        config,
+        config_path,
+        provider_override,
+        &args.skill_dirs,
+        None,
+    )
+    .await?;
 
     // Determine session name
     let session_name = args.session.clone().unwrap_or_else(|| "main".to_string());
@@ -151,7 +165,7 @@ pub async fn execute(
         .ai
         .conversation()
         .system(&system)
-        .extra_body(args.extra_body.clone().unwrap_or_default())
+        .sampling(args.sampling.params(args.extra_body.as_ref()))
         .restore(history)
         .with_exit_tool()
         .build()

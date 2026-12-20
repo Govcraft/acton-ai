@@ -19,6 +19,8 @@ use std::time::Duration;
 /// This structure maps directly to the TOML configuration file format:
 ///
 /// ```toml
+/// default_provider = "ollama"
+///
 /// [providers.claude]
 /// type = "anthropic"
 /// model = "claude-sonnet-4-20250514"
@@ -28,8 +30,6 @@ use std::time::Duration;
 /// type = "ollama"
 /// model = "qwen2.5:7b"
 /// base_url = "http://localhost:11434/v1"
-///
-/// default_provider = "ollama"
 ///
 /// [sandbox]
 /// hardening = "besteffort"    # "off" | "besteffort" | "enforce"
@@ -866,6 +866,7 @@ pub use acton_mcp::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 /// Anthropic, OpenAI, Ollama and OpenAI-compatible endpoints share this
 /// format. The selected type determines sampling support and rate defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamedProviderConfig {
     /// Choose `anthropic`, `openai`, `ollama` or `openai-compatible`.
     #[serde(rename = "type")]
@@ -1769,6 +1770,7 @@ pub struct CliFileConfig {
 /// max_tool_rounds = 10
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobConfig {
     /// Literal system prompt for this job, including an explicit empty string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1798,6 +1800,42 @@ pub struct JobConfig {
     #[serde(default)]
     pub provider: Option<String>,
 
+    /// Maximum tokens to generate per model call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// Sampling temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+
+    /// Limit sampling to the K most likely tokens on supporting endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+
+    /// Nucleus sampling threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+
+    /// Frequency penalty on compatible endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+
+    /// Presence penalty on compatible endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+
+    /// Sampling seed for reproducible attempts on supporting endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+
+    /// Replace the provider's stop sequences. An empty array clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+
+    /// Reasoning budget. Use `"none"` to request no reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+
     /// Provider-specific request fields for this job. Top-level keys override
     /// those in the selected provider's `extra_body` for this job only.
     #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
@@ -1814,6 +1852,24 @@ pub struct JobConfig {
     /// Default: 10
     #[serde(default)]
     pub max_tool_rounds: Option<usize>,
+}
+
+impl JobConfig {
+    /// Request settings for this job, before any CLI or provider defaults.
+    pub(crate) fn sampling(&self) -> SamplingParams {
+        SamplingParams {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            stop_sequences: self.stop_sequences.clone(),
+            reasoning_effort: self.reasoning_effort,
+            extra_body: self.extra_body.clone(),
+            ..SamplingParams::default()
+        }
+    }
 }
 
 /// Validate the prompt source while the job name is available for diagnostics.
