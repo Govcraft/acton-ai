@@ -4,7 +4,8 @@ use super::{RoundResult, StreamCallbacks};
 use crate::conversation::StreamToken;
 use crate::error::ActonAIError;
 use crate::messages::{
-    LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall, ToolCall,
+    CancelRequest, LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
+    ToolCall,
 };
 use crate::stream::StreamContext;
 use crate::types::{CorrelationId, TurnId};
@@ -107,9 +108,11 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
 }
 
 /// Dropping a prompt must release its accumulated state even if the
-/// provider never emits another token or a terminal event.
+/// provider never emits another token or a terminal event, and must stop the
+/// provider generating an answer nobody will read.
 struct PendingRound<'a> {
     collector: &'a ActorHandle,
+    provider: &'a ActorHandle,
     id: Option<CorrelationId>,
 }
 
@@ -118,6 +121,7 @@ impl<'a> PendingRound<'a> {
     // can overtake it in the collector's FIFO inbox.
     async fn register(
         collector: &'a ActorHandle,
+        provider: &'a ActorHandle,
         id: &CorrelationId,
         forward_tokens: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RoundEvent>), ActonAIError> {
@@ -134,6 +138,7 @@ impl<'a> PendingRound<'a> {
         Ok((
             Self {
                 collector,
+                provider,
                 id: Some(id.clone()),
             },
             receiver,
@@ -146,7 +151,14 @@ impl Drop for PendingRound<'_> {
         if let Some(id) = self.id.take() {
             // Drop can run on a thread outside Tokio. Acton's synchronous
             // reply schedules delivery to the envelope's return address.
-            let _ = self.collector.create_envelope(None).reply(CancelRound(id));
+            let _ = self
+                .collector
+                .create_envelope(None)
+                .reply(CancelRound(id.clone()));
+            let _ = self
+                .provider
+                .create_envelope(None)
+                .reply(CancelRequest { correlation_id: id });
         }
     }
 }
@@ -164,6 +176,7 @@ pub(super) async fn run_stream_round(
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
         collector,
+        provider,
         &request.correlation_id,
         callbacks.on_token.is_some() || callbacks.token_target.is_some(),
     )
@@ -214,7 +227,7 @@ mod tests {
         let mut runtime = ActonApp::launch_async().await;
         let collector = start_stream_collector(&mut runtime).await;
         let (pending, mut events) =
-            PendingRound::register(&collector, &CorrelationId::new(), false)
+            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
                 .await
                 .unwrap();
         drop(pending);
@@ -232,12 +245,13 @@ mod tests {
         let mut runtime = ActonApp::launch_async().await;
         let collector = start_stream_collector(&mut runtime).await;
         let id = CorrelationId::new();
-        let (mut first, mut events) = PendingRound::register(&collector, &id, false)
+        let (mut first, mut events) = PendingRound::register(&collector, &collector, &id, false)
             .await
             .unwrap();
-        let (mut other, waiting) = PendingRound::register(&collector, &CorrelationId::new(), false)
-            .await
-            .unwrap();
+        let (mut other, waiting) =
+            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
+                .await
+                .unwrap();
         collector
             .send(LLMStreamToken {
                 correlation_id: id.clone(),

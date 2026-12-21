@@ -90,6 +90,22 @@ pub struct LLMRequest {
     pub tool_choice: Option<ToolChoice>,
 }
 
+/// Asks a provider to stop working on one request.
+///
+/// Send it to the provider actor that was sent the [`LLMRequest`]. A request
+/// still waiting out a rate limit is never sent, and one already on the wire
+/// has its connection closed, so the provider stops generating. Either way
+/// the round ends with one [`LLMStreamEnd`] whose stop reason is
+/// [`StopReason::Error`], and the provider's circuit breaker is unaffected.
+///
+/// Cancelling a request that has already finished does nothing.
+#[acton_message]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelRequest {
+    /// The [`LLMRequest::correlation_id`] to stop.
+    pub correlation_id: CorrelationId,
+}
+
 impl LLMRequest {
     /// Creates a simple request with just user content.
     ///

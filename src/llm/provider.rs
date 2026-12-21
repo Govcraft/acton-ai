@@ -5,19 +5,20 @@
 
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
-    LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
-    StopReason, SystemEvent, Usage, UsageReport,
+    CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
+    LLMStreamToolCall, StopReason, SystemEvent, Usage, UsageReport,
 };
+use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
     build_client, LLMClient, LLMError, LLMStreamEvent, ProviderConfig, SamplingParams,
 };
 use acton_reactive::prelude::*;
 use futures::TryStreamExt;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::oneshot;
 
 /// Message to initialize the LLM Provider with configuration.
 #[acton_message]
@@ -48,6 +49,29 @@ struct RateLimitReported {
     request: LLMRequest,
     /// How many attempts this request has already used
     attempts: u32,
+    /// The dispatch that was refused.
+    dispatch: DispatchId,
+}
+
+/// Names one dispatch of one request.
+///
+/// A correlation ID is not enough: a rate-limited request is dispatched again
+/// under the same one.
+type DispatchId = u64;
+
+/// Internal message reporting that a dispatch's task has nothing left to send.
+#[acton_message]
+struct DispatchEnded(DispatchId);
+
+/// A request currently on the wire.
+#[derive(Debug)]
+struct InFlight {
+    correlation_id: CorrelationId,
+    /// Ends the request's network wait. Taken when the request is cancelled.
+    ///
+    /// Only the provider holds this. Dropping the actor drops it, which wakes
+    /// the request too, even on a forced stop.
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 /// Internal message reporting the outcome of a dispatched request.
@@ -198,9 +222,10 @@ pub struct LLMProvider {
     queue: VecDeque<PendingRequest>,
     /// Rate limiter state
     rate_limiter: RateLimiterState,
-    /// Only the provider owns this sender. Dropping the actor after its
-    /// mailbox drains wakes outstanding HTTP requests, even on a forced stop.
-    lifetime: watch::Sender<()>,
+    /// The requests on the wire.
+    in_flight: HashMap<DispatchId, InFlight>,
+    /// The number the next dispatch takes.
+    next_dispatch: DispatchId,
     /// Whether the provider is shutting down
     shutting_down: bool,
     /// The queue-drain timer currently armed, if any.
@@ -519,6 +544,42 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             })
         });
 
+    // Stop working on a request nobody is waiting for any more
+    builder.mutate_on::<CancelRequest>(|actor, envelope| {
+        let correlation_id = &envelope.message().correlation_id;
+
+        for request in actor.model.in_flight.values_mut() {
+            if request.correlation_id == *correlation_id {
+                // The dispatch task closes the round once it has let go of
+                // the connection.
+                if let Some(cancel) = request.cancel.take() {
+                    let _ = cancel.send(());
+                }
+            }
+        }
+
+        let queued = actor.model.queue.len();
+        actor
+            .model
+            .queue
+            .retain(|pending| pending.request.correlation_id != *correlation_id);
+        if actor.model.queue.len() == queued {
+            return Reply::ready();
+        }
+
+        // It was never sent, so no dispatch task exists to close its round.
+        tracing::debug!(correlation_id = %correlation_id, "Dropped a queued request: cancelled");
+        let broker = actor.broker().clone();
+        let end = failed_round(correlation_id.clone(), configured_model(actor));
+        Reply::pending(async move {
+            broker.broadcast(end).await;
+        })
+    });
+
+    builder.mutate_on_sync::<DispatchEnded>(|actor, envelope| {
+        actor.model.in_flight.remove(&envelope.message().0);
+    });
+
     // Handle queue processing
     builder.mutate_on::<ProcessQueue>(|actor, _envelope| {
         // The timer that delivered this message has fired; a later queue
@@ -540,8 +601,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         actor.model.metrics.rate_limits_hit += 1;
         actor.model.rate_limiter.record_rate_limit(msg.retry_after);
 
+        // The caller may have given up while the refusal was on its way here.
+        let cancelled = actor
+            .model
+            .in_flight
+            .get(&msg.dispatch)
+            .is_some_and(|request| request.cancel.is_none());
+
         let now = Instant::now();
         let drop_reason = match actor.model.config.clone() {
+            _ if cancelled => Some("cancelled"),
             None => Some("provider not configured"),
             Some(config) if attempts >= config.retry.max_retries => Some("max retries exceeded"),
             Some(config) => {
@@ -603,28 +672,14 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         // dispatch path suppressed the terminal event because a retry was
         // expected, so this handler owns closing the round; without it the
         // caller waits forever.
+        //
+        // The end is not marked transient: the provider already retried this
+        // request to its configured limit before dropping it, and another loop
+        // of retries on top would just extend the same rate limit.
         let broker = actor.broker().clone();
-        let correlation_id = request.correlation_id;
-        let model = actor
-            .model
-            .config
-            .as_ref()
-            .map(|config| config.model.clone())
-            .unwrap_or_default();
+        let end = failed_round(request.correlation_id, configured_model(actor));
         Reply::pending(async move {
-            broker
-                .broadcast(LLMStreamEnd {
-                    correlation_id,
-                    stop_reason: StopReason::Error,
-                    // A request that never reached the API spent nothing.
-                    usage: Usage::default(),
-                    model,
-                    // The provider already retried this request to its
-                    // configured limit before dropping it; another loop of
-                    // retries on top would just extend the same rate limit.
-                    transient_error: None,
-                })
-                .await;
+            broker.broadcast(end).await;
         })
     });
 
@@ -761,7 +816,7 @@ fn arm_drain_timer(actor: &mut ManagedActor<Started, LLMProvider>, at: Instant) 
 /// the stream in a handler would stall later requests, even in an `act_on`
 /// batch. Acton's `stop()` waits for tracked work to finish.
 fn dispatch_request(
-    actor: &ManagedActor<Started, LLMProvider>,
+    actor: &mut ManagedActor<Started, LLMProvider>,
     request: LLMRequest,
     sampling: Option<SamplingParams>,
     attempts: u32,
@@ -819,7 +874,19 @@ fn dispatch_request(
         .as_ref()
         .is_none_or(|config| config.streaming);
 
+    let dispatch = actor.model.next_dispatch;
+    actor.model.next_dispatch += 1;
+    let (cancel, mut cancelled) = oneshot::channel();
+    actor.model.in_flight.insert(
+        dispatch,
+        InFlight {
+            correlation_id: request.correlation_id.clone(),
+            cancel: Some(cancel),
+        },
+    );
+
     let ctx = DispatchContext {
+        dispatch,
         provider_name: client.provider_name().to_string(),
         configured_name: actor.model.name.clone(),
         model,
@@ -831,7 +898,6 @@ fn dispatch_request(
         pending_event,
     };
 
-    let mut lifetime = actor.model.lifetime.subscribe();
     ctx.provider.tracker().spawn(async move {
         // Published from inside the dispatch task, before the request goes
         // out, so it is on the broker strictly before this round's terminal
@@ -842,10 +908,13 @@ fn dispatch_request(
         }
 
         if streaming {
-            process_streaming_request(&ctx, &request, &mut lifetime).await;
+            process_streaming_request(&ctx, &request, &mut cancelled).await;
         } else {
-            process_non_streaming_request(&ctx, &request, &mut lifetime).await;
+            process_non_streaming_request(&ctx, &request, &mut cancelled).await;
         }
+        // Last, so a rate-limit report from this dispatch is handled while
+        // the provider still knows whether the request was cancelled.
+        ctx.provider.send(DispatchEnded(ctx.dispatch)).await;
     });
 }
 
@@ -906,6 +975,7 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
             retry_after,
             request: request.clone(),
             attempts: ctx.attempts,
+            dispatch: ctx.dispatch,
         })
         .await;
 }
@@ -934,6 +1004,8 @@ async fn report_usage(ctx: &DispatchContext, request: &LLMRequest, usage: Usage)
 /// Bundled into one struct so the processing helpers stay within clippy's
 /// argument-count limit without losing any of the context they need.
 struct DispatchContext {
+    /// Which dispatch this is
+    dispatch: DispatchId,
     /// The client that performs the API call
     client: Arc<dyn LLMClient>,
     /// Broker used to publish stream events and system events
@@ -974,23 +1046,63 @@ fn in_band_error_is_transient(error_type: &str) -> bool {
     )
 }
 
-/// Cancel only the network wait. The caller still publishes one terminal
-/// event for an interrupted stream and finishes any accounting in progress.
+/// Why a request stopped before it finished.
+enum Halted {
+    /// Its caller cancelled it. Says nothing about the provider's health.
+    Cancelled,
+    /// It failed.
+    Failed(LLMError),
+}
+
+/// Waits on the network until the request is cancelled or the provider stops.
+///
+/// Interrupts only this wait. The caller still publishes one terminal event
+/// and finishes any accounting in progress. Must not be called again once it
+/// has returned [`Halted`].
 async fn await_http<T>(
-    lifetime: &mut watch::Receiver<()>,
+    cancelled: &mut oneshot::Receiver<()>,
     operation: impl std::future::Future<Output = Result<T, LLMError>>,
-) -> Result<T, LLMError> {
+) -> Result<T, Halted> {
     tokio::select! {
-        _ = lifetime.changed() => Err(LLMError::shutting_down()),
-        result = operation => result,
+        signal = cancelled => Err(match signal {
+            Ok(()) => Halted::Cancelled,
+            // The provider dropped its end, so it is gone.
+            Err(_) => Halted::Failed(LLMError::shutting_down()),
+        }),
+        result = operation => result.map_err(Halted::Failed),
     }
+}
+
+/// The terminal event of a round that produced nothing and spent nothing.
+///
+/// Not marked transient: whoever builds one of these has already decided that
+/// sending the request again would not help.
+fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
+    LLMStreamEnd {
+        correlation_id,
+        stop_reason: StopReason::Error,
+        usage: Usage::default(),
+        model,
+        transient_error: None,
+    }
+}
+
+/// The model this provider is configured to use, or empty before it has been
+/// initialized.
+fn configured_model(actor: &ManagedActor<Started, LLMProvider>) -> String {
+    actor
+        .model
+        .config
+        .as_ref()
+        .map(|config| config.model.clone())
+        .unwrap_or_default()
 }
 
 /// Processes a streaming request using the unified LLMClient trait.
 async fn process_streaming_request(
     ctx: &DispatchContext,
     request: &LLMRequest,
-    lifetime: &mut watch::Receiver<()>,
+    cancelled: &mut oneshot::Receiver<()>,
 ) {
     let correlation_id = &request.correlation_id;
     let DispatchContext { client, broker, .. } = ctx;
@@ -1014,7 +1126,7 @@ async fn process_streaming_request(
 
     // Start streaming request
     match await_http(
-        lifetime,
+        cancelled,
         client.send_streaming_request(
             &request.messages,
             tools,
@@ -1033,12 +1145,13 @@ async fn process_streaming_request(
             // the terminal broadcast can say whether re-dispatching the
             // round is worth anything.
             let mut transient_error: Option<String> = None;
+            let mut was_cancelled = false;
 
             // Taken once per round and cleared by the first token, which is
             // what keeps a long stream from re-recording on every chunk.
             let mut awaiting_first_token = Some(stream_started);
 
-            while let Some(result) = await_http(lifetime, stream.try_next()).await.transpose() {
+            while let Some(result) = await_http(cancelled, stream.try_next()).await.transpose() {
                 match result {
                     Ok(event) => {
                         match event {
@@ -1103,7 +1216,13 @@ async fn process_streaming_request(
                             }
                         }
                     }
-                    Err(e) => {
+                    Err(Halted::Cancelled) => {
+                        tracing::debug!(correlation_id = %correlation_id, "Stream cancelled");
+                        was_cancelled = true;
+                        stop_reason = StopReason::Error;
+                        break;
+                    }
+                    Err(Halted::Failed(e)) => {
                         tracing::error!(
                             correlation_id = %correlation_id,
                             error = %e,
@@ -1122,6 +1241,9 @@ async fn process_streaming_request(
                     }
                 }
             }
+            // Closes the connection, which is what stops the provider
+            // generating, before anyone is told the round is over.
+            drop(stream);
 
             // Only a round that reached a terminal event counts as served.
             // The circuit breaker and the failover chain both key off this,
@@ -1162,9 +1284,19 @@ async fn process_streaming_request(
                 })
                 .await;
 
-            ctx.provider.send(RequestOutcome { succeeded }).await;
+            // The caller walking away is no evidence for or against the
+            // provider, so the breaker hears nothing about it.
+            if !was_cancelled {
+                ctx.provider.send(RequestOutcome { succeeded }).await;
+            }
         }
-        Err(e) => {
+        Err(Halted::Cancelled) => {
+            tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            broker
+                .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
+                .await;
+        }
+        Err(Halted::Failed(e)) => {
             tracing::error!(
                 correlation_id = %correlation_id,
                 error = %e,
@@ -1180,22 +1312,16 @@ async fn process_streaming_request(
             // duplicate request nobody is collecting. If the provider drops
             // the request instead of retrying, the `RateLimitReported`
             // handler closes the round.
+            //
+            // Deliberately not marked transient even when the failure is:
+            // nothing streamed yet, so this failure class already has owners
+            // — the provider's own retry machinery for anything with a
+            // retry-after, the circuit breaker, and the failover chain. The
+            // caller-side re-dispatch exists only for streams that died after
+            // they started.
             if !will_retry {
                 broker
-                    .broadcast(LLMStreamEnd {
-                        correlation_id: correlation_id.clone(),
-                        stop_reason: StopReason::Error,
-                        usage: Usage::default(),
-                        model: ctx.model.clone(),
-                        // Deliberately not marked transient even when the
-                        // failure is: nothing streamed yet, so this failure
-                        // class already has owners — the provider's own
-                        // retry machinery for anything with a retry-after,
-                        // the circuit breaker, and the failover chain. The
-                        // caller-side re-dispatch exists only for streams
-                        // that died after they started.
-                        transient_error: None,
-                    })
+                    .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                     .await;
             }
         }
@@ -1206,7 +1332,7 @@ async fn process_streaming_request(
 async fn process_non_streaming_request(
     ctx: &DispatchContext,
     request: &LLMRequest,
-    lifetime: &mut watch::Receiver<()>,
+    cancelled: &mut oneshot::Receiver<()>,
 ) {
     let correlation_id = &request.correlation_id;
     let DispatchContext { client, broker, .. } = ctx;
@@ -1215,7 +1341,7 @@ async fn process_non_streaming_request(
     let tools = request.tools.as_deref();
 
     match await_http(
-        lifetime,
+        cancelled,
         client.send_request(
             &request.messages,
             tools,
@@ -1245,7 +1371,13 @@ async fn process_non_streaming_request(
 
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
         }
-        Err(e) => {
+        Err(Halted::Cancelled) => {
+            tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            broker
+                .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
+                .await;
+        }
+        Err(Halted::Failed(e)) => {
             tracing::error!(
                 correlation_id = %correlation_id,
                 error = %e,
@@ -1572,6 +1704,60 @@ mod tests {
     #[acton_actor]
     struct EndProbe;
 
+    /// Subscribes to the stream ends broadcast from here on.
+    async fn watch_ends(
+        runtime: &mut ActorRuntime,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<LLMStreamEnd> {
+        let (ends, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut probe = runtime.new_actor::<EndProbe>();
+        probe.act_on_sync::<LLMStreamEnd>(move |_actor, ctx| {
+            let _ = ends.send(ctx.message().clone());
+        });
+        probe.handle().subscribe::<LLMStreamEnd>().await;
+        probe.start().await;
+        receiver
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_request_drops_it_and_closes_its_stream() {
+        let mut runtime = ActonApp::launch_async().await;
+        let mut ends = watch_ends(&mut runtime).await;
+        let provider = LLMProvider::spawn(
+            &mut runtime,
+            "test-provider",
+            ProviderConfig::new("test-key"),
+        )
+        .await;
+
+        // The refusal queues the request behind a deadline far beyond this
+        // test, so only the cancellation can close its stream.
+        let request = LLMRequest::simple("hello");
+        let correlation_id = request.correlation_id.clone();
+        provider
+            .send(RateLimitReported {
+                retry_after: Duration::from_secs(3_600),
+                request,
+                attempts: 0,
+                dispatch: 0,
+            })
+            .await;
+        provider
+            .send(CancelRequest {
+                correlation_id: correlation_id.clone(),
+            })
+            .await;
+
+        let end = tokio::time::timeout(Duration::from_secs(5), ends.recv())
+            .await
+            .expect("cancelling a queued request must close its stream")
+            .expect("the probe is running");
+        assert_eq!(end.correlation_id, correlation_id);
+        assert_eq!(end.stop_reason, StopReason::Error);
+        assert_eq!(end.transient_error, None, "nobody should send it again");
+
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
     #[tokio::test]
     async fn dropped_rate_limited_request_closes_its_stream() {
         use crate::llm::RetryConfig;
@@ -1618,6 +1804,7 @@ mod tests {
                 retry_after: Duration::from_secs(60),
                 request,
                 attempts: 0,
+                dispatch: 0,
             })
             .await;
 
