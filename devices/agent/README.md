@@ -114,6 +114,24 @@ The native run keeps its channel counters across a controller restart.
    the same 40-byte response. The driver checks the committed transcript,
    tool counts, final answer and both surviving replicas' state roots.
 
+## What the recovery test covers
+
+The scripted provider and a local Gemma 4 26B A4B model both completed
+the scenario on each controller. The observation was simulated in all
+three runs. The host tool performed the conversion.
+
+| Controller | How the controller restarted | What persisted |
+| --- | --- | --- |
+| Native | Dropped and rebuilt the controller | Two RAM banks, live channel counters |
+| ESP32-C6 in esp-emu | Firmware reset and fresh channel | Emulated SPI flash |
+| Classic ESP32 over USB | Hardware running a software-triggered chip reset and fresh channel | On-board SPI flash |
+
+In each run the original primary stopped after committing the tool
+response. The device recovered the same receipt from the successor.
+The checks require one sample, one conversion and a final model round
+that receives both tool results. The host reads the final transcript
+from the replicated journal and compares the two surviving state roots.
+
 ## Deployment boundaries
 
 The example runs the three voters and gateway in one process on loopback
