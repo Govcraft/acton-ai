@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [`acton-ai-core`](crates/acton-ai-core) lets a device own an agent turn
+  without an allocator. The device approves or refuses tool proposals,
+  chooses local or hosted execution and enforces call and round limits.
+  `acton_ai::portable::RoundHost` keeps model access, full tool arguments
+  and the transcript on a host.
+- The [ESP32 example](devices/agent/README.md) uses Acton Reactive 11.1
+  to recover a committed tool reply after both a device reset and a change
+  of primary. It runs natively, on a classic ESP32 or in a C6 emulator.
 - `ActorHost::launch()` starts the actor system with access to your Tokio
   runtime. `ActonAI::launch()` does this for you.
 - `CancelRequest` stops a provider request that is queued or in progress.
