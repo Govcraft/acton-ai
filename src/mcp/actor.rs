@@ -18,6 +18,11 @@
 //! their reply envelope stashed rather than being answered with a premature
 //! "not connected" — the deferred-reply pattern, not a sleep.
 //!
+//! Tool calls wait too, on [`Attempt`]. The handshake runs inside the `Connect`
+//! handler, so a call made during a reconnect, or in answer to an event the new
+//! session has already delivered, is queued ahead of `ConnectionReady`. Going
+//! by the actor's state alone would refuse it over a connection that is up.
+//!
 //! ## Failure escalation
 //!
 //! A tool call that fails because the transport is gone replies the error to
@@ -48,6 +53,7 @@ use acton_reactive::prelude::*;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::ServiceError;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 use crate::mcp::connector::{detached, McpConnector, McpService};
 use crate::mcp::error::McpError;
@@ -149,6 +155,30 @@ pub enum ConnectionStatus {
     Ready,
     /// The last attempt failed; the message says why.
     Failed(String),
+}
+
+/// How this incarnation's connection attempt came out.
+///
+/// Published by the `Connect` handler the moment it knows, which is before
+/// `ConnectionReady` or `ConnectionFailed` gets through the mailbox.
+#[derive(Debug, Clone, Default)]
+enum Attempt {
+    #[default]
+    Unresolved,
+    Connected(Connection),
+    Failed,
+}
+
+/// Waits for the attempt to resolve; `None` means there is no connection.
+async fn resolved(mut attempt: watch::Receiver<Attempt>) -> Option<Connection> {
+    let outcome = attempt
+        .wait_for(|attempt| !matches!(attempt, Attempt::Unresolved))
+        .await
+        .ok()?;
+    match &*outcome {
+        Attempt::Connected(connection) => Some(connection.clone()),
+        Attempt::Unresolved | Attempt::Failed => None,
+    }
 }
 
 // =============================================================================
@@ -258,6 +288,8 @@ pub struct McpServerState {
     pub tool_timeout: Duration,
     /// Reply envelopes parked until the connection attempt resolves.
     pub waiting: Vec<OutboundEnvelope>,
+    /// Tells tool calls that came early how the connection attempt went.
+    attempt: watch::Sender<Attempt>,
     /// Whether this incarnation is a supervised restart rather than the
     /// original launch.
     ///
@@ -356,6 +388,15 @@ pub fn build_server_actor(
         actor.before_stop(|actor| {
             let server = actor.model.server_name.clone();
             let connection = actor.model.connection.clone();
+            // Stopping waits for calls that are waiting for an attempt. If it
+            // has not resolved by now, it never will.
+            actor.model.attempt.send_if_modified(|attempt| {
+                let unresolved = matches!(attempt, Attempt::Unresolved);
+                if unresolved {
+                    *attempt = Attempt::Failed;
+                }
+                unresolved
+            });
             async move {
                 if let Some(connection) = connection {
                     if let Some(events) = &connection.events {
@@ -379,9 +420,11 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let connector = actor.model.connector.clone();
         let handle = actor.handle().clone();
         let broker = actor.broker().clone();
+        let attempt = actor.model.attempt.clone();
 
         Reply::pending(async move {
             let Some(connector) = connector else {
+                attempt.send_replace(Attempt::Failed);
                 handle
                     .send(ConnectionFailed {
                         reason: McpError::connect_failed(
@@ -408,10 +451,12 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
             match result {
                 Ok(connection) => {
                     tracing::info!(server = %server, "MCP session established");
+                    attempt.send_replace(Attempt::Connected(connection.clone()));
                     handle.send(ConnectionReady { connection }).await;
                 }
                 Err(err) => {
                     tracing::warn!(server = %server, error = %err, "MCP connection failed");
+                    attempt.send_replace(Attempt::Failed);
                     handle
                         .send(ConnectionFailed {
                             reason: err.to_string(),
@@ -525,7 +570,15 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let remote_name = ctx.message().remote_name.clone();
         let arguments = ctx.message().arguments.clone();
 
-        Reply::pending(async move {
+        let early = (actor.model.status == ConnectionStatus::Pending)
+            .then(|| actor.model.attempt.subscribe());
+        let is_early = early.is_some();
+
+        let serve = async move {
+            let connection = match early {
+                Some(attempt) => resolved(attempt).await,
+                None => connection,
+            };
             let (outcome, fatal) =
                 call_tool(&server, connection, &remote_name, arguments, timeout).await;
 
@@ -547,7 +600,16 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
                 );
                 handle.send(SystemSignal::Terminate).await;
             }
-        })
+        };
+
+        if is_early {
+            // Off the mailbox: `Connect` may be behind this call, and it
+            // cannot run while a handler waits for it. Stopping still waits
+            // for the task.
+            actor.handle().tracker().spawn(serve);
+            return Reply::ready();
+        }
+        Reply::pending(serve)
     });
 }
 

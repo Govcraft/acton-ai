@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::actor_host::ActorHost;
+use acton_ai::mcp::actor::{CallMcpTool, McpCallOutcome};
 use acton_ai::mcp::connector::{client_info, detached, ConnectFuture, McpConnector};
 use acton_ai::mcp::launch::{launch_mcp_servers, McpServerSpec};
 use acton_ai::mcp::McpError;
@@ -140,6 +141,9 @@ struct DuplexConnector {
     fail_on: Vec<usize>,
     /// The live server session, kept so a test can drop it and sever the link.
     server: Arc<Mutex<Option<RunningService<RoleServer, TestServer>>>>,
+    /// Every attempt passes through here, so a test holding the lock keeps a
+    /// handshake from finishing.
+    doorway: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for DuplexConnector {
@@ -158,6 +162,7 @@ impl DuplexConnector {
             attempts: Arc::new(AtomicUsize::new(0)),
             fail_on: Vec::new(),
             server: Arc::new(Mutex::new(None)),
+            doorway: Arc::new(Mutex::new(())),
         }
     }
 
@@ -194,8 +199,11 @@ impl McpConnector for DuplexConnector {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         let name = self.name.clone();
 
+        let doorway = Arc::clone(&self.doorway);
+
         if self.fail_on.contains(&attempt) {
             return Box::pin(async move {
+                drop(doorway.lock().await);
                 Err(McpError::connect_failed(
                     &name,
                     format!("injected failure on attempt {attempt}"),
@@ -206,6 +214,7 @@ impl McpConnector for DuplexConnector {
         let slot = Arc::clone(&self.server);
 
         Box::pin(async move {
+            drop(doorway.lock().await);
             let attempt = async move {
                 let (client_side, server_side) = tokio::io::duplex(8 * 1024);
 
@@ -542,6 +551,66 @@ async fn a_failed_reconnect_keeps_retrying_until_the_server_returns() -> anyhow:
     assert_eq!(after, json!("echo: third"));
 
     runtime.shutdown_all().await?;
+    Ok(())
+}
+
+/// Severs the link, trips the restart, and asks the new incarnation to `echo`
+/// while its handshake is held open.
+///
+/// Polling the `ask` once puts the call in the mailbox, so it is certainly
+/// queued before the connection attempt can resolve.
+async fn call_during_the_reconnect(connector: &DuplexConnector) -> anyhow::Result<McpCallOutcome> {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let tools = launch_mcp_servers(&mut runtime, &[spec(connector)]).await?;
+    let mut child = tools.server("testfs").expect("server actor").clone();
+
+    let handshake = connector.doorway.lock().await;
+    connector.sever().await;
+    let during = call(&tools, "mcp__testfs__echo", json!({"message": "lost"})).await;
+    assert!(during.is_err(), "a severed transport must fail the call");
+    let restarted = tokio::time::timeout(
+        Duration::from_secs(10),
+        child.wait_generation(RestartGeneration::FIRST.next()),
+    )
+    .await??;
+
+    let mut early = std::pin::pin!(restarted.ask(CallMcpTool {
+        remote_name: "echo".to_string(),
+        arguments: Map::from_iter([("message".to_string(), json!("early"))]),
+    }));
+    assert!(
+        futures::poll!(&mut early).is_pending(),
+        "nothing can answer before the handshake finishes"
+    );
+    drop(handshake);
+
+    let outcome = early.await?;
+    runtime.shutdown_all().await?;
+    Ok(outcome)
+}
+
+/// A call that arrives during a reconnect waits for it.
+///
+/// It is queued ahead of the message that delivers the new session, so an
+/// actor that answered straight away would refuse it with "not connected"
+/// although the connection is up by then.
+#[tokio::test]
+async fn a_call_made_during_a_reconnect_waits_for_the_new_connection() -> anyhow::Result<()> {
+    let connector = DuplexConnector::new("testfs");
+    let answer = call_during_the_reconnect(&connector).await?;
+    assert_eq!(answer.outcome?, json!("echo: early"));
+    Ok(())
+}
+
+/// If the reconnect fails, the waiting call is told so. It must not hang.
+#[tokio::test]
+async fn a_call_made_during_a_failed_reconnect_is_refused() -> anyhow::Result<()> {
+    let connector = DuplexConnector::failing_on("testfs", vec![2]);
+    let answer = call_during_the_reconnect(&connector).await?;
+    let error = answer
+        .outcome
+        .expect_err("there is no connection to call over");
+    assert!(error.to_string().contains("not connected"), "got: {error}");
     Ok(())
 }
 

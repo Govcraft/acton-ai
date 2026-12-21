@@ -36,7 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Breaking:** Run on acton-reactive 11 and mti 2. Code that starts
+- **Breaking:** Run on acton-reactive 11.1 and mti 2. Code that starts
   providers, agents or a memory store by hand must replace
   `ActonApp::launch_async()` with `ActorHost::launch()` and keep the host
   alive. Import `tokio` directly in place of `acton_reactive::prelude::tokio`.
@@ -83,6 +83,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A tool or approval hook that panics is written to the audit trail and
   announced with `ToolFinished` before the panic reaches the caller. It used
   to leave no trace. A hook that panics refuses the call.
+- An MCP tool called while its server reconnects, or straight after an event
+  from the new connection, waits for the connection. It used to fail with "not
+  connected".
 - A turn that crashes a second time, while settling the calls its first crash
   interrupted, can no longer run a tool twice that is unsafe to repeat.
 
