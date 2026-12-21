@@ -90,7 +90,7 @@ pub async fn board(
                 "--console",
                 "uart0",
                 "--timeout",
-                "55s",
+                "180s",
                 "--firmware",
             ])
             .arg(image);

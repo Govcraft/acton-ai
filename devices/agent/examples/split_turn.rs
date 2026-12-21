@@ -1,4 +1,5 @@
-//! A deterministic on-device turn with one intentionally lost tool reply.
+//! An on-device turn with one intentionally lost tool reply.
+//! Choose the deterministic fixture or a local OpenAI-compatible model.
 //! Use a native controller by default or run the same source on an ESP32.
 
 #[path = "support/host.rs"]
@@ -13,6 +14,7 @@ mod scenario;
 mod transport;
 
 use std::{
+    num::NonZeroU16,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -92,37 +94,54 @@ enum Board {
     Serial(PathBuf),
 }
 
-async fn run(board: Board) -> Result<()> {
-    let provider = MockServer::start(vec![
-        Round::tool_call("read", "sample", json!({"value":0})),
-        Round::tool_call("convert", "fahrenheit", json!({"value":23})),
-        Round::text("23 C is 73.4 F"),
-    ])
-    .await;
+struct LocalModel {
+    port: NonZeroU16,
+    name: String,
+}
+
+async fn run(board: Board, model: Option<LocalModel>) -> Result<()> {
+    let (provider, fixture) = if let Some(LocalModel { port, name }) = model {
+        let url = format!("http://127.0.0.1:{port}/v1");
+        (ProviderConfig::openai_compatible(url, name), None)
+    } else {
+        let server = MockServer::start(vec![
+            Round::tool_call("read", "sample", json!({"value":0})),
+            Round::tool_call("convert", "fahrenheit", json!({"value":23})),
+            Round::text("23 C is 73.4 F"),
+        ])
+        .await;
+        let config = ProviderConfig::openai_compatible(server.base_url(), "scripted");
+        (config, Some(server))
+    };
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let ai = ActonAI::builder()
         .app_name("acton-split-turn")
-        .provider(ProviderConfig::openai_compatible(
-            provider.base_url(),
-            "scripted",
-        ))
-        .with_tool(host::definition("fahrenheit"), move |args| {
-            let count = count.clone();
-            async move {
-                let input = host::project(&args).ok_or_else(|| {
-                    acton_ai::tools::ToolError::validation_failed(
-                        "fahrenheit",
-                        "expected one integer",
-                    )
-                })?;
-                count.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({"tenths_f":input*18+320}))
-            }
-        })
+        .provider(provider)
+        .with_tool(
+            host::definition(
+                "fahrenheit",
+                "Convert the whole Celsius value to tenths of a degree Fahrenheit.",
+            ),
+            move |args| {
+                let count = count.clone();
+                async move {
+                    let input = host::project(&args)
+                        .filter(|n| (-40..=125).contains(n))
+                        .ok_or_else(|| {
+                            acton_ai::tools::ToolError::validation_failed(
+                                "fahrenheit",
+                                "expected a whole Celsius value in -40..=125",
+                            )
+                        })?;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"tenths_f":input*18+320}))
+                }
+            },
+        )
         .launch()
         .await?;
-    let result = exercise(board, &ai, &provider, &calls).await;
+    let result = exercise(board, &ai, fixture.as_ref(), &calls).await;
     ai.shutdown().await?;
     result
 }
@@ -130,7 +149,7 @@ async fn run(board: Board) -> Result<()> {
 async fn exercise(
     board: Board,
     ai: &ActonAI,
-    provider: &MockServer,
+    fixture: Option<&MockServer>,
     calls: &AtomicUsize,
 ) -> Result<()> {
     let key: TurnKey = TurnId::new().to_string().parse()?;
@@ -163,9 +182,27 @@ async fn exercise(
         board => transport::board(&board, &mut edge, key, &secret).await?,
     }
     ensure!(edge.replayed, "the resumed controller did not retry");
-    let answer = edge.service.finish().await?;
-    ensure!(answer == "23 C is 73.4 F");
+    let host::Report {
+        answer,
+        celsius,
+        tenths_f,
+    } = edge.service.finish().await?;
     ensure!(calls.load(Ordering::SeqCst) == 1, "delegated tool repeated");
+    if let Some(provider) = fixture {
+        ensure!(answer == "23 C is 73.4 F");
+        check_requests(provider)?;
+    } else {
+        println!("Local model answered {answer:?}");
+    }
+    let fahrenheit = f64::from(tenths_f) / 10.0;
+    println!(
+        "PASS {celsius} C is {fahrenheit:.1} F. One device sample, one host conversion, \
+         three model rounds and one recovered reply."
+    );
+    Ok(())
+}
+
+fn check_requests(provider: &MockServer) -> Result<()> {
     ensure!(provider.request_count() == 3, "unexpected inference count");
     let requests = provider.requests();
     let messages = &requests[2]["messages"];
@@ -177,23 +214,58 @@ async fn exercise(
         messages[4]["content"] == r#"{"tenths_f":734}"# && messages[4]["tool_call_id"] == "convert",
         "missing host result"
     );
-    println!("PASS {answer}. One device sample, one host conversion, three model rounds and one recovered reply.");
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let board = match &args[..] {
+    let (model, args) = match &args[..] {
+        [flag, port, name, args @ ..] if flag == "--local" => {
+            ensure!(!name.trim().is_empty(), "supply a local model name");
+            (
+                Some(LocalModel {
+                    port: port.parse()?,
+                    name: name.clone(),
+                }),
+                args,
+            )
+        }
+        args => (None, args),
+    };
+    let board = match args {
         [] => Board::Native,
         [flag, path] if flag == "--emulate" => Board::Emulator(path.into()),
         [flag, path] if flag == "--serial" => Board::Serial(path.into()),
-        _ => anyhow::bail!("use no arguments, --emulate IMAGE or --serial PORT"),
+        _ => anyhow::bail!(
+            "usage: split_turn [--local PORT MODEL] [--emulate IMAGE | --serial PORT]"
+        ),
     };
-    tokio::time::timeout(Duration::from_secs(60), run(board)).await?
+    tokio::time::timeout(Duration::from_secs(180), run(board, model)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_tool_receipt_survives_loss_and_a_dual_restart() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), run(Board::Native)).await?
+    tokio::time::timeout(Duration::from_secs(15), run(Board::Native, None)).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_provider_chooses_its_own_call_ids_and_answer() -> Result<()> {
+    let server = MockServer::start(vec![
+        Round::tool_call("probe-7", "sample", json!({"value":0})),
+        Round::tool_call("calculation-9", "fahrenheit", json!({"value":23})),
+        Round::text("The thermostat shows 73.4 degrees Fahrenheit."),
+    ])
+    .await;
+    let port = reqwest::Url::parse(server.base_url())?
+        .port()
+        .and_then(NonZeroU16::new)
+        .ok_or_else(|| anyhow::anyhow!("test server must supply a port"))?;
+    let model = LocalModel {
+        port,
+        name: "test-model".into(),
+    };
+    tokio::time::timeout(Duration::from_secs(15), run(Board::Native, Some(model))).await??;
+    ensure!(server.request_count() == 3);
+    Ok(())
 }

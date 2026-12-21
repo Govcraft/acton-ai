@@ -16,7 +16,7 @@ def bridge(port):
         uart.reset_input_buffer()
         uart.rts = False
         while True:
-            readable, _, _ = select.select([0, uart], [], [], 20)
+            readable, _, _ = select.select([0, uart], [], [], 60)
             if not readable:
                 raise TimeoutError("No activity on the device link")
             if 0 in readable:

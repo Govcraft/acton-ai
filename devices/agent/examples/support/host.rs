@@ -19,13 +19,16 @@ use acton_reactive::{
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-pub fn definition(name: &str) -> ToolDefinition {
+// An inference can take much longer than an election or journal write.
+const ROUND_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub fn definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition::new(
         name,
-        "Temperature tool",
+        description,
         json!({
             "type":"object","properties":{"value":{"type":"integer"}},
             "required":["value"],"additionalProperties":false
@@ -42,7 +45,14 @@ pub fn project(args: &Value) -> Option<i32> {
 
 fn bindings() -> anyhow::Result<Vec<Binding>> {
     Ok(vec![
-        Binding::local(ToolCode::new(1)?, definition("sample"), project),
+        Binding::local(
+            ToolCode::new(1)?,
+            definition(
+                "sample",
+                "Read whole degrees Celsius. Use value 0 for sensor zero.",
+            ),
+            project,
+        ),
         Binding::host(ToolCode::new(2)?, "fahrenheit", project),
     ])
 }
@@ -120,7 +130,7 @@ fn register(gateway: &mut DeviceGateway<64>, cluster: &Cluster) -> anyhow::Resul
             let mut buf = [0; acton_ai_device::Request::LEN];
             step.encode(&mut buf)?;
             let answer = remote
-                .ask_with_timeout(Execute(buf.to_vec()), WAIT)
+                .ask_with_timeout(Execute(buf.to_vec()), ROUND_TIMEOUT)
                 .await
                 .map_err(|_| Error::Uncertain)?
                 .map_err(|_| Error::Uncertain)?;
@@ -142,7 +152,9 @@ impl<'a> Service<'a> {
     pub async fn start(ai: &'a ActonAI, key: TurnKey) -> anyhow::Result<Self> {
         let cluster = Cluster::start(ai.runtime()).await?;
         let history = vec![Message::user(
-            "Read sensor zero, then convert its Celsius reading to Fahrenheit.",
+            "Call sample with value 0. Then call fahrenheit with the returned Celsius reading. \
+             Report both temperatures. The tool returns tenths of a degree Fahrenheit. \
+             Divide by ten for degrees.",
         )];
         let host = RoundHost::new(ai, key, history, bindings()?)?;
         cluster.store().save(host.checkpoint()?).await?;
@@ -171,7 +183,7 @@ impl<'a> Service<'a> {
         Ok(())
     }
 
-    pub async fn finish(self) -> anyhow::Result<String> {
+    pub async fn finish(self) -> anyhow::Result<Report> {
         self.actor.stop().await?;
         let host = RoundHost::restore(
             self.ai,
@@ -180,8 +192,54 @@ impl<'a> Service<'a> {
             &self.cluster.store().load()?,
         )?;
         self.cluster.shutdown().await?;
-        host.answer()
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("missing committed answer"))
+        let answer = host
+            .answer()
+            .ok_or_else(|| anyhow::anyhow!("missing committed answer"))?;
+        let (celsius, tenths_f) = verify_history(host.history())?;
+        Ok(Report {
+            answer: answer.to_owned(),
+            celsius,
+            tenths_f,
+        })
     }
+}
+
+pub struct Report {
+    pub answer: String,
+    pub celsius: i32,
+    pub tenths_f: i32,
+}
+
+// The evidence comes from the committed tool messages, independent of
+// the model's prose or its choice of tool call IDs.
+fn verify_history(history: &[Message]) -> anyhow::Result<(i32, i32)> {
+    let [_, read, sample, convert, result, _] = history else {
+        anyhow::bail!("expected two tool rounds and a final answer");
+    };
+    let celsius = sample.content.parse::<i32>()?;
+    ensure!(
+        (-40..=125).contains(&celsius),
+        "sample outside the device contract"
+    );
+    for (proposal, receipt, name, argument) in [
+        (read, sample, "sample", 0),
+        (convert, result, "fahrenheit", celsius),
+    ] {
+        let Some([call]) = proposal.tool_calls.as_deref() else {
+            anyhow::bail!("expected a single {name} proposal");
+        };
+        ensure!(
+            call.name == name
+                && project(&call.arguments) == Some(argument)
+                && receipt.tool_call_id.as_deref() == Some(call.id.as_str()),
+            "unexpected committed {name} result"
+        );
+    }
+    let converted: Value = serde_json::from_str(&result.content)?;
+    let tenths_f = celsius * 18 + 320;
+    ensure!(
+        converted == json!({"tenths_f": tenths_f}),
+        "incorrect conversion"
+    );
+    Ok((celsius, tenths_f))
 }

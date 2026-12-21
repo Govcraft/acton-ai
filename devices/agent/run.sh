@@ -18,7 +18,11 @@ if [[ -n "${root:-}" ]]; then
 fi
 
 run_host() {
-    cargo run "${patches[@]}" --example split_turn -- "$@"
+    local provider=()
+    if [[ -n "${ACTON_AGENT_MODEL:-}" ]]; then
+        provider=(--local "${ACTON_AGENT_PORT:-11434}" "$ACTON_AGENT_MODEL")
+    fi
+    cargo run "${patches[@]}" --example split_turn -- "${provider[@]}" "$@"
 }
 
 case "${1:-native}" in

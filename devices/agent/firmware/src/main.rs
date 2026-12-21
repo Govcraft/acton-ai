@@ -104,7 +104,9 @@ fn run(serial: &mut Serial, banks: flash::Banks<'_>) -> Option<(Boot, Progress)>
 fn read_exact(serial: &mut Serial, mut bytes: &mut [u8]) -> Result<(), Error> {
     let start = Instant::now();
     while !bytes.is_empty() {
-        if start.elapsed().as_millis() >= 10_000 {
+        // The host bounds each inference at 45 seconds. Leave time for
+        // journal writes and failover even on a CPU-only model server.
+        if start.elapsed().as_millis() >= 55_000 {
             return Err(Error::Timeout);
         }
         if serial.read_ready() {
