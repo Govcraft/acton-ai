@@ -62,6 +62,12 @@ to reuse the provider defaults. Acton rejects non-objects and collisions
 with typed fields, including `messages` and `tools`, even when omitted.
 All clients accept extensions. The server determines which ones it supports.
 
+## Upgrading to 0.4
+
+`ToolDefinition` has a new `parallel` field. Add `parallel: false` to
+literals or build definitions with `ToolDefinition::new()`. Use
+`acton-inference-accounting` 0.4 with this version to share `Usage`.
+
 ## Upgrading to 0.3
 
 Add `extra_body: acton_llm::ExtraBody::default()` to exhaustive

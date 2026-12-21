@@ -1,6 +1,6 @@
 [package]
 name = "acton-ai"
-version = "0.41.0"
+version = "0.42.0"
 rust-version = "1.89"
 edition = "2021"
 description = "An agentic AI framework where each agent is an actor"
@@ -133,17 +133,17 @@ termimad = "0.34.1"
 rmcp = { version = "3.1.2", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.2"
 serde_path_to_error = "0.1.20"
-acton-ai-macros = { version = "0.31.0", path = "macros", optional = true }
+acton-ai-macros = { version = "0.32.0", path = "macros", optional = true }
 opentelemetry = { version = "0.32", optional = true }
 opentelemetry_sdk = { version = "0.32", optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "internal-logs"], optional = true }
 blake3 = "1.8.6"
 sync_wrapper = "1.0.2"
 acton-mcp = { version = "0.1.1", path = "crates/acton-mcp", default-features = false }
-acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features = false }
-acton-inference-accounting = { version = "0.3.0", path = "crates/acton-inference-accounting", default-features = false }
+acton-audit = { version = "0.2.0", path = "crates/acton-audit", default-features = false }
+acton-inference-accounting = { version = "0.4.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }
-acton-llm = { version = "0.3.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
+acton-llm = { version = "0.4.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 serde_ignored = "0.1.14"

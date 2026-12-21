@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.42.0 - 2026-12-21
 
 ### Added
 
@@ -53,6 +53,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tools in `AgentConfig`, or register your own with `with_tool`.
 - **Breaking:** `ToolDefinition` has a new field, `parallel`. Code that builds
   one field by field can add `parallel: false` or call `ToolDefinition::new()`.
+- **Breaking:** Release `acton-llm` 0.4.0, `acton-inference-accounting` 0.4.0,
+  `acton-audit` 0.2.0 and `acton-ai-macros` 0.32.0. `acton-audit` exposes
+  identifiers from mti 2. See the
+  [upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-42).
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
 - Each tool call runs in its own actor, supervised by its turn.

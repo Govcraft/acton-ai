@@ -119,16 +119,18 @@ failover, compaction and parallel tools. Portable turns serialize decisions
 against the default provider. Both paths use the same recovery and round
 limit rules, the same provider driver and the same supervised tool actor.
 
-## Upgrading to 0.41
+## Upgrading to 0.42
 
-Acton AI 0.41.0 lets a job return a validated tool proposal and lets you
-change settings for a single invocation. Job and provider tables now reject
-unknown keys. See the [migration notes](https://govcraft.github.io/acton-ai/docs/running-jobs#migrate-from-0-40)
-for provider selection, session defaults and new Rust struct fields.
+Acton AI 0.42.0 runs each prompt, tool call and agent as a supervised actor.
+Code that uses only `ActonAI`, `prompt()` and `conversation()` keeps working.
+Code that starts actors by hand, creates an `Agent` or names every field of a
+`ToolDefinition` needs changes. Follow the
+[0.42 upgrade guide](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-42).
 
-The runtime uses `acton-reactive` 11, `acton-llm` 0.3.0 and
-`acton-inference-accounting` 0.3.0. If you are upgrading from an earlier
-version, review the [0.40 CLI and library changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
+The runtime uses `acton-reactive` 11.1, `acton-llm` 0.4.0 and
+`acton-inference-accounting` 0.4.0. If you are upgrading from an earlier
+version, review the [0.41 job and configuration changes](https://govcraft.github.io/acton-ai/docs/running-jobs#migrate-from-0-40),
+the [0.40 CLI and library changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
 and the [0.39 actor upgrade](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39).
 
 ## Installation

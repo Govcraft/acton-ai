@@ -4,6 +4,7 @@ export const navigation = [
     links: [
       { title: 'Getting Started', href: '/' },
       { title: 'Installation', href: '/docs/installation' },
+      { title: 'Upgrading to 0.42', href: '/docs/upgrading-to-0-42' },
       { title: 'Upgrading to 0.40', href: '/docs/upgrading-to-0-40' },
       { title: 'Upgrading to 0.39', href: '/docs/upgrading-to-0-39' },
     ],
