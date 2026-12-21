@@ -70,6 +70,7 @@
 mod bash;
 mod calculate;
 mod edit_file;
+mod expression;
 mod get_context_remaining;
 mod glob;
 mod grep;

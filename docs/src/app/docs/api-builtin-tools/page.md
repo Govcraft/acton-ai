@@ -412,7 +412,7 @@ The `bash` tool executes arbitrary shell commands. In production, enable the [Pr
 
 ### calculate
 
-Evaluates mathematical expressions using the `fasteval` crate.
+Evaluates arithmetic, comparisons and common math functions. A sign binds before `^`, so `-2^2` is `4`; write `-(2^2)` for `-4`.
 
 **Parameters:**
 

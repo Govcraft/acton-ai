@@ -118,7 +118,6 @@ chrono = "0.4.43"
 # Built-in tools
 glob = "0.3"
 walkdir = "2"
-fasteval = "0.2"
 regex = "1"
 url = "2.5.9"
 

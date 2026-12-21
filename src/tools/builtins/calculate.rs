@@ -1,10 +1,10 @@
 //! Calculate mathematical expressions built-in tool.
 //!
-//! Evaluates mathematical expressions safely using fasteval.
-//! Note: fasteval is a safe math expression parser, not arbitrary code execution.
+//! Evaluates mathematical expressions with the evaluator in
+//! [`expression`](super::expression), which can compute but not execute code.
 
+use super::expression::evaluate;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use fasteval::ez_eval;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// Calculate tool executor.
 ///
 /// Evaluates mathematical expressions with optional variables.
-/// Uses fasteval which only supports mathematical operations, not arbitrary code.
+/// Only mathematical operations are supported, not arbitrary code.
 #[derive(Debug, Default, Clone)]
 pub struct CalculateTool;
 
@@ -82,16 +82,8 @@ impl ToolExecutorTrait for CalculateTool {
                 ));
             }
 
-            // Create namespace with user variables
-            let user_vars = args.variables.unwrap_or_default();
-
-            // Create a callback that provides user variables
-            // fasteval has built-in functions (sin, cos, log, etc.) by default
-            let mut namespace =
-                |name: &str, _args: Vec<f64>| -> Option<f64> { user_vars.get(name).copied() };
-
-            // Evaluate the expression
-            let result = ez_eval(&args.expression, &mut namespace).map_err(|e| {
+            let variables = args.variables.unwrap_or_default();
+            let result = evaluate(&args.expression, &variables).map_err(|e| {
                 ToolError::validation_failed(
                     "calculate",
                     format!("failed to evaluate expression: {e}"),
@@ -243,7 +235,7 @@ mod tests {
     async fn calculate_constants() {
         let tool = CalculateTool::new();
 
-        // fasteval uses pi() and e() as functions
+        // pi() and e() are functions, leaving the bare names free for variables
         let result = tool.execute(json!({"expression": "pi()"})).await.unwrap();
         assert!((result["result"].as_f64().unwrap() - std::f64::consts::PI).abs() < 1e-10);
 

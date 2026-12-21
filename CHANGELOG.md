@@ -58,6 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Each tool call runs in its own actor, supervised by its turn.
 - Dropping a `Conversation::send()` stops its turn. It used to run to the end
   with nobody waiting. A send dropped while still in line is never sent.
+- The `calculate` tool uses a built-in evaluator in place of the `fasteval`
+  crate, last released in 2020. Results are unchanged. Errors now describe the
+  problem in words, calling a variable as a function is an error, and the
+  undocumented `print` function is gone.
 
 ### Fixed
 
