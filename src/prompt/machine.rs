@@ -81,8 +81,6 @@ pub(super) struct ToolRound {
     ledger: PendingRound,
     /// What the model reads for each call already resolved, in call order.
     results: Vec<String>,
-    /// Whether an earlier attempt left this round behind.
-    settling: bool,
 }
 
 impl ToolRound {
@@ -100,7 +98,6 @@ impl ToolRound {
                     .collect(),
             },
             results: Vec::new(),
-            settling: false,
         }
     }
 
@@ -110,7 +107,6 @@ impl ToolRound {
             correlation_id,
             ledger,
             results: Vec::new(),
-            settling: true,
         }
     }
 
@@ -671,7 +667,6 @@ impl TurnMachine {
     /// already resolved: a finished one is reused, and a started one runs
     /// again only if its tool is idempotent.
     fn next_call(&mut self, mut round: ToolRound) -> Step {
-        let settling = round.settling;
         let mut notices = Vec::new();
         while let Some(entry) = round.current() {
             let idempotent = self.config.idempotent_tools.contains(&entry.call.name);
@@ -679,6 +674,11 @@ impl TurnMachine {
                 PendingCallAction::UseStored { result } => round.results.push(result),
                 PendingCallAction::Uncertain { feedback } => {
                     let call = entry.call.clone();
+                    // Settled: another resume reads this answer back instead
+                    // of reporting the call again.
+                    entry.state = PendingCallState::Completed {
+                        result: feedback.clone(),
+                    };
                     self.executed.push(ExecutedToolCall::error(
                         &call.id,
                         &call.name,
@@ -691,9 +691,6 @@ impl TurnMachine {
                         feedback: feedback.clone(),
                     });
                     round.results.push(feedback);
-                }
-                PendingCallAction::Execute if settling => {
-                    return self.run_call(round).after(notices);
                 }
                 PendingCallAction::Execute => {
                     // Stored as started before it runs, so a crash during the
@@ -752,12 +749,7 @@ impl TurnMachine {
         }
         round.results.push(result);
 
-        let step = if round.settling {
-            self.next_call(round)
-        } else {
-            self.save_then(AfterSave::NextCall(round))
-        };
-        step.after(notices)
+        self.save_then(AfterSave::NextCall(round)).after(notices)
     }
 
     /// Adds a finished round to the history, ready for the next request.
@@ -1240,6 +1232,49 @@ mod tests {
         assert_eq!(results[0], "kept");
         assert!(results[1].contains("NOT re-run"), "{}", results[1]);
         assert_eq!(results[2..], ["3", "4"]);
+    }
+
+    #[test]
+    fn settling_a_round_stores_each_call_so_a_second_crash_cannot_repeat_it() {
+        use PendingCallState::{Completed, Pending, Started};
+        let entry = |id: &str, state| PendingToolCall {
+            call: call(id, "write"),
+            state,
+        };
+        let interrupted = ToolRound::interrupted(
+            CorrelationId::new(),
+            PendingRound {
+                assistant_text: String::new(),
+                calls: vec![entry("1", Started), entry("2", Pending)],
+            },
+        );
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                checkpointed: true,
+                ..config()
+            },
+            TurnSeed {
+                rounds_completed: 1,
+                interrupted: Some(interrupted),
+                ..seed()
+            },
+        );
+
+        // The first call is reported as uncertain, and that is settled too:
+        // another resume must not report it a second time.
+        let states = ledger(machine.step(Event::Started)).expect("the round is still open");
+        assert!(
+            matches!(&states[0], Completed { result } if result.contains("NOT re-run")),
+            "{states:?}"
+        );
+        assert_eq!(states[1], Started, "stored before it runs");
+
+        let step = machine.step(Event::Saved);
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call.id == "2"));
+        let states = ledger(machine.step(ran(&call("2", "write"), json!(2))));
+        assert!(
+            matches!(&states.expect("the round is still open")[1], Completed { result } if result == "2")
+        );
     }
 
     fn extracting() -> TurnConfig {

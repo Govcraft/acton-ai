@@ -26,6 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   used to keep running, and billing, until it finished.
 - Usage is counted before `collect()` returns, so asking for it straight
   away includes the request that just finished.
+- A turn that crashes a second time, while settling the calls its first crash
+  interrupted, can no longer run a tool twice that is unsafe to repeat.
 
 ## 0.41.0 - 2026-12-20
 
