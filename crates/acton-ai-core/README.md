@@ -34,4 +34,7 @@ Use a storage layer that prevents rollback and concurrent writers, plus a
 durable host receipt log before allowing delegated side effects.
 
 See the [device turn example](https://github.com/Govcraft/acton-ai/blob/main/examples/device_turn.rs)
-for a host and device working together.
+for a host and device working together. The
+[ESP32 example](https://github.com/Govcraft/acton-ai/tree/main/devices/agent)
+uses the same turn protocol with a portable Acton actor reference, an
+authenticated channel and a replicated host journal.

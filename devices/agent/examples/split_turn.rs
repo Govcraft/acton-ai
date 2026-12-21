@@ -120,32 +120,56 @@ async fn run(board: Board) -> Result<()> {
         })
         .launch()
         .await?;
-    let result=async {
-        let key:TurnKey=TurnId::new().to_string().parse()?;
-        let mut secret=Zeroizing::new([0u8;32]);
-        getrandom::fill(&mut secret[..])?;
-        let mut edge=Edge{service:host::Service::start(&ai,key).await?, channel:Channel::new(Role::Gateway,&secret),lost:None,replayed:false};
-        match board {
-            Board::Native=>{
-                let link=transport::Native{device:Channel::new(Role::Device,&secret),edge:&mut edge};
-                ensure!(scenario::run(link,key).await?==(Stop::Answered,1,true),"unexpected controller result");
-            }
-            board=>transport::board(&board,&mut edge,key,&secret).await?,
-        }
-        ensure!(edge.replayed,"the resumed controller did not retry");
-        let answer=edge.service.finish().await?;
-        ensure!(answer=="23 C is 73.4 F");
-        ensure!(calls.load(Ordering::SeqCst)==1,"delegated tool repeated");
-        ensure!(provider.request_count()==3,"unexpected inference count");
-        let requests=provider.requests();
-        let messages=&requests[2]["messages"];
-        ensure!(messages[2]["content"]=="23" && messages[2]["tool_call_id"]=="read","missing device observation");
-        ensure!(messages[4]["content"]==r#"{"tenths_f":734}"# && messages[4]["tool_call_id"]=="convert","missing host result");
-        println!("PASS {answer}. One device sample, one host conversion, three model rounds and one recovered reply.");
-        Ok(())
-    }.await;
+    let result = exercise(board, &ai, &provider, &calls).await;
     ai.shutdown().await?;
     result
+}
+
+async fn exercise(
+    board: Board,
+    ai: &ActonAI,
+    provider: &MockServer,
+    calls: &AtomicUsize,
+) -> Result<()> {
+    let key: TurnKey = TurnId::new().to_string().parse()?;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut secret[..])?;
+    let mut edge = Edge {
+        service: host::Service::start(ai, key).await?,
+        channel: Channel::new(Role::Gateway, &secret),
+        lost: None,
+        replayed: false,
+    };
+    match board {
+        Board::Native => {
+            let link = transport::Native {
+                device: Channel::new(Role::Device, &secret),
+                edge: &mut edge,
+            };
+            ensure!(
+                scenario::run(link, key).await? == (Stop::Answered, 1, true),
+                "unexpected controller result"
+            );
+        }
+        board => transport::board(&board, &mut edge, key, &secret).await?,
+    }
+    ensure!(edge.replayed, "the resumed controller did not retry");
+    let answer = edge.service.finish().await?;
+    ensure!(answer == "23 C is 73.4 F");
+    ensure!(calls.load(Ordering::SeqCst) == 1, "delegated tool repeated");
+    ensure!(provider.request_count() == 3, "unexpected inference count");
+    let requests = provider.requests();
+    let messages = &requests[2]["messages"];
+    ensure!(
+        messages[2]["content"] == "23" && messages[2]["tool_call_id"] == "read",
+        "missing device observation"
+    );
+    ensure!(
+        messages[4]["content"] == r#"{"tenths_f":734}"# && messages[4]["tool_call_id"] == "convert",
+        "missing host result"
+    );
+    println!("PASS {answer}. One device sample, one host conversion, three model rounds and one recovered reply.");
+    Ok(())
 }
 
 #[tokio::main]

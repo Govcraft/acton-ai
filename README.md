@@ -86,6 +86,11 @@ local tool-capable model with `cargo run --example device_turn`, or run
 `cargo nextest run -p acton-ai --test portable` against the scripted local
 provider. The example accepts an OpenAI-compatible URL and model name.
 
+The [ESP32 example](devices/agent/README.md) runs the controller on a
+classic ESP32, in a C6 emulator or on your development machine. It drops
+a committed tool response and restores the host actor on a different
+voter. The board keeps the same actor reference.
+
 | On the device | On the host |
 | --- | --- |
 | Inspect one tool code and signed 32-bit argument at a time | Validate the batch against offline JSON schemas and project each argument |

@@ -58,7 +58,7 @@ fn main() -> ! {
 fn run(serial: &mut Serial) -> Option<()> {
     static SCHEDULER: Scheduler<1> = Scheduler::new();
     serial.write_all(b"ACTON AI READY\n").ok()?;
-    // The private emulator pipe provisions a fresh channel and turn.
+    // A private USB UART or emulator pipe provisions a fresh channel and turn.
     let channel = {
         let mut key = Zeroizing::new([0; 32]);
         read_exact(serial, &mut key[..]).ok()?;
