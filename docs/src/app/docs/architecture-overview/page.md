@@ -65,6 +65,33 @@ The [device turn example](https://github.com/Govcraft/acton-ai/blob/main/example
 simulates a lost reply and two restarts with RAM journals. Run
 `cargo nextest run -p acton-ai --test portable` for a scripted provider.
 
+### Resume after a device reset and a primary change
+
+The `devices/agent` workspace connects the same decision loop to
+Acton Reactive 11.1. The board samples a simulated thermometer, delegates
+a conversion and asks a single logical host actor for each step. The
+host drops the committed reply and stops the original worker and primary.
+Two remaining voters elect a successor. The example restores the worker
+there and exports the same URI. The sensor and conversion run once each.
+
+Run these commands from the Acton AI root with the Acton Reactive 11.1
+checkout alongside it.
+
+```sh
+export ACTON_REACTIVE_ROOT=../acton-reactive
+devices/agent/run.sh test
+devices/agent/run.sh native
+```
+
+The native run restarts the controller from a RAM journal.
+`devices/agent/run.sh emulate` boots the ESP32-C6 firmware, resets the
+chip, provisions a new authenticated channel and recovers from a two-bank
+flash journal. See `devices/agent/README.md` for prerequisites and the
+classic ESP32 partition layout. The three TLS voters in the example use
+independent local journals on one machine. Production deployments need
+independent failure domains and a supervisor to fence the old writer
+before starting a replacement.
+
 ---
 
 ## Module organization

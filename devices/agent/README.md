@@ -2,8 +2,7 @@
 
 The board decides which tools may run, where they run and when to stop.
 The Acton AI host owns model access, the transcript and a supervised
-conversion tool. The board keeps one actor reference while the host
-changes. No model key, JSON parser, heap or operating system is needed
+conversion tool. The board addresses one logical actor while the host changes. No model key, JSON parser, heap or operating system is needed
 on the board.
 
 ## Run it from the Acton AI repository
@@ -40,18 +39,35 @@ PASS 23 C is 73.4 F. One device sample, one host conversion, three model rounds 
 - For a classic ESP32, load the Espressif Xtensa Rust toolchain environment
   and run `devices/agent/run.sh classic`. This builds
   `devices/agent/firmware/target/xtensa-esp32-none-elf/release/agent-esp`.
-  The script never flashes a board. Use your board's normal flashing
-  procedure on a dedicated development board.
+  The script never flashes a board. Check the partition requirements below
+  before installing the firmware on a dedicated development board.
 - For a board already running this firmware, install Python 3 with pyserial.
   On Linux run `devices/agent/run.sh serial /dev/ttyUSB0` with the correct
-  port. This pulses reset and uses UART0 at 115200 baud. Classic uses RX3
-  and TX1. C6 uses RX17 and TX16. Disconnect any serial monitor first.
+  port. This pulses reset and uses UART0 at 115200 baud. Classic uses GPIO3
+  for RX and GPIO1 for TX. C6 uses GPIO17 and GPIO16. Disconnect any
+  serial monitor first.
 
-Use a private UART. The host provisions a fresh turn ID and a random
-channel key over that trusted connection before exchanging authenticated
-packets. Keep the key out of logs. The simulated drop retains channel
-counters. A cold reboot requires new channel keys and the original turn
-identity to resume an existing turn.
+### Reserve two sectors for the device checkpoint
+
+The example [partition table](firmware/partitions.csv) has a 384 KiB
+factory app and an 8 KiB `acton_turn` data partition. The
+[flash driver](firmware/src/flash.rs) checks the partition type, flags,
+address, size and overlap before using the two 4 KiB sectors. A missing
+partition fails closed. The C6 runner builds a fresh image with that
+layout each time.
+
+On hardware, use an expendable development board with a compatible
+4 MiB flash layout. Save existing contents before changing any layout.
+Install the matching table and app using your board's normal tools. A new
+turn needs both sectors in `acton_turn` erased. An existing checkpoint
+will never be erased to make a new turn fit. After the demo, retain or
+explicitly retire that test partition before starting another turn.
+
+The host provisions a fresh turn ID and random channel key over a private
+UART or emulator pipe. Keep keys and traffic out of logs. After the
+firmware resets, the host provisions the **same turn ID and a new channel
+key**. The firmware must never reuse a key after losing its packet counters.
+The native run keeps its channel counters across a controller restart.
 
 ## Follow one decision through recovery
 
@@ -68,8 +84,9 @@ identity to resume an existing turn.
    stops the worker and shuts down its primary. The other two voters elect a
    successor. The driver restores the worker on the new primary and exports
    it at the original agent URI. The gateway keeps its original grant.
-4. The board reloads its 44-byte checkpoint, advances its routing session
-   and repeats the exact 33-byte request. The replacement worker returns
+4. The firmware reports one sensor sample and triggers a chip reset.
+   It reloads its 44-byte checkpoint from flash, resolves the same actor
+   in the new routing session and repeats the exact 33-byte request. The replacement worker returns
    the same 40-byte response. The driver checks the provider transcript,
    tool counts, final answer and both surviving replicas' state roots.
 
@@ -82,12 +99,13 @@ Your supervisor must fence the old writer and restore the replacement
 worker. Acton routes messages to the new export. A running Rust future
 does not move between machines.
 
-The fixture uses two 128-byte `RamFlash` banks. The controller restarts
-within the same boot. For power loss use an `acton_core::storage::Flash`
-driver with two independently erasable banks and protect the journal
-against rollback. Use one writer per turn and retain the key, limits and
-tool contracts. The host demo limits an image to 5,500 bytes and deletes
-the journals on exit. Protect real transcripts and tool inputs at rest.
+The native fixture uses two 128-byte `RamFlash` banks. The ESP firmware
+uses actual flash operations and performs a software reset after a commit.
+This test does not cut power in the middle of a flash operation. Protect
+the journal against rollback and account for erase endurance. Use one writer
+per turn and retain the ID, limits and tool contracts. The host demo limits
+an image to 5,500 bytes and deletes the journals on exit. Protect real
+transcripts and tool inputs at rest.
 
 A saved reply prevents the demonstrated duplicate tool call. For an
 interrupted external action, reconcile with the target system or use an

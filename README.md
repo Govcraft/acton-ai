@@ -89,7 +89,8 @@ provider. The example accepts an OpenAI-compatible URL and model name.
 The [ESP32 example](devices/agent/README.md) runs the controller on a
 classic ESP32, in a C6 emulator or on your development machine. It drops
 a committed tool response and restores the host actor on a different
-voter. The board keeps the same actor reference.
+voter. After a reset the board reads its checkpoint from flash, opens a
+fresh authenticated channel and calls the same logical actor.
 
 | On the device | On the host |
 | --- | --- |
