@@ -1,10 +1,11 @@
 //! One turn, as an actor.
 //!
 //! A [`Turn`] owns the [`TurnMachine`] and nothing else decides what happens
-//! next. Whatever the machine asks for (a provider request, a tool call, a
-//! checkpoint write) runs off the mailbox and comes back as a [`Reported`]
-//! message, so the actor can always be cancelled, and never waits inside a
-//! handler for something slow.
+//! next. Whatever the machine asks for (a provider request, a checkpoint
+//! write) runs off the mailbox and comes back as a [`Reported`] message, so the
+//! actor can always be cancelled, and never waits inside a handler for
+//! something slow. A tool call is an actor of its own, which the turn
+//! supervises: see [`tool_call`].
 //!
 //! ```text
 //! Begin ─→ Claiming ─→ Preparing ─→ Running ─→ Closing ─→ stopped
@@ -17,19 +18,20 @@
 //! what balances `TurnStarted` with `TurnFinished`, writes the audit entry,
 //! and frees the checkpoint, however the turn ended.
 //!
-//! [`Turns`] supervises them. Turns are supervised children rather than
-//! top-level actors because a runtime on acton-reactive 10 keeps every
-//! top-level actor it ever started, while a child can be released.
+//! [`Turns`] supervises them, so a shutdown reaches every turn and what each
+//! one was doing.
 
 use super::caller::{Answer, Line, PanicPayload};
 use super::driver::{Done, TurnDriver};
 use super::machine::{Completion, Event, Next, Notice, TurnMachine};
+use super::tool_call::{self, Answer as CallAnswer, ToolCallFinished, ToolOutcome, ToolStep};
 use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
 use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
 use crate::messages::{TurnLifecycle, TurnOutcome, Usage};
+use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::CorrelationId;
@@ -47,14 +49,14 @@ use tracing::Instrument;
 ///
 /// Messages are shared between their recipients, so a handler sees only a
 /// reference. This lets the one handler meant to have the value take it.
-struct Parcel<T>(Arc<Mutex<Option<T>>>);
+pub(super) struct Parcel<T>(Arc<Mutex<Option<T>>>);
 
 impl<T> Parcel<T> {
-    fn new(value: T) -> Self {
+    pub(super) fn new(value: T) -> Self {
         Self(Arc::new(Mutex::new(Some(value))))
     }
 
-    fn take(&self) -> Option<T> {
+    pub(super) fn take(&self) -> Option<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
@@ -120,18 +122,23 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     });
 
     turns.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
-        // The supervisor keeps a stopped child's record until it is released.
-        // Releasing waits on this same mailbox, so it cannot happen in here.
-        let supervisor = actor.handle().clone();
-        let child = ctx.message().child_id.clone();
-        actor.handle().tracker().spawn(async move {
-            if let Err(error) = supervisor.release(&child).await {
-                tracing::debug!(%child, %error, "a finished turn was not released");
-            }
-        });
+        release(actor.handle(), &ctx.message().child_id);
     });
 
     turns.start().await
+}
+
+/// Forgets a child that has stopped, whose record the supervisor would
+/// otherwise keep.
+fn release(supervisor: &ActorHandle, child: &Ern) {
+    let (handle, child) = (supervisor.clone(), child.clone());
+    // Releasing waits on the supervisor's mailbox, so it cannot happen in the
+    // handler that asked for it.
+    supervisor.tracker().spawn(async move {
+        if let Err(error) = handle.release(&child).await {
+            tracing::debug!(%child, %error, "a stopped actor was not released");
+        }
+    });
 }
 
 /// Hands a turn to the supervisor.
@@ -191,7 +198,29 @@ enum Report {
     Claimed(Result<(), ActonAIError>),
     Prepared(Result<Prepared, ActonAIError>),
     Performed(Box<TurnDriver>, Done),
+    Called {
+        outcome: ToolOutcome,
+        executed: ExecutedToolCall,
+        admitted: bool,
+    },
     Panicked(PanicPayload),
+}
+
+impl From<CallAnswer> for Report {
+    fn from(answer: CallAnswer) -> Self {
+        match answer {
+            CallAnswer::Finished {
+                outcome,
+                executed,
+                admitted,
+            } => Self::Called {
+                outcome,
+                executed,
+                admitted,
+            },
+            CallAnswer::Panicked(payload) => Self::Panicked(payload),
+        }
+    }
 }
 
 /// What a turn turned out to need once its checkpoint was read.
@@ -215,6 +244,8 @@ enum Stage {
     Running(Box<TurnMachine>),
     /// Waiting before a request is sent again.
     Resting(Box<TurnMachine>, Box<TurnDriver>),
+    /// Waiting for a tool call to answer.
+    Calling(Box<TurnMachine>, Box<TurnDriver>),
     Closing,
 }
 
@@ -225,6 +256,7 @@ impl Stage {
             Self::Preparing => "preparing",
             Self::Running(_) => "running",
             Self::Resting(..) => "resting",
+            Self::Calling(..) => "calling",
             Self::Closing => "closing",
         }
     }
@@ -234,6 +266,7 @@ impl Stage {
 enum Pending {
     Work(runtime::task::JoinHandle<()>),
     Pause(ScheduledSend),
+    Call(tool_call::Call),
 }
 
 impl Pending {
@@ -241,6 +274,7 @@ impl Pending {
         match self {
             Self::Work(task) => task.abort(),
             Self::Pause(timer) => timer.cancel(),
+            Self::Call(call) => call.stop(),
         }
     }
 }
@@ -331,6 +365,19 @@ fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>
         if awaits(actor, ctx.message().step) {
             rested(actor);
         }
+    });
+    turn.mutate_on_sync::<ToolCallFinished>(|actor, ctx| {
+        let message = ctx.message();
+        if awaits(actor, message.step) {
+            if let Some(answer) = message.answer.take() {
+                reported(actor, answer.into());
+            }
+        }
+    });
+    turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
+        let child = &ctx.message().child_id;
+        release(actor.handle(), child);
+        lost(actor, child);
     });
     turn.before_stop(shut_down);
 }
@@ -504,7 +551,25 @@ fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {
             match done {
                 Done::Event(event) => advance(actor, machine, driver, *event),
                 Done::Rest(delay) => rest(actor, machine, driver, delay),
+                Done::Call(step) => call(actor, machine, driver, *step),
             }
+        }
+        Report::Called {
+            outcome,
+            executed,
+            admitted,
+        } => {
+            let stage = std::mem::replace(&mut run.stage, Stage::Closing);
+            let Stage::Calling(machine, mut driver) = stage else {
+                return;
+            };
+            // Only once a call is admitted, so a refusal does not consume the
+            // very budget it was refused against.
+            if admitted {
+                driver.counts.record(&executed.name);
+            }
+            let event = Event::ToolFinished { outcome, executed };
+            advance(actor, machine, driver, event);
         }
     }
 }
@@ -584,6 +649,52 @@ fn rested(actor: &mut ManagedActor<Started, Turn>) {
     run.pending = None;
     if let Stage::Resting(machine, driver) = std::mem::replace(&mut run.stage, Stage::Closing) {
         advance(actor, machine, driver, Event::BackoffElapsed);
+    }
+}
+
+/// Starts a tool call as a child of this turn.
+fn call(
+    actor: &mut ManagedActor<Started, Turn>,
+    machine: Box<TurnMachine>,
+    driver: Box<TurnDriver>,
+    step: ToolStep,
+) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.stage = Stage::Calling(machine, driver);
+    run.step += 1;
+    let (number, log) = (run.step, run.identity.log.clone());
+    match tool_call::start(actor, number, step, log) {
+        Ok(call) => {
+            if let Some(run) = actor.model.run.as_mut() {
+                run.pending = Some(Pending::Call(call));
+            }
+        }
+        Err(error) => {
+            let error = format!("could not start a tool call: {error}");
+            close(
+                actor,
+                Ending::Failed(ActonAIError::prompt_failed(error)),
+                None,
+            );
+        }
+    }
+}
+
+/// Fails the turn if `child` is the call it is still waiting for.
+///
+/// Whether the tool ran is unknown, so the model cannot be told either way. A
+/// checkpointed turn can still be resumed, and settles the call then.
+fn lost(actor: &mut ManagedActor<Started, Turn>, child: &Ern) {
+    let pending = actor
+        .model
+        .run
+        .as_ref()
+        .and_then(|run| run.pending.as_ref());
+    if matches!(pending, Some(Pending::Call(call)) if call.child == *child) {
+        let error = ActonAIError::prompt_failed("a tool call stopped without answering");
+        close(actor, Ending::Failed(error), None);
     }
 }
 

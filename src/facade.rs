@@ -87,6 +87,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The default provider name used when registering single providers.
 pub const DEFAULT_PROVIDER_NAME: &str = "default";
@@ -179,6 +180,8 @@ pub(crate) struct ActonAIInner {
     /// Resolved at launch from the cascade:
     /// `DEFAULT_MAX_TOOL_ROUNDS → [defaults] TOML → builder override`.
     pub(crate) default_max_tool_rounds: usize,
+    /// How long one tool call may run, seeded into every new `PromptBuilder`.
+    pub(crate) default_tool_timeout: Option<Duration>,
     /// Default context window applied to every [`Conversation`](crate::conversation::Conversation).
     ///
     /// Resolved at launch from the cascade:
@@ -525,6 +528,13 @@ impl ActonAI {
     #[must_use]
     pub fn default_max_tool_rounds(&self) -> usize {
         self.inner.default_max_tool_rounds
+    }
+
+    /// Returns how long one tool call may run unless its prompt says
+    /// otherwise. `None` means there is no limit.
+    #[must_use]
+    pub fn default_tool_timeout(&self) -> Option<Duration> {
+        self.inner.default_tool_timeout
     }
 
     /// Returns an iterator over the names of all registered providers.
@@ -1554,6 +1564,8 @@ pub struct ActonAIBuilder {
     /// in the TOML, else fall back to
     /// [`DEFAULT_MAX_TOOL_ROUNDS`](crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)".
     default_max_tool_rounds: Option<usize>,
+    /// How long one tool call may run. Builder beats TOML.
+    default_tool_timeout: Option<Duration>,
     /// Context-window settings loaded from `[context]` in the TOML via
     /// [`apply_config`](Self::apply_config).
     context_config: Option<crate::config::ContextFileConfig>,
@@ -1757,6 +1769,22 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.default_max_tool_rounds = Some(max);
+        self
+    }
+
+    /// Limits how long each tool call may run. **No limit by default.**
+    ///
+    /// A tool that runs out of time is stopped, and the model is told so it
+    /// can try something else. Its effects up to that point stand. Waiting for
+    /// an approval hook does not count toward the limit.
+    ///
+    /// Takes precedence over `tool_timeout_secs` under `[defaults]` in a
+    /// config file.
+    /// [`PromptBuilder::tool_timeout`](crate::prompt::PromptBuilder::tool_timeout)
+    /// overrides it for one prompt.
+    #[must_use]
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.default_tool_timeout = Some(limit);
         self
     }
 
@@ -2129,7 +2157,7 @@ impl ActonAIBuilder {
     ///
     /// This is the human-in-the-loop seam: the hook may approve, approve a
     /// rewritten set of arguments, or refuse with a reason. It is awaited on
-    /// the prompt loop's own task, so a hook that waits for a person holds the
+    /// the tool call's own task, so a hook that waits for a person holds the
     /// turn open — which is the point.
     ///
     /// A hook cannot be written in TOML, so this applies to whichever policy
@@ -2431,6 +2459,9 @@ impl ActonAIBuilder {
             }
             if self.usage_tracking.is_none() {
                 self.usage_tracking = defaults.usage_tracking;
+            }
+            if self.default_tool_timeout.is_none() {
+                self.default_tool_timeout = defaults.tool_timeout_secs.map(Duration::from_secs);
             }
         }
 
@@ -3388,6 +3419,7 @@ impl ActonAIBuilder {
                 sandbox_factory,
                 sandbox_config,
                 default_max_tool_rounds,
+                default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 compaction,
                 accountant,
@@ -4669,6 +4701,38 @@ mod tests {
             .expect("launch");
 
         assert_eq!(runtime.default_max_tool_rounds(), 33);
+    }
+
+    #[tokio::test]
+    async fn the_tool_timeout_comes_from_the_builder_then_the_file() {
+        let launch = |builder: ActonAIBuilder, seconds: u64| {
+            let config = crate::config::ActonAIConfig {
+                defaults: Some(
+                    crate::config::ActonAIDefaults::new().with_tool_timeout_secs(seconds),
+                ),
+                ..crate::config::ActonAIConfig::new()
+                    .with_provider("ollama", crate::config::NamedProviderConfig::ollama("test"))
+                    .with_default_provider("ollama")
+            };
+            builder.apply_config(config).expect("apply_config").launch()
+        };
+
+        let from_file = launch(ActonAI::builder(), 45).await.expect("launch");
+        assert_eq!(
+            from_file.default_tool_timeout(),
+            Some(Duration::from_secs(45))
+        );
+
+        let builder = ActonAI::builder().tool_timeout(Duration::from_secs(7));
+        let from_builder = launch(builder, 45).await.expect("launch");
+        assert_eq!(
+            from_builder.default_tool_timeout(),
+            Some(Duration::from_secs(7))
+        );
+
+        // Zero is how a file says "no limit".
+        let unlimited = launch(ActonAI::builder(), 0).await.expect("launch");
+        assert_eq!(unlimited.default_tool_timeout(), None);
     }
 
     #[tokio::test]

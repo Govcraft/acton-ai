@@ -48,9 +48,9 @@ use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, TurnLifecycle, Usage,
+    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, Usage,
 };
-use crate::stream::{CollectedResponse, ExecutedToolCall, StreamContext};
+use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
@@ -58,18 +58,21 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use sync_wrapper::SyncWrapper;
 
 mod caller;
 mod collector;
 mod driver;
 mod machine;
+mod tool_call;
 mod turn;
 use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
+use tool_call::ToolOutcome;
 pub(crate) use turn::start_turns;
 use turn::Prepared;
 
@@ -453,6 +456,8 @@ pub struct PromptBuilder {
     tools: Vec<ToolSpec>,
     /// Maximum tool execution rounds (default: 10)
     max_tool_rounds: usize,
+    /// How long one tool call may run. Zero and `None` both mean no limit.
+    tool_timeout: Option<Duration>,
     /// Name of the provider to use (None = default provider)
     provider_name: Option<String>,
     /// Optional sampling parameters for this prompt
@@ -493,6 +498,7 @@ impl PromptBuilder {
     #[must_use]
     pub(crate) fn new(runtime: ActonAI, user_content: String) -> Self {
         let max_tool_rounds = runtime.default_max_tool_rounds();
+        let tool_timeout = runtime.default_tool_timeout();
         Self {
             runtime,
             user_content,
@@ -501,6 +507,7 @@ impl PromptBuilder {
             callbacks: StreamCallbacks::default(),
             tools: Vec::new(),
             max_tool_rounds,
+            tool_timeout,
             provider_name: None,
             sampling: None,
             structured: None,
@@ -908,6 +915,21 @@ impl PromptBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.max_tool_rounds = max;
+        self
+    }
+
+    /// Limits how long each tool call in this prompt may run.
+    ///
+    /// A tool that runs out of time is stopped, and the model is told so it
+    /// can try something else. Its effects up to that point stand. Waiting for
+    /// an approval hook does not count toward the limit.
+    ///
+    /// Overrides the runtime's
+    /// [`tool_timeout`](crate::facade::ActonAIBuilder::tool_timeout).
+    /// [`Duration::ZERO`] lifts it. There is no limit by default.
+    #[must_use]
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.tool_timeout = Some(limit);
         self
     }
 
@@ -1430,6 +1452,7 @@ impl PromptBuilder {
             callbacks: _,
             tools,
             max_tool_rounds,
+            tool_timeout,
             provider_name,
             sampling,
             structured,
@@ -1651,6 +1674,7 @@ impl PromptBuilder {
             fingerprint: checkpoint_fingerprint,
             line,
             tools,
+            tool_timeout: tool_timeout.filter(|limit| !limit.is_zero()),
             tool_definitions,
             sampling,
             counts: crate::policy::TurnCounts::new(),
@@ -2023,547 +2047,6 @@ pub(crate) struct RoundResult {
     /// [`crate::messages::LLMStreamEnd::transient_error`]. The prompt loop keys its bounded
     /// re-dispatch off this, so a permanent failure is never retried.
     pub(crate) transient_error: Option<String>,
-}
-
-/// Render a successful tool result as a single-line preview for the
-/// [`LLMStreamToolResult`] broadcast. Picks a salient string field when the
-/// payload is a JSON object (`output`, `stdout`, `content`, `text`,
-/// `result`), otherwise falls back to a compact JSON rendering. Newlines
-/// are flattened so the preview stays on one line; oversized strings are
-/// truncated with an ellipsis.
-fn summarize_tool_value(value: &serde_json::Value, max: usize) -> String {
-    if let Some(obj) = value.as_object() {
-        for key in ["output", "stdout", "content", "text", "result"] {
-            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-                return flatten_and_truncate(v, max);
-            }
-        }
-    }
-    if let Some(s) = value.as_str() {
-        return flatten_and_truncate(s, max);
-    }
-    let rendered = serde_json::to_string(value).unwrap_or_else(|_| "<result>".to_string());
-    flatten_and_truncate(&rendered, max)
-}
-
-/// Render a tool error message as a compact single-line preview.
-fn summarize_error(msg: &str, max: usize) -> String {
-    flatten_and_truncate(msg, max)
-}
-
-fn flatten_and_truncate(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
-    if flat.chars().count() <= max {
-        flat
-    } else {
-        let cut: String = flat.chars().take(max).collect();
-        format!("{cut}…")
-    }
-}
-
-/// What happened to one tool call, in the form the next round needs it.
-///
-/// The loop cannot use a plain `Result` here because refusal is a third
-/// thing: not a value the tool returned, and not a failure it suffered. The
-/// model is told about all three, but in different words.
-#[derive(Debug)]
-enum ToolOutcome {
-    /// The tool ran, successfully or not.
-    Ran(Result<serde_json::Value, ToolError>),
-    /// The gate refused the call, with the text the model reads.
-    Refused(String),
-}
-
-impl ToolOutcome {
-    /// The string that goes back to the model as this call's tool result.
-    fn as_tool_result(&self) -> String {
-        match self {
-            Self::Ran(Ok(value)) => serde_json::to_string(value).unwrap_or_default(),
-            Self::Ran(Err(error)) => format!("Error: {error}"),
-            Self::Refused(feedback) => feedback.clone(),
-        }
-    }
-}
-
-/// Everything one tool call needs that does not change between calls.
-///
-/// Assembled per call from borrows the round loop already holds; nothing here
-/// is cloned. It exists so [`Self::run`] can carry the whole gate → execute →
-/// record sequence without adding eight more locals to a loop body that is
-/// already long.
-struct ToolStep<'a> {
-    /// The provider actor, used only as a broadcast source.
-    provider_handle: &'a ActorHandle,
-    /// The turn's span, parent of this call's tool span.
-    turn: &'a crate::telemetry::spans::TurnSpan,
-    /// The turn being served.
-    turn_id: &'a TurnId,
-    /// The correlation ID of the round that asked for this call.
-    correlation_id: &'a CorrelationId,
-    /// The conversation this turn belongs to, when it belongs to one.
-    conversation_id: Option<&'a crate::types::ConversationId>,
-    /// Where the caller hears the call's result.
-    line: &'a Line,
-    /// The gate, when one is configured.
-    policy: Option<&'a crate::policy::ToolPolicy>,
-    /// The audit log and its settings, when a trail is configured.
-    audit: Option<&'a (ActorHandle, crate::audit::AuditConfig)>,
-    /// Whether the call runs inside a turn resumed from a checkpoint.
-    ///
-    /// Stamped onto the audit entry, so the trail distinguishes a first-run
-    /// execution from one performed by a restarted process picking up an
-    /// interrupted turn.
-    resumed: bool,
-}
-
-impl ToolStep<'_> {
-    /// Gates one tool call, runs it if admitted, and records what happened.
-    ///
-    /// Returns the outcome the round loop feeds back to the model and the
-    /// record it keeps for the caller. Every path through this function
-    /// produces both — a refused call and a failed call are as reportable as
-    /// a successful one, and an audit trail with holes in it is not evidence
-    /// of anything.
-    async fn run(
-        &self,
-        tools: &[ToolSpec],
-        counts: &mut crate::policy::TurnCounts,
-        tool_call: &ToolCall,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        let started = std::time::Instant::now();
-
-        // The bracket opens before the gate is consulted, so a call the gate
-        // goes on to refuse is announced exactly like one that runs. This is
-        // the doctrine `TurnLifecycle` documents: a consumer mapping these
-        // onto a protocol where a result may only follow an announced call
-        // must never have to synthesize a start it never saw. The cost is
-        // that a refused tool appears in an observer's status line for as
-        // long as the gate deliberates, which is the honest picture — the
-        // call was proposed, and something had to decide about it.
-        self.start_tool(tool_call).await;
-
-        // The strict trail's guard comes before the policy: a call the trail
-        // cannot record is refused whatever the policy would have said, and
-        // the refusal itself goes through the same recording path so the
-        // attempt is in the trail — or, if the trail is what failed, in the
-        // failure count.
-        if let Some((reason, decided_by)) = self.audit_guard(tools, tool_call).await {
-            return self.refuse(tool_call, &reason, decided_by, started).await;
-        }
-
-        let gate = self.decide(tool_call, counts).await;
-
-        let (arguments, decided_by) = match gate {
-            crate::policy::GateOutcome::Deny { reason, decided_by } => {
-                return self.refuse(tool_call, &reason, decided_by, started).await;
-            }
-            crate::policy::GateOutcome::Allow {
-                arguments,
-                decided_by,
-            } => (arguments, decided_by),
-        };
-
-        // Recorded only once the call is admitted, so a refusal does not
-        // consume the very budget it was refused against.
-        counts.record(&tool_call.name);
-
-        self.execute(tools, tool_call, arguments, decided_by, started)
-            .await
-    }
-
-    /// Opens the observation bracket for one call.
-    ///
-    /// Carries the arguments the *model* proposed, not the ones that will
-    /// run: at this point the gate has not been consulted, so a hook has had
-    /// no chance to rewrite them and the proposed set is the only one that
-    /// exists. What actually ran is the audit trail's business.
-    ///
-    /// When a trail is configured, the arguments pass through its redactor
-    /// first, exactly as the trail's own entries do: this broadcast fans out
-    /// to every [`TurnLifecycle`] subscriber's mailbox — the introspection
-    /// actor, an embedder's lifecycle forwarder — and those mailboxes are
-    /// precisely the places the redaction config promises a secret never
-    /// reaches. Publishing raw here would keep the secret out of the audit
-    /// file while delivering it to every UI and log downstream of the
-    /// broker.
-    async fn start_tool(&self, tool_call: &ToolCall) {
-        let arguments = match self.audit {
-            Some((_, config)) => config.redactor().redact(&tool_call.arguments),
-            None => tool_call.arguments.clone(),
-        };
-        self.provider_handle
-            .broadcast(TurnLifecycle::ToolStarted {
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                arguments,
-            })
-            .await;
-    }
-
-    /// Closes the bracket [`Self::start_tool`] opened, however the call ended.
-    ///
-    /// Both events carry the same verdict and the same text, so an observer
-    /// watching only one of them reaches the same conclusion. Callers settle
-    /// `success` and `summary` before calling this, which is what makes that
-    /// possible.
-    async fn finish_tool(&self, tool_call: &ToolCall, success: bool, summary: String) {
-        self.provider_handle
-            .broadcast(TurnLifecycle::ToolFinished {
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                success,
-                summary: summary.clone(),
-            })
-            .await;
-
-        self.provider_handle
-            .broadcast(crate::messages::LLMStreamToolResult {
-                correlation_id: self.correlation_id.clone(),
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                success,
-                summary,
-            })
-            .await;
-    }
-
-    /// The strict trail's guard: refuses a mutating call the trail can no
-    /// longer vouch for.
-    ///
-    /// `None` — no opinion — unless the trail is configured strict *and* the
-    /// tool is not declared idempotent. A tool the loop cannot find is
-    /// treated as non-idempotent: not knowing what a call does is no reason
-    /// to let it run unrecorded. Otherwise the audit actor is asked for its
-    /// health, and both a degraded answer and no answer at all are refusals.
-    /// Fail closed: an unreachable writer is exactly the case a strict trail
-    /// exists to be strict about.
-    ///
-    /// This is race-free against the previous call's append because under
-    /// strict durability that append was acknowledged — and its outcome
-    /// folded into the health — before this call was considered.
-    async fn audit_guard(
-        &self,
-        tools: &[ToolSpec],
-        tool_call: &ToolCall,
-    ) -> Option<(crate::policy::DenialReason, crate::policy::Decider)> {
-        let (handle, config) = self.audit?;
-        if !config.is_strict() || tool_is_idempotent(tools, &tool_call.name) {
-            return None;
-        }
-
-        let reason = match handle.ask(crate::audit::GetAuditHealth).await {
-            Ok(health) if health.is_degraded() => crate::policy::DenialReason::AuditDegraded {
-                failures: health.failures,
-                last_error: health.last_error,
-            },
-            Ok(_) => return None,
-            Err(error) => crate::policy::DenialReason::AuditUnreachable {
-                error: error.to_string(),
-            },
-        };
-
-        Some((reason, crate::policy::Decider::AuditGuard))
-    }
-
-    /// Applies the policy, or admits everything when there is none.
-    async fn decide(
-        &self,
-        tool_call: &ToolCall,
-        counts: &crate::policy::TurnCounts,
-    ) -> crate::policy::GateOutcome {
-        let Some(policy) = self.policy else {
-            return crate::policy::GateOutcome::Allow {
-                arguments: tool_call.arguments.clone(),
-                decided_by: crate::policy::Decider::NoPolicy,
-            };
-        };
-
-        policy
-            .decide(
-                crate::policy::ToolInvocation {
-                    tool_name: tool_call.name.clone(),
-                    arguments: tool_call.arguments.clone(),
-                    tool_call_id: tool_call.id.clone(),
-                    correlation_id: self.correlation_id.clone(),
-                    turn_id: self.turn_id.clone(),
-                },
-                counts,
-            )
-            .await
-    }
-
-    /// Handles a call the gate refused.
-    async fn refuse(
-        &self,
-        tool_call: &ToolCall,
-        reason: &crate::policy::DenialReason,
-        decided_by: crate::policy::Decider,
-        started: std::time::Instant,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        tracing::info!(
-            tool = %tool_call.name,
-            decided_by = %decided_by,
-            %reason,
-            "tool call refused by policy",
-        );
-
-        // Closes the bracket `run` opened before the gate was consulted. A
-        // refusal is something an operator watching a chat session needs to
-        // see, and `success: false` is exactly what the REPL already renders
-        // as a failed call.
-        let summary = summarize_error(&reason.to_string(), 200);
-        self.finish_tool(tool_call, false, summary).await;
-
-        self.record(
-            tool_call,
-            &tool_call.arguments,
-            crate::audit::AuditOutcome::Denied {
-                reason: reason.to_string(),
-            },
-            crate::audit::AuditDecision::refused(decided_by),
-            None,
-            started,
-        )
-        .await;
-
-        // `ExecutedToolCall` has no refusal variant and public fields, so
-        // adding one would break every caller that builds it by literal. The
-        // caller-facing record says the call did not happen and why; the
-        // structured decision lives in the audit entry, which is the artifact
-        // that has to be precise about it.
-        let executed = ExecutedToolCall::error(
-            &tool_call.id,
-            &tool_call.name,
-            tool_call.arguments.clone(),
-            format!("denied by policy: {reason}"),
-        );
-
-        (
-            ToolOutcome::Refused(crate::policy::denial_feedback(reason)),
-            executed,
-        )
-    }
-
-    /// Runs a call the gate admitted, with the arguments the gate settled on.
-    async fn execute(
-        &self,
-        tools: &[ToolSpec],
-        tool_call: &ToolCall,
-        arguments: serde_json::Value,
-        decided_by: crate::policy::Decider,
-        started: std::time::Instant,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        // Child of the turn, not of the round: the tool runs after its round
-        // has closed, and nesting it under a finished span would misreport
-        // when it ran.
-        let tool_span = self.turn.tool(&tool_call.name);
-
-        // Kept only when there is a trail to write it to: the entry must
-        // describe the call that actually ran, and a hook may have rewritten
-        // it into something the model never proposed.
-        let recorded_arguments = self.audit.map(|_| arguments.clone());
-
-        let result = execute_tool(tools, tool_call, arguments).await;
-        self.line.tool_returned(&tool_call.name, &result).await;
-
-        // Settled before the bracket closes, because `finish_tool` puts the
-        // same verdict and the same text on both events it publishes: an
-        // observer watching only one of them has to reach the same conclusion
-        // as one watching the other.
-        let (success, summary) = match &result {
-            Ok(value) => (true, summarize_tool_value(value, 200)),
-            Err(e) => (false, summarize_error(&e.to_string(), 200)),
-        };
-        self.finish_tool(tool_call, success, summary.clone()).await;
-
-        let tool_outcome = if result.is_ok() {
-            crate::telemetry::metrics::OUTCOME_OK
-        } else {
-            crate::telemetry::metrics::OUTCOME_ERROR
-        };
-        crate::telemetry::metrics::record_tool_duration(
-            &tool_call.name,
-            tool_outcome,
-            started.elapsed().as_secs_f64(),
-        );
-        // Name and outcome only. The arguments and the result are user data
-        // of unbounded size and are never recorded — see
-        // `crate::telemetry::spans`.
-        tool_span.finish(tool_outcome);
-
-        let audit_outcome = match (&result, self.audit) {
-            // Summarized from a redacted copy of the result, not the raw one.
-            // A tool that echoes part of its input back — and plenty do —
-            // would otherwise write into the file the very secret that was
-            // stripped out of the arguments one field earlier.
-            (Ok(value), Some((_, config))) => crate::audit::AuditOutcome::Success {
-                summary: summarize_tool_value(&config.redactor().redact(value), 200),
-            },
-            (Ok(_), None) => crate::audit::AuditOutcome::Success { summary },
-            // An error is prose, not structured data, so key-based redaction
-            // has nothing to match on. It is bounded, and it is the tool's own
-            // words about its own failure.
-            (Err(_), _) => crate::audit::AuditOutcome::Error { message: summary },
-        };
-        let response_size_bytes = result
-            .as_ref()
-            .ok()
-            .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
-        self.record(
-            tool_call,
-            recorded_arguments.as_ref().unwrap_or(&tool_call.arguments),
-            audit_outcome,
-            crate::audit::AuditDecision::approved(decided_by),
-            response_size_bytes,
-            started,
-        )
-        .await;
-
-        let executed = match &result {
-            Ok(value) => ExecutedToolCall::success(
-                &tool_call.id,
-                &tool_call.name,
-                tool_call.arguments.clone(),
-                value.clone(),
-            ),
-            Err(e) => ExecutedToolCall::error(
-                &tool_call.id,
-                &tool_call.name,
-                tool_call.arguments.clone(),
-                e.to_string(),
-            ),
-        };
-
-        (ToolOutcome::Ran(result), executed)
-    }
-
-    /// Writes the settlement's verdict on a call it declined to re-run.
-    ///
-    /// A started, non-idempotent call from an interrupted round may or may
-    /// not have had its effect, and the decision not to run it again is
-    /// itself an auditable event. The first attempt crashed before it could
-    /// record anything, so without this entry the trail would hold no trace
-    /// of a call the response's `tool_calls` reports — on the one path whose
-    /// stated purpose is making crash recovery auditable.
-    async fn record_uncertain(&self, tool_call: &ToolCall, feedback: &str) {
-        self.record(
-            tool_call,
-            &tool_call.arguments,
-            crate::audit::AuditOutcome::Uncertain {
-                message: feedback.to_string(),
-            },
-            crate::audit::AuditDecision::refused(crate::policy::Decider::Settlement),
-            None,
-            std::time::Instant::now(),
-        )
-        .await;
-    }
-
-    /// Appends one entry to the trail, if a trail is configured.
-    ///
-    /// Best effort is fire-and-forget by design: the entry is `send`, not
-    /// `ask`, so the turn is never blocked waiting on a disk. Ordering still
-    /// holds — the audit actor's mailbox is FIFO and its handler is
-    /// sequential — which is what the hash chain needs and all it needs.
-    ///
-    /// Strict is an `ask`: the loop waits for the entry's receipt, so the
-    /// record of one call is durable before the next call is considered.
-    async fn record(
-        &self,
-        tool_call: &ToolCall,
-        arguments: &serde_json::Value,
-        outcome: crate::audit::AuditOutcome,
-        decision: crate::audit::AuditDecision,
-        response_size_bytes: Option<u64>,
-        started: std::time::Instant,
-    ) {
-        let Some((handle, config)) = self.audit else {
-            return;
-        };
-
-        let record = crate::audit::InvocationRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            correlation_id: self.correlation_id.clone(),
-            conversation_id: self.conversation_id.cloned(),
-            user: config.user().map(str::to_owned),
-            turn_id: self.turn_id.clone(),
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            // Redacted here, at the boundary, so a secret never reaches the
-            // actor's mailbox — let alone its file.
-            arguments: config.redactor().redact(arguments),
-            outcome,
-            decision,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            response_size_bytes,
-            resumed: self.resumed,
-        };
-
-        if !config.is_strict() {
-            handle
-                .send(crate::audit::RecordInvocation::new(record))
-                .await;
-            return;
-        }
-
-        // Strict: wait for the receipt. The entry is on disk — or known not
-        // to be — before the loop considers the next call, which is what
-        // lets `audit_guard` read the health without racing this append.
-        // Enforcement is the guard's job on the next call; here a failure
-        // is only logged, because the tool already ran.
-        match handle
-            .ask(crate::audit::RecordInvocationDurably::new(record))
-            .await
-        {
-            Ok(crate::audit::AppendReceipt::Failed { sequence, error }) => {
-                tracing::error!(
-                    tool = %tool_call.name,
-                    sequence,
-                    %error,
-                    "the audit entry for this call did not reach the disk",
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::error!(
-                    tool = %tool_call.name,
-                    %error,
-                    "the audit log did not acknowledge this call's entry",
-                );
-            }
-        }
-    }
-}
-
-/// Whether `tool_name` is declared idempotent by the tools offered this
-/// round.
-///
-/// A name the round does not know is *not* idempotent: the loop cannot vouch
-/// for what it does not have a definition for.
-fn tool_is_idempotent(tools: &[ToolSpec], tool_name: &str) -> bool {
-    tools
-        .iter()
-        .any(|spec| spec.definition.name == tool_name && spec.definition.idempotent)
-}
-
-/// Executes a single tool call.
-///
-/// `arguments` is passed separately rather than read off `tool_call` because
-/// an approval hook may rewrite them — the call the model asked for and the
-/// call that runs are not always the same, and the difference is exactly what
-/// the gate exists to express.
-async fn execute_tool(
-    tools: &[ToolSpec],
-    tool_call: &ToolCall,
-    arguments: serde_json::Value,
-) -> Result<serde_json::Value, ToolError> {
-    let spec = tools
-        .iter()
-        .find(|spec| spec.definition.name == tool_call.name)
-        .ok_or_else(|| ToolError::not_found(&tool_call.name))?;
-    spec.executor.call(arguments).await
 }
 
 #[cfg(test)]

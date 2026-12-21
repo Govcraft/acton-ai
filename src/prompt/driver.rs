@@ -7,20 +7,23 @@
 use super::caller::Line;
 use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
-use super::{check_budget, CompactionGate, RoundResult, ToolSpec, ToolStep};
+use super::tool_call::{Tool, ToolStep};
+use super::{check_budget, CompactionGate, RoundResult, ToolSpec};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{CheckHealth, FailoverEvent, ProviderHealth, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, PlanUpdated, StopReason, ToolChoice, ToolDefinition, TurnLifecycle, Usage,
+    LLMRequest, Message, PlanUpdated, StopReason, ToolCall, ToolChoice, ToolDefinition,
+    TurnLifecycle, Usage,
 };
 use crate::policy::{ToolPolicy, TurnCounts};
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Everything one turn reaches outside itself for.
 ///
@@ -45,6 +48,8 @@ pub(super) struct TurnDriver {
     /// Where the caller hears about progress.
     pub(super) line: Line,
     pub(super) tools: Vec<ToolSpec>,
+    /// How long one tool may run.
+    pub(super) tool_timeout: Option<Duration>,
     /// What the model is offered, which the policy may have narrowed.
     pub(super) tool_definitions: Vec<ToolDefinition>,
     pub(super) sampling: Option<SamplingParams>,
@@ -59,6 +64,8 @@ pub(super) enum Done {
     Event(Box<Event>),
     /// Nothing yet: the turn is to wait this long first.
     Rest(Duration),
+    /// Nothing yet: the turn is to make this tool call first.
+    Call(Box<ToolStep>),
 }
 
 impl TurnDriver {
@@ -112,8 +119,8 @@ impl TurnDriver {
                 call,
                 feedback,
             } => {
-                self.tool_step(&correlation_id)
-                    .record_uncertain(&call, &feedback)
+                self.tool_step(correlation_id, call)
+                    .record_uncertain(&feedback)
                     .await;
             }
         }
@@ -139,15 +146,7 @@ impl TurnDriver {
             Command::RunTool {
                 correlation_id,
                 call,
-            } => {
-                let mut counts = std::mem::take(&mut self.counts);
-                let (outcome, executed) = self
-                    .tool_step(&correlation_id)
-                    .run(&self.tools, &mut counts, &call)
-                    .await;
-                self.counts = counts;
-                Event::ToolFinished { outcome, executed }
-            }
+            } => return Done::Call(Box::new(self.tool_step(correlation_id, call))),
             Command::SaveProgress(progress) => saved(
                 self.checkpoint
                     .record_progress(self.conversation_id.as_ref(), &self.fingerprint, *progress)
@@ -281,17 +280,30 @@ impl TurnDriver {
         }
     }
 
-    fn tool_step<'a>(&'a self, correlation_id: &'a CorrelationId) -> ToolStep<'a> {
+    fn tool_step(&self, correlation_id: CorrelationId, call: ToolCall) -> ToolStep {
+        let tool = self
+            .tools
+            .iter()
+            .find(|spec| spec.definition.name == call.name)
+            .map(|spec| Tool {
+                executor: Arc::clone(&spec.executor),
+                idempotent: spec.definition.idempotent,
+            });
         ToolStep {
-            provider_handle: &self.candidates[0].1,
-            turn: &self.turn,
-            turn_id: &self.turn_id,
-            line: &self.line,
+            call,
+            tool,
+            timeout: self.tool_timeout,
+            broadcaster: self.candidates[0].1.clone(),
+            span: self.turn.clone(),
+            turn_id: self.turn_id.clone(),
             correlation_id,
-            conversation_id: self.conversation_id.as_ref(),
-            policy: self.policy.as_ref(),
-            audit: self.audit.as_ref(),
+            conversation_id: self.conversation_id.clone(),
+            line: self.line.clone(),
+            policy: self.policy.clone(),
+            counts: self.counts.clone(),
+            audit: self.audit.clone(),
             resumed: self.resumed,
+            started: Instant::now(),
         }
     }
 }

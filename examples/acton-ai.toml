@@ -8,6 +8,8 @@ default_provider = "ollama"
 # the built-in fallback (10 rounds).
 # [defaults]
 # max_tool_rounds = 20
+# Stop a tool that runs longer than this. Unlimited unless set.
+# tool_timeout_secs = 300
 
 [providers.ollama]
 type = "ollama"

@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActorHost::launch()` starts the actor system with access to your Tokio
   runtime. `ActonAI::launch()` does this for you.
 - `CancelRequest` stops a provider request that is queued or in progress.
+- `tool_timeout()` on the builder or a prompt, or `tool_timeout_secs` under
+  `[defaults]`, stops a tool that runs too long and tells the model. Waiting
+  for approval does not count. There is no limit by default.
 
 ### Changed
 
@@ -19,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   alive. Import `tokio` directly in place of `acton_reactive::prelude::tokio`.
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
+- Each tool call runs in its own actor, supervised by its turn.
 
 ### Fixed
 
@@ -28,6 +32,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   away includes the request that just finished.
 - Prompts on a provider configured with `without_streaming()` finish. They
   used to wait forever.
+- A tool or approval hook that panics is written to the audit trail and
+  announced with `ToolFinished` before the panic reaches the caller. It used
+  to leave no trace. A hook that panics refuses the call.
 - A turn that crashes a second time, while settling the calls its first crash
   interrupted, can no longer run a tool twice that is unsafe to repeat.
 

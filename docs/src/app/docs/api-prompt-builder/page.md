@@ -409,6 +409,14 @@ runtime.prompt("Complex multi-step task")
     .await?;
 ```
 
+#### `tool_timeout()`
+
+```rust
+pub fn tool_timeout(self, limit: Duration) -> Self
+```
+
+Limits how long each tool call may run, overriding the runtime's limit. `Duration::ZERO` lifts it. See [Limiting how long a tool runs](/docs/tools-and-streaming#limiting-how-long-a-tool-runs).
+
 ### Token forwarding
 
 #### `token_target()`

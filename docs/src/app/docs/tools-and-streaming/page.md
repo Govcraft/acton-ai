@@ -174,6 +174,33 @@ let response = runtime
 After `collect()` completes, `response.tool_calls` contains a `Vec<ExecutedToolCall>` with every tool call that was executed during the conversation, including the arguments passed and the results returned (or errors).
 {% /callout %}
 
+## Limiting how long a tool runs
+
+A tool may run for as long as it needs unless you set a limit. Set one for the whole runtime with `tool_timeout()` on the builder, or with `tool_timeout_secs` under `[defaults]` in your config file.
+
+```rust
+use std::time::Duration;
+
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .ollama("qwen2.5:7b")
+    .tool_timeout(Duration::from_secs(300))
+    .launch()
+    .await?;
+
+// This prompt allows less. Duration::ZERO would lift the limit instead.
+let response = runtime
+    .prompt("Quick lookup")
+    .tool("search", ...)
+    .tool_timeout(Duration::from_secs(10))
+    .collect()
+    .await?;
+```
+
+A tool that runs out of time is stopped, and the model is told so it can try something else. Whatever the tool did before then stands. Time spent waiting for an `on_tool_approval` hook does not count.
+
+A tool that blocks its thread cannot be stopped. The turn moves on without it, and the tool keeps running until it returns.
+
 ## Built-in tools
 
 acton-ai ships with a set of ready-to-use tools. Enable them at the builder level:
