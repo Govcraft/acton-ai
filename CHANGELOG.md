@@ -193,7 +193,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Subscribe to [MCP events](README.md#receive-mcp-events) by polling, push
+- Subscribe to [MCP events](docs/reference/mcp.md#receive-mcp-events) by polling, push
   stream or signed webhook. Register `ActonAIBuilder::on_mcp_event` before
   launch to receive the first batch, replay gaps and errors. Tool-only
   connections keep their existing handshake.

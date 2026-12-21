@@ -1,0 +1,119 @@
+# MCP tools and event subscriptions
+
+Acton AI is a Model Context Protocol (MCP) client. Tools from external servers appear as `mcp__{server}__{tool}`. A [tool policy](tools.md#tool-approval-policy) can restrict which ones a model sees or calls.
+
+## Connect to a server
+
+Each `acton-ai.toml` entry needs either a `command` for a local process or a `url` for Streamable HTTP. These examples assume you have a local `docs-server` executable or a tracker that accepts a bearer token. Replace the sample names and addresses with your own.
+
+```toml
+[mcp_servers.docs]
+command = "docs-server"
+args = ["--stdio"]
+env = { RUST_LOG = "info" }
+tool_timeout_secs = 60
+enabled_tools = ["search"]
+
+[mcp_servers.tracker]
+url = "https://tracker.example.org/mcp"
+auth_token_env = "TRACKER_TOKEN"
+```
+
+Use `cwd` to set a local server's working directory. The allowlist takes the server's original tool names. The agent sees `mcp__docs__search` for the first entry.
+
+In Rust, a builder entry takes precedence over a config entry with the same server name.
+
+```rust
+use acton_ai::prelude::*;
+
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .ollama("qwen3:4b-instruct")
+    .with_mcp_server(
+        "docs",
+        McpServerConfig::stdio("docs-server")
+            .with_args(["--stdio"])
+            .with_enabled_tools(["search"]),
+    )
+    .launch()
+    .await?;
+
+let response = runtime.prompt("Search the docs for refunds.").collect().await?;
+runtime.shutdown().await?;
+```
+
+A supervised actor owns each connection. If the server process exits or the transport drops, a call in progress can fail. The supervisor restarts the actor and the actor reconnects. Later calls resolve the current actor. Call `shutdown()` to close the sessions and stop child processes.
+
+## Receive MCP events
+
+Replace the tracker entry above with this one if your server advertises the
+[SEP-3415 Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md).
+Use the exact event name and arguments from its `events/list` catalog.
+Event subscriptions opt that server into MCP 2026-07-28 discovery. Existing
+tool-only entries keep their original handshake.
+
+```toml
+[mcp_servers.tracker]
+url = "https://tracker.example.org/mcp"
+auth_token_env = "TRACKER_TOKEN"
+enabled_tools = []  # receive events only
+
+[mcp_servers.tracker.events.issues]
+name = "issue.opened"
+arguments = { project = "docs" }
+mode = "auto"
+cursor_file = "./issues.cursor"
+```
+
+Register the callback **before launch** to receive the first batch. The
+builder can also configure the same subscription directly.
+
+```rust
+use acton_ai::prelude::*;
+
+let mut issues = EventSubscription::new("issue.opened");
+issues.arguments.insert("project".into(), "docs".into());
+issues.cursor_file = Some("./issues.cursor".into());
+let ai = ActonAI::builder()
+    .app_name("tracker")
+    .ollama("qwen3:4b-instruct")
+    .with_mcp_server("tracker", McpServerConfig::http("https://tracker.example.org/mcp")
+        .with_auth_token_env("TRACKER_TOKEN")
+        .with_enabled_tools(Vec::<String>::new())
+        .with_event("issues", issues))
+    .on_mcp_event(|event| match event.update {
+        EventUpdate::Occurrence(issue) => println!("New issue event {}", issue.event_id),
+        EventUpdate::Gap => eprintln!("Reconcile issues against the tracker"),
+        EventUpdate::Error { error, .. } => eprintln!("Tracker error {error}"),
+        _ => {}
+    })
+    .launch()
+    .await?;
+// Run the application, then release the subscriptions and connections.
+ai.shutdown().await?;
+```
+
+Actors can also subscribe to `McpEvent` through the broker. Delivery advances
+the cursor when the broker finishes forwarding to subscriber inboxes.
+The broker does not retain earlier broadcasts for subscribers that join
+later. Keep callbacks short. Treat payloads as untrusted data and decide explicitly
+which fields to use in prompts or actions. Acton AI never invokes a tool
+or sends a prompt just because an event arrived.
+
+Use `auto` to prefer push and fall back to polling, or require `push` or
+`poll`. For a signed webhook, use `mode = "webhook"` and add the following
+table. Forward HTTPS POSTs to the indicated private port without changing
+the path, headers or raw body.
+
+```toml
+[mcp_servers.tracker.events.issues.webhook]
+url = "https://hooks.example.org/issues"
+listen = "127.0.0.1:9081"
+ttl_ms = 3600000
+```
+
+Cursor files are optional. Use a separate file for each subscription you
+want to resume across process restarts. Give each webhook its own callback
+route and loopback port. See the
+[client guide](../../crates/acton-mcp/README.md#event-subscriptions) for replay,
+authentication and delivery guarantees.

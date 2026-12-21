@@ -1,0 +1,228 @@
+# Providers and budgets
+
+Configure a provider in `./acton-ai.toml` or `~/.config/acton-ai/config.toml`. The CLI and Rust builder can read the same file. Use `acton-ai config --json` to see which settings apply. See [provider setup](https://govcraft.github.io/acton-ai/docs/providers-and-configuration) for OpenAI and Anthropic credentials.
+
+## Load a configuration
+
+This example uses Ollama by default. It also defines a second provider named `claude`. Set `ANTHROPIC_API_KEY` in the environment if you include that entry.
+
+```toml
+default_provider = "ollama"
+
+[providers.ollama]
+type = "ollama"
+model = "qwen3:4b-instruct"
+base_url = "http://127.0.0.1:11434/v1"
+timeout_secs = 300
+top_k = 40
+
+# Optional. Ollama and OpenAI-compatible providers have no client-side cap by default.
+# [providers.ollama.rate_limit]
+# requests_per_minute = 100
+# tokens_per_minute = 0
+
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# Uncomment to route failed requests to the configured local provider
+# or to try a cheaper model when the current one is rate limited.
+# failover = ["ollama"]
+# fallback_model = "claude-haiku-4-5"
+```
+
+In a Rust application, import `use acton_ai::prelude::*;` and call `from_config()` on the builder.
+
+```rust
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .from_config()?
+    .launch()
+    .await?;
+```
+
+To choose providers in code, register them by name. The prompt's `provider` selection overrides the default for that request.
+
+```rust
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .provider_named("local", ProviderConfig::ollama("qwen3:4b-instruct"))
+    .provider_named("cloud", ProviderConfig::anthropic(std::env::var("ANTHROPIC_API_KEY")?))
+    .default_provider("local")
+    .launch()
+    .await?;
+
+// Use the default provider.
+runtime.prompt("Summarize this").collect().await?;
+
+// Use the named provider for this turn.
+runtime.prompt("Analyze this code").provider("cloud").collect().await?;
+```
+
+## Sampling and rate limits
+
+For llama-server, vLLM or a similar endpoint, choose `type = "openai-compatible"`.
+That provider, Ollama and Anthropic receive `top_k` when set. The OpenAI
+provider omits it even if you override the URL.
+
+```toml
+[providers.judge]
+type = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+model = "thinking-model"
+top_k = 64
+reasoning_effort = "high"
+```
+
+Both `chat` and `run-job` use the selected provider's settings. Supported
+OpenAI and compatible models accept `"none"`, `"minimal"`, `"low"`,
+`"medium"` or `"high"`. Omit `reasoning_effort` to keep the server default.
+Anthropic ignores this option.
+
+## Override settings for one call
+
+Pass `--seed`, `--temperature`, `--max-tokens` and
+other sampling options directly to `chat` or `run-job`. A flag wins over the
+job's setting, then the provider's. `--provider` also overrides the job.
+For other settings, use `--set` to edit a TOML key for this invocation.
+`--unset` removes an existing key before assignments are applied.
+
+```bash
+acton-ai --set providers.judge.timeout_secs=90 chat --provider judge --seed 43 -m "Check this claim."
+acton-ai --set 'jobs.write.tools=[]' run-job write --temperature 1 --seed 43 < draft.txt
+```
+
+Use `config --json` with the same `--set` and `--unset` options to preview
+the settings. The file stays unchanged. See the
+[job and configuration guide](https://govcraft.github.io/acton-ai/docs/running-jobs)
+for supported flags, precedence and a retry example.
+
+## Model-specific request fields
+
+Add an `extra_body` object using the server's own field names. For example,
+on a server with an adapter loaded at scale zero, enable it only for one job.
+
+```toml
+[jobs.write]
+system_prompt = "Edit the supplied paragraph. Return only the revision."
+message_template = "{{input}}"
+tools = []
+extra_body = { lora = [{ id = 0, scale = 1 }] }
+```
+
+```bash
+acton-ai run-job write --extra-body '{"lora":[{"id":0,"scale":0.5}]}' < draft.txt
+```
+
+The key `lora` goes directly into the provider request. A flag on `chat` or
+`run-job` wins over job settings, then provider settings. Each key replaces
+the entire value, including nested objects and arrays. Fields managed by the
+client, including `model`, `messages`, `tools` and `stream`, are reserved.
+Use [`ProviderConfig::with_extra_body` or `SamplingParams::with_extra_body`](../../crates/acton-llm/README.md#model-specific-request-fields)
+in Rust. `PromptBuilder::extra_body` and `ConversationBuilder::extra_body`
+accept a validated `ExtraBody`.
+
+## Reasoning and rate limits
+
+The runtime keeps provider reasoning out of answer text and conversation
+history. To read it separately, use the [acton-llm client](../../crates/acton-llm).
+Reported `reasoning_tokens` already count toward `output_tokens`. On streams
+with repeated finish markers, the client records trailing usage and processes
+each tool call once.
+
+Ollama and OpenAI-compatible providers have no default client-side request
+cap. Anthropic and OpenAI default to 50 requests per minute. An explicit
+`rate_limit` table requires both fields. Only `requests_per_minute` controls
+queueing, and zero disables that cap. The runtime still backs off on HTTP 429.
+
+## Spending budgets
+
+Acton AI checks a budget before sending each request. Configure prices per million tokens for every provider. Unpriced providers prevent launch unless you opt in with `Budget::allow_unpriced()`. Requests already in flight can finish after you reach the limit.
+
+Add the following tables to the two-provider configuration above. Replace the illustrative prices with your actual rates.
+
+```toml
+[providers.ollama.pricing]
+input_per_mtok = 0.0
+output_per_mtok = 0.0
+
+[providers.claude.pricing]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+
+[budget]
+total_usd = 5.00
+warn_at_percent = 80        # 0 disables warnings
+
+[budget.providers]
+claude = 2.00               # per configured provider name
+```
+
+In Rust, the builder can set a budget and report when you reach a threshold.
+
+```rust
+use acton_ai::prelude::*;
+
+let runtime = ActonAI::builder()
+    .anthropic(std::env::var("ANTHROPIC_API_KEY")?)
+    .pricing(DEFAULT_PROVIDER_NAME, ModelPricing::from_dollars_per_mtok(3.0, 15.0))
+    .budget_usd(5.00)
+    .on_budget_event(|e| eprintln!("budget: {e}"))
+    .launch()
+    .await?;
+
+match runtime.prompt("hello").collect().await {
+    Err(e) if e.is_budget_exceeded() => println!("{e}"),
+    other => { other?; }
+}
+
+// Where the caps stand, alongside the usual token tallies.
+let usage = runtime.usage().await?;
+if let Some(budget) = &usage.budget {
+    println!("{:?} left", budget.remaining_usd());
+}
+```
+
+See the [budget example](../../examples/budget.rs) for per-provider limits and usage reports.
+
+## Failover and circuit breaking
+
+Use `failover` to try other providers in the same round when the selected provider cannot serve a request. The runtime charges usage to the provider that serves the request. Configure `fallback_model` if you want a different model when rate limited. Only include providers allowed to receive the prompt.
+
+```rust
+use acton_ai::prelude::*;
+use std::time::Duration;
+
+let key = std::env::var("ANTHROPIC_API_KEY")?;
+let backup_key = std::env::var("ANTHROPIC_BACKUP_API_KEY")?;
+let runtime = ActonAI::builder()
+    .provider_named("claude",
+        ProviderConfig::anthropic(&key)
+            .with_failover(["claude-backup", "local"])
+            .with_fallback_model("claude-haiku-4-5")   // used when rate limited
+            .with_circuit_breaker(CircuitBreakerConfig::new(5, Duration::from_secs(30))))
+    .provider_named("claude-backup", ProviderConfig::anthropic(&backup_key))
+    .provider_named("local", ProviderConfig::ollama("qwen3:4b-instruct"))
+    .default_provider("claude")
+    .on_failover_event(|e| eprintln!("failover: {e}"))
+    .launch()
+    .await?;
+
+match runtime.prompt("hello").collect().await {
+    // The error lists the providers and their failures.
+    Err(e) if e.is_all_providers_failed() => println!("{e}"),
+    other => { other?; }
+}
+```
+
+By default, five consecutive failures open the circuit for thirty seconds. The next request after the cooldown tests whether the provider has recovered. Use `.without_circuit_breaker()` or `enabled = false` to disable this check.
+
+```toml
+[providers.claude.circuit_breaker]
+failure_threshold = 5
+cooldown_secs = 30
+enabled = true
+```
+
+See [the failover example](../../examples/failover.rs) for a complete application.
