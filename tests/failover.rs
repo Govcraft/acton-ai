@@ -69,9 +69,18 @@ impl EventLog {
     }
 }
 
-/// Waits until every broadcast issued so far has reached every subscriber's
-/// inbox. See `tests/usage_accounting.rs` for why this is the barrier.
+/// Waits until the providers have acted on everything reported to them, and
+/// every broadcast issued so far has reached every subscriber's inbox.
+///
+/// A provider hears how a request went before the round ends, and answers a
+/// health check only after everything it was told earlier, so its circuit
+/// events are on the broker by the time the flush is asked for.
 async fn flush_broadcasts(ai: &ActonAI) {
+    for name in ["primary", "backup"] {
+        if let Some(provider) = ai.provider_handle_named(name) {
+            provider.ask(CheckHealth).await.expect("provider health");
+        }
+    }
     ai.runtime()
         .broker()
         .ask(FlushBroadcasts)

@@ -21,11 +21,11 @@ use serde_json::json;
 /// subscriber's inbox.
 ///
 /// This is the barrier that makes the accountant assertions deterministic
-/// without a sleep. A completed prompt only proves the *collector* saw the
-/// round's `LLMStreamEnd`; the `UsageReport` that follows it may still be in
-/// flight. `FlushBroadcasts` cannot answer until it is not, and because
-/// mailboxes are FIFO the `GetUsage` issued afterwards is necessarily
-/// processed behind it.
+/// without a sleep. A completed prompt proves the round's `UsageReport` was
+/// sent, because the provider sends it before the `LLMStreamEnd` the prompt
+/// waited for, but not that the accountant has it. `FlushBroadcasts` cannot
+/// answer until it does, and because mailboxes are FIFO the `GetUsage` issued
+/// afterwards is necessarily processed behind it.
 async fn flush_broadcasts(ai: &ActonAI) {
     ai.runtime()
         .broker()
@@ -611,5 +611,35 @@ async fn each_conversation_turn_reports_its_own_usage() {
     assert_eq!(usage.requests, 2);
     assert_eq!(usage.totals.input_tokens, 105);
 
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// Notes the order a request's reports arrive in.
+#[acton_actor]
+struct OrderSpy;
+
+#[tokio::test]
+async fn a_request_is_counted_before_its_round_ends() {
+    // The end of the round is what completes `collect()`. Were the usage to
+    // follow it, a caller asking what its prompt cost could be told nothing.
+    let server = MockServer::start(vec![Round::text("hi").with_usage(3, 1)]).await;
+    let mut ai = runtime_pointed_at(&server, "usage-order").await;
+    let (seen, mut order) = tokio::sync::mpsc::unbounded_channel();
+    let mut spy = ai.runtime_mut().new_actor::<OrderSpy>();
+    let usage = seen.clone();
+    spy.mutate_on_sync::<UsageReport>(move |_actor, _ctx| {
+        let _ = usage.send("usage");
+    });
+    spy.mutate_on_sync::<LLMStreamEnd>(move |_actor, _ctx| {
+        let _ = seen.send("end");
+    });
+    spy.handle().subscribe::<UsageReport>().await;
+    spy.handle().subscribe::<LLMStreamEnd>().await;
+    spy.start().await;
+
+    ai.prompt("hello").collect().await.expect("the prompt");
+
+    assert_eq!(order.recv().await, Some("usage"));
+    assert_eq!(order.recv().await, Some("end"));
     ai.shutdown().await.expect("clean shutdown");
 }

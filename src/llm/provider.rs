@@ -1257,7 +1257,15 @@ async fn process_streaming_request(
                 .is_some_and(crate::llm::describes_model_tool_fault);
             let succeeded = stop_reason != StopReason::Error || model_fault;
 
-            // Send stream end
+            // The books are settled before anyone hears the round is over, so
+            // a caller that asks what its request cost gets an answer that
+            // includes it. The caller walking away is no evidence for or
+            // against the provider, so the breaker hears nothing about it.
+            report_usage(ctx, request, usage).await;
+            if !was_cancelled {
+                ctx.provider.send(RequestOutcome { succeeded }).await;
+            }
+
             broker
                 .broadcast(LLMStreamEnd {
                     correlation_id: correlation_id.clone(),
@@ -1267,8 +1275,6 @@ async fn process_streaming_request(
                     transient_error,
                 })
                 .await;
-
-            report_usage(ctx, request, usage).await;
 
             // Also broadcast the complete response for non-streaming consumers
             broker
@@ -1283,12 +1289,6 @@ async fn process_streaming_request(
                     stop_reason,
                 })
                 .await;
-
-            // The caller walking away is no evidence for or against the
-            // provider, so the breaker hears nothing about it.
-            if !was_cancelled {
-                ctx.provider.send(RequestOutcome { succeeded }).await;
-            }
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
