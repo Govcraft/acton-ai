@@ -1,0 +1,18 @@
+[package]
+name = "acton-ai-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Allocation-free, resumable Acton AI turn decisions for devices and hosts"
+repository = "https://github.com/Govcraft/acton-ai"
+readme = "README.md"
+categories = ["embedded", "no-std", "no-std::no-alloc"]
+keywords = ["ai", "agents", "embedded", "actors", "no-std"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+crc = "3.4.0"
+mti = { version = "2.0.0", default-features = false }
