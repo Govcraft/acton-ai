@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio};
+use std::process::Stdio;
 
 use acton_ai_device::TurnKey;
 use acton_core::{
@@ -93,8 +93,7 @@ pub async fn board(board: &Board, edge: &mut Edge, key: TurnKey, secret: &[u8; 3
         }
         Board::Serial(port) => {
             let mut cmd = Command::new("python3");
-            cmd.arg("-B")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("serial_bridge.py"))
+            cmd.args(["-I", "-B", "-c", include_str!("../../serial_bridge.py")])
                 .arg(port);
             cmd
         }

@@ -144,7 +144,10 @@ impl Service {
         launch: Launch,
     ) -> Result<Self> {
         let [a, b, c, edge] = control::identities()?;
-        let keys = [a, b, c];
+        // Keep host slots reproducible across runs with fresh certificates.
+        // Acton determines the primary from the journal URI and membership.
+        let mut keys = [a, b, c];
+        keys.sort_by_key(Credentials::id);
         let voters = keys.each_ref().map(Credentials::id);
         let hub_id = edge.id();
         let mut config = NodeConfig::new((Ipv4Addr::LOCALHOST, 0).into(), edge.identity()?);
