@@ -37,7 +37,7 @@ run_host() {
     if [[ -n "$voter_binary" ]]; then
         "$voter_binary" "${launcher[@]}" "${provider[@]}" "$@"
     else
-        cargo run "${patches[@]}" --locked --example split_turn -- "${launcher[@]}" "${provider[@]}" "$@"
+        cargo run "${patches[@]}" --example split_turn -- "${launcher[@]}" "${provider[@]}" "$@"
     fi
 }
 
@@ -49,7 +49,7 @@ case "${1:-native}" in
         # Cross-link against the oldest glibc used in this lab. Override
         # machine-specific Cargo settings so older CPUs can run the voter.
         build=${CARGO_TARGET_DIR:-"$PWD/target"}
-        RUSTFLAGS="-C target-cpu=x86-64" cargo zigbuild "${patches[@]}" --locked \
+        RUSTFLAGS="-C target-cpu=x86-64" cargo zigbuild "${patches[@]}" \
             --example split_turn --target "x86_64-unknown-linux-gnu.${ACTON_AGENT_GLIBC:-2.39}"
         strip --strip-all -o "$build/split-turn-linux" "$build/x86_64-unknown-linux-gnu/debug/examples/split_turn"
         echo "$build/split-turn-linux"
