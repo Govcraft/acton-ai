@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -56,15 +60,41 @@ impl DurableActor for Image {
 }
 
 #[derive(Clone)]
-pub struct Store(ReplicaHandle<Image>);
+pub struct Store(Arc<Writer>);
+
+// A writer is tied to the exact view and image from which its actor started.
+// A stale actor must never adopt a newer revision just because it can read it.
+struct Writer {
+    replica: ReplicaHandle<Image>,
+    view: u64,
+    revision: AtomicU64,
+}
 
 impl Store {
+    fn acquire(replica: ReplicaHandle<Image>) -> Result<Self> {
+        let image = replica.checkpoint()?;
+        ensure!(image.status.role == ReplicaRole::Primary, "no primary");
+        Ok(Self(Arc::new(Writer {
+            replica,
+            view: image.status.view,
+            revision: AtomicU64::new(image.state.revision),
+        })))
+    }
+
+    fn current(&self) -> io::Result<acton_reactive::durable::Checkpoint<Image>> {
+        let image = self.0.replica.checkpoint().map_err(io::Error::other)?;
+        if image.status.role != ReplicaRole::Primary
+            || image.status.view != self.0.view
+            || image.state.revision != self.0.revision.load(Ordering::Acquire)
+        {
+            return Err(io::Error::other("stale turn writer"));
+        }
+        Ok(image)
+    }
+
     pub fn load(&self) -> Result<Vec<u8>> {
-        let image = self.0.checkpoint()?;
-        ensure!(
-            image.status.role == ReplicaRole::Primary && image.state.revision > 0,
-            "no committed primary"
-        );
+        let image = self.current()?;
+        ensure!(image.state.revision > 0, "no committed turn");
         Ok(BASE64.decode(image.state.encoded)?)
     }
 
@@ -74,7 +104,7 @@ impl Store {
         if bytes.len() > 5500 {
             return Err(io::Error::other("demo checkpoint exceeds 5500 bytes"));
         }
-        let prior = self.0.checkpoint().map_err(io::Error::other)?;
+        let prior = self.current()?;
         let sequence = prior
             .local_sequence
             .and_then(|n| n.checked_add(1))
@@ -85,12 +115,17 @@ impl Store {
         };
         if !self
             .0
+            .replica
             .submit(DurableRequest::new(sequence, save), WAIT)
             .await
             .map_err(io::Error::other)?
         {
             return Err(io::Error::other("writer lost its revision"));
         }
+        self.0
+            .revision
+            .store(prior.state.revision + 1, Ordering::Release);
+        self.current()?;
         Ok(())
     }
 }
@@ -193,8 +228,8 @@ impl Cluster {
     pub fn owner(&self) -> &Node {
         &self.nodes[self.active]
     }
-    pub fn store(&self) -> Store {
-        Store(self.replicas[self.active].clone())
+    pub fn store(&self) -> Result<Store> {
+        Store::acquire(self.replicas[self.active].clone())
     }
 
     pub async fn fail_primary(&mut self) -> Result<()> {
@@ -224,4 +259,23 @@ impl Cluster {
         }
         Ok(())
     }
+}
+
+#[test]
+fn stale_writer_cannot_overwrite_a_newer_turn_or_survive_promotion() -> Result<()> {
+    use acton_reactive::prelude::{runtime, ActonApp};
+    let mut app = ActonApp::launch();
+    runtime::block_on(async {
+        let mut cluster = Cluster::start(&app).await?;
+        let stale = cluster.store()?;
+        let writer = cluster.store()?;
+        writer.clone().save(vec![1]).await?;
+        ensure!(stale.save(vec![2]).await.is_err());
+        ensure!(writer.load()? == [1]);
+        cluster.fail_primary().await?;
+        ensure!(writer.save(vec![3]).await.is_err());
+        ensure!(cluster.store()?.load()? == [1]);
+        cluster.shutdown().await?;
+        app.shutdown_all().await
+    })
 }

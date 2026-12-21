@@ -80,7 +80,7 @@ fn failure(error: HostError) -> DeliveryError {
 async fn worker(ai: &ActonAI, host: RoundHost, cluster: &Cluster) -> anyhow::Result<ActorHandle> {
     let state = Arc::new(Mutex::new(host));
     let mut actor = ai.runtime().clone().new_actor::<()>();
-    let store = cluster.store();
+    let store = cluster.store()?;
     actor.mutate_on::<Execute>(move |_, ctx| {
         let reply = ctx.reply_envelope();
         let bytes = ctx.message().0.clone();
@@ -157,7 +157,7 @@ impl<'a> Service<'a> {
              Divide by ten for degrees.",
         )];
         let host = RoundHost::new(ai, key, history, bindings()?)?;
-        cluster.store().save(host.checkpoint()?).await?;
+        cluster.store()?.save(host.checkpoint()?).await?;
         let actor = worker(ai, host, &cluster).await?;
         let mut gateway = DeviceGateway::new();
         register(&mut gateway, &cluster)?;
@@ -177,7 +177,7 @@ impl<'a> Service<'a> {
             self.ai,
             self.key,
             bindings()?,
-            &self.cluster.store().load()?,
+            &self.cluster.store()?.load()?,
         )?;
         self.actor = worker(self.ai, host, &self.cluster).await?;
         Ok(())
@@ -189,7 +189,7 @@ impl<'a> Service<'a> {
             self.ai,
             self.key,
             bindings()?,
-            &self.cluster.store().load()?,
+            &self.cluster.store()?.load()?,
         )?;
         self.cluster.shutdown().await?;
         let answer = host
