@@ -3,10 +3,11 @@ name = "acton-ai"
 version = "0.42.0"
 rust-version = "1.89"
 edition = "2021"
-description = "An agentic AI framework where each agent is an actor"
+description = "Rust framework and CLI for building AI agents with supervised tool calls, MCP, and structured output"
 license = "MIT"
+homepage = "https://govcraft.github.io/acton-ai/"
 repository = "https://github.com/Govcraft/acton-ai"
-keywords = ["ai", "agents", "actors", "llm", "async"]
+keywords = ["ai-agents", "llm", "mcp", "tool-calling", "actor-model"]
 categories = ["asynchronous", "concurrency"]
 include = [
     "src/**/*",
