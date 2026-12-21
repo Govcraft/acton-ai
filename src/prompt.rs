@@ -61,12 +61,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
 
+mod background;
 mod caller;
 mod collector;
 mod driver;
 mod machine;
 mod tool_call;
 mod turn;
+pub(crate) use background::BackgroundTurn;
 use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;

@@ -23,6 +23,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
 - Each tool call runs in its own actor, supervised by its turn.
+- Dropping a `Conversation::send()` stops its turn. It used to run to the end
+  with nobody waiting. A send dropped while still in line is never sent.
 
 ### Fixed
 
@@ -32,6 +34,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   away includes the request that just finished.
 - Prompts on a provider configured with `without_streaming()` finish. They
   used to wait forever.
+- A conversation's answer is in `history()` by the time `send()` returns. It
+  could arrive just after. A tool that panics fails the send with the panic's
+  message, where it used to say only that the conversation was gone.
 - A tool or approval hook that panics is written to the audit trail and
   announced with `ToolFinished` before the panic reaches the caller. It used
   to leave no trace. A hook that panics refuses the call.
