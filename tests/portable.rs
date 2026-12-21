@@ -641,3 +641,43 @@ async fn dropping_a_delegation_cancels_its_actor_and_recovers_conservatively() {
         .contains("Whether it completed is unknown"));
     ai.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn declining_a_repeatable_local_retry_reports_uncertainty_without_inventing_a_reason() {
+    let server = MockServer::start(vec![
+        Round::tool_call("a", "read", json!({"input": 3})),
+        Round::text("Checking its state"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "portable-refused-retry").await;
+    let local = Binding::local(
+        ToolCode::new(1).unwrap(),
+        definition("read").idempotent(),
+        project,
+    );
+    let mut host = RoundHost::new(&ai, key(), vec![Message::user("sample")], vec![local]).unwrap();
+    let mut device = new_turn();
+    let call = propose(&mut host, &mut device).await;
+    device
+        .decide(call, Decision::Local { idempotent: true })
+        .unwrap();
+    let Command::Save(started) = device.command() else {
+        panic!("missing start")
+    };
+    assert!(device.saved(&started).unwrap().is_some());
+
+    let mut device = Turn::restore(key(), limits(), started.as_bytes()).unwrap();
+    save(&mut device);
+    device.decide(review(&device), Decision::Refuse).unwrap();
+    save(&mut device);
+    let response = drive(&mut host, request(&device)).await;
+    accept(&mut device, response);
+    assert_eq!(
+        drive(&mut host, request(&device)).await.reply(),
+        Reply::Answer
+    );
+    let result = &host.history()[2].content;
+    assert!(result.contains("Whether it completed is unknown"));
+    assert!(!result.contains("idempotent"));
+    ai.shutdown().await.unwrap();
+}

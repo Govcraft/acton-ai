@@ -5,7 +5,6 @@
 use super::{
     binding::Contract, Call, HostError, Outcome, Reply, Request, Response, RoundHost, TurnKey,
 };
-use crate::checkpoint::uncertain_feedback;
 use crate::facade::ActonAI;
 use crate::messages::{Message, MessageRole, ToolCall};
 use crate::types::CorrelationId;
@@ -316,7 +315,13 @@ pub(super) fn local_result(call: &ToolCall, outcome: Outcome) -> Message {
         Outcome::Value(value) => value.to_string(),
         Outcome::Failed => "Error: local operation failed".to_owned(),
         Outcome::Refused => "The device refused this operation.".to_owned(),
-        Outcome::Uncertain => uncertain_feedback(&call.name),
+        // The device can decline to repeat even an idempotent operation.
+        // Its retry policy is local and is absent from this report.
+        Outcome::Uncertain => format!(
+            "The device may have run `{}`. Whether it completed is unknown. \
+             Verify the current state before deciding whether to repeat it.",
+            call.name,
+        ),
     };
     Message::tool(&call.id, result)
 }
