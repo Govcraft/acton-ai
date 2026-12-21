@@ -328,6 +328,7 @@ async fn register_servers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor_host::ActorHost;
 
     #[test]
     fn specs_are_built_in_name_order() {
@@ -412,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_servers_means_no_supervisor_and_no_tools() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let before = runtime.actor_count();
 
         let tools = launch_mcp_servers(&mut runtime, &[]).await.unwrap();

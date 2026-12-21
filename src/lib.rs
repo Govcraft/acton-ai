@@ -48,8 +48,9 @@
 //! use acton_ai::prelude::*;
 //!
 //! #[tokio::main]
-//! async fn main() {
-//!     let mut app = ActonApp::launch_async().await;
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // The host owns the threads the actors run on, so keep it around.
+//!     let (_host, mut app) = ActorHost::launch().await?;
 //!
 //!     let provider = LLMProvider::spawn(&mut app, "default", ProviderConfig::ollama("qwen2.5:7b")).await;
 //!
@@ -57,11 +58,13 @@
 //!     let agent_handle = agent.start().await;
 //!     agent_handle.send(InitAgent::default()).await;
 //!
-//!     app.shutdown_all().await.unwrap();
+//!     app.shutdown_all().await?;
+//!     Ok(())
 //! }
 //! ```
 
 pub mod accounting;
+pub mod actor_host;
 pub mod agent;
 pub mod audit;
 pub mod checkpoint;
@@ -129,6 +132,7 @@ pub mod prelude {
         BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
         ProviderUsage, ScopeStatus, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
     };
+    pub use crate::actor_host::ActorHost;
     pub use crate::audit::{
         default_audit_path, verify_chain, AppendReceipt, AuditConfig, AuditDecision,
         AuditDurability, AuditEntry, AuditEntryKind, AuditHealth, AuditHealthChanged,

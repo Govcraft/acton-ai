@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Test creating an agent directly and sending a user prompt.
 #[tokio::test]
 async fn test_agent_receives_user_prompt() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Create an agent directly
     let agent_builder = Agent::create(&mut runtime);
@@ -721,7 +721,7 @@ fn test_agent_state_snapshot_serialization() {
 /// Test spawning MemoryStore actor.
 #[tokio::test]
 async fn test_spawn_memory_store() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn the memory store
     let store_handle = MemoryStore::spawn(&mut runtime).await;
@@ -741,7 +741,7 @@ async fn test_spawn_memory_store() {
 /// Test initializing MemoryStore with in-memory database.
 #[tokio::test]
 async fn test_memory_store_initialization() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn the memory store
     let store_handle = MemoryStore::spawn(&mut runtime).await;
@@ -864,7 +864,7 @@ fn test_context_window_management() {
 /// Test memory storage and retrieval.
 #[tokio::test]
 async fn test_memory_store_with_embeddings() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn memory store
     let store = MemoryStore::spawn(&mut runtime).await;

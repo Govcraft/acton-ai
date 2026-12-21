@@ -11,7 +11,6 @@ use crate::cli::ConfigSource;
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
-use acton_reactive::prelude::tokio;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};

@@ -72,6 +72,7 @@
 //! ```
 
 use crate::accounting::{Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot};
+use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
@@ -128,6 +129,8 @@ pub const DEFAULT_PROVIDER_NAME: &str = "default";
 /// ```
 /// Internal state shared via `Arc`.
 pub(crate) struct ActonAIInner {
+    /// The threads the actors run on, for as long as this runtime lives.
+    _host: Option<ActorHost>,
     /// The underlying actor runtime
     pub(crate) runtime: ActorRuntime,
     /// Routes each stream to its waiting prompt by correlation ID.
@@ -3026,7 +3029,7 @@ impl ActonAIBuilder {
         // A later failure (for example a tool name collision) must also
         // unsubscribe already running webhooks and stop stdio children.
         if result.is_err() {
-            if let Some(mut runtime) = starting {
+            if let Some((_host, mut runtime)) = starting {
                 let _ = runtime.shutdown_all().await;
             }
         }
@@ -3035,7 +3038,7 @@ impl ActonAIBuilder {
 
     async fn launch_inner(
         mut self,
-        starting: &mut Option<ActorRuntime>,
+        starting: &mut Option<(ActorHost, ActorRuntime)>,
     ) -> Result<ActonAI, ActonAIError> {
         // Validate we have at least one provider
         if self.providers.is_empty() {
@@ -3116,8 +3119,8 @@ impl ActonAIBuilder {
             .unwrap_or_else(|| "acton-ai".to_string());
 
         // Launch the actor runtime
-        let mut runtime = ActonApp::launch_async().await;
-        *starting = Some(runtime.clone());
+        let (host, mut runtime) = ActorHost::launch().await?;
+        *starting = Some((host, runtime.clone()));
 
         // Install journald logging if no other subscriber has claimed the
         // global slot yet. Non-Linux hosts and environments without a
@@ -3368,8 +3371,10 @@ impl ActonAIBuilder {
         // Subscribe once before any caller or resumed turn can dispatch.
         let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
         let turns = crate::prompt::start_turns(&mut runtime).await;
+        let host = starting.take().map(|(host, _)| host);
         let ai = ActonAI {
             inner: Arc::new(ActonAIInner {
+                _host: host,
                 runtime,
                 stream_collector,
                 turns,

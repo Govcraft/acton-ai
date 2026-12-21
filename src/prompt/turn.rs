@@ -41,7 +41,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::task::AbortHandle;
 use tracing::Instrument;
 
 /// Something a message hands over rather than shares.
@@ -233,7 +232,7 @@ impl Stage {
 
 /// What the current step is waiting for.
 enum Pending {
-    Work(AbortHandle),
+    Work(runtime::task::JoinHandle<()>),
     Pause(ScheduledSend),
 }
 
@@ -257,7 +256,7 @@ struct Run {
     step: u64,
     pending: Option<Pending>,
     /// Watches for the caller hanging up.
-    caller: AbortHandle,
+    caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
     closing: AtomicBool,
 }
@@ -394,7 +393,7 @@ fn begin(
             line.closed().await;
             turn.send(CallerLeft).await;
         };
-        actor.handle().tracker().spawn(watch).abort_handle()
+        actor.handle().tracker().spawn(watch)
     };
     actor.model.run = Some(Run {
         identity: identity.clone(),
@@ -456,7 +455,7 @@ fn launch(
         }
         .instrument(run.identity.log.clone()),
     );
-    run.pending = Some(Pending::Work(task.abort_handle()));
+    run.pending = Some(Pending::Work(task));
 }
 
 fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {

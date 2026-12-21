@@ -1400,6 +1400,7 @@ fn estimate_tokens(request: &LLMRequest) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor_host::ActorHost;
     use crate::llm::{OpenAIClient, RateLimitConfig};
 
     /// A config whose per-minute budget is small enough to exhaust in a test.
@@ -1720,7 +1721,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_queued_request_drops_it_and_closes_its_stream() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let mut ends = watch_ends(&mut runtime).await;
         let provider = LLMProvider::spawn(
             &mut runtime,
@@ -1764,7 +1765,7 @@ mod tests {
         use crate::messages::Message;
         use crate::types::{AgentId, CorrelationId};
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
         let (end_tx, mut end_rx) = tokio::sync::mpsc::channel::<(CorrelationId, StopReason)>(1);
         let mut probe = runtime.new_actor::<EndProbe>();

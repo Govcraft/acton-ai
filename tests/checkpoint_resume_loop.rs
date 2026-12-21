@@ -395,7 +395,7 @@ async fn the_sweep_abandons_a_turn_that_is_out_of_attempts() {
 /// Writes one in-progress checkpoint into `db_path` and shuts down, the way a
 /// crashed process would have left it.
 async fn seed_interrupted_turn(db_path: &str) -> CheckpointId {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = MemoryStore::spawn(&mut runtime).await;
     store
         .send(InitMemoryStore {

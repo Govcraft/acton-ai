@@ -100,7 +100,7 @@ use tokio::sync::Notify;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Launch the actor runtime
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await?;
 
     // 2. Spawn the named provider
     let provider_config = ProviderConfig::ollama("qwen2.5:7b");
@@ -178,7 +178,7 @@ Understanding the mapping helps if you ever need to migrate:
 
 | High-level | Low-level equivalent |
 |---|---|
-| `ActonAI::builder().launch()` | `ActonApp::launch_async()` + `LLMProvider::spawn()` |
+| `ActonAI::builder().launch()` | `ActorHost::launch()` + `LLMProvider::spawn()` |
 | `.prompt("...").collect()` | Register a round with the runtime collector, send `LLMRequest` and handle events until `LLMStreamEnd` |
 | `.tool(name, desc, schema, executor)` | Build `ToolDefinition`, execute in the `collect()` loop, send results as `Message::tool()` |
 | `.with_builtins()` | `BuiltinTools::all()`, register each tool as a `ToolSpec` on the prompt |

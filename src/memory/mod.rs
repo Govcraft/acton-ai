@@ -26,7 +26,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() {
-//!     let mut runtime = ActonApp::launch_async().await;
+//!     let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 //!
 //!     // Spawn memory store
 //!     let store = MemoryStore::spawn(&mut runtime).await;

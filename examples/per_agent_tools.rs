@@ -154,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
     println!();
 
     // Launch the actor runtime
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await?;
 
     // Load configuration from acton-ai.toml and spawn the LLM provider
     let acton_config = config::load()?;

@@ -157,7 +157,7 @@ use acton_ai::messages::ToolDefinition;
 use acton_ai::prelude::*;
 
 // Launch the actor runtime
-let mut runtime = ActonApp::launch_async().await;
+let (_host, mut runtime) = ActorHost::launch().await?;
 
 // Create and start the agent
 let reader_agent = Agent::create(&mut runtime);

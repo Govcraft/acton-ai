@@ -218,12 +218,13 @@ pub(super) async fn run_stream_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor_host::ActorHost;
     use crate::messages::{StopReason, Usage};
     use tokio::time::{timeout, Duration};
 
     #[tokio::test]
     async fn cancelled_round_releases_its_sender_without_waiting_for_more_events() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let collector = start_stream_collector(&mut runtime).await;
         let (pending, mut events) =
             PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
@@ -241,7 +242,7 @@ mod tests {
 
     #[tokio::test]
     async fn end_removes_only_its_round_and_shutdown_wakes_remaining_waiters() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let collector = start_stream_collector(&mut runtime).await;
         let id = CorrelationId::new();
         let (mut first, mut events) = PendingRound::register(&collector, &collector, &id, false)

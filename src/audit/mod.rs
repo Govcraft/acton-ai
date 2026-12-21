@@ -129,7 +129,7 @@ use std::path::Path;
 /// `NotFound`, which callers distinguish to mean "no trail yet" — or an
 /// `InvalidData` error naming the first line that does not parse.
 pub async fn read_entries(path: &Path) -> Result<Vec<AuditEntry>, std::io::Error> {
-    let contents = acton_reactive::prelude::tokio::fs::read_to_string(path).await?;
+    let contents = tokio::fs::read_to_string(path).await?;
     parse_entries(&contents)
 }
 

@@ -94,15 +94,19 @@ tls-ring = ["reqwest/rustls-tls", "acton-llm/tls-ring", "acton-mcp/tls"]
 fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest/rustls-tls-webpki-roots-no-provider"]
 
 [dependencies]
-# Actor framework (re-exports tokio)
-acton-reactive = "10.0.0"
+# Actor framework.
+#
+# On the unreleased 11 for now: a git dependency on a local checkout, so this
+# branch cannot be published. Swap both entries and acton-tokio for "11" once
+# it is on crates.io.
+acton-reactive = { git = "file:///home/rodzilla/code/active/acton-reactive", branch = "main", version = "11.0.0" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Identifiers (re-exports uuid)
-mti = "1.1"
+mti = "2"
 
 # Logging
 tracing = "0.1"
@@ -149,9 +153,10 @@ acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features
 acton-inference-accounting = { version = "0.3.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.1.0", path = "crates/acton-sandbox", default-features = false }
 acton-llm = { version = "0.3.0", path = "crates/acton-llm", default-features = false, features = ["transport"] }
-tokio = { version = "1.54.2", features = ["signal"] }
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 serde_ignored = "0.1.14"
+acton-tokio = { git = "file:///home/rodzilla/code/active/acton-reactive", branch = "main", version = "11.0.0" }
 
 [dev-dependencies]
 anyhow = "1.0.100"
@@ -191,8 +196,8 @@ name = "telemetry"
 required-features = ["otel"]
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.31.2", features = ["signal", "user"] }
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
-acton-reactive = { version = "10.0.0", features = ["ipc"] }
+acton-reactive = { git = "file:///home/rodzilla/code/active/acton-reactive", branch = "main", version = "11.0.0", features = ["ipc"] }
+nix = { version = "0.31.2", features = ["signal", "user"] }
