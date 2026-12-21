@@ -85,6 +85,7 @@ pub mod memory;
 pub mod messages;
 pub mod policy;
 pub mod prompt;
+pub use prompt::portable;
 pub mod stream;
 pub mod telemetry;
 pub mod tools;

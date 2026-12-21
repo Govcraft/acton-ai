@@ -66,6 +66,7 @@ mod caller;
 mod collector;
 mod driver;
 mod machine;
+pub mod portable;
 mod tool_call;
 mod turn;
 pub(crate) use background::BackgroundTurn;

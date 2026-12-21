@@ -91,6 +91,8 @@ struct Assignment {
 struct Turns {
     /// How many turns have started. Names the next one.
     started: u64,
+    /// Separately numbered children for device-authorized calls.
+    delegated: u64,
 }
 
 #[acton_message]
@@ -99,6 +101,12 @@ struct StartTurn(Parcel<Assignment>);
 /// Starts the supervisor every turn in the runtime runs under.
 pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     let mut turns = runtime.new_actor_with_name::<Turns>("turns".to_string());
+
+    turns.mutate_on_sync::<tool_call::Delegate>(|actor, ctx| {
+        actor.model.delegated += 1;
+        let number = actor.model.delegated;
+        tool_call::start_delegated(actor, number, ctx.message());
+    });
 
     turns.mutate_on_sync::<StartTurn>(|actor, ctx| {
         let assignment = ctx.message().0.clone();

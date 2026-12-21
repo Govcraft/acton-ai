@@ -34,7 +34,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::Instrument;
 
 /// Longest preview of a result or an error, in characters.
@@ -86,10 +86,61 @@ impl Call {
 
 struct Assignment {
     step: ToolStep,
-    turn: ActorHandle,
+    recipient: Recipient,
     number: u64,
     leash: watch::Receiver<()>,
     log: tracing::Span,
+}
+
+/// A hosted turn can overlap admitted calls. A portable turn waits for the
+/// final outcome of its single delegated call before considering another.
+#[derive(Clone)]
+enum Recipient {
+    Turn(ActorHandle),
+    Portable(Parcel<oneshot::Sender<Answer>>),
+}
+
+#[acton_message]
+pub(super) struct Delegate(Parcel<Assignment>);
+
+/// Use the same supervised tool actor for a command originating on a device.
+/// Dropping the waiting future releases its hold on the call.
+pub(super) async fn delegate(
+    turns: &ActorHandle,
+    step: ToolStep,
+) -> Result<Answer, crate::error::ActonAIError> {
+    let (leash, held) = watch::channel(());
+    let (send, answer) = oneshot::channel();
+    let assignment = Assignment {
+        step,
+        recipient: Recipient::Portable(Parcel::new(send)),
+        number: 0,
+        leash: held,
+        log: tracing::Span::current(),
+    };
+    turns
+        .create_envelope(None)
+        .try_send(Delegate(Parcel::new(assignment)))
+        .await
+        .map_err(|_| crate::error::ActonAIError::runtime_shutdown())?;
+    let result = answer.await.map_err(|_| {
+        crate::error::ActonAIError::prompt_failed("the delegated tool stopped without a result")
+    });
+    drop(leash);
+    result
+}
+
+pub(super) fn start_delegated<T: Default + Send + std::fmt::Debug + 'static>(
+    supervisor: &mut ManagedActor<Started, T>,
+    number: u64,
+    message: &Delegate,
+) {
+    if let Some(mut assignment) = message.0.take() {
+        assignment.number = number;
+        if let Err(error) = start_child(supervisor, assignment) {
+            tracing::error!(%error, "could not start a delegated tool");
+        }
+    }
 }
 
 /// Starts a call as a child of `turn`, to be reported on as `number`.
@@ -99,8 +150,24 @@ pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
     step: ToolStep,
     log: tracing::Span,
 ) -> Result<Call, String> {
+    let (leash, held) = watch::channel(());
+    let assignment = Assignment {
+        step,
+        recipient: Recipient::Turn(turn.handle().clone()),
+        number,
+        leash: held,
+        log,
+    };
+    let child = start_child(turn, assignment)?;
+    Ok(Call { child, leash })
+}
+
+fn start_child<T: Default + Send + std::fmt::Debug + 'static>(
+    turn: &mut ManagedActor<Started, T>,
+    assignment: Assignment,
+) -> Result<Ern, String> {
     let config = ActorConfig::for_supervised_child(
-        format!("tool-call-{number}"),
+        format!("tool-call-{}", assignment.number),
         turn.handle().clone(),
         Some(turn.broker().clone()),
     )
@@ -108,21 +175,11 @@ pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
     // Never restarted: running a tool twice is not the supervisor's call.
     .with_restart_policy(RestartPolicy::Temporary);
 
-    let (leash, held) = watch::channel(());
-    let assignment = Parcel::new(Assignment {
-        step,
-        turn: turn.handle().clone(),
-        number,
-        leash: held,
-        log,
-    });
+    let assignment = Parcel::new(assignment);
     let child = turn
         .supervise_deferred(config, move |call| configure(call, assignment.take()))
         .map_err(|error| error.to_string())?;
-    Ok(Call {
-        child: child.ern().clone(),
-        leash,
-    })
+    Ok(child.ern().clone())
 }
 
 #[derive(Default)]
@@ -177,7 +234,7 @@ impl Stage {
 
 struct Run {
     step: Arc<ToolStep>,
-    turn: ActorHandle,
+    recipient: Recipient,
     number: u64,
     leash: watch::Receiver<()>,
     log: tracing::Span,
@@ -234,7 +291,7 @@ fn stop(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
 fn begin(actor: &mut ManagedActor<Started, ToolCaller>, assignment: Assignment) {
     let Assignment {
         step,
-        turn,
+        recipient,
         number,
         leash,
         log,
@@ -242,7 +299,7 @@ fn begin(actor: &mut ManagedActor<Started, ToolCaller>, assignment: Assignment) 
     let step = Arc::new(step);
     actor.model.run = Some(Run {
         step: Arc::clone(&step),
-        turn,
+        recipient,
         number,
         leash,
         log,
@@ -348,9 +405,11 @@ fn execute(
     // that blocks its thread cannot be stopped, but its turn still gets an
     // answer.
     run.deadline = step.timeout.map(|limit| call.send_after(Overdue, limit));
-    let (turn, number) = (run.turn.clone(), run.number);
+    let (recipient, number) = (run.recipient.clone(), run.number);
     launch(actor, async move {
-        turn.send(ToolCallAdmitted { number }).await;
+        if let Recipient::Turn(turn) = recipient {
+            turn.send(ToolCallAdmitted { number }).await;
+        }
         Report::Returned(caught(step.execute(arguments)).await)
     });
 }
@@ -416,15 +475,24 @@ fn settle(
         return;
     };
     run.stop_work();
-    let (turn, number) = (run.turn.clone(), run.number);
+    let (recipient, number) = (run.recipient.clone(), run.number);
     spawn(actor, async move {
         let recorded = caught(record).await;
         let answer = match (panic, recorded) {
             (Some(payload), _) | (None, Err(payload)) => Answer::Panicked(payload),
             (None, Ok((outcome, executed))) => Answer::Finished { outcome, executed },
         };
-        let answer = Parcel::new(answer);
-        turn.send(ToolCallFinished { number, answer }).await;
+        match recipient {
+            Recipient::Turn(turn) => {
+                let answer = Parcel::new(answer);
+                turn.send(ToolCallFinished { number, answer }).await;
+            }
+            Recipient::Portable(reply) => {
+                if let Some(sender) = reply.take() {
+                    let _ = sender.send(answer);
+                }
+            }
+        }
         call.send(SystemSignal::Terminate).await;
     });
 }
