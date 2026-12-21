@@ -1152,7 +1152,7 @@ impl PromptBuilder {
     /// before the loop starts — an ACP agent has to answer a `session/prompt`
     /// with an id it can immediately bind lifecycle events to, and minting
     /// the id itself is the only way to have it that early. Every
-    /// [`TurnLifecycle`] event, every
+    /// [`TurnLifecycle`](crate::messages::TurnLifecycle) event, every
     /// [`LLMStreamToolResult`](crate::messages::LLMStreamToolResult), the
     /// audit trail, and [`CollectedResponse::turn_id`] then carry exactly
     /// this id.
