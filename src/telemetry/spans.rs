@@ -50,12 +50,13 @@ use opentelemetry::{global, Context, KeyValue};
 #[cfg(feature = "otel")]
 const SCOPE: &str = "acton-ai";
 
-/// The span covering one whole [`run_prompt_loop`](crate::prompt) run.
+/// The span covering one whole turn.
 ///
 /// Started as a **root** span against an empty context rather than
 /// `Context::current()`: a turn is the top of this crate's trace, and
 /// inheriting whatever ambient span a caller happened to leave active would
 /// attach agent traffic to unrelated work.
+#[derive(Clone)]
 pub(crate) struct TurnSpan {
     #[cfg(feature = "otel")]
     cx: Context,

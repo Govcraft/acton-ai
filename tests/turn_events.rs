@@ -615,7 +615,7 @@ async fn a_turn_dropped_on_a_non_tokio_thread_still_publishes_its_finish() {
     // The `Send + Sync` `collect()` future exists so an embedder can store a
     // turn in its own session table; the thread that later drops that entry
     // — a UI thread, a C-FFI callback, a watchdog `std::thread` — has no
-    // Tokio context. The drop guard must still publish the balancing
+    // Tokio context. The turn must still publish the balancing
     // `TurnFinished`, or the introspection actor counts the turn in-flight
     // forever and `acton-ai drain --wait` wedges.
     let server = MockServer::start(vec![Round::text("never read")]).await;
@@ -669,8 +669,8 @@ async fn a_turn_dropped_on_a_non_tokio_thread_still_publishes_its_finish() {
     .join()
     .expect("the dropping thread must not panic");
 
-    // The guard spawned the balancing broadcast onto the runtime handle it
-    // captured at construction; yield until it lands.
+    // The turn publishes the balancing broadcast from its own actor once it
+    // notices the drop; yield until it lands.
     let mut finished = false;
     for _ in 0..10_000 {
         if recorded(&ai, &recorder)

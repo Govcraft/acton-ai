@@ -47,6 +47,8 @@ pub(crate) mod names {
 pub(crate) const OUTCOME_OK: &str = "ok";
 /// Outcome attribute value for a failed operation.
 pub(crate) const OUTCOME_ERROR: &str = "error";
+/// Outcome attribute value for an operation its caller abandoned.
+pub(crate) const OUTCOME_INTERRUPTED: &str = "interrupted";
 
 #[cfg(feature = "otel")]
 mod imp {

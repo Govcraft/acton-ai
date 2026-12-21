@@ -48,8 +48,7 @@ use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, TurnLifecycle,
-    TurnOutcome, Usage,
+    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, TurnLifecycle, Usage,
 };
 use crate::stream::{CollectedResponse, ExecutedToolCall, StreamContext};
 use crate::tools::ToolError;
@@ -61,13 +60,18 @@ use std::future::Future;
 use std::sync::Arc;
 use sync_wrapper::SyncWrapper;
 
+mod caller;
 mod collector;
 mod driver;
 mod machine;
+mod turn;
+use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
+pub(crate) use turn::start_turns;
+use turn::Prepared;
 
 /// Framework fallback for the agentic tool-call loop.
 ///
@@ -374,8 +378,8 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
     }
 }
 
-/// Only the prompt future runs its callbacks. A slow token target must not
-/// hold up other prompts sharing the same collector.
+/// The caller's callbacks. Only the caller's own future runs them, so a slow
+/// token target never holds up another prompt.
 #[derive(Default)]
 struct StreamCallbacks {
     on_start: Option<SyncWrapper<StartCallback>>,
@@ -1348,7 +1352,7 @@ impl PromptBuilder {
             ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
         }
         self.structured = Some(spec);
-        let (response, captured) = self.run_prompt_loop().await?;
+        let (response, captured) = self.run_turn().await?;
         let value = captured
             .ok_or_else(|| ActonAIError::extraction("the model never recorded its answer"))?;
         Ok((response, value))
@@ -1385,180 +1389,45 @@ impl PromptBuilder {
             return Err(ActonAIError::runtime_shutdown());
         }
 
-        let (response, _) = self.run_prompt_loop().await?;
+        let (response, _) = self.run_turn().await?;
         Ok(response)
     }
 
-    /// The shared prompt/tool loop behind both [`Self::collect`] and
-    /// [`Self::extract`].
+    /// Runs the turn behind both [`Self::collect`] and [`Self::extract`].
+    ///
+    /// The turn is an actor of its own; this future runs the caller's
+    /// callbacks and waits. Dropping it cancels the turn, along with whatever
+    /// request or tool call it was in the middle of.
     ///
     /// Returns the collected response plus, when the builder is in
     /// extraction mode, the validated answer or proposed operation.
-    /// [`AnswerSpec`] keeps the loop independent of the target Rust type.
-    async fn run_prompt_loop(
-        self,
-    ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
-        // The turn span brackets the whole run, so it is opened out here and
-        // closed on every exit path — including the failures, which are the
-        // spans an operator most wants to find. `run_rounds` reports what it
-        // accumulated through `stats` so the outcome can be recorded even
-        // when it returns early with an error.
-        let billed_provider = self
-            .provider_name
-            .clone()
-            .unwrap_or_else(|| self.runtime.default_provider_name().to_string());
-
-        let turn_id = self.turn_id.clone().unwrap_or_default();
-        let turn_audit = TurnAuditContext {
-            audit: self
-                .runtime
-                .audit()
-                .map(|(handle, config)| (handle.clone(), config.clone())),
-            correlation_id: CorrelationId::new(),
-            conversation_id: self.conversation_id.clone(),
-            turn_id: turn_id.clone(),
-            prompt_size_bytes: byte_count(turn_user_content(
-                self.conversation_history.as_deref(),
-                &self.user_content,
-            )),
-            provider: billed_provider.clone(),
-            model: self
-                .runtime
-                .provider_model(&billed_provider)
-                .unwrap_or_default()
-                .to_string(),
-            usage: Arc::new(std::sync::Mutex::new(Usage::default())),
-            context_sources: self.context_sources.clone(),
-        };
-
-        // Admission is checked exactly here: before the span opens, before a
-        // provider is resolved, before anything is sent. A refusal must cost
-        // nothing, or `pause` would be a way to spend money slowly.
-        let broker = self.runtime.runtime().broker();
-        let admission = self.runtime.admission_state();
-        if !admission.admits() {
-            let error = ActonAIError::turns_not_admitted(admission);
-            turn_audit
-                .record(
-                    TurnAuditOutcome::Refused {
-                        decision: admission.as_str().to_string(),
-                        reason: error.to_string(),
-                    },
-                    0,
-                )
-                .await;
-            broker
-                .broadcast(TurnLifecycle::TurnRefused {
-                    turn_id,
-                    reason: error.to_string(),
-                })
-                .await;
-            return Err(error);
-        }
-
-        // From here the turn is admitted, and every exit path below must
-        // publish `TurnFinished` — a turn counted as started and never
-        // finished holds a drain open forever. "Every exit path" includes the
-        // one the compiler cannot see: the caller dropping this future
-        // mid-await. The guard owns that duty, so cancellation publishes an
-        // `Interrupted` finish instead of leaving the start unmatched.
-        //
-        // The caller's id when one was supplied, so an embedder that
-        // announced the turn to its own client before calling `collect` sees
-        // that exact id on every event; minted here otherwise.
-        broker
-            .broadcast(TurnLifecycle::TurnStarted {
-                turn_id: turn_id.clone(),
-            })
-            .await;
-        let guard = TurnFinishedGuard::new(broker, turn_audit.clone());
-
-        let turn =
-            crate::telemetry::spans::TurnSpan::start(&billed_provider, self.structured.is_some());
-
-        // Cloned before the builder is consumed, so a turn that fails can be
-        // marked failed on the way out. The sink is a handle and an ID; the
-        // clone costs nothing and is empty when no checkpoint was configured.
-        let checkpoint = self.checkpoint.clone();
-
-        let mut stats = TurnStats::with_audit(turn_audit.clone());
-        // The claim is the turn's exclusivity: a checkpoint ID has exactly
-        // one live owner per process. It is taken before the loop reads the
-        // record, so two loops aiming at the same ID — a live turn and an
-        // operator's resume, or a retry racing the resume_auto background
-        // task — can never both load the same pending round and settle it
-        // twice. A refused claim skips the loop entirely and, deliberately,
-        // never touches the record: it belongs to the running owner.
-        let result = match checkpoint.claim().await {
-            Ok(()) => {
-                // The claim is held by a guard from here on, so the one exit
-                // the code below cannot see — this future being dropped
-                // mid-turn by a caller that cancelled it — still frees the
-                // ID. Without that, a cancelled turn would hold its
-                // checkpoint's claim until the process died, and the record
-                // it left behind could never be resumed or abandoned.
-                let claim = ClaimGuard::new(checkpoint.clone());
-                let result = self.run_rounds(&turn, &mut stats, &turn_id).await;
-
-                // A failed turn's record stays exactly as it was, so it is still
-                // resumable; only its status changes, which is what lets an operator
-                // list the turns that fell over separately from the ones still
-                // running (terminal records — Completed, Abandoned — are left
-                // untouched; see `checkpoint::fail`). A failure to record that
-                // must not replace the error the caller actually needs to see.
-                if result.is_err() && checkpoint.is_enabled() {
-                    if let Err(error) = checkpoint.mark_failed().await {
-                        tracing::warn!(%error, "could not mark the turn's checkpoint failed");
-                    }
-                }
-
-                // Released win or lose, and before TurnFinished: once the
-                // turn is over, the ID is free for the next attempt.
-                claim.release().await;
-                result
-            }
-            Err(error) => Err(error),
-        };
-
-        let (lifecycle_outcome, audit_outcome) = match &result {
-            Ok(_) => (TurnOutcome::Completed, TurnAuditOutcome::Completed),
-            Err(_) => (TurnOutcome::Failed, TurnAuditOutcome::Failed),
-        };
-        let response_size_bytes = result
-            .as_ref()
-            .map_or(0, |(response, _)| byte_count(&response.text));
-        guard
-            .finish(lifecycle_outcome, audit_outcome, response_size_bytes)
-            .await;
-
-        let outcome = match &result {
-            Ok(_) => crate::telemetry::metrics::OUTCOME_OK,
-            Err(error) => outcome_for(error),
-        };
-        turn.finish(stats.rounds, &stats.usage, outcome);
-
-        result
+    /// [`AnswerSpec`] keeps the turn independent of the target Rust type.
+    async fn run_turn(mut self) -> Result<Answer, ActonAIError> {
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let (line, listener) = caller::connect(callbacks, &mut self.tools);
+        let turns = self.runtime.inner.turns.clone();
+        turn::start_turn(&turns, self, line).await?;
+        listener.listen().await
     }
 
-    /// The prompt/tool loop proper.
+    /// Resolves everything the turn needs, up to its first request.
     ///
-    /// Split out of [`Self::run_prompt_loop`] so the turn span has exactly one
-    /// place to be closed however the loop ends. Everything it accumulates
-    /// that the span needs travels in `stats`, because most of the ways this
-    /// returns are early errors.
-    async fn run_rounds(
+    /// Runs once the turn holds its checkpoint's claim, because this is where
+    /// the record is read.
+    async fn prepare(
         self,
-        turn: &crate::telemetry::spans::TurnSpan,
-        stats: &mut TurnStats,
-        turn_id: &TurnId,
-    ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
+        line: Line,
+        turn: crate::telemetry::spans::TurnSpan,
+        turn_id: TurnId,
+    ) -> Result<Prepared, ActonAIError> {
         // Destructure self to take ownership of all fields
         let PromptBuilder {
             runtime,
             user_content,
             system_prompt,
             conversation_history,
-            callbacks,
+            // Still with the caller.
+            callbacks: _,
             tools,
             max_tool_rounds,
             provider_name,
@@ -1567,8 +1436,8 @@ impl PromptBuilder {
             conversation_id,
             checkpoint,
             resume_seed,
-            // Already resolved into the `turn_id` parameter by
-            // `run_prompt_loop`, which needed it before the span opened.
+            // Already resolved into the `turn_id` parameter, because the turn
+            // announced itself before getting here.
             turn_id: _,
             context_sources: _,
         } = self;
@@ -1699,7 +1568,7 @@ impl PromptBuilder {
                     checkpoint = %DisplayId(checkpoint.id()),
                     "replaying a finished turn from its checkpoint",
                 );
-                return Ok((*response, structured_output));
+                return Ok(Prepared::Replayed(Box::new((*response, structured_output))));
             }
             ResumePlan::Resume {
                 messages: saved,
@@ -1780,21 +1649,14 @@ impl PromptBuilder {
             compaction,
             checkpoint,
             fingerprint: checkpoint_fingerprint,
-            callbacks,
+            line,
             tools,
             tool_definitions,
             sampling,
             counts: crate::policy::TurnCounts::new(),
             resumed,
         };
-        let completion = driver.run(machine, stats).await?;
-
-        Ok((
-            // The id every lifecycle event of this turn carried, so the
-            // response can be matched against events seen while it ran.
-            completion.response.with_turn_id(turn_id.clone()),
-            completion.structured_output,
-        ))
+        Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }
 }
 
@@ -1814,37 +1676,6 @@ impl std::fmt::Display for DisplayId<'_> {
     }
 }
 
-/// Owns the duty to publish [`TurnLifecycle::TurnFinished`] exactly once.
-///
-/// The prompt loop broadcasts `TurnStarted` and *must* balance it with a
-/// `TurnFinished`, or the introspection actor counts the turn as in-flight
-/// forever and a drain waiting on it never completes. The `Ok`/`Err` paths
-/// through [`PromptBuilder::run_prompt_loop`] do that themselves via
-/// [`finish`](Self::finish) — but a caller can also *drop* the `collect()` /
-/// `extract()` future mid-await (a user pressed cancel, a `select!` took the
-/// other arm), and a dropped future never reaches any of its own code again.
-/// This guard's `Drop` is the only thing that still runs on that path, so
-/// the balancing broadcast lives here.
-///
-/// # Why `Drop` spawns instead of blocking
-///
-/// `Drop` is synchronous and usually runs inside an async context, so it can
-/// neither `.await` the broadcast nor block on it without risking a deadlock
-/// on the very runtime that is dropping the future. It therefore hands the
-/// send to the runtime handle captured when the guard was built. An
-/// embedder can drop a stored prompt future on a thread outside Tokio,
-/// where `Handle::try_current()` cannot find that runtime. The ambient
-/// handle is a fallback for guards built outside Tokio.
-///
-/// # Why the normal path cannot double-fire
-///
-/// [`finish`](Self::finish) marks the guard fired *after* its broadcast
-/// completes, and `Drop` checks that mark. If the future is cancelled *inside*
-/// `finish`'s own broadcast — the one window where both could act — the
-/// duplicate `TurnFinished` is harmless by design: the introspection actor
-/// keeps in-flight turns in a `HashSet`, where a second remove is a no-op.
-/// The failure direction is chosen deliberately: an occasional duplicate
-/// finish is idempotent, while a missing one wedges a drain forever.
 /// The user content a turn is about, for its checkpoint fingerprint.
 ///
 /// A builder driven from a history — [`ActonAI::continue_with`] — carries
@@ -1864,63 +1695,6 @@ fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) 
         .map_or(user_content, |message| message.content.as_str())
 }
 
-/// Holds a checkpoint claim for exactly as long as the turn that took it.
-///
-/// The prompt loop releases explicitly on every path it can see, through
-/// [`release`](Self::release), so the reply doubles as a barrier before
-/// `TurnFinished`. The path it cannot see is the caller dropping the turn's
-/// future mid-await; `Drop` covers that one by spawning the release, so a
-/// cancelled turn's ID is free for the resume or abandonment that follows.
-/// Same shape, and same `Handle` note, as [`TurnFinishedGuard`].
-struct ClaimGuard {
-    sink: CheckpointSink,
-    handle: Option<tokio::runtime::Handle>,
-    released: bool,
-}
-
-impl ClaimGuard {
-    /// Arms the guard for a claim [`CheckpointSink::claim`] just granted.
-    fn new(sink: CheckpointSink) -> Self {
-        Self {
-            sink,
-            handle: tokio::runtime::Handle::try_current().ok(),
-            released: false,
-        }
-    }
-
-    /// Releases the claim and waits for the store to acknowledge it.
-    ///
-    /// Consumes the guard: after this, its `Drop` is a no-op.
-    async fn release(mut self) {
-        self.sink.release().await;
-        self.released = true;
-    }
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        if self.released || !self.sink.is_enabled() {
-            return;
-        }
-        let sink = self.sink.clone();
-        let handle = self
-            .handle
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        match handle {
-            Some(handle) => {
-                handle.spawn(async move {
-                    sink.release().await;
-                });
-            }
-            None => tracing::warn!(
-                checkpoint = ?sink.id(),
-                "a cancelled turn's checkpoint claim could not be released: no runtime"
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct TurnAuditContext {
     audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
@@ -1930,7 +1704,6 @@ struct TurnAuditContext {
     prompt_size_bytes: u64,
     provider: String,
     model: String,
-    usage: Arc<std::sync::Mutex<Usage>>,
     context_sources: Vec<crate::audit::ContextSource>,
 }
 
@@ -1939,12 +1712,9 @@ impl TurnAuditContext {
         &self,
         outcome: TurnAuditOutcome,
         response_size_bytes: u64,
+        usage: Usage,
     ) -> Option<TurnRecord> {
         let (_, config) = self.audit.as_ref()?;
-        let usage = self
-            .usage
-            .lock()
-            .map_or_else(|poisoned| *poisoned.into_inner(), |usage| *usage);
         Some(TurnRecord {
             timestamp: chrono::Utc::now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
@@ -1961,11 +1731,11 @@ impl TurnAuditContext {
         })
     }
 
-    async fn record(&self, outcome: TurnAuditOutcome, response_size_bytes: u64) {
+    async fn record(&self, outcome: TurnAuditOutcome, response_size_bytes: u64, usage: Usage) {
         let Some((handle, config)) = self.audit.as_ref() else {
             return;
         };
-        let Some(record) = self.build_record(outcome, response_size_bytes) else {
+        let Some(record) = self.build_record(outcome, response_size_bytes, usage) else {
             return;
         };
         if config.is_strict() {
@@ -1982,119 +1752,10 @@ impl TurnAuditContext {
             handle.send(RecordTurn::new(record)).await;
         }
     }
-
-    fn set_usage(&self, usage: Usage) {
-        match self.usage.lock() {
-            Ok(mut current) => *current = usage,
-            Err(poisoned) => *poisoned.into_inner() = usage,
-        }
-    }
 }
 
 fn byte_count(value: &str) -> u64 {
     u64::try_from(value.len()).unwrap_or(u64::MAX)
-}
-
-struct TurnFinishedGuard {
-    broker: BrokerRef,
-    audit: TurnAuditContext,
-    /// Where `Drop` spawns the balancing broadcast. See the type-level note
-    /// on why this is captured at construction instead of looked up at drop.
-    handle: Option<tokio::runtime::Handle>,
-    fired: bool,
-}
-
-impl TurnFinishedGuard {
-    /// Arms the guard for `turn_id`. Call immediately after `TurnStarted`.
-    fn new(broker: BrokerRef, audit: TurnAuditContext) -> Self {
-        Self {
-            broker,
-            audit,
-            // Effectively always `Some`: `new` runs inside the prompt loop's
-            // async context. `try_current` rather than `current` so a guard
-            // built anywhere stranger degrades instead of panicking.
-            handle: tokio::runtime::Handle::try_current().ok(),
-            fired: false,
-        }
-    }
-
-    /// Publishes the balancing `TurnFinished` with how the turn ended.
-    ///
-    /// Consumes the guard: after this, its `Drop` is a no-op.
-    async fn finish(
-        mut self,
-        outcome: TurnOutcome,
-        audit_outcome: TurnAuditOutcome,
-        response_size_bytes: u64,
-    ) {
-        self.audit.record(audit_outcome, response_size_bytes).await;
-        self.broker
-            .broadcast(TurnLifecycle::TurnFinished {
-                turn_id: self.audit.turn_id.clone(),
-                outcome,
-            })
-            .await;
-        self.fired = true;
-    }
-}
-
-impl Drop for TurnFinishedGuard {
-    fn drop(&mut self) {
-        if self.fired {
-            return;
-        }
-        let broker = self.broker.clone();
-        let audit = self.audit.clone();
-        let handle = self
-            .handle
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        if let Some(handle) = handle {
-            handle.spawn(async move {
-                audit.record(TurnAuditOutcome::Interrupted, 0).await;
-                broker
-                    .broadcast(TurnLifecycle::TurnFinished {
-                        turn_id: audit.turn_id,
-                        outcome: TurnOutcome::Interrupted,
-                    })
-                    .await;
-            });
-        }
-    }
-}
-
-/// What the turn span needs from a run that may not have finished.
-///
-/// Passed into [`PromptBuilder::run_rounds`] by `&mut` so the totals survive
-/// an early error return and the span can still record how far the turn got.
-#[derive(Debug, Default)]
-pub(crate) struct TurnStats {
-    /// Requests sent, including the one that failed.
-    rounds: usize,
-    /// Usage summed across every round of the tool loop: one `collect()` can
-    /// drive several provider requests, and the caller is billed for all of
-    /// them.
-    usage: Usage,
-    audit: Option<TurnAuditContext>,
-}
-
-impl TurnStats {
-    fn with_audit(audit: TurnAuditContext) -> Self {
-        Self {
-            audit: Some(audit),
-            ..Self::default()
-        }
-    }
-
-    /// Takes on the turn's latest totals, and passes the usage to the audit
-    /// context so even an interrupted turn reports what it spent.
-    fn follow(&mut self, rounds: usize, usage: Usage) {
-        self.rounds = rounds;
-        self.usage = usage;
-        if let Some(audit) = &self.audit {
-            audit.set_usage(usage);
-        }
-    }
 }
 
 /// The auto-compaction step of the prompt loop.
@@ -2193,7 +1854,7 @@ impl CompactionGate {
         }
 
         // A fresh correlation ID: this is its own request, not part of any
-        // round's stream. Default callbacks keep the caller's token hooks
+        // round's stream. No line to the caller keeps its token hooks
         // quiet — the summary is framework traffic, not the model's answer.
         let request = LLMRequest {
             correlation_id: CorrelationId::new(),
@@ -2205,14 +1866,7 @@ impl CompactionGate {
         };
 
         pass.dispatched = true;
-        let round = match run_stream_round(
-            collector,
-            &self.provider,
-            request,
-            turn_id,
-            &mut StreamCallbacks::default(),
-        )
-        .await
+        let round = match run_stream_round(collector, &self.provider, request, turn_id, None).await
         {
             Ok(round) => round,
             Err(error) => {
@@ -2448,6 +2102,8 @@ struct ToolStep<'a> {
     correlation_id: &'a CorrelationId,
     /// The conversation this turn belongs to, when it belongs to one.
     conversation_id: Option<&'a crate::types::ConversationId>,
+    /// Where the caller hears the call's result.
+    line: &'a Line,
     /// The gate, when one is configured.
     policy: Option<&'a crate::policy::ToolPolicy>,
     /// The audit log and its settings, when a trail is configured.
@@ -2470,7 +2126,7 @@ impl ToolStep<'_> {
     /// of anything.
     async fn run(
         &self,
-        tools: &mut [ToolSpec],
+        tools: &[ToolSpec],
         counts: &mut crate::policy::TurnCounts,
         tool_call: &ToolCall,
     ) -> (ToolOutcome, ExecutedToolCall) {
@@ -2693,7 +2349,7 @@ impl ToolStep<'_> {
     /// Runs a call the gate admitted, with the arguments the gate settled on.
     async fn execute(
         &self,
-        tools: &mut [ToolSpec],
+        tools: &[ToolSpec],
         tool_call: &ToolCall,
         arguments: serde_json::Value,
         decided_by: crate::policy::Decider,
@@ -2709,7 +2365,8 @@ impl ToolStep<'_> {
         // it into something the model never proposed.
         let recorded_arguments = self.audit.map(|_| arguments.clone());
 
-        let result = execute_tool_with_callback(tools, tool_call, arguments).await;
+        let result = execute_tool(tools, tool_call, arguments).await;
+        self.line.tool_returned(&tool_call.name, &result).await;
 
         // Settled before the bracket closes, because `finish_tool` puts the
         // same verdict and the same text on both events it publishes: an
@@ -2891,45 +2548,22 @@ fn tool_is_idempotent(tools: &[ToolSpec], tool_name: &str) -> bool {
         .any(|spec| spec.definition.name == tool_name && spec.definition.idempotent)
 }
 
-/// Executes a single tool call and invokes the result callback if present.
+/// Executes a single tool call.
 ///
 /// `arguments` is passed separately rather than read off `tool_call` because
 /// an approval hook may rewrite them — the call the model asked for and the
 /// call that runs are not always the same, and the difference is exactly what
 /// the gate exists to express.
-async fn execute_tool_with_callback(
-    tools: &mut [ToolSpec],
+async fn execute_tool(
+    tools: &[ToolSpec],
     tool_call: &ToolCall,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, ToolError> {
-    let Some(spec) = tools
-        .iter_mut()
+    let spec = tools
+        .iter()
         .find(|spec| spec.definition.name == tool_call.name)
-    else {
-        return Err(ToolError::not_found(&tool_call.name));
-    };
-
-    // Poll the Send-only tool future exclusively so the turn future
-    // remains Sync for embedders storing it in shared state.
-    let result = sync_wrapper::SyncFuture::new(spec.executor.call(arguments)).await;
-
-    // Invoke the result callback if present. `get_mut` rather than `lock`:
-    // we hold `&mut`, so the Mutex is only satisfying `Sync`, not guarding
-    // anything — and a poisoned lock (a callback that panicked earlier)
-    // simply skips the callback rather than failing the tool.
-    if let Some(callback) = spec.on_result.as_mut() {
-        if let Ok(callback) = callback.get_mut() {
-            match &result {
-                Ok(value) => callback(Ok(value)),
-                Err(e) => {
-                    let error_str = e.to_string();
-                    callback(Err(&error_str));
-                }
-            }
-        }
-    }
-
-    result
+        .ok_or_else(|| ToolError::not_found(&tool_call.name))?;
+    spec.executor.call(arguments).await
 }
 
 #[cfg(test)]

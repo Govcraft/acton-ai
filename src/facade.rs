@@ -132,6 +132,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) runtime: ActorRuntime,
     /// Routes each stream to its waiting prompt by correlation ID.
     pub(crate) stream_collector: ActorHandle,
+    /// Supervises the running turns.
+    pub(crate) turns: ActorHandle,
     /// Named LLM provider handles
     pub(crate) providers: HashMap<String, ActorHandle>,
     /// The name of the default provider
@@ -3365,10 +3367,12 @@ impl ActonAIBuilder {
 
         // Subscribe once before any caller or resumed turn can dispatch.
         let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
+        let turns = crate::prompt::start_turns(&mut runtime).await;
         let ai = ActonAI {
             inner: Arc::new(ActonAIInner {
                 runtime,
                 stream_collector,
+                turns,
                 providers,
                 default_provider: default_provider_name,
                 provider_models,

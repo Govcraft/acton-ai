@@ -1,7 +1,7 @@
 //! One broker subscriber for all provider streams in the runtime.
 
-use super::{RoundResult, StreamCallbacks};
-use crate::conversation::StreamToken;
+use super::caller::Line;
+use super::RoundResult;
 use crate::error::ActonAIError;
 use crate::messages::{
     CancelRequest, LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
@@ -163,22 +163,24 @@ impl Drop for PendingRound<'_> {
     }
 }
 
-/// Keep callbacks and backpressure from a token target local to this turn.
-/// The actor never waits on a particular caller. Only turns asking for
-/// individual tokens queue a copy alongside the collected text.
+/// Sends one request and reports the round to the caller as it streams.
+///
+/// `line` is `None` for a request the caller did not ask for. The collector
+/// never waits on a particular caller, and only turns asking for individual
+/// tokens queue a copy alongside the collected text.
 pub(super) async fn run_stream_round(
     collector: &ActorHandle,
     provider: &ActorHandle,
     request: LLMRequest,
     turn_id: &TurnId,
-    callbacks: &mut StreamCallbacks,
+    line: Option<&Line>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
         collector,
         provider,
         &request.correlation_id,
-        callbacks.on_token.is_some() || callbacks.token_target.is_some(),
+        line.is_some_and(Line::wants_tokens),
     )
     .await?;
     provider
@@ -190,22 +192,19 @@ pub(super) async fn run_stream_round(
     while let Some(event) = receiver.recv().await {
         match event {
             RoundEvent::Start => {
-                if let Some(callback) = &mut callbacks.on_start {
-                    callback.get_mut()(&context);
+                if let Some(line) = line {
+                    line.round_started(context.clone());
                 }
             }
             RoundEvent::Token(text) => {
-                if let Some(callback) = &mut callbacks.on_token {
-                    callback.get_mut()(&text);
-                }
-                if let Some(target) = &callbacks.token_target {
-                    target.send(StreamToken { text }).await;
+                if let Some(line) = line {
+                    line.token(text);
                 }
             }
             RoundEvent::End(result) => {
                 pending.id = None;
-                if let Some(callback) = &mut callbacks.on_end {
-                    callback.get_mut()(&context, result.stop_reason);
+                if let Some(line) = line {
+                    line.round_ended(context, result.stop_reason).await;
                 }
                 return Ok(result);
             }

@@ -4,13 +4,10 @@
 //! needs. It performs each [`Command`] and reports the outcome as an
 //! [`Event`]; which command comes next is [`TurnMachine`]'s decision alone.
 
+use super::caller::Line;
 use super::collector::run_stream_round;
-use super::machine::{
-    Command, CompactionPass, Completion, Event, Next, Notice, TurnMachine, Unserved,
-};
-use super::{
-    check_budget, CompactionGate, RoundResult, StreamCallbacks, ToolSpec, ToolStep, TurnStats,
-};
+use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
+use super::{check_budget, CompactionGate, RoundResult, ToolSpec, ToolStep};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -23,12 +20,16 @@ use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
+use std::time::Duration;
 
 /// Everything one turn reaches outside itself for.
-pub(super) struct TurnDriver<'a> {
+///
+/// Travels with the work: each step takes it, uses it, and hands it back with
+/// the outcome.
+pub(super) struct TurnDriver {
     pub(super) runtime: ActonAI,
-    pub(super) turn: &'a TurnSpan,
-    pub(super) turn_id: &'a TurnId,
+    pub(super) turn: TurnSpan,
+    pub(super) turn_id: TurnId,
     pub(super) conversation_id: Option<ConversationId>,
     /// The providers by configured name, in the order the machine tries them.
     /// The first is the caller's own.
@@ -41,7 +42,8 @@ pub(super) struct TurnDriver<'a> {
     pub(super) compaction: Option<CompactionGate>,
     pub(super) checkpoint: CheckpointSink,
     pub(super) fingerprint: TurnFingerprint,
-    pub(super) callbacks: StreamCallbacks,
+    /// Where the caller hears about progress.
+    pub(super) line: Line,
     pub(super) tools: Vec<ToolSpec>,
     /// What the model is offered, which the policy may have narrowed.
     pub(super) tool_definitions: Vec<ToolDefinition>,
@@ -52,31 +54,22 @@ pub(super) struct TurnDriver<'a> {
     pub(super) resumed: bool,
 }
 
-impl TurnDriver<'_> {
-    /// Drives `machine` until the turn ends.
-    ///
-    /// `stats` follows the machine after every step, so a caller that drops
-    /// this future still has what was spent.
-    pub(super) async fn run(
-        mut self,
-        mut machine: TurnMachine,
-        stats: &mut TurnStats,
-    ) -> Result<Completion, ActonAIError> {
-        let mut event = Event::Started;
-        loop {
-            let step = machine.step(event);
-            stats.follow(machine.dispatches(), machine.usage());
-            for notice in step.notices {
-                self.publish(notice).await;
-            }
-            match step.next {
-                Next::Perform(command) => event = self.perform(command).await,
-                Next::Finish(result) => return result.map(|completion| *completion),
-            }
+/// What came of a command.
+pub(super) enum Done {
+    Event(Box<Event>),
+    /// Nothing yet: the turn is to wait this long first.
+    Rest(Duration),
+}
+
+impl TurnDriver {
+    /// Announces each notice, in order.
+    pub(super) async fn publish(&self, notices: Vec<Notice>) {
+        for notice in notices {
+            self.announce(notice).await;
         }
     }
 
-    async fn publish(&self, notice: Notice) {
+    async fn announce(&self, notice: Notice) {
         match notice {
             Notice::Compacted(outcome) => {
                 self.runtime
@@ -126,8 +119,8 @@ impl TurnDriver<'_> {
         }
     }
 
-    async fn perform(&mut self, command: Command) -> Event {
-        match command {
+    pub(super) async fn perform(&mut self, command: Command) -> Done {
+        let event = match command {
             Command::Compact(messages) => Event::Compacted(self.compact(&messages).await),
             Command::Admit { candidate } => match self.admit(candidate).await {
                 Ok(()) => Event::Admitted,
@@ -142,21 +135,16 @@ impl TurnDriver<'_> {
                 self.dispatch(candidate, dispatch, messages, tool_choice)
                     .await
             }
-            Command::BackOff(delay) => {
-                tokio::time::sleep(delay).await;
-                Event::BackoffElapsed
-            }
+            Command::BackOff(delay) => return Done::Rest(delay),
             Command::RunTool {
                 correlation_id,
                 call,
             } => {
-                let mut tools = std::mem::take(&mut self.tools);
                 let mut counts = std::mem::take(&mut self.counts);
                 let (outcome, executed) = self
                     .tool_step(&correlation_id)
-                    .run(&mut tools, &mut counts, &call)
+                    .run(&self.tools, &mut counts, &call)
                     .await;
-                self.tools = tools;
                 self.counts = counts;
                 Event::ToolFinished { outcome, executed }
             }
@@ -175,14 +163,19 @@ impl TurnDriver<'_> {
                     )
                     .await,
             ),
-        }
+        };
+        Done::Event(Box::new(event))
     }
 
     async fn compact(&mut self, messages: &[Message]) -> CompactionPass {
         match &mut self.compaction {
             Some(gate) => {
-                gate.apply(&self.runtime.inner.stream_collector, self.turn_id, messages)
-                    .await
+                gate.apply(
+                    &self.runtime.inner.stream_collector,
+                    &self.turn_id,
+                    messages,
+                )
+                .await
             }
             None => CompactionPass::default(),
         }
@@ -253,8 +246,8 @@ impl TurnDriver<'_> {
             &self.runtime.inner.stream_collector,
             handle,
             request,
-            self.turn_id,
-            &mut self.callbacks,
+            &self.turn_id,
+            Some(&self.line),
         )
         .await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -291,8 +284,9 @@ impl TurnDriver<'_> {
     fn tool_step<'a>(&'a self, correlation_id: &'a CorrelationId) -> ToolStep<'a> {
         ToolStep {
             provider_handle: &self.candidates[0].1,
-            turn: self.turn,
-            turn_id: self.turn_id,
+            turn: &self.turn,
+            turn_id: &self.turn_id,
+            line: &self.line,
             correlation_id,
             conversation_id: self.conversation_id.as_ref(),
             policy: self.policy.as_ref(),

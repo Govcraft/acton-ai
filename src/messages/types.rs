@@ -645,11 +645,10 @@ pub enum TurnOutcome {
     Failed,
     /// The future driving the turn was dropped before the turn ended.
     ///
-    /// Published by a drop guard in the prompt loop, not by the loop itself:
-    /// a dropped future never runs again, so nothing inside it can publish
-    /// anything. Without this outcome an interrupted turn would leave its
-    /// [`TurnLifecycle::TurnStarted`] unmatched forever, and a drain waiting
-    /// for in-flight turns to reach zero would never complete.
+    /// Published by the turn's own actor once it notices, so it can arrive
+    /// shortly after the drop. Without this outcome an interrupted turn would
+    /// leave its [`TurnLifecycle::TurnStarted`] unmatched forever, and a drain
+    /// waiting for in-flight turns to reach zero would never complete.
     Interrupted,
 }
 

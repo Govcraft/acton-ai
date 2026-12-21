@@ -1,0 +1,757 @@
+//! One turn, as an actor.
+//!
+//! A [`Turn`] owns the [`TurnMachine`] and nothing else decides what happens
+//! next. Whatever the machine asks for (a provider request, a tool call, a
+//! checkpoint write) runs off the mailbox and comes back as a [`Reported`]
+//! message, so the actor can always be cancelled, and never waits inside a
+//! handler for something slow.
+//!
+//! ```text
+//! Begin ─→ Claiming ─→ Preparing ─→ Running ─→ Closing ─→ stopped
+//!              │           │          ↻  │         ↑
+//!              └───────────┴─────────────┴─────────┘
+//!                failure, caller gone, panic, shutdown
+//! ```
+//!
+//! Every way out leads through [`Identity::close`], and only once. That is
+//! what balances `TurnStarted` with `TurnFinished`, writes the audit entry,
+//! and frees the checkpoint, however the turn ended.
+//!
+//! [`Turns`] supervises them. Turns are supervised children rather than
+//! top-level actors because a runtime on acton-reactive 10 keeps every
+//! top-level actor it ever started, while a child can be released.
+
+use super::caller::{Answer, Line, PanicPayload};
+use super::driver::{Done, TurnDriver};
+use super::machine::{Completion, Event, Next, Notice, TurnMachine};
+use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
+use crate::audit::TurnAuditOutcome;
+use crate::checkpoint::CheckpointSink;
+use crate::error::ActonAIError;
+use crate::introspection::AdmissionState;
+use crate::messages::{TurnLifecycle, TurnOutcome, Usage};
+use crate::telemetry::metrics;
+use crate::telemetry::spans::TurnSpan;
+use crate::types::CorrelationId;
+use acton_reactive::prelude::*;
+use futures::future::BoxFuture;
+use futures::FutureExt;
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::task::AbortHandle;
+use tracing::Instrument;
+
+/// Something a message hands over rather than shares.
+///
+/// Messages are shared between their recipients, so a handler sees only a
+/// reference. This lets the one handler meant to have the value take it.
+struct Parcel<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Parcel<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(Some(value))))
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl<T> Clone for Parcel<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::fmt::Debug for Parcel<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Parcel")
+    }
+}
+
+/// A turn to run, and where to report it.
+struct Assignment {
+    prompt: Box<PromptBuilder>,
+    line: Line,
+    /// The caller's tracing span, so the turn logs where the caller expects.
+    log: tracing::Span,
+}
+
+/// Supervises the running turns.
+#[acton_actor]
+struct Turns {
+    /// How many turns have started. Names the next one.
+    started: u64,
+}
+
+#[acton_message]
+struct StartTurn(Parcel<Assignment>);
+
+/// Starts the supervisor every turn in the runtime runs under.
+pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
+    let mut turns = runtime.new_actor_with_name::<Turns>("turns".to_string());
+
+    turns.mutate_on_sync::<StartTurn>(|actor, ctx| {
+        let assignment = ctx.message().0.clone();
+        actor.model.started += 1;
+        let name = format!("turn-{}", actor.model.started);
+        let config = ActorConfig::for_supervised_child(
+            name,
+            actor.handle().clone(),
+            Some(actor.broker().clone()),
+        );
+        // Never restarted: a turn that dies has already told its caller, and
+        // a checkpoint is what picks an interrupted one back up.
+        let started = config
+            .map(|config| config.with_restart_policy(RestartPolicy::Temporary))
+            .map_err(|error| error.to_string())
+            .and_then(|config| {
+                actor
+                    .supervise_deferred(config, move |turn| configure(turn, assignment.take()))
+                    .map_err(|error| error.to_string())
+            });
+        // The assignment is dropped with the failed child, which closes the
+        // caller's line and fails its future.
+        if let Err(error) = started {
+            tracing::error!(%error, "could not start a turn");
+        }
+    });
+
+    turns.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
+        // The supervisor keeps a stopped child's record until it is released.
+        // Releasing waits on this same mailbox, so it cannot happen in here.
+        let supervisor = actor.handle().clone();
+        let child = ctx.message().child_id.clone();
+        actor.handle().tracker().spawn(async move {
+            if let Err(error) = supervisor.release(&child).await {
+                tracing::debug!(%child, %error, "a finished turn was not released");
+            }
+        });
+    });
+
+    turns.start().await
+}
+
+/// Hands a turn to the supervisor.
+pub(super) async fn start_turn(
+    turns: &ActorHandle,
+    prompt: PromptBuilder,
+    line: Line,
+) -> Result<(), ActonAIError> {
+    turns
+        .create_envelope(None)
+        .try_send(StartTurn(Parcel::new(Assignment {
+            prompt: Box::new(prompt),
+            line,
+            log: tracing::Span::current(),
+        })))
+        .await
+        .map_err(|_| ActonAIError::runtime_shutdown())
+}
+
+/// One turn, from its first request to its answer.
+#[derive(Default)]
+struct Turn {
+    assignment: Option<Assignment>,
+    run: Option<Run>,
+}
+
+impl std::fmt::Debug for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Turn")
+            .field("stage", &self.run.as_ref().map(|run| run.stage.name()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Starts the assigned turn.
+#[acton_message]
+struct Begin;
+
+/// The caller dropped the future it was waiting on.
+#[acton_message]
+struct CallerLeft;
+
+/// The work of step `step` is done.
+#[acton_message]
+struct Reported {
+    step: u64,
+    report: Parcel<Report>,
+}
+
+/// The pause of step `step` is over.
+#[acton_message]
+struct Rested {
+    step: u64,
+}
+
+enum Report {
+    Claimed(Result<(), ActonAIError>),
+    Prepared(Result<Prepared, ActonAIError>),
+    Performed(Box<TurnDriver>, Done),
+    Panicked(PanicPayload),
+}
+
+/// What a turn turned out to need once its checkpoint was read.
+pub(super) enum Prepared {
+    /// It had already finished, and this is its answer.
+    Replayed(Box<Answer>),
+    Ready(Box<TurnMachine>, Box<TurnDriver>),
+}
+
+enum Stage {
+    /// Taking the checkpoint claim.
+    ///
+    /// The one step that is never cut short: an abandoned claim may still be
+    /// granted, and then nobody would release it.
+    Claiming {
+        prompt: Box<PromptBuilder>,
+        abandoned: bool,
+    },
+    /// Resolving providers and reading the checkpoint.
+    Preparing,
+    Running(Box<TurnMachine>),
+    /// Waiting before a request is sent again.
+    Resting(Box<TurnMachine>, Box<TurnDriver>),
+    Closing,
+}
+
+impl Stage {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Claiming { .. } => "claiming",
+            Self::Preparing => "preparing",
+            Self::Running(_) => "running",
+            Self::Resting(..) => "resting",
+            Self::Closing => "closing",
+        }
+    }
+}
+
+/// What the current step is waiting for.
+enum Pending {
+    Work(AbortHandle),
+    Pause(ScheduledSend),
+}
+
+impl Pending {
+    fn stop(&self) {
+        match self {
+            Self::Work(task) => task.abort(),
+            Self::Pause(timer) => timer.cancel(),
+        }
+    }
+}
+
+/// A turn that has announced itself, and so owes the world a finish.
+struct Run {
+    identity: Identity,
+    stage: Stage,
+    /// Whether this turn holds its checkpoint's claim.
+    claimed: bool,
+    totals: Totals,
+    /// Numbers each step, so a report from one that was cut short is ignored.
+    step: u64,
+    pending: Option<Pending>,
+    /// Watches for the caller hanging up.
+    caller: AbortHandle,
+    /// Set by whichever comes first of an ending and a shutdown.
+    closing: AtomicBool,
+}
+
+impl Run {
+    /// Claims the right to end the turn, and stops whatever it was doing.
+    /// Returns `false` when the turn is already ending.
+    fn start_closing(&self) -> bool {
+        if self.closing.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(pending) = &self.pending {
+            pending.stop();
+        }
+        self.caller.abort();
+        true
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+}
+
+/// A turn torn down with its actor leaves no work behind it.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.stop();
+        }
+        self.caller.abort();
+    }
+}
+
+/// What the turn has spent so far.
+#[derive(Debug, Clone, Copy, Default)]
+struct Totals {
+    /// Requests sent, including any that failed.
+    rounds: usize,
+    usage: Usage,
+}
+
+/// How a turn ended.
+enum Ending {
+    Answered(Box<Answer>),
+    Failed(ActonAIError),
+    /// The caller stopped waiting.
+    Interrupted,
+    Panicked(PanicPayload),
+}
+
+fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>) {
+    turn.model.assignment = assignment;
+
+    turn.after_start(|actor| {
+        let turn = actor.handle().clone();
+        Reply::pending(async move { turn.send(Begin).await })
+    });
+    turn.mutate_on::<Begin>(|actor, _| match actor.model.assignment.take() {
+        Some(assignment) => begin(actor, assignment),
+        None => stop(actor),
+    });
+    turn.mutate_on_sync::<CallerLeft>(|actor, _| caller_left(actor));
+    turn.mutate_on_sync::<Reported>(|actor, ctx| {
+        let message = ctx.message();
+        if awaits(actor, message.step) {
+            if let Some(report) = message.report.take() {
+                reported(actor, report);
+            }
+        }
+    });
+    turn.mutate_on_sync::<Rested>(|actor, ctx| {
+        if awaits(actor, ctx.message().step) {
+            rested(actor);
+        }
+    });
+    turn.before_stop(shut_down);
+}
+
+/// Ends a turn that the runtime is stopping, wherever it had got to.
+fn shut_down(actor: &ManagedActor<Started, Turn>) -> BoxFuture<'static, ()> {
+    let Some(run) = actor.model.run.as_ref().filter(|run| run.start_closing()) else {
+        return Reply::ready();
+    };
+    let ending = Ending::Failed(ActonAIError::runtime_shutdown());
+    Box::pin(
+        run.identity
+            .clone()
+            .close(ending, run.claimed, run.totals, None),
+    )
+}
+
+/// Whether the actor is still waiting on step `step`.
+fn awaits(actor: &ManagedActor<Started, Turn>, step: u64) -> bool {
+    actor
+        .model
+        .run
+        .as_ref()
+        .is_some_and(|run| run.step == step && !run.is_closing())
+}
+
+/// Ends an actor that has nothing left to do.
+fn stop(actor: &ManagedActor<Started, Turn>) -> BoxFuture<'static, ()> {
+    let turn = actor.handle().clone();
+    Reply::pending(async move { turn.send(SystemSignal::Terminate).await })
+}
+
+/// Admits the turn and announces it, or refuses it.
+fn begin(
+    actor: &mut ManagedActor<Started, Turn>,
+    assignment: Assignment,
+) -> BoxFuture<'static, ()> {
+    let Assignment { prompt, line, log } = assignment;
+    if line.is_closed() {
+        // Gone before anything was announced, so there is nothing to undo.
+        return stop(actor);
+    }
+    let admission = prompt.runtime.admission_state();
+    let identity = Identity::of(&prompt, line, log);
+
+    // Admission is checked before a provider is resolved and before anything
+    // is sent. A refusal must cost nothing, or `pause` would be a way to
+    // spend money slowly.
+    if !admission.admits() {
+        let turn = actor.handle().clone();
+        return Reply::pending(async move {
+            identity.refuse(admission).await;
+            turn.send(SystemSignal::Terminate).await;
+        });
+    }
+
+    let caller = {
+        let (line, turn) = (identity.line.clone(), actor.handle().clone());
+        let watch = async move {
+            line.closed().await;
+            turn.send(CallerLeft).await;
+        };
+        actor.handle().tracker().spawn(watch).abort_handle()
+    };
+    actor.model.run = Some(Run {
+        identity: identity.clone(),
+        stage: Stage::Claiming {
+            prompt,
+            abandoned: false,
+        },
+        claimed: false,
+        totals: Totals::default(),
+        step: 0,
+        pending: None,
+        caller,
+        closing: AtomicBool::new(false),
+    });
+
+    // The claim is the turn's exclusivity: a checkpoint ID has exactly one
+    // live owner per process. It is taken before the record is read, so two
+    // turns aiming at the same ID (a live turn and an operator's resume, or a
+    // retry racing the resume_auto background task) can never both load the
+    // same pending round and settle it twice.
+    let checkpoint = identity.checkpoint.clone();
+    launch(
+        actor,
+        async move { Report::Claimed(checkpoint.claim().await) },
+    );
+
+    // Awaited here, so nothing later in the turn can be announced before it.
+    Reply::pending(async move {
+        identity
+            .broker
+            .broadcast(TurnLifecycle::TurnStarted {
+                turn_id: identity.audit.turn_id.clone(),
+            })
+            .await;
+    })
+}
+
+/// Runs the next step's work off the mailbox.
+fn launch(
+    actor: &mut ManagedActor<Started, Turn>,
+    work: impl Future<Output = Report> + Send + 'static,
+) {
+    let turn = actor.handle().clone();
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.step += 1;
+    let step = run.step;
+    let task = turn.tracker().spawn(
+        async move {
+            // A panic here would otherwise end the task without a report and
+            // leave the turn waiting forever.
+            let report = AssertUnwindSafe(work)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(Report::Panicked);
+            let report = Parcel::new(report);
+            turn.send(Reported { step, report }).await;
+        }
+        .instrument(run.identity.log.clone()),
+    );
+    run.pending = Some(Pending::Work(task.abort_handle()));
+}
+
+fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.pending = None;
+
+    // Checked before every step: the notice that the caller left may be right
+    // behind this report, and the next step might spend money.
+    let caller_left = run.identity.line.is_closed();
+
+    match report {
+        Report::Claimed(result) => {
+            let stage = std::mem::replace(&mut run.stage, Stage::Preparing);
+            let Stage::Claiming { prompt, abandoned } = stage else {
+                return;
+            };
+            run.claimed = result.is_ok();
+            match result {
+                _ if abandoned || caller_left => close(actor, Ending::Interrupted, None),
+                Ok(()) => {
+                    let (span, line) = (run.identity.span.clone(), run.identity.line.clone());
+                    let turn_id = run.identity.audit.turn_id.clone();
+                    launch(actor, async move {
+                        Report::Prepared(prompt.prepare(line, span, turn_id).await)
+                    });
+                }
+                Err(error) => close(actor, Ending::Failed(error), None),
+            }
+        }
+        Report::Panicked(payload) => close(actor, Ending::Panicked(payload), None),
+        _ if caller_left => close(actor, Ending::Interrupted, None),
+        Report::Prepared(Ok(Prepared::Replayed(answer))) => {
+            close(actor, Ending::Answered(answer), None);
+        }
+        Report::Prepared(Ok(Prepared::Ready(machine, driver))) => {
+            advance(actor, machine, driver, Event::Started);
+        }
+        Report::Prepared(Err(error)) => close(actor, Ending::Failed(error), None),
+        Report::Performed(driver, done) => {
+            let stage = std::mem::replace(&mut run.stage, Stage::Closing);
+            let Stage::Running(machine) = stage else {
+                return;
+            };
+            match done {
+                Done::Event(event) => advance(actor, machine, driver, *event),
+                Done::Rest(delay) => rest(actor, machine, driver, delay),
+            }
+        }
+    }
+}
+
+/// Gives the machine an event and starts what it asks for.
+fn advance(
+    actor: &mut ManagedActor<Started, Turn>,
+    mut machine: Box<TurnMachine>,
+    mut driver: Box<TurnDriver>,
+    event: Event,
+) {
+    // A handler that panics is logged and forgotten, and the caller would
+    // wait forever for an actor that has nothing left to react to.
+    let step = catch_unwind(AssertUnwindSafe(|| machine.step(event)));
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.totals = Totals {
+        rounds: machine.dispatches(),
+        usage: machine.usage(),
+    };
+    let step = match step {
+        Ok(step) => step,
+        Err(payload) => return close(actor, Ending::Panicked(payload), None),
+    };
+
+    let notices = step.notices;
+    match step.next {
+        Next::Perform(command) => {
+            run.stage = Stage::Running(machine);
+            launch(actor, async move {
+                driver.publish(notices).await;
+                let done = driver.perform(command).await;
+                Report::Performed(driver, done)
+            });
+        }
+        Next::Finish(result) => {
+            let ending = match result {
+                Ok(completion) => {
+                    let Completion {
+                        response,
+                        structured_output,
+                    } = *completion;
+                    // The id every lifecycle event of this turn carried, so
+                    // the response can be matched against events seen while
+                    // it ran.
+                    let response = response.with_turn_id(run.identity.audit.turn_id.clone());
+                    Ending::Answered(Box::new((response, structured_output)))
+                }
+                Err(error) => Ending::Failed(error),
+            };
+            close(actor, ending, Some((driver, notices)));
+        }
+    }
+}
+
+/// Waits out a retry delay on a timer rather than on a task.
+fn rest(
+    actor: &mut ManagedActor<Started, Turn>,
+    machine: Box<TurnMachine>,
+    driver: Box<TurnDriver>,
+    delay: Duration,
+) {
+    let turn = actor.handle().clone();
+    if let Some(run) = actor.model.run.as_mut() {
+        run.stage = Stage::Resting(machine, driver);
+        run.step += 1;
+        let timer = turn.send_after(Rested { step: run.step }, delay);
+        run.pending = Some(Pending::Pause(timer));
+    }
+}
+
+fn rested(actor: &mut ManagedActor<Started, Turn>) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.pending = None;
+    if let Stage::Resting(machine, driver) = std::mem::replace(&mut run.stage, Stage::Closing) {
+        advance(actor, machine, driver, Event::BackoffElapsed);
+    }
+}
+
+fn caller_left(actor: &mut ManagedActor<Started, Turn>) {
+    match actor.model.run.as_mut().map(|run| &mut run.stage) {
+        Some(Stage::Claiming { abandoned, .. }) => *abandoned = true,
+        _ => close(actor, Ending::Interrupted, None),
+    }
+}
+
+/// Ends the turn, then the actor. Does nothing if the turn is already ending.
+fn close(
+    actor: &mut ManagedActor<Started, Turn>,
+    ending: Ending,
+    last: Option<(Box<TurnDriver>, Vec<Notice>)>,
+) {
+    let turn = actor.handle().clone();
+    let Some(run) = actor.model.run.as_mut().filter(|run| run.start_closing()) else {
+        return;
+    };
+    run.pending = None;
+    run.stage = Stage::Closing;
+    let log = run.identity.log.clone();
+    let closing = run
+        .identity
+        .clone()
+        .close(ending, run.claimed, run.totals, last);
+    turn.tracker().spawn(
+        async move {
+            if AssertUnwindSafe(closing).catch_unwind().await.is_err() {
+                tracing::error!("a turn panicked while finishing");
+            }
+            turn.send(SystemSignal::Terminate).await;
+        }
+        .instrument(log),
+    );
+}
+
+/// What a turn needs to account for itself, whatever became of its work.
+#[derive(Clone)]
+struct Identity {
+    broker: BrokerRef,
+    audit: TurnAuditContext,
+    span: TurnSpan,
+    checkpoint: CheckpointSink,
+    line: Line,
+    log: tracing::Span,
+}
+
+impl Identity {
+    fn of(prompt: &PromptBuilder, line: Line, log: tracing::Span) -> Self {
+        let runtime = &prompt.runtime;
+        let provider = prompt
+            .provider_name
+            .clone()
+            .unwrap_or_else(|| runtime.default_provider_name().to_string());
+        Self {
+            broker: runtime.runtime().broker(),
+            span: TurnSpan::start(&provider, prompt.structured.is_some()),
+            audit: TurnAuditContext {
+                audit: runtime
+                    .audit()
+                    .map(|(handle, config)| (handle.clone(), config.clone())),
+                correlation_id: CorrelationId::new(),
+                conversation_id: prompt.conversation_id.clone(),
+                // The caller's id when one was supplied, so an embedder that
+                // announced the turn to its own client beforehand sees that
+                // exact id on every event.
+                turn_id: prompt.turn_id.clone().unwrap_or_default(),
+                prompt_size_bytes: byte_count(turn_user_content(
+                    prompt.conversation_history.as_deref(),
+                    &prompt.user_content,
+                )),
+                model: runtime
+                    .provider_model(&provider)
+                    .unwrap_or_default()
+                    .to_string(),
+                provider,
+                context_sources: prompt.context_sources.clone(),
+            },
+            checkpoint: prompt.checkpoint.clone(),
+            line,
+            log,
+        }
+    }
+
+    async fn refuse(&self, admission: AdmissionState) {
+        let error = ActonAIError::turns_not_admitted(admission);
+        let outcome = TurnAuditOutcome::Refused {
+            decision: admission.as_str().to_string(),
+            reason: error.to_string(),
+        };
+        self.audit.record(outcome, 0, Usage::default()).await;
+        self.broker
+            .broadcast(TurnLifecycle::TurnRefused {
+                turn_id: self.audit.turn_id.clone(),
+                reason: error.to_string(),
+            })
+            .await;
+        self.line.finish(Err(error));
+    }
+
+    /// Settles everything the turn opened, then tells the caller.
+    ///
+    /// The caller hears last, so by the time it has an answer the checkpoint
+    /// is free, the audit entry is written, and the finish is announced.
+    async fn close(
+        self,
+        ending: Ending,
+        claimed: bool,
+        totals: Totals,
+        last: Option<(Box<TurnDriver>, Vec<Notice>)>,
+    ) {
+        if let Some((driver, notices)) = last {
+            driver.publish(notices).await;
+        }
+
+        // A refused claim belongs to the turn that holds it, so neither the
+        // record nor the claim is touched then.
+        if claimed {
+            // The record stays exactly as it was, so it is still resumable.
+            // Only its status changes, which lets an operator list the turns
+            // that fell over separately from the ones still running. Failing
+            // to record that must not replace the caller's real error.
+            if matches!(ending, Ending::Failed(_)) {
+                if let Err(error) = self.checkpoint.mark_failed().await {
+                    tracing::warn!(%error, "could not mark the turn's checkpoint failed");
+                }
+            }
+            self.checkpoint.release().await;
+        }
+
+        let (outcome, audited, label, size) = match &ending {
+            Ending::Answered(answer) => (
+                TurnOutcome::Completed,
+                TurnAuditOutcome::Completed,
+                metrics::OUTCOME_OK,
+                byte_count(&answer.0.text),
+            ),
+            Ending::Failed(error) => (
+                TurnOutcome::Failed,
+                TurnAuditOutcome::Failed,
+                outcome_for(error),
+                0,
+            ),
+            Ending::Interrupted | Ending::Panicked(_) => (
+                TurnOutcome::Interrupted,
+                TurnAuditOutcome::Interrupted,
+                metrics::OUTCOME_INTERRUPTED,
+                0,
+            ),
+        };
+        self.audit.record(audited, size, totals.usage).await;
+        self.broker
+            .broadcast(TurnLifecycle::TurnFinished {
+                turn_id: self.audit.turn_id.clone(),
+                outcome,
+            })
+            .await;
+        self.span.finish(totals.rounds, &totals.usage, label);
+
+        match ending {
+            Ending::Answered(answer) => self.line.finish(Ok(*answer)),
+            Ending::Failed(error) => self.line.finish(Err(error)),
+            // Nobody is listening.
+            Ending::Interrupted => {}
+            Ending::Panicked(payload) => self.line.panicked(payload),
+        }
+    }
+}

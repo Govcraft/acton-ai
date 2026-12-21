@@ -497,7 +497,7 @@ async fn dropping_a_turn_mid_tool_call_releases_its_checkpoint_claim() {
         () = entered.notified() => {}
     }
 
-    // The claim is released from `Drop`, which can only spawn the release;
+    // The turn releases the claim once it notices the drop;
     // wait for it to land rather than asserting on a race.
     let deadline = tokio::time::Instant::now() + REPLY_DEADLINE;
     loop {
