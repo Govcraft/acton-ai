@@ -61,7 +61,8 @@ impl Peer {
             }
             Launch::External(path) => {
                 let mut cmd = Process::new(path);
-                cmd.arg((slot + 1).to_string());
+                cmd.arg((slot + 1).to_string())
+                    .env("ACTON_AGENT_BINARY", std::env::current_exe()?);
                 cmd
             }
             #[cfg(test)]
