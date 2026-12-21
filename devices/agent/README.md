@@ -8,10 +8,9 @@ on the board.
 
 ## Run it from the Acton AI repository
 
-Use Rust, Cargo and cargo-nextest. While Acton Reactive 11.1 is in development,
-point the runner at a checkout with the 11.1 workspace. The two device
-workspaces build independently of the main Acton AI workspace. Omit the
-variable when the matching crates are available from the registry.
+Use Rust, Cargo, cargo-nextest and Python 3. While Acton Reactive 11.1
+is in development, point the runner at its workspace. Omit that variable
+when the matching crates are available from the registry.
 
 ```sh
 export ACTON_REACTIVE_ROOT=../acton-reactive
@@ -20,16 +19,70 @@ devices/agent/run.sh native
 ```
 
 The native run uses the same [controller](src/lib.rs) and [scenario](scenario.rs)
-as the firmware. A local scripted provider makes three OpenAI-compatible
-requests deterministic. No paid inference, physical sensor or external
-network service is needed. To try a live model independently, see
-[device_turn](../../examples/device_turn.rs).
+as the firmware. The gateway starts three voter processes on loopback.
+A local scripted provider makes the three model rounds deterministic.
+No physical sensor, paid inference or external network is needed.
 
 ```text
-Dropped the committed reply and stopped the first host
-Restored history through commit 8 on another voter
+Three TLS voters connected. Voter 3 owns the turn.
+Dropped the reply and lost voter 3 after commit 8 in view 0.
+Voter 1 restored the turn. Both survivors match at commit 12 in view 1.
 PASS 23 C is 73.4 F. One device sample, one host conversion, three model rounds and one recovered reply.
 ```
+
+## Run across three Linux hosts
+
+The [Tailscale launcher](tailscale_voter.py) runs the same executable on
+three machines. Use only machines you have permission to test. Pick three
+distinct, online Linux hosts on your own account. One may be the gateway
+machine. Supply their short host names as they appear in Tailscale.
+The gateway keeps the model endpoint on loopback.
+
+Before running, check these requirements.
+
+- All three hosts can run the same Linux binary. Each needs Python 3,
+  `nice` and a private temporary directory on an executable filesystem.
+- The gateway has the Tailscale CLI and noninteractive SSH access to
+  each remote host. Verify each short name's SSH host key in advance.
+  The launcher requires an existing trusted key and disables SSH agent
+  and port forwarding. When the SSH login is root, the remote shell uses
+  `runuser` to drop to `nobody` before receiving the binary. Run the
+  gateway unprivileged.
+- The hosts can reach each other's tailnet IPv4 addresses on ephemeral
+  TCP ports. The launcher makes no service or firewall changes.
+
+Replace the three names below. The default build uses the gateway's
+toolchain, so confirm CPU and C library compatibility first.
+
+```sh
+export ACTON_AGENT_VOTERS=gateway,replica,worker
+devices/agent/run.sh tailnet native
+```
+
+For mixed x86-64 CPUs or an older glibc, use the optional Linux build.
+It needs `cargo-zigbuild`, Zig and GNU `strip`. Set `ACTON_AGENT_GLIBC`
+to the oldest supported glibc among the hosts. The example below uses
+the default target and output directory.
+
+```sh
+ACTON_AGENT_GLIBC=2.39 devices/agent/run.sh linux-voter
+export ACTON_AGENT_BINARY="$PWD/devices/agent/target/split-turn-linux"
+devices/agent/run.sh tailnet native
+```
+
+Use the path printed by `linux-voter` if you set `CARGO_TARGET_DIR`.
+After preparing the firmware as described below, you can replace `native`
+with `emulate` or `serial /dev/ttyUSB0`. To run live inference, combine
+either mode with `ACTON_AGENT_MODEL` and `ACTON_AGENT_PORT`.
+
+The launcher numbers the voter slots in the order you supplied. It sends
+the executable and one run-specific test identity per voter over a private
+pipe. Each remote parent owns the test directory and removes it when its
+child exits, including after the injected crash. Only control messages
+and test evidence use the launcher pipes after setup. Acton carries the
+requests, model calls, replication and elections over mutually
+authenticated TLS connections. The launcher never sends the model files
+or device channel key to a voter.
 
 ## Let a local model choose the tools
 
@@ -104,42 +157,48 @@ The native run keeps its channel counters across a controller restart.
    It commits intent before work and stores the result before replying.
    Three authenticated voters use separate temporary journals. Only the
    journal image goes through the replicated state machine.
-3. [The driver](examples/split_turn.rs) discards the committed answer,
-   stops the worker and shuts down its primary. The other two voters elect a
-   successor. The driver restores the worker on the new primary and exports
-   it at the original agent URI. The gateway keeps its original grant.
+3. [The driver](examples/support/cluster.rs) discards the committed reply
+   and makes the primary process exit without unwinding. Each surviving
+   [voter](examples/support/voter.rs) watches its local replica. The
+   [new primary](examples/support/quorum.rs) restores the worker and
+   commits its checkpoint through a majority before advertising the
+   original URI. A writer from an earlier view or revision cannot save.
+   The gateway keeps its original grant.
 4. The firmware reports one sensor sample and triggers a chip reset.
-   It reloads its 44-byte checkpoint from flash, resolves the same actor
-   in the new routing session and repeats the exact 33-byte request. The replacement worker returns
-   the same 40-byte response. The driver checks the committed transcript,
-   tool counts, final answer and both surviving replicas' state roots.
+   It reloads its 44-byte checkpoint from flash, opens a new routing
+   session and repeats the exact 33-byte request. The replacement returns
+   the original 40-byte response. The driver checks the transcript,
+   execution counts, new primary and both surviving state roots.
 
 ## What the recovery test covers
 
-The scripted provider and a local Gemma 4 26B A4B model both completed
-the scenario on each controller. The observation was simulated in all
-three runs. The host tool performed the conversion.
+The native controller, C6 emulator and physical classic ESP32 all
+completed a turn with three voters on separate Linux hosts over
+Tailscale and a Gemma 4 26B A4B model on the gateway. In the physical
+run, the worker moved between two bare-metal hosts. A KVM guest
+supplied the third vote. The thermometer reading was simulated.
 
 | Controller | How the controller restarted | What persisted |
 | --- | --- | --- |
 | Native | Dropped and rebuilt the controller | Two RAM banks, live channel counters |
 | ESP32-C6 in esp-emu | Firmware reset and fresh channel | Emulated SPI flash |
-| Classic ESP32 over USB | Hardware running a software-triggered chip reset and fresh channel | On-board SPI flash |
+| Classic ESP32 over USB | Software-triggered chip reset and fresh channel | On-board SPI flash |
 
-In each run the original primary stopped after committing the tool
-response. The device recovered the same receipt from the successor.
-The checks require one sample, one conversion and a final model round
-that receives both tool results. The host reads the final transcript
-from the replicated journal and compares the two surviving state roots.
+The original primary exited after commit 8. Both survivors matched at commit
+12 in the next view. The checks require one sample, one conversion and
+three model requests. The final request includes both tool results.
+The [model adapter](examples/support/inference.rs) accepts one configured
+model and buffers each round, with a 64 KiB bound on each request and
+response. It exposes no model listener on the tailnet.
 
 ## Deployment boundaries
 
-The example runs the three voters and gateway in one process on loopback
-with separate TLS identities. It exercises node loss while the computer
-stays up. Deploy voters on separate machines to survive machine loss.
-Your supervisor must fence the old writer and restore the replacement
-worker. Acton routes messages to the new export. A running Rust future
-does not move between machines.
+This exercise stops the primary voter process. The computers, gateway
+and model service stay online. The USB cable stays attached during the
+board reset. A permanent deployment needs its own recovery plan for
+those components, persistent identities, journal retention and a way
+to restore lost replicas. The new worker starts from the committed
+image. No running Rust future moves between machines.
 
 The native fixture uses two 128-byte `RamFlash` banks. The ESP firmware
 uses actual flash operations and performs a software reset after a commit.

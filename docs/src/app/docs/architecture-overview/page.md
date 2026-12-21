@@ -70,9 +70,11 @@ simulates a lost reply and two restarts with RAM journals. Run
 The `devices/agent` workspace connects the same decision loop to
 Acton Reactive 11.1. The board samples a simulated thermometer, delegates
 a conversion and asks a single logical host actor for each step. The
-host drops the committed reply and stops the original worker and primary.
-Two remaining voters elect a successor. The example restores the worker
-there and exports the same URI. The sensor and conversion run once each.
+gateway drops the committed reply and the primary process exits. The
+two survivors elect a successor. Its supervisor restores the worker
+from the replicated journal and confirms a quorum write before exporting
+the same URI. The board retries its original request and receives the
+saved result. The sensor and conversion run once each.
 
 Run these commands from the Acton AI root with the Acton Reactive 11.1
 checkout alongside it.
@@ -85,17 +87,24 @@ devices/agent/run.sh native
 
 The default provider is scripted. To use a local tool-capable model,
 set `ACTON_AGENT_MODEL` to its name and `ACTON_AGENT_PORT` to the port
-of its OpenAI-compatible endpoint on `127.0.0.1`. The host keeps the
-model connection while the board controls the turn.
+of its OpenAI-compatible endpoint on `127.0.0.1`. The model runs on
+the gateway machine. Each worker reaches it through a pinned Acton actor.
 
 The native run restarts the controller from a RAM journal.
 `devices/agent/run.sh emulate` boots the ESP32-C6 firmware, resets the
 chip, provisions a new authenticated channel and recovers from a two-bank
-flash journal. See `devices/agent/README.md` for prerequisites and the
-classic ESP32 partition layout. The three TLS voters in the example use
-independent local journals on one machine. Production deployments need
-independent failure domains and a supervisor to fence the old writer
-before starting a replacement.
+flash journal. The three TLS voters run in separate processes. To put
+them on three authorized Linux hosts, set `ACTON_AGENT_VOTERS` to
+three comma-separated Tailscale host names and run
+`devices/agent/run.sh tailnet native`. See the
+[device guide](https://github.com/Govcraft/acton-ai/tree/main/devices/agent)
+for SSH and binary compatibility checks, the classic ESP32 partition
+layout and hardware test results.
+
+The test stops a voter process while the gateway and model keep running.
+It deletes the test journals on exit. A production deployment also needs
+persistent voter identities, retained journals, a plan to replace failed
+replicas and recovery for the gateway and model service.
 
 ---
 

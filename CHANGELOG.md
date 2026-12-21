@@ -14,7 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the transcript on a host.
 - The [ESP32 example](devices/agent/README.md) uses Acton Reactive 11.1
   to recover a committed tool reply after both a device reset and a change
-  of primary. It runs natively, on a classic ESP32 or in a C6 emulator.
+  of primary. Three independent voters can run locally or on separate
+  Linux hosts over Tailscale. When the primary exits, its successor
+  restores the actor at the same URI. The controller runs natively, on
+  a classic ESP32 or in a C6 emulator.
 - `ActorHost::launch()` starts the actor system with access to your Tokio
   runtime. `ActonAI::launch()` does this for you.
 - `CancelRequest` stops a provider request that is queued or in progress.

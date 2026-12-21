@@ -88,10 +88,12 @@ provider. The example accepts an OpenAI-compatible URL and model name.
 
 The [ESP32 example](devices/agent/README.md) runs the controller on a
 classic ESP32, in a C6 emulator or on your development machine. It drops
-a committed tool response and restores the host actor on a different
-voter. After a reset the board reads its checkpoint from flash, opens a
-fresh authenticated channel and calls the same logical actor. Run it
-with the scripted provider or select a local model with `ACTON_AGENT_MODEL`.
+a committed tool response and stops the primary process. The new primary
+automatically restores the host actor. After a reset the board reads
+its checkpoint from flash, opens a fresh authenticated channel and calls
+the same logical actor. Use three local processes or run the voters on
+three Linux hosts over Tailscale. The gateway can use the scripted
+provider or a local model selected with `ACTON_AGENT_MODEL`.
 
 | On the device | On the host |
 | --- | --- |
