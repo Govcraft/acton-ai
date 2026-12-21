@@ -29,7 +29,7 @@ AI agent systems have several properties that make the actor model an excellent 
 
 ## The acton-reactive foundation
 
-Acton AI 0.41 uses [**acton-reactive 10**](https://crates.io/crates/acton-reactive), a Rust actor framework for asynchronous message passing on Tokio. Its core features include the following.
+Acton AI uses [**acton-reactive 11**](https://crates.io/crates/acton-reactive), a Rust actor framework for asynchronous message passing. It runs actors on its own scheduler, and Acton AI connects that scheduler to your application's Tokio runtime for network access. Its core features include the following.
 
 - **`#[acton_actor]`** -- A derive macro for defining actor state
 - **`ManagedActor`** -- A builder for configuring message handlers and lifecycle hooks

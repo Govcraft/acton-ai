@@ -10,7 +10,7 @@ Acton-ai is an agentic AI framework where each agent is an actor. This page desc
 
 The framework is built on three principles:
 
-1. **Actor ownership.** [acton-reactive 10](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, agents, tool actors and the memory store.
+1. **Actor ownership.** [acton-reactive 11](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, agents, tool actors and the memory store.
 
 2. **Two API levels.** A high-level facade (`ActonAI`) hides actor plumbing for common use cases. The low-level API exposes the full actor system for advanced scenarios. Both levels are first-class citizens.
 

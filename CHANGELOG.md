@@ -3,6 +3,30 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `ActorHost::launch()` starts the actor system with access to your Tokio
+  runtime. `ActonAI::launch()` does this for you.
+- `CancelRequest` stops a provider request that is queued or in progress.
+
+### Changed
+
+- **Breaking:** Run on acton-reactive 11 and mti 2. Code that starts
+  providers, agents or a memory store by hand must replace
+  `ActonApp::launch_async()` with `ActorHost::launch()` and keep the host
+  alive. Import `tokio` directly in place of `acton_reactive::prelude::tokio`.
+- Each prompt runs in its own supervised actor. `collect()` is unchanged.
+  Shutting down now stops a running tool instead of waiting for it.
+
+### Fixed
+
+- Dropping a prompt closes its connection to the provider. The request
+  used to keep running, and billing, until it finished.
+- Usage is counted before `collect()` returns, so asking for it straight
+  away includes the request that just finished.
+
 ## 0.41.0 - 2026-12-20
 
 ### Added

@@ -76,7 +76,7 @@ change settings for a single invocation. Job and provider tables now reject
 unknown keys. See the [migration notes](https://govcraft.github.io/acton-ai/docs/running-jobs#migrate-from-0-40)
 for provider selection, session defaults and new Rust struct fields.
 
-The runtime uses `acton-reactive` 10.0.0, `acton-llm` 0.3.0 and
+The runtime uses `acton-reactive` 11, `acton-llm` 0.3.0 and
 `acton-inference-accounting` 0.3.0. If you are upgrading from an earlier
 version, review the [0.40 CLI and library changes](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-40)
 and the [0.39 actor upgrade](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-39).
