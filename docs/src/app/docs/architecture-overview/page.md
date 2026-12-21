@@ -10,7 +10,7 @@ Acton-ai is an agentic AI framework where each agent is an actor. This page desc
 
 The framework is built on three principles:
 
-1. **Actor ownership.** [acton-reactive 11](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, turns, tool calls, conversations, agents and the memory store.
+1. **Actor ownership.** [Acton Reactive 11](https://govcraft.github.io/acton-reactive/) manages the lifetimes and mailboxes of providers, turns, tool calls, conversations, agents and the memory store.
 
 2. **Two API levels.** A high-level facade (`ActonAI`) hides actor plumbing for common use cases. The low-level API exposes the full actor system for advanced scenarios. Both levels are first-class citizens.
 
@@ -77,7 +77,7 @@ the same URI. The board retries its original request and receives the
 saved result. The sensor and conversion run once each.
 
 Run these commands from the Acton AI root. Cargo resolves
-[Acton Reactive 11.1](https://crates.io/crates/acton-reactive/11.1.0)
+[Acton Reactive 11.1](https://govcraft.github.io/acton-reactive/)
 from crates.io.
 
 ```sh
