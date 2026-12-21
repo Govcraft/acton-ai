@@ -1353,6 +1353,11 @@ async fn process_non_streaming_request(
     {
         Ok(response) => {
             let usage = response.usage;
+            let stop_reason = response.stop_reason;
+
+            // Settled before the round ends, as for a streamed one.
+            report_usage(ctx, request, usage).await;
+            ctx.provider.send(RequestOutcome { succeeded: true }).await;
 
             broker
                 .broadcast(LLMResponse {
@@ -1363,13 +1368,18 @@ async fn process_non_streaming_request(
                     } else {
                         Some(response.tool_calls)
                     },
-                    stop_reason: response.stop_reason,
+                    stop_reason,
                 })
                 .await;
-
-            report_usage(ctx, request, usage).await;
-
-            ctx.provider.send(RequestOutcome { succeeded: true }).await;
+            broker
+                .broadcast(LLMStreamEnd {
+                    correlation_id: correlation_id.clone(),
+                    stop_reason,
+                    usage,
+                    model: ctx.model.clone(),
+                    transient_error: None,
+                })
+                .await;
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
@@ -1384,7 +1394,14 @@ async fn process_non_streaming_request(
                 "Non-streaming request failed"
             );
 
+            // A retry keeps the round open, as for a streamed one.
+            let will_retry = e.retry_after().is_some();
             report_failure(ctx, request, &e).await;
+            if !will_retry {
+                broker
+                    .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
+                    .await;
+            }
         }
     }
 }

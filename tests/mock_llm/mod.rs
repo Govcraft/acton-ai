@@ -311,6 +311,49 @@ impl Round {
         body.push_str("data: [DONE]\n\n");
         body
     }
+
+    /// The round as one body, for a request that did not ask for a stream.
+    fn to_completion(&self) -> Value {
+        let tool_calls: Vec<Value> = self
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments.to_string()},
+                })
+            })
+            .collect();
+        let finish_reason = if tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        let usage = self.usage.map_or((0, 0), |usage| {
+            (usage.prompt_tokens, usage.completion_tokens)
+        });
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "mock-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": self.text,
+                    "tool_calls": if tool_calls.is_empty() { Value::Null } else { json!(tool_calls) },
+                },
+                "finish_reason": self.finish_reason.unwrap_or(finish_reason),
+            }],
+            "usage": {
+                "prompt_tokens": usage.0,
+                "completion_tokens": usage.1,
+                "total_tokens": usage.0 + usage.1,
+            },
+        })
+    }
 }
 
 // =============================================================================
@@ -386,6 +429,7 @@ impl MockServer {
 }
 
 async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
+    let streams = body["stream"] == Value::Bool(true);
     state
         .received
         .lock()
@@ -415,6 +459,10 @@ async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value
             );
         }
         return response;
+    }
+
+    if !streams {
+        return Json(round.to_completion()).into_response();
     }
 
     (

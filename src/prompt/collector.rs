@@ -4,8 +4,8 @@ use super::caller::Line;
 use super::RoundResult;
 use crate::error::ActonAIError;
 use crate::messages::{
-    CancelRequest, LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall,
-    ToolCall,
+    CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
+    LLMStreamToolCall, ToolCall,
 };
 use crate::stream::StreamContext;
 use crate::types::{CorrelationId, TurnId};
@@ -85,6 +85,21 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
             round.tool_calls.push(event.tool_call.clone());
         }
     });
+    // The whole answer at once, from a provider that does not stream. A
+    // streamed round has already ended, and is gone, when its copy arrives.
+    collector.mutate_on_sync::<LLMResponse>(|actor, ctx| {
+        let response = ctx.message();
+        if let Some(round) = actor.model.rounds.get_mut(&response.correlation_id) {
+            let _ = round.events.send(RoundEvent::Start);
+            if round.forward_tokens && !response.content.is_empty() {
+                let _ = round
+                    .events
+                    .send(RoundEvent::Token(response.content.clone()));
+            }
+            round.text.clone_from(&response.content);
+            round.tool_calls = response.tool_calls.clone().unwrap_or_default();
+        }
+    });
     collector.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let end = ctx.message();
         if let Some(round) = actor.model.rounds.remove(&end.correlation_id) {
@@ -103,6 +118,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.handle().subscribe::<LLMStreamStart>().await;
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamToolCall>().await;
+    collector.handle().subscribe::<LLMResponse>().await;
     collector.handle().subscribe::<LLMStreamEnd>().await;
     collector.start().await
 }

@@ -144,7 +144,7 @@ Available builder methods:
 | `.with_api_key(key)` | Set/override API key | From constructor |
 | `.with_base_url(url)` | Override the API base URL | Provider-dependent |
 | `.with_rate_limit(config)` | Client-side request budget | Unlimited for Ollama and OpenAI-compatible providers, 50 req/min for Anthropic and OpenAI |
-| `.without_streaming()` | Deliver one complete response instead of tokens | Streaming on |
+| `.without_streaming()` | Deliver one complete response instead of tokens. `on_token` receives the whole answer in one call | Streaming on |
 | `.with_retry(config)` | Retry settings | 3 retries, exponential backoff |
 | `.with_sampling(params)` | Set all sampling parameters at once | None |
 | `.with_extra_body(json)` | Validate and set model-specific request fields | Empty object |
