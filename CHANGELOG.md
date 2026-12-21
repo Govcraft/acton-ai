@@ -41,6 +41,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Tool calls streamed by an OpenAI-compatible provider run in the order the
+  model made them. Several calls in one answer used to run in random order.
 - Dropping a prompt closes its connection to the provider. The request
   used to keep running, and billing, until it finished.
 - Usage is counted before `collect()` returns, so asking for it straight

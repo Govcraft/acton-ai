@@ -701,7 +701,7 @@ impl LLMClient for OpenAIClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<LLMEventStream, LLMError> {
-        use std::collections::{HashMap, VecDeque};
+        use std::collections::{BTreeMap, VecDeque};
 
         let request_body = self.chat_request(messages, tools, sampling, tool_choice, true);
         let request = self.build_request(&request_body)?;
@@ -723,7 +723,8 @@ impl LLMClient for OpenAIClient {
         // This eliminates the need for Arc<Mutex<>> by owning state directly.
         struct StreamState<S> {
             stream: S,
-            tool_accumulators: HashMap<usize, ToolCallAccumulator>,
+            /// By index, so the calls come out in the order the model made them.
+            tool_accumulators: BTreeMap<usize, ToolCallAccumulator>,
             pending_events: VecDeque<Result<LLMStreamEvent, LLMError>>,
             /// Usage from the final `stream_options` chunk, if the server
             /// sends one. Stays default when it does not.
@@ -743,7 +744,7 @@ impl LLMClient for OpenAIClient {
         let event_stream = futures::stream::unfold(
             StreamState {
                 stream,
-                tool_accumulators: HashMap::new(),
+                tool_accumulators: BTreeMap::new(),
                 pending_events: VecDeque::new(),
                 usage: Usage::default(),
                 pending_end: None,
@@ -843,7 +844,9 @@ impl LLMClient for OpenAIClient {
                                                 if let Some(ref reason) = choice.finish_reason {
                                                     // Emit any accumulated tool calls
                                                     let mut emitted_tool_calls = false;
-                                                    for (_, acc) in state.tool_accumulators.drain()
+                                                    for acc in
+                                                        std::mem::take(&mut state.tool_accumulators)
+                                                            .into_values()
                                                     {
                                                         if let (Some(id), Some(name)) =
                                                             (acc.id, acc.name)
