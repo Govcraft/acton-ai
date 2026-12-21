@@ -62,6 +62,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   crate, last released in 2020. Results are unchanged. Errors now describe the
   problem in words, calling a variable as a function is an error, and the
   undocumented `print` function is gone.
+- Drop the unused `blocking` feature of `reqwest` and use a single version
+  of `nix`.
 
 ### Fixed
 

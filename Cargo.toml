@@ -138,7 +138,6 @@ opentelemetry = { version = "0.32", optional = true }
 opentelemetry_sdk = { version = "0.32", optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "internal-logs"], optional = true }
 blake3 = "1.8.6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "blocking"] }
 sync_wrapper = "1.0.2"
 acton-mcp = { version = "0.1.1", path = "crates/acton-mcp", default-features = false }
 acton-audit = { version = "0.1.0", path = "crates/acton-audit", default-features = false }
@@ -148,6 +147,7 @@ acton-llm = { version = "0.3.0", path = "crates/acton-llm", default-features = f
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 serde_ignored = "0.1.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
 # Actor framework, and its bridge to Tokio's I/O and timers
 acton-reactive = "11.0.0"
@@ -196,4 +196,4 @@ required-features = ["otel"]
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
 acton-reactive = { version = "11.0.0", features = ["ipc"] }
-nix = { version = "0.31.2", features = ["signal", "user"] }
+nix = { version = "0.32", features = ["user"] }
