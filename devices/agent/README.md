@@ -8,15 +8,17 @@ on the board.
 
 ## Run it from the Acton AI repository
 
-Use Rust, Cargo, cargo-nextest and Python 3. While Acton Reactive 11.1
-is in development, point the runner at its workspace. Omit that variable
-when the matching crates are available from the registry.
+Use Rust, Cargo, cargo-nextest and Python 3. Cargo downloads
+[Acton Reactive 11.1](https://crates.io/crates/acton-reactive/11.1.0)
+from crates.io on the first run.
 
 ```sh
-export ACTON_REACTIVE_ROOT=../acton-reactive
 devices/agent/run.sh test
 devices/agent/run.sh native
 ```
+
+To test local framework changes, set `ACTON_REACTIVE_ROOT` to the path
+of an Acton Reactive checkout. Unset it to return to the published crates.
 
 The native run uses the same [controller](src/lib.rs) and [scenario](scenario.rs)
 as the firmware. The gateway starts three voter processes on loopback.

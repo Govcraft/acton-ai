@@ -76,11 +76,11 @@ from the replicated journal and confirms a quorum write before exporting
 the same URI. The board retries its original request and receives the
 saved result. The sensor and conversion run once each.
 
-Run these commands from the Acton AI root with the Acton Reactive 11.1
-checkout alongside it.
+Run these commands from the Acton AI root. Cargo resolves
+[Acton Reactive 11.1](https://crates.io/crates/acton-reactive/11.1.0)
+from crates.io.
 
 ```sh
-export ACTON_REACTIVE_ROOT=../acton-reactive
 devices/agent/run.sh test
 devices/agent/run.sh native
 ```
