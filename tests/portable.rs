@@ -500,3 +500,144 @@ async fn the_real_accountant_refuses_a_new_round_at_the_cap() {
     assert_eq!(server.request_count(), 1);
     ai.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_intent_writes_issue_no_effect_and_a_failed_receipt_replays_in_memory() {
+    let server = MockServer::start(vec![Round::tool_call("a", "write", json!({"input":2}))]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("portable.jsonl");
+    let ai = builder(&server, &calls, false)
+        .audit(acton_ai::prelude::AuditConfig::new(&path))
+        .launch()
+        .await
+        .unwrap();
+    let mut host = start(&ai);
+    let req = request(&new_turn());
+    let unavailable = |_| ready(Err(std::io::Error::other("offline")));
+    assert!(matches!(
+        host.handle_durable(req, unavailable).await,
+        Err(HostError::Storage(_))
+    ));
+    assert_eq!(server.request_count(), 0);
+    let response = drive(&mut host, req).await;
+    let delegation = Request::Delegate(response.proposal().unwrap());
+    assert!(matches!(
+        host.handle_durable(delegation, unavailable).await,
+        Err(HostError::Storage(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let mut writes = 0;
+    let error = host
+        .handle_durable(delegation, |_| {
+            writes += 1;
+            ready(if writes == 1 {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("offline"))
+            })
+        })
+        .await;
+    assert!(matches!(error, Err(HostError::Storage(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut completed = None;
+    let receipt = host
+        .handle_durable(delegation, |image| {
+            completed = Some(image);
+            ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    let mut restored = RoundHost::restore(&ai, key(), bindings(), &completed.unwrap()).unwrap();
+    assert_eq!(drive(&mut restored, delegation).await, receipt);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    ai.audit_head().await.unwrap();
+    ai.shutdown().await.unwrap();
+    let trail = std::fs::read_to_string(path).unwrap();
+    let entries = acton_ai::audit::parse_entries(&trail).unwrap();
+    let writes: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.tool_name.as_deref() == Some("write"))
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].decision.as_ref().unwrap().approved);
+}
+
+#[tokio::test]
+async fn an_interrupted_inference_requires_explicit_rebilling_authorization() {
+    let server = MockServer::start(vec![Round::text("lost"), Round::text("approved retry")]).await;
+    let ai = runtime_pointed_at(&server, "portable-rebilling").await;
+    let mut host = RoundHost::new(&ai, key(), vec![Message::user("hello")], vec![]).unwrap();
+    let req = request(&new_turn());
+    let mut started = None;
+    host.handle_durable(req, |image| {
+        started.get_or_insert(image);
+        ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    drop(host);
+    let mut host = RoundHost::restore(&ai, key(), vec![], &started.unwrap()).unwrap();
+    assert!(matches!(
+        host.handle(req).await,
+        Err(HostError::InferenceUncertain)
+    ));
+    assert_eq!(server.request_count(), 1);
+    host.authorize_inference_retry(req).unwrap();
+    assert_eq!(drive(&mut host, req).await.reply(), Reply::Answer);
+    assert_eq!(host.answer(), Some("approved retry"));
+    assert_eq!(server.request_count(), 2);
+    assert!(host.authorize_inference_retry(req).is_err());
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_delegation_cancels_its_actor_and_recovers_conservatively() {
+    use tokio::sync::Notify;
+    struct Held(Arc<Notify>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let server = MockServer::start(vec![Round::tool_call("a", "write", json!({"input":2}))]).await;
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let held = dropped.clone();
+    let running = started.clone();
+    let ai = ActonAI::builder()
+        .app_name("portable-cancel")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_tool(definition("write"), move |_| {
+            let held = Held(held.clone());
+            let notify = running.clone();
+            async move {
+                let _held = held;
+                notify.notify_one();
+                std::future::pending().await
+            }
+        })
+        .launch()
+        .await
+        .unwrap();
+    let mut host = start(&ai);
+    let mut device = new_turn();
+    let req = Request::Delegate(propose(&mut host, &mut device).await);
+    tokio::select! {
+        end = host.handle(req) => panic!("tool ended unexpectedly {end:?}"),
+        state = timeout(Duration::from_secs(5), started.notified()) => state.unwrap(),
+    }
+    timeout(Duration::from_secs(5), dropped.notified())
+        .await
+        .unwrap();
+    assert!(host.authorize_inference_retry(req).is_err());
+    let result = drive(&mut host, req).await;
+    assert_eq!(result.reply(), Reply::NextRound);
+    assert!(host.history()[2]
+        .content
+        .contains("Whether it completed is unknown"));
+    ai.shutdown().await.unwrap();
+}

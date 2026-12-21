@@ -11,6 +11,8 @@ use crate::messages::{Message, MessageRole, ToolCall};
 use crate::types::CorrelationId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::future::Future;
+use std::io;
 
 const VERSION: u8 = 1;
 
@@ -70,6 +72,33 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) async fn commit_intent<F, Fut>(
+        &mut self,
+        request: Request,
+        persist: &mut F,
+    ) -> Result<(), HostError>
+    where
+        F: FnMut(&Self) -> Result<Fut, HostError>,
+        Fut: Future<Output = io::Result<()>>,
+    {
+        // A save can fail or be cancelled. Until it succeeds no effect has
+        // been issued, so retain the previous state while awaiting the write.
+        let previous = self.started.take();
+        self.begin(request)?;
+        let write = persist(self);
+        let staged = std::mem::replace(&mut self.started, previous);
+        write?.await.map_err(HostError::Storage)?;
+        self.started = staged;
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&self) -> Result<Vec<u8>, HostError> {
+        let mut bytes = serde_json::to_vec(self).map_err(|_| HostError::InvalidCheckpoint)?;
+        let digest = blake3::hash(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        Ok(bytes)
+    }
+
     pub(super) fn correlation(&self) -> Result<CorrelationId, HostError> {
         self.receipts
             .iter()
@@ -100,11 +129,18 @@ impl RoundHost {
     /// The checksum detects accidental damage. The storage layer provides
     /// authenticity, freshness and exclusive ownership.
     pub fn checkpoint(&self) -> Result<Vec<u8>, HostError> {
-        let mut bytes =
-            serde_json::to_vec(&self.journal).map_err(|_| HostError::InvalidCheckpoint)?;
-        let digest = blake3::hash(&bytes);
-        bytes.extend_from_slice(digest.as_bytes());
-        Ok(bytes)
+        self.journal.checkpoint()
+    }
+
+    /// Allow another attempt at precisely the interrupted inference after
+    /// checking with the provider or explicitly accepting possible double
+    /// billing. This issues no request and cannot authorize tool execution.
+    pub fn authorize_inference_retry(&mut self, request: Request) -> Result<(), HostError> {
+        if !matches!(request, Request::Infer(_)) || self.journal.started()? != Some(request) {
+            return Err(HostError::UnexpectedRequest);
+        }
+        self.journal.started = None;
+        Ok(())
     }
 
     /// Restore the latest committed image. The provider, tools, placement,
@@ -116,7 +152,7 @@ impl RoundHost {
         bytes: &[u8],
     ) -> Result<Self, HostError> {
         let (body, digest) = bytes
-            .split_at_checked(bytes.len().saturating_sub(blake3::OUT_LEN))
+            .split_last_chunk::<{ blake3::OUT_LEN }>()
             .ok_or(HostError::InvalidCheckpoint)?;
         if blake3::hash(body).as_bytes() != digest {
             return Err(HostError::InvalidCheckpoint);

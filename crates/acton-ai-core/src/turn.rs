@@ -274,7 +274,7 @@ impl Turn {
         let Phase::Started { call, .. } = self.phase else {
             return Err(Error::UnexpectedEvent);
         };
-        if self.dirty || permit.0 != call || outcome == Outcome::Refused {
+        if self.dirty || permit.0 != call {
             return Err(Error::UnexpectedEvent);
         }
         self.phase = Phase::Send(Request::Report(call, outcome));

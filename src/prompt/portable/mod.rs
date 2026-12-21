@@ -94,7 +94,7 @@ impl RoundHost {
     /// Perform one request with in-memory receipts. Keep this host alive
     /// for the lifetime of the turn, including any device resets.
     pub async fn handle(&mut self, request: Request) -> Result<Response, HostError> {
-        self.handle_durable(request, |_| std::future::ready(Ok(())))
+        self.perform(request, |_| Ok(std::future::ready(Ok(()))))
             .await
     }
 
@@ -116,6 +116,19 @@ impl RoundHost {
         F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = io::Result<()>>,
     {
+        self.perform(request, |journal| journal.checkpoint().map(&mut persist))
+            .await
+    }
+
+    async fn perform<F, Fut>(
+        &mut self,
+        request: Request,
+        mut persist: F,
+    ) -> Result<Response, HostError>
+    where
+        F: FnMut(&Journal) -> Result<Fut, HostError>,
+        Fut: Future<Output = io::Result<()>>,
+    {
         if let Some(prior) = self
             .replies
             .iter()
@@ -125,9 +138,7 @@ impl RoundHost {
         {
             // A previous acknowledgement may have been lost, or the last
             // save may itself have failed after an effect completed.
-            persist(self.checkpoint()?)
-                .await
-                .map_err(HostError::Storage)?;
+            persist(&self.journal)?.await.map_err(HostError::Storage)?;
             return Ok(prior);
         }
         self.validate(request)?;
@@ -142,26 +153,18 @@ impl RoundHost {
                     return Err(HostError::InferenceUncertain);
                 }
                 self.admit(round).await?;
-                self.journal.begin(request)?;
-                persist(self.checkpoint()?)
-                    .await
-                    .map_err(HostError::Storage)?;
+                self.journal.commit_intent(request, &mut persist).await?;
                 let (message, correlation) = self.infer(round).await?;
                 self.record(request, message, Some(correlation), false)?
             }
             Request::Delegate(call) => {
                 self.ensure_running()?;
-                self.journal.begin(request)?;
-                persist(self.checkpoint()?)
-                    .await
-                    .map_err(HostError::Storage)?;
+                self.journal.commit_intent(request, &mut persist).await?;
                 let (message, admitted) = self.delegate(call, interrupted).await?;
                 self.record(request, message, None, admitted)?
             }
         };
-        persist(self.checkpoint()?)
-            .await
-            .map_err(HostError::Storage)?;
+        persist(&self.journal)?.await.map_err(HostError::Storage)?;
         Ok(response)
     }
 }
