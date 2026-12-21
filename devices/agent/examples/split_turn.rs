@@ -5,6 +5,8 @@
 mod host;
 #[path = "../../../tests/mock_llm/mod.rs"]
 pub mod mock_llm;
+#[path = "support/quorum.rs"]
+mod quorum;
 #[path = "../scenario.rs"]
 mod scenario;
 #[path = "support/transport.rs"]
@@ -68,8 +70,8 @@ impl Edge<'_> {
                     } else {
                         ensure!(request.route().session() == 1);
                         self.lost = Some(answer);
+                        println!("Dropped the committed reply and stopped the first host");
                         self.service.restart().await?;
-                        println!("Dropped the committed tool reply and restarted the host actor");
                         return Ok(Vec::new());
                     }
                 }

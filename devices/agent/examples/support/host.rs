@@ -1,26 +1,26 @@
-//! A fresh, private host directory for the scripted turn. The actor saves
-//! the complete history before replying and can restart on the same disk.
+//! The gateway resolves a single turn URI. The worker at that address
+//! uses supervised Acton AI provider and tool actors on the primary.
 
-use std::{
-    fs::File,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+use crate::{
+    quorum::{Cluster, Store, WAIT},
+    scenario::URI,
 };
-
 use acton_ai::{
     messages::{Message, ToolDefinition},
     portable::{Binding, HostError, RoundHost, ToolCode, TurnKey},
     prelude::ActonAI,
 };
 use acton_ai_device::{Answer, Step};
-use acton_core::routing::Error;
-use acton_reactive::{distributed::DeviceGateway, prelude::*};
+use acton_core::routing::{Error, Payload, Rpc};
+use acton_reactive::{
+    distributed::{AgentUri, DeliveryError, DeviceGateway, Export},
+    prelude::*,
+};
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio::sync::Mutex;
-
-use crate::scenario::URI;
 
 pub fn definition(name: &str) -> ToolDefinition {
     ToolDefinition::new(
@@ -47,125 +47,139 @@ fn bindings() -> anyhow::Result<Vec<Binding>> {
     ])
 }
 
-fn commit(path: &Path, image: &[u8]) -> io::Result<()> {
-    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(image)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-fn load(ai: &ActonAI, key: TurnKey, path: &Path) -> anyhow::Result<RoundHost> {
-    Ok(RoundHost::restore(
-        ai,
-        key,
-        bindings()?,
-        &std::fs::read(path)?,
-    )?)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Execute(Step);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Execute(Vec<u8>);
 impl Request for Execute {
-    type Response = Result<Answer, Error>;
+    type Response = Result<Vec<u8>, DeliveryError>;
+}
+impl RemoteRequest for Execute {
+    const MESSAGE_TYPE: &'static str = Step::NAME;
 }
 
-fn failure(error: HostError) -> Error {
+fn failure(error: HostError) -> DeliveryError {
     eprintln!("Host step failed ({error})");
     match error {
-        HostError::NotAdmitted => Error::Busy,
+        HostError::NotAdmitted => DeliveryError::Busy,
         HostError::UnexpectedRequest | HostError::InvalidCheckpoint | HostError::Protocol(_) => {
-            Error::Invalid
+            DeliveryError::InvalidMessage
         }
-        _ => Error::Uncertain,
+        _ => DeliveryError::NoReply,
     }
 }
 
-async fn worker(ai: &ActonAI, host: RoundHost, path: PathBuf) -> ActorHandle {
+async fn worker(ai: &ActonAI, host: RoundHost, cluster: &Cluster) -> anyhow::Result<ActorHandle> {
     let state = Arc::new(Mutex::new(host));
     let mut actor = ai.runtime().clone().new_actor::<()>();
-    let runtime = tokio::runtime::Handle::current();
+    let store = cluster.store();
     actor.mutate_on::<Execute>(move |_, ctx| {
         let reply = ctx.reply_envelope();
-        let Execute(Step(request)) = *ctx.message();
+        let bytes = ctx.message().0.clone();
         let state = state.clone();
-        let path = path.clone();
-        let runtime = runtime.clone();
+        let store = store.clone();
         Reply::pending(async move {
-            let result = state
-                .lock()
-                .await
-                .handle_durable(request, |image| {
-                    let path = path.clone();
-                    let job = runtime.spawn_blocking(move || commit(&path, &image));
-                    async move { job.await.map_err(io::Error::other)? }
-                })
-                .await
-                .map(Answer)
-                .map_err(failure);
+            let result = execute(&state, store, &bytes).await;
             reply.send(result).await;
         })
     });
-    actor.start().await
+    let handle = actor.start().await;
+    let uri = AgentUri::parse(URI)?;
+    cluster.owner().export(
+        Export::actor(&uri, handle.clone())
+            .allow(cluster.hub.id())
+            .request::<Execute>()?,
+    )?;
+    ensure!(cluster.hub.actor(&uri).wait_available(WAIT).await? == cluster.owner().id());
+    Ok(handle)
 }
 
-fn register(gateway: &mut DeviceGateway<64>, actor: ActorHandle) -> Result<(), Error> {
+async fn execute(
+    state: &Mutex<RoundHost>,
+    store: Store,
+    bytes: &[u8],
+) -> Result<Vec<u8>, DeliveryError> {
+    let Step(request) = Step::decode(bytes).map_err(|_| DeliveryError::InvalidMessage)?;
+    let response = state
+        .lock()
+        .await
+        .handle_durable(request, |image| store.clone().save(image))
+        .await
+        .map_err(failure)?;
+    let mut out = [0; acton_ai_device::Response::LEN];
+    response
+        .encode(&mut out)
+        .map_err(|_| DeliveryError::UnexpectedReply)?;
+    Ok(out.to_vec())
+}
+
+fn register(gateway: &mut DeviceGateway<64>, cluster: &Cluster) -> anyhow::Result<()> {
+    // Install this grant exactly once. The URI follows its authenticated owner.
+    let remote = cluster.hub.actor(&AgentUri::parse(URI)?);
     gateway.register::<Step, _, _>(URI, move |step| {
-        let actor = actor.clone();
+        let remote = remote.clone();
         async move {
-            actor
-                .ask_with_timeout(Execute(step), Duration::from_secs(6))
+            let mut buf = [0; acton_ai_device::Request::LEN];
+            step.encode(&mut buf)?;
+            let answer = remote
+                .ask_with_timeout(Execute(buf.to_vec()), WAIT)
                 .await
                 .map_err(|_| Error::Uncertain)?
+                .map_err(|_| Error::Uncertain)?;
+            Answer::decode(&answer)
         }
-    })
+    })?;
+    Ok(())
 }
 
 pub struct Service<'a> {
     ai: &'a ActonAI,
     key: TurnKey,
-    folder: tempfile::TempDir,
+    cluster: Cluster,
     actor: ActorHandle,
     pub gateway: DeviceGateway<64>,
 }
 
 impl<'a> Service<'a> {
     pub async fn start(ai: &'a ActonAI, key: TurnKey) -> anyhow::Result<Self> {
-        let folder = tempfile::tempdir()?;
-        let path = folder.path().join("turn");
+        let cluster = Cluster::start(ai.runtime()).await?;
         let history = vec![Message::user(
             "Read sensor zero, then convert its Celsius reading to Fahrenheit.",
         )];
         let host = RoundHost::new(ai, key, history, bindings()?)?;
-        commit(&path, &host.checkpoint()?)?;
-        let actor = worker(ai, host, path).await;
+        cluster.store().save(host.checkpoint()?).await?;
+        let actor = worker(ai, host, &cluster).await?;
         let mut gateway = DeviceGateway::new();
-        register(&mut gateway, actor.clone())?;
+        register(&mut gateway, &cluster)?;
         Ok(Self {
             ai,
             key,
-            folder,
+            cluster,
             actor,
             gateway,
         })
     }
 
     pub async fn restart(&mut self) -> anyhow::Result<()> {
-        self.gateway.withdraw::<Step>(URI)?;
         self.actor.stop().await?;
-        let path = self.folder.path().join("turn");
-        let host = load(self.ai, self.key, &path)?;
-        self.actor = worker(self.ai, host, path).await;
-        register(&mut self.gateway, self.actor.clone())?;
+        self.cluster.fail_primary().await?;
+        let host = RoundHost::restore(
+            self.ai,
+            self.key,
+            bindings()?,
+            &self.cluster.store().load()?,
+        )?;
+        self.actor = worker(self.ai, host, &self.cluster).await?;
         Ok(())
     }
 
     pub async fn finish(self) -> anyhow::Result<String> {
         self.actor.stop().await?;
-        let host = load(self.ai, self.key, &self.folder.path().join("turn"))?;
+        let host = RoundHost::restore(
+            self.ai,
+            self.key,
+            bindings()?,
+            &self.cluster.store().load()?,
+        )?;
+        self.cluster.shutdown().await?;
         host.answer()
             .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("missing committed answer"))

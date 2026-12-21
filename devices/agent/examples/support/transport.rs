@@ -52,6 +52,8 @@ pub async fn board(
             cmd.args([
                 "--chip",
                 "esp32c6",
+                "--net",
+                "user,net=192.168.4.0/24",
                 "--console",
                 "uart0",
                 "--timeout",
