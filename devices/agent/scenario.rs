@@ -2,8 +2,8 @@
 
 use acton_ai_device::{Agent, Call, Decision, Error, Limits, Outcome, Step, Stop, Tools, TurnKey};
 use acton_core::{
-    routing::{ActorRef, Client, Error as LinkError, Exchange},
-    storage::{RamFlash, RamFlashError, Scope},
+    routing::{ActorRef, Error as LinkError, Exchange},
+    storage::{Flash, Scope},
 };
 
 pub const URI: &str = "agent://lab.example/ai/round_01h455vb4pex5vsknk084sn02q";
@@ -27,27 +27,32 @@ impl Tools for Sensor {
     }
 }
 
-pub async fn run(
-    link: impl Exchange,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boot {
+    Start,
+    Resume,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Progress {
+    Lost(u8),
+    Stopped(Stop, u8),
+}
+
+pub async fn run<F: Flash, T: Exchange>(
+    host: &mut ActorRef<'_, '_, Step, T, 64>,
     key: TurnKey,
-) -> Result<(Stop, u8, bool), Error<RamFlashError>> {
+    flash: F,
+    boot: Boot,
+) -> Result<Progress, Error<F::Error>> {
     let limits = Limits::new(3, 2)?;
     let mut sensor = Sensor(0);
-    let client = Client::<_, 64>::new(link, 1)?;
-    let mut host = ActorRef::<Step, _, 64>::remote(&client, URI)?;
-    let mut agent = Agent::create(RamFlash::<128>::new(), PARTITION, key, limits)?;
-    let mut recovered = false;
-    let stop = loop {
-        match agent.run(&mut host, &mut sensor).await {
-            Err(Error::Actor(LinkError::Disconnected)) if !recovered => {
-                // Rebuild only the agent. The authenticated channel retains
-                // its packet counters. A full reboot would need a new key.
-                agent = Agent::resume(agent.into_flash(), PARTITION, key, limits)?;
-                client.reconnect(2)?;
-                recovered = true;
-            }
-            result => break result?,
-        }
+    let mut agent = match boot {
+        Boot::Start => Agent::create(flash, PARTITION, key, limits)?,
+        Boot::Resume => Agent::resume(flash, PARTITION, key, limits)?,
     };
-    Ok((stop, sensor.0, recovered))
+    match agent.run(host, &mut sensor).await {
+        Err(Error::Actor(LinkError::Disconnected)) => Ok(Progress::Lost(sensor.0)),
+        result => Ok(Progress::Stopped(result?, sensor.0)),
+    }
 }

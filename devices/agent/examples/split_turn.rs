@@ -28,10 +28,12 @@ use acton_core::{
         datagram::{Channel, Role, MAX_PACKET_LEN},
         Frame, MAX_FRAME_LEN,
     },
-    routing::{wire::Part, Payload},
+    routing::{wire::Part, ActorRef, Client, Payload},
+    storage::RamFlash,
 };
 use anyhow::{ensure, Result};
 use mock_llm::{MockServer, Round};
+use scenario::{Boot, Progress};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -146,8 +148,15 @@ async fn exercise(
                 device: Channel::new(Role::Device, &secret),
                 edge: &mut edge,
             };
+            let client = Client::<_, 64>::new(link, 1)?;
+            let mut host = ActorRef::<Step, _, 64>::remote(&client, scenario::URI)?;
+            let mut banks = RamFlash::<128>::new();
+            let first = scenario::run(&mut host, key, &mut banks, Boot::Start).await?;
+            ensure!(first == Progress::Lost(1), "expected one sensor sample");
+            client.reconnect(2)?;
+            let resumed = scenario::run(&mut host, key, banks, Boot::Resume).await?;
             ensure!(
-                scenario::run(link, key).await? == (Stop::Answered, 1, true),
+                resumed == Progress::Stopped(Stop::Answered, 0),
                 "unexpected controller result"
             );
         }

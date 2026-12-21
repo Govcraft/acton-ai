@@ -1,0 +1,4 @@
+# Name,     Type, SubType, Offset,  Size
+nvs,        data, nvs,     0x9000,  0x6000
+factory,    app,  factory, 0x10000, 0x60000
+acton_turn, data, 0x06,    0x70000, 0x2000

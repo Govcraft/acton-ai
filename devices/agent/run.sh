@@ -38,7 +38,7 @@ case "${1:-native}" in
             --manifest-path firmware/Cargo.toml --target-dir "$build" --target "$target" --release
         folder=$(mktemp -d)
         trap 'rm -f "$folder/agent.bin"; rmdir "$folder"' EXIT
-        espflash save-image --chip esp32c6 --flash-size 4mb --merge --skip-padding \
+        espflash save-image --chip esp32c6 --flash-size 4mb --merge --partition-table firmware/partitions.csv \
             "$build/$target/release/agent-esp" "$folder/agent.bin"
         run_host --emulate "$folder/agent.bin"
         ;;

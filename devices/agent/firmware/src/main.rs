@@ -2,17 +2,19 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+mod flash;
+
 #[path = "../../scenario.rs"]
 mod scenario;
 
-use acton_ai_device::{Stop, TurnKey};
+use acton_ai_device::{Step, Stop, TurnKey};
 use acton_core::{
     executor::{Scheduler, Task},
     link::{
         Frame, MAX_FRAME_LEN,
         datagram::{Channel, MAX_PACKET_LEN, Role},
     },
-    routing::{Error, Exchange},
+    routing::{ActorRef, Client, Error, Exchange},
 };
 use core::{
     future::{Future, ready},
@@ -20,10 +22,13 @@ use core::{
 };
 use embedded_io::Write;
 use esp_hal::{
-    Blocking, main,
+    Blocking,
+    flash::Flash,
+    main,
     time::Instant,
     uart::{Config, Uart},
 };
+use scenario::{Boot, Progress};
 use zeroize::Zeroizing;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -45,19 +50,36 @@ fn main() -> ! {
     let mut serial = serial.with_rx(p.GPIO3).with_tx(p.GPIO1);
     #[cfg(feature = "esp32c6")]
     let mut serial = serial.with_rx(p.GPIO17).with_tx(p.GPIO16);
-    if run(&mut serial) == Some(()) {
-        let _ = serial.write_all(b"ACTON ANSWER 1 1\n");
-    } else {
-        let _ = serial.write_all(b"ACTON STOP\n");
+    let mut storage = Flash::new(p.FLASH, Default::default()).ok();
+    let banks = storage.as_mut().and_then(|s| flash::Banks::open(s).ok());
+    match banks.and_then(|banks| run(&mut serial, banks)) {
+        Some((Boot::Start, Progress::Lost(1))) => {
+            let _ = serial.write_all(b"REBOOT 1\n");
+            let _ = serial.flush();
+            esp_hal::system::software_reset();
+        }
+        Some((Boot::Resume, Progress::Stopped(Stop::Answered, 0))) => {
+            let _ = serial.write_all(b"ACTON ANSWER 0\n");
+        }
+        _ => {
+            let _ = serial.write_all(b"ACTON STOP\n");
+        }
     }
     loop {
         core::hint::spin_loop();
     }
 }
 
-fn run(serial: &mut Serial) -> Option<()> {
+fn run(serial: &mut Serial, banks: flash::Banks<'_>) -> Option<(Boot, Progress)> {
     static SCHEDULER: Scheduler<1> = Scheduler::new();
-    serial.write_all(b"ACTON AI READY\n").ok()?;
+    serial.write_all(b"ACTON AI FLASH READY\n").ok()?;
+    let mut session = [0];
+    read_exact(serial, &mut session).ok()?;
+    let boot = match session[0] {
+        1 => Boot::Start,
+        2 => Boot::Resume,
+        _ => return None,
+    };
     // A private USB UART or emulator pipe provisions a fresh channel and turn.
     let channel = {
         let mut key = Zeroizing::new([0; 32]);
@@ -67,16 +89,15 @@ fn run(serial: &mut Serial) -> Option<()> {
     let mut id = [0; 31];
     read_exact(serial, &mut id).ok()?;
     let key = core::str::from_utf8(&id).ok()?.parse::<TurnKey>().ok()?;
-    let mut task = pin!(Task::new(scenario::run(Port { serial, channel }, key)));
+    let client = Client::<_, 64>::new(Port { serial, channel }, u32::from(session[0])).ok()?;
+    let mut host = ActorRef::<Step, _, 64>::remote(&client, scenario::URI).ok()?;
+    let mut task = pin!(Task::new(scenario::run(&mut host, key, banks, boot)));
     {
         let mut runner = SCHEDULER.try_start().ok()?;
         runner.spawn(task.as_mut()).ok()?;
         runner.run().ok()?;
     }
-    match task.as_mut().take_output()? {
-        Ok((Stop::Answered, 1, true)) => Some(()),
-        _ => None,
-    }
+    Some((boot, task.as_mut().take_output()?.ok()?))
 }
 
 // UART0 is dedicated to this demo. No other task waits on this blocking port.
