@@ -33,4 +33,5 @@ again without another execution. CRC-32C detects accidental corruption.
 Use a storage layer that prevents rollback and concurrent writers, plus a
 durable host receipt log before allowing delegated side effects.
 
-See the `acton-ai` portable example for a host and device working together.
+See the [device turn example](https://github.com/Govcraft/acton-ai/blob/main/examples/device_turn.rs)
+for a host and device working together.

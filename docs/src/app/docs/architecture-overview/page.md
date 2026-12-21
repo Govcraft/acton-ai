@@ -23,6 +23,7 @@ The framework is built on three principles:
 ```text
 ActonAI
   +-- PromptBuilder and Conversation
+  +-- portable::RoundHost <--> acton-ai-core::Turn on a device
   +-- ActorRuntime
   |     +-- StreamCollector shared across rounds and prompts
   |     +-- LLMProvider per configured provider
@@ -30,6 +31,39 @@ ActonAI
   |     +-- MCP supervision and persistence when configured
   +-- Tool definitions, executors and policy
 ```
+
+## Device-controlled turns
+
+The standalone `acton-ai-core` crate works without `std` or an allocator.
+Its `Turn` owns the order of operations. It can cancel, enforce round and
+call limits, refuse a proposal, run a local tool or delegate it to a host.
+The application supplies the turn key, storage, transport and device policy.
+
+`acton_ai::portable::RoundHost` retains the prompt, full JSON arguments and
+model answer. Bind each tool to a stable numeric code and a function that
+projects validated JSON onto a signed 32-bit input. For local tools that
+input must completely describe the action. A delegated tool can use the
+original JSON, so check every additional field before approving it.
+
+1. Commit each 44-byte `Save` image. Only the matching acknowledgement
+   can issue a local `Execution` permit.
+2. Route each 33-byte `Request` over an authenticated channel to one host
+   writer per turn. Its 40-byte `Response` echoes the entire request.
+3. On `Review`, check the code and argument against current device policy.
+   Hosted calls also pass through Acton AI's tool approval, timeout and
+   audit paths. A host approval hook cannot substitute new arguments.
+4. On `Finished(Stop::Answered)`, read the answer from `RoundHost::answer`.
+
+Use `handle_durable` to atomically persist a host image before dispatch
+and again before acknowledging a result. The image includes unredacted
+history. Restore the latest image on each peer and prevent rollback.
+An interrupted, unsafe tool reports uncertainty. An interrupted inference
+requires explicit approval to risk a second charge. Duplicate completed
+requests replay the original receipt.
+
+The [device turn example](https://github.com/Govcraft/acton-ai/blob/main/examples/device_turn.rs)
+simulates a lost reply and two restarts with RAM journals. Run
+`cargo nextest run -p acton-ai --test portable` for a scripted provider.
 
 ---
 

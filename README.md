@@ -58,6 +58,7 @@ directly. Each has its own version and works without the Acton actor runtime.
 
 | Crate | What it provides |
 | --- | --- |
+| [acton-ai-core](crates/acton-ai-core) | Allocation-free device turns, tool decisions, bounded wire messages and checkpoint recovery |
 | [acton-llm](https://docs.rs/acton-llm) | One model request, streaming, message and usage types, and circuit breaker transitions |
 | [acton-inference-accounting](https://docs.rs/acton-inference-accounting) | Token pricing, spend snapshots, budget decisions and threshold events |
 | [acton-mcp](crates/acton-mcp) | MCP client connections, credentials and SEP-3415 events over stdio or Streamable HTTP |
@@ -68,6 +69,46 @@ For example, `cargo add acton-llm` gives a worker a model client. The worker
 receives tool calls as data and decides what to do next. A separate consumer
 can use `cargo add acton-inference-accounting` to price the same usage records
 without pulling in the HTTP clients.
+
+## Run the agent loop on a device
+
+Use `acton-ai-core` on the board and `acton_ai::portable::RoundHost` on
+the machine with model credentials. The board approves, refuses or delegates
+each proposal. It also owns cancellation and limits on rounds and calls.
+The host retains the transcript, JSON arguments, tool executors and answer.
+Each turn uses a fresh `turn_…` TypeID. Every proposal refers to a particular
+round and call position within that history.
+
+The [device turn example](examples/device_turn.rs) uses a simulated local
+sensor and a real host-side tool. It drops a delegated reply, restores both
+peers from separate RAM images and retries the request. Run it against a
+local tool-capable model with `cargo run --example device_turn`, or run
+`cargo nextest run -p acton-ai --test portable` against the scripted local
+provider. The example accepts an OpenAI-compatible URL and model name.
+
+| On the device | On the host |
+| --- | --- |
+| Inspect one tool code and signed 32-bit argument at a time | Validate the batch against offline JSON schemas and project each argument |
+| Send a 33-byte request and check the full request echoed in the 40-byte response | Admit model rounds through the configured budget and run delegated tools through host approval, audit and timeouts |
+| Commit a 44-byte checkpoint before actions and after results | Use `handle_durable` to atomically save intent and completed receipts before replying |
+
+Keep a single active writer per turn, authenticate both endpoints and
+protect both journals against rollback. Host images contain raw prompts
+and arguments. Treat a tool code as a stable contract. A local operation
+must be fully specified by its scalar input. For a delegated operation,
+validate any additional fields in the projection and host policy.
+
+On reboot, restore the latest device image with the original limits. A
+completed result is reused. An interrupted local tool needs fresh approval
+if safe to repeat. Otherwise the model hears that the effect is uncertain.
+Restore the host's matching image before accepting retries. The host checks
+its own idempotence declarations for delegated tools. An interrupted
+inference requires an explicit decision about possible duplicate billing.
+
+The hosted `PromptBuilder` continues to handle full conversations, provider
+failover, compaction and parallel tools. Portable turns serialize decisions
+against the default provider. Both paths use the same recovery and round
+limit rules, the same provider driver and the same supervised tool actor.
 
 ## Upgrading to 0.41
 
