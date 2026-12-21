@@ -340,13 +340,19 @@ pub fn resolve_pending_call(
     tool_name: &str,
     idempotent: bool,
 ) -> PendingCallAction {
-    match state {
-        PendingCallState::Completed { result } => PendingCallAction::UseStored {
+    use acton_ai_core::{recover, Progress, Recovery};
+
+    let progress = match state {
+        PendingCallState::Pending => Progress::Pending,
+        PendingCallState::Started => Progress::Started,
+        PendingCallState::Completed { result } => Progress::Completed(result),
+    };
+    match recover(progress, idempotent) {
+        Recovery::UseStored(result) => PendingCallAction::UseStored {
             result: result.clone(),
         },
-        PendingCallState::Pending => PendingCallAction::Execute,
-        PendingCallState::Started if idempotent => PendingCallAction::Execute,
-        PendingCallState::Started => PendingCallAction::Uncertain {
+        Recovery::Review => PendingCallAction::Execute,
+        Recovery::Uncertain => PendingCallAction::Uncertain {
             feedback: uncertain_feedback(tool_name),
         },
     }

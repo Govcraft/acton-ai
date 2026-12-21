@@ -481,13 +481,13 @@ impl TurnMachine {
     }
 
     fn begin_round(&mut self) -> Step {
-        self.rounds += 1;
-        if self.rounds > self.config.max_rounds {
+        let Some(round) = acton_ai_core::next_round(self.rounds, self.config.max_rounds) else {
             return Step::fail(ActonAIError::prompt_failed(format!(
                 "exceeded maximum tool rounds ({})",
                 self.config.max_rounds,
             )));
-        }
+        };
+        self.rounds = round;
         // Before a provider is chosen: every provider in the chain gets the
         // same history, and failing over must not decide whether it shrank.
         if self.config.compacts {

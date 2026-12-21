@@ -153,6 +153,7 @@ serde_ignored = "0.1.14"
 # Actor framework, and its bridge to Tokio's I/O and timers
 acton-reactive = "11.0.0"
 acton-tokio = "11.0.0"
+acton-ai-core = { version = "0.1.0", path = "crates/acton-ai-core" }
 
 [dev-dependencies]
 anyhow = "1.0.100"
