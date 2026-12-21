@@ -2,7 +2,7 @@
 //! one grant. Only the test driver observes which process owns that URI.
 
 use crate::{
-    control::{self, read, send, Command, Credentials, Proof, Setup},
+    control::{self, read, send, Begin, Command, Credentials, Proof, Setup},
     host::{self, Report},
     inference::Model,
     quorum::WAIT,
@@ -147,10 +147,14 @@ impl Service {
         let voters = keys.each_ref().map(Credentials::id);
         let hub_id = edge.id();
         let mut config = NodeConfig::new((Ipv4Addr::LOCALHOST, 0).into(), edge.identity()?);
+        let pending = voters
+            .into_iter()
+            .enumerate()
+            .map(|(slot, id)| Peer::spawn(&launch, slot, id))
+            .collect::<Result<Vec<_>>>()?;
         let mut peers = Vec::new();
         let mut seeds = Vec::new();
-        for (slot, identity) in keys.into_iter().enumerate() {
-            let mut peer = Peer::spawn(&launch, slot, identity.id())?;
+        for (slot, (identity, mut peer)) in keys.into_iter().zip(pending).enumerate() {
             let setup = Setup {
                 identity,
                 voters,
@@ -177,6 +181,11 @@ impl Service {
             hub.wait_connected(peer, WAIT)
                 .await
                 .context("voter unavailable")?;
+        }
+        // Start replication only after every launcher has staged its binary
+        // and the gateway has authenticated all three peers.
+        for peer in peers.iter_mut().flatten() {
+            send(&mut peer.pipe, &Begin).await?;
         }
         let mut gateway = DeviceGateway::new();
         host::register(&mut gateway, &hub)?;

@@ -2,7 +2,7 @@
 //! an independently activated worker. No launcher command promotes a voter.
 
 use crate::{
-    control::{read, send, Command, Proof, Setup},
+    control::{read, send, Begin, Command, Proof, Setup},
     host,
     inference::Adapter,
     quorum::{self, Image, Store, WAIT},
@@ -46,6 +46,7 @@ pub async fn serve(
     let node = ai.runtime().start_node(setup.config(bind)?)?;
     let server = relay.serve(&node, hub)?;
     send(&mut pipe, &node.local_addr()).await?;
+    let Begin = read(&mut pipe).await?;
     for peer in [hub].into_iter().chain(voters).filter(|&p| p != node.id()) {
         node.wait_connected(peer, Duration::from_secs(30))
             .await

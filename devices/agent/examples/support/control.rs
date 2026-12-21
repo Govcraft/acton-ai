@@ -121,6 +121,9 @@ impl Setup {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct Begin;
+
+#[derive(Serialize, Deserialize)]
 pub enum Command {
     Inspect { through: u64 },
     Report,
