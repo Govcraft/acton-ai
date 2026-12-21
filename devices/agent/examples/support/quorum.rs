@@ -1,6 +1,8 @@
 //! A private three-voter history and a separate gateway, all on loopback.
 //! Each node gets a different certificate and a different storage file.
 
+use crate::{host, scenario::URI};
+use acton_ai::{portable::TurnKey, prelude::ActonAI};
 use acton_reactive::{
     distributed::{
         AgentUri, Identity, Node, NodeConfig, PeerId, PrivateKeyDer, RootCertStore, ServerName,
@@ -92,6 +94,10 @@ impl Store {
         Ok(image)
     }
 
+    pub fn is_new(&self) -> bool {
+        self.0.revision.load(Ordering::Acquire) == 0
+    }
+
     pub fn load(&self) -> Result<Vec<u8>> {
         let image = self.current()?;
         ensure!(image.state.revision > 0, "no committed turn");
@@ -127,6 +133,44 @@ impl Store {
             .store(prior.state.revision + 1, Ordering::Release);
         self.current()?;
         Ok(())
+    }
+}
+
+// Every voter observes its own journal. Nothing at the gateway selects
+// a winner, copies a checkpoint, or tells a replacement to start.
+async fn supervise(
+    ai: ActonAI,
+    key: TurnKey,
+    node: Node,
+    hub: PeerId,
+    replica: ReplicaHandle<Image>,
+) -> Result<()> {
+    use acton_reactive::prelude::ActorHandleInterface;
+    let uri = AgentUri::parse(URI)?;
+    let lifetime = Duration::from_secs(210);
+    loop {
+        let entered = replica
+            .wait_for(lifetime, |s| match s.role {
+                ReplicaRole::Stopped | ReplicaRole::Failed => true,
+                ReplicaRole::Primary => s.prepared == s.committed,
+                _ => false,
+            })
+            .await?;
+        match entered.role {
+            ReplicaRole::Stopped => return Ok(()),
+            ReplicaRole::Failed => anyhow::bail!("replica failed"),
+            _ => {}
+        }
+        let store = Store::acquire(replica.clone())?;
+        let actor = host::worker(&ai, key, store, &node, hub).await?;
+        let changed = replica
+            .wait_for(lifetime, |s| {
+                s.view != entered.view || s.role != ReplicaRole::Primary
+            })
+            .await;
+        node.withdraw(&uri);
+        actor.stop().await?;
+        changed?;
     }
 }
 
@@ -230,6 +274,39 @@ impl Cluster {
     }
     pub fn store(&self) -> Result<Store> {
         Store::acquire(self.replicas[self.active].clone())
+    }
+
+    pub fn supervise(
+        &self,
+        ai: &ActonAI,
+        key: TurnKey,
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+        self.nodes
+            .iter()
+            .zip(&self.replicas)
+            .map(|(node, replica)| {
+                tokio::spawn(supervise(
+                    ai.clone(),
+                    key,
+                    node.clone(),
+                    self.hub.id(),
+                    replica.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn wait_for_worker(&self) -> Result<()> {
+        let owner = self
+            .hub
+            .actor(&AgentUri::parse(URI)?)
+            .wait_available(WAIT)
+            .await?;
+        ensure!(
+            owner == self.owner().id(),
+            "worker exported outside primary"
+        );
+        Ok(())
     }
 
     pub async fn fail_primary(&mut self) -> Result<()> {

@@ -2,7 +2,7 @@
 //! uses supervised Acton AI provider and tool actors on the primary.
 
 use crate::{
-    quorum::{Cluster, Store, WAIT},
+    quorum::{Cluster, Store},
     scenario::URI,
 };
 use acton_ai::{
@@ -13,7 +13,7 @@ use acton_ai::{
 use acton_ai_device::{Answer, Step};
 use acton_core::routing::{Error, Payload, Rpc};
 use acton_reactive::{
-    distributed::{AgentUri, DeliveryError, DeviceGateway, Export},
+    distributed::{AgentUri, DeliveryError, DeviceGateway, Export, Node, PeerId},
     prelude::*,
 };
 use anyhow::ensure;
@@ -77,10 +77,27 @@ fn failure(error: HostError) -> DeliveryError {
     }
 }
 
-async fn worker(ai: &ActonAI, host: RoundHost, cluster: &Cluster) -> anyhow::Result<ActorHandle> {
+pub async fn worker(
+    ai: &ActonAI,
+    key: TurnKey,
+    store: Store,
+    node: &Node,
+    hub: PeerId,
+) -> anyhow::Result<ActorHandle> {
+    let host = if store.is_new() {
+        let history = vec![Message::user(
+            "Call sample with value 0. Then call fahrenheit with the returned Celsius reading. \
+             Report both temperatures. The tool returns tenths of a degree Fahrenheit. \
+             Divide by ten for degrees.",
+        )];
+        RoundHost::new(ai, key, history, bindings()?)?
+    } else {
+        RoundHost::restore(ai, key, bindings()?, &store.load()?)?
+    };
+    // Prove the new writer can still reach a quorum before advertising it.
+    store.clone().save(host.checkpoint()?).await?;
     let state = Arc::new(Mutex::new(host));
     let mut actor = ai.runtime().clone().new_actor::<()>();
-    let store = cluster.store()?;
     actor.mutate_on::<Execute>(move |_, ctx| {
         let reply = ctx.reply_envelope();
         let bytes = ctx.message().0.clone();
@@ -93,12 +110,13 @@ async fn worker(ai: &ActonAI, host: RoundHost, cluster: &Cluster) -> anyhow::Res
     });
     let handle = actor.start().await;
     let uri = AgentUri::parse(URI)?;
-    cluster.owner().export(
-        Export::actor(&uri, handle.clone())
-            .allow(cluster.hub.id())
-            .request::<Execute>()?,
-    )?;
-    ensure!(cluster.hub.actor(&uri).wait_available(WAIT).await? == cluster.owner().id());
+    let export = Export::actor(&uri, handle.clone())
+        .allow(hub)
+        .request::<Execute>()?;
+    if let Err(error) = node.export(export) {
+        handle.stop().await?;
+        return Err(error.into());
+    }
     Ok(handle)
 }
 
@@ -144,64 +162,52 @@ pub struct Service<'a> {
     ai: &'a ActonAI,
     key: TurnKey,
     cluster: Cluster,
-    actor: ActorHandle,
+    supervisors: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
     pub gateway: DeviceGateway<64>,
 }
 
 impl<'a> Service<'a> {
     pub async fn start(ai: &'a ActonAI, key: TurnKey) -> anyhow::Result<Self> {
         let cluster = Cluster::start(ai.runtime()).await?;
-        let history = vec![Message::user(
-            "Call sample with value 0. Then call fahrenheit with the returned Celsius reading. \
-             Report both temperatures. The tool returns tenths of a degree Fahrenheit. \
-             Divide by ten for degrees.",
-        )];
-        let host = RoundHost::new(ai, key, history, bindings()?)?;
-        cluster.store()?.save(host.checkpoint()?).await?;
-        let actor = worker(ai, host, &cluster).await?;
+        let supervisors = cluster.supervise(ai, key);
+        cluster.wait_for_worker().await?;
         let mut gateway = DeviceGateway::new();
         register(&mut gateway, &cluster)?;
         Ok(Self {
             ai,
             key,
             cluster,
-            actor,
+            supervisors,
             gateway,
         })
     }
 
     pub async fn restart(&mut self) -> anyhow::Result<()> {
-        self.actor.stop().await?;
         self.cluster.fail_primary().await?;
-        let host = RoundHost::restore(
-            self.ai,
-            self.key,
-            bindings()?,
-            &self.cluster.store()?.load()?,
-        )?;
-        self.actor = worker(self.ai, host, &self.cluster).await?;
-        Ok(())
+        self.cluster.wait_for_worker().await
     }
 
     pub async fn finish(self) -> anyhow::Result<Report> {
-        self.actor.stop().await?;
-        let host = RoundHost::restore(
-            self.ai,
-            self.key,
-            bindings()?,
-            &self.cluster.store()?.load()?,
-        )?;
+        let bytes = self.cluster.store()?.load()?;
         self.cluster.shutdown().await?;
-        let answer = host
-            .answer()
-            .ok_or_else(|| anyhow::anyhow!("missing committed answer"))?;
-        let (celsius, tenths_f) = verify_history(host.history())?;
-        Ok(Report {
-            answer: answer.to_owned(),
-            celsius,
-            tenths_f,
-        })
+        for task in self.supervisors {
+            task.await??;
+        }
+        report(self.ai, self.key, &bytes)
     }
+}
+
+pub fn report(ai: &ActonAI, key: TurnKey, bytes: &[u8]) -> anyhow::Result<Report> {
+    let host = RoundHost::restore(ai, key, bindings()?, bytes)?;
+    let answer = host
+        .answer()
+        .ok_or_else(|| anyhow::anyhow!("missing committed answer"))?;
+    let (celsius, tenths_f) = verify_history(host.history())?;
+    Ok(Report {
+        answer: answer.to_owned(),
+        celsius,
+        tenths_f,
+    })
 }
 
 pub struct Report {
