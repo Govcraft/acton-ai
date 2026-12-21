@@ -2,7 +2,8 @@
 
 The board decides which tools may run, where they run and when to stop.
 The Acton AI host owns model access, the transcript and a supervised
-conversion tool. The board addresses one logical actor while the host changes. No model key, JSON parser, heap or operating system is needed
+conversion tool. The board addresses one logical actor while the host
+changes. No model key, JSON parser, heap or operating system is needed
 on the board.
 
 ## Run it from the Acton AI repository
@@ -29,6 +30,29 @@ Dropped the committed reply and stopped the first host
 Restored history through commit 8 on another voter
 PASS 23 C is 73.4 F. One device sample, one host conversion, three model rounds and one recovered reply.
 ```
+
+## Let a local model choose the tools
+
+The same native, emulated and serial runs accept an OpenAI-compatible
+tool-calling server at `http://127.0.0.1:PORT/v1`. Start a model you
+already have and provide its name. The default port is 11434.
+
+```sh
+ACTON_AGENT_MODEL=qwen2.5:7b devices/agent/run.sh native
+ACTON_AGENT_MODEL=my-model ACTON_AGENT_PORT=8080 devices/agent/run.sh emulate
+```
+
+Omit `ACTON_AGENT_MODEL` for the scripted provider. The runner sends the
+prompt and tool results to the selected local endpoint. Use a trusted
+server. The board never receives model credentials or free-form tool
+arguments.
+
+The live run asks for one `sample` call with value zero followed by one
+`fahrenheit` call using the observed value. It accepts arbitrary call IDs
+and answer text. It verifies the committed inputs, tool receipts, actual
+conversion and counts. A model that skips a step fails this exercise. The
+device enforces three rounds and two tool proposals. Each host request
+has a 45-second deadline. Warm up slower models before testing.
 
 ## Run the firmware
 
@@ -87,7 +111,7 @@ The native run keeps its channel counters across a controller restart.
 4. The firmware reports one sensor sample and triggers a chip reset.
    It reloads its 44-byte checkpoint from flash, resolves the same actor
    in the new routing session and repeats the exact 33-byte request. The replacement worker returns
-   the same 40-byte response. The driver checks the provider transcript,
+   the same 40-byte response. The driver checks the committed transcript,
    tool counts, final answer and both surviving replicas' state roots.
 
 ## Deployment boundaries

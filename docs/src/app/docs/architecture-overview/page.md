@@ -83,6 +83,11 @@ devices/agent/run.sh test
 devices/agent/run.sh native
 ```
 
+The default provider is scripted. To use a local tool-capable model,
+set `ACTON_AGENT_MODEL` to its name and `ACTON_AGENT_PORT` to the port
+of its OpenAI-compatible endpoint on `127.0.0.1`. The host keeps the
+model connection while the board controls the turn.
+
 The native run restarts the controller from a RAM journal.
 `devices/agent/run.sh emulate` boots the ESP32-C6 firmware, resets the
 chip, provisions a new authenticated channel and recovers from a two-bank
