@@ -13,10 +13,8 @@
 //! result naming the problem, and models correct these on the next round.
 
 use crate::messages::ToolDefinition;
-use crate::tools::actor::{ExecuteToolDirect, ToolActor, ToolActorResponse};
 use crate::tools::plan::{Plan, PlanStepStatus, RawPlanStep, UPDATE_PLAN_TOOL};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use acton_reactive::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -36,12 +34,6 @@ struct UpdatePlanArgs {
 /// Holds no state and touches nothing outside its arguments.
 #[derive(Debug, Default, Clone)]
 pub struct UpdatePlanTool;
-
-/// `update_plan` tool actor state.
-///
-/// Wraps [`UpdatePlanTool`] for per-agent tool spawning.
-#[acton_actor]
-pub struct UpdatePlanToolActor;
 
 impl UpdatePlanTool {
     /// Creates a new `update_plan` tool.
@@ -154,50 +146,6 @@ impl ToolExecutorTrait for UpdatePlanTool {
 
     fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
         Self::plan_from_args(args).map(|_| ())
-    }
-}
-
-impl ToolActor for UpdatePlanToolActor {
-    fn name() -> &'static str {
-        UPDATE_PLAN_TOOL
-    }
-
-    fn definition() -> ToolDefinition {
-        UpdatePlanTool::config().definition
-    }
-
-    async fn spawn(runtime: &mut ActorRuntime) -> ActorHandle {
-        let mut builder = runtime.new_actor_with_name::<Self>("update_plan_tool".to_string());
-
-        builder.act_on::<ExecuteToolDirect>(|actor, envelope| {
-            let msg = envelope.message();
-            let correlation_id = msg.correlation_id.clone();
-            let tool_call_id = msg.tool_call_id.clone();
-            let args = msg.args.clone();
-            let broker = actor.broker().clone();
-
-            Reply::pending(async move {
-                let result = UpdatePlanTool::new().execute(args).await;
-
-                let response = match result {
-                    Ok(value) => match serde_json::to_string(&value) {
-                        Ok(encoded) => {
-                            ToolActorResponse::success(correlation_id, tool_call_id, encoded)
-                        }
-                        Err(e) => ToolActorResponse::error(
-                            correlation_id,
-                            tool_call_id,
-                            format!("could not encode the result: {e}"),
-                        ),
-                    },
-                    Err(e) => ToolActorResponse::error(correlation_id, tool_call_id, e.to_string()),
-                };
-
-                broker.broadcast(response).await;
-            })
-        });
-
-        builder.start().await
     }
 }
 
@@ -348,8 +296,6 @@ mod tests {
     fn the_offered_schema_names_the_three_statuses() {
         let config = UpdatePlanTool::config();
         assert_eq!(config.definition.name, UPDATE_PLAN_TOOL);
-        assert_eq!(UpdatePlanToolActor::definition(), config.definition);
-        assert_eq!(UpdatePlanToolActor::name(), UPDATE_PLAN_TOOL);
 
         let schema = &config.definition.input_schema;
         assert_eq!(schema["type"], "object");

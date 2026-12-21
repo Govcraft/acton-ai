@@ -2,7 +2,7 @@
 title: The Two API Levels
 ---
 
-acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Agent`, `ToolActor`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
+acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Agent`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
 
 ## High-level API
 

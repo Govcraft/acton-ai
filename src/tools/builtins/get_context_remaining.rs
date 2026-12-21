@@ -14,9 +14,7 @@
 
 use crate::memory::ContextWindow;
 use crate::messages::{Message, ToolDefinition};
-use crate::tools::actor::{ExecuteToolDirect, ToolActor, ToolActorResponse};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -126,14 +124,6 @@ struct GetContextRemainingArgs {
 #[derive(Debug, Default, Clone)]
 pub struct GetContextRemainingTool;
 
-/// Context-remaining tool actor state.
-///
-/// Exists for parity with the other built-in tool actors. Driven directly —
-/// outside a managed prompt turn — there is no live conversation to measure,
-/// so it reports the same "state unavailable" error the executor does.
-#[acton_actor]
-pub struct GetContextRemainingToolActor;
-
 impl GetContextRemainingTool {
     /// Creates a new context-remaining tool.
     #[must_use]
@@ -195,47 +185,6 @@ impl ToolExecutorTrait for GetContextRemainingTool {
         // No caller-supplied arguments; the injected state is validated in
         // execute, where its absence has a precise error.
         Ok(())
-    }
-}
-
-impl ToolActor for GetContextRemainingToolActor {
-    fn name() -> &'static str {
-        GET_CONTEXT_REMAINING_TOOL
-    }
-
-    fn definition() -> ToolDefinition {
-        GetContextRemainingTool::config().definition
-    }
-
-    async fn spawn(runtime: &mut ActorRuntime) -> ActorHandle {
-        let mut builder =
-            runtime.new_actor_with_name::<Self>("get_context_remaining_tool".to_string());
-
-        builder.act_on::<ExecuteToolDirect>(|actor, envelope| {
-            let msg = envelope.message();
-            let correlation_id = msg.correlation_id.clone();
-            let tool_call_id = msg.tool_call_id.clone();
-            let args = msg.args.clone();
-            let broker = actor.broker().clone();
-
-            Reply::pending(async move {
-                let tool = GetContextRemainingTool::new();
-                let result = tool.execute(args).await;
-
-                let response = match result {
-                    Ok(value) => {
-                        let result_str = serde_json::to_string(&value)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e));
-                        ToolActorResponse::success(correlation_id, tool_call_id, result_str)
-                    }
-                    Err(e) => ToolActorResponse::error(correlation_id, tool_call_id, e.to_string()),
-                };
-
-                broker.broadcast(response).await;
-            })
-        });
-
-        builder.start().await
     }
 }
 

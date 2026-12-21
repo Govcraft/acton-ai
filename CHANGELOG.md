@@ -28,6 +28,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stream subscriptions. Its turns now follow the runtime's approval policy,
   budgets, audit trail and sandbox. Its history keeps prompts and final answers,
   not tool calls.
+- **Breaking:** The per-agent tool actors are gone: `ToolActor`,
+  `ExecuteToolDirect`, `ToolActorResponse`, `ToolExecutorAsync`,
+  `spawn_tool_actor`, `spawn_skill_tool_actors` and each built-in's `*ToolActor`.
+  They ran tools outside the approval policy and the audit trail. Name the
+  tools in `AgentConfig`, or register your own with `with_tool`.
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
 - Each tool call runs in its own actor, supervised by its turn.

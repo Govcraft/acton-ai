@@ -644,12 +644,14 @@ Activates a skill and receives its full instructions.
 ### Enabling skill tools
 
 ```rust
-use acton_ai::tools::builtins::{spawn_skill_tool_actors, skill_tool_names};
-use acton_ai::skills::SkillRegistry;
-use std::sync::Arc;
+use acton_ai::prelude::*;
 
-let registry = Arc::new(SkillRegistry::new());
-let skill_tools = spawn_skill_tool_actors(&mut runtime, registry).await;
+// Loads the skills and adds both tools to every prompt and conversation
+let runtime = ActonAI::builder()
+    .from_config()?
+    .with_skill_paths(&["./skills".into()])
+    .launch()
+    .await?;
 
 // skill_tool_names() returns ["list_skills", "activate_skill"]
 ```

@@ -78,7 +78,6 @@ Key submodules:
 - `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, get_context_remaining, update_plan)
 - `sandbox/` -- `Sandbox`/`SandboxFactory` traits plus the `process/` implementation (re-exec + rlimits + optional landlock/seccomp). See [Process Sandbox](/docs/sandbox).
 - `security/` -- path validation and sanitization (`PathValidator`)
-- `actor.rs` -- per-agent `ToolActor` implementation and the `ToolExecutor` trait
 - `definition.rs` -- `ToolConfig`, `ToolExecutorTrait`, and boxed executor types
 
 Key types:

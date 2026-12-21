@@ -201,9 +201,7 @@ pub mod prelude {
         StubEmbeddingProvider, TouchSession, TruncationStrategy, UpdateSessionMetadata,
     };
     pub use crate::messages::*;
-    pub use crate::tools::builtins::{
-        BuiltinExecutor, BuiltinTools, UpdatePlanTool, UpdatePlanToolActor,
-    };
+    pub use crate::tools::builtins::{BuiltinExecutor, BuiltinTools, UpdatePlanTool};
     pub use crate::tools::sandbox::SandboxedExecution;
     pub use crate::tools::{
         plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep, PlanStepStatus, PlanStepTitle,
@@ -227,8 +225,5 @@ pub mod prelude {
 
     // Agent Skills
     pub use crate::skills::{LoadedSkill, SkillInfo, SkillRegistry, SkillsError};
-    pub use crate::tools::builtins::{
-        skill_tool_names, spawn_skill_tool_actors, ActivateSkillTool, ActivateSkillToolActor,
-        ListSkillsTool, ListSkillsToolActor,
-    };
+    pub use crate::tools::builtins::{skill_tool_names, ActivateSkillTool, ListSkillsTool};
 }
