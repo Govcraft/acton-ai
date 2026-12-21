@@ -28,7 +28,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: x86_64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-gnu, thumbv6m-none-eabi, thumbv7em-none-eabi
 
       - name: Install system dependencies
         run: |
@@ -46,12 +46,15 @@ jobs:
 
       - name: Check each library without workspace feature unification
         run: |
-          for crate in acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit; do
+          for crate in acton-ai-core acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit; do
             cargo check -p "$crate" --all-targets
           done
           cargo check -p acton-llm --no-default-features
           cargo check -p acton-sandbox --no-default-features
           cargo check -p acton-ai --no-default-features
+
+      - name: Check the device turn without an allocator or operating system
+        run: cargo check -p acton-ai-core --target thumbv6m-none-eabi --target thumbv7em-none-eabi
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2

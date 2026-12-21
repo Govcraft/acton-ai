@@ -51,6 +51,7 @@ Keep an application in control of the transport, storage and hardware.
 ## Versioning
 
 Acton AI's existing branch replaces parts of the public Agent API. The next
-pre-1.0 release after 0.41.0 is 0.42.0. Only change the facade and new crate
-versions. The core must publish before the facade, independently of Acton
-Reactive 11.1. Other workspace packages retain their versions.
+pre-1.0 release after 0.41.0 is 0.42.0. The facade version is owned by the
+independent release on main, so this branch leaves it alone. Only the new
+portable crate takes a new version. Publish acton-ai-core 0.1.0 before the
+facade and configure release.yml as its trusted publisher.
