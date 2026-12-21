@@ -10,6 +10,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActorHost::launch()` starts the actor system with access to your Tokio
   runtime. `ActonAI::launch()` does this for you.
 - `CancelRequest` stops a provider request that is queued or in progress.
+- Agents answer. `UserPrompt` gets one `AgentAnswer`, so you can `ask` an agent
+  or handle its answer as a message. `CancelPrompt` stops a prompt.
 - `tool_timeout()` on the builder or a prompt, or `tool_timeout_secs` under
   `[defaults]`, stops a tool that runs too long and tells the model. Waiting
   for approval does not count. There is no limit by default.
@@ -20,6 +22,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   providers, agents or a memory store by hand must replace
   `ActonApp::launch_async()` with `ActorHost::launch()` and keep the host
   alive. Import `tokio` directly in place of `acton_reactive::prelude::tokio`.
+- **Breaking:** `Agent::create` takes a launched `ActonAI` and an `AgentConfig`,
+  and fails if the runtime lacks a tool the agent names. `InitAgent`,
+  `RegisterToolActors` and `PendingLLMRequest` are gone, and the agent needs no
+  stream subscriptions. Its turns now follow the runtime's approval policy,
+  budgets, audit trail and sandbox. Its history keeps prompts and final answers,
+  not tool calls.
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
 - Each tool call runs in its own actor, supervised by its turn.
@@ -32,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   used to keep running, and billing, until it finished.
 - Usage is counted before `collect()` returns, so asking for it straight
   away includes the request that just finished.
+- An agent no longer waits forever when the model calls a tool that does not
+  exist.
 - Prompts on a provider configured with `without_streaming()` finish. They
   used to wait forever.
 - A conversation's answer is in `history()` by the time `send()` returns. It

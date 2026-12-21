@@ -56,11 +56,15 @@ When the provider receives an `LLMRequest`, it calls the API and broadcasts `LLM
 
 ### Agent
 
-Each **Agent** actor maintains its own conversation history, state machine (`Idle`, `Thinking`, `Executing`, `Completed`), and tool definitions. It processes `UserPrompt` messages by sending `LLMRequest` to the provider and handling the streamed response. When the LLM requests tool calls, the agent transitions to the `Executing` state and dispatches tool executions.
+Each **Agent** actor maintains its own conversation history, state (`Idle`, `Thinking`, `Executing`, `Completed`) and tools. It answers each `UserPrompt` by starting a turn and replies with an `AgentAnswer` once the turn reports back.
 
-### Tool actors
+### Turns
 
-Tools offered to the model are plain specs carried by the prompt loop — registered per prompt, per conversation, or runtime-wide on `ActonAIBuilder`. For agent isolation, each agent supervises **per-agent tool actors** (`ToolActor`), so one agent's tools are never visible to another.
+Each prompt runs in a **Turn** actor of its own, whether it came from `prompt()`, a `Conversation` or an `Agent`. The turn is a state machine: it sends requests to a provider, starts tool calls, and stops once it has an answer. Dropping the caller's future cancels it.
+
+### Tool calls
+
+Tools are registered per prompt, per conversation, or runtime-wide on `ActonAIBuilder`. Each call the model makes runs in a **ToolCall** actor, supervised by its turn. It asks for approval, runs the tool, writes the audit entry and answers the turn with a message. An agent offers the model only the tools its configuration names.
 
 ### MemoryStore
 

@@ -1,574 +1,344 @@
 //! Agent actor implementation.
 //!
-//! The Agent actor represents an individual AI agent with its own state,
-//! conversation history, and reasoning loop.
+//! An [`Agent`] keeps a conversation and answers one prompt at a time. The
+//! reasoning loop is not here: each prompt runs as a turn, in an actor of its
+//! own, exactly as [`ActonAI::prompt`] does. The agent starts the turn, stays
+//! free to answer other messages, and hears back when it is over.
+//!
+//! ```text
+//! Idle ──UserPrompt──→ Thinking ⇄ Executing ──→ Idle, or Completed
+//!                          │  CancelPrompt         ↑
+//!                          └───────────────────────┘
+//! ```
 
 use crate::agent::delegation::DelegationTracker;
 use crate::agent::{AgentConfig, AgentState};
-use crate::llm::StreamAccumulator;
+use crate::error::{ActonAIError, AgentError, AgentErrorKind};
+use crate::facade::ActonAI;
 use crate::messages::{
-    AgentStatusResponse, GetAgentStatus, GetStatus, IncomingAgentMessage, IncomingTask, LLMRequest,
-    LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall, Message,
-    StopReason, TaskAccepted, TaskCompleted, TaskFailed, ToolDefinition, UserPrompt,
+    AgentAnswer, AgentStatusResponse, CancelPrompt, GetAgentStatus, GetStatus,
+    IncomingAgentMessage, IncomingTask, Message, StopReason, TaskAccepted, TaskCompleted,
+    TaskFailed, TurnLifecycle, UserPrompt,
 };
-use crate::tools::actor::{ExecuteToolDirect, ToolActorResponse};
-use crate::types::{AgentId, CorrelationId};
+use crate::prompt::BackgroundTurn;
+use crate::stream::CollectedResponse;
+use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
-use std::collections::HashMap;
+use futures::future::BoxFuture;
 
-/// Internal state for a pending LLM request.
-#[derive(Debug, Clone, Default)]
-pub struct PendingLLMRequest {
-    /// The correlation ID for this request
-    pub correlation_id: Option<CorrelationId>,
-    /// The original user prompt that triggered this request
-    pub original_prompt: String,
-}
-
-/// Message to initialize agent with configuration.
-#[acton_message]
-pub struct InitAgent {
-    /// The agent configuration
-    pub config: AgentConfig,
-}
-
-/// Message to register tool actors with an agent.
+/// An AI agent with its own conversation, tools and state.
 ///
-/// This should be sent after the agent is initialized but before prompts are sent.
-/// The caller is responsible for spawning the tool actors.
-#[acton_message]
-pub struct RegisterToolActors {
-    /// Tool actors to register: (name, handle, definition)
-    pub tools: Vec<(String, ActorHandle, ToolDefinition)>,
-}
-
-/// The Agent actor state.
+/// Send it a [`UserPrompt`] and it replies with an [`AgentAnswer`]. It takes
+/// one prompt at a time and refuses another while it is busy.
 ///
-/// Each agent maintains its own conversation history, state, and pending requests.
-#[acton_actor]
+/// # Example
+///
+/// ```rust,ignore
+/// use acton_ai::prelude::*;
+/// use std::time::Duration;
+///
+/// let ai = ActonAI::builder().ollama("qwen2.5:7b").with_builtins().launch().await?;
+/// let config = AgentConfig::new("You read files.").with_tools(&["read_file", "glob"]);
+/// let agent = Agent::create(&ai, config)?.start().await;
+///
+/// let answer = agent
+///     .ask_with_timeout(UserPrompt::new("What is in README.md?"), Duration::from_secs(120))
+///     .await?;
+/// println!("{}", answer.result?.text);
+/// ```
+#[derive(Debug, Default)]
 pub struct Agent {
-    /// Unique identifier for this agent
-    pub id: Option<AgentId>,
-    /// The system prompt defining agent behavior
-    pub system_prompt: String,
-    /// Optional display name
-    pub name: Option<String>,
-    /// Conversation history
-    pub conversation: Vec<Message>,
-    /// Current state in the reasoning loop
-    pub state: AgentState,
-    /// Maximum conversation history length
-    pub max_conversation_length: usize,
-    /// Whether streaming is enabled
-    pub enable_streaming: bool,
-    /// Pending LLM requests awaiting response
-    pub pending_llm: HashMap<String, PendingLLMRequest>,
-    /// Pending tool calls awaiting response
-    pub pending_tools: HashMap<String, String>,
-    /// Stream accumulator for receiving streamed responses
-    pub stream_accumulator: StreamAccumulator,
+    /// Always present once created: an actor's state needs a default, and an
+    /// agent has none.
+    setup: Option<Setup>,
+    conversation: Vec<Message>,
+    state: AgentState,
+    running: Option<Running>,
     /// Tracker for delegated tasks (both outgoing and incoming)
-    pub delegation_tracker: DelegationTracker,
-    /// Handles to tool actors owned by this agent
-    pub tool_handles: HashMap<String, ActorHandle>,
-    /// Tool definitions for tools available to this agent
-    pub tool_definitions: Vec<ToolDefinition>,
+    delegation_tracker: DelegationTracker,
+}
+
+/// What an agent is made of, and never changes.
+#[derive(Debug, Clone)]
+struct Setup {
+    id: AgentId,
+    config: AgentConfig,
+    runtime: ActonAI,
+    /// Groups this agent's turns in the audit trail.
+    conversation_id: ConversationId,
+}
+
+/// The prompt being answered.
+#[derive(Debug)]
+struct Running {
+    turn_id: TurnId,
+    correlation_id: CorrelationId,
+    asker: OutboundEnvelope,
+    /// Stops the turn if the agent goes first.
+    _turn: BackgroundTurn,
+}
+
+/// The running turn is over.
+#[acton_message]
+struct TurnEnded {
+    turn_id: TurnId,
+    result: Result<CollectedResponse, ActonAIError>,
 }
 
 impl Agent {
-    /// Creates a new Agent actor builder with the given runtime.
+    /// Creates an agent that runs its turns on `runtime`.
     ///
-    /// This sets up the actor state and configures all message handlers.
-    /// The actor is not started until `start()` is called on the returned builder.
-    /// After starting, send an `InitAgent` message to configure the agent.
+    /// The agent starts once you call `start()` on what this returns.
     ///
-    /// # Arguments
+    /// [`AgentConfig::tools`] picks the agent's tools by name from those the
+    /// runtime was launched with: built-in, MCP, skill and custom ones. The
+    /// agent can use no others. Approval policy, budgets and the audit trail
+    /// cover its turns as they do any other prompt.
     ///
-    /// * `runtime` - The Acton runtime to create the actor in
+    /// # Errors
     ///
-    /// # Returns
-    ///
-    /// A `ManagedActor<Idle, Agent>` that can be further configured and started.
-    pub fn create(runtime: &mut ActorRuntime) -> ManagedActor<Idle, Agent> {
-        let mut builder = runtime.new_actor::<Agent>();
+    /// Returns an error if the runtime does not have one of the tools named.
+    pub fn create(
+        runtime: &ActonAI,
+        config: AgentConfig,
+    ) -> Result<ManagedActor<Idle, Agent>, ActonAIError> {
+        let available = runtime.tool_names();
+        if let Some(missing) = config.tools.iter().find(|tool| !available.contains(tool)) {
+            return Err(ActonAIError::configuration(
+                "agent.tools",
+                format!(
+                    "the runtime has no tool named '{missing}'; available: {}",
+                    available.join(", ")
+                ),
+            ));
+        }
 
-        // Set up lifecycle hooks (immutable, just for logging)
-        builder
-            .before_start(|_actor| {
-                tracing::debug!("Agent initializing");
-                Reply::ready()
-            })
-            .after_start(|actor| {
-                tracing::info!(
-                    agent_id = ?actor.model.id,
-                    "Agent ready for messages"
-                );
-                Reply::ready()
-            })
-            .before_stop(|actor| {
-                tracing::info!(
-                    agent_id = ?actor.model.id,
-                    conversation_length = actor.model.conversation.len(),
-                    "Agent stopping"
-                );
-                Reply::ready()
-            });
-
-        // Configure message handlers
-        configure_handlers(&mut builder);
-
-        builder
+        let mut actors = runtime.runtime().clone();
+        let mut agent = actors.new_actor::<Agent>();
+        agent.model.setup = Some(Setup {
+            id: config.agent_id(),
+            config,
+            runtime: runtime.clone(),
+            conversation_id: ConversationId::new(),
+        });
+        configure_handlers(&mut agent);
+        Ok(agent)
     }
 
-    /// Adds a message to the conversation history, respecting max length.
-    pub fn add_message(&mut self, message: Message) {
-        self.conversation.push(message);
+    /// The conversation so far: prompts, final answers, and messages from
+    /// other agents.
+    #[must_use]
+    pub fn conversation(&self) -> &[Message] {
+        &self.conversation
+    }
 
-        // Trim conversation if it exceeds max length
-        // Keep system messages and recent messages
-        if self.conversation.len() > self.max_conversation_length {
-            let excess = self.conversation.len() - self.max_conversation_length;
-            // Remove from the beginning, but keep index 0 if it's a system message
-            let start_index = if self
-                .conversation
-                .first()
-                .map(|m| m.role == crate::messages::MessageRole::System)
-                .unwrap_or(false)
-            {
-                1
-            } else {
-                0
-            };
-            self.conversation.drain(start_index..start_index + excess);
+    /// What the agent is doing.
+    #[must_use]
+    pub fn state(&self) -> AgentState {
+        self.state
+    }
+
+    fn id(&self) -> AgentId {
+        self.setup
+            .as_ref()
+            .map(|setup| setup.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn remember(&mut self, message: Message) {
+        self.conversation.push(message);
+        if let Some(setup) = &self.setup {
+            keep_recent(&mut self.conversation, setup.config.max_conversation_length);
         }
     }
 
-    /// Clears the conversation history.
-    pub fn clear_conversation(&mut self) {
-        self.conversation.clear();
+    /// Whether `turn_id` is the turn this agent is waiting for.
+    fn is_running(&self, turn_id: &TurnId) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.turn_id == *turn_id)
     }
 
-    /// Returns the current conversation length.
-    #[must_use]
-    pub fn conversation_length(&self) -> usize {
-        self.conversation.len()
+    fn status(&self) -> AgentStatusResponse {
+        AgentStatusResponse {
+            agent_id: self.id(),
+            state: self.state.to_string(),
+            conversation_length: self.conversation.len(),
+        }
     }
 }
 
+/// Drops the oldest messages beyond `limit`.
+fn keep_recent(conversation: &mut Vec<Message>, limit: usize) {
+    let excess = conversation.len().saturating_sub(limit);
+    conversation.drain(..excess);
+}
+
 /// Configures message handlers for the Agent actor.
-fn configure_handlers(builder: &mut ManagedActor<Idle, Agent>) {
-    // Handle initialization message
-    builder.mutate_on::<InitAgent>(|actor, envelope| {
-        let config = &envelope.message().config;
-
-        actor.model.id = Some(config.agent_id());
-        actor.model.system_prompt = config.system_prompt.clone();
-        actor.model.name = config.name.clone();
-        actor.model.max_conversation_length = config.max_conversation_length;
-        actor.model.enable_streaming = config.enable_streaming;
-        actor.model.state = AgentState::Idle;
-
+fn configure_handlers(agent: &mut ManagedActor<Idle, Agent>) {
+    agent.after_start(|actor| {
+        tracing::info!(agent_id = %actor.model.id(), "Agent ready for messages");
+        // How the agent learns when its turn starts and finishes a tool.
+        let agent = actor.handle().clone();
+        Reply::pending(async move { agent.subscribe::<TurnLifecycle>().await })
+    });
+    agent.before_stop(|actor| {
         tracing::info!(
-            agent_id = ?actor.model.id,
-            name = ?actor.model.name,
-            "Agent configured"
+            agent_id = %actor.model.id(),
+            conversation_length = actor.model.conversation.len(),
+            "Agent stopping"
         );
-
-        Reply::ready()
+        match &actor.model.running {
+            Some(running) => {
+                let error = AgentError::stopping(Some(actor.model.id()));
+                running.answer(Err(error))
+            }
+            None => Reply::ready(),
+        }
     });
 
-    // Handle user prompts - starts the reasoning loop
-    builder.mutate_on::<UserPrompt>(|actor, envelope| {
-        let prompt = envelope.message();
-
-        // Check if we can accept a new prompt
-        if !actor.model.state.can_accept_prompt() {
-            tracing::warn!(
-                agent_id = ?actor.model.id,
-                current_state = %actor.model.state,
-                "Rejecting prompt - agent is busy"
-            );
+    agent.mutate_on::<UserPrompt>(|actor, ctx| {
+        let prompt = ctx.message().clone();
+        begin(actor, prompt, ctx.reply_envelope())
+    });
+    agent.mutate_on::<CancelPrompt>(|actor, ctx| {
+        let correlation_id = &ctx.message().correlation_id;
+        let running = actor
+            .model
+            .running
+            .take_if(|running| running.correlation_id == *correlation_id);
+        let Some(running) = running else {
             return Reply::ready();
-        }
-
-        tracing::info!(
-            agent_id = ?actor.model.id,
-            correlation_id = %prompt.correlation_id,
-            content_length = prompt.content.len(),
-            "Received user prompt"
-        );
-
-        // Transition to Thinking state
-        actor.model.state = AgentState::Thinking;
-
-        // Add user message to conversation
-        actor.model.add_message(Message::user(&prompt.content));
-
-        // Store pending request
-        let corr_id_str = prompt.correlation_id.to_string();
-        actor.model.pending_llm.insert(
-            corr_id_str.clone(),
-            PendingLLMRequest {
-                correlation_id: Some(prompt.correlation_id.clone()),
-                original_prompt: prompt.content.clone(),
-            },
-        );
-
-        // Build conversation messages including system prompt
-        let mut messages = Vec::new();
-        if !actor.model.system_prompt.is_empty() {
-            messages.push(Message::system(&actor.model.system_prompt));
-        }
-        messages.extend(actor.model.conversation.clone());
-
-        // Create LLM request with tools if available
-        let llm_request = LLMRequest {
-            correlation_id: prompt.correlation_id.clone(),
-            agent_id: actor.model.id.clone().unwrap_or_default(),
-            messages,
-            tools: if actor.model.tool_definitions.is_empty() {
-                None
-            } else {
-                Some(actor.model.tool_definitions.clone())
-            },
-            sampling: None,
-            tool_choice: None,
         };
-
-        // Broadcast LLM request via broker for LLM Provider to pick up
-        let broker = actor.broker().clone();
-
-        Reply::pending(async move {
-            broker.broadcast(llm_request).await;
-        })
+        actor.model.state = AgentState::Idle;
+        let error = AgentError::new(Some(actor.model.id()), AgentErrorKind::Cancelled);
+        running.answer(Err(error))
     });
-
-    // Handle LLM stream start
-    builder.mutate_on::<LLMStreamStart>(|actor, envelope| {
-        let msg = envelope.message();
-        let corr_id_str = msg.correlation_id.to_string();
-
-        // Check if this stream is for us
-        if !actor.model.pending_llm.contains_key(&corr_id_str) {
-            return Reply::ready();
-        }
-
-        tracing::debug!(
-            agent_id = ?actor.model.id,
-            correlation_id = %msg.correlation_id,
-            "LLM stream started"
-        );
-
-        // Start accumulating the stream
-        actor
-            .model
-            .stream_accumulator
-            .start_stream(&msg.correlation_id);
-
-        Reply::ready()
-    });
-
-    // Handle LLM stream tokens
-    builder.mutate_on::<LLMStreamToken>(|actor, envelope| {
-        let msg = envelope.message();
-        let corr_id_str = msg.correlation_id.to_string();
-
-        // Check if this token is for us
-        if !actor.model.pending_llm.contains_key(&corr_id_str) {
-            return Reply::ready();
-        }
-
-        // Append token to accumulator
-        actor
-            .model
-            .stream_accumulator
-            .append_token(&msg.correlation_id, &msg.token);
-
-        tracing::trace!(
-            agent_id = ?actor.model.id,
-            correlation_id = %msg.correlation_id,
-            token_len = msg.token.len(),
-            "Received stream token"
-        );
-
-        Reply::ready()
-    });
-
-    // Handle LLM stream tool calls with fallible handler pattern
-    builder
-        .try_mutate_on::<LLMStreamToolCall, (), crate::error::AgentError>(|actor, envelope| {
-            let msg = envelope.message();
-            let corr_id_str = msg.correlation_id.to_string();
-
-            // Check if this tool call is for us
-            if !actor.model.pending_llm.contains_key(&corr_id_str) {
-                return Reply::try_ok(());
-            }
-
-            // Validate tool call has required fields
-            if msg.tool_call.name.is_empty() {
-                return Reply::try_err(crate::error::AgentError::processing_failed(
-                    actor.model.id.clone(),
-                    "Tool call missing name",
-                ));
-            }
-
-            if msg.tool_call.id.is_empty() {
-                return Reply::try_err(crate::error::AgentError::processing_failed(
-                    actor.model.id.clone(),
-                    "Tool call missing ID",
-                ));
-            }
-
-            tracing::debug!(
-                agent_id = ?actor.model.id,
-                correlation_id = %msg.correlation_id,
-                tool_name = %msg.tool_call.name,
-                "Received tool call"
-            );
-
-            // Add tool call to accumulator
-            actor
-                .model
-                .stream_accumulator
-                .add_tool_call(&msg.correlation_id, msg.tool_call.clone());
-
-            Reply::try_ok(())
-        })
-        .on_error::<LLMStreamToolCall, crate::error::AgentError>(|actor, envelope, error| {
-            tracing::error!(
-                agent_id = ?actor.model.id,
-                correlation_id = %envelope.message().correlation_id,
-                error = %error,
-                "Tool call processing failed"
-            );
-            Box::pin(async {})
-        });
-
-    // Handle LLM stream end with fallible handler pattern
-    builder
-        .try_mutate_on::<LLMStreamEnd, (), crate::error::AgentError>(|actor, envelope| {
-            let msg = envelope.message();
-            let corr_id_str = msg.correlation_id.to_string();
-
-            // Check if this stream end is for us
-            if !actor.model.pending_llm.contains_key(&corr_id_str) {
-                return Reply::try_ok(());
-            }
-
-            tracing::debug!(
-                agent_id = ?actor.model.id,
-                correlation_id = %msg.correlation_id,
-                stop_reason = ?msg.stop_reason,
-                "LLM stream ended"
-            );
-
-            // Complete the stream and get accumulated content
-            let stream = actor
-                .model
-                .stream_accumulator
-                .end_stream(&msg.correlation_id, msg.stop_reason);
-
-            let Some(stream) = stream else {
-                // Stream was never started or already ended - this is an error
-                return Reply::try_err(crate::error::AgentError::processing_failed(
-                    actor.model.id.clone(),
-                    format!("No active stream for correlation_id {}", msg.correlation_id),
-                ));
-            };
-
-            // Add assistant response to conversation
-            if stream.has_tool_calls() {
-                actor.model.add_message(Message::assistant_with_tools(
-                    stream.content.clone(),
-                    stream.tool_calls.clone(),
-                ));
-                // Transition to Executing state for tool calls
-                actor.model.state = AgentState::Executing;
-
-                // Execute tool calls
-                let tool_calls = stream.tool_calls.clone();
-                let tool_handles = actor.model.tool_handles.clone();
-                let corr_id = msg.correlation_id.clone();
-                let corr_id_str = corr_id.to_string();
-
-                // Track pending tool calls
-                for tc in &tool_calls {
-                    actor
-                        .model
-                        .pending_tools
-                        .insert(tc.id.clone(), corr_id_str.clone());
-                }
-
-                // Don't remove from pending_llm yet - we'll need to continue the loop
-                // Actually, we already removed it above. Let's re-add it for the loop.
-                actor.model.pending_llm.insert(
-                    corr_id_str.clone(),
-                    PendingLLMRequest {
-                        correlation_id: Some(corr_id.clone()),
-                        original_prompt: String::new(),
-                    },
-                );
-
-                // Execute each tool call
-                return Reply::try_pending(async move {
-                    for tc in tool_calls {
-                        if let Some(handle) = tool_handles.get(&tc.name) {
-                            let exec_msg = ExecuteToolDirect::new(
-                                corr_id.clone(),
-                                tc.id.clone(),
-                                tc.arguments.clone(),
-                            );
-                            handle.send(exec_msg).await;
-                        } else {
-                            tracing::warn!(
-                                tool_name = %tc.name,
-                                tool_call_id = %tc.id,
-                                "Tool not found for execution"
-                            );
-                        }
-                    }
-                    Ok::<(), crate::error::AgentError>(())
-                });
-            } else {
-                actor
-                    .model
-                    .add_message(Message::assistant(stream.content.clone()));
-                // Return to Idle state (or Completed based on stop reason)
-                actor.model.state = match msg.stop_reason {
-                    StopReason::MaxTokens => AgentState::Completed,
-                    _ => AgentState::Idle,
-                };
-            }
-
-            tracing::info!(
-                agent_id = ?actor.model.id,
-                correlation_id = %msg.correlation_id,
-                content_len = stream.content.len(),
-                tool_calls = stream.tool_calls.len(),
-                "Completed LLM response"
-            );
-
-            // Remove from pending
-            actor.model.pending_llm.remove(&corr_id_str);
-
-            Reply::try_ok(())
-        })
-        .on_error::<LLMStreamEnd, crate::error::AgentError>(|actor, envelope, error| {
-            let corr_id_str = envelope.message().correlation_id.to_string();
-
-            tracing::error!(
-                agent_id = ?actor.model.id,
-                correlation_id = %envelope.message().correlation_id,
-                error = %error,
-                "Stream finalization failed"
-            );
-
-            // Clean up the pending request on error
-            actor.model.pending_llm.remove(&corr_id_str);
-
-            // Reset state to Idle on error
-            actor.model.state = AgentState::Idle;
-
-            Box::pin(async {})
-        });
-
-    // Handle complete LLM responses (non-streaming fallback)
-    builder.mutate_on::<LLMResponse>(|actor, envelope| {
-        let msg = envelope.message();
-        let corr_id_str = msg.correlation_id.to_string();
-
-        // Check if this response is for us
-        if !actor.model.pending_llm.contains_key(&corr_id_str) {
-            return Reply::ready();
-        }
-
-        // If we already processed via streaming, skip the complete response
-        if actor
-            .model
-            .stream_accumulator
-            .get_stream(&msg.correlation_id)
-            .is_some()
-        {
-            return Reply::ready();
-        }
-
-        tracing::debug!(
-            agent_id = ?actor.model.id,
-            correlation_id = %msg.correlation_id,
-            content_len = msg.content.len(),
-            "Received complete LLM response"
-        );
-
-        // Add assistant response to conversation
-        if let Some(tool_calls) = &msg.tool_calls {
-            actor.model.add_message(Message::assistant_with_tools(
-                msg.content.clone(),
-                tool_calls.clone(),
-            ));
+    agent.mutate_on::<TurnEnded>(|actor, ctx| finish(actor, ctx.message().clone()));
+    agent.mutate_on_sync::<TurnLifecycle>(|actor, ctx| match ctx.message() {
+        TurnLifecycle::ToolStarted { turn_id, .. } if actor.model.is_running(turn_id) => {
             actor.model.state = AgentState::Executing;
-        } else {
-            actor
-                .model
-                .add_message(Message::assistant(msg.content.clone()));
-            actor.model.state = match msg.stop_reason {
-                StopReason::MaxTokens => AgentState::Completed,
-                _ => AgentState::Idle,
-            };
         }
-
-        // Remove from pending
-        actor.model.pending_llm.remove(&corr_id_str);
-
-        Reply::ready()
+        TurnLifecycle::ToolFinished { turn_id, .. } if actor.model.is_running(turn_id) => {
+            actor.model.state = AgentState::Thinking;
+        }
+        _ => {}
     });
 
-    // Handle status requests (read-only)
-    builder.act_on::<GetStatus>(|actor, envelope| {
-        let reply = envelope.reply_envelope();
-        let agent_id = actor.model.id.clone().unwrap_or_else(AgentId::new);
-        let state = actor.model.state.to_string();
-        let conversation_length = actor.model.conversation_length();
-
-        Reply::pending(async move {
-            reply
-                .send(AgentStatusResponse {
-                    agent_id,
-                    state,
-                    conversation_length,
-                })
-                .await;
-        })
+    agent.act_on::<GetStatus>(|actor, ctx| {
+        let (asker, status) = (ctx.reply_envelope(), actor.model.status());
+        Reply::pending(async move { asker.send(status).await })
+    });
+    agent.act_on::<GetAgentStatus>(|actor, ctx| {
+        let (asker, status) = (ctx.reply_envelope(), actor.model.status());
+        Reply::pending(async move { asker.send(status).await })
     });
 
-    // Handle status requests
-    builder.act_on::<GetAgentStatus>(|actor, envelope| {
-        let reply = envelope.reply_envelope();
-        let agent_id = actor.model.id.clone().unwrap_or_else(AgentId::new);
-        let state = actor.model.state.to_string();
-        let conversation_length = actor.model.conversation_length();
+    configure_collaboration(agent);
+}
 
-        Reply::pending(async move {
-            reply
-                .send(AgentStatusResponse {
-                    agent_id,
-                    state,
-                    conversation_length,
-                })
-                .await;
-        })
+/// Starts a turn for `prompt`, or refuses it.
+fn begin(
+    actor: &mut ManagedActor<Started, Agent>,
+    prompt: UserPrompt,
+    asker: OutboundEnvelope,
+) -> BoxFuture<'static, ()> {
+    let Some(setup) = actor.model.setup.clone() else {
+        return Reply::ready();
+    };
+    let UserPrompt {
+        correlation_id,
+        content,
+    } = prompt;
+    let state = actor.model.state;
+    if !state.can_accept_prompt() {
+        tracing::warn!(agent_id = %setup.id, %state, "Refusing a prompt while busy");
+        let error = AgentError::invalid_state(Some(setup.id), state.to_string(), "idle, completed");
+        return answer(&asker, correlation_id, Err(error));
+    }
+
+    actor.model.state = AgentState::Thinking;
+    actor.model.remember(Message::user(content));
+
+    let turn_id = TurnId::new();
+    let mut turn = setup
+        .runtime
+        .continue_with_only(actor.model.conversation.clone(), &setup.config.tools)
+        .conversation_id(setup.conversation_id)
+        .turn_id(turn_id.clone());
+    if !setup.config.system_prompt.is_empty() {
+        turn = turn.system(setup.config.system_prompt);
+    }
+    let reported_as = turn_id.clone();
+    let turn = BackgroundTurn::start(actor.handle(), async move {
+        TurnEnded {
+            result: turn.collect_caught().await,
+            turn_id: reported_as,
+        }
     });
+    actor.model.running = Some(Running {
+        turn_id,
+        correlation_id,
+        asker,
+        _turn: turn,
+    });
+    Reply::ready()
+}
 
-    // =========================================================================
-    // Multi-Agent Message Handlers (Phase 6)
-    // =========================================================================
+/// Records the answer, then passes it on.
+fn finish(actor: &mut ManagedActor<Started, Agent>, ended: TurnEnded) -> BoxFuture<'static, ()> {
+    let agent = &mut actor.model;
+    // A turn that was cancelled may still have been about to report.
+    let Some(running) = agent
+        .running
+        .take_if(|running| running.turn_id == ended.turn_id)
+    else {
+        return Reply::ready();
+    };
+    agent.state = match &ended.result {
+        Ok(response) if response.stop_reason == StopReason::MaxTokens => AgentState::Completed,
+        _ => AgentState::Idle,
+    };
+    if let Ok(response) = &ended.result {
+        agent.remember(Message::assistant(&response.text));
+    }
+    let id = agent.id();
+    running.answer(ended.result.map_err(|error| {
+        tracing::warn!(agent_id = %id, %error, "An agent's turn failed");
+        AgentError::turn_failed(Some(id), error)
+    }))
+}
 
+impl Running {
+    fn answer(&self, result: Result<CollectedResponse, AgentError>) -> BoxFuture<'static, ()> {
+        answer(&self.asker, self.correlation_id.clone(), result)
+    }
+}
+
+fn answer(
+    asker: &OutboundEnvelope,
+    correlation_id: CorrelationId,
+    result: Result<CollectedResponse, AgentError>,
+) -> BoxFuture<'static, ()> {
+    let asker = asker.clone();
+    Reply::pending(async move {
+        asker
+            .send(AgentAnswer {
+                correlation_id,
+                result,
+            })
+            .await;
+    })
+}
+
+/// Handles messages and tasks from other agents.
+fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
     // Handle incoming messages from other agents
     builder.mutate_on::<IncomingAgentMessage>(|actor, envelope| {
         let msg = envelope.message();
 
         tracing::info!(
-            agent_id = ?actor.model.id,
+            agent_id = %actor.model.id(),
             from = %msg.from,
             content_len = msg.content.len(),
             "Received message from another agent"
@@ -576,7 +346,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, Agent>) {
 
         // Add to conversation as a user message (from another agent)
         let content = format!("[From Agent {}]: {}", msg.from, msg.content);
-        actor.model.add_message(Message::user(content));
+        actor.model.remember(Message::user(content));
 
         Reply::ready()
     });
@@ -586,7 +356,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, Agent>) {
         let msg = envelope.message();
 
         tracing::info!(
-            agent_id = ?actor.model.id,
+            agent_id = %actor.model.id(),
             from = %msg.from,
             task_id = %msg.task_id,
             task_type = %msg.task_type,
@@ -604,7 +374,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, Agent>) {
         actor.model.delegation_tracker.accept_incoming(&msg.task_id);
 
         let broker = actor.broker().clone();
-        let agent_id = actor.model.id.clone().unwrap_or_default();
+        let agent_id = actor.model.id();
         let task_id = msg.task_id.clone();
 
         Reply::pending(async move {
@@ -670,127 +440,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, Agent>) {
 
         Reply::ready()
     });
-
-    // =========================================================================
-    // Per-Agent Tool Handlers
-    // =========================================================================
-
-    // Handle registration of tool actors
-    builder.mutate_on::<RegisterToolActors>(|actor, envelope| {
-        let msg = envelope.message();
-
-        for (name, handle, definition) in &msg.tools {
-            actor
-                .model
-                .tool_handles
-                .insert(name.clone(), handle.clone());
-            actor.model.tool_definitions.push(definition.clone());
-
-            tracing::debug!(
-                agent_id = ?actor.model.id,
-                tool_name = %name,
-                "Tool actor registered"
-            );
-        }
-
-        tracing::info!(
-            agent_id = ?actor.model.id,
-            tool_count = msg.tools.len(),
-            "Tool actors registered"
-        );
-
-        Reply::ready()
-    });
-
-    // Handle tool execution responses
-    builder.mutate_on::<ToolActorResponse>(|actor, envelope| {
-        let msg = envelope.message();
-        let tool_call_id = &msg.tool_call_id;
-
-        // Check if this response is for a pending tool call
-        if !actor.model.pending_tools.contains_key(tool_call_id) {
-            return Reply::ready();
-        }
-
-        let corr_id_str = actor.model.pending_tools.remove(tool_call_id);
-
-        match &msg.result {
-            Ok(content) => {
-                tracing::debug!(
-                    agent_id = ?actor.model.id,
-                    tool_call_id = %tool_call_id,
-                    content_len = content.len(),
-                    "Tool execution succeeded"
-                );
-
-                // Add tool result to conversation
-                actor
-                    .model
-                    .add_message(Message::tool(tool_call_id.clone(), content.clone()));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    agent_id = ?actor.model.id,
-                    tool_call_id = %tool_call_id,
-                    error = %error,
-                    "Tool execution failed"
-                );
-
-                // Add error result to conversation
-                actor.model.add_message(Message::tool(
-                    tool_call_id.clone(),
-                    format!("Error: {error}"),
-                ));
-            }
-        }
-
-        // If no more pending tool calls, transition back to Thinking
-        // to continue the reasoning loop
-        if actor.model.pending_tools.is_empty() && actor.model.state == AgentState::Executing {
-            actor.model.state = AgentState::Thinking;
-
-            // Build conversation messages including system prompt and tools
-            let mut messages = Vec::new();
-            if !actor.model.system_prompt.is_empty() {
-                messages.push(Message::system(&actor.model.system_prompt));
-            }
-            messages.extend(actor.model.conversation.clone());
-
-            // Create LLM request to continue reasoning
-            if let Some(corr_id_str) = corr_id_str {
-                if let Ok(correlation_id) = corr_id_str.parse::<CorrelationId>() {
-                    let llm_request = LLMRequest {
-                        correlation_id: correlation_id.clone(),
-                        agent_id: actor.model.id.clone().unwrap_or_default(),
-                        messages,
-                        tools: if actor.model.tool_definitions.is_empty() {
-                            None
-                        } else {
-                            Some(actor.model.tool_definitions.clone())
-                        },
-                        sampling: None,
-                        tool_choice: None,
-                    };
-
-                    // Re-add to pending
-                    actor.model.pending_llm.insert(
-                        corr_id_str,
-                        PendingLLMRequest {
-                            correlation_id: Some(correlation_id),
-                            original_prompt: String::new(),
-                        },
-                    );
-
-                    let broker = actor.broker().clone();
-                    return Reply::pending(async move {
-                        broker.broadcast(llm_request).await;
-                    });
-                }
-            }
-        }
-
-        Reply::ready()
-    });
 }
 
 #[cfg(test)]
@@ -798,55 +447,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn add_message_respects_max_length() {
-        let mut agent = Agent {
-            max_conversation_length: 5,
-            ..Agent::default()
-        };
-
-        for i in 0..10 {
-            agent.add_message(Message::user(format!("Message {}", i)));
+    fn only_the_most_recent_messages_are_kept() {
+        let mut conversation = Vec::new();
+        for number in 0..4 {
+            conversation.push(Message::user(number.to_string()));
+            keep_recent(&mut conversation, 2);
         }
 
-        assert_eq!(agent.conversation.len(), 5);
+        let kept: Vec<_> = conversation.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(kept, ["2", "3"]);
     }
 
     #[test]
-    fn add_message_preserves_system_message() {
-        let mut agent = Agent {
-            max_conversation_length: 3,
-            ..Agent::default()
-        };
-
-        // Add system message first
-        agent.add_message(Message::system("You are helpful"));
-
-        // Add more messages than max
-        for i in 0..5 {
-            agent.add_message(Message::user(format!("Message {}", i)));
-        }
-
-        // System message should still be at index 0
-        assert_eq!(agent.conversation.len(), 3);
-        assert_eq!(
-            agent.conversation[0].role,
-            crate::messages::MessageRole::System
-        );
-    }
-
-    #[test]
-    fn clear_conversation_empties_history() {
-        let mut agent = Agent {
-            max_conversation_length: 10,
-            ..Agent::default()
-        };
-        agent.add_message(Message::user("Hello"));
-        agent.add_message(Message::assistant("Hi"));
-
-        assert_eq!(agent.conversation_length(), 2);
-
-        agent.clear_conversation();
-
-        assert_eq!(agent.conversation_length(), 0);
+    fn a_short_conversation_is_kept_whole() {
+        let mut conversation = vec![Message::user("only")];
+        keep_recent(&mut conversation, 2);
+        assert_eq!(conversation.len(), 1);
     }
 }

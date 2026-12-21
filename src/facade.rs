@@ -1235,6 +1235,40 @@ impl ActonAI {
         builder
     }
 
+    /// Like [`continue_with`](Self::continue_with), offering only the tools
+    /// named in `tools`, whether or not they are registered automatically.
+    pub(crate) fn continue_with_only(
+        &self,
+        messages: impl IntoIterator<Item = Message>,
+        tools: &[String],
+    ) -> PromptBuilder {
+        let mut builder = self.continue_with(messages);
+        if !self.inner.auto_builtins {
+            builder = builder.use_builtins();
+        }
+        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+        builder.only_tools(&tools)
+    }
+
+    /// Every tool name [`continue_with_only`](Self::continue_with_only) knows.
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        let mut names = self.injected_tool_names();
+        if !self.inner.auto_builtins {
+            names.extend(self.builtin_names());
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn builtin_names(&self) -> Vec<String> {
+        self.inner
+            .builtins
+            .iter()
+            .flat_map(BuiltinTools::configs)
+            .map(|(_, config)| config.definition.name.clone())
+            .collect()
+    }
+
     /// Registers every discovered MCP tool on `builder`. No-op when no MCP
     /// server is configured.
     ///
@@ -1318,13 +1352,7 @@ impl ActonAI {
     pub(crate) fn injected_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         if self.inner.auto_builtins {
-            if let Some(builtins) = &self.inner.builtins {
-                names.extend(
-                    builtins
-                        .configs()
-                        .map(|(_, config)| config.definition.name.clone()),
-                );
-            }
+            names.extend(self.builtin_names());
         }
         if self.inner.skills.is_some() {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};

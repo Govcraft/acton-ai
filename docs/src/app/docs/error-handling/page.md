@@ -235,7 +235,7 @@ let error = ToolError::with_correlation(
 
 ## AgentError
 
-Errors from individual agent operations.
+Errors from individual agent operations. An agent reports them in `AgentAnswer::result`.
 
 ### Error kinds
 
@@ -262,6 +262,13 @@ match error.kind {
     AgentErrorKind::InvalidConfig { field, reason } => {
         // Agent configuration error
     }
+    AgentErrorKind::TurnFailed { source } => {
+        // The turn answering a prompt failed; `source` is the ActonAIError
+    }
+    AgentErrorKind::Cancelled => {
+        // Someone sent CancelPrompt for this prompt
+    }
+    _ => {}
 }
 ```
 

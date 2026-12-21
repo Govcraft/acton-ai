@@ -2,7 +2,9 @@
 //!
 //! All messages implement Send + Sync + Debug + Clone + 'static as required by acton-reactive.
 
+use crate::error::AgentError;
 use crate::llm::SamplingParams;
+use crate::stream::CollectedResponse;
 use crate::types::{AgentId, CorrelationId, TaskId, TurnId};
 pub use acton_llm::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -34,7 +36,10 @@ pub struct AgentStatusResponse {
     pub conversation_length: usize,
 }
 
-/// User prompt sent to an agent.
+/// User prompt sent to an agent, which replies with an [`AgentAnswer`].
+///
+/// Asking waits 30 seconds by default, which a turn can easily exceed. Use
+/// `ask_with_timeout` to wait longer.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
 pub struct UserPrompt {
@@ -55,10 +60,39 @@ impl UserPrompt {
     }
 }
 
+impl Request for UserPrompt {
+    type Response = AgentAnswer;
+}
+
+/// An agent's reply to a [`UserPrompt`].
+#[acton_message]
+pub struct AgentAnswer {
+    /// The prompt's [`correlation_id`](UserPrompt::correlation_id).
+    pub correlation_id: CorrelationId,
+    /// The answer, or why there is none.
+    pub result: Result<CollectedResponse, AgentError>,
+}
+
+/// Asks an agent to stop working on a prompt.
+///
+/// The prompt's asker receives an [`AgentAnswer`] whose error is
+/// [`AgentErrorKind::Cancelled`](crate::error::AgentErrorKind::Cancelled).
+/// Cancelling a prompt the agent is not working on does nothing.
+#[acton_message]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelPrompt {
+    /// The [`UserPrompt::correlation_id`] to stop.
+    pub correlation_id: CorrelationId,
+}
+
 /// Request the current status of an agent (read-only).
 #[acton_message]
 #[derive(Serialize, Deserialize)]
 pub struct GetStatus;
+
+impl Request for GetStatus {
+    type Response = AgentStatusResponse;
+}
 
 /// Internal message to update agent state.
 #[acton_message]

@@ -6,36 +6,6 @@
 use acton_ai::prelude::*;
 use std::time::Duration;
 
-/// Test creating an agent directly and sending a user prompt.
-#[tokio::test]
-async fn test_agent_receives_user_prompt() {
-    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-
-    // Create an agent directly
-    let agent_builder = Agent::create(&mut runtime);
-    let agent_handle = agent_builder.start().await;
-
-    // Initialize the agent with config
-    let agent_id = AgentId::new();
-    let agent_config = AgentConfig::new("You are a test assistant.").with_id(agent_id.clone());
-
-    agent_handle
-        .send(InitAgent {
-            config: agent_config,
-        })
-        .await;
-
-    // Send a user prompt
-    let prompt = UserPrompt::new("Hello, agent!");
-    agent_handle.send(prompt).await;
-
-    // Give some time for message processing
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Graceful shutdown
-    runtime.shutdown_all().await.expect("Shutdown failed");
-}
-
 /// Test that agent IDs are unique.
 #[test]
 fn test_agent_ids_are_unique() {

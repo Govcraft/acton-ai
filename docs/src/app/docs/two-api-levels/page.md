@@ -82,9 +82,8 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 
 | Type | Role |
 |---|---|
-| `Agent` | Individual AI agent actor. Owns conversation history, state machine, tool handles. |
+| `Agent` | Individual AI agent actor. Owns its conversation history, state and tools. Runs on an `ActonAI` runtime. |
 | `LLMProvider` | LLM API client actor. Handles rate limiting, retries, streaming. |
-| `ToolActor` | Per-agent tool actor, supervised by its owning agent. |
 | `MemoryStore` | Persistent conversation storage and semantic memory retrieval actor. |
 | `LLMRequest` / `LLMStreamToken` / etc. | The raw messages that flow between actors. |
 
@@ -167,8 +166,8 @@ With the low-level API, you are responsible for creating actors, subscribing to 
 | One-shot prompt with tools | High-level (`PromptBuilder` + `collect()`) |
 | Multiple providers, simple routing | High-level (`.provider("name")`) |
 | Custom stateful stream processing | Low-level (`StreamHandler` trait or custom actor) |
-| Multi-agent collaboration | Low-level (multiple `Agent` actors) |
-| Custom tool execution dispatch | Low-level (`ToolActor` + `Agent`) |
+| Multi-agent collaboration | `ActonAI` + multiple `Agent` actors |
+| Tools backed by your own actors | High-level (`.with_tool()` with a closure that asks the actor) |
 | Persistent memory and embeddings | Low-level (`MemoryStore`) |
 | Integration with existing actor system | Low-level (share `ActorRuntime`) |
 

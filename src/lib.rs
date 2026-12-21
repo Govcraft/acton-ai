@@ -5,7 +5,7 @@
 //!
 //! ## Architecture
 //!
-//! - **Agent**: Individual AI agents with reasoning loops
+//! - **Agent**: Individual AI agents with their own conversation and tools
 //! - **LLM Provider**: Manages streaming LLM API calls with rate limiting
 //! - **Tool Registry**: Registers and executes tools via supervised child actors
 //! - **MCP Client**: Consumes tools from external Model Context Protocol servers,
@@ -54,10 +54,11 @@
 //!
 //!     let provider = LLMProvider::spawn(&mut app, "default", ProviderConfig::ollama("qwen2.5:7b")).await;
 //!
-//!     let mut agent = Agent::create(&mut app);
-//!     let agent_handle = agent.start().await;
-//!     agent_handle.send(InitAgent::default()).await;
+//!     // Start your own actors on `app` here. The answer reaches those that
+//!     // subscribed to `LLMStreamToken` and `LLMStreamEnd`.
+//!     provider.send(LLMRequest::simple("What is the capital of France?")).await;
 //!
+//!     tokio::signal::ctrl_c().await?;
 //!     app.shutdown_all().await?;
 //!     Ok(())
 //! }
@@ -173,9 +174,9 @@ pub mod prelude {
     // Low-level API (for advanced use cases)
     pub use crate::agent::{
         Agent, AgentConfig, AgentState, DelegatedTask, DelegatedTaskState, DelegationTracker,
-        IncomingTaskInfo, InitAgent,
+        IncomingTaskInfo,
     };
-    pub use crate::error::AgentError;
+    pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
         AnthropicClient, CheckHealth, CircuitBreakerConfig, ExtraBody, FailoverEvent,
         InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind,

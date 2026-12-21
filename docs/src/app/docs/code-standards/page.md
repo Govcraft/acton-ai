@@ -30,7 +30,7 @@ Conventions, patterns, and processes for contributing to acton-ai.
 
 - Actor modules follow a consistent structure: `mod.rs` (public exports), `actor.rs` (actor implementation), `config.rs` (configuration types).
 - Error types are named `{Module}Error` with a `{Module}ErrorKind` enum (e.g., `LLMError` / `LLMErrorKind`).
-- Name messages after an action or event, such as `LLMRequest`, `LLMStreamToken` or `InitAgent`.
+- Name messages after an action or event, such as `LLMRequest`, `LLMStreamToken` or `AgentAnswer`.
 - ID types use the `{Entity}Id` pattern: `AgentId`, `CorrelationId`, `TaskId`.
 
 ### Function parameter limits
