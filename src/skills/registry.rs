@@ -303,6 +303,30 @@ This is the skill content.
         assert!(skill.enabled_by_default);
     }
 
+    /// Agent runtimes add their own top-level fields, and most published
+    /// skills use one. They are outside the specification, not a reason to
+    /// drop the skill.
+    #[tokio::test]
+    async fn fields_defined_by_other_runtimes_do_not_prevent_loading() {
+        let dir = TempDir::new().unwrap();
+        let content = r#"---
+name: portable
+description: Written for another agent runtime
+version: 1.0.0
+model: opus
+context: fork
+user-invocable: true
+---
+Portable instructions.
+"#;
+        create_test_skill(dir.path(), "portable", content).await;
+
+        let registry = SkillRegistry::from_paths(&[dir.path()]).await.unwrap();
+
+        let skill = registry.get("portable").unwrap();
+        assert_eq!(skill.description(), "Written for another agent runtime");
+    }
+
     #[tokio::test]
     async fn load_skills_from_directory() {
         let dir = TempDir::new().unwrap();
