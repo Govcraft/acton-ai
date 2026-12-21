@@ -99,17 +99,17 @@ let response = runtime
 When you have a pre-built `ToolDefinition`, use `.with_tool()`:
 
 ```rust
-let calculator = ToolDefinition {
-    name: "calculator".to_string(),
-    description: "Evaluates mathematical expressions".to_string(),
-    input_schema: json!({
+let calculator = ToolDefinition::new(
+    "calculator",
+    "Evaluates mathematical expressions",
+    json!({
         "type": "object",
         "properties": {
             "expression": { "type": "string" }
         },
         "required": ["expression"]
     }),
-};
+);
 
 let response = runtime
     .prompt("What is 2 + 2?")
@@ -173,6 +173,58 @@ let response = runtime
 {% callout type="note" title="Tool calls in CollectedResponse" %}
 After `collect()` completes, `response.tool_calls` contains a `Vec<ExecutedToolCall>` with every tool call that was executed during the conversation, including the arguments passed and the results returned (or errors).
 {% /callout %}
+
+## Running tools in parallel
+
+A model can ask for several tools in one answer. They run one after another, in the order the model asked, unless you say that a tool's calls may overlap:
+
+```rust
+/// Looks up the current price of a stock.
+#[tool(parallel)]
+async fn stock_price(symbol: String) -> Result<f64, ToolError> {
+    // ...
+}
+
+// The same for a tool you describe by hand
+let search = ToolDefinition::new("search", "Searches the catalogue.", schema).parallel();
+```
+
+Mark a tool that only reads, or whose calls cannot get in each other's way. If you implement `Tool` yourself, return `true` from `parallel()`.
+
+Neighbouring calls to parallel tools overlap, up to eight at a time. Any other call waits for them to finish and then runs alone. For example, when the model asks for two reads, a write and another read, the two reads overlap, the write follows, and the last read sees what was written.
+
+- **Results** reach the model, and `response.tool_calls`, in the order the model asked. Events and `on_result` callbacks arrive as each call finishes.
+- **Approval** is asked for one call at a time. A call waits for the decision on the one before it, so per-turn caps hold.
+- **A strict audit trail** turns this off. It promises that each entry is stored before the next tool runs.
+
+Of the built-in tools, `read_file`, `list_directory`, `glob`, `grep`, `calculate` and `get_context_remaining` run in parallel. MCP tools run alone.
+
+## Limiting how long a tool runs
+
+A tool may run for as long as it needs unless you set a limit. Set one for the whole runtime with `tool_timeout()` on the builder, or with `tool_timeout_secs` under `[defaults]` in your config file.
+
+```rust
+use std::time::Duration;
+
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .ollama("qwen2.5:7b")
+    .tool_timeout(Duration::from_secs(300))
+    .launch()
+    .await?;
+
+// This prompt allows less. Duration::ZERO would lift the limit instead.
+let response = runtime
+    .prompt("Quick lookup")
+    .tool("search", ...)
+    .tool_timeout(Duration::from_secs(10))
+    .collect()
+    .await?;
+```
+
+A tool that runs out of time is stopped, and the model is told so it can try something else. Whatever the tool did before then stands. Time spent waiting for an `on_tool_approval` hook does not count.
+
+A tool that blocks its thread cannot be stopped. The turn moves on without it, and the tool keeps running until it returns.
 
 ## Built-in tools
 

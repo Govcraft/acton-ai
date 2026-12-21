@@ -131,7 +131,7 @@ async fn load_record(store: &ActorHandle, id: &CheckpointId) -> Option<Checkpoin
 
 #[tokio::test]
 async fn a_created_session_resolves_with_its_metadata_and_lists() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let conversation = create(&store, "thread_one", Some(r#"{"turns":0}"#)).await;
@@ -163,7 +163,7 @@ async fn a_created_session_resolves_with_its_metadata_and_lists() {
 
 #[tokio::test]
 async fn a_session_name_is_taken_once() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
     create(&store, "taken", None).await;
 
@@ -189,7 +189,7 @@ async fn a_session_name_is_taken_once() {
 
 #[tokio::test]
 async fn metadata_is_replaced_cleared_and_refused_for_an_unknown_session() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
     create(&store, "meta", Some("v1")).await;
 
@@ -240,7 +240,7 @@ async fn metadata_is_replaced_cleared_and_refused_for_an_unknown_session() {
 
 #[tokio::test]
 async fn touching_and_deleting_a_session_through_the_store() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
     let conversation = create(&store, "gone", None).await;
 
@@ -457,6 +457,7 @@ async fn continue_with_attaches_no_sink_of_its_own() {
 fn blocking_tool() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "block".to_string(),
         description: "Never returns.".to_string(),
         input_schema: json!({"type": "object", "properties": {}}),
@@ -497,7 +498,7 @@ async fn dropping_a_turn_mid_tool_call_releases_its_checkpoint_claim() {
         () = entered.notified() => {}
     }
 
-    // The claim is released from `Drop`, which can only spawn the release;
+    // The turn releases the claim once it notices the drop;
     // wait for it to land rather than asserting on a race.
     let deadline = tokio::time::Instant::now() + REPLY_DEADLINE;
     loop {

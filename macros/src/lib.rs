@@ -109,6 +109,22 @@ use proc_macro::TokenStream;
 /// Write `Option<u8>` in the signature when you mean optional. `std::option::Option<u8>`
 /// and `core::option::Option<u8>` are recognized too.
 ///
+/// # Letting calls overlap
+///
+/// A model can ask for several tools at once. They run one after another
+/// unless you say that a tool's calls may overlap:
+///
+/// ```rust,ignore
+/// use acton_ai::prelude::*;
+///
+/// /// Looks up the current price of a stock.
+/// #[tool(parallel)]
+/// async fn stock_price(symbol: String) -> Result<f64, ToolError> { /* ... */ }
+/// ```
+///
+/// Do so for a tool that only reads, or whose calls cannot get in each other's
+/// way.
+///
 /// # Errors the model sees
 ///
 /// Arguments arrive from a language model, so they are wrong sometimes. Each
@@ -123,8 +139,8 @@ use proc_macro::TokenStream;
 /// Rejects, with a compile error pointing at the offending code: a missing
 /// doc comment, a non-`async` function, a `self` receiver, generic
 /// parameters, a return type that is not spelled `Result<_, ToolError>`,
-/// a destructuring parameter pattern, and any argument passed to the
-/// attribute itself.
+/// a destructuring parameter pattern, and any argument to the attribute other
+/// than `parallel`.
 #[proc_macro_attribute]
 pub fn tool(args: TokenStream, input: TokenStream) -> TokenStream {
     tool::expand(args.into(), input.into()).into()

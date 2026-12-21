@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use acton_ai::actor_host::ActorHost;
 use acton_ai::mcp::connector::{client_info, detached, ConnectFuture, McpConnector};
 use acton_ai::mcp::launch::{launch_mcp_servers, McpServerSpec};
 use acton_ai::mcp::McpError;
@@ -278,7 +279,7 @@ async fn call(
 
 #[tokio::test]
 async fn discovery_exposes_every_tool_under_a_prefixed_name() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
 
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
@@ -303,7 +304,7 @@ async fn discovery_exposes_every_tool_under_a_prefixed_name() -> anyhow::Result<
 
 #[tokio::test]
 async fn the_allowlist_filters_discovered_tools() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
 
     // "teleport" is not offered by the server: an unknown allowlist entry must
@@ -321,7 +322,7 @@ async fn the_allowlist_filters_discovered_tools() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn several_servers_connect_and_namespace_separately() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let one = DuplexConnector::new("alpha");
     let two = DuplexConnector::new("beta");
 
@@ -343,7 +344,7 @@ async fn several_servers_connect_and_namespace_separately() -> anyhow::Result<()
 
 #[tokio::test]
 async fn the_executor_round_trips_arguments_and_text_results() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
 
@@ -356,7 +357,7 @@ async fn the_executor_round_trips_arguments_and_text_results() -> anyhow::Result
 
 #[tokio::test]
 async fn structured_content_reaches_the_caller_verbatim() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
 
@@ -369,7 +370,7 @@ async fn structured_content_reaches_the_caller_verbatim() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn a_tool_level_error_surfaces_as_a_tool_error() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
 
@@ -386,7 +387,7 @@ async fn a_tool_level_error_surfaces_as_a_tool_error() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn non_object_arguments_are_rejected_before_the_call() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
 
@@ -406,7 +407,7 @@ async fn non_object_arguments_are_rejected_before_the_call() -> anyhow::Result<(
 
 #[tokio::test]
 async fn a_server_that_cannot_connect_fails_the_launch_by_name() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let broken = McpServerSpec::with_connector("broken", Arc::new(BrokenConnector));
 
     let err = launch_mcp_servers(&mut runtime, &[broken])
@@ -436,7 +437,7 @@ async fn a_server_that_cannot_connect_fails_the_launch_by_name() -> anyhow::Resu
 #[tokio::test]
 async fn a_severed_connection_is_restarted_and_the_same_executor_keeps_working(
 ) -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
 
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
@@ -503,7 +504,7 @@ async fn a_severed_connection_is_restarted_and_the_same_executor_keeps_working(
 /// forever, attempt 3 never happens, and `wait_generation` times out.
 #[tokio::test]
 async fn a_failed_reconnect_keeps_retrying_until_the_server_returns() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     // Attempt 1 (launch) succeeds, attempt 2 (first reconnect) fails,
     // attempt 3 succeeds.
     let connector = DuplexConnector::failing_on("testfs", vec![2]);
@@ -546,7 +547,7 @@ async fn a_failed_reconnect_keeps_retrying_until_the_server_returns() -> anyhow:
 
 #[tokio::test]
 async fn shutdown_stops_the_server_actors() -> anyhow::Result<()> {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let connector = DuplexConnector::new("testfs");
     let tools = launch_mcp_servers(&mut runtime, &[spec(&connector)]).await?;
 

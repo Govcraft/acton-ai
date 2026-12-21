@@ -72,6 +72,7 @@
 //! ```
 
 use crate::accounting::{Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot};
+use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
@@ -86,6 +87,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The default provider name used when registering single providers.
 pub const DEFAULT_PROVIDER_NAME: &str = "default";
@@ -128,10 +130,14 @@ pub const DEFAULT_PROVIDER_NAME: &str = "default";
 /// ```
 /// Internal state shared via `Arc`.
 pub(crate) struct ActonAIInner {
+    /// The threads the actors run on, for as long as this runtime lives.
+    _host: Option<ActorHost>,
     /// The underlying actor runtime
     pub(crate) runtime: ActorRuntime,
     /// Routes each stream to its waiting prompt by correlation ID.
     pub(crate) stream_collector: ActorHandle,
+    /// Supervises the running turns.
+    pub(crate) turns: ActorHandle,
     /// Named LLM provider handles
     pub(crate) providers: HashMap<String, ActorHandle>,
     /// The name of the default provider
@@ -174,6 +180,8 @@ pub(crate) struct ActonAIInner {
     /// Resolved at launch from the cascade:
     /// `DEFAULT_MAX_TOOL_ROUNDS → [defaults] TOML → builder override`.
     pub(crate) default_max_tool_rounds: usize,
+    /// How long one tool call may run, seeded into every new `PromptBuilder`.
+    pub(crate) default_tool_timeout: Option<Duration>,
     /// Default context window applied to every [`Conversation`](crate::conversation::Conversation).
     ///
     /// Resolved at launch from the cascade:
@@ -520,6 +528,13 @@ impl ActonAI {
     #[must_use]
     pub fn default_max_tool_rounds(&self) -> usize {
         self.inner.default_max_tool_rounds
+    }
+
+    /// Returns how long one tool call may run unless its prompt says
+    /// otherwise. `None` means there is no limit.
+    #[must_use]
+    pub fn default_tool_timeout(&self) -> Option<Duration> {
+        self.inner.default_tool_timeout
     }
 
     /// Returns an iterator over the names of all registered providers.
@@ -1220,6 +1235,40 @@ impl ActonAI {
         builder
     }
 
+    /// Like [`continue_with`](Self::continue_with), offering only the tools
+    /// named in `tools`, whether or not they are registered automatically.
+    pub(crate) fn continue_with_only(
+        &self,
+        messages: impl IntoIterator<Item = Message>,
+        tools: &[String],
+    ) -> PromptBuilder {
+        let mut builder = self.continue_with(messages);
+        if !self.inner.auto_builtins {
+            builder = builder.use_builtins();
+        }
+        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+        builder.only_tools(&tools)
+    }
+
+    /// Every tool name [`continue_with_only`](Self::continue_with_only) knows.
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        let mut names = self.injected_tool_names();
+        if !self.inner.auto_builtins {
+            names.extend(self.builtin_names());
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn builtin_names(&self) -> Vec<String> {
+        self.inner
+            .builtins
+            .iter()
+            .flat_map(BuiltinTools::configs)
+            .map(|(_, config)| config.definition.name.clone())
+            .collect()
+    }
+
     /// Registers every discovered MCP tool on `builder`. No-op when no MCP
     /// server is configured.
     ///
@@ -1303,13 +1352,7 @@ impl ActonAI {
     pub(crate) fn injected_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         if self.inner.auto_builtins {
-            if let Some(builtins) = &self.inner.builtins {
-                names.extend(
-                    builtins
-                        .configs()
-                        .map(|(_, config)| config.definition.name.clone()),
-                );
-            }
+            names.extend(self.builtin_names());
         }
         if self.inner.skills.is_some() {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
@@ -1549,6 +1592,8 @@ pub struct ActonAIBuilder {
     /// in the TOML, else fall back to
     /// [`DEFAULT_MAX_TOOL_ROUNDS`](crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)".
     default_max_tool_rounds: Option<usize>,
+    /// How long one tool call may run. Builder beats TOML.
+    default_tool_timeout: Option<Duration>,
     /// Context-window settings loaded from `[context]` in the TOML via
     /// [`apply_config`](Self::apply_config).
     context_config: Option<crate::config::ContextFileConfig>,
@@ -1752,6 +1797,22 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.default_max_tool_rounds = Some(max);
+        self
+    }
+
+    /// Limits how long each tool call may run. **No limit by default.**
+    ///
+    /// A tool that runs out of time is stopped, and the model is told so it
+    /// can try something else. Its effects up to that point stand. Waiting for
+    /// an approval hook does not count toward the limit.
+    ///
+    /// Takes precedence over `tool_timeout_secs` under `[defaults]` in a
+    /// config file.
+    /// [`PromptBuilder::tool_timeout`](crate::prompt::PromptBuilder::tool_timeout)
+    /// overrides it for one prompt.
+    #[must_use]
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.default_tool_timeout = Some(limit);
         self
     }
 
@@ -2124,7 +2185,7 @@ impl ActonAIBuilder {
     ///
     /// This is the human-in-the-loop seam: the hook may approve, approve a
     /// rewritten set of arguments, or refuse with a reason. It is awaited on
-    /// the prompt loop's own task, so a hook that waits for a person holds the
+    /// the tool call's own task, so a hook that waits for a person holds the
     /// turn open — which is the point.
     ///
     /// A hook cannot be written in TOML, so this applies to whichever policy
@@ -2426,6 +2487,9 @@ impl ActonAIBuilder {
             }
             if self.usage_tracking.is_none() {
                 self.usage_tracking = defaults.usage_tracking;
+            }
+            if self.default_tool_timeout.is_none() {
+                self.default_tool_timeout = defaults.tool_timeout_secs.map(Duration::from_secs);
             }
         }
 
@@ -3024,7 +3088,7 @@ impl ActonAIBuilder {
         // A later failure (for example a tool name collision) must also
         // unsubscribe already running webhooks and stop stdio children.
         if result.is_err() {
-            if let Some(mut runtime) = starting {
+            if let Some((_host, mut runtime)) = starting {
                 let _ = runtime.shutdown_all().await;
             }
         }
@@ -3033,7 +3097,7 @@ impl ActonAIBuilder {
 
     async fn launch_inner(
         mut self,
-        starting: &mut Option<ActorRuntime>,
+        starting: &mut Option<(ActorHost, ActorRuntime)>,
     ) -> Result<ActonAI, ActonAIError> {
         // Validate we have at least one provider
         if self.providers.is_empty() {
@@ -3114,8 +3178,8 @@ impl ActonAIBuilder {
             .unwrap_or_else(|| "acton-ai".to_string());
 
         // Launch the actor runtime
-        let mut runtime = ActonApp::launch_async().await;
-        *starting = Some(runtime.clone());
+        let (host, mut runtime) = ActorHost::launch().await?;
+        *starting = Some((host, runtime.clone()));
 
         // Install journald logging if no other subscriber has claimed the
         // global slot yet. Non-Linux hosts and environments without a
@@ -3365,10 +3429,14 @@ impl ActonAIBuilder {
 
         // Subscribe once before any caller or resumed turn can dispatch.
         let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
+        let turns = crate::prompt::start_turns(&mut runtime).await;
+        let host = starting.take().map(|(host, _)| host);
         let ai = ActonAI {
             inner: Arc::new(ActonAIInner {
+                _host: host,
                 runtime,
                 stream_collector,
+                turns,
                 providers,
                 default_provider: default_provider_name,
                 provider_models,
@@ -3379,6 +3447,7 @@ impl ActonAIBuilder {
                 sandbox_factory,
                 sandbox_config,
                 default_max_tool_rounds,
+                default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 compaction,
                 accountant,
@@ -4660,6 +4729,38 @@ mod tests {
             .expect("launch");
 
         assert_eq!(runtime.default_max_tool_rounds(), 33);
+    }
+
+    #[tokio::test]
+    async fn the_tool_timeout_comes_from_the_builder_then_the_file() {
+        let launch = |builder: ActonAIBuilder, seconds: u64| {
+            let config = crate::config::ActonAIConfig {
+                defaults: Some(
+                    crate::config::ActonAIDefaults::new().with_tool_timeout_secs(seconds),
+                ),
+                ..crate::config::ActonAIConfig::new()
+                    .with_provider("ollama", crate::config::NamedProviderConfig::ollama("test"))
+                    .with_default_provider("ollama")
+            };
+            builder.apply_config(config).expect("apply_config").launch()
+        };
+
+        let from_file = launch(ActonAI::builder(), 45).await.expect("launch");
+        assert_eq!(
+            from_file.default_tool_timeout(),
+            Some(Duration::from_secs(45))
+        );
+
+        let builder = ActonAI::builder().tool_timeout(Duration::from_secs(7));
+        let from_builder = launch(builder, 45).await.expect("launch");
+        assert_eq!(
+            from_builder.default_tool_timeout(),
+            Some(Duration::from_secs(7))
+        );
+
+        // Zero is how a file says "no limit".
+        let unlimited = launch(ActonAI::builder(), 0).await.expect("launch");
+        assert_eq!(unlimited.default_tool_timeout(), None);
     }
 
     #[tokio::test]

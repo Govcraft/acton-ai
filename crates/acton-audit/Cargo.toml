@@ -10,7 +10,7 @@ readme = "README.md"
 
 [dependencies]
 blake3 = "1.8.9"
-mti = "1.1.2"
+mti = "2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 

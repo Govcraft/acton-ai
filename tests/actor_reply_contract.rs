@@ -53,7 +53,7 @@ async fn spawn_ready_store(runtime: &mut ActorRuntime) -> ActorHandle {
 
 #[tokio::test]
 async fn uninitialized_store_reports_instead_of_going_silent() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_uninitialized_store(&mut runtime).await;
 
     let loaded = store
@@ -80,7 +80,7 @@ async fn uninitialized_store_reports_instead_of_going_silent() {
 
 #[tokio::test]
 async fn uninitialized_store_answers_writes_too() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_uninitialized_store(&mut runtime).await;
 
     let created = store
@@ -103,7 +103,7 @@ async fn uninitialized_store_answers_writes_too() {
 
 #[tokio::test]
 async fn uninitialized_store_answers_context_window_requests() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_uninitialized_store(&mut runtime).await;
 
     let response = store
@@ -131,7 +131,7 @@ async fn uninitialized_store_answers_context_window_requests() {
 
 #[tokio::test]
 async fn conversation_round_trips_through_the_store() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
     let agent_id = AgentId::new();
 
@@ -192,7 +192,7 @@ async fn conversation_round_trips_through_the_store() {
 
 #[tokio::test]
 async fn absent_records_are_reported_as_empty_not_as_failures() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let latest = store
@@ -214,7 +214,7 @@ async fn absent_records_are_reported_as_empty_not_as_failures() {
 
 #[tokio::test]
 async fn concurrent_reads_all_get_answers() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
     let agent_id = AgentId::new();
 

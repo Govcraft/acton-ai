@@ -124,7 +124,7 @@ async fn list(store: &ActorHandle, status: Option<CheckpointStatus>) -> Vec<Chec
 
 #[tokio::test]
 async fn a_saved_checkpoint_loads_back_identical() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -138,7 +138,7 @@ async fn a_saved_checkpoint_loads_back_identical() {
 
 #[tokio::test]
 async fn a_completed_checkpoint_keeps_its_answer_through_the_database() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -169,7 +169,7 @@ async fn a_completed_checkpoint_keeps_its_answer_through_the_database() {
 
 #[tokio::test]
 async fn saving_the_same_id_twice_updates_rather_than_duplicates() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -191,7 +191,7 @@ async fn saving_the_same_id_twice_updates_rather_than_duplicates() {
 
 #[tokio::test]
 async fn loading_an_unknown_checkpoint_returns_none() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     assert_eq!(load(&store, &CheckpointId::new()).await, None);
@@ -201,7 +201,7 @@ async fn loading_an_unknown_checkpoint_returns_none() {
 
 #[tokio::test]
 async fn deleting_a_checkpoint_makes_it_load_as_none() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -226,7 +226,7 @@ async fn deleting_a_checkpoint_makes_it_load_as_none() {
 
 #[tokio::test]
 async fn deleting_a_checkpoint_that_is_not_there_succeeds() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let deleted: acton_ai::memory::OperationCompleted = store
@@ -246,7 +246,7 @@ async fn deleting_a_checkpoint_that_is_not_there_succeeds() {
 
 #[tokio::test]
 async fn list_filters_by_status() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -281,7 +281,7 @@ async fn list_filters_by_status() {
 
 #[tokio::test]
 async fn a_persisted_checkpoint_plans_a_resume_from_where_it_stopped() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -315,7 +315,7 @@ async fn a_persisted_checkpoint_plans_a_resume_from_where_it_stopped() {
 
 #[tokio::test]
 async fn a_persisted_checkpoint_refuses_a_resume_of_a_different_prompt() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -334,7 +334,7 @@ async fn a_persisted_checkpoint_refuses_a_resume_of_a_different_prompt() {
 
 #[tokio::test]
 async fn a_checkpoint_request_before_initialization_reports_instead_of_hanging() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = MemoryStore::spawn(&mut runtime).await;
 
     let loaded: CheckpointLoaded = store
@@ -354,7 +354,7 @@ async fn a_checkpoint_request_before_initialization_reports_instead_of_hanging()
 
 #[tokio::test]
 async fn a_pending_round_survives_the_database_round_trip() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();
@@ -408,7 +408,7 @@ async fn a_pending_round_survives_the_database_round_trip() {
 
 #[tokio::test]
 async fn a_boundary_record_loads_back_with_no_pending_round() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let store = spawn_ready_store(&mut runtime).await;
 
     let tools = tool_names();

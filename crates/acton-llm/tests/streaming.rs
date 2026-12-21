@@ -6,6 +6,23 @@ use futures::TryStreamExt;
 use serde_json::json;
 use tokio::net::TcpListener;
 
+/// What the client makes of `body` when an OpenAI-compatible server streams it.
+async fn events_from(body: String) -> Result<Vec<LLMStreamEvent>, LLMError> {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(|| async move { body }));
+    let server = tokio::spawn(async move { axum::serve(socket, router).await });
+
+    let client = build_client(&ProviderConfig::ollama("local").with_base_url(url))?;
+    let events = client
+        .send_streaming_request(&[Message::user("echo")], None, None, None)
+        .await?
+        .try_collect()
+        .await;
+    server.abort();
+    events
+}
+
 #[tokio::test]
 async fn repeated_stop_at_eof_keeps_a_split_tool_call_and_its_usage() -> Result<(), LLMError> {
     // Ollama can finish a tool call with "stop". The final usage line has
@@ -22,18 +39,7 @@ async fn repeated_stop_at_eof_keeps_a_split_tool_call_and_its_usage() -> Result<
     ]
     .map(|chunk| format!("data: {chunk}"))
     .join("\n\n");
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", socket.local_addr().unwrap());
-    let router = Router::new().route("/v1/chat/completions", post(|| async move { body }));
-    let server = tokio::spawn(async move { axum::serve(socket, router).await });
-
-    let client = build_client(&ProviderConfig::ollama("local").with_base_url(url))?;
-    let events: Vec<_> = client
-        .send_streaming_request(&[Message::user("echo")], None, None, None)
-        .await?
-        .try_collect()
-        .await?;
-    server.abort();
+    let events = events_from(body).await?;
 
     let [LLMStreamEvent::Start { id }, LLMStreamEvent::ToolCall { tool_call }, LLMStreamEvent::End { stop_reason, usage }] =
         events.as_slice()
@@ -45,5 +51,30 @@ async fn repeated_stop_at_eof_keeps_a_split_tool_call_and_its_usage() -> Result<
     assert_eq!(tool_call.arguments, json!({"value": 42}));
     assert_eq!(*stop_reason, StopReason::ToolUse);
     assert_eq!(usage.total_tokens(), 11);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_calls_arrive_in_the_order_the_model_made_them() -> Result<(), LLMError> {
+    let calls: Vec<_> = (0..12)
+        .map(|index| {
+            json!({"index": index, "id": format!("call-{index}"),
+                   "function": {"name": "echo", "arguments": "{}"}})
+        })
+        .collect();
+    let chunk = json!({"id":"completion","choices":[{"index":0,
+        "delta":{"tool_calls": calls},"finish_reason":"tool_calls"}]});
+
+    let events = events_from(format!("data: {chunk}\n\ndata: [DONE]\n\n")).await?;
+
+    let ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LLMStreamEvent::ToolCall { tool_call } => Some(tool_call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = (0..12).map(|index| format!("call-{index}")).collect();
+    assert_eq!(ids, expected);
     Ok(())
 }

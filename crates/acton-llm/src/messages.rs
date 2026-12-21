@@ -267,9 +267,62 @@ pub struct ToolDefinition {
     /// execution the checkpoint exists to prevent.
     #[serde(default)]
     pub idempotent: bool,
+    /// Whether calls to this tool may overlap with calls to other tools that
+    /// say the same, and with each other.
+    ///
+    /// Not the same as [`idempotent`](Self::idempotent): writing a file is
+    /// safe to repeat, but two overlapping writes to it are not. The
+    /// declaration is metadata for whoever runs the calls. Providers never see
+    /// it on the wire.
+    ///
+    /// Defaults to `false`: a tool that says nothing runs alone.
+    #[serde(default)]
+    pub parallel: bool,
 }
 
 impl ToolDefinition {
+    /// Describes a tool that runs alone and is not safe to re-run.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use acton_llm::ToolDefinition;
+    ///
+    /// let search = ToolDefinition::new(
+    ///     "search",
+    ///     "Searches the catalogue.",
+    ///     serde_json::json!({
+    ///         "type": "object",
+    ///         "properties": { "query": { "type": "string" } },
+    ///         "required": ["query"],
+    ///     }),
+    /// )
+    /// .parallel();
+    /// assert!(search.parallel);
+    /// ```
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            idempotent: false,
+            parallel: false,
+        }
+    }
+
+    /// Declares that calls to this tool may overlap. See
+    /// [`parallel`](Self::parallel).
+    #[must_use]
+    pub fn parallel(mut self) -> Self {
+        self.parallel = true;
+        self
+    }
+
     /// Declares this tool safe to re-run after an uncertain first execution.
     #[must_use]
     pub fn idempotent(mut self) -> Self {
@@ -450,6 +503,7 @@ mod tests {
     fn tool_definition_serialization() {
         let tool = ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "calculator".to_string(),
             description: "Performs basic arithmetic".to_string(),
             input_schema: serde_json::json!({

@@ -167,8 +167,8 @@ impl fmt::Display for Decider {
 
 /// How many times each tool has been invoked so far this turn.
 ///
-/// Owned by the round loop, which is a single plain-async task, so this is a
-/// plain map rather than shared state: there is nothing to share it with.
+/// Owned by the turn, which is a single actor, so this is a plain map rather
+/// than shared state. A tool call decides against a copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnCounts(BTreeMap<String, u32>);
 

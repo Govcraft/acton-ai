@@ -1,0 +1,286 @@
+//! The line between a running turn and the caller waiting for its answer.
+//!
+//! A turn runs in its own actor, but the callbacks belong to the caller and
+//! run in the caller's task. The turn reports over a [`Line`]; the caller's
+//! future is a [`Listener`] working through those reports in order.
+//!
+//! Hanging up is how a caller cancels: when its future is dropped, on
+//! whatever thread, the line closes and the turn stops.
+
+use super::{StreamCallbacks, ToolResultCallback, ToolSpec};
+use crate::conversation::StreamToken;
+use crate::error::ActonAIError;
+use crate::messages::StopReason;
+use crate::stream::{CollectedResponse, StreamContext};
+use crate::tools::ToolError;
+use acton_reactive::prelude::*;
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
+use sync_wrapper::SyncWrapper;
+use tokio::sync::{mpsc, oneshot};
+
+/// What a turn hands back: the response, plus the validated answer or proposal
+/// when one was being extracted.
+pub(super) type Answer = (CollectedResponse, Option<serde_json::Value>);
+
+/// The payload of a panic, on its way to the caller's task.
+pub(super) type PanicPayload = Box<dyn Any + Send>;
+
+enum Update {
+    RoundStarted(StreamContext),
+    Token(String),
+    RoundEnded {
+        context: StreamContext,
+        stop_reason: StopReason,
+        heard: oneshot::Sender<()>,
+    },
+    ToolReturned {
+        tool: String,
+        result: Result<serde_json::Value, String>,
+        heard: oneshot::Sender<()>,
+    },
+    Finished(Result<Answer, ActonAIError>),
+    Panicked(SyncWrapper<PanicPayload>),
+}
+
+/// The turn's end.
+#[derive(Clone)]
+pub(super) struct Line {
+    updates: mpsc::UnboundedSender<Update>,
+    wants_tokens: bool,
+    /// The tools whose results the caller asked to see.
+    watched_tools: Arc<[String]>,
+}
+
+impl Line {
+    /// Whether the caller has anything to do with individual tokens.
+    pub(super) fn wants_tokens(&self) -> bool {
+        self.wants_tokens
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.updates.is_closed()
+    }
+
+    /// Resolves once the caller has hung up.
+    pub(super) async fn closed(&self) {
+        self.updates.closed().await;
+    }
+
+    pub(super) fn round_started(&self, context: StreamContext) {
+        self.tell(Update::RoundStarted(context));
+    }
+
+    pub(super) fn token(&self, text: String) {
+        self.tell(Update::Token(text));
+    }
+
+    /// Returns once the caller has seen everything up to the end of this
+    /// round, so its callbacks never fall behind what the turn does next.
+    pub(super) async fn round_ended(&self, context: StreamContext, stop_reason: StopReason) {
+        self.tell_and_wait(|heard| Update::RoundEnded {
+            context,
+            stop_reason,
+            heard,
+        })
+        .await;
+    }
+
+    /// Returns once the caller's callback for `tool`, if it has one, has run.
+    pub(super) async fn tool_returned(
+        &self,
+        tool: &str,
+        result: &Result<serde_json::Value, ToolError>,
+    ) {
+        if !self.watched_tools.iter().any(|watched| watched == tool) {
+            return;
+        }
+        let result = match result {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(error.to_string()),
+        };
+        self.tell_and_wait(|heard| Update::ToolReturned {
+            tool: tool.to_string(),
+            result,
+            heard,
+        })
+        .await;
+    }
+
+    pub(super) fn finish(&self, result: Result<Answer, ActonAIError>) {
+        self.tell(Update::Finished(result));
+    }
+
+    /// Continues a panic in the caller's task, where it would have surfaced
+    /// had the caller run this code itself.
+    pub(super) fn panicked(&self, payload: PanicPayload) {
+        self.tell(Update::Panicked(SyncWrapper::new(payload)));
+    }
+
+    /// A caller that has hung up hears nothing. The turn learns of that from
+    /// [`closed`](Self::closed), so there is nothing to do about it here.
+    fn tell(&self, update: Update) {
+        let _ = self.updates.send(update);
+    }
+
+    async fn tell_and_wait(&self, update: impl FnOnce(oneshot::Sender<()>) -> Update) {
+        let (heard, wait) = oneshot::channel();
+        self.tell(update(heard));
+        let _ = wait.await;
+    }
+}
+
+/// The caller's end.
+pub(super) struct Listener {
+    updates: mpsc::UnboundedReceiver<Update>,
+    callbacks: StreamCallbacks,
+    tool_callbacks: HashMap<String, SyncWrapper<ToolResultCallback>>,
+}
+
+/// Opens a line, taking the caller's callbacks off what the turn will run.
+pub(super) fn connect(callbacks: StreamCallbacks, tools: &mut [ToolSpec]) -> (Line, Listener) {
+    let mut tool_callbacks = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for tool in tools {
+        let callback = tool.on_result.take();
+        // The first tool of a name is the one that runs.
+        if !seen.insert(tool.definition.name.clone()) {
+            continue;
+        }
+        if let Some(callback) = callback.and_then(|callback| callback.into_inner().ok()) {
+            tool_callbacks.insert(tool.definition.name.clone(), SyncWrapper::new(callback));
+        }
+    }
+
+    let (sender, updates) = mpsc::unbounded_channel();
+    let line = Line {
+        updates: sender,
+        wants_tokens: callbacks.on_token.is_some() || callbacks.token_target.is_some(),
+        watched_tools: tool_callbacks.keys().cloned().collect(),
+    };
+    let listener = Listener {
+        updates,
+        callbacks,
+        tool_callbacks,
+    };
+    (line, listener)
+}
+
+impl Listener {
+    /// Runs the caller's callbacks until the turn has an answer.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a tool panicked inside the turn, with the same payload.
+    pub(super) async fn listen(mut self) -> Result<Answer, ActonAIError> {
+        while let Some(update) = self.updates.recv().await {
+            match update {
+                Update::RoundStarted(context) => {
+                    if let Some(callback) = &mut self.callbacks.on_start {
+                        callback.get_mut()(&context);
+                    }
+                }
+                Update::Token(text) => {
+                    if let Some(callback) = &mut self.callbacks.on_token {
+                        callback.get_mut()(&text);
+                    }
+                    if let Some(target) = &self.callbacks.token_target {
+                        target.send(StreamToken { text }).await;
+                    }
+                }
+                Update::RoundEnded {
+                    context,
+                    stop_reason,
+                    heard,
+                } => {
+                    if let Some(callback) = &mut self.callbacks.on_end {
+                        callback.get_mut()(&context, stop_reason);
+                    }
+                    let _ = heard.send(());
+                }
+                Update::ToolReturned {
+                    tool,
+                    result,
+                    heard,
+                } => {
+                    if let Some(callback) = self.tool_callbacks.get_mut(&tool) {
+                        callback.get_mut()(result.as_ref().map_err(String::as_str));
+                    }
+                    let _ = heard.send(());
+                }
+                Update::Finished(result) => return result,
+                Update::Panicked(payload) => std::panic::resume_unwind(payload.into_inner()),
+            }
+        }
+        // The turn ended without a word, which only a stopping runtime does.
+        Err(ActonAIError::runtime_shutdown())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CorrelationId, TurnId};
+    use std::sync::Mutex;
+    use tokio::time::{timeout, Duration};
+
+    fn context() -> StreamContext {
+        StreamContext::new(TurnId::new(), CorrelationId::new())
+    }
+
+    #[tokio::test]
+    async fn the_turn_waits_for_the_callers_callbacks_at_the_end_of_a_round() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (tokens, ends) = (heard.clone(), heard.clone());
+        let callbacks = StreamCallbacks {
+            on_token: Some(SyncWrapper::new(Box::new(move |token: &str| {
+                tokens.lock().unwrap().push(token.to_string());
+            }))),
+            on_end: Some(SyncWrapper::new(Box::new(move |_, _| {
+                ends.lock().unwrap().push("end".to_string());
+            }))),
+            ..StreamCallbacks::default()
+        };
+        let (line, listener) = connect(callbacks, &mut []);
+
+        line.token("hello".to_string());
+        let round_ended = line.round_ended(context(), StopReason::EndTurn);
+        tokio::pin!(round_ended);
+        assert!(
+            futures::poll!(&mut round_ended).is_pending(),
+            "nobody has listened yet"
+        );
+
+        let listening = tokio::spawn(listener.listen());
+        timeout(Duration::from_secs(5), round_ended).await.unwrap();
+        assert_eq!(*heard.lock().unwrap(), ["hello", "end"]);
+
+        line.finish(Err(ActonAIError::prompt_failed("done")));
+        assert!(listening.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_listener_closes_the_line_and_releases_the_turn() {
+        let (line, listener) = connect(StreamCallbacks::default(), &mut []);
+        assert!(!line.is_closed());
+
+        drop(listener);
+
+        timeout(Duration::from_secs(5), async {
+            line.closed().await;
+            line.round_ended(context(), StopReason::EndTurn).await;
+        })
+        .await
+        .expect("a turn must never wait for a caller that has gone");
+    }
+
+    #[tokio::test]
+    async fn a_line_dropped_without_an_answer_reads_as_a_shutdown() {
+        let (line, listener) = connect(StreamCallbacks::default(), &mut []);
+        drop(line);
+
+        let error = listener.listen().await.unwrap_err();
+        assert_eq!(error, ActonAIError::runtime_shutdown());
+    }
+}

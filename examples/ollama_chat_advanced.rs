@@ -52,7 +52,7 @@ struct ResponseCollector {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Launch the actor runtime
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await?;
 
     // Install journald logging with a custom app name for identification
     let logging_config = LoggingConfig::default().with_app_name("ollama-chat-advanced");

@@ -89,6 +89,7 @@ impl StructuredSpec {
     fn answer_tool(schema: Value) -> ToolDefinition {
         ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: STRUCTURED_OUTPUT_TOOL.to_owned(),
             description: STRUCTURED_OUTPUT_DESCRIPTION.to_owned(),
             input_schema: schema,

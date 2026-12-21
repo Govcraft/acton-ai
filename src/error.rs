@@ -58,6 +58,13 @@ pub enum AgentErrorKind {
         /// Why it was invalid
         reason: String,
     },
+    /// The turn answering a prompt failed
+    TurnFailed {
+        /// What went wrong, as any other prompt would report it
+        source: Box<ActonAIError>,
+    },
+    /// The prompt was cancelled before it was answered
+    Cancelled,
 }
 
 impl AgentError {
@@ -143,6 +150,17 @@ impl AgentError {
         )
     }
 
+    /// Creates a turn failed error.
+    #[must_use]
+    pub fn turn_failed(agent_id: Option<AgentId>, source: ActonAIError) -> Self {
+        Self::new(
+            agent_id,
+            AgentErrorKind::TurnFailed {
+                source: Box::new(source),
+            },
+        )
+    }
+
     /// Returns true if this error indicates the agent is stopping.
     #[must_use]
     pub fn is_stopping(&self) -> bool {
@@ -177,11 +195,20 @@ impl fmt::Display for AgentError {
             AgentErrorKind::InvalidConfig { field, reason } => {
                 write!(f, "invalid configuration for '{}': {}", field, reason)
             }
+            AgentErrorKind::TurnFailed { source } => write!(f, "turn failed: {source}"),
+            AgentErrorKind::Cancelled => write!(f, "the prompt was cancelled"),
         }
     }
 }
 
-impl std::error::Error for AgentError {}
+impl std::error::Error for AgentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            AgentErrorKind::TurnFailed { source } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 // =============================================================================
 // ActonAI High-Level API Error

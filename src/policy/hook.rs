@@ -84,7 +84,7 @@ pub type ApprovalFuture = Pin<Box<dyn Future<Output = ApprovalDecision> + Send>>
 /// ApprovalDecision>`, so callers write an async closure and never name this
 /// trait.
 ///
-/// The hook is awaited on the prompt loop's own task, between the model asking
+/// The hook is awaited on the tool call's own task, between the model asking
 /// for a tool and the tool running, so a hook that blocks holds up the turn.
 /// That is exactly what a human-in-the-loop prompt wants; anything else should
 /// return promptly.

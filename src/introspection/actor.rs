@@ -135,8 +135,7 @@ impl IntrospectionActor {
     /// forever — runs only when the id goes fully dead: while another live
     /// turn still shares the id, sweeping would clear *its* in-flight tools
     /// and let a drain complete under a turn still mid-tool. An unmatched
-    /// finish (the drop guard's one documented double-fire window) is a
-    /// no-op rather than a negative count.
+    /// finish is a no-op rather than a negative count.
     fn note_turn_finished(&mut self, turn_id: &TurnId) {
         match self.active_turns.get_mut(turn_id) {
             Some(count) if *count > 1 => *count -= 1,
@@ -477,8 +476,8 @@ mod tests {
 
     #[test]
     fn a_stale_finish_never_erases_a_later_start() {
-        // The drop guard publishes its interrupted finish from a spawned
-        // task, so a cancel-and-retry reusing the announced id can see that
+        // A cancelled turn publishes its finish from its own actor, some time
+        // after its caller has moved on, so a cancel-and-retry reusing the announced id can see that
         // finish land *after* the retry's start. Arrival order must not
         // matter: two starts and one finish leave the retry live.
         let mut model = IntrospectionActor::default();

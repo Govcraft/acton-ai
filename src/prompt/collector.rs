@@ -1,10 +1,11 @@
 //! One broker subscriber for all provider streams in the runtime.
 
-use super::{RoundResult, StreamCallbacks};
-use crate::conversation::StreamToken;
+use super::caller::Line;
+use super::RoundResult;
 use crate::error::ActonAIError;
 use crate::messages::{
-    LLMRequest, LLMStreamEnd, LLMStreamStart, LLMStreamToken, LLMStreamToolCall, ToolCall,
+    CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
+    LLMStreamToolCall, ToolCall,
 };
 use crate::stream::StreamContext;
 use crate::types::{CorrelationId, TurnId};
@@ -84,6 +85,21 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
             round.tool_calls.push(event.tool_call.clone());
         }
     });
+    // The whole answer at once, from a provider that does not stream. A
+    // streamed round has already ended, and is gone, when its copy arrives.
+    collector.mutate_on_sync::<LLMResponse>(|actor, ctx| {
+        let response = ctx.message();
+        if let Some(round) = actor.model.rounds.get_mut(&response.correlation_id) {
+            let _ = round.events.send(RoundEvent::Start);
+            if round.forward_tokens && !response.content.is_empty() {
+                let _ = round
+                    .events
+                    .send(RoundEvent::Token(response.content.clone()));
+            }
+            round.text.clone_from(&response.content);
+            round.tool_calls = response.tool_calls.clone().unwrap_or_default();
+        }
+    });
     collector.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let end = ctx.message();
         if let Some(round) = actor.model.rounds.remove(&end.correlation_id) {
@@ -102,14 +118,17 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.handle().subscribe::<LLMStreamStart>().await;
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamToolCall>().await;
+    collector.handle().subscribe::<LLMResponse>().await;
     collector.handle().subscribe::<LLMStreamEnd>().await;
     collector.start().await
 }
 
 /// Dropping a prompt must release its accumulated state even if the
-/// provider never emits another token or a terminal event.
+/// provider never emits another token or a terminal event, and must stop the
+/// provider generating an answer nobody will read.
 struct PendingRound<'a> {
     collector: &'a ActorHandle,
+    provider: &'a ActorHandle,
     id: Option<CorrelationId>,
 }
 
@@ -118,6 +137,7 @@ impl<'a> PendingRound<'a> {
     // can overtake it in the collector's FIFO inbox.
     async fn register(
         collector: &'a ActorHandle,
+        provider: &'a ActorHandle,
         id: &CorrelationId,
         forward_tokens: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RoundEvent>), ActonAIError> {
@@ -134,6 +154,7 @@ impl<'a> PendingRound<'a> {
         Ok((
             Self {
                 collector,
+                provider,
                 id: Some(id.clone()),
             },
             receiver,
@@ -146,26 +167,36 @@ impl Drop for PendingRound<'_> {
         if let Some(id) = self.id.take() {
             // Drop can run on a thread outside Tokio. Acton's synchronous
             // reply schedules delivery to the envelope's return address.
-            let _ = self.collector.create_envelope(None).reply(CancelRound(id));
+            let _ = self
+                .collector
+                .create_envelope(None)
+                .reply(CancelRound(id.clone()));
+            let _ = self
+                .provider
+                .create_envelope(None)
+                .reply(CancelRequest { correlation_id: id });
         }
     }
 }
 
-/// Keep callbacks and backpressure from a token target local to this turn.
-/// The actor never waits on a particular caller. Only turns asking for
-/// individual tokens queue a copy alongside the collected text.
+/// Sends one request and reports the round to the caller as it streams.
+///
+/// `line` is `None` for a request the caller did not ask for. The collector
+/// never waits on a particular caller, and only turns asking for individual
+/// tokens queue a copy alongside the collected text.
 pub(super) async fn run_stream_round(
     collector: &ActorHandle,
     provider: &ActorHandle,
     request: LLMRequest,
     turn_id: &TurnId,
-    callbacks: &mut StreamCallbacks,
+    line: Option<&Line>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
         collector,
+        provider,
         &request.correlation_id,
-        callbacks.on_token.is_some() || callbacks.token_target.is_some(),
+        line.is_some_and(Line::wants_tokens),
     )
     .await?;
     provider
@@ -177,22 +208,19 @@ pub(super) async fn run_stream_round(
     while let Some(event) = receiver.recv().await {
         match event {
             RoundEvent::Start => {
-                if let Some(callback) = &mut callbacks.on_start {
-                    callback.get_mut()(&context);
+                if let Some(line) = line {
+                    line.round_started(context.clone());
                 }
             }
             RoundEvent::Token(text) => {
-                if let Some(callback) = &mut callbacks.on_token {
-                    callback.get_mut()(&text);
-                }
-                if let Some(target) = &callbacks.token_target {
-                    target.send(StreamToken { text }).await;
+                if let Some(line) = line {
+                    line.token(text);
                 }
             }
             RoundEvent::End(result) => {
                 pending.id = None;
-                if let Some(callback) = &mut callbacks.on_end {
-                    callback.get_mut()(&context, result.stop_reason);
+                if let Some(line) = line {
+                    line.round_ended(context, result.stop_reason).await;
                 }
                 return Ok(result);
             }
@@ -206,15 +234,16 @@ pub(super) async fn run_stream_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor_host::ActorHost;
     use crate::messages::{StopReason, Usage};
     use tokio::time::{timeout, Duration};
 
     #[tokio::test]
     async fn cancelled_round_releases_its_sender_without_waiting_for_more_events() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let collector = start_stream_collector(&mut runtime).await;
         let (pending, mut events) =
-            PendingRound::register(&collector, &CorrelationId::new(), false)
+            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
                 .await
                 .unwrap();
         drop(pending);
@@ -229,15 +258,16 @@ mod tests {
 
     #[tokio::test]
     async fn end_removes_only_its_round_and_shutdown_wakes_remaining_waiters() {
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let collector = start_stream_collector(&mut runtime).await;
         let id = CorrelationId::new();
-        let (mut first, mut events) = PendingRound::register(&collector, &id, false)
+        let (mut first, mut events) = PendingRound::register(&collector, &collector, &id, false)
             .await
             .unwrap();
-        let (mut other, waiting) = PendingRound::register(&collector, &CorrelationId::new(), false)
-            .await
-            .unwrap();
+        let (mut other, waiting) =
+            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
+                .await
+                .unwrap();
         collector
             .send(LLMStreamToken {
                 correlation_id: id.clone(),

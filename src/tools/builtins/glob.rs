@@ -2,11 +2,8 @@
 //!
 //! Finds files matching a glob pattern.
 
-use crate::messages::ToolDefinition;
-use crate::tools::actor::{ExecuteToolDirect, ToolActor, ToolActorResponse};
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use acton_reactive::prelude::*;
 use glob::glob as glob_match;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,12 +22,6 @@ pub struct GlobTool {
     /// daemon's.
     root: Option<PathBuf>,
 }
-
-/// Glob tool actor state.
-///
-/// This actor wraps the `GlobTool` executor for per-agent tool spawning.
-#[acton_actor]
-pub struct GlobToolActor;
 
 /// Arguments for the glob tool.
 #[derive(Debug, Deserialize)]
@@ -80,6 +71,7 @@ impl GlobTool {
             // arguments observes, never mutates, so checkpoint resume may safely
             // re-run it after a crash left its first execution uncertain.
             idempotent: true,
+            parallel: true,
             name: "glob".to_string(),
             description: "Find files matching a glob pattern (e.g., **/*.rs). Returns up to 1000 matching paths.".to_string(),
             input_schema: json!({
@@ -194,46 +186,6 @@ impl ToolExecutorTrait for GlobTool {
         }
 
         Ok(())
-    }
-}
-
-impl ToolActor for GlobToolActor {
-    fn name() -> &'static str {
-        "glob"
-    }
-
-    fn definition() -> ToolDefinition {
-        GlobTool::config().definition
-    }
-
-    async fn spawn(runtime: &mut ActorRuntime) -> ActorHandle {
-        let mut builder = runtime.new_actor_with_name::<Self>("glob_tool".to_string());
-
-        builder.act_on::<ExecuteToolDirect>(|actor, envelope| {
-            let msg = envelope.message();
-            let correlation_id = msg.correlation_id.clone();
-            let tool_call_id = msg.tool_call_id.clone();
-            let args = msg.args.clone();
-            let broker = actor.broker().clone();
-
-            Reply::pending(async move {
-                let tool = GlobTool::new();
-                let result = tool.execute(args).await;
-
-                let response = match result {
-                    Ok(value) => {
-                        let result_str = serde_json::to_string(&value)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e));
-                        ToolActorResponse::success(correlation_id, tool_call_id, result_str)
-                    }
-                    Err(e) => ToolActorResponse::error(correlation_id, tool_call_id, e.to_string()),
-                };
-
-                broker.broadcast(response).await;
-            })
-        });
-
-        builder.start().await
     }
 }
 

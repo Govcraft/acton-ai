@@ -45,11 +45,11 @@ use crate::audit::config::{
 use crate::audit::entry::{AuditEntry, AuditRecord, InvocationRecord, TurnRecord};
 use crate::audit::health::AuditHealth;
 use crate::types::TrailId;
-use acton_reactive::prelude::tokio::io::AsyncWriteExt;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
 
 pub use acton_audit::{claim_trail, TrailClaimError};
 
@@ -605,7 +605,7 @@ async fn append_entry(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     line.push('\n');
 
-    let mut file = acton_reactive::prelude::tokio::fs::OpenOptions::new()
+    let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
@@ -655,6 +655,7 @@ async fn read_head(path: &Path) -> Result<ChainHead, crate::error::ActonAIError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor_host::ActorHost;
     use crate::audit::entry::{AuditDecision, AuditOutcome, GENESIS_HASH};
     use crate::policy::Decider;
     use crate::types::{CorrelationId, TurnId};
@@ -715,7 +716,7 @@ mod tests {
     async fn a_first_spawn_mints_an_identity_and_writes_the_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
 
@@ -741,13 +742,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.send(RecordInvocation::new(record("a"))).await;
         let first_head = log.ask(GetChainHead).await.unwrap();
         runtime.shutdown_all().await.unwrap();
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.send(RecordInvocation::new(record("b"))).await;
         let second_head = log.ask(GetChainHead).await.unwrap();
@@ -773,7 +774,7 @@ mod tests {
         let legacy = AuditEntry::seal(record("old"), 1, GENESIS_HASH, None);
         std::fs::write(config.path(), format!("{}\n", legacy.to_jsonl().unwrap())).unwrap();
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config)
             .await
             .expect("a legacy trail is still a valid trail");
@@ -800,7 +801,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.send(RecordInvocation::new(record("a"))).await;
         let head = log.ask(GetChainHead).await.unwrap();
@@ -808,7 +809,7 @@ mod tests {
 
         std::fs::remove_file(config.trail_id_path()).unwrap();
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config)
             .await
             .expect("the chain still knows who it is");
@@ -826,7 +827,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.send(RecordInvocation::new(record("a"))).await;
         let head = log.ask(GetChainHead).await.unwrap();
@@ -837,7 +838,7 @@ mod tests {
         std::fs::remove_file(config.trail_id_path()).unwrap();
         write_trail_id(&config.trail_id_path(), &other).unwrap();
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let error = match AuditLog::spawn(&mut runtime, &config).await {
             Err(error) => error,
             Ok(_) => panic!("two identities for one trail must be refused"),
@@ -862,7 +863,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.send(RecordInvocation::new(record("a"))).await;
         log.send(RecordInvocation::new(record("b"))).await;
@@ -882,7 +883,7 @@ mod tests {
         std::fs::remove_file(config.trail_id_path()).unwrap();
         write_trail_id(&config.trail_id_path(), &other).unwrap();
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let error = match AuditLog::spawn(&mut runtime, &config).await {
             Err(error) => error,
             Ok(_) => panic!("a relabelled trail must not be appended to"),
@@ -904,7 +905,7 @@ mod tests {
     async fn a_second_audit_log_over_the_same_trail_refuses_to_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
         let _first = AuditLog::spawn(&mut runtime, &config)
             .await
@@ -930,7 +931,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
 
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let _log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         assert!(
             matches!(
@@ -942,7 +943,7 @@ mod tests {
         runtime.shutdown_all().await.unwrap();
 
         // Stopping the actor dropped its model, and with it the descriptor.
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         AuditLog::spawn(&mut runtime, &config)
             .await
             .expect("a stopped log releases the trail for the next opener");
@@ -961,7 +962,7 @@ mod tests {
     async fn a_fresh_log_is_healthy_with_nothing_counted() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir)).with_durability(AuditDurability::Strict);
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
 
         let health = log.ask(GetAuditHealth).await.unwrap();
@@ -983,7 +984,7 @@ mod tests {
     async fn a_durable_append_is_acknowledged_with_the_new_head() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir)).with_durability(AuditDurability::Strict);
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
 
         let receipt = log
@@ -1013,7 +1014,7 @@ mod tests {
     async fn a_failed_durable_append_degrades_the_writer_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir)).with_durability(AuditDurability::Strict);
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
         log.ask(RecordInvocationDurably::new(record("a")))
             .await
@@ -1059,7 +1060,7 @@ mod tests {
     async fn a_best_effort_failure_is_visible_through_health_after_the_head_barrier() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir));
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
 
         make_unappendable(config.path());
@@ -1117,7 +1118,7 @@ mod tests {
     async fn the_first_failure_is_broadcast_once() {
         let dir = tempfile::tempdir().unwrap();
         let config = AuditConfig::new(trail_in(&dir)).with_durability(AuditDurability::Strict);
-        let mut runtime = ActonApp::launch_async().await;
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let spy = spawn_health_spy(&mut runtime).await;
         let log = AuditLog::spawn(&mut runtime, &config).await.unwrap();
 

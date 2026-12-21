@@ -4,9 +4,7 @@
 
 use crate::messages::ToolDefinition;
 use crate::skills::{SkillInfo, SkillRegistry};
-use crate::tools::actor::{ExecuteToolDirect, ToolActor, ToolActorResponse};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -16,15 +14,6 @@ use std::sync::Arc;
 /// Lists available skills with optional filtering.
 #[derive(Debug)]
 pub struct ListSkillsTool {
-    /// Reference to the skill registry
-    registry: Arc<SkillRegistry>,
-}
-
-/// List skills tool actor state.
-///
-/// This actor wraps the skill registry for per-agent skill listing.
-#[acton_actor]
-pub struct ListSkillsToolActor {
     /// Reference to the skill registry
     registry: Arc<SkillRegistry>,
 }
@@ -79,6 +68,7 @@ impl ListSkillsTool {
     pub fn config() -> ToolConfig {
         ToolConfig::new(ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "list_skills".to_string(),
             description: "List available agent skills with their descriptions. Use this to discover what skills are available before activating one.".to_string(),
             input_schema: json!({
@@ -125,89 +115,6 @@ impl ToolExecutorTrait for ListSkillsTool {
     fn validate_args(&self, _args: &Value) -> Result<(), ToolError> {
         // No required arguments, validation always passes
         Ok(())
-    }
-}
-
-impl ToolActor for ListSkillsToolActor {
-    fn name() -> &'static str {
-        "list_skills"
-    }
-
-    fn definition() -> ToolDefinition {
-        ListSkillsTool::config().definition
-    }
-
-    async fn spawn(runtime: &mut ActorRuntime) -> ActorHandle {
-        // Default spawn with empty registry - use spawn_with_registry for production
-        // Use spawn_with_registry instead
-        let mut builder = runtime.new_actor_with_name::<Self>("list_skills_tool".to_string());
-
-        builder.act_on::<ExecuteToolDirect>(|actor, envelope| {
-            let msg = envelope.message();
-            let correlation_id = msg.correlation_id.clone();
-            let tool_call_id = msg.tool_call_id.clone();
-            let args = msg.args.clone();
-            let registry = Arc::clone(&actor.model.registry);
-            let broker = actor.broker().clone();
-
-            Reply::pending(async move {
-                let tool = ListSkillsTool::new(registry);
-                let result = tool.execute(args).await;
-
-                let response = match result {
-                    Ok(value) => {
-                        let result_str = serde_json::to_string(&value)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e));
-                        ToolActorResponse::success(correlation_id, tool_call_id, result_str)
-                    }
-                    Err(e) => ToolActorResponse::error(correlation_id, tool_call_id, e.to_string()),
-                };
-
-                broker.broadcast(response).await;
-            })
-        });
-
-        builder.start().await
-    }
-}
-
-impl ListSkillsToolActor {
-    /// Spawns the tool actor with a registry reference.
-    ///
-    /// This is the preferred way to spawn the list_skills tool actor.
-    pub async fn spawn_with_registry(
-        runtime: &mut ActorRuntime,
-        registry: Arc<SkillRegistry>,
-    ) -> ActorHandle {
-        let mut builder = runtime.new_actor_with_name::<Self>("list_skills_tool".to_string());
-
-        // Capture the registry in the handler closure
-        builder.act_on::<ExecuteToolDirect>(move |actor, envelope| {
-            let msg = envelope.message();
-            let correlation_id = msg.correlation_id.clone();
-            let tool_call_id = msg.tool_call_id.clone();
-            let args = msg.args.clone();
-            let registry = Arc::clone(&registry);
-            let broker = actor.broker().clone();
-
-            Reply::pending(async move {
-                let tool = ListSkillsTool::new(registry);
-                let result = tool.execute(args).await;
-
-                let response = match result {
-                    Ok(value) => {
-                        let result_str = serde_json::to_string(&value)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e));
-                        ToolActorResponse::success(correlation_id, tool_call_id, result_str)
-                    }
-                    Err(e) => ToolActorResponse::error(correlation_id, tool_call_id, e.to_string()),
-                };
-
-                broker.broadcast(response).await;
-            })
-        });
-
-        builder.start().await
     }
 }
 

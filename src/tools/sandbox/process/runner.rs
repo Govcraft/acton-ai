@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use acton_reactive::prelude::tokio::runtime::Builder;
 use serde_json::Value;
+use tokio::runtime::Builder;
 
 pub use acton_sandbox::runner::env_vars;
 

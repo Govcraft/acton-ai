@@ -26,6 +26,7 @@ use std::process::Command;
 fn tool_definition(name: &str) -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: name.to_string(),
         description: "Echoes its argument back.".to_string(),
         input_schema: json!({
@@ -991,6 +992,7 @@ fn an_unreadable_file_is_not_reported_as_tampering() {
 fn idempotent_tool_definition(name: &str) -> ToolDefinition {
     ToolDefinition {
         idempotent: true,
+        parallel: false,
         ..tool_definition(name)
     }
 }

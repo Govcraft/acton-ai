@@ -1421,6 +1421,7 @@ impl NamedProviderConfig {
 /// [defaults]
 /// max_tool_rounds = 20
 /// usage_tracking = true
+/// tool_timeout_secs = 300
 /// ```
 ///
 /// These values seed every `PromptBuilder` created through the runtime.
@@ -1443,6 +1444,11 @@ pub struct ActonAIDefaults {
     /// as "spent nothing".
     #[serde(default)]
     pub usage_tracking: Option<bool>,
+
+    /// How long one tool call may run, in seconds. **No limit when unset or
+    /// zero.**
+    #[serde(default)]
+    pub tool_timeout_secs: Option<u64>,
 }
 
 impl ActonAIDefaults {
@@ -1463,6 +1469,13 @@ impl ActonAIDefaults {
     #[must_use]
     pub fn with_usage_tracking(mut self, enabled: bool) -> Self {
         self.usage_tracking = Some(enabled);
+        self
+    }
+
+    /// Sets how long one tool call may run, in seconds.
+    #[must_use]
+    pub fn with_tool_timeout_secs(mut self, seconds: u64) -> Self {
+        self.tool_timeout_secs = Some(seconds);
         self
     }
 }

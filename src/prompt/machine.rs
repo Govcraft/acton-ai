@@ -1,0 +1,1675 @@
+//! The state machine behind one turn.
+//!
+//! [`TurnMachine`] decides; it never acts. [`TurnMachine::step`] takes what
+//! just happened and returns what to do next: [`Notice`]s to publish and one
+//! [`Command`] whose outcome comes back as the next [`Event`]. No method here
+//! awaits, reads a clock, or talks to an actor, so every path through a turn
+//! can be tested as a list of events and the steps they produce.
+//!
+//! ```text
+//! Ready ─┬─> Compacting ──> Admitting ──> AwaitingModel <──> BackingOff
+//!        │        ^             ^               │
+//!        │        │             └─ next provider┤
+//!        │        │                             v
+//!        └────────┴──────────── RunningTools <──┴──> Finished
+//! ```
+//!
+//! Several calls can be running in `RunningTools`: see [`ToolRound`].
+//!
+//! `Saving` sits between any two of these when the turn is checkpointed: the
+//! next transition waits until the record of this one is stored.
+
+use super::{
+    tool_call_correction, RoundResult, ToolOutcome, MAX_CORRECTION_ROUNDS, MAX_STREAM_RETRIES,
+    STREAM_RETRY_BACKOFF, STRUCTURED_OUTPUT_NUDGE,
+};
+use crate::checkpoint::{
+    resolve_pending_call, FinalAnswer, PendingCallAction, PendingCallState, PendingRound,
+    PendingToolCall, RoundProgress,
+};
+use crate::error::{ActonAIError, ProviderAttempt};
+use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
+use crate::memory::{CompactionRecord, ContextWindow};
+use crate::messages::{Message, StopReason, ToolCall, ToolChoice, Usage};
+use crate::stream::{CollectedResponse, ExecutedToolCall};
+use crate::tools::builtins::{inject_context_state, GET_CONTEXT_REMAINING_TOOL};
+use crate::tools::plan::{plan_from_tool_result, Plan};
+use crate::types::CorrelationId;
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+/// How many tool calls of one round may run at the same time.
+///
+/// A model can ask for dozens at once, and each may hold a file, a socket or
+/// a subprocess.
+const MAX_PARALLEL_CALLS: usize = 8;
+
+/// What stays fixed for the whole turn.
+#[derive(Debug)]
+pub(super) struct TurnConfig {
+    /// The providers to try each round, in order. The first is the one the
+    /// caller chose; the rest are its failover chain.
+    pub(super) providers: Vec<String>,
+    /// How many rounds the turn may take.
+    pub(super) max_rounds: usize,
+    /// The answer to extract, when the caller asked for one.
+    pub(super) structured: Option<AnswerSpec>,
+    /// Whether the model has tools besides the one that records an answer.
+    pub(super) has_caller_tools: bool,
+    /// The tools that are safe to run again after an interrupted attempt.
+    pub(super) idempotent_tools: HashSet<String>,
+    /// The tools whose calls may overlap with each other.
+    pub(super) parallel_tools: HashSet<String>,
+    /// The bound every request has to fit.
+    pub(super) window: Option<ContextWindow>,
+    /// Whether to offer the history for compaction before each round.
+    pub(super) compacts: bool,
+    /// Whether to store progress as the turn advances.
+    pub(super) checkpointed: bool,
+}
+
+/// Where the turn starts: a fresh prompt, or an earlier attempt's progress.
+#[derive(Debug, Default)]
+pub(super) struct TurnSeed {
+    pub(super) messages: Vec<Message>,
+    pub(super) rounds_completed: usize,
+    pub(super) tool_calls: Vec<ExecutedToolCall>,
+    pub(super) token_count: usize,
+    pub(super) usage: Usage,
+    /// Failed attempts already recorded against the checkpoint.
+    pub(super) resume_attempts: u32,
+    /// The round the earlier attempt died in, to settle before dispatching.
+    pub(super) interrupted: Option<ToolRound>,
+}
+
+/// One round of tool calls and how far it has got.
+///
+/// Calls start in the order the model made them. Neighbouring calls overlap
+/// when their tools all allow it; any other call has the round to itself, so
+/// it sees the effects of everything before it and none of what comes after.
+///
+/// A call starts only once the one before it is past its gate. The caps of the
+/// tool policy count the calls let through so far, and a person approving
+/// calls is asked about one at a time.
+#[derive(Debug)]
+pub(super) struct ToolRound {
+    /// The provider round that asked for these calls.
+    correlation_id: CorrelationId,
+    /// The calls, each with its own progress.
+    ledger: PendingRound,
+    /// The first call not yet started or settled.
+    next: usize,
+    /// The calls being run, by position.
+    running: Vec<usize>,
+    /// The running call that is still at its gate.
+    deciding: Option<usize>,
+    /// What this attempt learned about each call. Kept by position, so the
+    /// caller reads them in the order the model asked and not the order in
+    /// which they happened to finish.
+    executed: BTreeMap<usize, ExecutedToolCall>,
+}
+
+impl ToolRound {
+    fn requested(correlation_id: CorrelationId, text: String, calls: Vec<ToolCall>) -> Self {
+        let ledger = PendingRound {
+            assistant_text: text,
+            calls: calls
+                .into_iter()
+                .map(|call| PendingToolCall {
+                    call,
+                    state: PendingCallState::Pending,
+                })
+                .collect(),
+        };
+        Self::interrupted(correlation_id, ledger)
+    }
+
+    /// A round an earlier attempt left unfinished.
+    pub(super) fn interrupted(correlation_id: CorrelationId, ledger: PendingRound) -> Self {
+        Self {
+            correlation_id,
+            ledger,
+            next: 0,
+            running: Vec::new(),
+            deciding: None,
+            executed: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the next call may start beside those already running.
+    fn has_room_for_next(&self, parallel_tools: &HashSet<String>) -> bool {
+        if self.running.is_empty() {
+            return true;
+        }
+        self.deciding.is_none()
+            && self.running.len() < MAX_PARALLEL_CALLS
+            && self
+                .running
+                .iter()
+                .chain([&self.next])
+                .filter_map(|position| self.ledger.calls.get(*position))
+                .all(|entry| parallel_tools.contains(&entry.call.name))
+    }
+
+    fn start_next(&mut self) -> usize {
+        let position = self.next;
+        if let Some(entry) = self.ledger.calls.get_mut(position) {
+            entry.state = PendingCallState::Started;
+        }
+        self.running.push(position);
+        self.deciding = Some(position);
+        self.next += 1;
+        position
+    }
+
+    /// The call at `position` was let through, or is over.
+    fn decided(&mut self, position: usize) {
+        self.deciding.take_if(|deciding| *deciding == position);
+    }
+
+    fn settle(&mut self, position: usize, result: String, executed: ExecutedToolCall) {
+        self.decided(position);
+        self.running.retain(|running| *running != position);
+        if let Some(entry) = self.ledger.calls.get_mut(position) {
+            entry.state = PendingCallState::Completed { result };
+        }
+        self.executed.insert(position, executed);
+    }
+}
+
+/// What just happened.
+#[derive(Debug)]
+pub(super) enum Event {
+    /// The turn may begin.
+    Started,
+    /// [`Command::Compact`] finished, whether or not it changed anything.
+    Compacted(CompactionPass),
+    /// The provider may take the round.
+    Admitted,
+    /// The provider did not take the round, or the request never reached it.
+    Unserved(Unserved),
+    /// The provider's stream ended, successfully or not.
+    RoundEnded {
+        correlation_id: CorrelationId,
+        result: RoundResult,
+    },
+    /// The delay before a retry has passed.
+    BackoffElapsed,
+    /// A tool call got past its gate and is about to run.
+    ToolAdmitted { position: usize },
+    /// A tool call was run or refused.
+    ToolFinished {
+        position: usize,
+        outcome: ToolOutcome,
+        executed: ExecutedToolCall,
+    },
+    /// Progress is stored.
+    Saved,
+    /// Progress could not be stored.
+    SaveFailed(ActonAIError),
+}
+
+/// Why a provider did not serve a round.
+#[derive(Debug)]
+pub(super) enum Unserved {
+    /// It cannot be used now: its circuit is open, or its rounds keep failing.
+    Unavailable(String),
+    /// The budget refused, or the request could not be sent.
+    Rejected(ActonAIError),
+}
+
+/// What an attempt at compaction cost and produced.
+#[derive(Debug, Default)]
+pub(super) struct CompactionPass {
+    /// Whether a summary was requested. It is a paid round like any other.
+    pub(super) dispatched: bool,
+    pub(super) usage: Usage,
+    pub(super) token_count: usize,
+    /// The shorter history, when the summary was usable.
+    pub(super) compacted: Option<(Vec<Message>, CompactionRecord)>,
+}
+
+/// Something to announce. Nothing waits on the outcome.
+#[derive(Debug)]
+pub(super) enum Notice {
+    /// The history was replaced by a shorter one.
+    Compacted(crate::memory::CompactionOutcome),
+    /// One provider did not serve; the next is being tried.
+    FailedOver { from: String, to: String },
+    /// The model published a plan.
+    PlanUpdated {
+        correlation_id: CorrelationId,
+        tool_call_id: String,
+        plan: Plan,
+    },
+    /// A call was deliberately not run again, because an earlier attempt may
+    /// already have completed it.
+    LeftUncertain {
+        correlation_id: CorrelationId,
+        call: ToolCall,
+        feedback: String,
+    },
+}
+
+/// Work whose outcome the machine waits for.
+#[derive(Debug)]
+pub(super) enum Command {
+    /// Shorten this history if the policy calls for it.
+    Compact(Vec<Message>),
+    /// Ask whether a provider may take the round.
+    Admit { candidate: usize },
+    /// Send the round to a provider.
+    Dispatch {
+        candidate: usize,
+        /// Which request of the turn this is, counting from one.
+        dispatch: usize,
+        messages: Vec<Message>,
+        tool_choice: Option<ToolChoice>,
+    },
+    /// Let this much time pass.
+    BackOff(Duration),
+    /// Gate a tool call and run it if admitted.
+    ///
+    /// Reported on twice when the call is admitted: [`Event::ToolAdmitted`]
+    /// may call for another command while the tool is still running.
+    RunTool {
+        /// Where the call stands in its round, to report it by.
+        position: usize,
+        correlation_id: CorrelationId,
+        call: ToolCall,
+    },
+    /// Store progress, so an interrupted turn resumes from here.
+    SaveProgress(Box<RoundProgress>),
+    /// Store the finished turn.
+    SaveAnswer(Box<RoundProgress>, Box<FinalAnswer>),
+}
+
+/// How a turn ended.
+#[derive(Debug)]
+pub(super) struct Completion {
+    pub(super) response: CollectedResponse,
+    /// The validated answer or proposal, when one was being extracted.
+    pub(super) structured_output: Option<serde_json::Value>,
+}
+
+/// What to do after an event: publish the notices in order, then act.
+#[derive(Debug)]
+pub(super) struct Step {
+    pub(super) notices: Vec<Notice>,
+    pub(super) next: Next,
+}
+
+/// The action that follows a step's notices.
+#[derive(Debug)]
+pub(super) enum Next {
+    /// Do this and report back.
+    Perform(Command),
+    /// Nothing until one of the running tool calls reports.
+    Wait,
+    /// The turn is over.
+    Finish(Result<Box<Completion>, ActonAIError>),
+}
+
+impl Step {
+    fn perform(command: Command) -> Self {
+        Self {
+            notices: Vec::new(),
+            next: Next::Perform(command),
+        }
+    }
+
+    fn fail(error: ActonAIError) -> Self {
+        Self {
+            notices: Vec::new(),
+            next: Next::Finish(Err(error)),
+        }
+    }
+
+    /// Publishes `earlier` before anything this step already announces.
+    fn after(mut self, mut earlier: Vec<Notice>) -> Self {
+        earlier.append(&mut self.notices);
+        self.notices = earlier;
+        self
+    }
+}
+
+/// One round's walk along the provider chain.
+#[derive(Debug, Default)]
+struct Walk {
+    /// The provider being tried.
+    candidate: usize,
+    /// Why each earlier provider did not serve.
+    failures: Vec<ProviderAttempt>,
+    /// Retries spent on this provider after transient failures.
+    retries: u32,
+    /// Retries spent on this provider correcting the model's tool calls.
+    corrections: u32,
+}
+
+/// What to do once progress is stored.
+#[derive(Debug)]
+enum AfterSave {
+    /// Start the round's next call, wait for those running, or close the round.
+    NextCall(ToolRound),
+    /// Run the call at this position, just marked as started.
+    RunCall(ToolRound, usize),
+    BeginRound,
+    Finish(Box<Completion>),
+}
+
+/// Where the turn is.
+#[derive(Debug)]
+enum Phase {
+    Ready(Option<ToolRound>),
+    Compacting,
+    Admitting(Walk),
+    AwaitingModel(Walk),
+    BackingOff(Walk),
+    RunningTools(ToolRound),
+    Saving(AfterSave),
+    Finished,
+}
+
+impl Phase {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Ready(_) => "ready",
+            Self::Compacting => "compacting",
+            Self::Admitting(_) => "admitting",
+            Self::AwaitingModel(_) => "awaiting_model",
+            Self::BackingOff(_) => "backing_off",
+            Self::RunningTools(_) => "running_tools",
+            Self::Saving(_) => "saving",
+            Self::Finished => "finished",
+        }
+    }
+}
+
+/// The one owner of a running turn's state.
+#[derive(Debug)]
+pub(super) struct TurnMachine {
+    config: TurnConfig,
+    phase: Phase,
+    messages: Vec<Message>,
+    /// Rounds begun, which is what `max_rounds` bounds.
+    rounds: usize,
+    /// Requests sent, retries and summaries included.
+    dispatches: usize,
+    executed: Vec<ExecutedToolCall>,
+    token_count: usize,
+    usage: Usage,
+    resume_attempts: u32,
+    plan: Option<Plan>,
+    compactions: Vec<CompactionRecord>,
+    /// Whether the next round must record an answer rather than keep working.
+    force_structured: bool,
+    /// Whether the model was already asked once to record its answer.
+    nudged: bool,
+    /// Answers rejected by validation so far.
+    repairs: usize,
+}
+
+impl TurnMachine {
+    pub(super) fn new(config: TurnConfig, seed: TurnSeed) -> Self {
+        // With no tools to work through there is nothing to do but answer.
+        let force_structured = config.structured.is_some() && !config.has_caller_tools;
+        Self {
+            config,
+            phase: Phase::Ready(seed.interrupted),
+            messages: seed.messages,
+            rounds: seed.rounds_completed,
+            dispatches: 0,
+            executed: seed.tool_calls,
+            token_count: seed.token_count,
+            usage: seed.usage,
+            resume_attempts: seed.resume_attempts,
+            plan: None,
+            compactions: Vec::new(),
+            force_structured,
+            nudged: false,
+            repairs: 0,
+        }
+    }
+
+    /// Requests sent so far.
+    pub(super) const fn dispatches(&self) -> usize {
+        self.dispatches
+    }
+
+    /// Everything spent so far, including on failed rounds.
+    pub(super) const fn usage(&self) -> Usage {
+        self.usage
+    }
+
+    /// Advances the turn past `event`.
+    pub(super) fn step(&mut self, event: Event) -> Step {
+        match (std::mem::replace(&mut self.phase, Phase::Finished), event) {
+            (Phase::Ready(None), Event::Started) => self.begin_round(),
+            (Phase::Ready(Some(round)), Event::Started) => self.next_call(round),
+            (Phase::Compacting, Event::Compacted(pass)) => self.compacted(pass),
+            (Phase::Admitting(walk), Event::Admitted) => self.dispatch(walk),
+            (Phase::Admitting(walk) | Phase::AwaitingModel(walk), Event::Unserved(why)) => {
+                self.unserved(walk, why)
+            }
+            (
+                Phase::AwaitingModel(walk),
+                Event::RoundEnded {
+                    correlation_id,
+                    result,
+                },
+            ) => self.round_ended(walk, correlation_id, result),
+            (Phase::BackingOff(walk), Event::BackoffElapsed) => self.dispatch(walk),
+            (Phase::RunningTools(mut round), Event::ToolAdmitted { position }) => {
+                round.decided(position);
+                self.next_call(round)
+            }
+            (
+                Phase::RunningTools(round),
+                Event::ToolFinished {
+                    position,
+                    outcome,
+                    executed,
+                },
+            ) => self.tool_finished(round, position, &outcome, executed),
+            (Phase::Saving(next), Event::Saved) => self.resume(next),
+            (Phase::Saving(_), Event::SaveFailed(error)) => Step::fail(error),
+            (phase, _) => Step::fail(ActonAIError::prompt_failed(format!(
+                "the turn received an event it cannot accept while {}",
+                phase.name(),
+            ))),
+        }
+    }
+
+    fn begin_round(&mut self) -> Step {
+        self.rounds += 1;
+        if self.rounds > self.config.max_rounds {
+            return Step::fail(ActonAIError::prompt_failed(format!(
+                "exceeded maximum tool rounds ({})",
+                self.config.max_rounds,
+            )));
+        }
+        // Before a provider is chosen: every provider in the chain gets the
+        // same history, and failing over must not decide whether it shrank.
+        if self.config.compacts {
+            self.phase = Phase::Compacting;
+            return Step::perform(Command::Compact(self.messages.clone()));
+        }
+        self.walk_providers()
+    }
+
+    fn compacted(&mut self, pass: CompactionPass) -> Step {
+        self.dispatches += usize::from(pass.dispatched);
+        self.token_count += pass.token_count;
+        self.usage += pass.usage;
+
+        let mut notices = Vec::new();
+        if let Some((messages, record)) = pass.compacted {
+            self.messages = messages;
+            notices.push(Notice::Compacted(record.outcome));
+            self.compactions.push(record);
+        }
+        self.walk_providers().after(notices)
+    }
+
+    fn walk_providers(&mut self) -> Step {
+        self.fit_history();
+        self.admit(Walk::default())
+    }
+
+    /// Truncates a history that would not fit the request.
+    ///
+    /// Compaction is best effort and often not configured. Without this hard
+    /// bound, one oversized tool result costs the whole turn when the
+    /// provider rejects the prompt.
+    fn fit_history(&mut self) {
+        let Some(window) = &self.config.window else {
+            return;
+        };
+        let estimated = window.estimate_total_tokens(&self.messages);
+        if estimated <= window.available_tokens() {
+            return;
+        }
+        let fitted = window.fit_messages(&self.messages);
+        tracing::warn!(
+            estimated_tokens = estimated,
+            available_tokens = window.available_tokens(),
+            messages_before = self.messages.len(),
+            messages_after = fitted.len(),
+            "history exceeded the context window; truncated to fit"
+        );
+        self.messages = fitted;
+    }
+
+    fn admit(&mut self, walk: Walk) -> Step {
+        let candidate = walk.candidate;
+        self.phase = Phase::Admitting(walk);
+        Step::perform(Command::Admit { candidate })
+    }
+
+    fn dispatch(&mut self, walk: Walk) -> Step {
+        // Counted here so a turn refused by its budget reports only the
+        // requests that went out.
+        self.dispatches += 1;
+        let command = Command::Dispatch {
+            candidate: walk.candidate,
+            dispatch: self.dispatches,
+            messages: self.messages.clone(),
+            // Constrained only while extracting: a plain prompt sends no
+            // `tool_choice` at all.
+            tool_choice: self
+                .config
+                .structured
+                .as_ref()
+                .map(|spec| spec.tool_choice(self.force_structured)),
+        };
+        self.phase = Phase::AwaitingModel(walk);
+        Step::perform(command)
+    }
+
+    /// Moves on to the next provider, or fails when there is none.
+    ///
+    /// Without a chain the caller gets the provider's own error rather than a
+    /// one-entry list of providers that failed.
+    fn unserved(&mut self, mut walk: Walk, why: Unserved) -> Step {
+        let chained = self.config.providers.len() > 1;
+        let reason = match why {
+            Unserved::Rejected(error) if !chained => return Step::fail(error),
+            Unserved::Rejected(error) => error.to_string(),
+            Unserved::Unavailable(reason) => reason,
+        };
+
+        let provider = self.provider(walk.candidate);
+        tracing::warn!(%provider, %reason, "provider did not serve the round");
+        walk.failures
+            .push(ProviderAttempt::new(provider.clone(), reason));
+        walk.candidate += 1;
+
+        let Some(next) = self.config.providers.get(walk.candidate) else {
+            return Step::fail(ActonAIError::all_providers_failed(walk.failures));
+        };
+        let notice = Notice::FailedOver {
+            from: provider,
+            to: next.clone(),
+        };
+        walk.retries = 0;
+        walk.corrections = 0;
+        self.admit(walk).after(vec![notice])
+    }
+
+    fn provider(&self, candidate: usize) -> String {
+        self.config
+            .providers
+            .get(candidate)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn round_ended(
+        &mut self,
+        walk: Walk,
+        correlation_id: CorrelationId,
+        result: RoundResult,
+    ) -> Step {
+        // Spent whether or not the answer is usable.
+        self.token_count += result.token_count;
+        self.usage += result.usage;
+
+        if result.stop_reason == StopReason::Error {
+            return self.round_failed(walk, result.transient_error);
+        }
+        if walk.candidate > 0 {
+            tracing::info!(
+                primary = %self.provider(0),
+                served_by = %self.provider(walk.candidate),
+                "round served by a failover provider",
+            );
+        }
+        self.round_served(correlation_id, result)
+    }
+
+    /// Retries a failed round when another request could succeed.
+    fn round_failed(&mut self, mut walk: Walk, transient_error: Option<String>) -> Step {
+        let provider = self.provider(walk.candidate);
+
+        if let Some(reason) = transient_error {
+            // A tool call the provider rejected is the model's mistake. The
+            // corrected request carries new feedback, so it has its own
+            // allowance and needs no delay.
+            if let Some(correction) = tool_call_correction(&reason) {
+                if walk.corrections < MAX_CORRECTION_ROUNDS {
+                    walk.corrections += 1;
+                    if self.messages.last().map(|m| m.content.as_str()) != Some(correction.as_str())
+                    {
+                        self.messages.push(Message::user(correction));
+                    }
+                    tracing::warn!(
+                        %provider,
+                        attempt = walk.corrections,
+                        max_attempts = MAX_CORRECTION_ROUNDS,
+                        reason,
+                        "provider rejected the model's tool call; retrying with feedback"
+                    );
+                    return self.dispatch(walk);
+                }
+            } else if walk.retries < MAX_STREAM_RETRIES {
+                walk.retries += 1;
+                tracing::warn!(
+                    %provider,
+                    attempt = walk.retries,
+                    max_attempts = MAX_STREAM_RETRIES + 1,
+                    reason,
+                    "round failed transiently; dispatching it again"
+                );
+                let delay = STREAM_RETRY_BACKOFF * walk.retries;
+                self.phase = Phase::BackingOff(walk);
+                return Step::perform(Command::BackOff(delay));
+            }
+        }
+
+        let why = if self.config.providers.len() > 1 {
+            Unserved::Unavailable("the round failed; see provider logs for details".to_string())
+        } else {
+            Unserved::Rejected(ActonAIError::prompt_failed(
+                "LLM request failed; see provider logs for details",
+            ))
+        };
+        self.unserved(walk, why)
+    }
+
+    fn round_served(&mut self, correlation_id: CorrelationId, result: RoundResult) -> Step {
+        let RoundResult {
+            text,
+            stop_reason,
+            tool_calls,
+            ..
+        } = result;
+
+        // A recorded answer ends the turn whatever the stop reason says:
+        // providers are not consistent about reporting `ToolUse` when the
+        // only call is the one that records the answer.
+        if let Some(spec) = &self.config.structured {
+            match spec.capture(&tool_calls) {
+                Err(error) => return Step::fail(error),
+                Ok(Capture::Continue) => {}
+                Ok(Capture::Complete(answer)) => {
+                    if tool_calls.len() > 1 {
+                        tracing::debug!(
+                            skipped = tool_calls.len() - 1,
+                            "structured_output captured, skipping sibling tools"
+                        );
+                    }
+                    return self.finish(text, stop_reason, Some(answer));
+                }
+                Ok(Capture::Repair { call, error }) => {
+                    self.repairs += 1;
+                    if self.repairs > MAX_VALIDATION_REPAIRS {
+                        return Step::fail(repairs_exhausted_error(&error, &call.arguments));
+                    }
+                    // Echo one call with one result. Its siblings did not run
+                    // and cannot be given a result.
+                    self.messages
+                        .push(Message::assistant_with_tools(text, vec![call.clone()]));
+                    self.messages
+                        .push(Message::tool(&call.id, spec.feedback(&error)));
+                    self.force_structured = true;
+                    return self.begin_round();
+                }
+            }
+        }
+
+        if stop_reason == StopReason::ToolUse && !tool_calls.is_empty() {
+            let round = ToolRound::requested(correlation_id, text, tool_calls);
+            return self.save_then(AfterSave::NextCall(round));
+        }
+        if self.config.structured.is_none() {
+            return self.finish(text, stop_reason, None);
+        }
+
+        // The turn ended in prose with no answer recorded. Ask once.
+        if self.nudged {
+            return Step::fail(ActonAIError::extraction(
+                "the model ended its turn without calling structured_output, \
+                 even after being asked to record its answer",
+            ));
+        }
+        self.nudged = true;
+        self.force_structured = true;
+        if !text.is_empty() {
+            self.messages.push(Message::assistant(text));
+        }
+        self.messages.push(Message::user(STRUCTURED_OUTPUT_NUDGE));
+        self.begin_round()
+    }
+
+    /// Starts the next call if it may start now, waits if it may not, and
+    /// closes a round with none left.
+    ///
+    /// Only a round left by an earlier attempt can hold calls that are
+    /// already resolved: a finished one is reused, and a started one runs
+    /// again only if its tool is idempotent.
+    fn next_call(&mut self, mut round: ToolRound) -> Step {
+        let mut notices = Vec::new();
+        while let Some(entry) = round.ledger.calls.get(round.next) {
+            let idempotent = self.config.idempotent_tools.contains(&entry.call.name);
+            match resolve_pending_call(&entry.state, &entry.call.name, idempotent) {
+                PendingCallAction::UseStored { .. } => round.next += 1,
+                PendingCallAction::Uncertain { feedback } => {
+                    // Not settled while calls are running: the step that waits
+                    // for them stores nothing, and a crash would then have
+                    // this call reported twice.
+                    if !round.running.is_empty() {
+                        return self.wait(round).after(notices);
+                    }
+                    let call = entry.call.clone();
+                    let executed = ExecutedToolCall::error(
+                        &call.id,
+                        &call.name,
+                        call.arguments.clone(),
+                        feedback.clone(),
+                    );
+                    // Settled: another resume reads this answer back instead
+                    // of reporting the call again.
+                    round.settle(round.next, feedback.clone(), executed);
+                    round.next += 1;
+                    notices.push(Notice::LeftUncertain {
+                        correlation_id: round.correlation_id.clone(),
+                        call,
+                        feedback,
+                    });
+                }
+                PendingCallAction::Execute => {
+                    if !round.has_room_for_next(&self.config.parallel_tools) {
+                        return self.wait(round).after(notices);
+                    }
+                    // Stored as started before it runs, so a crash during the
+                    // call can be told apart from one before it.
+                    let position = round.start_next();
+                    return self
+                        .save_then(AfterSave::RunCall(round, position))
+                        .after(notices);
+                }
+            }
+        }
+        if round.running.is_empty() {
+            self.close_round(round).after(notices)
+        } else {
+            self.wait(round).after(notices)
+        }
+    }
+
+    fn wait(&mut self, round: ToolRound) -> Step {
+        self.phase = Phase::RunningTools(round);
+        Step {
+            notices: Vec::new(),
+            next: Next::Wait,
+        }
+    }
+
+    fn run_call(&mut self, round: ToolRound, position: usize) -> Step {
+        let Some(entry) = round.ledger.calls.get(position) else {
+            return self.next_call(round);
+        };
+        let mut call = entry.call.clone();
+        // This tool reports on the turn's own history, which only the machine
+        // holds. The call the model made, not this one, goes into the history.
+        if call.name == GET_CONTEXT_REMAINING_TOOL {
+            call.arguments =
+                inject_context_state(&call.arguments, self.config.window.as_ref(), &self.messages);
+        }
+        let correlation_id = round.correlation_id.clone();
+        self.phase = Phase::RunningTools(round);
+        Step::perform(Command::RunTool {
+            position,
+            correlation_id,
+            call,
+        })
+    }
+
+    fn tool_finished(
+        &mut self,
+        mut round: ToolRound,
+        position: usize,
+        outcome: &ToolOutcome,
+        executed: ExecutedToolCall,
+    ) -> Step {
+        let mut notices = Vec::new();
+        if let ToolOutcome::Ran(Ok(value)) = outcome {
+            if let Some(plan) = plan_from_tool_result(&executed.name, value) {
+                notices.push(Notice::PlanUpdated {
+                    correlation_id: round.correlation_id.clone(),
+                    tool_call_id: executed.id.clone(),
+                    plan: plan.clone(),
+                });
+                self.plan = Some(plan);
+            }
+        }
+        round.settle(position, outcome.as_tool_result(), executed);
+        self.save_then(AfterSave::NextCall(round)).after(notices)
+    }
+
+    /// Adds a finished round to the history, ready for the next request.
+    fn close_round(&mut self, round: ToolRound) -> Step {
+        self.executed.extend(round.executed.into_values());
+        let mut calls = Vec::new();
+        let mut answers = Vec::new();
+        for PendingToolCall { call, state } in round.ledger.calls {
+            if let PendingCallState::Completed { result } = state {
+                answers.push(Message::tool(&call.id, result));
+            }
+            calls.push(call);
+        }
+        self.messages.push(Message::assistant_with_tools(
+            round.ledger.assistant_text,
+            calls,
+        ));
+        self.messages.extend(answers);
+        self.save_then(AfterSave::BeginRound)
+    }
+
+    fn finish(
+        &mut self,
+        text: String,
+        stop_reason: StopReason,
+        structured_output: Option<serde_json::Value>,
+    ) -> Step {
+        let answer = FinalAnswer {
+            text: text.clone(),
+            stop_reason,
+            structured_output: structured_output.clone(),
+        };
+        let response = CollectedResponse::with_tool_calls(
+            text,
+            stop_reason,
+            self.token_count,
+            self.executed.clone(),
+        )
+        .with_usage(self.usage)
+        .with_plan(self.plan.take())
+        .with_compactions(std::mem::take(&mut self.compactions));
+        let completion = Box::new(Completion {
+            response,
+            structured_output,
+        });
+
+        if !self.config.checkpointed {
+            return self.resume(AfterSave::Finish(completion));
+        }
+        self.phase = Phase::Saving(AfterSave::Finish(completion));
+        Step::perform(Command::SaveAnswer(
+            Box::new(self.progress(None)),
+            Box::new(answer),
+        ))
+    }
+
+    /// Stores progress and then continues, or just continues when the turn is
+    /// not checkpointed.
+    fn save_then(&mut self, next: AfterSave) -> Step {
+        if !self.config.checkpointed {
+            return self.resume(next);
+        }
+        let round = match &next {
+            AfterSave::NextCall(round) | AfterSave::RunCall(round, _) => Some(round),
+            AfterSave::BeginRound | AfterSave::Finish(_) => None,
+        };
+        let progress = Box::new(self.progress(round));
+        self.phase = Phase::Saving(next);
+        Step::perform(Command::SaveProgress(progress))
+    }
+
+    fn resume(&mut self, next: AfterSave) -> Step {
+        match next {
+            AfterSave::NextCall(round) => self.next_call(round),
+            AfterSave::RunCall(round, position) => self.run_call(round, position),
+            AfterSave::BeginRound => self.begin_round(),
+            AfterSave::Finish(completion) => Step {
+                notices: Vec::new(),
+                next: Next::Finish(Ok(completion)),
+            },
+        }
+    }
+
+    fn progress(&self, round: Option<&ToolRound>) -> RoundProgress {
+        let mut tool_calls = self.executed.clone();
+        if let Some(round) = round {
+            tool_calls.extend(round.executed.values().cloned());
+        }
+        RoundProgress {
+            rounds_completed: self.rounds,
+            messages: self.messages.clone(),
+            tool_calls,
+            token_count: self.token_count,
+            usage: self.usage,
+            resume_attempts: self.resume_attempts,
+            pending_round: round.map(|round| round.ledger.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolError;
+    use serde_json::json;
+
+    fn config() -> TurnConfig {
+        TurnConfig {
+            providers: vec!["primary".to_string()],
+            max_rounds: 5,
+            structured: None,
+            has_caller_tools: true,
+            idempotent_tools: HashSet::new(),
+            parallel_tools: HashSet::new(),
+            window: None,
+            compacts: false,
+            checkpointed: false,
+        }
+    }
+
+    fn seed() -> TurnSeed {
+        TurnSeed {
+            messages: vec![Message::user("question")],
+            ..TurnSeed::default()
+        }
+    }
+
+    fn call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: json!({}),
+        }
+    }
+
+    fn round(text: &str, stop_reason: StopReason, tool_calls: Vec<ToolCall>) -> Event {
+        Event::RoundEnded {
+            correlation_id: CorrelationId::new(),
+            result: RoundResult {
+                text: text.to_string(),
+                stop_reason,
+                token_count: 2,
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    ..Usage::default()
+                },
+                tool_calls,
+                model: "model".to_string(),
+                transient_error: None,
+            },
+        }
+    }
+
+    fn answer(text: &str) -> Event {
+        round(text, StopReason::EndTurn, Vec::new())
+    }
+
+    fn failed(transient_error: Option<&str>) -> Event {
+        let mut event = round("", StopReason::Error, Vec::new());
+        if let Event::RoundEnded { result, .. } = &mut event {
+            result.transient_error = transient_error.map(str::to_string);
+        }
+        event
+    }
+
+    /// The call at `position` returned `result`.
+    fn ran(position: usize, call: &ToolCall, result: serde_json::Value) -> Event {
+        Event::ToolFinished {
+            position,
+            outcome: ToolOutcome::Ran(Ok(result.clone())),
+            executed: ExecutedToolCall::success(
+                &call.id,
+                &call.name,
+                call.arguments.clone(),
+                result,
+            ),
+        }
+    }
+
+    #[track_caller]
+    fn command(step: Step) -> Command {
+        match step.next {
+            Next::Perform(command) => command,
+            Next::Wait => panic!("the turn has nothing to do"),
+            Next::Finish(result) => panic!("the turn ended early: {result:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn completed(step: Step) -> Completion {
+        match step.next {
+            Next::Finish(Ok(completion)) => *completion,
+            other => panic!("the turn did not complete: {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn failure(step: Step) -> String {
+        match step.next {
+            Next::Finish(Err(error)) => error.to_string(),
+            other => panic!("the turn did not fail: {other:?}"),
+        }
+    }
+
+    /// Admits the round and returns the messages it would send.
+    #[track_caller]
+    fn admit(machine: &mut TurnMachine) -> Vec<Message> {
+        match command(machine.step(Event::Admitted)) {
+            Command::Dispatch { messages, .. } => messages,
+            other => panic!("expected a dispatch, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn start(config: TurnConfig) -> TurnMachine {
+        let mut machine = TurnMachine::new(config, seed());
+        let first = command(machine.step(Event::Started));
+        assert!(matches!(first, Command::Admit { candidate: 0 }));
+        machine
+    }
+
+    #[test]
+    fn a_plain_answer_ends_the_turn() {
+        let mut machine = start(config());
+        assert_eq!(admit(&mut machine), seed().messages);
+
+        let completion = completed(machine.step(answer("hello")));
+
+        assert_eq!(completion.response.text, "hello");
+        assert_eq!(completion.response.token_count, 2);
+        assert_eq!(completion.response.usage.input_tokens, 10);
+        assert_eq!(machine.dispatches(), 1);
+    }
+
+    #[test]
+    fn tool_calls_run_in_order_and_their_results_reach_the_next_round() {
+        let (first, second) = (call("1", "read"), call("2", "read"));
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        let step = machine.step(round(
+            "looking",
+            StopReason::ToolUse,
+            vec![first.clone(), second.clone()],
+        ));
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call == first));
+
+        let step = machine.step(ran(0, &first, json!("a")));
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call == second));
+
+        let step = machine.step(Event::ToolFinished {
+            position: 1,
+            outcome: ToolOutcome::Ran(Err(ToolError::not_found("read"))),
+            executed: ExecutedToolCall::error("2", "read", json!({}), "missing"),
+        });
+        assert!(matches!(command(step), Command::Admit { candidate: 0 }));
+
+        let messages = admit(&mut machine);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[1],
+            Message::assistant_with_tools("looking", vec![first, second])
+        );
+        assert_eq!(messages[2], Message::tool("1", "\"a\""));
+        assert!(messages[3].content.starts_with("Error: "));
+
+        let response = completed(machine.step(answer("done"))).response;
+        assert_eq!(response.tool_calls.len(), 2);
+        assert_eq!(response.usage.input_tokens, 20);
+    }
+
+    #[test]
+    fn a_turn_stops_at_its_round_limit() {
+        let read = call("1", "read");
+        let mut machine = start(TurnConfig {
+            max_rounds: 1,
+            ..config()
+        });
+        admit(&mut machine);
+        machine.step(round("", StopReason::ToolUse, vec![read.clone()]));
+
+        let error = failure(machine.step(ran(0, &read, json!(1))));
+
+        assert!(
+            error.contains("exceeded maximum tool rounds (1)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_stream_is_retried_with_growing_delays_and_then_fails() {
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        for attempt in 1..=MAX_STREAM_RETRIES {
+            let step = machine.step(failed(Some("connection reset")));
+            assert!(
+                matches!(command(step), Command::BackOff(delay) if delay == STREAM_RETRY_BACKOFF * attempt)
+            );
+            let step = machine.step(Event::BackoffElapsed);
+            assert!(matches!(command(step), Command::Dispatch { .. }));
+        }
+
+        let error = failure(machine.step(failed(Some("connection reset"))));
+        assert!(error.contains("LLM request failed"), "{error}");
+        assert_eq!(machine.dispatches(), 3);
+        assert_eq!(
+            machine.usage().input_tokens,
+            30,
+            "failed rounds are paid for"
+        );
+    }
+
+    #[test]
+    fn a_permanent_failure_is_not_retried() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        failure(machine.step(failed(None)));
+        assert_eq!(machine.dispatches(), 1);
+    }
+
+    #[test]
+    fn a_rejected_tool_call_is_retried_at_once_with_feedback() {
+        let reason = "stream interrupted mid-stream: attempted to call tool 'nope' \
+                      which was not in request.tools";
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        for _ in 0..2 {
+            let Command::Dispatch { messages, .. } = command(machine.step(failed(Some(reason))))
+            else {
+                panic!("a correction needs no delay");
+            };
+            assert_eq!(messages.len(), 2, "the same feedback is not repeated");
+            assert!(messages[1].content.contains("'nope'"));
+        }
+    }
+
+    #[test]
+    fn an_unchained_refusal_is_the_callers_own_error() {
+        let mut machine = start(config());
+        let refusal = ActonAIError::provider_error("over budget");
+        let expected = refusal.to_string();
+        let step = machine.step(Event::Unserved(Unserved::Rejected(refusal)));
+        assert_eq!(failure(step), expected);
+        assert_eq!(machine.dispatches(), 0);
+    }
+
+    #[test]
+    fn a_chain_is_walked_to_its_end() {
+        let mut machine = start(TurnConfig {
+            providers: vec!["primary".to_string(), "backup".to_string()],
+            ..config()
+        });
+
+        let step = machine.step(Event::Unserved(Unserved::Unavailable(
+            "circuit open".to_string(),
+        )));
+        assert!(matches!(
+            step.notices.as_slice(),
+            [Notice::FailedOver { from, to }] if from == "primary" && to == "backup"
+        ));
+        assert!(matches!(command(step), Command::Admit { candidate: 1 }));
+        admit(&mut machine);
+
+        let error = failure(machine.step(failed(None)));
+        assert!(error.contains("`primary`: circuit open"), "{error}");
+        assert!(error.contains("`backup`: the round failed"), "{error}");
+    }
+
+    #[test]
+    fn each_round_starts_from_the_first_provider() {
+        let read = call("1", "read");
+        let mut machine = start(TurnConfig {
+            providers: vec!["primary".to_string(), "backup".to_string()],
+            ..config()
+        });
+        machine.step(Event::Unserved(Unserved::Unavailable("open".to_string())));
+        admit(&mut machine);
+        machine.step(round("", StopReason::ToolUse, vec![read.clone()]));
+        let step = machine.step(ran(0, &read, json!(1)));
+        assert!(matches!(command(step), Command::Admit { candidate: 0 }));
+    }
+
+    /// The states a checkpoint shows for a round's calls.
+    #[track_caller]
+    fn ledger(step: Step) -> Option<Vec<PendingCallState>> {
+        match command(step) {
+            Command::SaveProgress(progress) => progress
+                .pending_round
+                .map(|round| round.calls.into_iter().map(|entry| entry.state).collect()),
+            other => panic!("expected progress to be saved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_checkpointed_call_is_stored_before_and_after_it_runs() {
+        use PendingCallState::{Completed, Pending, Started};
+        let read = call("1", "read");
+        let mut machine = start(TurnConfig {
+            checkpointed: true,
+            ..config()
+        });
+        admit(&mut machine);
+
+        let step = machine.step(round("", StopReason::ToolUse, vec![read.clone()]));
+        assert_eq!(ledger(step), Some(vec![Pending]));
+        assert_eq!(ledger(machine.step(Event::Saved)), Some(vec![Started]));
+
+        let step = machine.step(Event::Saved);
+        assert!(matches!(command(step), Command::RunTool { .. }));
+
+        let done = Completed {
+            result: "1".to_string(),
+        };
+        let step = machine.step(ran(0, &read, json!(1)));
+        assert_eq!(ledger(step), Some(vec![done]));
+        assert_eq!(ledger(machine.step(Event::Saved)), None, "the round closed");
+
+        assert!(matches!(
+            command(machine.step(Event::Saved)),
+            Command::Admit { .. }
+        ));
+        admit(&mut machine);
+        let step = machine.step(answer("done"));
+        assert!(matches!(command(step), Command::SaveAnswer(..)));
+        assert_eq!(completed(machine.step(Event::Saved)).response.text, "done");
+    }
+
+    #[test]
+    fn a_failed_save_stops_the_turn_before_the_tool_runs() {
+        let mut machine = start(TurnConfig {
+            checkpointed: true,
+            ..config()
+        });
+        admit(&mut machine);
+        machine.step(round("", StopReason::ToolUse, vec![call("1", "read")]));
+        let error = failure(machine.step(Event::SaveFailed(ActonAIError::prompt_failed("full"))));
+        assert!(error.contains("full"), "{error}");
+    }
+
+    #[test]
+    fn an_interrupted_round_is_settled_before_anything_is_dispatched() {
+        let entry = |id: &str, name: &str, state| PendingToolCall {
+            call: call(id, name),
+            state,
+        };
+        let interrupted = ToolRound::interrupted(
+            CorrelationId::new(),
+            PendingRound {
+                assistant_text: "before the crash".to_string(),
+                calls: vec![
+                    entry(
+                        "1",
+                        "write",
+                        PendingCallState::Completed {
+                            result: "kept".to_string(),
+                        },
+                    ),
+                    entry("2", "write", PendingCallState::Started),
+                    entry("3", "read", PendingCallState::Started),
+                    entry("4", "write", PendingCallState::Pending),
+                ],
+            },
+        );
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                idempotent_tools: HashSet::from(["read".to_string()]),
+                ..config()
+            },
+            TurnSeed {
+                rounds_completed: 1,
+                interrupted: Some(interrupted),
+                ..seed()
+            },
+        );
+
+        let step = machine.step(Event::Started);
+        assert!(matches!(
+            step.notices.as_slice(),
+            [Notice::LeftUncertain { call, .. }] if call.id == "2"
+        ));
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call.id == "3"));
+        let step = machine.step(ran(2, &call("3", "read"), json!(3)));
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call.id == "4"));
+        machine.step(ran(3, &call("4", "write"), json!(4)));
+
+        let messages = admit(&mut machine);
+        let results: Vec<&str> = messages[2..].iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(results[0], "kept");
+        assert!(results[1].contains("NOT re-run"), "{}", results[1]);
+        assert_eq!(results[2..], ["3", "4"]);
+    }
+
+    #[test]
+    fn settling_a_round_stores_each_call_so_a_second_crash_cannot_repeat_it() {
+        use PendingCallState::{Completed, Pending, Started};
+        let entry = |id: &str, state| PendingToolCall {
+            call: call(id, "write"),
+            state,
+        };
+        let interrupted = ToolRound::interrupted(
+            CorrelationId::new(),
+            PendingRound {
+                assistant_text: String::new(),
+                calls: vec![entry("1", Started), entry("2", Pending)],
+            },
+        );
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                checkpointed: true,
+                ..config()
+            },
+            TurnSeed {
+                rounds_completed: 1,
+                interrupted: Some(interrupted),
+                ..seed()
+            },
+        );
+
+        // The first call is reported as uncertain, and that is settled too:
+        // another resume must not report it a second time.
+        let states = ledger(machine.step(Event::Started)).expect("the round is still open");
+        assert!(
+            matches!(&states[0], Completed { result } if result.contains("NOT re-run")),
+            "{states:?}"
+        );
+        assert_eq!(states[1], Started, "stored before it runs");
+
+        let step = machine.step(Event::Saved);
+        assert!(matches!(command(step), Command::RunTool { call, .. } if call.id == "2"));
+        let states = ledger(machine.step(ran(1, &call("2", "write"), json!(2))));
+        assert!(
+            matches!(&states.expect("the round is still open")[1], Completed { result } if result == "2")
+        );
+    }
+
+    /// A turn whose `read` calls may overlap, with one round of `calls` asked
+    /// for. Returns the first step of that round.
+    #[track_caller]
+    fn overlapping(checkpointed: bool, calls: &[ToolCall]) -> (TurnMachine, Step) {
+        let mut machine = start(TurnConfig {
+            parallel_tools: HashSet::from(["read".to_string()]),
+            checkpointed,
+            ..config()
+        });
+        admit(&mut machine);
+        let step = machine.step(round("", StopReason::ToolUse, calls.to_vec()));
+        (machine, step)
+    }
+
+    /// The call a step starts, or `None` when it waits for those running.
+    #[track_caller]
+    fn started(step: Step) -> Option<String> {
+        match step.next {
+            Next::Perform(Command::RunTool { call, .. }) => Some(call.id),
+            Next::Wait => None,
+            other => panic!("the round should still be open, got {other:?}"),
+        }
+    }
+
+    fn admitted(position: usize) -> Event {
+        Event::ToolAdmitted { position }
+    }
+
+    fn reads(count: usize) -> Vec<ToolCall> {
+        (1..=count)
+            .map(|id| call(&id.to_string(), "read"))
+            .collect()
+    }
+
+    #[test]
+    fn neighbouring_parallel_calls_overlap_and_are_reported_in_the_order_asked() {
+        let calls = reads(2);
+        let (mut machine, step) = overlapping(false, &calls);
+        assert_eq!(started(step).as_deref(), Some("1"));
+        assert_eq!(started(machine.step(admitted(0))).as_deref(), Some("2"));
+        assert_eq!(started(machine.step(admitted(1))), None);
+
+        // The second finishes first.
+        assert_eq!(started(machine.step(ran(1, &calls[1], json!("b")))), None);
+        machine.step(ran(0, &calls[0], json!("a")));
+
+        let messages = admit(&mut machine);
+        assert_eq!(messages[2], Message::tool("1", "\"a\""));
+        assert_eq!(messages[3], Message::tool("2", "\"b\""));
+        let response = completed(machine.step(answer("done"))).response;
+        let ids: Vec<&str> = response.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+    }
+
+    #[test]
+    fn a_call_waits_until_the_one_before_it_is_past_its_gate() {
+        let calls = reads(2);
+        let (mut machine, step) = overlapping(false, &calls);
+        assert_eq!(started(step).as_deref(), Some("1"));
+
+        // Refused: over without ever having been let through.
+        let step = machine.step(Event::ToolFinished {
+            position: 0,
+            outcome: ToolOutcome::Refused("no".to_string()),
+            executed: ExecutedToolCall::error("1", "read", json!({}), "no"),
+        });
+        assert_eq!(started(step).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn any_other_call_has_the_round_to_itself() {
+        let calls = [
+            call("1", "read"),
+            call("2", "write"),
+            call("3", "read"),
+            call("4", "read"),
+        ];
+        let (mut machine, step) = overlapping(false, &calls);
+        assert_eq!(started(step).as_deref(), Some("1"));
+        assert_eq!(
+            started(machine.step(admitted(0))),
+            None,
+            "a read is running"
+        );
+        let step = machine.step(ran(0, &calls[0], json!(1)));
+        assert_eq!(started(step).as_deref(), Some("2"));
+        assert_eq!(
+            started(machine.step(admitted(1))),
+            None,
+            "a write is running"
+        );
+        let step = machine.step(ran(1, &calls[1], json!(2)));
+        assert_eq!(started(step).as_deref(), Some("3"));
+        assert_eq!(started(machine.step(admitted(2))).as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn a_finished_call_makes_room_for_one_more() {
+        let calls = reads(MAX_PARALLEL_CALLS + 1);
+        let (mut machine, _) = overlapping(false, &calls);
+        for position in 0..MAX_PARALLEL_CALLS - 1 {
+            assert!(started(machine.step(admitted(position))).is_some());
+        }
+        assert_eq!(
+            started(machine.step(admitted(MAX_PARALLEL_CALLS - 1))),
+            None
+        );
+
+        let step = machine.step(ran(3, &calls[3], json!(1)));
+        let last = calls.last().map(|call| call.id.clone());
+        assert_eq!(started(step), last);
+    }
+
+    #[test]
+    fn a_checkpoint_tells_overlapping_calls_apart() {
+        use PendingCallState::{Completed, Pending, Started};
+        let calls = reads(3);
+        let (mut machine, _) = overlapping(true, &calls);
+        assert_eq!(
+            ledger(machine.step(Event::Saved)),
+            Some(vec![Started, Pending, Pending])
+        );
+        machine.step(Event::Saved);
+        assert_eq!(
+            ledger(machine.step(admitted(0))),
+            Some(vec![Started, Started, Pending])
+        );
+        assert_eq!(started(machine.step(Event::Saved)).as_deref(), Some("2"));
+
+        let Command::SaveProgress(progress) = command(machine.step(ran(0, &calls[0], json!(1))))
+        else {
+            panic!("a finished call is stored at once");
+        };
+        assert_eq!(
+            progress.tool_calls.len(),
+            1,
+            "with what the caller will read"
+        );
+        let states: Vec<_> = progress
+            .pending_round
+            .expect("the round is still open")
+            .calls
+            .into_iter()
+            .map(|entry| entry.state)
+            .collect();
+        let done = Completed {
+            result: "1".to_string(),
+        };
+        assert_eq!(states, [done, Started, Pending]);
+        assert_eq!(
+            started(machine.step(Event::Saved)),
+            None,
+            "2 is at its gate"
+        );
+    }
+
+    #[test]
+    fn an_uncertain_call_is_not_settled_while_others_run() {
+        use PendingCallState::{Pending, Started};
+        let entry = |id: &str, name: &str, state| PendingToolCall {
+            call: call(id, name),
+            state,
+        };
+        let interrupted = ToolRound::interrupted(
+            CorrelationId::new(),
+            PendingRound {
+                assistant_text: String::new(),
+                calls: vec![entry("1", "read", Pending), entry("2", "write", Started)],
+            },
+        );
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                parallel_tools: HashSet::from(["read".to_string()]),
+                ..config()
+            },
+            TurnSeed {
+                rounds_completed: 1,
+                interrupted: Some(interrupted),
+                ..seed()
+            },
+        );
+        machine.step(Event::Started);
+
+        let step = machine.step(admitted(0));
+        assert!(step.notices.is_empty(), "{:?}", step.notices);
+        assert_eq!(started(step), None);
+
+        let step = machine.step(ran(0, &call("1", "read"), json!(1)));
+        assert!(matches!(
+            step.notices.as_slice(),
+            [Notice::LeftUncertain { call, .. }] if call.id == "2"
+        ));
+    }
+
+    fn extracting() -> TurnConfig {
+        let schema = json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        });
+        TurnConfig {
+            structured: Some(AnswerSpec::Value(
+                crate::extract::StructuredSpec::for_schema(schema).unwrap(),
+            )),
+            ..config()
+        }
+    }
+
+    fn record(arguments: serde_json::Value) -> Event {
+        let mut answer = call("a", crate::extract::STRUCTURED_OUTPUT_TOOL);
+        answer.arguments = arguments;
+        round("", StopReason::ToolUse, vec![answer])
+    }
+
+    #[test]
+    fn an_extraction_asks_once_for_a_missing_answer() {
+        let mut machine = start(extracting());
+        admit(&mut machine);
+        machine.step(answer("it is 4"));
+
+        let Command::Dispatch {
+            messages,
+            tool_choice,
+            ..
+        } = command(machine.step(Event::Admitted))
+        else {
+            panic!("the model should be asked again");
+        };
+        assert_eq!(messages.last().unwrap().content, STRUCTURED_OUTPUT_NUDGE);
+        assert!(matches!(tool_choice, Some(ToolChoice::Tool(_))));
+
+        let error = failure(machine.step(answer("still 4")));
+        assert!(
+            error.contains("without calling structured_output"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_answer_is_repaired_until_the_allowance_runs_out() {
+        let mut machine = start(extracting());
+        for _ in 0..MAX_VALIDATION_REPAIRS {
+            admit(&mut machine);
+            command(machine.step(record(json!({"n": "four"}))));
+        }
+        admit(&mut machine);
+        let error = failure(machine.step(record(json!({"n": "four"}))));
+        assert!(error.contains("validation exhausted"), "{error}");
+    }
+
+    #[test]
+    fn a_valid_answer_ends_the_turn_even_with_tools_still_offered() {
+        let mut machine = start(extracting());
+        admit(&mut machine);
+        let completion = completed(machine.step(record(json!({"n": 4}))));
+        assert_eq!(completion.structured_output, Some(json!({"n": 4})));
+    }
+
+    #[test]
+    fn a_summary_is_paid_for_whether_or_not_it_helps() {
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                compacts: true,
+                ..config()
+            },
+            seed(),
+        );
+        let step = machine.step(Event::Started);
+        assert!(matches!(command(step), Command::Compact(_)));
+
+        let step = machine.step(Event::Compacted(CompactionPass {
+            dispatched: true,
+            token_count: 7,
+            ..CompactionPass::default()
+        }));
+        assert!(step.notices.is_empty());
+        assert_eq!(machine.dispatches(), 1);
+        assert_eq!(admit(&mut machine), seed().messages);
+        assert_eq!(completed(machine.step(answer("x"))).response.token_count, 9);
+    }
+
+    #[test]
+    fn an_event_from_another_state_fails_the_turn() {
+        let mut machine = start(config());
+        let error = failure(machine.step(Event::BackoffElapsed));
+        assert!(error.contains("while admitting"), "{error}");
+        let error = failure(machine.step(Event::Started));
+        assert!(error.contains("while finished"), "{error}");
+    }
+}

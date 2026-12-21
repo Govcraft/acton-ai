@@ -3,8 +3,8 @@
 //! This module provides the [`Conversation`] type which handles automatic history
 //! management, reducing boilerplate in multi-turn conversation scenarios.
 //!
-//! `Conversation` is an actor-based wrapper: a `ConversationActor` owns the history,
-//! the mailbox serializes sends, and the public [`Conversation`] handle is
+//! `Conversation` is an actor-based wrapper: a `ConversationActor` owns the history
+//! and applies one operation at a time, and the public [`Conversation`] handle is
 //! `Clone + Send + 'static` with all methods taking `&self`.
 //!
 //! # Example
@@ -40,9 +40,13 @@ use crate::prompt::SharedToolSpec;
 use crate::stream::CollectedResponse;
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+
+mod actor;
+use actor::{Dialogue, Operation, SendTurn, Settle, Settled};
 
 /// Type alias for input mapper functions used in [`ChatConfig`].
 type InputMapperFn = Box<dyn FnMut(&str) -> String + Send>;
@@ -215,6 +219,7 @@ impl std::fmt::Debug for ChatConfig {
 fn exit_tool_definition() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: EXIT_CONVERSATION_TOOL.to_string(),
         description: "Call this tool when the user wants to end the conversation, \
                       say goodbye, or leave. Examples: 'bye', 'goodbye', 'I'm done', \
@@ -231,24 +236,6 @@ fn exit_tool_definition() -> ToolDefinition {
             "required": ["farewell"]
         }),
     }
-}
-
-// =========================================================================
-// Actor messages
-// =========================================================================
-
-/// Wrapper → ConversationActor: initiate a send.
-#[derive(Clone, Debug)]
-struct ConvSend {
-    content: String,
-    token_target: Option<ActorHandle>,
-    result_tx: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,
-}
-
-/// Async block → ConversationActor: LLM completed, add assistant message.
-#[derive(Clone, Debug)]
-struct ConvAddAssistant {
-    text: String,
 }
 
 /// A streamed token message sent from the conversation to a user-provided actor.
@@ -273,241 +260,9 @@ pub struct StreamToken {
     pub text: String,
 }
 
-/// Wrapper → ConversationActor: clear history.
-#[derive(Clone, Debug)]
-struct ConvClear;
-
-/// Wrapper → ConversationActor: update system prompt.
-#[derive(Clone, Debug)]
-struct ConvSetSystemPrompt {
-    prompt: Option<String>,
-}
-
-/// Wrapper → ConversationActor: acknowledge once earlier messages are applied.
-#[derive(Clone, Debug)]
-struct ConvSync;
-
-/// ConversationActor → wrapper: acknowledgement for [`ConvSync`].
-#[derive(Clone, Debug)]
-struct ConvSynced;
-
-impl Request for ConvSync {
-    type Response = ConvSynced;
-}
-
-// =========================================================================
-// ConversationActor
-// =========================================================================
-
-/// Actor that owns the conversation history.
-///
-/// All mutations are serialized through the mailbox. The `Reply::pending`
-/// future blocks the mailbox during the LLM call, guaranteeing that
-/// `ConvAddAssistant` is processed before the next `ConvSend`.
-#[acton_actor]
-struct ConversationActor {
-    history: Vec<Message>,
-}
-
 /// Actor used internally by [`Conversation::run_chat_with`] to print tokens to stdout.
 #[derive(Default, Debug)]
 struct StdoutTokenPrinter;
-
-// =========================================================================
-// Handler configuration
-// =========================================================================
-
-/// Shared state captured by handler closures at build time.
-///
-/// Groups the shared state that `configure_handlers` needs, keeping the
-/// function signature clean.
-struct HandlerState {
-    runtime: ActonAI,
-    sampling: SamplingParams,
-    /// Identifies this conversation on every audit entry its turns produce.
-    conversation_id: ConversationId,
-    self_handle: ActorHandle,
-    history_tx: Arc<watch::Sender<Vec<Message>>>,
-    history_len: Arc<AtomicUsize>,
-    exit_requested: Arc<AtomicBool>,
-    exit_tool_enabled: Arc<AtomicBool>,
-    system_prompt_rx: watch::Receiver<Option<String>>,
-    system_prompt_tx: watch::Sender<Option<String>>,
-    /// Optional truncator applied to `history.clone()` before each LLM call.
-    /// `None` means unbounded history (explicit opt-out at build time).
-    context_window: Option<crate::memory::ContextWindow>,
-    /// Per-conversation tools, staged on the [`ConversationBuilder`] and
-    /// re-registered on the prompt of every turn. Callback-free and behind
-    /// shared executors, so cloning one per turn shares the executor.
-    tools: Vec<SharedToolSpec>,
-}
-
-/// Registers all message handlers on the `ConversationActor` builder.
-fn configure_handlers(builder: &mut ManagedActor<Idle, ConversationActor>, state: HandlerState) {
-    let HandlerState {
-        runtime,
-        sampling,
-        conversation_id,
-        self_handle,
-        history_tx,
-        history_len,
-        exit_requested,
-        exit_tool_enabled,
-        system_prompt_rx,
-        system_prompt_tx,
-        context_window,
-        tools,
-    } = state;
-    // ----- ConvSend: push user msg, run LLM call, await it -----
-    {
-        let runtime = runtime.clone();
-        let conversation_id = conversation_id.clone();
-        let self_handle = self_handle.clone();
-        let history_tx = history_tx.clone();
-        let history_len = history_len.clone();
-        let exit_requested = exit_requested.clone();
-        let exit_tool_enabled = exit_tool_enabled.clone();
-        let system_prompt_rx = system_prompt_rx.clone();
-        let context_window = context_window.clone();
-        let tools = tools.clone();
-
-        builder.mutate_on::<ConvSend>(move |actor, ctx| {
-            let msg = ctx.message().clone();
-
-            // Sync: push user message to history
-            actor.model.history.push(Message::user(&msg.content));
-
-            // Update watch channel and atomic
-            let _ = history_tx.send(actor.model.history.clone());
-            history_len.store(actor.model.history.len(), Ordering::SeqCst);
-
-            // Clone everything for the async block
-            let history = actor.model.history.clone();
-            let history = fit_history_for_request(&context_window, history);
-            let system_prompt = system_prompt_rx.borrow().clone();
-            let sampling = sampling.clone();
-            let runtime = runtime.clone();
-            let conversation_id = conversation_id.clone();
-            let exit_requested = exit_requested.clone();
-            let exit_tool_enabled_val = exit_tool_enabled.load(Ordering::SeqCst);
-            let result_tx = msg.result_tx;
-            let token_target = msg.token_target;
-            let self_handle = self_handle.clone();
-            let turn_tools = tools.clone();
-
-            // Await the turn inline so the actor owns its lifetime and
-            // subsequent history mutations stay in mailbox order.
-            Reply::pending(async move {
-                // Build prompt with full history
-                let mut builder = runtime
-                    .continue_with(history)
-                    .conversation_id(conversation_id);
-
-                if let Some(ref system) = system_prompt {
-                    builder = builder.system(system);
-                }
-                if !sampling.is_empty() {
-                    builder = builder.sampling(sampling);
-                }
-
-                // Per-conversation tools ride on every turn, in the same
-                // spec list as the injected built-ins/MCP tools — which
-                // is what keeps them behind the same policy gate and on
-                // the same audit trail.
-                builder =
-                    builder.with_tool_specs(turn_tools.iter().map(SharedToolSpec::to_tool_spec));
-
-                // Inject exit tool if enabled
-                if exit_tool_enabled_val {
-                    let exit_flag = exit_requested.clone();
-                    builder = builder.with_tool_callback(
-                        exit_tool_definition(),
-                        move |_args| {
-                            let flag = exit_flag.clone();
-                            async move {
-                                flag.store(true, Ordering::SeqCst);
-                                Ok(serde_json::json!({"status": "goodbye"}))
-                            }
-                        },
-                        |_result| {},
-                    );
-                }
-
-                // Add token target if provided
-                if let Some(target) = token_target {
-                    builder = builder.token_target(target);
-                }
-
-                let result = builder.collect().await;
-
-                // On success, send assistant message back to actor
-                // (queued BEFORE result is sent to caller → FIFO guarantees ordering)
-                if let Ok(ref response) = result {
-                    self_handle
-                        .send(ConvAddAssistant {
-                            text: response.text.clone(),
-                        })
-                        .await;
-                }
-
-                // Send result to caller
-                let _ = result_tx.send(result).await;
-            })
-        });
-    }
-
-    // ----- ConvAddAssistant: push assistant msg (sync only) -----
-    {
-        let history_tx = history_tx.clone();
-        let history_len = history_len.clone();
-
-        builder.mutate_on::<ConvAddAssistant>(move |actor, ctx| {
-            let text = &ctx.message().text;
-            actor.model.history.push(Message::assistant(text));
-
-            let _ = history_tx.send(actor.model.history.clone());
-            history_len.store(actor.model.history.len(), Ordering::SeqCst);
-
-            Reply::ready()
-        });
-    }
-
-    // ----- ConvClear: clear history (sync only) -----
-    {
-        let history_tx = history_tx.clone();
-        let history_len = history_len.clone();
-
-        builder.mutate_on::<ConvClear>(move |actor, _ctx| {
-            actor.model.history.clear();
-
-            let _ = history_tx.send(actor.model.history.clone());
-            history_len.store(0, Ordering::SeqCst);
-
-            Reply::ready()
-        });
-    }
-
-    // ----- ConvSetSystemPrompt: update watch channel (sync only) -----
-    builder.mutate_on::<ConvSetSystemPrompt>(move |_actor, ctx| {
-        let prompt = ctx.message().prompt.clone();
-        let _ = system_prompt_tx.send(prompt);
-
-        Reply::ready()
-    });
-
-    // ----- ConvSync: acknowledge, proving earlier messages were applied -----
-    //
-    // Read-only, so it never blocks the mailbox. The mailbox is FIFO, so this
-    // message is taken only after every message enqueued before it has been
-    // handled — which is exactly the barrier `Conversation::sync` promises.
-    builder.act_on::<ConvSync>(|_actor, ctx| {
-        let reply = ctx.reply_envelope();
-
-        Reply::pending(async move {
-            reply.send(ConvSynced).await;
-        })
-    });
-}
 
 // =========================================================================
 // Conversation — thin, Clone + Send + 'static wrapper
@@ -608,9 +363,16 @@ impl Conversation {
     /// If builtins were configured with [`with_builtins`](crate::facade::ActonAIBuilder::with_builtins),
     /// they are automatically available to the LLM.
     ///
+    /// # Cancelling
+    ///
+    /// Dropping the returned future stops the turn, along with whatever
+    /// request or tool call it was in the middle of. The message stays in the
+    /// history without an answer. A send dropped while it was still waiting
+    /// for an earlier one is never sent, and leaves no trace.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if the request fails, or if a tool panics.
     ///
     /// # Example
     ///
@@ -626,20 +388,7 @@ impl Conversation {
         &self,
         content: impl Into<String>,
     ) -> Result<CollectedResponse, ActonAIError> {
-        let (tx, mut rx) = mpsc::channel(1);
-        self.handle
-            .send(ConvSend {
-                content: content.into(),
-                token_target: None,
-                result_tx: tx,
-            })
-            .await;
-
-        rx.recv().await.unwrap_or_else(|| {
-            Err(ActonAIError::prompt_failed(
-                "conversation actor dropped".to_string(),
-            ))
-        })
+        self.deliver(content.into(), None).await
     }
 
     /// Sends a message with streaming tokens delivered to a user-provided actor.
@@ -665,20 +414,29 @@ impl Conversation {
         content: impl Into<String>,
         token_handle: &ActorHandle,
     ) -> Result<CollectedResponse, ActonAIError> {
-        let (tx, mut rx) = mpsc::channel(1);
+        self.deliver(content.into(), Some(token_handle.clone()))
+            .await
+    }
+
+    async fn deliver(
+        &self,
+        content: String,
+        token_target: Option<ActorHandle>,
+    ) -> Result<CollectedResponse, ActonAIError> {
+        let (caller, mut answer) = mpsc::channel(1);
         self.handle
-            .send(ConvSend {
-                content: content.into(),
-                token_target: Some(token_handle.clone()),
-                result_tx: tx,
-            })
+            .send(Operation::Send(SendTurn {
+                content,
+                token_target,
+                caller,
+            }))
             .await;
 
-        rx.recv().await.unwrap_or_else(|| {
-            Err(ActonAIError::prompt_failed(
-                "conversation actor dropped".to_string(),
-            ))
-        })
+        // The actor lets go of the line without a word only when it stops.
+        answer
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(ActonAIError::runtime_shutdown()))
     }
 
     /// Returns a snapshot of the conversation history.
@@ -719,7 +477,7 @@ impl Conversation {
     /// conv.send("Topic B discussion...").await?;
     /// ```
     pub async fn clear(&self) {
-        self.handle.send(ConvClear).await;
+        self.handle.send(Operation::Clear).await;
     }
 
     /// Returns the number of messages in the conversation history.
@@ -747,9 +505,7 @@ impl Conversation {
     /// subsequently enqueued [`send`](Self::send).
     pub async fn set_system_prompt(&self, prompt: impl Into<String>) {
         self.handle
-            .send(ConvSetSystemPrompt {
-                prompt: Some(prompt.into()),
-            })
+            .send(Operation::SetSystemPrompt(Some(prompt.into())))
             .await;
     }
 
@@ -758,7 +514,7 @@ impl Conversation {
     /// Ordering behaves as described on
     /// [`set_system_prompt`](Self::set_system_prompt).
     pub async fn clear_system_prompt(&self) {
-        self.handle.send(ConvSetSystemPrompt { prompt: None }).await;
+        self.handle.send(Operation::SetSystemPrompt(None)).await;
     }
 
     /// Waits until every operation issued before this call has been applied.
@@ -784,9 +540,9 @@ impl Conversation {
     /// ```
     pub async fn sync(&self) -> Result<(), ActonAIError> {
         self.handle
-            .ask(ConvSync)
+            .ask(Settle)
             .await
-            .map(|ConvSynced| ())
+            .map(|Settled| ())
             .map_err(|e| ActonAIError::prompt_failed(format!("conversation sync failed: {e}")))
     }
 
@@ -932,9 +688,9 @@ impl Conversation {
         // Use default system prompt if none is set
         if self.system_prompt_rx.borrow().is_none() {
             self.handle
-                .send(ConvSetSystemPrompt {
-                    prompt: Some(DEFAULT_SYSTEM_PROMPT.to_string()),
-                })
+                .send(Operation::SetSystemPrompt(Some(
+                    DEFAULT_SYSTEM_PROMPT.to_string(),
+                )))
                 .await;
         }
 
@@ -1370,39 +1126,24 @@ impl ConversationBuilder {
         // of the trail itself.
         let conversation_id = ConversationId::new();
 
-        // Create the actor
-        let mut actor_runtime = self.runtime.runtime().clone();
-        let mut actor_builder = actor_runtime.new_actor::<ConversationActor>();
-
-        // Set initial history in the actor model
-        actor_builder.model.history = initial_history;
-
-        let actor_handle = actor_builder.handle().clone();
-
-        // Configure all message handlers
-        configure_handlers(
-            &mut actor_builder,
-            HandlerState {
-                runtime: self.runtime.clone(),
-                sampling: self.sampling,
-                conversation_id: conversation_id.clone(),
-                self_handle: actor_handle.clone(),
-                history_tx: Arc::new(history_tx),
-                history_len: history_len.clone(),
-                exit_requested: exit_requested.clone(),
-                exit_tool_enabled: exit_tool_enabled.clone(),
-                system_prompt_rx: system_prompt_rx.clone(),
-                system_prompt_tx,
-                context_window,
-                tools: self.tools,
-            },
-        );
-
-        // Start the actor
-        let _started = actor_builder.start().await;
+        let handle = actor::start(Dialogue {
+            runtime: self.runtime.clone(),
+            sampling: self.sampling,
+            conversation_id: conversation_id.clone(),
+            context_window,
+            tools: self.tools,
+            history: history_tx,
+            history_len: history_len.clone(),
+            system_prompt: system_prompt_tx,
+            exit_requested: exit_requested.clone(),
+            exit_tool_enabled: exit_tool_enabled.clone(),
+            waiting: VecDeque::new(),
+            running: None,
+        })
+        .await;
 
         Conversation {
-            handle: actor_handle,
+            handle,
             conversation_id,
             runtime: self.runtime,
             exit_requested,
@@ -1485,35 +1226,9 @@ impl std::fmt::Debug for ConversationBuilder {
     }
 }
 
-/// Applies the optional context-window truncator to `history` before the LLM
-/// call. Emits a `warn!` when messages are actually dropped so operators can
-/// see truncation happening in `-v` output. Returns the history to send.
-fn fit_history_for_request(
-    cw: &Option<crate::memory::ContextWindow>,
-    history: Vec<Message>,
-) -> Vec<Message> {
-    let Some(cw) = cw else {
-        return history;
-    };
-    let before_len = history.len();
-    let fitted = cw.fit_messages(&history);
-    if fitted.len() < before_len {
-        let before_tok = cw.estimate_total_tokens(&history);
-        let after_tok = cw.estimate_total_tokens(&fitted);
-        tracing::warn!(
-            dropped_messages = before_len - fitted.len(),
-            dropped_tokens = before_tok.saturating_sub(after_tok),
-            kept_messages = fitted.len(),
-            kept_tokens = after_tok,
-            max_tokens = cw.config().max_tokens,
-            "truncated conversation history to fit context window",
-        );
-    }
-    fitted
-}
-
 #[cfg(test)]
 mod tests {
+    use super::actor::fit_history_for_request;
     use super::*;
 
     #[test]

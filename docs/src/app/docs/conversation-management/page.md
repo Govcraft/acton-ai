@@ -19,8 +19,8 @@ The `Conversation` API provides automatic multi-turn history management backed b
                   +-------------------+
   conv.send() -> | ConversationActor |  (owns Vec<Message>)
                   |  - push user msg  |
-                  |  - call LLM       |
-                  |  - push assistant  |
+                  |  - start a turn   | --> turn runs in its own actor
+                  |  - push assistant | <-- and reports back as a message
                   +-------------------+
                           |
                     watch channel
@@ -94,6 +94,8 @@ The returned `CollectedResponse` includes:
 ---
 
 ## Streaming within conversations
+
+To cancel a turn, drop the future `send()` returned, for example by wrapping it in `tokio::time::timeout`. The request to the provider and any running tool are stopped. Your message stays in the history without an answer. A send you drop while it is still waiting in line is never sent.
 
 For real-time token delivery, use `send_streaming()` with a token-handling actor:
 
@@ -528,7 +530,8 @@ The `Conversation` handle achieves thread safety without any `Mutex` or `RwLock`
 | System prompt | `watch::channel` | Reads via `watch` snapshot |
 
 This design means:
-- `send()` blocks the mailbox during the LLM call, guaranteeing ordering
+- Operations apply one at a time in the order they were called. While a turn runs, whatever arrives waits in line behind it
+- The answer is in `history()` by the time `send()` returns it
 - `history()` returns an instant snapshot without waiting for in-flight sends
 - `len()`, `is_empty()`, and `should_exit()` are always non-blocking
 
@@ -557,7 +560,7 @@ let response = conv.send("Foreground question").await?;
 ```
 
 {% callout type="warning" title="Serialized sends" %}
-While `Conversation` is safe to share across tasks, sends are serialized through the actor mailbox. Two concurrent `send()` calls will execute one after the other, not in parallel. This is by design -- it guarantees history consistency.
+While `Conversation` is safe to share across tasks, sends are serialized by the conversation's actor. Two concurrent `send()` calls will execute one after the other, not in parallel. This is by design -- it guarantees history consistency.
 {% /callout %}
 
 ---

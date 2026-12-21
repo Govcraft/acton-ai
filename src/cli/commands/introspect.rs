@@ -414,7 +414,6 @@ mod client {
     // Via the actor framework's re-export: `tokio` is not a direct dependency
     // of this crate, and adding one just for a sleep would be a second copy of
     // the runtime's version to keep in step.
-    use acton_reactive::prelude::tokio;
 
     /// Connects, or explains why not.
     ///

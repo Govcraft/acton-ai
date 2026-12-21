@@ -41,22 +41,16 @@
 use crate::accounting::{BudgetDecision, CheckBudget};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
-    plan_from_record, resolve_pending_call, CheckpointRecord, CheckpointSink, FinalAnswer,
-    PendingCallAction, PendingCallState, PendingRound, PendingToolCall, ResumePlan, RoundProgress,
-    TurnFingerprint, TurnInputs,
+    plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
 };
 use crate::error::ActonAIError;
-use crate::extract::{
-    ensure_name_is_available, repairs_exhausted_error, AnswerSpec, Capture, StructuredSpec,
-    MAX_VALIDATION_REPAIRS,
-};
+use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
-use crate::llm::{CheckHealth, ExtraBody, FailoverEvent, ProviderHealth, SamplingParams};
+use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, TurnLifecycle,
-    TurnOutcome, Usage,
+    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, Usage,
 };
-use crate::stream::{CollectedResponse, ExecutedToolCall, StreamContext};
+use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
@@ -64,11 +58,25 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use sync_wrapper::SyncWrapper;
 
+mod background;
+mod caller;
 mod collector;
+mod driver;
+mod machine;
+mod tool_call;
+mod turn;
+pub(crate) use background::BackgroundTurn;
+use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
+use driver::TurnDriver;
+use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
+use tool_call::ToolOutcome;
+pub(crate) use turn::start_turns;
+use turn::Prepared;
 
 /// Framework fallback for the agentic tool-call loop.
 ///
@@ -322,15 +330,7 @@ impl SharedToolSpec {
     where
         T: crate::tools::Tool,
     {
-        let definition = ToolDefinition {
-            // The Tool trait predates the idempotency flag and offers no way
-            // to declare it, so trait-built tools take the conservative
-            // default: a crash-recovery resume never re-runs them blindly.
-            idempotent: false,
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.input_schema(),
-        };
+        let definition = definition_of(&tool);
         Self {
             definition,
             executor: Arc::new(TraitToolExecutor { tool }),
@@ -375,8 +375,8 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
     }
 }
 
-/// Only the prompt future runs its callbacks. A slow token target must not
-/// hold up other prompts sharing the same collector.
+/// The caller's callbacks. Only the caller's own future runs them, so a slow
+/// token target never holds up another prompt.
 #[derive(Default)]
 struct StreamCallbacks {
     on_start: Option<SyncWrapper<StartCallback>>,
@@ -450,6 +450,8 @@ pub struct PromptBuilder {
     tools: Vec<ToolSpec>,
     /// Maximum tool execution rounds (default: 10)
     max_tool_rounds: usize,
+    /// How long one tool call may run. Zero and `None` both mean no limit.
+    tool_timeout: Option<Duration>,
     /// Name of the provider to use (None = default provider)
     provider_name: Option<String>,
     /// Optional sampling parameters for this prompt
@@ -490,6 +492,7 @@ impl PromptBuilder {
     #[must_use]
     pub(crate) fn new(runtime: ActonAI, user_content: String) -> Self {
         let max_tool_rounds = runtime.default_max_tool_rounds();
+        let tool_timeout = runtime.default_tool_timeout();
         Self {
             runtime,
             user_content,
@@ -498,6 +501,7 @@ impl PromptBuilder {
             callbacks: StreamCallbacks::default(),
             tools: Vec::new(),
             max_tool_rounds,
+            tool_timeout,
             provider_name: None,
             sampling: None,
             structured: None,
@@ -691,12 +695,7 @@ impl PromptBuilder {
         F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<serde_json::Value, ToolError>> + Send + 'static,
     {
-        let definition = ToolDefinition {
-            idempotent: false,
-            name: name.into(),
-            description: description.into(),
-            input_schema,
-        };
+        let definition = ToolDefinition::new(name, description, input_schema);
 
         let spec = ToolSpec {
             definition,
@@ -715,16 +714,16 @@ impl PromptBuilder {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let calculator = ToolDefinition {
-    ///     name: "calculator".to_string(),
-    ///     description: "Evaluates math expressions".to_string(),
-    ///     input_schema: json!({
+    /// let calculator = ToolDefinition::new(
+    ///     "calculator",
+    ///     "Evaluates math expressions",
+    ///     json!({
     ///         "type": "object",
     ///         "properties": {
     ///             "expression": { "type": "string" }
     ///         },
     ///     }),
-    /// };
+    /// );
     ///
     /// runtime
     ///     .prompt("What is 2 + 2?")
@@ -812,12 +811,7 @@ impl PromptBuilder {
     where
         T: crate::tools::Tool,
     {
-        let definition = ToolDefinition {
-            idempotent: false,
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.input_schema(),
-        };
+        let definition = definition_of(&tool);
 
         self.tools.push(ToolSpec {
             definition,
@@ -836,16 +830,16 @@ impl PromptBuilder {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let calculator = ToolDefinition {
-    ///     name: "calculator".to_string(),
-    ///     description: "Evaluates math expressions".to_string(),
-    ///     input_schema: json!({
+    /// let calculator = ToolDefinition::new(
+    ///     "calculator",
+    ///     "Evaluates math expressions",
+    ///     json!({
     ///         "type": "object",
     ///         "properties": {
     ///             "expression": { "type": "string" }
     ///         },
     ///     }),
-    /// };
+    /// );
     ///
     /// runtime
     ///     .prompt("What is 2 + 2?")
@@ -905,6 +899,21 @@ impl PromptBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.max_tool_rounds = max;
+        self
+    }
+
+    /// Limits how long each tool call in this prompt may run.
+    ///
+    /// A tool that runs out of time is stopped, and the model is told so it
+    /// can try something else. Its effects up to that point stand. Waiting for
+    /// an approval hook does not count toward the limit.
+    ///
+    /// Overrides the runtime's
+    /// [`tool_timeout`](crate::facade::ActonAIBuilder::tool_timeout).
+    /// [`Duration::ZERO`] lifts it. There is no limit by default.
+    #[must_use]
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.tool_timeout = Some(limit);
         self
     }
 
@@ -1349,7 +1358,7 @@ impl PromptBuilder {
             ensure_name_is_available(self.tools.iter().map(|t| t.definition.name.as_str()))?;
         }
         self.structured = Some(spec);
-        let (response, captured) = self.run_prompt_loop().await?;
+        let (response, captured) = self.run_turn().await?;
         let value = captured
             .ok_or_else(|| ActonAIError::extraction("the model never recorded its answer"))?;
         Ok((response, value))
@@ -1386,190 +1395,56 @@ impl PromptBuilder {
             return Err(ActonAIError::runtime_shutdown());
         }
 
-        let (response, _) = self.run_prompt_loop().await?;
+        let (response, _) = self.run_turn().await?;
         Ok(response)
     }
 
-    /// The shared prompt/tool loop behind both [`Self::collect`] and
-    /// [`Self::extract`].
+    /// Runs the turn behind both [`Self::collect`] and [`Self::extract`].
+    ///
+    /// The turn is an actor of its own; this future runs the caller's
+    /// callbacks and waits. Dropping it cancels the turn, along with whatever
+    /// request or tool call it was in the middle of.
     ///
     /// Returns the collected response plus, when the builder is in
     /// extraction mode, the validated answer or proposed operation.
-    /// [`AnswerSpec`] keeps the loop independent of the target Rust type.
-    async fn run_prompt_loop(
-        self,
-    ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
-        // The turn span brackets the whole run, so it is opened out here and
-        // closed on every exit path — including the failures, which are the
-        // spans an operator most wants to find. `run_rounds` reports what it
-        // accumulated through `stats` so the outcome can be recorded even
-        // when it returns early with an error.
-        let billed_provider = self
-            .provider_name
-            .clone()
-            .unwrap_or_else(|| self.runtime.default_provider_name().to_string());
-
-        let turn_id = self.turn_id.clone().unwrap_or_default();
-        let turn_audit = TurnAuditContext {
-            audit: self
-                .runtime
-                .audit()
-                .map(|(handle, config)| (handle.clone(), config.clone())),
-            correlation_id: CorrelationId::new(),
-            conversation_id: self.conversation_id.clone(),
-            turn_id: turn_id.clone(),
-            prompt_size_bytes: byte_count(turn_user_content(
-                self.conversation_history.as_deref(),
-                &self.user_content,
-            )),
-            provider: billed_provider.clone(),
-            model: self
-                .runtime
-                .provider_model(&billed_provider)
-                .unwrap_or_default()
-                .to_string(),
-            usage: Arc::new(std::sync::Mutex::new(Usage::default())),
-            context_sources: self.context_sources.clone(),
-        };
-
-        // Admission is checked exactly here: before the span opens, before a
-        // provider is resolved, before anything is sent. A refusal must cost
-        // nothing, or `pause` would be a way to spend money slowly.
-        let broker = self.runtime.runtime().broker();
-        let admission = self.runtime.admission_state();
-        if !admission.admits() {
-            let error = ActonAIError::turns_not_admitted(admission);
-            turn_audit
-                .record(
-                    TurnAuditOutcome::Refused {
-                        decision: admission.as_str().to_string(),
-                        reason: error.to_string(),
-                    },
-                    0,
-                )
-                .await;
-            broker
-                .broadcast(TurnLifecycle::TurnRefused {
-                    turn_id,
-                    reason: error.to_string(),
-                })
-                .await;
-            return Err(error);
-        }
-
-        // From here the turn is admitted, and every exit path below must
-        // publish `TurnFinished` — a turn counted as started and never
-        // finished holds a drain open forever. "Every exit path" includes the
-        // one the compiler cannot see: the caller dropping this future
-        // mid-await. The guard owns that duty, so cancellation publishes an
-        // `Interrupted` finish instead of leaving the start unmatched.
-        //
-        // The caller's id when one was supplied, so an embedder that
-        // announced the turn to its own client before calling `collect` sees
-        // that exact id on every event; minted here otherwise.
-        broker
-            .broadcast(TurnLifecycle::TurnStarted {
-                turn_id: turn_id.clone(),
-            })
-            .await;
-        let guard = TurnFinishedGuard::new(broker, turn_audit.clone());
-
-        let turn =
-            crate::telemetry::spans::TurnSpan::start(&billed_provider, self.structured.is_some());
-
-        // Cloned before the builder is consumed, so a turn that fails can be
-        // marked failed on the way out. The sink is a handle and an ID; the
-        // clone costs nothing and is empty when no checkpoint was configured.
-        let checkpoint = self.checkpoint.clone();
-
-        let mut stats = TurnStats::with_audit(turn_audit.clone());
-        // The claim is the turn's exclusivity: a checkpoint ID has exactly
-        // one live owner per process. It is taken before the loop reads the
-        // record, so two loops aiming at the same ID — a live turn and an
-        // operator's resume, or a retry racing the resume_auto background
-        // task — can never both load the same pending round and settle it
-        // twice. A refused claim skips the loop entirely and, deliberately,
-        // never touches the record: it belongs to the running owner.
-        let result = match checkpoint.claim().await {
-            Ok(()) => {
-                // The claim is held by a guard from here on, so the one exit
-                // the code below cannot see — this future being dropped
-                // mid-turn by a caller that cancelled it — still frees the
-                // ID. Without that, a cancelled turn would hold its
-                // checkpoint's claim until the process died, and the record
-                // it left behind could never be resumed or abandoned.
-                let claim = ClaimGuard::new(checkpoint.clone());
-                let result = self.run_rounds(&turn, &mut stats, &turn_id).await;
-
-                // A failed turn's record stays exactly as it was, so it is still
-                // resumable; only its status changes, which is what lets an operator
-                // list the turns that fell over separately from the ones still
-                // running (terminal records — Completed, Abandoned — are left
-                // untouched; see `checkpoint::fail`). A failure to record that
-                // must not replace the error the caller actually needs to see.
-                if result.is_err() && checkpoint.is_enabled() {
-                    if let Err(error) = checkpoint.mark_failed().await {
-                        tracing::warn!(%error, "could not mark the turn's checkpoint failed");
-                    }
-                }
-
-                // Released win or lose, and before TurnFinished: once the
-                // turn is over, the ID is free for the next attempt.
-                claim.release().await;
-                result
-            }
-            Err(error) => Err(error),
-        };
-
-        let (lifecycle_outcome, audit_outcome) = match &result {
-            Ok(_) => (TurnOutcome::Completed, TurnAuditOutcome::Completed),
-            Err(_) => (TurnOutcome::Failed, TurnAuditOutcome::Failed),
-        };
-        let response_size_bytes = result
-            .as_ref()
-            .map_or(0, |(response, _)| byte_count(&response.text));
-        guard
-            .finish(lifecycle_outcome, audit_outcome, response_size_bytes)
-            .await;
-
-        let outcome = match &result {
-            Ok(_) => crate::telemetry::metrics::OUTCOME_OK,
-            Err(error) => outcome_for(error),
-        };
-        turn.finish(stats.rounds, &stats.usage, outcome);
-
-        result
+    /// [`AnswerSpec`] keeps the turn independent of the target Rust type.
+    async fn run_turn(mut self) -> Result<Answer, ActonAIError> {
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let (line, listener) = caller::connect(callbacks, &mut self.tools);
+        let turns = self.runtime.inner.turns.clone();
+        turn::start_turn(&turns, self, line).await?;
+        listener.listen().await
     }
 
-    /// The prompt/tool loop proper.
+    /// Resolves everything the turn needs, up to its first request.
     ///
-    /// Split out of [`Self::run_prompt_loop`] so the turn span has exactly one
-    /// place to be closed however the loop ends. Everything it accumulates
-    /// that the span needs travels in `stats`, because most of the ways this
-    /// returns are early errors.
-    async fn run_rounds(
+    /// Runs once the turn holds its checkpoint's claim, because this is where
+    /// the record is read.
+    async fn prepare(
         self,
-        turn: &crate::telemetry::spans::TurnSpan,
-        stats: &mut TurnStats,
-        turn_id: &TurnId,
-    ) -> Result<(CollectedResponse, Option<serde_json::Value>), ActonAIError> {
+        line: Line,
+        turn: crate::telemetry::spans::TurnSpan,
+        turn_id: TurnId,
+    ) -> Result<Prepared, ActonAIError> {
         // Destructure self to take ownership of all fields
         let PromptBuilder {
             runtime,
             user_content,
             system_prompt,
             conversation_history,
-            mut callbacks,
-            mut tools,
+            // Still with the caller.
+            callbacks: _,
+            tools,
             max_tool_rounds,
+            tool_timeout,
             provider_name,
             sampling,
             structured,
             conversation_id,
             checkpoint,
             resume_seed,
-            // Already resolved into the `turn_id` parameter by
-            // `run_prompt_loop`, which needed it before the span opened.
+            // Already resolved into the `turn_id` parameter, because the turn
+            // announced itself before getting here.
             turn_id: _,
             context_sources: _,
         } = self;
@@ -1590,37 +1465,19 @@ impl PromptBuilder {
             runtime.provider_handle()
         };
 
-        // Pre-flight budget state, resolved once. `None` when nothing is
-        // capped, which is what keeps the unbudgeted loop free of an ask.
-        let budget_accountant = runtime.budget_accountant().cloned();
         let billed_provider = provider_name
             .clone()
             .unwrap_or_else(|| runtime.default_provider_name().to_string());
-
-        // The gate and the trail, resolved once. Both are `None` in a runtime
-        // that configured neither, and every added branch below is guarded by
-        // that `Option` — a loop with no policy and no audit does exactly what
-        // it did before.
-        let tool_policy = runtime.tool_policy().cloned();
-        let audit = runtime
-            .audit()
-            .map(|(handle, config)| (handle.clone(), config.clone()));
-
-        // Per-turn invocation counts. Owned outright by this task, so a plain
-        // map: the caps are per turn, and a turn is exactly this loop.
-        let mut turn_counts = crate::policy::TurnCounts::new();
-
-        // The compaction step, resolved once. `None` in a runtime that
-        // configured no policy, which is what keeps the plan-and-discard work
-        // out of every round of every unconfigured turn. Summarization goes
-        // to the same provider the turn itself uses, under the same budget.
-        let mut compaction = CompactionGate::resolve(
+        let accountant = runtime.budget_accountant().cloned();
+        let policy = runtime.tool_policy().cloned();
+        // Summaries go to the provider the turn itself uses, under the same
+        // budget.
+        let compaction = CompactionGate::resolve(
             &runtime,
             provider_handle.clone(),
             billed_provider.clone(),
-            budget_accountant.clone(),
+            accountant.clone(),
         );
-        let mut compaction_records: Vec<crate::memory::CompactionRecord> = Vec::new();
 
         // What this turn is actually about, for the checkpoint fingerprint.
         // Resolved before the history is moved into `messages`: with a
@@ -1648,7 +1505,7 @@ impl PromptBuilder {
         let mut tool_definitions: Vec<ToolDefinition> = tools
             .iter()
             .filter(|tool| {
-                tool_policy
+                policy
                     .as_ref()
                     .is_none_or(|policy| policy.permits_name(&tool.definition.name))
             })
@@ -1658,30 +1515,6 @@ impl PromptBuilder {
         if let Some(ref spec) = structured {
             tool_definitions.extend(spec.definitions());
         }
-        let has_tools = !tool_definitions.is_empty();
-
-        // Extraction state. With no caller tools to work through there is
-        // nothing for the model to do but answer, so the choice is forced
-        // from round one; otherwise it works freely until it stalls.
-        let mut force_structured = structured.is_some() && !has_caller_tools;
-        let mut already_nudged = false;
-        let mut repairs = 0_usize;
-        let mut captured: Option<serde_json::Value> = None;
-
-        // Track executed tool calls and total tokens
-        let mut executed_tool_calls = Vec::new();
-        // The turn's current plan, when the model has published one via the
-        // `update_plan` tool. This local is the plan's one owner: it lives
-        // exactly as long as the turn, carries across every round of the tool
-        // loop, and every observer sees it only through the `PlanUpdated`
-        // broadcasts issued below and the final `CollectedResponse::plan`.
-        let mut turn_plan: Option<crate::tools::plan::Plan> = None;
-        let mut total_token_count = 0;
-        let mut final_text;
-        let final_stop_reason;
-        // Loop iterations, which is what `max_tool_rounds` bounds. Distinct
-        // from `stats.rounds`, which counts dispatches that actually happened.
-        let mut iteration = 0;
 
         // Checkpoint state, resolved once. `checkpoint_inputs` is what decides
         // whether a stored record describes *this* turn; the fingerprint
@@ -1720,17 +1553,13 @@ impl PromptBuilder {
             None => checkpoint.plan(&checkpoint_inputs).await?,
         };
 
-        // Whether this turn picked up an earlier attempt's work. Stamped onto
-        // every audit entry the turn writes, so a reader of the trail can
-        // tell first-run executions from post-crash ones.
-        let mut turn_resumed = false;
-        // Failed attempts already recorded against this checkpoint, carried
-        // through every progress write so a resume does not reset the count
-        // the unattended sweep bounds itself on.
-        let mut turn_resume_attempts = 0_u32;
-        // The interrupted round to settle before anything is dispatched, when
-        // the previous attempt died between a round's tool calls.
-        let mut pending_settlement: Option<PendingRound> = None;
+        let mut seed = TurnSeed {
+            messages,
+            ..TurnSeed::default()
+        };
+        // Stamped onto every audit entry the turn writes, so a reader of the
+        // trail can tell first-run executions from post-crash ones.
+        let mut resumed = false;
 
         match plan {
             ResumePlan::Start => {}
@@ -1746,7 +1575,7 @@ impl PromptBuilder {
                     checkpoint = %DisplayId(checkpoint.id()),
                     "replaying a finished turn from its checkpoint",
                 );
-                return Ok((*response, structured_output));
+                return Ok(Prepared::Replayed(Box::new((*response, structured_output))));
             }
             ResumePlan::Resume {
                 messages: saved,
@@ -1757,166 +1586,30 @@ impl PromptBuilder {
                 pending_round,
                 resume_attempts,
             } => {
-                // `iteration` is seeded rather than reset, so the resumed turn
-                // runs under what is left of the original round budget instead
+                // The rounds already spent are carried over, so the resumed
+                // turn runs under what is left of the original budget instead
                 // of a fresh one.
                 tracing::info!(
                     checkpoint = %DisplayId(checkpoint.id()),
                     rounds_completed,
                     "resuming a turn from its checkpoint",
                 );
-                messages = saved;
-                iteration = rounds_completed;
-                executed_tool_calls = tool_calls;
-                total_token_count = token_count;
-                stats.usage = usage;
-                stats.sync_audit();
-                turn_resumed = true;
-                turn_resume_attempts = resume_attempts;
-                pending_settlement = pending_round;
+                resumed = true;
+                seed = TurnSeed {
+                    messages: saved,
+                    rounds_completed,
+                    tool_calls,
+                    token_count,
+                    usage,
+                    resume_attempts,
+                    interrupted: pending_round
+                        .map(|round| ToolRound::interrupted(CorrelationId::new(), round)),
+                };
             }
         }
 
-        // Settle an interrupted round before the model hears anything. Each
-        // call the dead process left behind is resolved on the tool's own
-        // idempotency declaration: a finished result is reused, an unstarted
-        // call runs, a started idempotent call runs again, and a started
-        // non-idempotent call is NOT re-run — its uncertainty becomes the
-        // tool result the model reads.
-        if let Some(pending) = pending_settlement.take() {
-            let PendingRound {
-                assistant_text,
-                calls,
-            } = pending;
-            let settle_correlation_id = CorrelationId::new();
-            let mut results: Vec<String> = Vec::with_capacity(calls.len());
-            for entry in &calls {
-                let idempotent = tool_is_idempotent(&tools, &entry.call.name);
-                match resolve_pending_call(&entry.state, &entry.call.name, idempotent) {
-                    PendingCallAction::UseStored { result } => results.push(result),
-                    PendingCallAction::Uncertain { feedback } => {
-                        // The caller's record says the same thing the model
-                        // reads: the call was not run again, and why.
-                        executed_tool_calls.push(ExecutedToolCall::error(
-                            &entry.call.id,
-                            &entry.call.name,
-                            entry.call.arguments.clone(),
-                            feedback.clone(),
-                        ));
-                        // The trail hears it too. The first attempt died
-                        // before its entry could be written, so this is the
-                        // only place the chain can account for a call the
-                        // response's tool_calls will show — and the decision
-                        // not to re-run it is itself the auditable event.
-                        let step = ToolStep {
-                            provider_handle: &provider_handle,
-                            turn,
-                            turn_id,
-                            correlation_id: &settle_correlation_id,
-                            conversation_id: conversation_id.as_ref(),
-                            policy: tool_policy.as_ref(),
-                            audit: audit.as_ref(),
-                            resumed: true,
-                        };
-                        step.record_uncertain(&entry.call, &feedback).await;
-                        results.push(feedback);
-                    }
-                    PendingCallAction::Execute => {
-                        // The same augmentation the main round loop applies:
-                        // `get_context_remaining` reads the turn's live
-                        // message state, whose one owner is this loop, so the
-                        // measured budget is injected at call time. The
-                        // original call, not the augmented one, is what goes
-                        // back into `messages` below.
-                        let call_with_state;
-                        let tool_call = if entry.call.name
-                            == crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL
-                        {
-                            call_with_state = ToolCall {
-                                arguments: crate::tools::builtins::inject_context_state(
-                                    &entry.call.arguments,
-                                    runtime.context_window(),
-                                    &messages,
-                                ),
-                                ..entry.call.clone()
-                            };
-                            &call_with_state
-                        } else {
-                            &entry.call
-                        };
-                        let step = ToolStep {
-                            provider_handle: &provider_handle,
-                            turn,
-                            turn_id,
-                            correlation_id: &settle_correlation_id,
-                            conversation_id: conversation_id.as_ref(),
-                            policy: tool_policy.as_ref(),
-                            audit: audit.as_ref(),
-                            resumed: true,
-                        };
-                        let (outcome, executed) =
-                            step.run(&mut tools, &mut turn_counts, tool_call).await;
-                        // An `update_plan` the settlement itself ran is this
-                        // attempt's own execution, not reconstruction of a
-                        // previous round's state: the plan owner is updated
-                        // and observers hear `PlanUpdated`, exactly as if the
-                        // main loop had run the call.
-                        if let ToolOutcome::Ran(Ok(value)) = &outcome {
-                            if let Some(plan) =
-                                crate::tools::plan::plan_from_tool_result(&tool_call.name, value)
-                            {
-                                provider_handle
-                                    .broadcast(crate::messages::PlanUpdated {
-                                        turn_id: turn_id.clone(),
-                                        correlation_id: settle_correlation_id.clone(),
-                                        tool_call_id: tool_call.id.clone(),
-                                        plan: plan.clone(),
-                                    })
-                                    .await;
-                                turn_plan = Some(plan);
-                            }
-                        }
-                        results.push(outcome.as_tool_result());
-                        executed_tool_calls.push(executed);
-                    }
-                }
-            }
-
-            // Close the round out in the conversation exactly as the loop
-            // below would have, had the first attempt survived it.
-            let raw_calls: Vec<ToolCall> = calls.into_iter().map(|entry| entry.call).collect();
-            messages.push(Message::assistant_with_tools(
-                assistant_text,
-                raw_calls.clone(),
-            ));
-            for (call, result) in raw_calls.iter().zip(results) {
-                messages.push(Message::tool(&call.id, result));
-            }
-
-            // And in the checkpoint: the settled round is a boundary now, so
-            // a second crash resumes past it rather than settling it twice.
-            checkpoint
-                .record_progress(
-                    conversation_id.as_ref(),
-                    &checkpoint_fingerprint,
-                    RoundProgress {
-                        rounds_completed: iteration,
-                        messages: messages.clone(),
-                        tool_calls: executed_tool_calls.clone(),
-                        token_count: total_token_count,
-                        usage: stats.usage,
-                        resume_attempts: turn_resume_attempts,
-                        pending_round: None,
-                    },
-                )
-                .await?;
-        }
-
-        // The providers this turn may dispatch to, in order, resolved once.
-        // The first entry is always the caller's provider; the rest is its
-        // configured chain. A runtime with no chains gets a one-element list,
-        // and `chained` stays false — which is what keeps every added round
-        // trip and every added error path out of the unchained loop.
+        // The providers this turn may dispatch to, in order: the caller's own,
+        // then its configured failover chain.
         let mut candidates: Vec<(String, ActorHandle)> =
             vec![(billed_provider.clone(), provider_handle.clone())];
         for name in runtime
@@ -1931,628 +1624,81 @@ impl PromptBuilder {
             })?;
             candidates.push((name.clone(), handle));
         }
-        let chained = candidates.len() > 1;
 
-        // Only resolved when there is a chain: `FailedOver` is the only event
-        // the loop itself publishes, and it can only happen with one.
-        let broker = chained.then(|| runtime.runtime().broker());
-
-        loop {
-            iteration += 1;
-            if iteration > max_tool_rounds {
-                return Err(ActonAIError::prompt_failed(format!(
-                    "exceeded maximum tool rounds ({max_tool_rounds})",
-                )));
-            }
-
-            // Before the request is built, and therefore before a candidate
-            // is chosen: every provider in the chain gets the same history,
-            // and a failover must not be the thing that decides whether the
-            // history was compacted.
-            if let Some(ref mut gate) = compaction {
-                if let Some(record) = gate
-                    .apply(
-                        &runtime.inner.stream_collector,
-                        turn_id,
-                        &mut messages,
-                        stats,
-                        &mut total_token_count,
-                    )
-                    .await
-                {
-                    compaction_records.push(record);
-                }
-            }
-
-            // The hard bound the gate above is not: compaction is
-            // best-effort and often absent entirely, and without this check
-            // the request goes out raw — one oversized tool result then
-            // costs the whole turn when the provider rejects the prompt.
-            // Applied only on overflow, so a fitting history is sent
-            // exactly as the round built it.
-            if let Some(window) = runtime.context_window() {
-                let estimated = window.estimate_total_tokens(&messages);
-                if estimated > window.available_tokens() {
-                    let fitted = window.fit_messages(&messages);
-                    tracing::warn!(
-                        estimated_tokens = estimated,
-                        available_tokens = window.available_tokens(),
-                        messages_before = messages.len(),
-                        messages_after = fitted.len(),
-                        "history exceeded the context window; truncated to fit"
-                    );
-                    messages = fitted;
-                }
-            }
-
-            // Constrain the choice only while extracting. Plain `collect()`
-            // keeps sending no `tool_choice` at all, so nothing changes for
-            // callers who never ask for a typed answer.
-            let tool_choice = structured
-                .as_ref()
-                .map(|spec| spec.tool_choice(force_structured));
-
-            // Walk the chain until one provider serves this round. Without a
-            // chain the walk is one candidate long and every failure returns
-            // straight out, exactly as it did before failover existed.
-            let mut attempts: Vec<crate::error::ProviderAttempt> = Vec::new();
-            let mut served: Option<(String, CorrelationId, RoundResult)> = None;
-
-            for (position, (candidate, handle)) in candidates.iter().enumerate() {
-                let attempt: Result<(CorrelationId, RoundResult), String> = 'candidate: {
-                    // Ask the breaker first, and only when there is somewhere
-                    // to go: an open circuit is worth knowing about precisely
-                    // because it means trying the next provider instead. With
-                    // no chain the provider refuses the request itself and
-                    // this round trip would buy nothing.
-                    if chained {
-                        match handle.ask(CheckHealth).await {
-                            Ok(ProviderHealth::Open { remaining }) => {
-                                break 'candidate Err(format!(
-                                    "circuit open for another {}s",
-                                    remaining.as_secs(),
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                break 'candidate Err(format!(
-                                    "could not reach the provider to check its circuit: {error}"
-                                ));
-                            }
-                        }
-                    }
-
-                    // Every round is a request that costs money, so every
-                    // round is checked — the initial one, each tool round, and
-                    // each structured-output nudge alike.
-                    if let Some(ref accountant) = budget_accountant {
-                        if let Err(error) = check_budget(accountant, candidate).await {
-                            // A cap on one provider is a reason to try the
-                            // next one; with nowhere to go it is the caller's
-                            // answer.
-                            if !chained {
-                                return Err(error);
-                            }
-                            break 'candidate Err(error.to_string());
-                        }
-                    }
-
-                    // A transiently failed round is re-dispatched from
-                    // scratch below. The counter is per-candidate, so a
-                    // failover onto the next provider starts fresh.
-                    let mut stream_retries: u32 = 0;
-                    let mut correction_rounds: u32 = 0;
-                    let (round_correlation_id, round) = loop {
-                        // Generate new IDs for this dispatch. A second candidate
-                        // is a second request, so it gets its own correlation ID
-                        // rather than reusing the failed one's.
-                        let round_correlation_id = CorrelationId::new();
-                        let agent_id = AgentId::new();
-                        // Kept for the round span, which is opened after the
-                        // request has taken ownership of the original.
-                        let round_agent_id = agent_id.to_string();
-
-                        let request = LLMRequest {
-                            correlation_id: round_correlation_id.clone(),
-                            agent_id,
-                            messages: messages.clone(),
-                            tools: if has_tools {
-                                Some(tool_definitions.clone())
-                            } else {
-                                None
-                            },
-                            sampling: sampling.clone(),
-                            tool_choice: tool_choice.clone(),
-                        };
-
-                        // Counted here rather than at the top of the loop, so a
-                        // turn refused by the budget check reports the rounds that
-                        // actually dispatched — not the iteration that never got
-                        // to. A failover dispatch is another round by the same
-                        // rule: it went out.
-                        stats.rounds += 1;
-
-                        // One span and one latency sample per provider dispatch,
-                        // opened as a child of the turn.
-                        let round_span = turn.round(
-                            candidate,
-                            &round_correlation_id.to_string(),
-                            &round_agent_id,
-                            stats.rounds,
-                        );
-                        let round_started = std::time::Instant::now();
-
-                        let round = run_stream_round(
-                            &runtime.inner.stream_collector,
-                            handle,
-                            request,
-                            turn_id,
-                            &mut callbacks,
-                        )
-                        .await;
-
-                        let elapsed = round_started.elapsed().as_secs_f64();
-
-                        // A transport failure never reaches the collector, so the
-                        // round still has to be closed and measured before the
-                        // error escapes. Nothing was served, so the only model to
-                        // label it with is the configured one.
-                        let round = match round {
-                            Ok(round) => round,
-                            Err(error) => {
-                                let configured = runtime
-                                    .provider_model(candidate)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                crate::telemetry::metrics::record_request_duration(
-                                    candidate,
-                                    &configured,
-                                    crate::telemetry::metrics::OUTCOME_ERROR,
-                                    elapsed,
-                                );
-                                round_span.finish(
-                                    &Usage::default(),
-                                    StopReason::Error,
-                                    crate::telemetry::metrics::OUTCOME_ERROR,
-                                    &configured,
-                                );
-                                if !chained {
-                                    return Err(error);
-                                }
-                                break 'candidate Err(error.to_string());
-                            }
-                        };
-
-                        // The model that actually served, which a rate limit may
-                        // have degraded away from the configured one. Empty only
-                        // on a round the provider refused before dispatching.
-                        let served_model = if round.model.is_empty() {
-                            runtime
-                                .provider_model(candidate)
-                                .unwrap_or_default()
-                                .to_string()
-                        } else {
-                            round.model.clone()
-                        };
-
-                        // A round that ends in `StopReason::Error` cost time and
-                        // possibly tokens, so it is recorded as a round that
-                        // happened and failed — not as one that never ran.
-                        let round_outcome = if round.stop_reason == StopReason::Error {
-                            crate::telemetry::metrics::OUTCOME_ERROR
-                        } else {
-                            crate::telemetry::metrics::OUTCOME_OK
-                        };
-                        crate::telemetry::metrics::record_request_duration(
-                            candidate,
-                            &served_model,
-                            round_outcome,
-                            elapsed,
-                        );
-                        round_span.finish(
-                            &round.usage,
-                            round.stop_reason,
-                            round_outcome,
-                            &served_model,
-                        );
-
-                        // Folded even for a failed candidate: those tokens were
-                        // spent whether or not the answer was usable.
-                        total_token_count += round.token_count;
-                        stats.usage += round.usage;
-                        stats.sync_audit();
-
-                        if round.stop_reason == StopReason::Error {
-                            // A transient failure — a dropped stream, a 5xx, an
-                            // overload — is worth another request before it
-                            // stands; a permanent one never is. Each retry is a
-                            // fresh dispatch: new correlation ID, its own round
-                            // span, its own latency sample.
-                            if let Some(reason) = round.transient_error.as_deref() {
-                                // A bad tool call the provider rejected is the
-                                // model's mistake, not the provider's — the
-                                // corrected dispatch is really the model's next
-                                // turn given feedback (the feedback an unknown
-                                // tool would have gotten as its result), so it
-                                // draws on its own budget, sized like tool
-                                // rounds, and skips the transport backoff.
-                                if let Some(correction) = tool_call_correction(reason) {
-                                    if correction_rounds < MAX_CORRECTION_ROUNDS {
-                                        correction_rounds += 1;
-                                        if messages.last().map(|m| m.content.as_str())
-                                            != Some(correction.as_str())
-                                        {
-                                            messages.push(Message::user(correction));
-                                        }
-                                        tracing::warn!(
-                                            provider = %candidate,
-                                            attempt = correction_rounds,
-                                            max_attempts = MAX_CORRECTION_ROUNDS,
-                                            reason,
-                                            "provider rejected the model's tool call; retrying with feedback"
-                                        );
-                                        continue;
-                                    }
-                                } else if stream_retries < MAX_STREAM_RETRIES {
-                                    stream_retries += 1;
-                                    tracing::warn!(
-                                        provider = %candidate,
-                                        attempt = stream_retries,
-                                        max_attempts = MAX_STREAM_RETRIES + 1,
-                                        reason,
-                                        "round failed transiently; dispatching it again"
-                                    );
-                                    tokio::time::sleep(STREAM_RETRY_BACKOFF * stream_retries).await;
-                                    continue;
-                                }
-                            }
-                            if !chained {
-                                return Err(ActonAIError::prompt_failed(
-                                    "LLM request failed; see provider logs for details",
-                                ));
-                            }
-                            break 'candidate Err(
-                                "the round failed; see provider logs for details".to_string(),
-                            );
-                        }
-
-                        break (round_correlation_id, round);
-                    };
-
-                    Ok((round_correlation_id, round))
-                };
-
-                match attempt {
-                    Ok((round_correlation_id, round)) => {
-                        served = Some((candidate.clone(), round_correlation_id, round));
-                        break;
-                    }
-                    Err(reason) => {
-                        tracing::warn!(provider = %candidate, %reason, "provider did not serve the round");
-                        attempts.push(crate::error::ProviderAttempt::new(candidate, reason));
-                        // One event per hop, so a trace shows the whole walk
-                        // rather than only where it ended up.
-                        if let (Some(broker), Some((next, _))) =
-                            (broker.as_ref(), candidates.get(position + 1))
-                        {
-                            broker
-                                .broadcast(FailoverEvent::FailedOver {
-                                    from: candidate.clone(),
-                                    to: next.clone(),
-                                })
-                                .await;
-                        }
-                    }
-                }
-            }
-
-            // Only reachable with a chain: an unchained walk either serves or
-            // has already returned the provider's own error.
-            let Some((serving_provider, round_correlation_id, round)) = served else {
-                return Err(ActonAIError::all_providers_failed(attempts));
-            };
-            if serving_provider != billed_provider {
-                tracing::info!(
-                    primary = %billed_provider,
-                    served_by = %serving_provider,
-                    "round served by a failover provider",
-                );
-            }
-
-            let RoundResult {
-                text,
-                stop_reason,
-                tool_calls,
-                ..
-            } = round;
-            final_text = text.clone();
-
-            // A recorded answer ends the run whatever the stop reason says —
-            // providers are not consistent about reporting `ToolUse` when the
-            // only call they emit is the terminal one.
-            if let Some(ref spec) = structured {
-                match spec.capture(&tool_calls)? {
-                    Capture::Continue => {}
-                    Capture::Complete(answer) => {
-                        if tool_calls.len() > 1 {
-                            tracing::debug!(
-                                skipped = tool_calls.len() - 1,
-                                "structured_output captured, skipping sibling tools"
-                            );
-                        }
-                        captured = Some(answer);
-                        final_stop_reason = stop_reason;
-                        break;
-                    }
-                    Capture::Repair { call, error } => {
-                        repairs += 1;
-                        if repairs > MAX_VALIDATION_REPAIRS {
-                            return Err(repairs_exhausted_error(&error, &call.arguments));
-                        }
-
-                        // Echo one call with one matching tool result. Sibling
-                        // calls did not run and cannot receive a result.
-                        messages.push(Message::assistant_with_tools(text, vec![call.clone()]));
-                        messages.push(Message::tool(&call.id, spec.feedback(&error)));
-                        force_structured = true;
-                        continue;
-                    }
-                }
-            }
-
-            match stop_reason {
-                StopReason::ToolUse if !tool_calls.is_empty() => {
-                    // The per-call ledger, kept only when this turn
-                    // checkpoints. Written before the first tool runs and
-                    // rewritten around every call — each write one upsert of
-                    // the whole record, so the ledger and the progress it
-                    // belongs to can never disagree. A process that dies
-                    // mid-round leaves behind exactly which calls finished,
-                    // which never began, and which are in doubt.
-                    let mut pending = checkpoint.is_enabled().then(|| PendingRound {
-                        assistant_text: text.clone(),
-                        calls: tool_calls
-                            .iter()
-                            .map(|call| PendingToolCall {
-                                call: call.clone(),
-                                state: PendingCallState::Pending,
-                            })
-                            .collect(),
-                    });
-                    if let Some(ref ledger) = pending {
-                        checkpoint
-                            .record_progress(
-                                conversation_id.as_ref(),
-                                &checkpoint_fingerprint,
-                                RoundProgress {
-                                    rounds_completed: iteration,
-                                    messages: messages.clone(),
-                                    tool_calls: executed_tool_calls.clone(),
-                                    token_count: total_token_count,
-                                    usage: stats.usage,
-                                    resume_attempts: turn_resume_attempts,
-                                    pending_round: Some(ledger.clone()),
-                                },
-                            )
-                            .await?;
-                    }
-
-                    // Execute tools and continue
-                    let mut tool_results = Vec::new();
-                    for (index, tool_call) in tool_calls.iter().enumerate() {
-                        // `Started` lands before execution begins, so a crash
-                        // during the call is distinguishable from one before
-                        // it — the distinction the idempotency rules turn on.
-                        if let Some(ref mut ledger) = pending {
-                            ledger.calls[index].state = PendingCallState::Started;
-                            checkpoint
-                                .record_progress(
-                                    conversation_id.as_ref(),
-                                    &checkpoint_fingerprint,
-                                    RoundProgress {
-                                        rounds_completed: iteration,
-                                        messages: messages.clone(),
-                                        tool_calls: executed_tool_calls.clone(),
-                                        token_count: total_token_count,
-                                        usage: stats.usage,
-                                        resume_attempts: turn_resume_attempts,
-                                        pending_round: Some(ledger.clone()),
-                                    },
-                                )
-                                .await?;
-                        }
-                        // `get_context_remaining` reads the turn's live
-                        // message state. That state has exactly one owner —
-                        // this loop — so the measured budget is injected into
-                        // the call's arguments here, at call time, and the
-                        // tool itself stays pure arithmetic. The original
-                        // call, not the augmented one, is what goes back into
-                        // `messages` below.
-                        let call_with_state;
-                        let tool_call = if tool_call.name
-                            == crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL
-                        {
-                            call_with_state = ToolCall {
-                                arguments: crate::tools::builtins::inject_context_state(
-                                    &tool_call.arguments,
-                                    runtime.context_window(),
-                                    &messages,
-                                ),
-                                ..tool_call.clone()
-                            };
-                            &call_with_state
-                        } else {
-                            tool_call
-                        };
-                        let step = ToolStep {
-                            provider_handle: &provider_handle,
-                            turn,
-                            turn_id,
-                            correlation_id: &round_correlation_id,
-                            conversation_id: conversation_id.as_ref(),
-                            policy: tool_policy.as_ref(),
-                            audit: audit.as_ref(),
-                            resumed: turn_resumed,
-                        };
-
-                        let (outcome, executed) =
-                            step.run(&mut tools, &mut turn_counts, tool_call).await;
-
-                        // A successful `update_plan` replaces the turn's plan
-                        // and is announced. The decision is entirely
-                        // `plan_from_tool_result`, a pure function: any other
-                        // tool, a failed or refused call, or a result that no
-                        // longer validates yields `None`, so a rejected plan
-                        // never disturbs the one already recorded. Fire-and-
-                        // forget like the events around it — a plan is an
-                        // observation, and a turn must not wait on anyone
-                        // watching it.
-                        if let ToolOutcome::Ran(Ok(value)) = &outcome {
-                            if let Some(plan) =
-                                crate::tools::plan::plan_from_tool_result(&tool_call.name, value)
-                            {
-                                provider_handle
-                                    .broadcast(crate::messages::PlanUpdated {
-                                        turn_id: turn_id.clone(),
-                                        correlation_id: round_correlation_id.clone(),
-                                        tool_call_id: tool_call.id.clone(),
-                                        plan: plan.clone(),
-                                    })
-                                    .await;
-                                turn_plan = Some(plan);
-                            }
-                        }
-
-                        executed_tool_calls.push(executed);
-                        // `Completed` lands with the result in the same write,
-                        // so a resume can reuse it instead of running anything.
-                        if let Some(ref mut ledger) = pending {
-                            ledger.calls[index].state = PendingCallState::Completed {
-                                result: outcome.as_tool_result(),
-                            };
-                            checkpoint
-                                .record_progress(
-                                    conversation_id.as_ref(),
-                                    &checkpoint_fingerprint,
-                                    RoundProgress {
-                                        rounds_completed: iteration,
-                                        messages: messages.clone(),
-                                        tool_calls: executed_tool_calls.clone(),
-                                        token_count: total_token_count,
-                                        usage: stats.usage,
-                                        resume_attempts: turn_resume_attempts,
-                                        pending_round: Some(ledger.clone()),
-                                    },
-                                )
-                                .await?;
-                        }
-                        tool_results.push(outcome);
-                    }
-
-                    // Add assistant message with tool calls to conversation
-                    messages.push(Message::assistant_with_tools(text, tool_calls.clone()));
-
-                    // Add tool result messages. A refused call gets the
-                    // gate's own words rather than an error string: it is a
-                    // normal outcome the model is expected to work around,
-                    // and dressing it as a failure invites a retry.
-                    for (tool_call, outcome) in tool_calls.iter().zip(tool_results.iter()) {
-                        messages.push(Message::tool(&tool_call.id, outcome.as_tool_result()));
-                    }
-
-                    // The resumable point. `messages` is now exactly what the
-                    // next round would send, so a run that dies after this
-                    // write picks up here rather than re-executing the tools
-                    // above. Guarded on `is_enabled` because building the
-                    // progress clones the whole conversation, which an
-                    // uncheckpointed turn has no reason to pay for.
-                    if checkpoint.is_enabled() {
-                        checkpoint
-                            .record_progress(
-                                conversation_id.as_ref(),
-                                &checkpoint_fingerprint,
-                                RoundProgress {
-                                    rounds_completed: iteration,
-                                    messages: messages.clone(),
-                                    tool_calls: executed_tool_calls.clone(),
-                                    token_count: total_token_count,
-                                    usage: stats.usage,
-                                    resume_attempts: turn_resume_attempts,
-                                    pending_round: None,
-                                },
-                            )
-                            .await?;
-                    }
-                }
-                // The round produced no answer and nothing left to execute:
-                // either the turn genuinely ended, or the provider reported
-                // `ToolUse` with no calls attached.
-                _ => {
-                    if structured.is_some() {
-                        if already_nudged {
-                            return Err(ActonAIError::extraction(
-                                "the model ended its turn without calling structured_output, \
-                                 even after being asked to record its answer",
-                            ));
-                        }
-                        already_nudged = true;
-                        force_structured = true;
-                        if !text.is_empty() {
-                            messages.push(Message::assistant(text));
-                        }
-                        messages.push(Message::user(STRUCTURED_OUTPUT_NUDGE));
-                        continue;
-                    }
-                    // Conversation complete
-                    final_stop_reason = stop_reason;
-                    break;
-                }
-            }
-        }
-
-        // One completion write covers both ways out of the loop — a recorded
-        // structured answer and an ordinary end of turn — so there is exactly
-        // one place a finished turn is marked finished.
-        if checkpoint.is_enabled() {
-            checkpoint
-                .record_completion(
-                    conversation_id.as_ref(),
-                    &checkpoint_fingerprint,
-                    RoundProgress {
-                        rounds_completed: iteration,
-                        messages,
-                        tool_calls: executed_tool_calls.clone(),
-                        token_count: total_token_count,
-                        usage: stats.usage,
-                        resume_attempts: turn_resume_attempts,
-                        pending_round: None,
-                    },
-                    FinalAnswer {
-                        text: final_text.clone(),
-                        stop_reason: final_stop_reason,
-                        structured_output: captured.clone(),
-                    },
-                )
-                .await?;
-        }
-
-        Ok((
-            CollectedResponse::with_tool_calls(
-                final_text,
-                final_stop_reason,
-                total_token_count,
-                executed_tool_calls,
-            )
-            .with_usage(stats.usage)
-            .with_plan(turn_plan)
-            .with_compactions(compaction_records)
-            // The id every lifecycle event of this turn carried — supplied by
-            // the caller or minted at admission — so the response can be
-            // matched against events observed while the turn ran.
-            .with_turn_id(turn_id.clone()),
-            captured,
-        ))
+        let strict_trail = runtime
+            .audit()
+            .is_some_and(|(_, config)| config.is_strict());
+        let machine = TurnMachine::new(
+            TurnConfig {
+                providers: candidates.iter().map(|(name, _)| name.clone()).collect(),
+                max_rounds: max_tool_rounds,
+                structured,
+                has_caller_tools,
+                idempotent_tools: names_where(&tools, |tool| tool.idempotent),
+                // A strict trail promises that each entry is stored before the
+                // next tool runs, which overlapping calls could not keep.
+                parallel_tools: if strict_trail {
+                    std::collections::HashSet::new()
+                } else {
+                    names_where(&tools, |tool| tool.parallel)
+                },
+                window: runtime.context_window().cloned(),
+                compacts: compaction.is_some(),
+                checkpointed: checkpoint.is_enabled(),
+            },
+            seed,
+        );
+        let driver = TurnDriver {
+            audit: runtime
+                .audit()
+                .map(|(handle, config)| (handle.clone(), config.clone())),
+            runtime,
+            turn,
+            turn_id,
+            conversation_id,
+            candidates,
+            accountant,
+            policy,
+            compaction,
+            checkpoint,
+            fingerprint: checkpoint_fingerprint,
+            line,
+            tools,
+            tool_timeout: tool_timeout.filter(|limit| !limit.is_zero()),
+            tool_definitions,
+            sampling,
+            counts: crate::policy::TurnCounts::new(),
+            resumed,
+        };
+        Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }
+}
+
+/// What the model and the turn need to know about `tool`.
+fn definition_of(tool: &impl crate::tools::Tool) -> ToolDefinition {
+    // The trait offers no way to declare a tool idempotent, so one built from
+    // it keeps the conservative default: a crash-recovery resume never re-runs
+    // it blindly.
+    ToolDefinition {
+        parallel: tool.parallel(),
+        ..ToolDefinition::new(tool.name(), tool.description(), tool.input_schema())
+    }
+}
+
+/// The names of the tools whose definition satisfies `holds`.
+///
+/// The first tool of a name is the one that runs, so only its word counts.
+fn names_where(
+    tools: &[ToolSpec],
+    holds: impl Fn(&ToolDefinition) -> bool,
+) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    tools
+        .iter()
+        .map(|spec| &spec.definition)
+        .filter(|definition| seen.insert(definition.name.as_str()) && holds(definition))
+        .map(|definition| definition.name.clone())
+        .collect()
 }
 
 /// Renders an optional checkpoint ID for a tracing field.
@@ -2571,37 +1717,6 @@ impl std::fmt::Display for DisplayId<'_> {
     }
 }
 
-/// Owns the duty to publish [`TurnLifecycle::TurnFinished`] exactly once.
-///
-/// The prompt loop broadcasts `TurnStarted` and *must* balance it with a
-/// `TurnFinished`, or the introspection actor counts the turn as in-flight
-/// forever and a drain waiting on it never completes. The `Ok`/`Err` paths
-/// through [`PromptBuilder::run_prompt_loop`] do that themselves via
-/// [`finish`](Self::finish) — but a caller can also *drop* the `collect()` /
-/// `extract()` future mid-await (a user pressed cancel, a `select!` took the
-/// other arm), and a dropped future never reaches any of its own code again.
-/// This guard's `Drop` is the only thing that still runs on that path, so
-/// the balancing broadcast lives here.
-///
-/// # Why `Drop` spawns instead of blocking
-///
-/// `Drop` is synchronous and usually runs inside an async context, so it can
-/// neither `.await` the broadcast nor block on it without risking a deadlock
-/// on the very runtime that is dropping the future. It therefore hands the
-/// send to the runtime handle captured when the guard was built. An
-/// embedder can drop a stored prompt future on a thread outside Tokio,
-/// where `Handle::try_current()` cannot find that runtime. The ambient
-/// handle is a fallback for guards built outside Tokio.
-///
-/// # Why the normal path cannot double-fire
-///
-/// [`finish`](Self::finish) marks the guard fired *after* its broadcast
-/// completes, and `Drop` checks that mark. If the future is cancelled *inside*
-/// `finish`'s own broadcast — the one window where both could act — the
-/// duplicate `TurnFinished` is harmless by design: the introspection actor
-/// keeps in-flight turns in a `HashSet`, where a second remove is a no-op.
-/// The failure direction is chosen deliberately: an occasional duplicate
-/// finish is idempotent, while a missing one wedges a drain forever.
 /// The user content a turn is about, for its checkpoint fingerprint.
 ///
 /// A builder driven from a history — [`ActonAI::continue_with`] — carries
@@ -2621,63 +1736,6 @@ fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) 
         .map_or(user_content, |message| message.content.as_str())
 }
 
-/// Holds a checkpoint claim for exactly as long as the turn that took it.
-///
-/// The prompt loop releases explicitly on every path it can see, through
-/// [`release`](Self::release), so the reply doubles as a barrier before
-/// `TurnFinished`. The path it cannot see is the caller dropping the turn's
-/// future mid-await; `Drop` covers that one by spawning the release, so a
-/// cancelled turn's ID is free for the resume or abandonment that follows.
-/// Same shape, and same `Handle` note, as [`TurnFinishedGuard`].
-struct ClaimGuard {
-    sink: CheckpointSink,
-    handle: Option<tokio::runtime::Handle>,
-    released: bool,
-}
-
-impl ClaimGuard {
-    /// Arms the guard for a claim [`CheckpointSink::claim`] just granted.
-    fn new(sink: CheckpointSink) -> Self {
-        Self {
-            sink,
-            handle: tokio::runtime::Handle::try_current().ok(),
-            released: false,
-        }
-    }
-
-    /// Releases the claim and waits for the store to acknowledge it.
-    ///
-    /// Consumes the guard: after this, its `Drop` is a no-op.
-    async fn release(mut self) {
-        self.sink.release().await;
-        self.released = true;
-    }
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        if self.released || !self.sink.is_enabled() {
-            return;
-        }
-        let sink = self.sink.clone();
-        let handle = self
-            .handle
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        match handle {
-            Some(handle) => {
-                handle.spawn(async move {
-                    sink.release().await;
-                });
-            }
-            None => tracing::warn!(
-                checkpoint = ?sink.id(),
-                "a cancelled turn's checkpoint claim could not be released: no runtime"
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct TurnAuditContext {
     audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
@@ -2687,7 +1745,6 @@ struct TurnAuditContext {
     prompt_size_bytes: u64,
     provider: String,
     model: String,
-    usage: Arc<std::sync::Mutex<Usage>>,
     context_sources: Vec<crate::audit::ContextSource>,
 }
 
@@ -2696,12 +1753,9 @@ impl TurnAuditContext {
         &self,
         outcome: TurnAuditOutcome,
         response_size_bytes: u64,
+        usage: Usage,
     ) -> Option<TurnRecord> {
         let (_, config) = self.audit.as_ref()?;
-        let usage = self
-            .usage
-            .lock()
-            .map_or_else(|poisoned| *poisoned.into_inner(), |usage| *usage);
         Some(TurnRecord {
             timestamp: chrono::Utc::now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
@@ -2718,11 +1772,11 @@ impl TurnAuditContext {
         })
     }
 
-    async fn record(&self, outcome: TurnAuditOutcome, response_size_bytes: u64) {
+    async fn record(&self, outcome: TurnAuditOutcome, response_size_bytes: u64, usage: Usage) {
         let Some((handle, config)) = self.audit.as_ref() else {
             return;
         };
-        let Some(record) = self.build_record(outcome, response_size_bytes) else {
+        let Some(record) = self.build_record(outcome, response_size_bytes, usage) else {
             return;
         };
         if config.is_strict() {
@@ -2739,115 +1793,10 @@ impl TurnAuditContext {
             handle.send(RecordTurn::new(record)).await;
         }
     }
-
-    fn set_usage(&self, usage: Usage) {
-        match self.usage.lock() {
-            Ok(mut current) => *current = usage,
-            Err(poisoned) => *poisoned.into_inner() = usage,
-        }
-    }
 }
 
 fn byte_count(value: &str) -> u64 {
     u64::try_from(value.len()).unwrap_or(u64::MAX)
-}
-
-struct TurnFinishedGuard {
-    broker: BrokerRef,
-    audit: TurnAuditContext,
-    /// Where `Drop` spawns the balancing broadcast. See the type-level note
-    /// on why this is captured at construction instead of looked up at drop.
-    handle: Option<tokio::runtime::Handle>,
-    fired: bool,
-}
-
-impl TurnFinishedGuard {
-    /// Arms the guard for `turn_id`. Call immediately after `TurnStarted`.
-    fn new(broker: BrokerRef, audit: TurnAuditContext) -> Self {
-        Self {
-            broker,
-            audit,
-            // Effectively always `Some`: `new` runs inside the prompt loop's
-            // async context. `try_current` rather than `current` so a guard
-            // built anywhere stranger degrades instead of panicking.
-            handle: tokio::runtime::Handle::try_current().ok(),
-            fired: false,
-        }
-    }
-
-    /// Publishes the balancing `TurnFinished` with how the turn ended.
-    ///
-    /// Consumes the guard: after this, its `Drop` is a no-op.
-    async fn finish(
-        mut self,
-        outcome: TurnOutcome,
-        audit_outcome: TurnAuditOutcome,
-        response_size_bytes: u64,
-    ) {
-        self.audit.record(audit_outcome, response_size_bytes).await;
-        self.broker
-            .broadcast(TurnLifecycle::TurnFinished {
-                turn_id: self.audit.turn_id.clone(),
-                outcome,
-            })
-            .await;
-        self.fired = true;
-    }
-}
-
-impl Drop for TurnFinishedGuard {
-    fn drop(&mut self) {
-        if self.fired {
-            return;
-        }
-        let broker = self.broker.clone();
-        let audit = self.audit.clone();
-        let handle = self
-            .handle
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        if let Some(handle) = handle {
-            handle.spawn(async move {
-                audit.record(TurnAuditOutcome::Interrupted, 0).await;
-                broker
-                    .broadcast(TurnLifecycle::TurnFinished {
-                        turn_id: audit.turn_id,
-                        outcome: TurnOutcome::Interrupted,
-                    })
-                    .await;
-            });
-        }
-    }
-}
-
-/// What the turn span needs from a run that may not have finished.
-///
-/// Passed into [`PromptBuilder::run_rounds`] by `&mut` so the totals survive
-/// an early error return and the span can still record how far the turn got.
-#[derive(Debug, Default)]
-pub(crate) struct TurnStats {
-    /// Rounds started, including the one that failed.
-    rounds: usize,
-    /// Usage summed across every round of the tool loop: one `collect()` can
-    /// drive several provider requests, and the caller is billed for all of
-    /// them.
-    usage: Usage,
-    audit: Option<TurnAuditContext>,
-}
-
-impl TurnStats {
-    fn with_audit(audit: TurnAuditContext) -> Self {
-        Self {
-            audit: Some(audit),
-            ..Self::default()
-        }
-    }
-
-    fn sync_audit(&self) {
-        if let Some(audit) = &self.audit {
-            audit.set_usage(self.usage);
-        }
-    }
 }
 
 /// The auto-compaction step of the prompt loop.
@@ -2872,7 +1821,6 @@ impl TurnStats {
 struct CompactionGate {
     window: crate::memory::ContextWindow,
     config: crate::memory::CompactionConfig,
-    broker: ActorHandle,
     /// The turn's own provider, which also writes the summaries.
     provider: ActorHandle,
     /// The name the summarization spend is billed under.
@@ -2902,7 +1850,6 @@ impl CompactionGate {
         Some(Self {
             window,
             config,
-            broker: runtime.runtime().broker(),
             provider,
             provider_name,
             accountant,
@@ -2910,26 +1857,26 @@ impl CompactionGate {
         })
     }
 
-    /// Compacts `messages` in place if the policy calls for it, returning the
-    /// record of what happened when it does.
+    /// Compacts `messages` if the policy calls for it, and reports what that
+    /// cost and produced.
     ///
-    /// Every failure path returns `None` and leaves `messages` untouched:
-    /// a turn whose summarization fails proceeds with its full history and
-    /// takes its chances at the provider, which can only be better than
-    /// proceeding with a hole where its history used to be.
+    /// Every failure leaves the history as it was: a turn whose summary fails
+    /// proceeds with all of it and takes its chances at the provider, which
+    /// can only be better than proceeding with a hole in it.
     async fn apply(
         &mut self,
         collector: &ActorHandle,
         turn_id: &TurnId,
-        messages: &mut Vec<Message>,
-        stats: &mut TurnStats,
-        total_token_count: &mut usize,
-    ) -> Option<crate::memory::CompactionRecord> {
+        messages: &[Message],
+    ) -> CompactionPass {
+        let mut pass = CompactionPass::default();
         if self.stalled {
-            return None;
+            return pass;
         }
-
-        let plan = crate::memory::plan_compaction(&self.window, &self.config, messages)?;
+        let Some(plan) = crate::memory::plan_compaction(&self.window, &self.config, messages)
+        else {
+            return pass;
+        };
 
         // The summary is a paid request, so it faces the same budget gate as
         // the rounds it exists to protect. A refusal stalls the gate rather
@@ -2943,12 +1890,12 @@ impl CompactionGate {
                      continuing this turn without compaction",
                 );
                 self.stalled = true;
-                return None;
+                return pass;
             }
         }
 
         // A fresh correlation ID: this is its own request, not part of any
-        // round's stream. Default callbacks keep the caller's token hooks
+        // round's stream. No line to the caller keeps its token hooks
         // quiet — the summary is framework traffic, not the model's answer.
         let request = LLMRequest {
             correlation_id: CorrelationId::new(),
@@ -2959,15 +1906,8 @@ impl CompactionGate {
             tool_choice: None,
         };
 
-        stats.rounds += 1;
-        let round = match run_stream_round(
-            collector,
-            &self.provider,
-            request,
-            turn_id,
-            &mut StreamCallbacks::default(),
-        )
-        .await
+        pass.dispatched = true;
+        let round = match run_stream_round(collector, &self.provider, request, turn_id, None).await
         {
             Ok(round) => round,
             Err(error) => {
@@ -2976,14 +1916,13 @@ impl CompactionGate {
                     "summarization request failed; continuing this turn without compaction",
                 );
                 self.stalled = true;
-                return None;
+                return pass;
             }
         };
 
         // Spent whether or not the summary is usable.
-        *total_token_count += round.token_count;
-        stats.usage += round.usage;
-        stats.sync_audit();
+        pass.token_count = round.token_count;
+        pass.usage = round.usage;
 
         let summary = round.text.trim().to_string();
         if round.stop_reason == StopReason::Error || summary.is_empty() {
@@ -2993,7 +1932,7 @@ impl CompactionGate {
                  continuing this turn without compaction",
             );
             self.stalled = true;
-            return None;
+            return pass;
         }
 
         // Declined when the summary outweighs what it would replace. Not
@@ -3007,7 +1946,7 @@ impl CompactionGate {
                 "summary would not shrink the history; \
                  leaving it uncompacted this round",
             );
-            return None;
+            return pass;
         };
 
         tracing::info!(
@@ -3020,22 +1959,13 @@ impl CompactionGate {
             "compacted conversation history to stay within the context window",
         );
 
-        *messages = compacted;
-
-        self.broker
-            .broadcast(TurnLifecycle::ContextCompacted {
-                turn_id: turn_id.clone(),
-                tokens_before: outcome.tokens_before as u64,
-                tokens_after: outcome.tokens_after as u64,
-                messages_elided: outcome.messages_elided as u64,
-            })
-            .await;
-
-        Some(crate::memory::CompactionRecord {
+        let record = crate::memory::CompactionRecord {
             summary,
             outcome,
             elided_prefix_len: plan.elided_prefix_len(),
-        })
+        };
+        pass.compacted = Some((compacted, record));
+        pass
     }
 }
 
@@ -3114,6 +2044,7 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
 ///
 /// A struct rather than a tuple because `model` is the sixth field and the
 /// three `String`/`usize` positions were already easy to transpose.
+#[derive(Debug)]
 pub(crate) struct RoundResult {
     /// Text accumulated from the round's tokens.
     pub(crate) text: String,
@@ -3133,567 +2064,6 @@ pub(crate) struct RoundResult {
     /// [`crate::messages::LLMStreamEnd::transient_error`]. The prompt loop keys its bounded
     /// re-dispatch off this, so a permanent failure is never retried.
     pub(crate) transient_error: Option<String>,
-}
-
-/// Render a successful tool result as a single-line preview for the
-/// [`LLMStreamToolResult`] broadcast. Picks a salient string field when the
-/// payload is a JSON object (`output`, `stdout`, `content`, `text`,
-/// `result`), otherwise falls back to a compact JSON rendering. Newlines
-/// are flattened so the preview stays on one line; oversized strings are
-/// truncated with an ellipsis.
-fn summarize_tool_value(value: &serde_json::Value, max: usize) -> String {
-    if let Some(obj) = value.as_object() {
-        for key in ["output", "stdout", "content", "text", "result"] {
-            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-                return flatten_and_truncate(v, max);
-            }
-        }
-    }
-    if let Some(s) = value.as_str() {
-        return flatten_and_truncate(s, max);
-    }
-    let rendered = serde_json::to_string(value).unwrap_or_else(|_| "<result>".to_string());
-    flatten_and_truncate(&rendered, max)
-}
-
-/// Render a tool error message as a compact single-line preview.
-fn summarize_error(msg: &str, max: usize) -> String {
-    flatten_and_truncate(msg, max)
-}
-
-fn flatten_and_truncate(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
-    if flat.chars().count() <= max {
-        flat
-    } else {
-        let cut: String = flat.chars().take(max).collect();
-        format!("{cut}…")
-    }
-}
-
-/// What happened to one tool call, in the form the next round needs it.
-///
-/// The loop cannot use a plain `Result` here because refusal is a third
-/// thing: not a value the tool returned, and not a failure it suffered. The
-/// model is told about all three, but in different words.
-#[derive(Debug)]
-enum ToolOutcome {
-    /// The tool ran, successfully or not.
-    Ran(Result<serde_json::Value, ToolError>),
-    /// The gate refused the call, with the text the model reads.
-    Refused(String),
-}
-
-impl ToolOutcome {
-    /// The string that goes back to the model as this call's tool result.
-    fn as_tool_result(&self) -> String {
-        match self {
-            Self::Ran(Ok(value)) => serde_json::to_string(value).unwrap_or_default(),
-            Self::Ran(Err(error)) => format!("Error: {error}"),
-            Self::Refused(feedback) => feedback.clone(),
-        }
-    }
-}
-
-/// Everything one tool call needs that does not change between calls.
-///
-/// Assembled per call from borrows the round loop already holds; nothing here
-/// is cloned. It exists so [`Self::run`] can carry the whole gate → execute →
-/// record sequence without adding eight more locals to a loop body that is
-/// already long.
-struct ToolStep<'a> {
-    /// The provider actor, used only as a broadcast source.
-    provider_handle: &'a ActorHandle,
-    /// The turn's span, parent of this call's tool span.
-    turn: &'a crate::telemetry::spans::TurnSpan,
-    /// The turn being served.
-    turn_id: &'a TurnId,
-    /// The correlation ID of the round that asked for this call.
-    correlation_id: &'a CorrelationId,
-    /// The conversation this turn belongs to, when it belongs to one.
-    conversation_id: Option<&'a crate::types::ConversationId>,
-    /// The gate, when one is configured.
-    policy: Option<&'a crate::policy::ToolPolicy>,
-    /// The audit log and its settings, when a trail is configured.
-    audit: Option<&'a (ActorHandle, crate::audit::AuditConfig)>,
-    /// Whether the call runs inside a turn resumed from a checkpoint.
-    ///
-    /// Stamped onto the audit entry, so the trail distinguishes a first-run
-    /// execution from one performed by a restarted process picking up an
-    /// interrupted turn.
-    resumed: bool,
-}
-
-impl ToolStep<'_> {
-    /// Gates one tool call, runs it if admitted, and records what happened.
-    ///
-    /// Returns the outcome the round loop feeds back to the model and the
-    /// record it keeps for the caller. Every path through this function
-    /// produces both — a refused call and a failed call are as reportable as
-    /// a successful one, and an audit trail with holes in it is not evidence
-    /// of anything.
-    async fn run(
-        &self,
-        tools: &mut [ToolSpec],
-        counts: &mut crate::policy::TurnCounts,
-        tool_call: &ToolCall,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        let started = std::time::Instant::now();
-
-        // The bracket opens before the gate is consulted, so a call the gate
-        // goes on to refuse is announced exactly like one that runs. This is
-        // the doctrine `TurnLifecycle` documents: a consumer mapping these
-        // onto a protocol where a result may only follow an announced call
-        // must never have to synthesize a start it never saw. The cost is
-        // that a refused tool appears in an observer's status line for as
-        // long as the gate deliberates, which is the honest picture — the
-        // call was proposed, and something had to decide about it.
-        self.start_tool(tool_call).await;
-
-        // The strict trail's guard comes before the policy: a call the trail
-        // cannot record is refused whatever the policy would have said, and
-        // the refusal itself goes through the same recording path so the
-        // attempt is in the trail — or, if the trail is what failed, in the
-        // failure count.
-        if let Some((reason, decided_by)) = self.audit_guard(tools, tool_call).await {
-            return self.refuse(tool_call, &reason, decided_by, started).await;
-        }
-
-        let gate = self.decide(tool_call, counts).await;
-
-        let (arguments, decided_by) = match gate {
-            crate::policy::GateOutcome::Deny { reason, decided_by } => {
-                return self.refuse(tool_call, &reason, decided_by, started).await;
-            }
-            crate::policy::GateOutcome::Allow {
-                arguments,
-                decided_by,
-            } => (arguments, decided_by),
-        };
-
-        // Recorded only once the call is admitted, so a refusal does not
-        // consume the very budget it was refused against.
-        counts.record(&tool_call.name);
-
-        self.execute(tools, tool_call, arguments, decided_by, started)
-            .await
-    }
-
-    /// Opens the observation bracket for one call.
-    ///
-    /// Carries the arguments the *model* proposed, not the ones that will
-    /// run: at this point the gate has not been consulted, so a hook has had
-    /// no chance to rewrite them and the proposed set is the only one that
-    /// exists. What actually ran is the audit trail's business.
-    ///
-    /// When a trail is configured, the arguments pass through its redactor
-    /// first, exactly as the trail's own entries do: this broadcast fans out
-    /// to every [`TurnLifecycle`] subscriber's mailbox — the introspection
-    /// actor, an embedder's lifecycle forwarder — and those mailboxes are
-    /// precisely the places the redaction config promises a secret never
-    /// reaches. Publishing raw here would keep the secret out of the audit
-    /// file while delivering it to every UI and log downstream of the
-    /// broker.
-    async fn start_tool(&self, tool_call: &ToolCall) {
-        let arguments = match self.audit {
-            Some((_, config)) => config.redactor().redact(&tool_call.arguments),
-            None => tool_call.arguments.clone(),
-        };
-        self.provider_handle
-            .broadcast(TurnLifecycle::ToolStarted {
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                arguments,
-            })
-            .await;
-    }
-
-    /// Closes the bracket [`Self::start_tool`] opened, however the call ended.
-    ///
-    /// Both events carry the same verdict and the same text, so an observer
-    /// watching only one of them reaches the same conclusion. Callers settle
-    /// `success` and `summary` before calling this, which is what makes that
-    /// possible.
-    async fn finish_tool(&self, tool_call: &ToolCall, success: bool, summary: String) {
-        self.provider_handle
-            .broadcast(TurnLifecycle::ToolFinished {
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                success,
-                summary: summary.clone(),
-            })
-            .await;
-
-        self.provider_handle
-            .broadcast(crate::messages::LLMStreamToolResult {
-                correlation_id: self.correlation_id.clone(),
-                turn_id: self.turn_id.clone(),
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                success,
-                summary,
-            })
-            .await;
-    }
-
-    /// The strict trail's guard: refuses a mutating call the trail can no
-    /// longer vouch for.
-    ///
-    /// `None` — no opinion — unless the trail is configured strict *and* the
-    /// tool is not declared idempotent. A tool the loop cannot find is
-    /// treated as non-idempotent: not knowing what a call does is no reason
-    /// to let it run unrecorded. Otherwise the audit actor is asked for its
-    /// health, and both a degraded answer and no answer at all are refusals.
-    /// Fail closed: an unreachable writer is exactly the case a strict trail
-    /// exists to be strict about.
-    ///
-    /// This is race-free against the previous call's append because under
-    /// strict durability that append was acknowledged — and its outcome
-    /// folded into the health — before this call was considered.
-    async fn audit_guard(
-        &self,
-        tools: &[ToolSpec],
-        tool_call: &ToolCall,
-    ) -> Option<(crate::policy::DenialReason, crate::policy::Decider)> {
-        let (handle, config) = self.audit?;
-        if !config.is_strict() || tool_is_idempotent(tools, &tool_call.name) {
-            return None;
-        }
-
-        let reason = match handle.ask(crate::audit::GetAuditHealth).await {
-            Ok(health) if health.is_degraded() => crate::policy::DenialReason::AuditDegraded {
-                failures: health.failures,
-                last_error: health.last_error,
-            },
-            Ok(_) => return None,
-            Err(error) => crate::policy::DenialReason::AuditUnreachable {
-                error: error.to_string(),
-            },
-        };
-
-        Some((reason, crate::policy::Decider::AuditGuard))
-    }
-
-    /// Applies the policy, or admits everything when there is none.
-    async fn decide(
-        &self,
-        tool_call: &ToolCall,
-        counts: &crate::policy::TurnCounts,
-    ) -> crate::policy::GateOutcome {
-        let Some(policy) = self.policy else {
-            return crate::policy::GateOutcome::Allow {
-                arguments: tool_call.arguments.clone(),
-                decided_by: crate::policy::Decider::NoPolicy,
-            };
-        };
-
-        policy
-            .decide(
-                crate::policy::ToolInvocation {
-                    tool_name: tool_call.name.clone(),
-                    arguments: tool_call.arguments.clone(),
-                    tool_call_id: tool_call.id.clone(),
-                    correlation_id: self.correlation_id.clone(),
-                    turn_id: self.turn_id.clone(),
-                },
-                counts,
-            )
-            .await
-    }
-
-    /// Handles a call the gate refused.
-    async fn refuse(
-        &self,
-        tool_call: &ToolCall,
-        reason: &crate::policy::DenialReason,
-        decided_by: crate::policy::Decider,
-        started: std::time::Instant,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        tracing::info!(
-            tool = %tool_call.name,
-            decided_by = %decided_by,
-            %reason,
-            "tool call refused by policy",
-        );
-
-        // Closes the bracket `run` opened before the gate was consulted. A
-        // refusal is something an operator watching a chat session needs to
-        // see, and `success: false` is exactly what the REPL already renders
-        // as a failed call.
-        let summary = summarize_error(&reason.to_string(), 200);
-        self.finish_tool(tool_call, false, summary).await;
-
-        self.record(
-            tool_call,
-            &tool_call.arguments,
-            crate::audit::AuditOutcome::Denied {
-                reason: reason.to_string(),
-            },
-            crate::audit::AuditDecision::refused(decided_by),
-            None,
-            started,
-        )
-        .await;
-
-        // `ExecutedToolCall` has no refusal variant and public fields, so
-        // adding one would break every caller that builds it by literal. The
-        // caller-facing record says the call did not happen and why; the
-        // structured decision lives in the audit entry, which is the artifact
-        // that has to be precise about it.
-        let executed = ExecutedToolCall::error(
-            &tool_call.id,
-            &tool_call.name,
-            tool_call.arguments.clone(),
-            format!("denied by policy: {reason}"),
-        );
-
-        (
-            ToolOutcome::Refused(crate::policy::denial_feedback(reason)),
-            executed,
-        )
-    }
-
-    /// Runs a call the gate admitted, with the arguments the gate settled on.
-    async fn execute(
-        &self,
-        tools: &mut [ToolSpec],
-        tool_call: &ToolCall,
-        arguments: serde_json::Value,
-        decided_by: crate::policy::Decider,
-        started: std::time::Instant,
-    ) -> (ToolOutcome, ExecutedToolCall) {
-        // Child of the turn, not of the round: the tool runs after its round
-        // has closed, and nesting it under a finished span would misreport
-        // when it ran.
-        let tool_span = self.turn.tool(&tool_call.name);
-
-        // Kept only when there is a trail to write it to: the entry must
-        // describe the call that actually ran, and a hook may have rewritten
-        // it into something the model never proposed.
-        let recorded_arguments = self.audit.map(|_| arguments.clone());
-
-        let result = execute_tool_with_callback(tools, tool_call, arguments).await;
-
-        // Settled before the bracket closes, because `finish_tool` puts the
-        // same verdict and the same text on both events it publishes: an
-        // observer watching only one of them has to reach the same conclusion
-        // as one watching the other.
-        let (success, summary) = match &result {
-            Ok(value) => (true, summarize_tool_value(value, 200)),
-            Err(e) => (false, summarize_error(&e.to_string(), 200)),
-        };
-        self.finish_tool(tool_call, success, summary.clone()).await;
-
-        let tool_outcome = if result.is_ok() {
-            crate::telemetry::metrics::OUTCOME_OK
-        } else {
-            crate::telemetry::metrics::OUTCOME_ERROR
-        };
-        crate::telemetry::metrics::record_tool_duration(
-            &tool_call.name,
-            tool_outcome,
-            started.elapsed().as_secs_f64(),
-        );
-        // Name and outcome only. The arguments and the result are user data
-        // of unbounded size and are never recorded — see
-        // `crate::telemetry::spans`.
-        tool_span.finish(tool_outcome);
-
-        let audit_outcome = match (&result, self.audit) {
-            // Summarized from a redacted copy of the result, not the raw one.
-            // A tool that echoes part of its input back — and plenty do —
-            // would otherwise write into the file the very secret that was
-            // stripped out of the arguments one field earlier.
-            (Ok(value), Some((_, config))) => crate::audit::AuditOutcome::Success {
-                summary: summarize_tool_value(&config.redactor().redact(value), 200),
-            },
-            (Ok(_), None) => crate::audit::AuditOutcome::Success { summary },
-            // An error is prose, not structured data, so key-based redaction
-            // has nothing to match on. It is bounded, and it is the tool's own
-            // words about its own failure.
-            (Err(_), _) => crate::audit::AuditOutcome::Error { message: summary },
-        };
-        let response_size_bytes = result
-            .as_ref()
-            .ok()
-            .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
-        self.record(
-            tool_call,
-            recorded_arguments.as_ref().unwrap_or(&tool_call.arguments),
-            audit_outcome,
-            crate::audit::AuditDecision::approved(decided_by),
-            response_size_bytes,
-            started,
-        )
-        .await;
-
-        let executed = match &result {
-            Ok(value) => ExecutedToolCall::success(
-                &tool_call.id,
-                &tool_call.name,
-                tool_call.arguments.clone(),
-                value.clone(),
-            ),
-            Err(e) => ExecutedToolCall::error(
-                &tool_call.id,
-                &tool_call.name,
-                tool_call.arguments.clone(),
-                e.to_string(),
-            ),
-        };
-
-        (ToolOutcome::Ran(result), executed)
-    }
-
-    /// Writes the settlement's verdict on a call it declined to re-run.
-    ///
-    /// A started, non-idempotent call from an interrupted round may or may
-    /// not have had its effect, and the decision not to run it again is
-    /// itself an auditable event. The first attempt crashed before it could
-    /// record anything, so without this entry the trail would hold no trace
-    /// of a call the response's `tool_calls` reports — on the one path whose
-    /// stated purpose is making crash recovery auditable.
-    async fn record_uncertain(&self, tool_call: &ToolCall, feedback: &str) {
-        self.record(
-            tool_call,
-            &tool_call.arguments,
-            crate::audit::AuditOutcome::Uncertain {
-                message: feedback.to_string(),
-            },
-            crate::audit::AuditDecision::refused(crate::policy::Decider::Settlement),
-            None,
-            std::time::Instant::now(),
-        )
-        .await;
-    }
-
-    /// Appends one entry to the trail, if a trail is configured.
-    ///
-    /// Best effort is fire-and-forget by design: the entry is `send`, not
-    /// `ask`, so the turn is never blocked waiting on a disk. Ordering still
-    /// holds — the audit actor's mailbox is FIFO and its handler is
-    /// sequential — which is what the hash chain needs and all it needs.
-    ///
-    /// Strict is an `ask`: the loop waits for the entry's receipt, so the
-    /// record of one call is durable before the next call is considered.
-    async fn record(
-        &self,
-        tool_call: &ToolCall,
-        arguments: &serde_json::Value,
-        outcome: crate::audit::AuditOutcome,
-        decision: crate::audit::AuditDecision,
-        response_size_bytes: Option<u64>,
-        started: std::time::Instant,
-    ) {
-        let Some((handle, config)) = self.audit else {
-            return;
-        };
-
-        let record = crate::audit::InvocationRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            correlation_id: self.correlation_id.clone(),
-            conversation_id: self.conversation_id.cloned(),
-            user: config.user().map(str::to_owned),
-            turn_id: self.turn_id.clone(),
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            // Redacted here, at the boundary, so a secret never reaches the
-            // actor's mailbox — let alone its file.
-            arguments: config.redactor().redact(arguments),
-            outcome,
-            decision,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            response_size_bytes,
-            resumed: self.resumed,
-        };
-
-        if !config.is_strict() {
-            handle
-                .send(crate::audit::RecordInvocation::new(record))
-                .await;
-            return;
-        }
-
-        // Strict: wait for the receipt. The entry is on disk — or known not
-        // to be — before the loop considers the next call, which is what
-        // lets `audit_guard` read the health without racing this append.
-        // Enforcement is the guard's job on the next call; here a failure
-        // is only logged, because the tool already ran.
-        match handle
-            .ask(crate::audit::RecordInvocationDurably::new(record))
-            .await
-        {
-            Ok(crate::audit::AppendReceipt::Failed { sequence, error }) => {
-                tracing::error!(
-                    tool = %tool_call.name,
-                    sequence,
-                    %error,
-                    "the audit entry for this call did not reach the disk",
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::error!(
-                    tool = %tool_call.name,
-                    %error,
-                    "the audit log did not acknowledge this call's entry",
-                );
-            }
-        }
-    }
-}
-
-/// Whether `tool_name` is declared idempotent by the tools offered this
-/// round.
-///
-/// A name the round does not know is *not* idempotent: the loop cannot vouch
-/// for what it does not have a definition for.
-fn tool_is_idempotent(tools: &[ToolSpec], tool_name: &str) -> bool {
-    tools
-        .iter()
-        .any(|spec| spec.definition.name == tool_name && spec.definition.idempotent)
-}
-
-/// Executes a single tool call and invokes the result callback if present.
-///
-/// `arguments` is passed separately rather than read off `tool_call` because
-/// an approval hook may rewrite them — the call the model asked for and the
-/// call that runs are not always the same, and the difference is exactly what
-/// the gate exists to express.
-async fn execute_tool_with_callback(
-    tools: &mut [ToolSpec],
-    tool_call: &ToolCall,
-    arguments: serde_json::Value,
-) -> Result<serde_json::Value, ToolError> {
-    let Some(spec) = tools
-        .iter_mut()
-        .find(|spec| spec.definition.name == tool_call.name)
-    else {
-        return Err(ToolError::not_found(&tool_call.name));
-    };
-
-    // Poll the Send-only tool future exclusively so the turn future
-    // remains Sync for embedders storing it in shared state.
-    let result = sync_wrapper::SyncFuture::new(spec.executor.call(arguments)).await;
-
-    // Invoke the result callback if present. `get_mut` rather than `lock`:
-    // we hold `&mut`, so the Mutex is only satisfying `Sync`, not guarding
-    // anything — and a poisoned lock (a callback that panicked earlier)
-    // simply skips the callback rather than failing the tool.
-    if let Some(callback) = spec.on_result.as_mut() {
-        if let Ok(callback) = callback.get_mut() {
-            match &result {
-                Ok(value) => callback(Ok(value)),
-                Err(e) => {
-                    let error_str = e.to_string();
-                    callback(Err(&error_str));
-                }
-            }
-        }
-    }
-
-    result
 }
 
 #[cfg(test)]
@@ -3817,6 +2187,7 @@ mod tests {
         let spec = ToolSpec {
             definition: ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "test".to_string(),
                 description: "Test tool".to_string(),
                 input_schema: serde_json::json!({}),
@@ -3836,6 +2207,7 @@ mod tests {
         let spec = ToolSpec {
             definition: ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "test".to_string(),
                 description: "Test tool".to_string(),
                 input_schema: serde_json::json!({}),

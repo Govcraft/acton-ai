@@ -1,0 +1,260 @@
+//! What a conversation promises while one of its turns is running.
+//!
+//! The turn runs off the conversation's mailbox, so the conversation can be
+//! cancelled and shut down in the middle of it. Everything else has to wait
+//! its turn all the same.
+
+mod mock_llm;
+
+use acton_ai::prelude::*;
+use mock_llm::{runtime_pointed_at, MockServer, Round};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A tool that says when it starts, when it is let go of, and that returns
+/// only once released.
+#[derive(Clone, Default)]
+struct Gate {
+    entered: Arc<Notify>,
+    released: Arc<Notify>,
+    dropped: Arc<Notify>,
+}
+
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+fn definition(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: "For this test".to_string(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        idempotent: false,
+        parallel: false,
+    }
+}
+
+/// A conversation whose `wait` tool stops at `gate`.
+async fn gated(ai: &ActonAI, gate: &Gate) -> Conversation {
+    let gate = gate.clone();
+    ai.conversation()
+        .with_tool(definition("wait"), move |_args| {
+            let gate = gate.clone();
+            async move {
+                let _held = NotifyOnDrop(gate.dropped);
+                gate.entered.notify_one();
+                gate.released.notified().await;
+                Ok(json!("released"))
+            }
+        })
+        .expect("the name is free")
+        .build()
+        .await
+}
+
+async fn soon<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    timeout(PATIENCE, future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} took too long"))
+}
+
+/// What the model was sent in `request`, as `role: content`.
+fn transcript(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|message| {
+            let text = |key: &str| message[key].as_str().unwrap_or_default().to_string();
+            format!("{}: {}", text("role"), text("content"))
+        })
+        .collect()
+}
+
+fn texts(conversation: &Conversation) -> Vec<String> {
+    let history = conversation.history();
+    history.into_iter().map(|message| message.content).collect()
+}
+
+#[tokio::test]
+async fn the_answer_is_in_the_history_by_the_time_the_caller_has_it() {
+    let rounds = (0..20).map(|_| Round::text("answer")).collect();
+    let server = MockServer::start(rounds).await;
+    let ai = runtime_pointed_at(&server, "conversation-history").await;
+    let conversation = ai.conversation().build().await;
+
+    for sent in 1..=20 {
+        conversation.send("question").await.expect("an answer");
+        assert_eq!(conversation.len(), sent * 2);
+        assert_eq!(conversation.history().len(), sent * 2);
+    }
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn whatever_arrives_during_a_turn_is_applied_after_it_and_in_order() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "wait", json!({})),
+        Round::text("first answer"),
+        Round::text("second answer"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "conversation-order").await;
+    let gate = Gate::default();
+    let conversation = gated(&ai, &gate).await;
+
+    let first = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.send("first").await })
+    };
+    soon("the tool", gate.entered.notified()).await;
+
+    conversation.clear().await;
+    conversation.set_system_prompt("Be brief.").await;
+    let synced = conversation.sync();
+    tokio::pin!(synced);
+    assert!(
+        timeout(Duration::from_millis(50), &mut synced)
+            .await
+            .is_err(),
+        "nothing behind the running turn has been applied yet"
+    );
+    assert_eq!(texts(&conversation), ["first"]);
+    assert_eq!(conversation.system_prompt(), None);
+
+    gate.released.notify_one();
+    soon("the sync", synced).await.expect("applied");
+    assert!(conversation.is_empty());
+    assert_eq!(conversation.system_prompt().as_deref(), Some("Be brief."));
+    let first = soon("the first answer", first).await.expect("no panic");
+    assert_eq!(first.expect("an answer").text, "first answer");
+
+    conversation.send("second").await.expect("an answer");
+    let requests = server.requests();
+    assert_eq!(
+        transcript(&requests[2]),
+        ["system: Be brief.", "user: second"]
+    );
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn dropping_a_send_stops_its_turn_and_leaves_the_conversation_usable() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "wait", json!({})),
+        Round::text("second answer"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "conversation-cancel").await;
+    let gate = Gate::default();
+    let conversation = gated(&ai, &gate).await;
+
+    tokio::select! {
+        _ = conversation.send("first") => panic!("the tool never returned"),
+        () = gate.entered.notified() => {}
+    }
+    soon("stopping the tool", gate.dropped.notified()).await;
+
+    let second = soon("the next send", conversation.send("second")).await;
+    assert_eq!(second.expect("an answer").text, "second answer");
+    assert_eq!(texts(&conversation), ["first", "second", "second answer"]);
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_send_abandoned_in_line_is_never_sent() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "wait", json!({})),
+        Round::text("first answer"),
+        Round::text("third answer"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "conversation-abandon").await;
+    let gate = Gate::default();
+    let conversation = gated(&ai, &gate).await;
+
+    let first = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.send("first").await })
+    };
+    soon("the tool", gate.entered.notified()).await;
+    let abandoned = timeout(Duration::from_millis(50), conversation.send("second")).await;
+    assert!(abandoned.is_err(), "the first turn is still running");
+
+    gate.released.notify_one();
+    let first = soon("the first answer", first).await.expect("no panic");
+    first.expect("an answer");
+    conversation.send("third").await.expect("an answer");
+
+    assert_eq!(server.request_count(), 3);
+    assert_eq!(
+        texts(&conversation),
+        ["first", "first answer", "third", "third answer"]
+    );
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_tool_that_panics_fails_the_send_and_not_the_conversation() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "explode", json!({})),
+        Round::text("still here"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "conversation-panic").await;
+    let conversation = ai
+        .conversation()
+        .with_tool(definition("explode"), |_args| async {
+            panic!("the tool blew up")
+        })
+        .expect("the name is free")
+        .build()
+        .await;
+
+    let error = soon("the failure", conversation.send("go"))
+        .await
+        .expect_err("the tool panicked");
+    assert!(error.to_string().contains("the tool blew up"), "{error}");
+    let reply = conversation.send("again").await.expect("a second turn");
+    assert_eq!(reply.text, "still here");
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_shutdown_answers_the_running_send_and_the_ones_in_line() {
+    let server = MockServer::start(vec![Round::tool_call("call_1", "wait", json!({}))]).await;
+    let ai = runtime_pointed_at(&server, "conversation-shutdown").await;
+    let gate = Gate::default();
+    let conversation = gated(&ai, &gate).await;
+
+    let send = |content: &'static str| {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.send(content).await })
+    };
+    let running = send("first");
+    soon("the tool", gate.entered.notified()).await;
+    let waiting = send("second");
+    assert!(
+        timeout(Duration::from_millis(50), conversation.sync())
+            .await
+            .is_err(),
+        "the first turn is still running"
+    );
+
+    soon("the shutdown", ai.shutdown()).await.expect("shutdown");
+    soon("stopping the tool", gate.dropped.notified()).await;
+    for caller in [running, waiting] {
+        let answer = soon("an answer", caller).await.expect("no panic");
+        assert_eq!(answer, Err(ActonAIError::runtime_shutdown()));
+    }
+    assert_eq!(server.request_count(), 1);
+}

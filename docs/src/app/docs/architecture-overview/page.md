@@ -10,7 +10,7 @@ Acton-ai is an agentic AI framework where each agent is an actor. This page desc
 
 The framework is built on three principles:
 
-1. **Actor ownership.** [acton-reactive 10](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, agents, tool actors and the memory store.
+1. **Actor ownership.** [acton-reactive 11](https://docs.rs/acton-reactive) manages the lifetimes and mailboxes of providers, turns, tool calls, conversations, agents and the memory store.
 
 2. **Two API levels.** A high-level facade (`ActonAI`) hides actor plumbing for common use cases. The low-level API exposes the full actor system for advanced scenarios. Both levels are first-class citizens.
 
@@ -48,12 +48,12 @@ Key types:
 
 ### `agent` (`src/agent/`)
 
-Individual AI agents. Each agent is an actor with its own conversation history, state machine, tool handles, and delegation tracker. The agent processes user prompts by sending LLM requests, handling streaming responses, and executing tool calls in a reasoning loop.
+Individual AI agents. Each agent is an actor with its own conversation history, state, tools and delegation tracker. It runs every `UserPrompt` as a turn, exactly as `ActonAI::prompt()` does, and replies with an `AgentAnswer`. The turn runs outside the agent's mailbox, so the agent can still report its status, cancel or stop.
 
 Key types:
 - `Agent` -- the agent actor
 - `AgentConfig` -- agent configuration (system prompt, name, tools)
-- `AgentState` -- state machine (Idle, Thinking, Executing, etc.)
+- `AgentState` -- what the agent is doing (Idle, Thinking, Executing, etc.)
 - `DelegationTracker` -- tracks delegated and incoming tasks for multi-agent workflows
 
 ### `llm` (`src/llm/`)
@@ -72,13 +72,12 @@ Key types:
 
 ### `tools` (`src/tools/`)
 
-The tool system. Provides infrastructure for tool registration, execution, and sandboxing. Tools can be registered runtime-wide (via `ActonAIBuilder::with_tool`), per conversation, per prompt, or per-agent (via `ToolActor`). The per-agent approach is recommended for multi-agent systems because each tool actor is supervised as a child of its owning agent.
+The tool system. Provides infrastructure for tool registration, execution, and sandboxing. Tools can be registered runtime-wide (via `ActonAIBuilder::with_tool`), per conversation or per prompt. An agent picks its tools by name from the runtime's.
 
 Key submodules:
 - `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, get_context_remaining, update_plan)
 - `sandbox/` -- `Sandbox`/`SandboxFactory` traits plus the `process/` implementation (re-exec + rlimits + optional landlock/seccomp). See [Process Sandbox](/docs/sandbox).
 - `security/` -- path validation and sanitization (`PathValidator`)
-- `actor.rs` -- per-agent `ToolActor` implementation and the `ToolExecutor` trait
 - `definition.rs` -- `ToolConfig`, `ToolExecutorTrait`, and boxed executor types
 
 Key types:
@@ -184,33 +183,27 @@ A custom actor can subscribe to the same broker messages as the shared collector
 
 ## How tool execution flows
 
-The prompt loop filters definitions using the static [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job) and checks each call before execution. The tool system supports these execution paths.
+Each turn filters definitions using the static [tool policy](/docs/tools-and-streaming#selecting-tools-for-a-job) and checks each call before execution.
 
-### Per-agent tool actors (recommended)
+### One actor per call
 
 ```text
-Agent receives LLMStreamToolCall
+Turn asks for a tool call
   |
-  +-- Looks up tool handle in self.tool_handles
-  |
-  +-- Sends ExecuteToolDirect to the ToolActor
-  |
-  +-- ToolActor executes the tool (via ToolExecutorTrait)
-  |     |
-  |     +-- (optional) Runs inside a ProcessSandbox child
-  |
-  +-- ToolActor responds with ToolActorResponse
-  |
-  +-- Agent appends tool result to conversation history
-  |
-  +-- Agent sends new LLMRequest with updated history
+  +-- Starts a ToolCall actor, supervised by the turn
+        |
+        +-- Consults the tool policy, and the approval hook if there is one
+        |
+        +-- Runs the tool, for no longer than tool_timeout
+        |     |
+        |     +-- (optional) Inside a ProcessSandbox child
+        |
+        +-- Writes the audit entry and announces ToolFinished
+        |
+        +-- Answers the turn with a message, then stops
 ```
 
-Each tool actor is a supervised child of its owning agent. If a tool actor crashes, only that agent is affected.
-
-### Inline executors (via PromptBuilder)
-
-The prompt loop executes tools registered with `.tool()` as asynchronous closures and sends their results back to the model. The shared stream collector only routes events.
+Prompts, conversations and agents all run their tools this way. A tool that panics, hangs or blocks its thread affects only the turn that called it.
 
 ---
 

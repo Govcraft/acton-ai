@@ -6,36 +6,6 @@
 use acton_ai::prelude::*;
 use std::time::Duration;
 
-/// Test creating an agent directly and sending a user prompt.
-#[tokio::test]
-async fn test_agent_receives_user_prompt() {
-    let mut runtime = ActonApp::launch_async().await;
-
-    // Create an agent directly
-    let agent_builder = Agent::create(&mut runtime);
-    let agent_handle = agent_builder.start().await;
-
-    // Initialize the agent with config
-    let agent_id = AgentId::new();
-    let agent_config = AgentConfig::new("You are a test assistant.").with_id(agent_id.clone());
-
-    agent_handle
-        .send(InitAgent {
-            config: agent_config,
-        })
-        .await;
-
-    // Send a user prompt
-    let prompt = UserPrompt::new("Hello, agent!");
-    agent_handle.send(prompt).await;
-
-    // Give some time for message processing
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Graceful shutdown
-    runtime.shutdown_all().await.expect("Shutdown failed");
-}
-
 /// Test that agent IDs are unique.
 #[test]
 fn test_agent_ids_are_unique() {
@@ -341,6 +311,7 @@ fn test_stop_reason_variants() {
 fn test_tool_definition() {
     let tool = ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "calculator".to_string(),
         description: "Performs mathematical calculations".to_string(),
         input_schema: serde_json::json!({
@@ -441,6 +412,7 @@ fn test_tool_error_validation_failed() {
 fn test_tool_config_builder() {
     let tool_def = ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "test".to_string(),
         description: "Test tool".to_string(),
         input_schema: serde_json::json!({"type": "object"}),
@@ -721,7 +693,7 @@ fn test_agent_state_snapshot_serialization() {
 /// Test spawning MemoryStore actor.
 #[tokio::test]
 async fn test_spawn_memory_store() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn the memory store
     let store_handle = MemoryStore::spawn(&mut runtime).await;
@@ -741,7 +713,7 @@ async fn test_spawn_memory_store() {
 /// Test initializing MemoryStore with in-memory database.
 #[tokio::test]
 async fn test_memory_store_initialization() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn the memory store
     let store_handle = MemoryStore::spawn(&mut runtime).await;
@@ -864,7 +836,7 @@ fn test_context_window_management() {
 /// Test memory storage and retrieval.
 #[tokio::test]
 async fn test_memory_store_with_embeddings() {
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
 
     // Spawn memory store
     let store = MemoryStore::spawn(&mut runtime).await;

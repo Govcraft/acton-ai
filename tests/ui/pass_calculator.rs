@@ -9,8 +9,8 @@ async fn calculator(expr: String, precision: Option<u8>) -> Result<serde_json::V
     Ok(serde_json::json!({ "expr": expr, "places": places }))
 }
 
-/// A tool that takes nothing.
-#[tool]
+/// A tool that takes nothing, and whose calls may overlap.
+#[tool(parallel)]
 async fn ping() -> Result<&'static str, ToolError> {
     Ok("pong")
 }
@@ -18,5 +18,6 @@ async fn ping() -> Result<&'static str, ToolError> {
 fn main() {
     assert_eq!(Calculator.name(), "calculator");
     assert_eq!(Ping.name(), "ping");
+    assert!(Ping.parallel() && !Calculator.parallel());
     assert_eq!(Calculator.input_schema()["required"], serde_json::json!(["expr"]));
 }

@@ -318,16 +318,16 @@ where
 Registers a tool using a pre-built `ToolDefinition`. Useful when you have tool definitions defined separately.
 
 ```rust
-let calculator = ToolDefinition {
-    name: "calculator".to_string(),
-    description: "Evaluates math expressions".to_string(),
-    input_schema: json!({
+let calculator = ToolDefinition::new(
+    "calculator",
+    "Evaluates math expressions",
+    json!({
         "type": "object",
         "properties": {
             "expression": { "type": "string" }
         },
     }),
-};
+);
 
 runtime.prompt("What is 2 + 2?")
     .with_tool(calculator, |args| async move {
@@ -408,6 +408,14 @@ runtime.prompt("Complex multi-step task")
     .collect()
     .await?;
 ```
+
+#### `tool_timeout()`
+
+```rust
+pub fn tool_timeout(self, limit: Duration) -> Self
+```
+
+Limits how long each tool call may run, overriding the runtime's limit. `Duration::ZERO` lifts it. See [Limiting how long a tool runs](/docs/tools-and-streaming#limiting-how-long-a-tool-runs).
 
 ### Token forwarding
 
@@ -521,16 +529,20 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
+    pub idempotent: bool,
+    pub parallel: bool,
 }
 ```
 
-Defines a tool that can be used by the LLM. The `input_schema` is a JSON Schema object describing the parameters the tool accepts.
+Defines a tool that can be used by the LLM. Build one with `ToolDefinition::new(name, description, input_schema)`, and add `.idempotent()` or `.parallel()` if they apply. The `input_schema` is a JSON Schema object describing the parameters the tool accepts.
 
 | Field | Type | Description |
 |---|---|---|
 | `name` | `String` | The tool name (used by the LLM to invoke it) |
 | `description` | `String` | Human-readable description of what the tool does |
 | `input_schema` | `serde_json::Value` | JSON Schema for the tool's input parameters |
+| `idempotent` | `bool` | Whether a call that may have run before a crash is safe to run again |
+| `parallel` | `bool` | Whether calls may [overlap](/docs/tools-and-streaming#running-tools-in-parallel) |
 
 ---
 

@@ -5,7 +5,7 @@
 //!
 //! ## Architecture
 //!
-//! - **Agent**: Individual AI agents with reasoning loops
+//! - **Agent**: Individual AI agents with their own conversation and tools
 //! - **LLM Provider**: Manages streaming LLM API calls with rate limiting
 //! - **Tool Registry**: Registers and executes tools via supervised child actors
 //! - **MCP Client**: Consumes tools from external Model Context Protocol servers,
@@ -48,20 +48,24 @@
 //! use acton_ai::prelude::*;
 //!
 //! #[tokio::main]
-//! async fn main() {
-//!     let mut app = ActonApp::launch_async().await;
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // The host owns the threads the actors run on, so keep it around.
+//!     let (_host, mut app) = ActorHost::launch().await?;
 //!
 //!     let provider = LLMProvider::spawn(&mut app, "default", ProviderConfig::ollama("qwen2.5:7b")).await;
 //!
-//!     let mut agent = Agent::create(&mut app);
-//!     let agent_handle = agent.start().await;
-//!     agent_handle.send(InitAgent::default()).await;
+//!     // Start your own actors on `app` here. The answer reaches those that
+//!     // subscribed to `LLMStreamToken` and `LLMStreamEnd`.
+//!     provider.send(LLMRequest::simple("What is the capital of France?")).await;
 //!
-//!     app.shutdown_all().await.unwrap();
+//!     tokio::signal::ctrl_c().await?;
+//!     app.shutdown_all().await?;
+//!     Ok(())
 //! }
 //! ```
 
 pub mod accounting;
+pub mod actor_host;
 pub mod agent;
 pub mod audit;
 pub mod checkpoint;
@@ -129,6 +133,7 @@ pub mod prelude {
         BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
         ProviderUsage, ScopeStatus, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
     };
+    pub use crate::actor_host::ActorHost;
     pub use crate::audit::{
         default_audit_path, verify_chain, AppendReceipt, AuditConfig, AuditDecision,
         AuditDurability, AuditEntry, AuditEntryKind, AuditHealth, AuditHealthChanged,
@@ -169,9 +174,9 @@ pub mod prelude {
     // Low-level API (for advanced use cases)
     pub use crate::agent::{
         Agent, AgentConfig, AgentState, DelegatedTask, DelegatedTaskState, DelegationTracker,
-        IncomingTaskInfo, InitAgent,
+        IncomingTaskInfo,
     };
-    pub use crate::error::AgentError;
+    pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
         AnthropicClient, CheckHealth, CircuitBreakerConfig, ExtraBody, FailoverEvent,
         InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind,
@@ -196,9 +201,7 @@ pub mod prelude {
         StubEmbeddingProvider, TouchSession, TruncationStrategy, UpdateSessionMetadata,
     };
     pub use crate::messages::*;
-    pub use crate::tools::builtins::{
-        BuiltinExecutor, BuiltinTools, UpdatePlanTool, UpdatePlanToolActor,
-    };
+    pub use crate::tools::builtins::{BuiltinExecutor, BuiltinTools, UpdatePlanTool};
     pub use crate::tools::sandbox::SandboxedExecution;
     pub use crate::tools::{
         plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep, PlanStepStatus, PlanStepTitle,
@@ -222,8 +225,5 @@ pub mod prelude {
 
     // Agent Skills
     pub use crate::skills::{LoadedSkill, SkillInfo, SkillRegistry, SkillsError};
-    pub use crate::tools::builtins::{
-        skill_tool_names, spawn_skill_tool_actors, ActivateSkillTool, ActivateSkillToolActor,
-        ListSkillsTool, ListSkillsToolActor,
-    };
+    pub use crate::tools::builtins::{skill_tool_names, ActivateSkillTool, ListSkillsTool};
 }

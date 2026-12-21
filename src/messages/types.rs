@@ -2,7 +2,9 @@
 //!
 //! All messages implement Send + Sync + Debug + Clone + 'static as required by acton-reactive.
 
+use crate::error::AgentError;
 use crate::llm::SamplingParams;
+use crate::stream::CollectedResponse;
 use crate::types::{AgentId, CorrelationId, TaskId, TurnId};
 pub use acton_llm::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -34,7 +36,10 @@ pub struct AgentStatusResponse {
     pub conversation_length: usize,
 }
 
-/// User prompt sent to an agent.
+/// User prompt sent to an agent, which replies with an [`AgentAnswer`].
+///
+/// Asking waits 30 seconds by default, which a turn can easily exceed. Use
+/// `ask_with_timeout` to wait longer.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
 pub struct UserPrompt {
@@ -55,10 +60,39 @@ impl UserPrompt {
     }
 }
 
+impl Request for UserPrompt {
+    type Response = AgentAnswer;
+}
+
+/// An agent's reply to a [`UserPrompt`].
+#[acton_message]
+pub struct AgentAnswer {
+    /// The prompt's [`correlation_id`](UserPrompt::correlation_id).
+    pub correlation_id: CorrelationId,
+    /// The answer, or why there is none.
+    pub result: Result<CollectedResponse, AgentError>,
+}
+
+/// Asks an agent to stop working on a prompt.
+///
+/// The prompt's asker receives an [`AgentAnswer`] whose error is
+/// [`AgentErrorKind::Cancelled`](crate::error::AgentErrorKind::Cancelled).
+/// Cancelling a prompt the agent is not working on does nothing.
+#[acton_message]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelPrompt {
+    /// The [`UserPrompt::correlation_id`] to stop.
+    pub correlation_id: CorrelationId,
+}
+
 /// Request the current status of an agent (read-only).
 #[acton_message]
 #[derive(Serialize, Deserialize)]
 pub struct GetStatus;
+
+impl Request for GetStatus {
+    type Response = AgentStatusResponse;
+}
 
 /// Internal message to update agent state.
 #[acton_message]
@@ -88,6 +122,22 @@ pub struct LLMRequest {
     /// provider's own default applies — that is the behavior every request
     /// had before this field existed.
     pub tool_choice: Option<ToolChoice>,
+}
+
+/// Asks a provider to stop working on one request.
+///
+/// Send it to the provider actor that was sent the [`LLMRequest`]. A request
+/// still waiting out a rate limit is never sent, and one already on the wire
+/// has its connection closed, so the provider stops generating. Either way
+/// the round ends with one [`LLMStreamEnd`] whose stop reason is
+/// [`StopReason::Error`], and the provider's circuit breaker is unaffected.
+///
+/// Cancelling a request that has already finished does nothing.
+#[acton_message]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelRequest {
+    /// The [`LLMRequest::correlation_id`] to stop.
+    pub correlation_id: CorrelationId,
 }
 
 impl LLMRequest {
@@ -629,11 +679,10 @@ pub enum TurnOutcome {
     Failed,
     /// The future driving the turn was dropped before the turn ended.
     ///
-    /// Published by a drop guard in the prompt loop, not by the loop itself:
-    /// a dropped future never runs again, so nothing inside it can publish
-    /// anything. Without this outcome an interrupted turn would leave its
-    /// [`TurnLifecycle::TurnStarted`] unmatched forever, and a drain waiting
-    /// for in-flight turns to reach zero would never complete.
+    /// Published by the turn's own actor once it notices, so it can arrive
+    /// shortly after the drop. Without this outcome an interrupted turn would
+    /// leave its [`TurnLifecycle::TurnStarted`] unmatched forever, and a drain
+    /// waiting for in-flight turns to reach zero would never complete.
     Interrupted,
 }
 
@@ -887,6 +936,7 @@ mod tests {
     fn llm_request_builder_with_tools() {
         let tool = ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "calculator".to_string(),
             description: "Math".to_string(),
             input_schema: serde_json::json!({}),
@@ -907,12 +957,14 @@ mod tests {
         let tools = vec![
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "calc".to_string(),
                 description: "Math".to_string(),
                 input_schema: serde_json::json!({}),
             },
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "search".to_string(),
                 description: "Search".to_string(),
                 input_schema: serde_json::json!({}),

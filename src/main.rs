@@ -37,7 +37,7 @@ fn main() {
 /// tokio runtime setup it would have generated and invoke our async body
 /// manually.
 fn cli_main() {
-    let runtime = acton_reactive::prelude::tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to build acton tokio runtime");

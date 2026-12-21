@@ -611,8 +611,8 @@ async fn spawn_lifecycle_spy(runtime: &mut ActorRuntime) -> ActorHandle {
 
 /// Asks for status until the in-flight turn count reaches zero.
 ///
-/// The interrupted `TurnFinished` is published from a task the drop guard
-/// spawned, so no future the test holds can be awaited for it; this is the
+/// The interrupted `TurnFinished` is published by the turn's own actor
+/// after the drop, so no future the test holds can be awaited for it; this is the
 /// same loop a real `acton-ai drain --wait` runs against the status surface.
 /// Bounded, and paced by asks and yields rather than by the clock.
 async fn status_once_idle(client: &IpcClient, ai: &ActonAI) -> StatusReport {
@@ -670,7 +670,7 @@ async fn a_dropped_turn_future_still_finishes_its_lifecycle_and_a_drain_complete
     }
     drop(turn);
 
-    // The drop guard's TurnFinished settles the in-flight count to zero.
+    // The interrupted TurnFinished settles the in-flight count to zero.
     let client = connect(&socket).await;
     let report = status_once_idle(&client, &ai).await;
     assert_eq!(report.turns_started, 1);

@@ -99,7 +99,7 @@ In this pattern, each prompt is independent. The coordinator only knows what pre
 
 ## Pattern 2: Per-agent tool configuration (low-level API)
 
-For fine-grained control, use the agent actor API directly. Each agent gets its own `AgentConfig` that specifies exactly which tools it can access.
+For fine-grained control, use the agent actors directly. Each agent gets its own `AgentConfig` that specifies exactly which tools it can access.
 
 ### Configuring agent tools
 
@@ -143,48 +143,59 @@ let conversational_config = AgentConfig::new(
 | `AgentConfig::new(system_prompt)` | Create config with a system prompt |
 | `.with_tools(&["read_file", "bash"])` | Enable specific tools by name |
 | `.with_tool("read_file")` | Add a single tool |
-| `.with_all_builtins()` | Enable all available builtin tools |
+| `.with_all_builtins()` | Enable every builtin tool. The runtime needs all of them too |
 | `.with_name("MyAgent")` | Set a display name |
 | `.with_max_conversation_length(50)` | Limit conversation history |
-| `.with_streaming(false)` | Disable streaming responses |
 
-### Spawning agents with their tools
+### Starting and prompting an agent
 
 ```rust
-use acton_ai::agent::{Agent, AgentConfig, InitAgent, RegisterToolActors};
-use acton_ai::tools::builtins::{spawn_tool_actor, BuiltinTools};
-use acton_ai::messages::ToolDefinition;
 use acton_ai::prelude::*;
+use std::time::Duration;
 
-// Launch the actor runtime
-let mut runtime = ActonApp::launch_async().await;
+// The runtime decides which tools exist
+let ai = ActonAI::builder()
+    .from_config()?
+    .with_builtin_tools(&["read_file", "glob", "grep", "calculate"])
+    .launch()
+    .await?;
 
-// Create and start the agent
-let reader_agent = Agent::create(&mut runtime);
-let reader_handle = reader_agent.start().await;
+// Fails if the runtime does not have one of the tools named
+let reader = Agent::create(&ai, reader_config)?.start().await;
 
-// Initialize with configuration
-reader_handle
-    .send(InitAgent {
-        config: reader_config.clone(),
-    })
-    .await;
+// Asking waits 30 seconds by default, which a turn can easily exceed
+let answer = reader
+    .ask_with_timeout(
+        UserPrompt::new("Which package does Cargo.toml define?"),
+        Duration::from_secs(120),
+    )
+    .await?;
+println!("{}", answer.result?.text);
+```
 
-// Spawn and register tool actors for this agent
-let mut tools: Vec<(String, ActorHandle, ToolDefinition)> = Vec::new();
-for tool_name in &reader_config.tools {
-    if let Ok((handle, definition)) = spawn_tool_actor(&mut runtime, tool_name).await {
-        tools.push((tool_name.clone(), handle, definition));
-    }
-}
+Every prompt gets one `AgentAnswer`. Its `result` holds the response, or an `AgentError` that says why there is none. An agent answers one prompt at a time and refuses another with `InvalidState` while it is busy.
 
-reader_handle
-    .send(RegisterToolActors { tools })
-    .await;
+To stop a prompt, send the agent `CancelPrompt` with the prompt's `correlation_id`. Its request to the provider and any running tool are stopped. Giving up on an `ask` does not cancel the prompt.
+
+An agent keeps prompts, final answers and messages from other agents in its history. Tool calls and their results stay within the turn that made them.
+
+### Prompting an agent from another actor
+
+Use an envelope that carries your own address, and handle the answer like any other message:
+
+```rust
+coordinator.mutate_on::<Delegate>(|actor, ctx| {
+    let reader = actor.model.reader.as_ref().expect("wired before start");
+    let request = ctx.new_envelope(&reader.reply_address());
+    Reply::pending(async move { request.send(UserPrompt::new("Read README.md")).await })
+});
+coordinator.mutate_on_sync::<AgentAnswer>(|actor, ctx| {
+    actor.model.answers.push(ctx.message().clone());
+});
 ```
 
 {% callout type="warning" title="Tool isolation is per-agent" %}
-Each agent only sees the tools registered with it via `RegisterToolActors`. An agent configured with `["read_file", "glob"]` cannot access `bash` or `write_file`, even if those tools are available in the runtime. This provides defense-in-depth for multi-agent systems.
+An agent offers the model only the tools its `AgentConfig` names, and a call to any other is refused even if the runtime has it. The names can be built-in, MCP, skill or custom tools. The runtime's approval policy, budgets and audit trail cover agents as they do any other prompt.
 {% /callout %}
 
 ---

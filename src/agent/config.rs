@@ -17,12 +17,17 @@ pub struct AgentConfig {
     pub name: Option<String>,
     /// Maximum number of messages to keep in conversation history
     pub max_conversation_length: usize,
-    /// Whether to enable streaming responses
-    pub enable_streaming: bool,
-    /// Names of builtin tools to enable for this agent.
+    /// Whether to enable streaming responses.
     ///
-    /// If empty, no builtin tools are enabled.
-    /// Use `with_all_builtins()` to enable all available builtin tools.
+    /// **Note:** Nothing reads this today. Streaming is a property of the
+    /// provider: see
+    /// [`ProviderConfig::without_streaming`](crate::llm::ProviderConfig::without_streaming).
+    pub enable_streaming: bool,
+    /// Names of the runtime's tools to enable for this agent: built-in, MCP,
+    /// skill or custom ones.
+    ///
+    /// If empty, the agent has no tools.
+    /// Use `with_all_builtins()` to name every builtin tool.
     #[serde(default)]
     pub tools: Vec<String>,
     /// Paths to skill files or directories to load for this agent.
@@ -87,18 +92,19 @@ impl AgentConfig {
         self
     }
 
-    /// Enables or disables streaming responses.
+    /// Records whether to stream responses. See
+    /// [`enable_streaming`](Self::enable_streaming): nothing reads it today.
     #[must_use]
     pub fn with_streaming(mut self, enable: bool) -> Self {
         self.enable_streaming = enable;
         self
     }
 
-    /// Sets the list of builtin tools to enable for this agent.
+    /// Sets the list of tools to enable for this agent.
     ///
     /// # Arguments
     ///
-    /// * `tools` - Names of builtin tools to enable (e.g., "read_file", "bash")
+    /// * `tools` - Names of the runtime's tools to enable (e.g., "read_file", "bash")
     ///
     /// # Example
     ///
@@ -115,6 +121,9 @@ impl AgentConfig {
     }
 
     /// Enables all available builtin tools for this agent.
+    ///
+    /// The agent's runtime needs all of them too, as
+    /// [`with_builtins`](crate::facade::ActonAIBuilder::with_builtins) gives it.
     ///
     /// This is a convenience method equivalent to calling `with_tools` with
     /// all available tool names.
@@ -141,7 +150,7 @@ impl AgentConfig {
     ///
     /// # Arguments
     ///
-    /// * `tool` - Name of the builtin tool to add
+    /// * `tool` - Name of the tool to add
     ///
     /// # Example
     ///

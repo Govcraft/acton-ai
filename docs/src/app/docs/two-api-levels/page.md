@@ -2,7 +2,7 @@
 title: The Two API Levels
 ---
 
-acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Agent`, `ToolActor`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
+acton-ai exposes two API levels that share the same actor-based runtime. The **high-level API** (`ActonAI`, `PromptBuilder`, `Conversation`) handles actor setup and message routing for you. The **low-level API** (`Agent`, `MemoryStore`, `LLMProvider`) gives you direct control over every actor in the system.
 
 ## High-level API
 
@@ -82,9 +82,8 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 
 | Type | Role |
 |---|---|
-| `Agent` | Individual AI agent actor. Owns conversation history, state machine, tool handles. |
+| `Agent` | Individual AI agent actor. Owns its conversation history, state and tools. Runs on an `ActonAI` runtime. |
 | `LLMProvider` | LLM API client actor. Handles rate limiting, retries, streaming. |
-| `ToolActor` | Per-agent tool actor, supervised by its owning agent. |
 | `MemoryStore` | Persistent conversation storage and semantic memory retrieval actor. |
 | `LLMRequest` / `LLMStreamToken` / etc. | The raw messages that flow between actors. |
 
@@ -100,7 +99,7 @@ use tokio::sync::Notify;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Launch the actor runtime
-    let mut runtime = ActonApp::launch_async().await;
+    let (_host, mut runtime) = ActorHost::launch().await?;
 
     // 2. Spawn the named provider
     let provider_config = ProviderConfig::ollama("qwen2.5:7b");
@@ -167,8 +166,8 @@ With the low-level API, you are responsible for creating actors, subscribing to 
 | One-shot prompt with tools | High-level (`PromptBuilder` + `collect()`) |
 | Multiple providers, simple routing | High-level (`.provider("name")`) |
 | Custom stateful stream processing | Low-level (`StreamHandler` trait or custom actor) |
-| Multi-agent collaboration | Low-level (multiple `Agent` actors) |
-| Custom tool execution dispatch | Low-level (`ToolActor` + `Agent`) |
+| Multi-agent collaboration | `ActonAI` + multiple `Agent` actors |
+| Tools backed by your own actors | High-level (`.with_tool()` with a closure that asks the actor) |
 | Persistent memory and embeddings | Low-level (`MemoryStore`) |
 | Integration with existing actor system | Low-level (share `ActorRuntime`) |
 
@@ -178,7 +177,7 @@ Understanding the mapping helps if you ever need to migrate:
 
 | High-level | Low-level equivalent |
 |---|---|
-| `ActonAI::builder().launch()` | `ActonApp::launch_async()` + `LLMProvider::spawn()` |
+| `ActonAI::builder().launch()` | `ActorHost::launch()` + `LLMProvider::spawn()` |
 | `.prompt("...").collect()` | Register a round with the runtime collector, send `LLMRequest` and handle events until `LLMStreamEnd` |
 | `.tool(name, desc, schema, executor)` | Build `ToolDefinition`, execute in the `collect()` loop, send results as `Message::tool()` |
 | `.with_builtins()` | `BuiltinTools::all()`, register each tool as a `ToolSpec` on the prompt |
