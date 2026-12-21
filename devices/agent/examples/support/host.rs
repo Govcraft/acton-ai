@@ -1,14 +1,11 @@
 //! The gateway resolves a single turn URI. The worker at that address
 //! uses supervised Acton AI provider and tool actors on the primary.
 
-use crate::{
-    quorum::{Cluster, Store},
-    scenario::URI,
-};
+use crate::{quorum::Store, scenario::URI};
 use acton_ai::{
     messages::{Message, ToolDefinition},
     portable::{Binding, HostError, RoundHost, ToolCode, TurnKey},
-    prelude::ActonAI,
+    prelude::{ActonAI, ProviderConfig},
 };
 use acton_ai_device::{Answer, Step};
 use acton_core::routing::{Error, Payload, Rpc};
@@ -19,13 +16,48 @@ use acton_reactive::{
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::Mutex;
 
 // An inference can take much longer than an election or journal write.
 const ROUND_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub fn definition(name: &str, description: &str) -> ToolDefinition {
+pub async fn runtime(provider: ProviderConfig, count: Arc<AtomicUsize>) -> anyhow::Result<ActonAI> {
+    Ok(ActonAI::builder()
+        .app_name("acton-split-turn")
+        .provider(provider)
+        .with_tool(
+            definition(
+                "fahrenheit",
+                "Convert the whole Celsius value to tenths of a degree Fahrenheit.",
+            ),
+            move |args| {
+                let count = count.clone();
+                async move {
+                    let input = project(&args)
+                        .filter(|n| (-40..=125).contains(n))
+                        .ok_or_else(|| {
+                            acton_ai::tools::ToolError::validation_failed(
+                                "fahrenheit",
+                                "expected a whole Celsius value in -40..=125",
+                            )
+                        })?;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"tenths_f":input*18+320}))
+                }
+            },
+        )
+        .launch()
+        .await?)
+}
+
+fn definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition::new(
         name,
         description,
@@ -36,7 +68,7 @@ pub fn definition(name: &str, description: &str) -> ToolDefinition {
     )
 }
 
-pub fn project(args: &Value) -> Option<i32> {
+fn project(args: &Value) -> Option<i32> {
     if args.as_object()?.len() != 1 {
         return None;
     }
@@ -139,14 +171,18 @@ async fn execute(
     Ok(out.to_vec())
 }
 
-fn register(gateway: &mut DeviceGateway<64>, cluster: &Cluster) -> anyhow::Result<()> {
+pub fn register(gateway: &mut DeviceGateway<64>, hub: &Node) -> anyhow::Result<()> {
     // Install this grant exactly once. The URI follows its authenticated owner.
-    let remote = cluster.hub.actor(&AgentUri::parse(URI)?);
+    let remote = hub.actor(&AgentUri::parse(URI)?);
     gateway.register::<Step, _, _>(URI, move |step| {
         let remote = remote.clone();
         async move {
             let mut buf = [0; acton_ai_device::Request::LEN];
             step.encode(&mut buf)?;
+            remote
+                .wait_available(crate::quorum::WAIT)
+                .await
+                .map_err(|_| Error::Uncertain)?;
             let answer = remote
                 .ask_with_timeout(Execute(buf.to_vec()), ROUND_TIMEOUT)
                 .await
@@ -156,45 +192,6 @@ fn register(gateway: &mut DeviceGateway<64>, cluster: &Cluster) -> anyhow::Resul
         }
     })?;
     Ok(())
-}
-
-pub struct Service<'a> {
-    ai: &'a ActonAI,
-    key: TurnKey,
-    cluster: Cluster,
-    supervisors: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    pub gateway: DeviceGateway<64>,
-}
-
-impl<'a> Service<'a> {
-    pub async fn start(ai: &'a ActonAI, key: TurnKey) -> anyhow::Result<Self> {
-        let cluster = Cluster::start(ai.runtime()).await?;
-        let supervisors = cluster.supervise(ai, key);
-        cluster.wait_for_worker().await?;
-        let mut gateway = DeviceGateway::new();
-        register(&mut gateway, &cluster)?;
-        Ok(Self {
-            ai,
-            key,
-            cluster,
-            supervisors,
-            gateway,
-        })
-    }
-
-    pub async fn restart(&mut self) -> anyhow::Result<()> {
-        self.cluster.fail_primary().await?;
-        self.cluster.wait_for_worker().await
-    }
-
-    pub async fn finish(self) -> anyhow::Result<Report> {
-        let bytes = self.cluster.store()?.load()?;
-        self.cluster.shutdown().await?;
-        for task in self.supervisors {
-            task.await??;
-        }
-        report(self.ai, self.key, &bytes)
-    }
 }
 
 pub fn report(ai: &ActonAI, key: TurnKey, bytes: &[u8]) -> anyhow::Result<Report> {
@@ -210,6 +207,7 @@ pub fn report(ai: &ActonAI, key: TurnKey, bytes: &[u8]) -> anyhow::Result<Report
     })
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Report {
     pub answer: String,
     pub celsius: i32,

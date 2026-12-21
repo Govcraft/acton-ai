@@ -17,12 +17,12 @@ use tokio::{
 use crate::{Board, Edge};
 use zeroize::Zeroizing;
 
-pub struct Native<'a, 'b> {
-    pub edge: &'a mut Edge<'b>,
+pub struct Native<'a> {
+    pub edge: &'a mut Edge,
     pub device: Channel,
 }
 
-impl Exchange for Native<'_, '_> {
+impl Exchange for Native<'_> {
     async fn exchange(
         &mut self,
         request: Frame<'_>,
@@ -73,12 +73,7 @@ async fn provision(
     Ok(())
 }
 
-pub async fn board(
-    board: &Board,
-    edge: &mut Edge<'_>,
-    key: TurnKey,
-    secret: &[u8; 32],
-) -> Result<()> {
+pub async fn board(board: &Board, edge: &mut Edge, key: TurnKey, secret: &[u8; 32]) -> Result<()> {
     let mut cmd = match board {
         Board::Emulator(image) => {
             let mut cmd = Command::new("esp-emu");

@@ -2,8 +2,14 @@
 //! Choose the deterministic fixture or a local OpenAI-compatible model.
 //! Use a native controller by default or run the same source on an ESP32.
 
+#[path = "support/cluster.rs"]
+mod cluster;
+#[path = "support/control.rs"]
+mod control;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/inference.rs"]
+mod inference;
 #[path = "../../../tests/mock_llm/mod.rs"]
 pub mod mock_llm;
 #[path = "support/quorum.rs"]
@@ -12,18 +18,12 @@ mod quorum;
 mod scenario;
 #[path = "support/transport.rs"]
 mod transport;
+#[path = "support/voter.rs"]
+mod voter;
 
-use std::{
-    num::NonZeroU16,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{num::NonZeroU16, path::PathBuf, time::Duration};
 
-use acton_ai::prelude::{ActonAI, ProviderConfig, TurnId};
+use acton_ai::prelude::TurnId;
 use acton_ai_device::{Request, Response, Step, Stop, TurnKey};
 use acton_core::{
     link::{
@@ -33,20 +33,23 @@ use acton_core::{
     routing::{wire::Part, ActorRef, Client, Payload},
     storage::RamFlash,
 };
+use acton_reactive::prelude::{ActonApp, ActorRuntime};
 use anyhow::{ensure, Result};
+use cluster::{Launch, Service};
+use inference::Model;
 use mock_llm::{MockServer, Round};
 use scenario::{Boot, Progress};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-struct Edge<'a> {
-    service: host::Service<'a>,
+struct Edge {
+    service: Service,
     channel: Channel,
     lost: Option<Response>,
     replayed: bool,
 }
 
-impl Edge<'_> {
+impl Edge {
     async fn packet(&mut self, bytes: &mut [u8]) -> Result<Vec<u8>> {
         let request = self.channel.open(bytes)?;
         let mut buffer = [0; MAX_FRAME_LEN];
@@ -74,8 +77,7 @@ impl Edge<'_> {
                     } else {
                         ensure!(request.route().session() == 1);
                         self.lost = Some(answer);
-                        println!("Dropped the committed reply and stopped the first host");
-                        self.service.restart().await?;
+                        self.service.crash_primary().await?;
                         return Ok(Vec::new());
                     }
                 }
@@ -94,15 +96,15 @@ enum Board {
     Serial(PathBuf),
 }
 
+#[derive(Clone)]
 struct LocalModel {
     port: NonZeroU16,
     name: String,
 }
 
-async fn run(board: Board, model: Option<LocalModel>) -> Result<()> {
-    let (provider, fixture) = if let Some(LocalModel { port, name }) = model {
-        let url = format!("http://127.0.0.1:{port}/v1");
-        (ProviderConfig::openai_compatible(url, name), None)
+async fn run(board: Board, model: Option<LocalModel>, launch: Launch) -> Result<()> {
+    let (provider, fixture) = if let Some(model) = model {
+        (model, None)
     } else {
         let server = MockServer::start(vec![
             Round::tool_call("read", "sample", json!({"value":0})),
@@ -110,53 +112,36 @@ async fn run(board: Board, model: Option<LocalModel>) -> Result<()> {
             Round::text("23 C is 73.4 F"),
         ])
         .await;
-        let config = ProviderConfig::openai_compatible(server.base_url(), "scripted");
-        (config, Some(server))
-    };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let ai = ActonAI::builder()
-        .app_name("acton-split-turn")
-        .provider(provider)
-        .with_tool(
-            host::definition(
-                "fahrenheit",
-                "Convert the whole Celsius value to tenths of a degree Fahrenheit.",
-            ),
-            move |args| {
-                let count = count.clone();
-                async move {
-                    let input = host::project(&args)
-                        .filter(|n| (-40..=125).contains(n))
-                        .ok_or_else(|| {
-                            acton_ai::tools::ToolError::validation_failed(
-                                "fahrenheit",
-                                "expected a whole Celsius value in -40..=125",
-                            )
-                        })?;
-                    count.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!({"tenths_f":input*18+320}))
-                }
+        let port = reqwest::Url::parse(server.base_url())?
+            .port()
+            .and_then(NonZeroU16::new)
+            .ok_or_else(|| anyhow::anyhow!("test server must supply a port"))?;
+        (
+            LocalModel {
+                port,
+                name: "scripted".into(),
             },
+            Some(server),
         )
-        .launch()
-        .await?;
-    let result = exercise(board, &ai, fixture.as_ref(), &calls).await;
-    ai.shutdown().await?;
+    };
+    let mut app = ActonApp::launch();
+    let result = exercise(board, &app, fixture.as_ref(), Model::new(provider)?, launch).await;
+    app.shutdown_all().await?;
     result
 }
 
 async fn exercise(
     board: Board,
-    ai: &ActonAI,
+    app: &ActorRuntime,
     fixture: Option<&MockServer>,
-    calls: &AtomicUsize,
+    model: Model,
+    launch: Launch,
 ) -> Result<()> {
     let key: TurnKey = TurnId::new().to_string().parse()?;
     let mut secret = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut secret[..])?;
     let mut edge = Edge {
-        service: host::Service::start(ai, key).await?,
+        service: Service::start(app, key, model, launch).await?,
         channel: Channel::new(Role::Gateway, &secret),
         lost: None,
         replayed: false,
@@ -187,7 +172,6 @@ async fn exercise(
         celsius,
         tenths_f,
     } = edge.service.finish().await?;
-    ensure!(calls.load(Ordering::SeqCst) == 1, "delegated tool repeated");
     if let Some(provider) = fixture {
         ensure!(answer == "23 C is 73.4 F");
         check_requests(provider)?;
@@ -217,10 +201,26 @@ fn check_requests(provider: &MockServer) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (model, args) = match &args[..] {
+    if let [flag, ip, dir] = &args[..] {
+        if flag == "--voter" {
+            let bind = control::listen_address(ip.parse()?)?;
+            let pipe = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+            // Exit without any unwinding, protocol handoff or final disk write.
+            let serve = voter::serve(pipe, bind, std::path::Path::new(dir), || {
+                std::process::exit(control::CRASH)
+            });
+            tokio::time::timeout(Duration::from_secs(210), serve).await??;
+            return Ok(());
+        }
+    }
+    let (launch, args) = match &args[..] {
+        [flag, path, args @ ..] if flag == "--launcher" => (Launch::External(path.into()), args),
+        args => (Launch::Local, args),
+    };
+    let (model, args) = match args {
         [flag, port, name, args @ ..] if flag == "--local" => {
             ensure!(!name.trim().is_empty(), "supply a local model name");
             (
@@ -238,15 +238,19 @@ async fn main() -> Result<()> {
         [flag, path] if flag == "--emulate" => Board::Emulator(path.into()),
         [flag, path] if flag == "--serial" => Board::Serial(path.into()),
         _ => anyhow::bail!(
-            "usage: split_turn [--local PORT MODEL] [--emulate IMAGE | --serial PORT]"
+            "usage: split_turn [--launcher PROGRAM] [--local PORT MODEL] [--emulate IMAGE | --serial PORT]"
         ),
     };
-    tokio::time::timeout(Duration::from_secs(180), run(board, model)).await?
+    tokio::time::timeout(Duration::from_secs(180), run(board, model, launch)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_tool_receipt_survives_loss_and_a_dual_restart() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), run(Board::Native, None)).await?
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run(Board::Native, None, Launch::Task),
+    )
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -265,7 +269,11 @@ async fn a_local_provider_chooses_its_own_call_ids_and_answer() -> Result<()> {
         port,
         name: "test-model".into(),
     };
-    tokio::time::timeout(Duration::from_secs(15), run(Board::Native, Some(model))).await??;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run(Board::Native, Some(model), Launch::Task),
+    )
+    .await??;
     ensure!(server.request_count() == 3);
     Ok(())
 }

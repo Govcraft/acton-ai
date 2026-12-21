@@ -1,24 +1,19 @@
-//! A private three-voter history and a separate gateway, all on loopback.
-//! Each node gets a different certificate and a different storage file.
-
+//! A local journal replica. Only a primary with a quorum may publish work.
 use crate::{host, scenario::URI};
 use acton_ai::{portable::TurnKey, prelude::ActonAI};
 use acton_reactive::{
-    distributed::{
-        AgentUri, Identity, Node, NodeConfig, PeerId, PrivateKeyDer, RootCertStore, ServerName,
-    },
+    distributed::{AgentUri, Node, PeerId},
     durable::{
         DurableActor, DurableRequest, RecordedInput, ReplicaConfig, ReplicaHandle, ReplicaRole,
     },
-    prelude::{ActorRuntime, RemoteRequest, Request},
+    prelude::{RemoteRequest, Request},
 };
 use anyhow::{ensure, Result};
 use base64::prelude::{Engine as _, BASE64_STANDARD_NO_PAD as BASE64};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -27,16 +22,27 @@ use std::{
 };
 
 const JOURNAL: &str = "agent://lab.example/ai/journal_01h455vb4pex5vsknk084sn02q";
-pub const WAIT: Duration = Duration::from_secs(6);
+pub const WAIT: Duration = Duration::from_secs(12);
+
+pub async fn create(
+    node: &Node,
+    voters: [PeerId; 3],
+    path: PathBuf,
+) -> Result<ReplicaHandle<Image>> {
+    let storage = ReplicaConfig::new(AgentUri::parse(JOURNAL)?, voters, path)
+        .with_pulse(Duration::from_millis(150))
+        .local_only();
+    Ok(node.create_replica(storage).await?)
+}
 
 #[derive(Default, Serialize, Deserialize)]
-struct Image {
+pub struct Image {
     revision: u64,
     encoded: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Save {
+pub struct Save {
     prior: u64,
     encoded: String,
 }
@@ -73,7 +79,7 @@ struct Writer {
 }
 
 impl Store {
-    fn acquire(replica: ReplicaHandle<Image>) -> Result<Self> {
+    pub fn acquire(replica: ReplicaHandle<Image>) -> Result<Self> {
         let image = replica.checkpoint()?;
         ensure!(image.status.role == ReplicaRole::Primary, "no primary");
         Ok(Self(Arc::new(Writer {
@@ -138,7 +144,7 @@ impl Store {
 
 // Every voter observes its own journal. Nothing at the gateway selects
 // a winner, copies a checkpoint, or tells a replacement to start.
-async fn supervise(
+pub async fn supervise(
     ai: ActonAI,
     key: TurnKey,
     node: Node,
@@ -174,185 +180,57 @@ async fn supervise(
     }
 }
 
-fn identities() -> Result<[Identity; 4]> {
-    let mut root = CertificateParams::default();
-    root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let signer = KeyPair::generate()?;
-    let ca = root.self_signed(&signer)?;
-    let issuer = Issuer::new(root, signer);
-    let issue = || -> Result<Identity> {
-        let key = KeyPair::generate()?;
-        let leaf =
-            CertificateParams::new(vec!["localhost".to_owned()])?.signed_by(&key, &issuer)?;
-        let mut trust = RootCertStore::empty();
-        trust.add(ca.der().clone())?;
-        Ok(Identity::new(
-            vec![leaf.der().clone()],
-            PrivateKeyDer::try_from(key.serialize_der()).map_err(io::Error::other)?,
-            trust,
-        )?)
-    };
-    Ok([issue()?, issue()?, issue()?, issue()?])
-}
-
-pub struct Cluster {
-    nodes: Vec<Node>,
-    pub hub: Node,
-    replicas: Vec<ReplicaHandle<Image>>,
-    active: usize,
-    _dir: tempfile::TempDir,
-}
-
-impl Cluster {
-    pub async fn start(app: &ActorRuntime) -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let [a, b, c, edge] = identities()?;
-        let keys = [a, b, c];
-        let members = keys.each_ref().map(Identity::id);
-        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let name = ServerName::try_from("localhost")?;
-        let mut nodes = Vec::<Node>::new();
-        let mut replicas = Vec::new();
-        let mut gateway = NodeConfig::new(loopback, edge.clone());
-        for (index, key) in keys.into_iter().enumerate() {
-            let mut config = NodeConfig::new(loopback, key).allow(edge.id());
-            for &id in &members[index + 1..] {
-                config = config.allow(id);
-            }
-            for node in &nodes {
-                config = config.seed(node.id(), node.local_addr(), name.clone());
-            }
-            let node = app.start_node(config)?;
-            gateway = gateway.seed(node.id(), node.local_addr(), name.clone());
-            let storage = ReplicaConfig::new(
-                AgentUri::parse(JOURNAL)?,
-                members,
-                dir.path().join(format!("history-{index}")),
-            )
-            .local_only();
-            replicas.push(node.create_replica::<Image>(storage).await?);
-            nodes.push(node);
-        }
-        let hub = app.start_node(gateway)?;
-        for peer in members {
-            hub.wait_connected(peer, WAIT).await?;
-        }
-        let mut cluster = Self {
-            nodes,
-            hub,
-            replicas,
-            active: 0,
-            _dir: dir,
-        };
-        cluster.select(None, 0).await?;
-        Ok(cluster)
-    }
-
-    async fn select(&mut self, old: Option<PeerId>, through: u64) -> Result<()> {
-        let survivor = self.nodes.iter().position(|n| Some(n.id()) != old).unwrap();
-        let status = self.replicas[survivor]
-            .wait_for(WAIT, |s| {
-                s.primary.is_some() && s.primary != old && s.committed >= through
-            })
-            .await?;
-        let next = self
-            .nodes
-            .iter()
-            .position(|n| Some(n.id()) == status.primary)
-            .unwrap();
-        self.replicas[next]
-            .wait_for(WAIT, |s| {
-                s.role == ReplicaRole::Primary && s.committed >= through
-            })
-            .await?;
-        self.active = next;
-        Ok(())
-    }
-
-    pub fn owner(&self) -> &Node {
-        &self.nodes[self.active]
-    }
-    pub fn store(&self) -> Result<Store> {
-        Store::acquire(self.replicas[self.active].clone())
-    }
-
-    pub fn supervise(
-        &self,
-        ai: &ActonAI,
-        key: TurnKey,
-    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
-        self.nodes
-            .iter()
-            .zip(&self.replicas)
-            .map(|(node, replica)| {
-                tokio::spawn(supervise(
-                    ai.clone(),
-                    key,
-                    node.clone(),
-                    self.hub.id(),
-                    replica.clone(),
-                ))
-            })
-            .collect()
-    }
-
-    pub async fn wait_for_worker(&self) -> Result<()> {
-        let owner = self
-            .hub
-            .actor(&AgentUri::parse(URI)?)
-            .wait_available(WAIT)
-            .await?;
-        ensure!(
-            owner == self.owner().id(),
-            "worker exported outside primary"
-        );
-        Ok(())
-    }
-
-    pub async fn fail_primary(&mut self) -> Result<()> {
-        let old = self.owner().id();
-        let through = self.replicas[self.active].status().committed;
-        self.owner().shutdown().await;
-        self.hub.wait_disconnected(old, WAIT).await?;
-        self.select(Some(old), through).await?;
-        ensure!(old != self.owner().id());
-        println!("Restored history through commit {through} on another voter");
-        Ok(())
-    }
-
-    pub async fn shutdown(self) -> Result<()> {
-        let head = self.replicas[self.active].status();
-        for replica in &self.replicas {
-            if replica.status().role != ReplicaRole::Stopped {
-                let status = replica
-                    .wait_for(WAIT, |s| s.committed == head.committed)
-                    .await?;
-                ensure!(status.state_root == head.state_root, "voters differ");
-            }
-        }
-        self.hub.shutdown().await;
-        for node in self.nodes {
-            node.shutdown().await;
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn stale_writer_cannot_overwrite_a_newer_turn_or_survive_promotion() -> Result<()> {
+    use crate::control::{identities, Credentials, Setup};
     use acton_reactive::prelude::{runtime, ActonApp};
     let mut app = ActonApp::launch();
     runtime::block_on(async {
-        let mut cluster = Cluster::start(&app).await?;
-        let stale = cluster.store()?;
-        let writer = cluster.store()?;
+        let dir = tempfile::tempdir()?;
+        let [a, b, c, hub] = identities()?;
+        let credentials = [a, b, c];
+        let voters = credentials.each_ref().map(Credentials::id);
+        let mut seeds = Vec::new();
+        let mut cluster = Vec::new();
+        for identity in credentials {
+            let setup = Setup {
+                identity,
+                voters,
+                hub: hub.id(),
+                seeds: seeds.clone(),
+                turn: String::new(),
+                model: String::new(),
+            };
+            let node = app.start_node(setup.config("127.0.0.1:0".parse()?)?)?;
+            seeds.push(node.local_addr());
+            let replica = create(&node, voters, dir.path().join(node.id().to_string())).await?;
+            cluster.push((node, replica));
+        }
+        let index = cluster
+            .iter()
+            .position(|(_, r)| r.status().role == ReplicaRole::Primary)
+            .ok_or_else(|| anyhow::anyhow!("missing primary"))?;
+        let (owner, replica) = cluster.remove(index);
+        let stale = Store::acquire(replica.clone())?;
+        let writer = Store::acquire(replica)?;
         writer.clone().save(vec![1]).await?;
         ensure!(stale.save(vec![2]).await.is_err());
         ensure!(writer.load()? == [1]);
-        cluster.fail_primary().await?;
+        owner.shutdown().await;
+        let next = cluster[0]
+            .1
+            .wait_for(WAIT, |s| {
+                s.primary.is_some() && s.primary != Some(owner.id()) && s.committed >= 1
+            })
+            .await?;
+        let (_, new) = cluster
+            .iter()
+            .find(|(n, _)| Some(n.id()) == next.primary)
+            .unwrap();
+        new.wait_for(WAIT, |s| s.role == ReplicaRole::Primary && s.committed >= 1)
+            .await?;
         ensure!(writer.save(vec![3]).await.is_err());
-        ensure!(cluster.store()?.load()? == [1]);
-        cluster.shutdown().await?;
+        ensure!(Store::acquire(new.clone())?.load()? == [1]);
         app.shutdown_all().await
     })
 }
