@@ -1,7 +1,8 @@
 //! One tool call, as an actor.
 //!
 //! A [`Turn`](super::turn) starts a [`ToolCaller`] for each call the model
-//! makes and gets exactly one [`ToolCallFinished`] back. In between, the call
+//! makes and gets exactly one [`ToolCallFinished`] back, after a
+//! [`ToolCallAdmitted`] if the call was let through. In between, the call
 //! decides whether it may run, runs, and writes down what happened. Each of
 //! those is work done off the mailbox, so the actor can react while a tool or
 //! an approval hook takes its time.
@@ -39,11 +40,21 @@ use tracing::Instrument;
 /// Longest preview of a result or an error, in characters.
 const SUMMARY_LIMIT: usize = 200;
 
+/// A tool call got past its gate, and its tool is about to run.
+///
+/// Counts toward the caps of the tool policy from here on, and lets the turn
+/// start a call that may overlap with this one.
+#[acton_message]
+pub(super) struct ToolCallAdmitted {
+    /// The turn's own number for this call.
+    pub(super) number: u64,
+}
+
 /// What a tool call tells the turn that asked for it.
 #[acton_message]
 pub(super) struct ToolCallFinished {
-    /// The turn's own number for the step this call answers.
-    pub(super) step: u64,
+    /// The turn's own number for this call.
+    pub(super) number: u64,
     pub(super) answer: Parcel<Answer>,
 }
 
@@ -51,8 +62,6 @@ pub(super) enum Answer {
     Finished {
         outcome: ToolOutcome,
         executed: ExecutedToolCall,
-        /// Whether the call got past the gate, and so counts toward its cap.
-        admitted: bool,
     },
     /// The tool or the approval hook panicked.
     Panicked(PanicPayload),
@@ -83,7 +92,7 @@ struct Assignment {
     log: tracing::Span,
 }
 
-/// Starts a call as a child of `turn`, to be answered as step `number`.
+/// Starts a call as a child of `turn`, to be reported on as `number`.
 pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
     turn: &mut ManagedActor<Started, T>,
     number: u64,
@@ -339,7 +348,9 @@ fn execute(
     // that blocks its thread cannot be stopped, but its turn still gets an
     // answer.
     run.deadline = step.timeout.map(|limit| call.send_after(Overdue, limit));
+    let (turn, number) = (run.turn.clone(), run.number);
     launch(actor, async move {
+        turn.send(ToolCallAdmitted { number }).await;
         Report::Returned(caught(step.execute(arguments)).await)
     });
 }
@@ -367,7 +378,7 @@ fn refuse(
     };
     let step = Arc::clone(&run.step);
     run.stage = Stage::Settling;
-    settle(actor, false, panic, async move {
+    settle(actor, panic, async move {
         step.refuse(&reason, decided_by).await
     });
 }
@@ -385,7 +396,7 @@ fn conclude(
     };
     let step = Arc::clone(&run.step);
     let panicked = panic.is_some();
-    settle(actor, true, panic, async move {
+    settle(actor, panic, async move {
         // A panic reaches the caller as a panic, not as a result.
         if !panicked {
             step.line.tool_returned(&step.call.name, &result).await;
@@ -397,7 +408,6 @@ fn conclude(
 /// Records how the call went, answers the turn, and ends the actor.
 fn settle(
     actor: &mut ManagedActor<Started, ToolCaller>,
-    admitted: bool,
     panic: Option<PanicPayload>,
     record: impl Future<Output = (ToolOutcome, ExecutedToolCall)> + Send + 'static,
 ) {
@@ -406,19 +416,15 @@ fn settle(
         return;
     };
     run.stop_work();
-    let (turn, step) = (run.turn.clone(), run.number);
+    let (turn, number) = (run.turn.clone(), run.number);
     spawn(actor, async move {
         let recorded = caught(record).await;
         let answer = match (panic, recorded) {
             (Some(payload), _) | (None, Err(payload)) => Answer::Panicked(payload),
-            (None, Ok((outcome, executed))) => Answer::Finished {
-                outcome,
-                executed,
-                admitted,
-            },
+            (None, Ok((outcome, executed))) => Answer::Finished { outcome, executed },
         };
         let answer = Parcel::new(answer);
-        turn.send(ToolCallFinished { step, answer }).await;
+        turn.send(ToolCallFinished { number, answer }).await;
         call.send(SystemSignal::Terminate).await;
     });
 }
@@ -604,7 +610,8 @@ impl ToolStep {
     ///
     /// This is race-free against the previous call's append because under
     /// strict durability that append was acknowledged — and its outcome
-    /// folded into the health — before this call was considered.
+    /// folded into the health — before this call was considered. Calls never
+    /// overlap under a strict trail.
     async fn audit_guard(&self) -> Option<(DenialReason, Decider)> {
         let (handle, config) = self.audit.as_ref()?;
         let idempotent = self.tool.as_ref().is_some_and(|tool| tool.idempotent);
@@ -962,7 +969,8 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Heard {
-        Answered { step: u64, admitted: bool },
+        Admitted { number: u64 },
+        Answered { number: u64 },
         Stopped,
     }
 
@@ -977,13 +985,17 @@ mod tests {
             }
             actor.model.call = Some(call);
         });
-        let answers = heard.clone();
+        let (admissions, answers) = (heard.clone(), heard.clone());
+        asker.mutate_on_sync::<ToolCallAdmitted>(move |_actor, ctx| {
+            let number = ctx.message().number;
+            let _ = admissions.send(Heard::Admitted { number });
+        });
         asker.mutate_on_sync::<ToolCallFinished>(move |actor, ctx| {
             // Exactly what a turn does: the call is over, so it lets go.
             actor.model.call = None;
-            if let Some(Answer::Finished { admitted, .. }) = ctx.message().answer.take() {
-                let step = ctx.message().step;
-                let _ = answers.send(Heard::Answered { step, admitted });
+            if let Some(Answer::Finished { .. }) = ctx.message().answer.take() {
+                let number = ctx.message().number;
+                let _ = answers.send(Heard::Answered { number });
             }
         });
         asker.mutate_on_sync::<ChildTerminated>(move |_actor, _ctx| {
@@ -1048,11 +1060,8 @@ mod tests {
             })
             .await;
 
-        let answered = Heard::Answered {
-            step: 7,
-            admitted: true,
-        };
-        assert_eq!(hear(&mut heard).await, answered);
+        assert_eq!(hear(&mut heard).await, Heard::Admitted { number: 7 });
+        assert_eq!(hear(&mut heard).await, Heard::Answered { number: 7 });
         // A call that outlived its answer would pile up in a long turn.
         assert_eq!(hear(&mut heard).await, Heard::Stopped);
         runtime.shutdown_all().await.expect("shutdown");

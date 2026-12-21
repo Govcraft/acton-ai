@@ -442,6 +442,7 @@ async fn a_different_tool_publishes_no_plan() {
         .with_tool(
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "impostor".to_string(),
                 description: "Returns something plan-shaped.".to_string(),
                 input_schema: json!({"type": "object", "properties": {}}),

@@ -457,6 +457,7 @@ async fn continue_with_attaches_no_sink_of_its_own() {
 fn blocking_tool() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "block".to_string(),
         description: "Never returns.".to_string(),
         input_schema: json!({"type": "object", "properties": {}}),

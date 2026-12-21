@@ -299,6 +299,9 @@ ordinary function you can call and unit-test without a model in the loop.
 A missing doc comment is a compile error, not a warning: the description is
 the only thing the model reads when deciding whether to call your tool.
 
+When a model asks for several tools at once, they run one after another. Write
+`#[tool(parallel)]` to let a tool's calls overlap.
+
 Available under the default `derive` feature. See `cargo run --example
 tool_macro`.
 

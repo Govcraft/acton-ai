@@ -311,6 +311,7 @@ fn test_stop_reason_variants() {
 fn test_tool_definition() {
     let tool = ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "calculator".to_string(),
         description: "Performs mathematical calculations".to_string(),
         input_schema: serde_json::json!({
@@ -411,6 +412,7 @@ fn test_tool_error_validation_failed() {
 fn test_tool_config_builder() {
     let tool_def = ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "test".to_string(),
         description: "Test tool".to_string(),
         input_schema: serde_json::json!({"type": "object"}),

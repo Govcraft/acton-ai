@@ -62,16 +62,29 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> TokenStream {
 
 /// The fallible half of [`expand`].
 fn run(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
-    if !args.is_empty() {
-        return Err(syn::Error::new_spanned(
-            args,
-            "`#[tool]` takes no arguments; the tool's name comes from the \
-             function name and its description from the doc comment",
-        ));
-    }
-
+    let parallel = is_parallel(&args)?;
     let function: ItemFn = syn::parse2(input)?;
-    Ok(Tool::parse(&function)?.expand(&function))
+    let tool = Tool {
+        parallel,
+        ..Tool::parse(&function)?
+    };
+    Ok(tool.expand(&function))
+}
+
+/// Reads the attribute's arguments, of which there is one.
+fn is_parallel(args: &TokenStream) -> syn::Result<bool> {
+    if args.is_empty() {
+        return Ok(false);
+    }
+    match syn::parse2::<Ident>(args.clone()) {
+        Ok(argument) if argument == "parallel" => Ok(true),
+        _ => Err(syn::Error::new_spanned(
+            args,
+            "`#[tool]` takes no argument except `parallel`; the tool's name \
+             comes from the function name and its description from the doc \
+             comment",
+        )),
+    }
 }
 
 /// One parameter of a generated tool.
@@ -105,6 +118,8 @@ struct Tool {
     description: String,
     /// Parameters in declaration order.
     parameters: Vec<Parameter>,
+    /// Whether the tool's calls may overlap.
+    parallel: bool,
 }
 
 impl Tool {
@@ -172,6 +187,7 @@ impl Tool {
             name,
             description,
             parameters,
+            parallel: false,
         })
     }
 
@@ -184,6 +200,7 @@ impl Tool {
             visibility,
             description,
             parameters,
+            parallel,
         } = self;
 
         let args_local = local("args");
@@ -224,6 +241,15 @@ impl Tool {
         // The call itself, in the same order.
         let call_arguments = (0..parameters.len()).map(|index| local(&format!("arg_{index}")));
 
+        // Only when asked for: the trait's own default already says no.
+        let parallel = parallel.then(|| {
+            quote! {
+                fn parallel(&self) -> bool {
+                    true
+                }
+            }
+        });
+
         let result_local = local("result");
         let doc = format!(
             "The [`{name}`] tool.\n\n\
@@ -253,6 +279,8 @@ impl Tool {
                         ::std::vec![ #( #schema_entries ),* ]
                     )
                 }
+
+                #parallel
 
                 fn call(
                     &self,
@@ -950,6 +978,9 @@ mod tests {
         .to_string();
 
         assert!(expanded.contains("compile_error"), "{expanded}");
-        assert!(expanded.contains("takes no arguments"), "{expanded}");
+        assert!(
+            expanded.contains("takes no argument except `parallel`"),
+            "{expanded}"
+        );
     }
 }

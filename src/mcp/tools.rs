@@ -72,6 +72,7 @@ pub fn prefixed_tool_name(server: &str, tool: &str) -> String {
 pub fn tool_definition(server: &str, tool: &RmcpTool) -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: prefixed_tool_name(server, &tool.name),
         description: tool
             .description

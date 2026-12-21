@@ -56,6 +56,7 @@ impl Default for ToolConfig {
         Self {
             definition: ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "unnamed".to_string(),
                 description: "An unnamed tool".to_string(),
                 input_schema: serde_json::json!({
@@ -142,6 +143,7 @@ mod tests {
     fn make_test_definition(name: &str, description: &str) -> ToolDefinition {
         ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: name.to_string(),
             description: description.to_string(),
             input_schema: serde_json::json!({"type": "object"}),

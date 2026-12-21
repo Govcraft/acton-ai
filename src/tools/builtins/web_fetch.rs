@@ -325,6 +325,7 @@ impl WebFetchTool {
 
         ToolConfig::new(ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "web_fetch".to_string(),
             description:
                 "Fetch content from a URL. Supports GET and POST methods with custom headers."

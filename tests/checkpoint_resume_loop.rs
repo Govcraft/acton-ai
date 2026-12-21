@@ -38,6 +38,7 @@ const REPLY_DEADLINE: Duration = Duration::from_secs(5);
 fn note_tool() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "note".to_string(),
         description: "Records a note somewhere permanent.".to_string(),
         input_schema: json!({

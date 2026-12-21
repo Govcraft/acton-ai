@@ -74,6 +74,8 @@ struct Running {
     turn_id: TurnId,
     correlation_id: CorrelationId,
     asker: OutboundEnvelope,
+    /// How many tools the turn is running.
+    tools: usize,
     /// Stops the turn if the agent goes first.
     _turn: BackgroundTurn,
 }
@@ -152,11 +154,31 @@ impl Agent {
         }
     }
 
-    /// Whether `turn_id` is the turn this agent is waiting for.
-    fn is_running(&self, turn_id: &TurnId) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| running.turn_id == *turn_id)
+    /// Follows the tools of the turn this agent is waiting for. A turn may run
+    /// several at once, and the agent is executing until the last one is done.
+    fn note(&mut self, event: &TurnLifecycle) {
+        let (turn_id, started) = match event {
+            TurnLifecycle::ToolStarted { turn_id, .. } => (turn_id, true),
+            TurnLifecycle::ToolFinished { turn_id, .. } => (turn_id, false),
+            _ => return,
+        };
+        let Some(running) = self
+            .running
+            .as_mut()
+            .filter(|running| running.turn_id == *turn_id)
+        else {
+            return;
+        };
+        running.tools = if started {
+            running.tools + 1
+        } else {
+            running.tools.saturating_sub(1)
+        };
+        self.state = if running.tools == 0 {
+            AgentState::Thinking
+        } else {
+            AgentState::Executing
+        };
     }
 
     fn status(&self) -> AgentStatusResponse {
@@ -215,15 +237,7 @@ fn configure_handlers(agent: &mut ManagedActor<Idle, Agent>) {
         running.answer(Err(error))
     });
     agent.mutate_on::<TurnEnded>(|actor, ctx| finish(actor, ctx.message().clone()));
-    agent.mutate_on_sync::<TurnLifecycle>(|actor, ctx| match ctx.message() {
-        TurnLifecycle::ToolStarted { turn_id, .. } if actor.model.is_running(turn_id) => {
-            actor.model.state = AgentState::Executing;
-        }
-        TurnLifecycle::ToolFinished { turn_id, .. } if actor.model.is_running(turn_id) => {
-            actor.model.state = AgentState::Thinking;
-        }
-        _ => {}
-    });
+    agent.mutate_on_sync::<TurnLifecycle>(|actor, ctx| actor.model.note(ctx.message()));
 
     agent.act_on::<GetStatus>(|actor, ctx| {
         let (asker, status) = (ctx.reply_envelope(), actor.model.status());
@@ -280,6 +294,7 @@ fn begin(
         turn_id,
         correlation_id,
         asker,
+        tools: 0,
         _turn: turn,
     });
     Reply::ready()

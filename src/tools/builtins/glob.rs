@@ -71,6 +71,7 @@ impl GlobTool {
             // arguments observes, never mutates, so checkpoint resume may safely
             // re-run it after a crash left its first execution uncertain.
             idempotent: true,
+            parallel: true,
             name: "glob".to_string(),
             description: "Find files matching a glob pattern (e.g., **/*.rs). Returns up to 1000 matching paths.".to_string(),
             input_schema: json!({

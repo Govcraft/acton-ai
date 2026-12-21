@@ -53,7 +53,7 @@ pub(super) struct TurnDriver {
     /// What the model is offered, which the policy may have narrowed.
     pub(super) tool_definitions: Vec<ToolDefinition>,
     pub(super) sampling: Option<SamplingParams>,
-    /// Calls run so far, for the policy's per-turn caps.
+    /// Calls let through so far, for the policy's per-turn caps.
     pub(super) counts: TurnCounts,
     /// Whether this turn continues an earlier attempt.
     pub(super) resumed: bool,
@@ -64,8 +64,10 @@ pub(super) enum Done {
     Event(Box<Event>),
     /// Nothing yet: the turn is to wait this long first.
     Rest(Duration),
-    /// Nothing yet: the turn is to make this tool call first.
-    Call(Box<ToolStep>),
+    /// Nothing yet: the turn is to make the call at this position first.
+    Call(usize, Box<ToolStep>),
+    /// Nothing at all: the turn waits for the calls it is making.
+    Nothing,
 }
 
 impl TurnDriver {
@@ -144,9 +146,10 @@ impl TurnDriver {
             }
             Command::BackOff(delay) => return Done::Rest(delay),
             Command::RunTool {
+                position,
                 correlation_id,
                 call,
-            } => return Done::Call(Box::new(self.tool_step(correlation_id, call))),
+            } => return Done::Call(position, Box::new(self.tool_step(correlation_id, call))),
             Command::SaveProgress(progress) => saved(
                 self.checkpoint
                     .record_progress(self.conversation_id.as_ref(), &self.fingerprint, *progress)

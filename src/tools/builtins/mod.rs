@@ -349,6 +349,29 @@ pub fn skill_tool_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// Everything else writes, runs commands, or replaces the plan. That
+    /// includes `web_fetch`, which can POST.
+    #[test]
+    fn only_built_ins_that_read_or_compute_may_overlap() {
+        let mut parallel: Vec<String> = BuiltinTools::all()
+            .configs()
+            .filter(|(_, config)| config.definition.parallel)
+            .map(|(name, _)| name.clone())
+            .collect();
+        parallel.sort();
+        assert_eq!(
+            parallel,
+            [
+                "calculate",
+                "get_context_remaining",
+                "glob",
+                "grep",
+                "list_directory",
+                "read_file"
+            ]
+        );
+    }
+
     #[test]
     fn builtin_tools_all_creates_all_tools() {
         let tools = BuiltinTools::all();

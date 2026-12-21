@@ -12,6 +12,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `CancelRequest` stops a provider request that is queued or in progress.
 - Agents answer. `UserPrompt` gets one `AgentAnswer`, so you can `ask` an agent
   or handle its answer as a message. `CancelPrompt` stops a prompt.
+- Tools can run in parallel. Mark one with `ToolDefinition::parallel()` or
+  `#[tool(parallel)]` and its calls overlap with neighbouring calls to other
+  such tools, up to eight at a time. Approval is still asked for one call at a
+  time, and results reach the model in the order it asked. The built-in tools
+  that only read or compute are marked; every other tool runs alone. Under a
+  strict audit trail nothing overlaps.
+- `ToolDefinition::new()` describes a tool without naming every field.
 - `tool_timeout()` on the builder or a prompt, or `tool_timeout_secs` under
   `[defaults]`, stops a tool that runs too long and tells the model. Waiting
   for approval does not count. There is no limit by default.
@@ -33,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `spawn_tool_actor`, `spawn_skill_tool_actors` and each built-in's `*ToolActor`.
   They ran tools outside the approval policy and the audit trail. Name the
   tools in `AgentConfig`, or register your own with `with_tool`.
+- **Breaking:** `ToolDefinition` has a new field, `parallel`. Code that builds
+  one field by field can add `parallel: false` or call `ToolDefinition::new()`.
 - Each prompt runs in its own supervised actor. `collect()` is unchanged.
   Shutting down now stops a running tool instead of waiting for it.
 - Each tool call runs in its own actor, supervised by its turn.

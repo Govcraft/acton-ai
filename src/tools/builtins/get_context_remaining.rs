@@ -139,6 +139,7 @@ impl GetContextRemainingTool {
             // time: re-running it after a crash observes, never mutates, so
             // checkpoint resume may safely execute it again.
             idempotent: true,
+            parallel: true,
             name: GET_CONTEXT_REMAINING_TOOL.to_string(),
             description: "Report the conversation's context-window budget: total tokens, an \
                           estimate of tokens used by the current history, tokens remaining, and \

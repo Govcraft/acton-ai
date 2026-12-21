@@ -219,6 +219,7 @@ impl std::fmt::Debug for ChatConfig {
 fn exit_tool_definition() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: EXIT_CONVERSATION_TOOL.to_string(),
         description: "Call this tool when the user wants to end the conversation, \
                       say goodbye, or leave. Examples: 'bye', 'goodbye', 'I'm done', \

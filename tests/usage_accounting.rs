@@ -51,6 +51,7 @@ async fn runtime_from_toml(toml: &str, app_name: &str) -> ActonAI {
 fn echo_tool() -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: "echo".to_string(),
         description: "Echoes its argument back.".to_string(),
         input_schema: json!({

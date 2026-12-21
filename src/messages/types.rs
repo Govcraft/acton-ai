@@ -936,6 +936,7 @@ mod tests {
     fn llm_request_builder_with_tools() {
         let tool = ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "calculator".to_string(),
             description: "Math".to_string(),
             input_schema: serde_json::json!({}),
@@ -956,12 +957,14 @@ mod tests {
         let tools = vec![
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "calc".to_string(),
                 description: "Math".to_string(),
                 input_schema: serde_json::json!({}),
             },
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "search".to_string(),
                 description: "Search".to_string(),
                 input_schema: serde_json::json!({}),

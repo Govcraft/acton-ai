@@ -26,6 +26,7 @@ use std::sync::Arc;
 fn tool_definition(name: &str) -> ToolDefinition {
     ToolDefinition {
         idempotent: false,
+        parallel: false,
         name: name.to_string(),
         description: "Echoes its argument back.".to_string(),
         input_schema: json!({

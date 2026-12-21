@@ -166,6 +166,7 @@ async fn callbacks_keep_step_with_the_turn() {
         .with_tool_callback(
             ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "look".to_string(),
                 description: "Looks".to_string(),
                 input_schema: no_arguments(),

@@ -43,6 +43,7 @@ impl CalculateTool {
             // arguments observes, never mutates, so checkpoint resume may safely
             // re-run it after a crash left its first execution uncertain.
             idempotent: true,
+            parallel: true,
             name: "calculate".to_string(),
             description: "Evaluate mathematical expressions. Supports arithmetic (+, -, *, /, ^, %), comparison, and built-in functions (sin, cos, tan, log, abs, min, max, floor, ceil, round, etc.).".to_string(),
             input_schema: json!({

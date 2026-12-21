@@ -79,6 +79,7 @@ impl ListDirectoryTool {
             // arguments observes, never mutates, so checkpoint resume may safely
             // re-run it after a crash left its first execution uncertain.
             idempotent: true,
+            parallel: true,
             name: "list_directory".to_string(),
             description: "List directory contents with metadata (type, size, modified time)."
                 .to_string(),

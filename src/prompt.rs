@@ -330,15 +330,7 @@ impl SharedToolSpec {
     where
         T: crate::tools::Tool,
     {
-        let definition = ToolDefinition {
-            // The Tool trait predates the idempotency flag and offers no way
-            // to declare it, so trait-built tools take the conservative
-            // default: a crash-recovery resume never re-runs them blindly.
-            idempotent: false,
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.input_schema(),
-        };
+        let definition = definition_of(&tool);
         Self {
             definition,
             executor: Arc::new(TraitToolExecutor { tool }),
@@ -703,12 +695,7 @@ impl PromptBuilder {
         F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<serde_json::Value, ToolError>> + Send + 'static,
     {
-        let definition = ToolDefinition {
-            idempotent: false,
-            name: name.into(),
-            description: description.into(),
-            input_schema,
-        };
+        let definition = ToolDefinition::new(name, description, input_schema);
 
         let spec = ToolSpec {
             definition,
@@ -727,16 +714,16 @@ impl PromptBuilder {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let calculator = ToolDefinition {
-    ///     name: "calculator".to_string(),
-    ///     description: "Evaluates math expressions".to_string(),
-    ///     input_schema: json!({
+    /// let calculator = ToolDefinition::new(
+    ///     "calculator",
+    ///     "Evaluates math expressions",
+    ///     json!({
     ///         "type": "object",
     ///         "properties": {
     ///             "expression": { "type": "string" }
     ///         },
     ///     }),
-    /// };
+    /// );
     ///
     /// runtime
     ///     .prompt("What is 2 + 2?")
@@ -824,12 +811,7 @@ impl PromptBuilder {
     where
         T: crate::tools::Tool,
     {
-        let definition = ToolDefinition {
-            idempotent: false,
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.input_schema(),
-        };
+        let definition = definition_of(&tool);
 
         self.tools.push(ToolSpec {
             definition,
@@ -848,16 +830,16 @@ impl PromptBuilder {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let calculator = ToolDefinition {
-    ///     name: "calculator".to_string(),
-    ///     description: "Evaluates math expressions".to_string(),
-    ///     input_schema: json!({
+    /// let calculator = ToolDefinition::new(
+    ///     "calculator",
+    ///     "Evaluates math expressions",
+    ///     json!({
     ///         "type": "object",
     ///         "properties": {
     ///             "expression": { "type": "string" }
     ///         },
     ///     }),
-    /// };
+    /// );
     ///
     /// runtime
     ///     .prompt("What is 2 + 2?")
@@ -1643,17 +1625,23 @@ impl PromptBuilder {
             candidates.push((name.clone(), handle));
         }
 
+        let strict_trail = runtime
+            .audit()
+            .is_some_and(|(_, config)| config.is_strict());
         let machine = TurnMachine::new(
             TurnConfig {
                 providers: candidates.iter().map(|(name, _)| name.clone()).collect(),
                 max_rounds: max_tool_rounds,
                 structured,
                 has_caller_tools,
-                idempotent_tools: tools
-                    .iter()
-                    .filter(|spec| spec.definition.idempotent)
-                    .map(|spec| spec.definition.name.clone())
-                    .collect(),
+                idempotent_tools: names_where(&tools, |tool| tool.idempotent),
+                // A strict trail promises that each entry is stored before the
+                // next tool runs, which overlapping calls could not keep.
+                parallel_tools: if strict_trail {
+                    std::collections::HashSet::new()
+                } else {
+                    names_where(&tools, |tool| tool.parallel)
+                },
                 window: runtime.context_window().cloned(),
                 compacts: compaction.is_some(),
                 checkpointed: checkpoint.is_enabled(),
@@ -1684,6 +1672,33 @@ impl PromptBuilder {
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }
+}
+
+/// What the model and the turn need to know about `tool`.
+fn definition_of(tool: &impl crate::tools::Tool) -> ToolDefinition {
+    // The trait offers no way to declare a tool idempotent, so one built from
+    // it keeps the conservative default: a crash-recovery resume never re-runs
+    // it blindly.
+    ToolDefinition {
+        parallel: tool.parallel(),
+        ..ToolDefinition::new(tool.name(), tool.description(), tool.input_schema())
+    }
+}
+
+/// The names of the tools whose definition satisfies `holds`.
+///
+/// The first tool of a name is the one that runs, so only its word counts.
+fn names_where(
+    tools: &[ToolSpec],
+    holds: impl Fn(&ToolDefinition) -> bool,
+) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    tools
+        .iter()
+        .map(|spec| &spec.definition)
+        .filter(|definition| seen.insert(definition.name.as_str()) && holds(definition))
+        .map(|definition| definition.name.clone())
+        .collect()
 }
 
 /// Renders an optional checkpoint ID for a tracing field.
@@ -2172,6 +2187,7 @@ mod tests {
         let spec = ToolSpec {
             definition: ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "test".to_string(),
                 description: "Test tool".to_string(),
                 input_schema: serde_json::json!({}),
@@ -2191,6 +2207,7 @@ mod tests {
         let spec = ToolSpec {
             definition: ToolDefinition {
                 idempotent: false,
+                parallel: false,
                 name: "test".to_string(),
                 description: "Test tool".to_string(),
                 input_schema: serde_json::json!({}),

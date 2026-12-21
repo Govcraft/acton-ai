@@ -5,7 +5,9 @@
 //! write) runs off the mailbox and comes back as a [`Reported`] message, so the
 //! actor can always be cancelled, and never waits inside a handler for
 //! something slow. A tool call is an actor of its own, which the turn
-//! supervises: see [`tool_call`].
+//! supervises: see [`tool_call`]. Several may run at once, and one can report
+//! while the turn is busy with another step; its news then waits in
+//! [`Run::news`], so the machine only ever sees one event at a time.
 //!
 //! ```text
 //! Begin ─→ Claiming ─→ Preparing ─→ Running ─→ Closing ─→ stopped
@@ -24,7 +26,9 @@
 use super::caller::{Answer, Line, PanicPayload};
 use super::driver::{Done, TurnDriver};
 use super::machine::{Completion, Event, Next, Notice, TurnMachine};
-use super::tool_call::{self, Answer as CallAnswer, ToolCallFinished, ToolOutcome, ToolStep};
+use super::tool_call::{
+    self, Answer as CallAnswer, ToolCallAdmitted, ToolCallFinished, ToolOutcome, ToolStep,
+};
 use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
 use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
@@ -38,6 +42,7 @@ use crate::types::CorrelationId;
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::FutureExt;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,29 +203,21 @@ enum Report {
     Claimed(Result<(), ActonAIError>),
     Prepared(Result<Prepared, ActonAIError>),
     Performed(Box<TurnDriver>, Done),
-    Called {
-        outcome: ToolOutcome,
-        executed: ExecutedToolCall,
-        admitted: bool,
-    },
     Panicked(PanicPayload),
 }
 
-impl From<CallAnswer> for Report {
-    fn from(answer: CallAnswer) -> Self {
-        match answer {
-            CallAnswer::Finished {
-                outcome,
-                executed,
-                admitted,
-            } => Self::Called {
-                outcome,
-                executed,
-                admitted,
-            },
-            CallAnswer::Panicked(payload) => Self::Panicked(payload),
-        }
-    }
+/// What a tool call had to say, by its position in the round.
+enum News {
+    Admitted {
+        position: usize,
+        tool: String,
+    },
+    Finished {
+        position: usize,
+        outcome: ToolOutcome,
+        executed: ExecutedToolCall,
+    },
+    Panicked(PanicPayload),
 }
 
 /// What a turn turned out to need once its checkpoint was read.
@@ -244,7 +241,7 @@ enum Stage {
     Running(Box<TurnMachine>),
     /// Waiting before a request is sent again.
     Resting(Box<TurnMachine>, Box<TurnDriver>),
-    /// Waiting for a tool call to answer.
+    /// Waiting for one of the tool calls to report.
     Calling(Box<TurnMachine>, Box<TurnDriver>),
     Closing,
 }
@@ -266,7 +263,6 @@ impl Stage {
 enum Pending {
     Work(runtime::task::JoinHandle<()>),
     Pause(ScheduledSend),
-    Call(tool_call::Call),
 }
 
 impl Pending {
@@ -274,9 +270,18 @@ impl Pending {
         match self {
             Self::Work(task) => task.abort(),
             Self::Pause(timer) => timer.cancel(),
-            Self::Call(call) => call.stop(),
         }
     }
+}
+
+/// A tool call that has not finished.
+struct OpenCall {
+    /// Tells this call from every other the turn has made.
+    number: u64,
+    /// Where it stands in its round.
+    position: usize,
+    tool: String,
+    call: tool_call::Call,
 }
 
 /// A turn that has announced itself, and so owes the world a finish.
@@ -289,6 +294,11 @@ struct Run {
     /// Numbers each step, so a report from one that was cut short is ignored.
     step: u64,
     pending: Option<Pending>,
+    /// The tool calls being made, and how many there have been.
+    calls: Vec<OpenCall>,
+    called: u64,
+    /// What calls reported while the turn was busy, oldest first.
+    news: VecDeque<News>,
     /// Watches for the caller hanging up.
     caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
@@ -302,11 +312,18 @@ impl Run {
         if self.closing.swap(true, Ordering::SeqCst) {
             return false;
         }
+        self.stop_work();
+        true
+    }
+
+    fn stop_work(&self) {
         if let Some(pending) = &self.pending {
             pending.stop();
         }
+        for open in &self.calls {
+            open.call.stop();
+        }
         self.caller.abort();
-        true
     }
 
     fn is_closing(&self) -> bool {
@@ -317,10 +334,7 @@ impl Run {
 /// A turn torn down with its actor leaves no work behind it.
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(pending) = &self.pending {
-            pending.stop();
-        }
-        self.caller.abort();
+        self.stop_work();
     }
 }
 
@@ -358,6 +372,8 @@ fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>
         if awaits(actor, message.step) {
             if let Some(report) = message.report.take() {
                 reported(actor, report);
+                // Whatever that led to, calls may have reported meanwhile.
+                catch_up(actor);
             }
         }
     });
@@ -366,12 +382,13 @@ fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>
             rested(actor);
         }
     });
+    turn.mutate_on_sync::<ToolCallAdmitted>(|actor, ctx| {
+        call_admitted(actor, ctx.message().number);
+    });
     turn.mutate_on_sync::<ToolCallFinished>(|actor, ctx| {
         let message = ctx.message();
-        if awaits(actor, message.step) {
-            if let Some(answer) = message.answer.take() {
-                reported(actor, answer.into());
-            }
+        if let Some(answer) = message.answer.take() {
+            call_finished(actor, message.number, answer);
         }
     });
     turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
@@ -452,6 +469,9 @@ fn begin(
         totals: Totals::default(),
         step: 0,
         pending: None,
+        calls: Vec::new(),
+        called: 0,
+        news: VecDeque::new(),
         caller,
         closing: AtomicBool::new(false),
     });
@@ -551,25 +571,9 @@ fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {
             match done {
                 Done::Event(event) => advance(actor, machine, driver, *event),
                 Done::Rest(delay) => rest(actor, machine, driver, delay),
-                Done::Call(step) => call(actor, machine, driver, *step),
+                Done::Call(position, step) => call(actor, machine, driver, position, *step),
+                Done::Nothing => run.stage = Stage::Calling(machine, driver),
             }
-        }
-        Report::Called {
-            outcome,
-            executed,
-            admitted,
-        } => {
-            let stage = std::mem::replace(&mut run.stage, Stage::Closing);
-            let Stage::Calling(machine, mut driver) = stage else {
-                return;
-            };
-            // Only once a call is admitted, so a refusal does not consume the
-            // very budget it was refused against.
-            if admitted {
-                driver.counts.record(&executed.name);
-            }
-            let event = Event::ToolFinished { outcome, executed };
-            advance(actor, machine, driver, event);
         }
     }
 }
@@ -604,6 +608,14 @@ fn advance(
                 driver.publish(notices).await;
                 let done = driver.perform(command).await;
                 Report::Performed(driver, done)
+            });
+        }
+        Next::Wait if notices.is_empty() => run.stage = Stage::Calling(machine, driver),
+        Next::Wait => {
+            run.stage = Stage::Running(machine);
+            launch(actor, async move {
+                driver.publish(notices).await;
+                Report::Performed(driver, Done::Nothing)
             });
         }
         Next::Finish(result) => {
@@ -657,18 +669,25 @@ fn call(
     actor: &mut ManagedActor<Started, Turn>,
     machine: Box<TurnMachine>,
     driver: Box<TurnDriver>,
+    position: usize,
     step: ToolStep,
 ) {
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
     run.stage = Stage::Calling(machine, driver);
-    run.step += 1;
-    let (number, log) = (run.step, run.identity.log.clone());
+    run.called += 1;
+    let (number, log) = (run.called, run.identity.log.clone());
+    let tool = step.call.name.clone();
     match tool_call::start(actor, number, step, log) {
         Ok(call) => {
             if let Some(run) = actor.model.run.as_mut() {
-                run.pending = Some(Pending::Call(call));
+                run.calls.push(OpenCall {
+                    number,
+                    position,
+                    tool,
+                    call,
+                });
             }
         }
         Err(error) => {
@@ -682,17 +701,87 @@ fn call(
     }
 }
 
-/// Fails the turn if `child` is the call it is still waiting for.
+fn call_admitted(actor: &mut ManagedActor<Started, Turn>, number: u64) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    if let Some(open) = run.calls.iter().find(|open| open.number == number) {
+        run.news.push_back(News::Admitted {
+            position: open.position,
+            tool: open.tool.clone(),
+        });
+        catch_up(actor);
+    }
+}
+
+fn call_finished(actor: &mut ManagedActor<Started, Turn>, number: u64, answer: CallAnswer) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    let Some(index) = run.calls.iter().position(|open| open.number == number) else {
+        return;
+    };
+    let position = run.calls.swap_remove(index).position;
+    run.news.push_back(match answer {
+        CallAnswer::Finished { outcome, executed } => News::Finished {
+            position,
+            outcome,
+            executed,
+        },
+        CallAnswer::Panicked(payload) => News::Panicked(payload),
+    });
+    catch_up(actor);
+}
+
+/// Works through what the tool calls reported, until the turn is busy again.
+fn catch_up(actor: &mut ManagedActor<Started, Turn>) {
+    while let Some(run) = actor.model.run.as_mut().filter(|run| !run.is_closing()) {
+        if !matches!(run.stage, Stage::Calling(..)) {
+            return;
+        }
+        let Some(news) = run.news.pop_front() else {
+            return;
+        };
+        if run.identity.line.is_closed() {
+            return close(actor, Ending::Interrupted, None);
+        }
+        let Stage::Calling(machine, mut driver) = std::mem::replace(&mut run.stage, Stage::Closing)
+        else {
+            return;
+        };
+        let event = match news {
+            News::Admitted { position, tool } => {
+                // Only once a call is admitted, so a refusal does not consume
+                // the very budget it was refused against.
+                driver.counts.record(&tool);
+                Event::ToolAdmitted { position }
+            }
+            News::Finished {
+                position,
+                outcome,
+                executed,
+            } => Event::ToolFinished {
+                position,
+                outcome,
+                executed,
+            },
+            News::Panicked(payload) => return close(actor, Ending::Panicked(payload), None),
+        };
+        advance(actor, machine, driver, event);
+    }
+}
+
+/// Fails the turn if `child` is a call that has not finished.
 ///
 /// Whether the tool ran is unknown, so the model cannot be told either way. A
 /// checkpointed turn can still be resumed, and settles the call then.
 fn lost(actor: &mut ManagedActor<Started, Turn>, child: &Ern) {
-    let pending = actor
+    let unfinished = actor
         .model
         .run
         .as_ref()
-        .and_then(|run| run.pending.as_ref());
-    if matches!(pending, Some(Pending::Call(call)) if call.child == *child) {
+        .is_some_and(|run| run.calls.iter().any(|open| open.call.child == *child));
+    if unfinished {
         let error = ActonAIError::prompt_failed("a tool call stopped without answering");
         close(actor, Ending::Failed(error), None);
     }

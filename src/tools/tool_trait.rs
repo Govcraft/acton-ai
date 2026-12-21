@@ -61,8 +61,8 @@ pub type ToolFuture =
 /// [`PromptBuilder::add_tool`](crate::prompt::PromptBuilder::add_tool).
 ///
 /// Implementations are normally *generated* rather than written: annotate an
-/// `async fn` with [`#[tool]`](macro@crate::tool) and the macro derives all
-/// four methods from the signature and doc comment. See the module docs for
+/// `async fn` with [`#[tool]`](macro@crate::tool) and the macro derives the
+/// methods from the signature and doc comment. See the module docs for
 /// what a hand-written implementation looks like.
 ///
 /// # Contract
@@ -90,6 +90,15 @@ pub trait Tool: Send + Sync + 'static {
 
     /// The JSON Schema describing the tool's arguments.
     fn input_schema(&self) -> serde_json::Value;
+
+    /// Whether calls to this tool may overlap with calls to other tools that
+    /// say the same, and with each other.
+    ///
+    /// Say yes for a tool that only reads, or whose calls cannot get in each
+    /// other's way. With `#[tool]`, write `#[tool(parallel)]`.
+    fn parallel(&self) -> bool {
+        false
+    }
 
     /// Runs the tool against the model-supplied `args`.
     fn call(&self, args: serde_json::Value) -> ToolFuture;

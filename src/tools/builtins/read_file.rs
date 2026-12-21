@@ -86,6 +86,7 @@ impl ReadFileTool {
             // arguments observes, never mutates, so checkpoint resume may safely
             // re-run it after a crash left its first execution uncertain.
             idempotent: true,
+            parallel: true,
             name: "read_file".to_string(),
             description: "Read file contents with optional line offset and limit. Returns content with line numbers.".to_string(),
             input_schema: json!({

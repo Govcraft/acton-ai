@@ -1333,6 +1333,7 @@ mod tests {
 
         let tools = vec![ToolDefinition {
             idempotent: false,
+            parallel: false,
             name: "calculator".to_string(),
             description: "Performs math".to_string(),
             input_schema: serde_json::json!({

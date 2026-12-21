@@ -39,6 +39,7 @@ fn definition(name: &str) -> ToolDefinition {
         description: "For this test".to_string(),
         input_schema: json!({"type": "object", "properties": {}}),
         idempotent: false,
+        parallel: false,
     }
 }
 

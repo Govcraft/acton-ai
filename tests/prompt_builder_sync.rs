@@ -54,6 +54,7 @@ async fn a_fully_loaded_prompt_keeps_the_contract() {
             .with_tool_callback(
                 ToolDefinition {
                     idempotent: false,
+                    parallel: false,
                     name: "echo".to_string(),
                     description: "Echoes its argument.".to_string(),
                     input_schema: json!({

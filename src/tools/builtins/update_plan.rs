@@ -50,6 +50,7 @@ impl UpdatePlanTool {
             // plan twice records the same plan, so checkpoint resume may
             // safely re-run a call a crash left uncertain.
             idempotent: true,
+            parallel: false,
             name: UPDATE_PLAN_TOOL.to_string(),
             description: "Maintain a structured plan for the current task and show your \
                  progress through it. Use it only for genuinely multi-step work: skip \
