@@ -139,3 +139,53 @@ async fn without_json_a_failure_prints_nothing_on_stdout() {
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
 }
+
+/// A project whose session database is a directory, so it cannot be opened.
+fn project_without_a_usable_database(server: &MockServer) -> TempDir {
+    let dir = project(server);
+    std::fs::create_dir(dir.path().join("sessions.db")).expect("a directory is made");
+    let config = dir.path().join("acton-ai.toml");
+    let mut text = std::fs::read_to_string(&config).expect("the config is read");
+    text.push_str("\n[persistence]\ndb_path = \"sessions.db\"\n");
+    std::fs::write(&config, text).expect("the config is written");
+    dir
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_opened_fails_before_the_model_is_called() {
+    let server = MockServer::start(vec![Round::text("the answer")]).await;
+    let dir = project_without_a_usable_database(&server);
+
+    let output = acton(
+        dir.path(),
+        &["--json", "run-job", "answer", "--session", "kept"],
+    )
+    .await;
+
+    // One object on stdout, and it is the error: no answer came first.
+    let error = error_on_stdout(&output);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{error}"
+    );
+    assert_eq!(
+        server.request_count(),
+        0,
+        "nothing is paid for when its answer has nowhere to go"
+    );
+}
+
+#[tokio::test]
+async fn without_a_session_the_same_database_is_never_opened() {
+    let server = MockServer::start(vec![Round::text("the answer")]).await;
+    let dir = project_without_a_usable_database(&server);
+
+    let output = acton(dir.path(), &["--json", "run-job", "answer"]).await;
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
