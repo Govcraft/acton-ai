@@ -123,6 +123,8 @@ async def test_the_task_reaches_the_job_on_stdin_and_never_as_shell(tmp_path, mo
     logs = PurePosixPath("/logs/agent")
     assert f"--trajectory {logs / 'trajectory.json'}" in run.command
     assert f"--record {logs / 'run.json'}" in run.command
+    # Both files are made readable for Harbor, which collects them from outside.
+    assert f"chmod a+r {logs / 'run.json'} {logs / 'trajectory.json'}" in run.command
 
 
 async def test_a_missing_key_is_reported_before_anything_runs(tmp_path, monkeypatch):

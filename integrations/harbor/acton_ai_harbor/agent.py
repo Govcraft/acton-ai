@@ -245,6 +245,7 @@ class ActonAI(BaseInstalledAgent):
         # The instruction travels in the environment and reaches the job on
         # stdin, so nothing in it is ever read as shell.
         env = {**self._model_env(), "ACTON_HARBOR_INSTRUCTION": instruction}
+        record, trajectory = logs / "run.json", logs / "trajectory.json"
         await self.exec_as_agent(
             environment,
             command=(
@@ -252,9 +253,12 @@ class ActonAI(BaseInstalledAgent):
                 f"{self.BINARY} --config {self.CONFIG} --approval auto "
                 f"--workspace {workspace} "
                 "run-job harbor "
-                f"--record {logs / 'run.json'} "
-                f"--trajectory {logs / 'trajectory.json'} "
-                f"2>&1 | tee {logs / 'acton-ai.txt'}"
+                f"--record {record} "
+                f"--trajectory {trajectory} "
+                f"2>&1 | tee {logs / 'acton-ai.txt'}; "
+                # acton-ai writes both files for their owner only. Harbor
+                # collects them as whoever runs it outside the container.
+                f"chmod a+r {record} {trajectory} 2>/dev/null || true"
             ),
             env=env,
         )

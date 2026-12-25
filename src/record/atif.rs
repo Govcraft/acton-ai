@@ -507,6 +507,7 @@ mod tests {
             messages_added: added,
             tools: Vec::new(),
             tool_choice: None,
+            sampling: None,
             text: text.to_string(),
             tool_calls: Vec::new(),
             stop_reason: Some(StopReason::EndTurn),

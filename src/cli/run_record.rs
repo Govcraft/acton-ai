@@ -104,6 +104,17 @@ impl Recording {
         let mut record: RunRecord = recorder.finish().await.map_err(|error| {
             CliError::configuration(format!("could not read the run record: {error}"))
         })?;
+        // The settings each request was sent with include the provider's
+        // own request fields, which is one more place a credential can sit.
+        let sent = record
+            .rounds
+            .iter_mut()
+            .filter_map(|round| round.sampling.as_mut())
+            .chain(record.sampling.as_mut());
+        for sampling in sent {
+            sampling.extra_body =
+                crate::cli::commands::config::scrub_extra_body(&sampling.extra_body);
+        }
         record.meta = serde_json::to_value(meta).map_err(|error| {
             CliError::configuration(format!("could not describe the run: {error}"))
         })?;
@@ -141,12 +152,37 @@ fn write_whole(path: &Path, what: &str, value: &impl Serialize) -> Result<(), Cl
     let mut partial = path.to_path_buf().into_os_string();
     partial.push(format!(".{}.partial", std::process::id()));
     let partial = PathBuf::from(partial);
-    std::fs::write(&partial, body)
+    write_private(&partial, &body)
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&partial);
             failed(&error)
         })
+}
+
+/// Writes a file that only its owner can read.
+///
+/// A record holds everything the run saw: prompts, file contents, command
+/// output. On a shared machine that is not for other accounts to read, so
+/// the file does not take the looser mode a new file usually gets.
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // A file left behind by an earlier attempt keeps the mode it had.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(body)
 }
 
 /// An existing directory, or a path written like one.
