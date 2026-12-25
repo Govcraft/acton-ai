@@ -469,8 +469,10 @@ impl Conversation {
     /// The history holds the note between two marked lines, as
     /// [`memory::note`](crate::memory::note) describes. They are how
     /// trimming and compaction know it from something the user asked for:
-    /// a note is never kept as a request, and it is cut to
-    /// [`NOTE_CAP`](crate::memory::note::NOTE_CAP) bytes when it is added.
+    /// a note is never kept as a request. Nothing shortens a user message
+    /// later, so a note is cut when it is added, to what
+    /// [`cap_for`](crate::memory::note::cap_for) gives this conversation's
+    /// window. A note is text; it cannot carry an image.
     ///
     /// Awaiting this call enqueues the note. Like [`clear`](Self::clear), it
     /// is applied after a send already in flight and before anything sent

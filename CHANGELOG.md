@@ -25,8 +25,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lines that share an identifier (`memory::note`). A request sent with a note
   is kept as the request alone, a message that is only notes is never kept as
   an earlier request or taken for the turn's request, and the summarizer
-  reads a note under a label of its own. A note is cut to 16,000 bytes when
-  it is added.
+  reads a note under a label of its own. A note is cut when it is added, to
+  an eighth of the conversation's context window and 16,000 bytes at most.
+  A note is text: it can no longer carry an image.
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
   reads it with the next message.

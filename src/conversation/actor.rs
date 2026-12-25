@@ -156,7 +156,14 @@ impl Dialogue {
             match self.waiting.pop_front() {
                 Some(Operation::Send(send)) => self.start_turn(send, actor),
                 Some(Operation::Note(text)) => {
-                    let note = crate::memory::note::wrap(&text);
+                    // Nothing cuts a user message later, so the note is
+                    // sized here to the window it will be sent in.
+                    let room = self
+                        .context_window
+                        .as_ref()
+                        .map(ContextWindow::available_tokens);
+                    let cap = crate::memory::note::cap_for(room);
+                    let note = crate::memory::note::wrap_within(&text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
                 }
                 Some(Operation::Clear) => self.change_history(Vec::clear),

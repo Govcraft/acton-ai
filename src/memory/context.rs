@@ -2168,12 +2168,27 @@ mod tests {
         }
     }
 
-    /// What the user said gets a part of the budget, not all of it: the
-    /// first request and the newest ones, and the work in progress keeps
-    /// the rest.
     /// A note as the conversation holds one, with `filler` bytes of output.
     fn noted(command: &str, filler: usize) -> String {
         note::wrap(&format!("$ {command}\n{}", "o".repeat(filler)))
+    }
+
+    #[test]
+    fn a_full_note_and_a_request_fit_a_small_window() {
+        // About what an 8,192-token model has left for messages once the
+        // system prompt and the tools are counted.
+        let window = tight_window(3_700, TruncationStrategy::KeepSystemAndRecent);
+        let cap = note::cap_for(Some(window.available_tokens()));
+        let output = format!("$ cargo test\n{}", "FAILED tests/api.rs:42\n".repeat(5_000));
+        let messages = vec![
+            msg(MessageRole::User, &note::wrap_within(&output, cap)),
+            msg(MessageRole::User, "why do they fail?"),
+        ];
+        assert!(window.estimate_total_tokens(&messages) <= window.available_tokens() / 4);
+        let fitted = window.fit_messages(&messages);
+        assert_eq!(fitted.len(), 1);
+        assert!(fitted[0].text().contains("$ cargo test"));
+        assert!(fitted[0].text().ends_with("why do they fail?"));
     }
 
     #[test]
@@ -2290,6 +2305,9 @@ mod tests {
         assert_eq!(window.fit_messages(&fitted), fitted);
     }
 
+    /// What the user said gets a part of the budget, not all of it: the
+    /// first request and the newest ones, and the work in progress keeps
+    /// the rest.
     #[test]
     fn earlier_requests_take_no_more_than_their_share() {
         let window = tight_window(2_000, TruncationStrategy::KeepSystemAndRecent);

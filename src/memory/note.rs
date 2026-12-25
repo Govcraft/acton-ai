@@ -34,13 +34,38 @@ use mti::prelude::*;
 
 use crate::messages::{Message, MessageRole};
 
-/// What an opening line says after its identifier.
+/// What an opening line says after its identifier. It is for the model. A
+/// note is known by its identifier and its closing line alone, so a saved
+/// note stays a note when this is reworded.
 pub const NOTE_SAYS: &str =
     "This tells you what happened outside the conversation. It asks nothing of you.";
 
-/// The most a note holds, in bytes. Nothing cuts a user message later, so a
-/// note is cut when it is made.
+/// The most a note holds, in bytes, however large the window. Nothing cuts
+/// a user message later, so a note is cut when it is made.
 pub const NOTE_CAP: usize = 16_000;
+
+/// The least a note may hold, however small the window.
+const NOTE_FLOOR: usize = 600;
+
+/// The part of a window one note may take: one in this many of the tokens
+/// it leaves for messages.
+const NOTE_SHARE: usize = 8;
+
+/// Bytes of a note counted to one token. Notes are mostly output: paths,
+/// numbers and symbols, which come to more tokens than prose does.
+const BYTES_A_TOKEN: usize = 3;
+
+/// The most a note holds in a conversation whose window leaves `available`
+/// tokens for the messages of a request: one part in [`NOTE_SHARE`] of it,
+/// and [`NOTE_CAP`] at most. All of [`NOTE_CAP`] when no window is known.
+#[must_use]
+pub fn cap_for(available: Option<usize>) -> usize {
+    available.map_or(NOTE_CAP, |tokens| {
+        (tokens / NOTE_SHARE)
+            .saturating_mul(BYTES_A_TOKEN)
+            .clamp(NOTE_FLOOR, NOTE_CAP)
+    })
+}
 
 /// What stands where a note was cut.
 const NOTE_CUT: &str = "[... the rest of this note was left out ...]";
@@ -67,13 +92,20 @@ impl fmt::Display for NoteId {
 }
 
 /// `text` as a note: between its two lines, cut to [`NOTE_CAP`].
+#[cfg(test)]
 pub(crate) fn wrap(text: &str) -> String {
+    wrap_within(text, NOTE_CAP)
+}
+
+/// `text` as a note, cut to `cap` bytes: see [`cap_for`]. The closing line
+/// is written after the cut.
+pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
     let id = NoteId::new();
     let text = text.trim();
-    let body = if text.len() <= NOTE_CAP {
+    let body = if text.len() <= cap {
         Cow::Borrowed(text)
     } else {
-        let mut end = NOTE_CAP;
+        let mut end = cap;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -95,8 +127,8 @@ struct Block<'a> {
 
 /// The identifier in an opening line, when `line` is one.
 fn opened(line: &str) -> Option<&str> {
-    let (id, says) = line.strip_prefix(OPENS)?.split_once("] ")?;
-    (says == NOTE_SAYS && is_id(id)).then_some(id)
+    let (id, _says) = line.strip_prefix(OPENS)?.split_once(']')?;
+    is_id(id).then_some(id)
 }
 
 fn is_id(id: &str) -> bool {
@@ -263,6 +295,26 @@ mod tests {
         assert!(note.contains(NOTE_CUT));
         assert_eq!(inside(&note).len(), 1);
         assert!(outside(&note).is_empty());
+    }
+
+    #[test]
+    fn a_note_is_sized_to_the_window_it_will_be_sent_in() {
+        assert_eq!(cap_for(None), NOTE_CAP);
+        assert_eq!(cap_for(Some(200_000)), NOTE_CAP);
+        // An eighth of the room, at three bytes a token.
+        assert_eq!(cap_for(Some(3_700)), 1_386);
+        assert_eq!(cap_for(Some(100)), NOTE_FLOOR);
+        let note = wrap_within(&"x".repeat(50_000), cap_for(Some(3_700)));
+        assert!(note.len() < 1_386 + 300, "{}", note.len());
+        assert_eq!(inside(&note).len(), 1);
+    }
+
+    #[test]
+    fn a_saved_note_stays_a_note_when_its_opening_sentence_is_reworded() {
+        let saved = wrap("$ ls").replace(NOTE_SAYS, "An earlier wording of this line.");
+        assert_eq!(inside(&saved), ["$ ls"]);
+        let bare = wrap("$ ls").replace(&format!(" {NOTE_SAYS}"), "");
+        assert_eq!(inside(&bare), ["$ ls"]);
     }
 
     #[test]

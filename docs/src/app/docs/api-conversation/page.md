@@ -108,7 +108,7 @@ pub async fn note(&self, text: impl Into<String>)
 
 Adds a user message to the history without sending it. Use it for something the model should know and is not asked about, such as a command the user ran themselves. No request is made. The model reads the note with the next message that is sent, ahead of it in the same user turn.
 
-A note is not a request. The history holds it between two marked lines that share an identifier made for that note, so trimming and compaction can tell it from what the user asked even after it is sent in one turn with the next message: a note is never kept as an earlier request, never chosen as the request of a turn, and reaches the summarizer labelled as a record. It is cut to 16,000 bytes when it is added.
+A note is not a request. The history holds it between two marked lines that share an identifier made for that note, so trimming and compaction can tell it from what the user asked even after it is sent in one turn with the next message: a note is never kept as an earlier request, never chosen as the request of a turn, and reaches the summarizer labelled as a record. It is cut when it is added, to an eighth of the conversation's context window and 16,000 bytes at most, because nothing shortens a user message later. A note is text and cannot carry an image.
 
 Awaiting the call enqueues the note. Like `clear()`, it is applied after a send already in flight and before anything sent afterwards.
 

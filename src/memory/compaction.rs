@@ -1222,10 +1222,27 @@ fn transcript_entry(message: &Message) -> Option<String> {
 /// The entry of a user message that holds notes: each note under
 /// [`NOTE_LABEL`], so the summary can keep what it showed without writing
 /// it up as something the user asked for, then the user's own words.
+///
+/// The notes of one message share [`TRANSCRIPT_MESSAGE_CAP`], as one
+/// message always has. The newest are given first claim on it, and a line
+/// says how many older ones were left out.
 fn noted_entry(text: &str) -> Option<String> {
-    let notes = note::inside(text)
-        .into_iter()
-        .map(|noted| format!("{NOTE_LABEL}: {}", capped(noted, TRANSCRIPT_MESSAGE_CAP)));
+    let mut room = TRANSCRIPT_MESSAGE_CAP;
+    let mut shown: Vec<String> = Vec::new();
+    let mut left_out = 0;
+    for noted in note::inside(text).into_iter().rev() {
+        if room == 0 {
+            left_out += 1;
+            continue;
+        }
+        let noted = capped(noted, room);
+        room = room.saturating_sub(noted.chars().count());
+        shown.push(format!("{NOTE_LABEL}: {noted}"));
+    }
+    if left_out > 0 {
+        shown.push(format!("[{left_out} earlier notes from the user left out]"));
+    }
+    let notes = shown.into_iter().rev();
     let own = own_words(text).join("\n\n");
     let said = (!own.is_empty()).then(|| format!("user: {}", capped(&own, TRANSCRIPT_MESSAGE_CAP)));
     let entry = notes.chain(said).collect::<Vec<_>>().join("\n\n");
@@ -2092,6 +2109,28 @@ mod tests {
         );
         assert!(asked.contains(&format!("\n\nuser: {REQUEST}")), "{asked}");
         assert!(!asked.contains("[note note_"), "{asked}");
+
+        // Many notes in one message share what one message may take.
+        let many: String = (0..5)
+            .map(|n| noted(&format!("$ run-{n}\n{}", "o".repeat(4_000))))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let entry = noted_entry(&format!("{many}\n\nwhy?")).expect("an entry");
+        assert!(
+            entry.chars().count() < TRANSCRIPT_MESSAGE_CAP + 600,
+            "{}",
+            entry.len()
+        );
+        assert!(
+            entry.contains("$ run-4") && entry.contains("$ run-3"),
+            "{entry}"
+        );
+        assert!(!entry.contains("$ run-0"), "{entry}");
+        assert!(
+            entry.starts_with("[3 earlier notes from the user left out]"),
+            "{entry}"
+        );
+        assert!(entry.ends_with("user: why?"), "{entry}");
 
         // Nor does the note come back out of the summary message later.
         let (compacted, _) = finish_compaction(&window, &plan, "briefing").expect("smaller");
