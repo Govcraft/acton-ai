@@ -234,6 +234,13 @@ pub fn init_journald_logging(config: &LoggingConfig) -> Result<bool, LoggingErro
         return Ok(false);
     }
 
+    // A host that installed its own subscriber, by any route, has chosen
+    // where its logs go. That is not a failure, and `try_init` would report
+    // it as one.
+    if tracing::dispatcher::has_been_set() {
+        return Ok(false);
+    }
+
     let Some(layer) = journald_layer::<tracing_subscriber::Registry>(config) else {
         return Ok(false);
     };

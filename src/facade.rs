@@ -3765,7 +3765,10 @@ impl ActonAIBuilder {
                 // Disabled, already installed, or journald unavailable — nothing to do.
             }
             Err(e) => {
-                eprintln!("Warning: journald logging initialization failed: {e}");
+                // Never printed: a library has no business writing to its
+                // host's stderr, which may be a terminal the host is
+                // drawing on. Whatever subscriber there is hears of it.
+                tracing::debug!(error = %e, "journald logging was not installed");
             }
         }
 
