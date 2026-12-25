@@ -7,18 +7,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `acton_llm::ResponsesClient` sends requests to OpenAI's Responses API on
-  the ChatGPT plan of a person who signed in with ChatGPT, which is OpenAI's
-  documented route for open-source apps that run on the person's own
-  machine. A paid or remotely hosted product is not covered by that route.
-  The client takes its access token for each request from an `AccessTokens`
-  source and asks for a replacement when a token is refused. It refuses, by
-  name, the sampling settings the route does not accept. New
-  `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
-  kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
-  in from the CLI is not part of this change.
-- `Message::reasoning_state` leaves room for reasoning a provider wants
-  handed back between the rounds of a turn. Nothing fills it in yet.
+- The interactive chat keeps a record of every turn and shows what the turn
+  took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
+  $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
+  when every provider that answered has a price, and the end of the turn's
+  id, which names its record. Without a price the line shows the tokens and
+  no dollar figure. `/receipt` shows the last turn in full: the model and
+  provider that answered, each tool with who let it run or stopped it, the
+  tokens, the cost against the cap, and where the record is. The row at the
+  bottom shows what has been spent, against the cap when `[budget]` sets one,
+  and shortens its words in a narrow window before it drops a figure.
+  A record is the run record `run-job --record` writes, one file per turn
+  named by the turn's id, in a directory per conversation under `turns`
+  beside the session database, with provider keys replaced and readable by
+  its owner only. Turns that fail and turns you stop are recorded too.
+  `record_chat = false` under `[cli]` keeps none.
+- `Conversation::send_with` sends a message with a `TurnOptions`: where the
+  turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
+  takes. `send` and `send_streaming` are unchanged.
 
 - In the interactive chat, a line that starts with `!` runs a shell command
   as you: in your shell and the workspace, outside the sandbox and without
@@ -179,6 +185,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ActonAI::workspace` reports it.
 - `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
   when the model asks for a tool that can change something.
+- `acton_llm::ResponsesClient` sends requests to OpenAI's Responses API on
+  the ChatGPT plan of a person who signed in with ChatGPT, which is OpenAI's
+  documented route for open-source apps that run on the person's own
+  machine. A paid or remotely hosted product is not covered by that route.
+  The client takes its access token for each request from an `AccessTokens`
+  source and asks for a replacement when a token is refused. It refuses, by
+  name, the sampling settings the route does not accept. New
+  `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
+  kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
+  in from the CLI is not part of this change.
+- `Message::reasoning_state` leaves room for reasoning a provider wants
+  handed back between the rounds of a turn. Nothing fills it in yet.
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether
