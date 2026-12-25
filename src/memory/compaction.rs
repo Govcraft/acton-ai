@@ -145,7 +145,11 @@ pub const COMPACTION_PROMPT: &str =
 /// so it is not asked to: the earlier briefing is kept word for word by the
 /// code, and the model writes only what the transcript adds.
 pub const COMPACTION_CONTINUES_PROMPT: &str =
-    "This conversation was compacted before. The earlier briefing is given first,      between the lines that mark it. It stays in the conversation exactly as it is,      and your briefing will be placed after it. So write a briefing of the transcript      alone: what it adds to the earlier briefing, and what it changes. Do not repeat      the earlier briefing.";
+    "This conversation was compacted before. The earlier briefing is given first, \
+     between the lines that mark it. It stays in the conversation exactly as it is, \
+     and your briefing will be placed after it. So write a briefing of the transcript \
+     alone: what it adds to the earlier briefing, and what it changes. Do not repeat \
+     the earlier briefing.";
 
 /// Added to [`COMPACTION_PROMPT`] when the earlier briefing has outgrown its
 /// share of the window and one briefing has to take its place.
@@ -153,12 +157,17 @@ pub const COMPACTION_CONTINUES_PROMPT: &str =
 /// The answer is checked, since this is an instruction a small model drops:
 /// see [`CompactionPlan::earlier_briefing_after`].
 pub const COMPACTION_REPLACES_PROMPT: &str =
-    "This conversation was compacted before. The earlier briefing is given first,      between the lines that mark it. It has grown too long to keep, so your briefing      replaces both it and the transcript, and the earlier briefing will be deleted.      Carry over every name, number, path, list entry and result it holds, unless the      transcript shows that one is out of date. Then add what the transcript adds.";
+    "This conversation was compacted before. The earlier briefing is given first, \
+     between the lines that mark it. It has grown too long to keep, so your briefing \
+     replaces both it and the transcript, and the earlier briefing will be deleted. \
+     Carry over every name, number, path, list entry and result it holds, unless the \
+     transcript shows that one is out of date. Then add what the transcript adds.";
 
 /// Stands between two briefings inside one summary message: the one a later
 /// pass wrote follows the one an earlier pass wrote.
 pub const BRIEFING_CONTINUES: &str =
-    "[later in the conversation] What follows was summarized after the part above.      Where the two differ, this is right.";
+    "[later in the conversation] What follows was summarized after the part above. \
+     Where the two differ, this is right.";
 
 /// Opens the earlier briefing in a summarization request.
 const EARLIER_BRIEFING_OPENS: &str = "===== earlier briefing =====";
@@ -2223,6 +2232,28 @@ mod tests {
             Message::assistant("On it."),
         ];
         assert_eq!(transcript(&messages), "assistant: On it.");
+    }
+
+    #[test]
+    fn the_texts_a_model_reads_are_set_as_plain_prose() {
+        // A line continuation that is lost leaves a run of spaces in the
+        // middle of a sentence. The model reads these, and a stored session
+        // keeps some of them.
+        for text in [
+            COMPACTION_NOTICE,
+            KEPT_REQUESTS_NOTICE,
+            COMPACTION_PROMPT,
+            COMPACTION_CONTINUES_PROMPT,
+            COMPACTION_REPLACES_PROMPT,
+            BRIEFING_CONTINUES,
+            EARLIER_BRIEFING_OPENS,
+            EARLIER_BRIEFING_CLOSES,
+            TRANSCRIPT_OPENS,
+        ] {
+            assert!(!text.contains("  "), "a double space in: {text}");
+            assert!(!text.contains('\n'), "a line break in: {text}");
+            assert_eq!(text, text.trim(), "space around: {text}");
+        }
     }
 
     #[test]
