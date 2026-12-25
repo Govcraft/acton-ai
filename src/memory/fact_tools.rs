@@ -17,8 +17,7 @@ use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::memory::fact_store::{ForgetFact, ListFacts, SaveFact, UpdateFact};
 use crate::memory::facts::{
-    search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACTS_PER_PROJECT,
-    MAX_FACT_CHARS, MAX_FACT_TAGS,
+    search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
 };
 use crate::memory::persistence::BUSY_WAIT;
 use crate::messages::ToolDefinition;
@@ -147,26 +146,22 @@ fn save_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_SAVE_TOOL.to_string(),
         description: format!(
-            "Save one fact about this project so that every later chat here knows it. Use it \
-             for what will still be true and useful next time: a decision, a convention, how to \
-             build or test, something the user asked you to remember. Do not save secrets, what \
-             only this chat needs, or what a file in the project already says. One fact per \
-             call, as a full sentence that makes sense on its own, at most {MAX_FACT_CHARS} \
-             characters. A project holds at most {MAX_FACTS_PER_PROJECT} facts."
+            "Save one fact about this project for every later chat here: a decision, a \
+             convention, how to build or test, something the user asked you to remember. Not \
+             secrets, not what only this chat needs, not what a project file already says. One \
+             plain sentence that makes sense on its own, at most {MAX_FACT_CHARS} characters."
         ),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The fact, as one sentence that makes sense on its own."
+                    "description": "The fact."
                 },
                 "tags": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": format!(
-                        "Up to {MAX_FACT_TAGS} single words to find it by, such as 'testing'."
-                    )
+                    "description": format!("Up to {MAX_FACT_TAGS} single words to find it by.")
                 }
             },
             "required": ["content"]
@@ -237,29 +232,27 @@ fn search_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_SEARCH_TOOL.to_string(),
         description: format!(
-            "Look up facts saved about this project in earlier chats. Matches words in a \
-             fact's text and tags; it is a word search, not a search by meaning, so try the \
-             words the fact would use. With no query it lists the newest facts. Returns up to \
-             {DEFAULT_SEARCH_LIMIT} facts unless 'limit' says otherwise, each with the id that \
-             memory_update and memory_forget take."
+            "Look up facts saved about this project, including ones the system prompt does \
+             not list. Matches words in a fact's text and tags, not meaning. With no query it \
+             lists the newest. Returns up to {DEFAULT_SEARCH_LIMIT} facts, each with its id."
         ),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Words to look for. A fact with more of them ranks higher."
+                    "description": "Words to look for."
                 },
                 "tags": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only facts that carry every one of these tags."
+                    "description": "Only facts with all of these tags."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SEARCH_LIMIT,
-                    "description": "The most facts to return."
+                    "description": "Most facts to return."
                 }
             },
             "required": []
@@ -325,27 +318,24 @@ impl ToolExecutorTrait for SearchTool {
 fn update_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_UPDATE_TOOL.to_string(),
-        description: "Correct a saved fact that is wrong or out of date: give its id and the \
-                      new text, new tags, or both. What it said before stays in the fact's \
-                      history, which the user can read."
+        description: "Correct a saved fact: give its id and the new text, new tags, or both. \
+                      The user can still read what it said before."
             .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "The fact's id, as memory_search or the project memory list \
-                                    shows it."
+                    "description": "The fact's id, as listed."
                 },
                 "content": {
                     "type": "string",
-                    "description": "The fact's new text. Leave out to keep the text."
+                    "description": "New text."
                 },
                 "tags": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "The fact's new tags, replacing the ones it has. Leave out \
-                                    to keep them."
+                    "description": "New tags, replacing the old ones."
                 }
             },
             "required": ["id"]
@@ -409,17 +399,15 @@ impl ToolExecutorTrait for UpdateTool {
 fn forget_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_FORGET_TOOL.to_string(),
-        description: "Remove a saved fact that is no longer true or no longer wanted, by its \
-                      id. Later chats will not be told it. What it said stays in the fact's \
-                      history, which the user can read."
+        description: "Remove a saved fact that is no longer true or wanted. The user can still \
+                      read what it said."
             .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "The fact's id, as memory_search or the project memory list \
-                                    shows it."
+                    "description": "The fact's id, as listed."
                 }
             },
             "required": ["id"]
@@ -616,7 +604,7 @@ mod tests {
             .execute(json!({ "content": "x".repeat(MAX_FACT_CHARS + 1) }))
             .await
             .unwrap_err();
-        assert!(reason(&long).contains("500 characters at most"), "{long}");
+        assert!(reason(&long).contains("400 characters at most"), "{long}");
 
         let unknown = ForgetTool(tools.clone())
             .execute(json!({ "id": "zzzzzz" }))
@@ -697,5 +685,43 @@ mod tests {
         let search = search_definition();
         assert!(search.idempotent && search.parallel);
         assert!(!MEMORY_WRITE_TOOLS.contains(&search.name.as_str()));
+    }
+
+    #[test]
+    fn memory_costs_a_request_under_five_hundred_tokens_before_any_fact() {
+        use crate::memory::facts::{facts_for_prompt, PROMPT_FACTS_HEADER};
+        use crate::memory::{TiktokenEstimator, TokenEstimator};
+
+        // Every request of a chat carries the four definitions and the
+        // heading, whether or not memory is used in it. The changelog and
+        // the guide give this number; a text that grows past it has to
+        // change them too.
+        let estimator = TiktokenEstimator::for_model("gpt-4o");
+        let tools: usize = [
+            save_definition(),
+            search_definition(),
+            update_definition(),
+            forget_definition(),
+        ]
+        .into_iter()
+        .map(|definition| {
+            let sent = json!({
+                "type": "function",
+                "function": {
+                    "name": definition.name,
+                    "description": definition.description,
+                    "parameters": definition.input_schema,
+                }
+            });
+            estimator.estimate_string(&sent.to_string())
+        })
+        .sum();
+        let empty = facts_for_prompt(&[], 1_000, |text| estimator.estimate_string(text));
+        let heading = estimator.estimate_string(&empty.text);
+        assert!(empty.text.starts_with(PROMPT_FACTS_HEADER));
+
+        eprintln!("tools {tools}, heading {heading}");
+        assert!(tools <= 450, "the four definitions take {tools} tokens");
+        assert!(heading <= 50, "the heading takes {heading} tokens");
     }
 }

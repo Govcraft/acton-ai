@@ -113,7 +113,9 @@ acton-ai memory log                # every save, change and forget
 acton-ai memory export -o memory.json
 ```
 
-**What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many it can find with `memory_search`. A chat prints one line at the start saying how many facts the model was given.
+**What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
+
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
 
 **What you control.**
 
@@ -123,7 +125,7 @@ acton-ai memory export -o memory.json
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
 - `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
 
-**What a fact may be.** One line of at most 500 characters with up to five tags. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
+**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character or a text-direction mark in it is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
 
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 

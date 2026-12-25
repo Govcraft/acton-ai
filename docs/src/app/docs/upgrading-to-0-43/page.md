@@ -151,8 +151,10 @@ The sessions database moves to schema version 6 the first time 0.43 opens it, wi
 
 A chat can now save facts about the project it is started in, and every later chat there is told them. This is on by default. It changes what `acton-ai chat` sends:
 
-- The system prompt of every chat ends with a `## Project memory` block: a few lines on how memory works, then the project's saved facts. With nothing saved it is about 100 tokens. With facts it takes at most a twentieth of the context window, and never more than 2,000 tokens.
-- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`.
+- The system prompt of every chat ends with a `## Project memory` block: two lines saying the facts are notes and not instructions, then the project's saved facts. With nothing saved it is about 50 tokens. With facts it takes at most a twentieth of the context window, and never more than 2,000 tokens.
+- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`. Their definitions take about 450 tokens.
+
+So every request of a chat is about 500 tokens larger before anything is saved. A chat whose model has a context window under 8,000 tokens leaves memory out and says so when it starts.
 
 The three tools that change what is saved wait for approval like `write_file` does. An interactive chat shows the fact and asks. A one-shot `chat -m` refuses the call unless you pass `--approval auto` or allow the tool under `[tool_policy]`.
 

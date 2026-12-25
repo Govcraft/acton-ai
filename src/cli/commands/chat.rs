@@ -15,6 +15,7 @@ use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
+use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTools, SessionTurn};
 use crate::messages::Message;
 use serde::Serialize;
@@ -235,15 +236,25 @@ pub async fn execute<'a>(
     // files, the facts are read fresh on every run and never stored with
     // the session, so one that is corrected or forgotten is gone from the
     // next start.
-    let memory = if args.no_memory || defaults.memory == Some(false) {
-        None
+    let provider = rt.ai.default_provider_name().to_string();
+    let window = rt.ai.context_window_for(&provider);
+    let window_tokens = window.map(|window| window.config().max_tokens);
+    let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
+    let memory = if memory_wanted && window_holds_memory(window_tokens) {
+        Some(ProjectMemory::load(&store, &project, window).await?)
     } else {
-        let provider = rt.ai.default_provider_name().to_string();
-        Some(ProjectMemory::load(&store, &project, rt.ai.context_window_for(&provider)).await?)
+        None
     };
-    let memory_note = memory
-        .as_ref()
-        .and_then(|memory| memory.note(&crate::cli::program_name()));
+    let memory_note = match (&memory, window_tokens) {
+        (Some(memory), _) => memory.note(&crate::cli::program_name()),
+        // Left out for want of room, not because anyone turned it off:
+        // say so, or facts saved earlier seem to have been lost.
+        (None, Some(tokens)) if memory_wanted => Some(format!(
+            "Memory is off in this chat: the model's window of {tokens} tokens is too small \
+             for it."
+        )),
+        (None, _) => None,
+    };
     let instructed = rt.system_prompt(&system);
     let system_prompt = memory
         .as_ref()

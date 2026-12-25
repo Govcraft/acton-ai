@@ -247,7 +247,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   correcting and forgetting wait for approval like `write_file`: an
   interactive chat shows the fact and asks, and a one-shot chat refuses
   unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
-  and `memory = false` under `[cli]` turn memory off.
+  and `memory = false` under `[cli]` turn memory off. Memory adds about 500
+  tokens to every request of a chat before anything is saved, about 450 of
+  them the four tool definitions, so a chat whose model has a context
+  window under 8,000 tokens leaves memory out and says so. A fact is plain
+  text of at most 400 characters: one with a control character or a
+  text-direction mark is refused, and `acton-ai memory` replaces any such
+  character in what it prints.
 - `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
   `forget`, `log` and `export`. `log` lists every save, change and forget
   with its earlier wording, by the model or by you, so nothing the model

@@ -241,7 +241,7 @@ async fn with_nobody_to_ask_a_chat_can_look_facts_up_and_cannot_change_them() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_switched_off_tells_no_facts_and_offers_no_tools() {
-    let server = MockServer::start(vec![Round::text("ok"); 3]).await;
+    let server = MockServer::start(vec![Round::text("ok"); 5]).await;
     let fixture = Fixture::new(&server, "");
     let api = fixture.directory("work/api", true);
     fixture
@@ -257,10 +257,29 @@ async fn memory_switched_off_tells_no_facts_and_offers_no_tools() {
         .run(&api, &["chat", "--no-memory", "-m", "hello"])
         .await;
     off.run(&off_project, &["chat", "-m", "hello"]).await;
+    // A window with no room to give: the built-in tools and the reply
+    // take most of it, so memory is left out without being asked.
+    let small = ["--set", "providers.mock.context_window_tokens=4096"];
+    fixture
+        .run(&api, &[small[0], small[1], "chat", "-m", "hello"])
+        .await;
+    // The smallest window that still has it.
+    let enough = ["--set", "providers.mock.context_window_tokens=8192"];
+    fixture
+        .run(&api, &[enough[0], enough[1], "chat", "-m", "hello"])
+        .await;
 
     let requests = server.requests();
+    assert_eq!(requests.len(), 5);
     assert!(system_of(&requests[0]).contains("Tests need cargo nextest"));
-    for request in &requests[1..] {
+    assert!(system_of(&requests[4]).contains("Tests need cargo nextest"));
+    for tool in MEMORY_TOOLS {
+        assert!(
+            tool_named(&requests[4], tool).is_some(),
+            "{tool} is offered"
+        );
+    }
+    for request in &requests[1..4] {
         let system = system_of(request);
         assert!(!system.contains("Project memory"), "{system}");
         assert!(!system.contains("nextest"), "{system}");

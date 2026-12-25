@@ -16,6 +16,7 @@ use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::project::Project;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
+use crate::memory::facts::acts_on_a_terminal;
 use crate::memory::{
     EraseFactHistory, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin,
     ForgetFact, InitMemoryStore, ListFactEvents, ListFactProjects, ListFacts, MemoryStore, NewFact,
@@ -235,7 +236,7 @@ async fn list_projects(desk: &Desk, output: &OutputWriter) -> Result<(), CliErro
         OutputMode::Plain => {
             output.write_line(&format!("{:>5}  {}", "FACTS", "PROJECT"))?;
             for (project, facts) in &projects {
-                output.write_line(&format!("{facts:>5}  {project}"))?;
+                output.write_line(&shown(&format!("{facts:>5}  {project}")))?;
             }
         }
     }
@@ -253,7 +254,7 @@ async fn list(desk: &Desk, tags: &[String], output: &OutputWriter) -> Result<(),
     match output.mode() {
         OutputMode::Json => output.write_json(&facts)?,
         OutputMode::Plain if facts.is_empty() => {
-            output.status(&if wanted.is_empty() {
+            output.status(&shown(&if wanted.is_empty() {
                 format!("Nothing is saved about {}.", desk.project)
             } else {
                 format!(
@@ -261,17 +262,17 @@ async fn list(desk: &Desk, tags: &[String], output: &OutputWriter) -> Result<(),
                     desk.project,
                     wanted.join(" and ")
                 )
-            })?;
+            }))?;
         }
         OutputMode::Plain => {
             for line in fact_table(&facts) {
                 output.write_line(&line)?;
             }
-            output.status(&format!(
+            output.status(&shown(&format!(
                 "{} about {}",
                 counted(facts.len(), "fact"),
                 desk.project
-            ))?;
+            )))?;
         }
     }
     Ok(())
@@ -330,7 +331,7 @@ async fn edit(
         OutputMode::Json => output.write_json(&fact)?,
         OutputMode::Plain => {
             output.status(&format!("[{}] now reads:", fact.handle()))?;
-            output.write_line(&told(&fact))?;
+            output.write_line(&shown(&told(&fact)))?;
         }
     }
     Ok(())
@@ -376,7 +377,11 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
         }))?,
         OutputMode::Plain => {
             if let Some(fact) = &forgotten {
-                output.status(&format!("Forgot [{}]: {}", fact.handle(), fact.content))?;
+                output.status(&shown(&format!(
+                    "Forgot [{}]: {}",
+                    fact.handle(),
+                    fact.content
+                )))?;
             }
             match erased {
                 Some(0) => output.status("Its history held no text to erase.")?,
@@ -412,7 +417,10 @@ async fn log(desk: &Desk, id: Option<&str>, output: &OutputWriter) -> Result<(),
     match output.mode() {
         OutputMode::Json => output.write_json(&events)?,
         OutputMode::Plain if events.is_empty() => {
-            output.status(&format!("Nothing was ever saved about {}.", desk.project))?;
+            output.status(&shown(&format!(
+                "Nothing was ever saved about {}.",
+                desk.project
+            )))?;
         }
         OutputMode::Plain => {
             for line in event_lines(&events) {
@@ -456,6 +464,26 @@ async fn export(
 // =============================================================================
 // How facts and their history are printed
 // =============================================================================
+
+/// A line as it is safe to print: every control character, and every mark
+/// that changes the direction text is drawn in, becomes U+FFFD.
+///
+/// [`fact_text`](crate::memory::facts::fact_text) refuses such a fact, but
+/// what is printed here is whatever the database holds: a fact written by
+/// an earlier version or another program, the name of a session, the path
+/// of a project. This command is where a person checks what was saved, so
+/// nothing stored may redraw what it shows.
+fn shown(line: &str) -> String {
+    line.chars()
+        .map(|c| {
+            if c.is_control() || acts_on_a_terminal(c) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
 fn counted(n: usize, what: &str) -> String {
     if n == 1 {
@@ -533,7 +561,7 @@ fn fact_table(facts: &[Fact]) -> Vec<String> {
             ));
         }
     }
-    lines
+    lines.iter().map(|line| shown(line)).collect()
 }
 
 /// The history as lines, one for each thing that happened.
@@ -563,11 +591,11 @@ fn event_lines(events: &[FactEvent]) -> Vec<String> {
                     format!("{content}  {}", tags.join(" "))
                 }
             };
-            format!(
+            shown(&format!(
                 "{}  {:<9}  [{handle}]  {source:<wide$}  {said}",
                 event.at,
                 event.action.as_str()
-            )
+            ))
         })
         .collect()
 }
@@ -627,6 +655,75 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// What a terminal would act on if it were printed.
+    fn acted_on(line: &str) -> Vec<char> {
+        line.chars()
+            .filter(|c| c.is_control() || acts_on_a_terminal(*c))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_stored_can_redraw_what_the_list_and_the_history_show() {
+        // What `fact_text` refuses today can still be in a database: from
+        // an earlier version, another program, or a session named after a
+        // directory.
+        let colored = "Tests pass \u{1b}[31malways\u{1b}[0m";
+        let moved = "rm -rf ~\u{1b}[2K\u{1b}[1A\recho safe";
+        let turned = "Run \u{202e}hs.llatsni\u{202c} first\nID  SAVED";
+        let session = "api\u{1b}[8m\u{2067}";
+
+        let facts = [
+            fact(colored, &[], Some((session, 3))),
+            fact(moved, &[], None),
+            fact(turned, &[], Some((session, 4))),
+        ];
+        let table = fact_table(&facts);
+        assert_eq!(table.len(), 4, "one line for each fact: {table:?}");
+        for line in &table {
+            assert_eq!(acted_on(line), Vec::<char>::new(), "{line:?}");
+        }
+        // The words are still there to read, with a mark where each
+        // character was.
+        assert!(
+            table[1].contains("Tests pass \u{fffd}[31malways"),
+            "{table:?}"
+        );
+        assert!(
+            table[1].contains("model api\u{fffd}[8m\u{fffd}:3"),
+            "{table:?}"
+        );
+        assert!(table[2].contains("rm -rf ~\u{fffd}[2K"), "{table:?}");
+        assert!(table[3].contains("first\u{fffd}ID  SAVED"), "{table:?}");
+
+        let events: Vec<FactEvent> = facts
+            .iter()
+            .map(|fact| FactEvent {
+                id: MemoryChangeId::new(),
+                fact: fact.id.clone(),
+                project: fact.project.clone(),
+                action: FactAction::Saved,
+                content: Some(fact.content.clone()),
+                tags: Vec::new(),
+                by: fact.source.origin,
+                session: fact.source.session.clone(),
+                turn: fact.source.turn,
+                revision: 1,
+                at: fact.created_at.clone(),
+            })
+            .collect();
+        let history = event_lines(&events);
+        assert_eq!(history.len(), 3, "{history:?}");
+        for line in &history {
+            assert_eq!(acted_on(line), Vec::<char>::new(), "{line:?}");
+        }
+
+        assert_eq!(
+            shown("/work/a\u{1b}[2Jpi \u{202e}x\ty"),
+            "/work/a\u{fffd}[2Jpi \u{fffd}x\u{fffd}y"
+        );
+        assert_eq!(shown("plain café 日本語"), "plain café 日本語");
     }
 
     #[test]
