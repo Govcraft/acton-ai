@@ -65,6 +65,10 @@ const QUIET_MODEL: Duration = Duration::from_secs(10);
 /// one more comes.
 const KEPT_OUTPUTS: usize = 20;
 
+/// How much text the kept outputs may hold between them. One command can
+/// print a megabyte, and twenty of those are not worth their memory.
+const KEPT_BYTES: usize = 4 * 1024 * 1024;
+
 /// How long the row that answers a key with nothing to do stays up.
 const NOTICE: Duration = Duration::from_secs(4);
 /// The column where the note on a finished tool call ends, on a terminal at
@@ -821,14 +825,7 @@ impl Screen {
             }
         }
         if let Some(rows) = view.whole {
-            if self.kept.len() == KEPT_OUTPUTS {
-                self.kept.remove(0);
-                // The view holds its output by where it is in the list.
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.moved_up();
-                }
-            }
-            self.kept.push(Kept {
+            self.keep(Kept {
                 title: head.clone(),
                 rows,
             });
@@ -1052,6 +1049,17 @@ impl Screen {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        // A key that opens an output, or is pressed over one, is still a
+        // key pressed right behind an answer: the answer is taken back, as
+        // it is by any other key, and the question waits for them to stop.
+        if self.viewer.is_some() || (control && key.code == KeyCode::Char('o')) {
+            if let Some(asking) = self.asking.front_mut() {
+                if asking.chosen.take().is_some() {
+                    asking.typing = true;
+                    asking.asked = at;
+                }
+            }
+        }
         // While an output covers the window every key is for it: none is
         // typed into the box, and none answers a question.
         if let Some(viewer) = &mut self.viewer {
@@ -1158,6 +1166,23 @@ impl Screen {
             KeyCode::Char('n') if control => self.composer.down(),
             KeyCode::Char(c) if !control && !alt => self.composer.insert(c),
             _ => {}
+        }
+    }
+
+    /// Keeps an output for the person to open, and lets the oldest go
+    /// while there are more than [`KEPT_OUTPUTS`] or they hold more than
+    /// [`KEPT_BYTES`] between them. The newest is kept whatever its size.
+    fn keep(&mut self, kept: Kept) {
+        self.kept.push(kept);
+        while self.kept.len() > 1
+            && (self.kept.len() > KEPT_OUTPUTS
+                || self.kept.iter().map(Kept::bytes).sum::<usize>() > KEPT_BYTES)
+        {
+            self.kept.remove(0);
+            // The view holds its output by where it is in the list.
+            if let Some(viewer) = &mut self.viewer {
+                viewer.moved_up();
+            }
         }
     }
 
@@ -3685,5 +3710,62 @@ mod tests {
             open.last().map(|row| row.rsplit("of ").next()),
             after.last().map(|row| row.rsplit("of ").next())
         );
+    }
+    #[test]
+    fn opening_an_output_right_behind_an_answer_takes_the_answer_back() {
+        let start = Instant::now();
+        let mut screen = after_a_command(30, start);
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('y')), pressed);
+        // Within the pause in which any other key would cancel the "y".
+        screen.key(control('o'), pressed + Duration::from_millis(120));
+        assert!(screen.cover().is_some());
+        settle(&mut screen, pressed + Duration::from_secs(1));
+        screen.key(press(KeyCode::Esc), pressed + Duration::from_secs(3));
+        settle(&mut screen, pressed + Duration::from_secs(4));
+        assert!(
+            screen.take_effects().is_empty(),
+            "neither the y nor the esc that closed the view answered"
+        );
+        assert!(screen.is_asking());
+
+        // They read the output, come back, and answer.
+        screen.key(press(KeyCode::Char('y')), pressed + Duration::from_secs(8));
+        settle(&mut screen, pressed + Duration::from_secs(9));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Yes
+        }));
+    }
+
+    #[test]
+    fn the_kept_outputs_have_a_size_between_them_and_the_newest_always_stays() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        // Each a little over a third of what may be kept.
+        let line = "x".repeat(1_000);
+        let big: String = (0..KEPT_BYTES / 3 / 1_000 + 20)
+            .map(|_| format!("{line}\n"))
+            .collect();
+        let run = |screen: &mut Screen, id: &str, printed: &str| {
+            screen.tool_called(&call(id, "bash"), now);
+            let output = serde_json::json!({ "exit_code": 0, "stdout": printed, "stderr": "" });
+            screen.tool_finished(&finished(id, "bash", Some(output)), now);
+        };
+        run(&mut screen, "c1", &big);
+        run(&mut screen, "c2", &big);
+        assert_eq!(screen.kept.len(), 2);
+        run(&mut screen, "c3", &big);
+        assert_eq!(screen.kept.len(), 2, "the oldest went to make room");
+        // One output larger than the whole allowance is still kept: it is
+        // the one the person is most likely to open.
+        run(&mut screen, "c4", &big.repeat(4));
+        assert_eq!(screen.kept.len(), 1);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
     }
 }
