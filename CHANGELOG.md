@@ -239,6 +239,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that is running.
 - `bash` without the sandbox no longer hangs until its time limit when a
   command fills its error output before it closes its standard output.
+- A `Conversation` that was compacted no longer pays for a summary on every
+  later turn. The prompt loop summarized the older messages and the
+  conversation kept all of them, so each turn after the first summary
+  crossed the threshold again and summarized the whole history again, a
+  little more each time. Thirty turns in a test made 21 summaries and now
+  make 5. The conversation now holds the summary in place of what it covers.
+  `Conversation::history()` can therefore get shorter after a turn, and the
+  records on a response from a conversation count what each summary replaced
+  in the conversation's history.
+- A resumed `chat` session holds what it held when it was left. It used to
+  load every message ever saved, the summarized ones included, and pay for a
+  summary on its first turn. `persistence::save_compaction` saves a summary
+  with the number of messages it replaced, in the new nullable column
+  `messages.elided_prefix` (schema version 5, added in place), and
+  `persistence::load_conversation_history` applies them.
+  `load_conversation_messages` still returns every message.
+  `memory::adopt_summary` applies one summary to a history.
+- The first request of a session survives every summary. The user's
+  messages carried under `memory::KEPT_REQUESTS_NOTICE` are now set apart
+  by a line of `---`, so the next summary can keep the first and drop the
+  oldest of the rest. They read back as one message before, and were dropped
+  together once they outgrew their share.
 - A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
   401 and an error whose type is `invalid_request_error`, so it was logged
   as "invalid request ... check request parameters", and the run failed with

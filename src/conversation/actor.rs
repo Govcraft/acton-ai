@@ -13,8 +13,8 @@ use super::exit_tool_definition;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
-use crate::memory::ContextWindow;
-use crate::messages::{Content, Message};
+use crate::memory::{CompactionRecord, ContextWindow};
+use crate::messages::{Content, Message, MessageRole};
 use crate::prompt::{BackgroundTurn, PromptBuilder, SharedToolSpec};
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
@@ -90,6 +90,9 @@ pub(super) struct Dialogue {
 #[derive(Debug)]
 pub(super) struct Running {
     turn_id: TurnId,
+    /// How many messages of the history the turn was sent, counted from its
+    /// end. Fewer than all of them when the history had outgrown the window.
+    sent: usize,
     caller: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,
     /// Stops the turn if the conversation goes first.
     _turn: BackgroundTurn,
@@ -174,7 +177,8 @@ impl Dialogue {
         self.change_history(|history| history.push(Message::user(content)));
 
         let turn_id = TurnId::new();
-        let turn = self.prompt(token_target).turn_id(turn_id.clone());
+        let (turn, sent) = self.prompt(token_target);
+        let turn = turn.turn_id(turn_id.clone());
         let (hung_up, reported_as) = (caller.clone(), turn_id.clone());
         let turn = BackgroundTurn::start(actor, async move {
             let result = tokio::select! {
@@ -188,6 +192,7 @@ impl Dialogue {
         });
         self.running = Some(Running {
             turn_id,
+            sent,
             caller,
             _turn: turn,
         });
@@ -197,6 +202,14 @@ impl Dialogue {
     ///
     /// In that order, so a caller that reads the history next finds it there.
     /// A turn that failed or was cancelled leaves only the user's message.
+    ///
+    /// A turn that summarized older messages to stay within its window
+    /// leaves the summary in their place, so the next turn starts from the
+    /// summary. Left as it was, the history would cross the same threshold
+    /// on every later turn, and each of them would pay for a summary of all
+    /// of it again. A summary that a failed or cancelled turn paid for is
+    /// not kept: its record ends with the turn, and the next turn that needs
+    /// one asks again.
     fn finish(&mut self, ended: TurnEnded) {
         let Some(running) = self
             .running
@@ -204,12 +217,15 @@ impl Dialogue {
         else {
             return;
         };
-        let Some(result) = ended.result else {
+        let Some(mut result) = ended.result else {
             return;
         };
-        if let Ok(response) = &result {
+        if let Ok(response) = &mut result {
             let answer = Message::assistant(&response.text);
-            self.change_history(|history| history.push(answer));
+            self.change_history(|history| {
+                fold_summaries(history, running.sent, &mut response.compactions);
+                history.push(answer);
+            });
         }
         // Fails only when the caller has just left, or has its answer.
         let _ = running.caller.try_send(result);
@@ -222,10 +238,12 @@ impl Dialogue {
         });
     }
 
-    /// The next turn, carrying the whole conversation so far.
-    fn prompt(&self, token_target: Option<ActorHandle>) -> PromptBuilder {
+    /// The next turn, carrying the whole conversation so far, and how many
+    /// messages that came to.
+    fn prompt(&self, token_target: Option<ActorHandle>) -> (PromptBuilder, usize) {
         let history = self.history.borrow().clone();
         let history = fit_history_for_request(&self.context_window, history);
+        let sent = history.len();
         // The conversation's tools join the injected built-in and MCP tools,
         // which keeps them behind the same policy gate and audit trail.
         let mut prompt = self
@@ -253,7 +271,39 @@ impl Dialogue {
         if let Some(target) = token_target {
             prompt = prompt.token_target(target);
         }
-        prompt
+        (prompt, sent)
+    }
+}
+
+/// Puts each of a turn's summaries in place of the messages it covers in
+/// `history`, and restates each record against `history` as it then stood.
+///
+/// The loop counts what a summary replaced in its own list: the `sent`
+/// messages the turn started from, then the rounds the turn added. The
+/// conversation holds neither the rounds nor anything else of the loop's, so
+/// the count is restated here: whatever `history` held before the messages
+/// that were sent had already been left out of the turn to fit the window,
+/// and goes with the first summary. A caller that stores the conversation
+/// can then save each record's [`elided_prefix_len`] beside its summary and
+/// replay them in order to get this history back.
+///
+/// The last message, which is the one the turn answered, always stays a
+/// message of its own. The summary carries its words too, but a stored
+/// conversation should show what was asked where it was asked.
+///
+/// [`elided_prefix_len`]: CompactionRecord::elided_prefix_len
+fn fold_summaries(history: &mut Vec<Message>, sent: usize, records: &mut [CompactionRecord]) {
+    let mut unseen = history.len().saturating_sub(sent);
+    for record in records {
+        let system = usize::from(
+            history
+                .first()
+                .is_some_and(|message| message.role == MessageRole::System),
+        );
+        let all_but_the_last = (history.len() - system).saturating_sub(1);
+        record.elided_prefix_len = (unseen + record.elided_prefix_len).min(all_but_the_last);
+        *history = record.adopt(history);
+        unseen = 0;
     }
 }
 

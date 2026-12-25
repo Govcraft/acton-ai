@@ -159,7 +159,9 @@ pub async fn execute<'a>(
     };
 
     // Load conversation history
-    let history = persistence::load_conversation_messages(&conn, &conversation_id).await?;
+    // What the session held when it was left: a summary stands in for the
+    // messages it covers, as it did then.
+    let history = persistence::load_conversation_history(&conn, &conversation_id).await?;
 
     // The CLI flag wins, followed by any prompt persisted
     // on the session, then the configured or library default.
@@ -225,7 +227,7 @@ pub async fn execute<'a>(
             let assistant_msg = Message::assistant(&response.text);
             persistence::save_message(&conn, &conversation_id, &user_msg).await?;
             for record in &response.compactions {
-                persistence::save_message(&conn, &conversation_id, &record.as_message()).await?;
+                persistence::save_compaction(&conn, &conversation_id, record).await?;
             }
             persistence::save_message(&conn, &conversation_id, &assistant_msg).await?;
             persistence::touch_session(&conn, &session_name, rt.ai.now()).await?;
