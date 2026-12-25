@@ -270,7 +270,7 @@ async fn no_call_and_exhausted_repairs_are_errors_without_partial_results() {
         let dir = fixture(&server, PROPOSALS);
         let out = invoke(&dir, JOB).await;
         assert!(!out.status.success(), "{out:?}");
-        assert!(out.stdout.is_empty());
+        assert!(crate::mock_llm::only_an_error(&out.stdout), "{out:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(error.contains(diagnosis), "{error}");
         if count == 3 {
@@ -318,14 +318,14 @@ async fn proposal_definitions_and_conflicting_modes_fail_before_dispatch() {
         std::fs::write(&file, value.to_string()).unwrap();
         let out = invoke(&dir, JOB).await;
         let error = String::from_utf8(out.stderr).unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!out.status.success() && crate::mock_llm::only_an_error(&out.stdout));
         assert!(
             error.contains("tools.json") && error.contains(reason),
             "{error}"
         );
     }
     let out = invoke(&dir, &[JOB, &["--tools", "missing.json"]].concat()).await;
-    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(!out.status.success() && crate::mock_llm::only_an_error(&out.stdout));
     assert!(String::from_utf8(out.stderr)
         .unwrap()
         .contains("missing.json"));

@@ -140,6 +140,7 @@ impl RunRecorder {
         provider: String,
         dispatch: usize,
         request: &LLMRequest,
+        sampling: Option<SamplingParams>,
     ) {
         self.actor
             .send(RoundStarted {
@@ -149,7 +150,7 @@ impl RunRecorder {
                 correlation_id: request.correlation_id.to_string(),
                 messages: request.messages.clone(),
                 tools: request.tools.clone().unwrap_or_default(),
-                sampling: request.sampling.clone(),
+                sampling,
                 tool_choice: request.tool_choice.clone(),
             })
             .await;
@@ -298,6 +299,7 @@ impl Recording {
             messages_added: added,
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
+            sampling: started.sampling.clone(),
             text: String::new(),
             tool_calls: Vec::new(),
             stop_reason: None,
@@ -449,7 +451,10 @@ pub struct RunRecord {
     pub cost: Option<CostBreakdown>,
     /// Every tool the model was offered, with the schema it was shown.
     pub tools: Vec<ToolDefinition>,
-    /// The sampling settings sent with the requests, when any were.
+    /// The sampling settings the first request was sent with, when it had
+    /// any: the provider's configured defaults with the prompt's own laid
+    /// over them. A later request can differ, for example after failing over
+    /// to another provider, so each round carries its own.
     pub sampling: Option<SamplingParams>,
     /// The conversation as the model last saw it, then its final reply.
     ///
@@ -489,7 +494,7 @@ impl RunRecord {
 }
 
 /// One request to a provider and its answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundRecord {
     /// Position in [`RunRecord::rounds`].
     pub index: usize,
@@ -518,6 +523,11 @@ pub struct RoundRecord {
     pub tools: Vec<String>,
     /// The tool choice sent with the request, when one was.
     pub tool_choice: Option<ToolChoice>,
+    /// The sampling settings sent with the request: the provider's
+    /// configured defaults with the prompt's own laid over them. Absent when
+    /// neither set anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<SamplingParams>,
     /// The text the model wrote.
     pub text: String,
     /// The tool calls the model made.

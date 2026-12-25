@@ -377,7 +377,7 @@ async fn a_first_run_with_nothing_configured_says_what_to_do_next() {
 
     let output = acton(dir.path(), &["chat", "-m", "hello"]).await;
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(4));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("no model provider is configured"),
@@ -421,6 +421,6 @@ async fn init_writes_a_config_the_cli_then_loads() {
         &["init", "--provider", "ollama", "--model", "other"],
     )
     .await;
-    assert_eq!(again.status.code(), Some(1), "an existing file is kept");
+    assert_eq!(again.status.code(), Some(4), "an existing file is kept");
     assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
 }

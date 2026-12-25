@@ -482,10 +482,7 @@ impl TurnMachine {
 
     fn begin_round(&mut self) -> Step {
         let Some(round) = acton_ai_core::next_round(self.rounds, self.config.max_rounds) else {
-            return Step::fail(ActonAIError::prompt_failed(format!(
-                "exceeded maximum tool rounds ({})",
-                self.config.max_rounds,
-            )));
+            return Step::fail(ActonAIError::tool_rounds_exceeded(self.config.max_rounds));
         };
         self.rounds = round;
         // Before a provider is chosen: every provider in the chain gets the
@@ -670,8 +667,10 @@ impl TurnMachine {
         let why = if self.config.providers.len() > 1 {
             Unserved::Unavailable("the round failed; see provider logs for details".to_string())
         } else {
-            Unserved::Rejected(ActonAIError::prompt_failed(
-                "LLM request failed; see provider logs for details",
+            // A provider's failure, named as one: a caller deciding whether
+            // to run again has to tell it from a failure of the turn itself.
+            Unserved::Rejected(ActonAIError::provider_error(
+                "the request failed; see provider logs for details",
             ))
         };
         self.unserved(walk, why)
@@ -1151,7 +1150,10 @@ mod tests {
         }
 
         let error = failure(machine.step(failed(Some("connection reset"))));
-        assert!(error.contains("LLM request failed"), "{error}");
+        assert!(
+            error.contains("LLM provider error: the request failed"),
+            "{error}"
+        );
         assert_eq!(machine.dispatches(), 3);
         assert_eq!(
             machine.usage().input_tokens,

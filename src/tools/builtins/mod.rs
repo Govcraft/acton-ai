@@ -108,19 +108,24 @@ pub use skill_list::ListSkillsTool;
 use crate::messages::ToolDefinition;
 use crate::tools::security::PathValidator;
 use crate::tools::{BoxedToolExecutor, ToolConfig, ToolError, ToolErrorKind};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Registry of built-in tools.
 ///
 /// Provides methods to access tool configurations and executors
 /// for registration with the tool system.
+///
+/// The tools are kept in name order. A model reads its tool list as part of
+/// the prompt, so the order they are offered in has to be the same on every
+/// run: otherwise a fixed seed does not reproduce a run and a provider's
+/// prompt cache never hits.
 #[derive(Debug, Default)]
 pub struct BuiltinTools {
     /// Tool configurations by name
-    configs: HashMap<String, ToolConfig>,
+    configs: BTreeMap<String, ToolConfig>,
     /// Tool executors by name
-    executors: HashMap<String, Arc<BoxedToolExecutor>>,
+    executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
 }
 
 /// The path validator a builtin checks its arguments against.
@@ -310,12 +315,12 @@ impl BuiltinTools {
         self.executors.get(name).cloned()
     }
 
-    /// Returns an iterator over all tool configurations.
+    /// Returns an iterator over all tool configurations, in name order.
     pub fn configs(&self) -> impl Iterator<Item = (&String, &ToolConfig)> {
         self.configs.iter()
     }
 
-    /// Returns an iterator over all tool executors.
+    /// Returns an iterator over all tool executors, in name order.
     pub fn executors(&self) -> impl Iterator<Item = (&String, &Arc<BoxedToolExecutor>)> {
         self.executors.iter()
     }

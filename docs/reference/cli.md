@@ -26,7 +26,14 @@ The CLI applies three limits by default.
 
 **A workspace.** The file and shell tools work in one directory: the current one, or `--workspace DIR`. `read_file`, `write_file`, `edit_file`, `list_directory`, `glob` and `grep` refuse paths outside it, and read a relative path as relative to it. Shell commands start there.
 
-**A sandbox.** Shell commands and file writes run in a child process that starts in the workspace. The child gets a short list of environment variables such as `PATH` and `HOME`, so a command the model writes never sees your provider API keys. On Linux, the kernel also refuses writes outside the workspace and the command's temp directory. Reads are allowed everywhere, because toolchains live under your home directory. macOS and Windows have no kernel enforcement, so there the approval step is the control. The sandbox doesn't block network access.
+**A sandbox.** Shell commands and file writes run in a child process that starts in the workspace. The child gets a short list of environment variables such as `PATH` and `HOME`, so a command the model writes doesn't find your provider API keys in its environment. On Linux, the kernel also refuses writing, creating, deleting and truncating files outside the workspace and the command's temp directory. macOS and Windows have no kernel enforcement, so there the approval step is the control.
+
+The sandbox has limits you should know:
+
+- Reads are allowed everywhere, because toolchains live under your home directory. A command can read any file your account can, including a config file with an API key written in it. Keep keys in environment variables, with `api_key_env`.
+- On Linux it can't stop a command changing the permissions or owner of a file your account owns. The kernel feature it uses, Landlock, doesn't cover that.
+- A kernel older than 6.2 can't refuse truncating a file, and one older than 5.13 enforces none of this.
+- It doesn't block network access.
 
 Add a `[sandbox]` section to replace this profile with [your own limits](tools.md), or switch it off.
 
@@ -49,6 +56,8 @@ An interactive `acton-ai chat` defaults to `ask`. Everything else defaults to `d
 [cli]
 approval = "auto"
 ```
+
+These limits come from the configuration the CLI loads, and a project's own `acton-ai.toml` is part of it. A repository you cloned can set `approval = "auto"` or turn the sandbox off. Read the `acton-ai.toml` of a project you didn't write before you run the CLI in it, or pass `--approval` and `--config` yourself.
 
 A tool you approve in writing never waits. That means a tool in a job's `tools` list, or any tool when `[tool_policy]` has an `allow` list, since the [tool policy](tools.md#tool-approval-policy) already limits the model to those tools.
 
@@ -155,14 +164,18 @@ by time, job and run id. To record every run, set `record = "runs"` under
 `ACTON_RECORD` sets the flag from the environment. Plain output prints the
 file's path on stderr, and `--json` output carries it in `record`.
 
-The file is written when the run fails too, with `meta.status` set to
-`failed` and the error in `meta.error`. It holds:
+A run that starts and then fails leaves a file too, with `meta.status` set to
+`failed` and the error in `meta.error`. A run that never starts leaves none:
+a bad config, an unknown job or a provider that can't be set up fails before
+there is anything to record. If the file itself can't be written, the answer
+is still printed, `--json` output carries the reason in `record_error`, and
+the command exits with an error. The file holds:
 
 | Field | What it says |
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, and the whole configuration in force. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |
@@ -174,8 +187,14 @@ each prompt with `.record(&recorder)`, and take the record with
 `recorder.finish().await`.
 
 The record keeps the messages and tool results exactly as they were sent,
-without redaction. Handle the file as you would the conversation itself.
-Credentials in the configuration are replaced with `[redacted]`.
+without redaction. Handle the file as you would the conversation itself. On
+Linux and macOS only your account can read it.
+
+Credentials in the configuration are replaced with `[redacted]`: API keys,
+MCP server environment values, telemetry headers, the user and password in a
+URL, and any argument, query parameter or `extra_body` field named like a
+credential. A secret with nothing to mark it, such as a bare value in an MCP
+server's `args`, can't be recognised. Pass those through `env`.
 
 ## Let the model propose an action
 
@@ -261,3 +280,29 @@ The CLI checks `--socket`, then `[introspection] socket_path`, then the default 
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output
 ```
+
+## When a run fails
+
+The exit code says what kind of failure it was, so a script can tell a run
+the agent failed from one that never got a fair try.
+
+| Code | `kind` | Meaning |
+|---|---|---|
+| 0 | | The run finished. |
+| 1 | `runtime` | A failure that is none of the others. |
+| 2 | | The command line was not understood. |
+| 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
+| 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
+| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. |
+| 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
+| 7 | `no_answer` | The model finished without the structured answer the job asked for. |
+
+With `--json`, a failed run prints one JSON object on stdout in place of the
+response. The same message still goes to stderr.
+
+```json
+{"schemaVersion":2,"error":{"kind":"provider","message":"LLM provider error: the request failed; see provider logs for details","exit_code":5}}
+```
+
+`hint` is added when there is a next step to suggest. A response has
+`stop_reason` and no `error`, so check for `error` first.

@@ -158,3 +158,42 @@ async fn a_missing_declared_path_does_not_abort_the_child() {
     assert!(succeeded(&response), "the child must still run: {response}");
     assert_eq!(stdout(&response), "still-here");
 }
+
+/// Opening a file for writing is one way to empty it. Asking the kernel to
+/// truncate it by name is another, and it needs no open at all, so the
+/// ruleset has to refuse that as well.
+#[tokio::test]
+async fn a_file_outside_the_ruleset_cannot_be_truncated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("keep-me");
+    fs::write(&target, "do not empty this").expect("write the file");
+
+    let sandbox = hardened_sandbox(|cfg| cfg).await;
+    let probe = run(
+        sandbox.as_ref(),
+        &format!("touch {}", dir.path().join("probe").display()),
+    )
+    .await;
+    if succeeded(&probe) {
+        eprintln!("skipping: this kernel does not enforce landlock, so nothing is confined");
+        return;
+    }
+    let perl = run(sandbox.as_ref(), "perl -e 'exit 0'").await;
+    if !succeeded(&perl) {
+        eprintln!("skipping: no perl to call truncate(2) with");
+        return;
+    }
+
+    let truncate = format!(
+        "perl -e 'truncate($ARGV[0], 0) or exit 1' {}",
+        target.display()
+    );
+    let response = run(sandbox.as_ref(), &truncate).await;
+
+    assert_eq!(
+        fs::read_to_string(&target).expect("the file is still there"),
+        "do not empty this",
+        "a sandboxed command emptied a file outside its directories: {response}"
+    );
+    assert!(!succeeded(&response), "{response}");
+}
