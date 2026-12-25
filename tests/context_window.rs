@@ -1,0 +1,357 @@
+//! The context window a runtime gives each provider, and what a turn keeps
+//! when it fills.
+//!
+//! Two things are under test, end to end through the real runtime.
+//!
+//! **Where the size comes from.** A runtime that is told nothing learns a
+//! provider's window from the built-in table or from the provider's server,
+//! and a setting of the user's wins over both. The model here is a client
+//! the test supplies, so "the server" is that client's
+//! [`LLMClient::model_limits`] and the question reaches it the way it
+//! reaches a real one: through the provider actor.
+//!
+//! **What survives a full window.** A turn that works through tools stacks
+//! every round on top of the question it was asked. When the stack outgrows
+//! the window, the old rounds go and the system prompt and the question
+//! stay. Asserted on the messages the client was actually sent.
+//!
+//! # Determinism
+//!
+//! Nothing sleeps and nothing touches the network. The client answers at
+//! once, and `collect()` returns only when every round has been served.
+
+use acton_ai::memory::{ContextWindow, ContextWindowConfig, TruncationStrategy};
+use acton_ai::prelude::*;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const SYSTEM: &str = "SYSTEM-MARKER: you are a coding agent.";
+const TASK: &str = "TASK-MARKER: fix the failing test in src/lib.rs.";
+
+/// A model that asks for one more file read on each of `rounds` requests
+/// and then answers, turn after turn. It keeps what it was sent, and says
+/// what its window is when it has been given one to say.
+#[derive(Debug)]
+struct Reader {
+    rounds: usize,
+    limits: Option<ModelLimits>,
+    asked_for_limits: AtomicUsize,
+    seen: Mutex<Vec<Vec<Message>>>,
+}
+
+impl Reader {
+    fn new(rounds: usize, limits: Option<ModelLimits>) -> Arc<Self> {
+        Arc::new(Self {
+            rounds,
+            limits,
+            asked_for_limits: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn seen(&self) -> Vec<Vec<Message>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LLMClient for Reader {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        let round = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(request.messages.to_vec());
+            seen.len() - 1
+        };
+        if round % (self.rounds + 1) == self.rounds {
+            return Ok(LLMClientResponse::new("done", StopReason::EndTurn));
+        }
+        Ok(
+            LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![ToolCall {
+                id: format!("call-{round}"),
+                name: "read".to_string(),
+                arguments: json!({ "which": round }),
+            }]),
+        )
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        self.asked_for_limits.fetch_add(1, Ordering::SeqCst);
+        self.limits
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "reader"
+    }
+}
+
+/// About 500 tokens of source: one modest file read.
+fn file_contents() -> String {
+    "fn handle(request: &Request) -> Result<Response, Error> { \
+     let body = request.body()?; Ok(Response::new(body)) }\n"
+        .repeat(18)
+}
+
+/// Runs the task to its end with a tool that returns a file each time.
+async fn read_files(ai: &ActonAI) -> CollectedResponse {
+    ai.prompt(TASK)
+        .system(SYSTEM)
+        .tool(
+            "read",
+            "Reads a file",
+            json!({
+                "type": "object",
+                "properties": {"which": {"type": "integer"}},
+                "required": ["which"],
+            }),
+            |args: Value| async move { Ok(json!({ "n": args["which"], "text": file_contents() })) },
+        )
+        .max_tool_rounds(40)
+        .collect()
+        .await
+        .expect("the turn must finish")
+}
+
+async fn runtime_with(client: Arc<Reader>, app: &str) -> ActonAI {
+    ActonAI::builder()
+        .app_name(app)
+        .provider_client("mine", ProviderConfig::custom("reader-model"), client)
+        .launch()
+        .await
+        .expect("a runtime with a supplied client must launch")
+}
+
+fn holds(messages: &[Message], marker: &str) -> bool {
+    messages
+        .iter()
+        .any(|message| message.content.to_text().contains(marker))
+}
+
+/// How many tool results a request carries with the file still in them.
+fn files_in(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Tool)
+        .filter(|message| message.content.to_text().contains("fn handle"))
+        .count()
+}
+
+// =============================================================================
+// Where the size comes from
+// =============================================================================
+
+#[tokio::test]
+async fn a_runtime_told_nothing_asks_the_provider_what_its_model_takes() {
+    let client = Reader::new(0, Some(ModelLimits::new(50_000)));
+    let ai = runtime_with(client.clone(), "window-from-server").await;
+
+    let window = ai.context_window_for("mine").expect("a window");
+    assert_eq!(window.config().max_tokens, 50_000);
+    assert_eq!(
+        ai.context_window_source("mine"),
+        Some(ContextWindowSource::Server)
+    );
+    // The default provider's window is the one conversations inherit.
+    assert_eq!(
+        ai.context_window().map(|window| window.config().max_tokens),
+        Some(50_000)
+    );
+    assert_eq!(client.asked_for_limits.load(Ordering::SeqCst), 1);
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_model_nothing_is_known_about_gets_the_small_default_and_says_so() {
+    let client = Reader::new(0, None);
+    let ai = runtime_with(client.clone(), "window-unknown").await;
+
+    assert_eq!(
+        ai.context_window_for("mine")
+            .map(|window| window.config().max_tokens),
+        Some(ContextWindowConfig::default().max_tokens),
+    );
+    assert_eq!(
+        ai.context_window_source("mine"),
+        Some(ContextWindowSource::Default)
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_window_set_in_code_wins_and_the_server_is_never_asked() {
+    let client = Reader::new(0, Some(ModelLimits::new(1_000_000)));
+    let ai = ActonAI::builder()
+        .app_name("window-set-in-code")
+        .provider_client(
+            "mine",
+            ProviderConfig::custom("reader-model"),
+            client.clone(),
+        )
+        .context_window(ContextWindow::new(ContextWindowConfig {
+            max_tokens: 12_345,
+            truncation_strategy: TruncationStrategy::KeepSystemAndRecent,
+            reserved_for_response: 0,
+            tokens_per_char: 0.25,
+        }))
+        .launch()
+        .await
+        .expect("launch");
+
+    assert_eq!(
+        ai.context_window_for("mine")
+            .map(|window| window.config().max_tokens),
+        Some(12_345),
+    );
+    assert_eq!(
+        ai.context_window_source("mine"),
+        Some(ContextWindowSource::Builder)
+    );
+    assert_eq!(client.asked_for_limits.load(Ordering::SeqCst), 0);
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_window_set_in_the_config_file_wins_over_what_is_known_of_the_model() {
+    // A hosted model the table knows to take 128,000, at its vendor's own
+    // endpoint. Nothing is sent there: launch only reads the table.
+    let known = "[providers.openai]\ntype = \"openai\"\nmodel = \"gpt-4o\"\napi_key = \"k\"\n";
+
+    let launch = |toml: String, app: &'static str| async move {
+        ActonAI::builder()
+            .app_name(app)
+            .apply_config(acton_ai::config::from_str(&toml).expect("the config must parse"))
+            .expect("the config must apply")
+            .launch()
+            .await
+            .expect("launch")
+    };
+    let sized = |ai: &ActonAI| {
+        (
+            ai.context_window_for("openai")
+                .map(|window| window.config().max_tokens),
+            ai.context_window_source("openai"),
+        )
+    };
+
+    let ai = launch(known.to_string(), "window-catalog").await;
+    assert_eq!(
+        sized(&ai),
+        (Some(128_000), Some(ContextWindowSource::Catalog))
+    );
+    ai.shutdown().await.expect("clean shutdown");
+
+    let ai = launch(
+        format!("{known}\n[context]\nmax_tokens = 20000\n"),
+        "window-context-setting",
+    )
+    .await;
+    assert_eq!(
+        sized(&ai),
+        (Some(20_000), Some(ContextWindowSource::ContextSetting))
+    );
+    ai.shutdown().await.expect("clean shutdown");
+
+    let ai = launch(
+        format!("{known}context_window_tokens = 64000\n\n[context]\nmax_tokens = 20000\n"),
+        "window-provider-setting",
+    )
+    .await;
+    assert_eq!(
+        sized(&ai),
+        (Some(64_000), Some(ContextWindowSource::ProviderSetting))
+    );
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn each_provider_is_bounded_by_its_own_models_window() {
+    let large = Reader::new(0, Some(ModelLimits::new(200_000)));
+    let small = Reader::new(0, Some(ModelLimits::new(16_000)));
+    let ai = ActonAI::builder()
+        .app_name("window-per-provider")
+        .provider_client("large", ProviderConfig::custom("large-model"), large)
+        .provider_client("small", ProviderConfig::custom("small-model"), small)
+        .default_provider("large")
+        .launch()
+        .await
+        .expect("launch");
+
+    let tokens = |name: &str| {
+        ai.context_window_for(name)
+            .map(|window| window.config().max_tokens)
+    };
+    assert_eq!(tokens("large"), Some(200_000));
+    assert_eq!(tokens("small"), Some(16_000));
+    assert_eq!(tokens("neither"), None);
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+// =============================================================================
+// What survives a full window
+// =============================================================================
+
+#[tokio::test]
+async fn a_tool_loop_that_fills_a_small_window_keeps_its_system_prompt_and_its_task() {
+    // Thirty file reads of about 500 tokens each against the default for an
+    // unknown model: a window of 8192 with 4096 held back for the answer.
+    // The reads outgrow it by the eighth round.
+    let client = Reader::new(30, None);
+    let ai = runtime_with(client.clone(), "window-fills").await;
+
+    read_files(&ai).await;
+
+    let requests = client.seen();
+    assert_eq!(requests.len(), 31);
+    for (round, messages) in requests.iter().enumerate() {
+        assert_eq!(
+            messages[0].role,
+            MessageRole::System,
+            "round {round} lost its system prompt",
+        );
+        assert!(
+            holds(messages, SYSTEM),
+            "round {round} lost its system prompt"
+        );
+        assert!(holds(messages, TASK), "round {round} lost its task");
+        // The results the model asked for last are the ones it needs most.
+        if round > 0 {
+            let last = messages.last().expect("a message");
+            assert_eq!(last.role, MessageRole::Tool, "round {round}");
+            assert!(
+                last.content.to_text().contains("fn handle"),
+                "round {round}"
+            );
+        }
+    }
+    // It did fill: the last request no longer carries every file.
+    let last = requests.last().expect("a request");
+    assert!(files_in(last) < 30, "{} files", files_in(last));
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn the_same_loop_loses_nothing_once_the_models_real_window_is_known() {
+    let client = Reader::new(30, Some(ModelLimits::new(200_000)));
+    let ai = runtime_with(client.clone(), "window-real").await;
+
+    read_files(&ai).await;
+
+    let requests = client.seen();
+    let last = requests.last().expect("a request");
+    assert_eq!(
+        files_in(last),
+        30,
+        "every file read is still in front of the model"
+    );
+    assert!(holds(last, SYSTEM) && holds(last, TASK));
+
+    ai.shutdown().await.expect("clean shutdown");
+}

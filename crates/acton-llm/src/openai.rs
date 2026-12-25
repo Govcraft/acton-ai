@@ -7,6 +7,7 @@ use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream,
 use crate::config::ProviderConfig;
 use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
+use crate::limits::{self, ModelLimits};
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -387,6 +388,10 @@ fn parse_tool_arguments(tool_name: &str, raw: &str) -> Result<serde_json::Value,
     })
 }
 
+/// No server answered a probe: the connection failed or timed out.
+#[derive(Debug)]
+struct Unreachable;
+
 impl OpenAIClient {
     /// Creates a new OpenAI-compatible client.
     ///
@@ -459,6 +464,133 @@ impl OpenAIClient {
     /// Returns an error if the HTTP client cannot be created.
     pub fn for_openai(config: &ProviderConfig) -> Result<Self, LLMError> {
         Self::with_extensions("https://api.openai.com/v1".to_string(), config, false)
+    }
+
+    /// Fetches a JSON document the server offers about itself.
+    ///
+    /// `None` for anything but a successful JSON reply: an endpoint that is
+    /// missing is how one kind of server is told from another.
+    async fn fetch_json(
+        &self,
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Option<serde_json::Value> {
+        self.reach(request, timeout).await.ok().flatten()
+    }
+
+    /// Sends a probe. `Err` when no server answered at all, `Ok(None)` when
+    /// one answered with anything but JSON under a success status.
+    async fn reach(
+        &self,
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>, Unreachable> {
+        let request = match &self.api_key {
+            Some(api_key) => request.header("Authorization", format!("Bearer {api_key}")),
+            None => request,
+        };
+        let response = request
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| Unreachable)?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        Ok(response.json().await.ok())
+    }
+
+    /// Asks the server what the configured model can take.
+    ///
+    /// The model list comes first, since gateways and vLLM state the size
+    /// there. A server that does not is asked in its own dialect: llama.cpp
+    /// at `/props`, Ollama at `/api/ps` and LM Studio at `/api/v1/models`,
+    /// all beside the `/v1` this client sends requests to. Each of those
+    /// answers with the window the model is loaded with.
+    async fn fetch_model_limits(&self) -> Option<ModelLimits> {
+        // OpenAI's own model list states no sizes and it runs none of the
+        // local servers, so there is nothing there to ask.
+        if limits::host_of(&self.base_url).as_deref() == Some(limits::OPENAI_API_HOST) {
+            return None;
+        }
+        let probe = limits::PROBE_TIMEOUT;
+        // A server that is not there is not asked three more times.
+        let list = self
+            .reach(self.client.get(format!("{}/models", self.base_url)), probe)
+            .await
+            .ok()?;
+        if let Some(found) = list
+            .as_ref()
+            .and_then(|body| limits::limits_from_model_list(body, &self.model))
+        {
+            return Some(found);
+        }
+
+        let root = limits::server_root(&self.base_url);
+        let (props, running, lm_studio) = futures::join!(
+            self.fetch_json(
+                // Named for a router serving several models; one serving a
+                // single model ignores it.
+                self.client
+                    .get(format!("{root}/props"))
+                    .query(&[("model", &self.model)]),
+                probe,
+            ),
+            self.fetch_json(self.client.get(format!("{root}/api/ps")), probe),
+            self.fetch_json(self.client.get(format!("{root}/api/v1/models")), probe),
+        );
+
+        if let Some(found) = props.as_ref().and_then(limits::limits_from_llamacpp_props) {
+            return Some(found);
+        }
+        if let Some(found) = lm_studio
+            .as_ref()
+            .and_then(|body| limits::limits_from_lmstudio_models(body, &self.model))
+        {
+            return Some(found);
+        }
+        // Only Ollama answers `/api/ps` with a list of running models.
+        let running = running.filter(|body| body["models"].is_array())?;
+        match limits::limits_from_ollama_ps(&running, &self.model) {
+            Some(found) => Some(found),
+            None => self.ollama_limits_once_loaded(root).await,
+        }
+    }
+
+    /// Learns the window of an Ollama model that is not running yet.
+    ///
+    /// A `num_ctx` in the Modelfile settles it. Otherwise the window is the
+    /// server's default, which depends on its settings and on how much
+    /// memory it found, and is only reported for a running model. So the
+    /// model is loaded, which the first request would do anyway, and the
+    /// server is asked again.
+    async fn ollama_limits_once_loaded(&self, root: &str) -> Option<ModelLimits> {
+        let named = serde_json::json!({ "model": self.model });
+        let shown = self
+            .fetch_json(
+                self.client.post(format!("{root}/api/show")).json(&named),
+                limits::PROBE_TIMEOUT,
+            )
+            .await?;
+        if let Some(pinned) = limits::limits_from_ollama_show(&shown) {
+            return Some(pinned);
+        }
+
+        // A generate request with no prompt loads the model and returns.
+        self.fetch_json(
+            self.client
+                .post(format!("{root}/api/generate"))
+                .json(&named),
+            limits::MODEL_LOAD_TIMEOUT,
+        )
+        .await?;
+        let running = self
+            .fetch_json(
+                self.client.get(format!("{root}/api/ps")),
+                limits::PROBE_TIMEOUT,
+            )
+            .await?;
+        limits::limits_from_ollama_ps(&running, &self.model)
     }
 
     /// Returns the chat completions endpoint URL.
@@ -1050,6 +1182,10 @@ impl LLMClient for OpenAIClient {
         );
 
         Ok(Box::pin(event_stream))
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        self.fetch_model_limits().await
     }
 
     fn provider_name(&self) -> &'static str {

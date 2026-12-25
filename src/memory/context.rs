@@ -390,6 +390,11 @@ pub(crate) fn exchanges(messages: &[Message]) -> Vec<&[Message]> {
 pub struct ContextWindow {
     config: ContextWindowConfig,
     estimator: Arc<dyn TokenEstimator>,
+    /// The most the prompt alone may take, for a model that caps it below
+    /// the window less the response.
+    prompt_cap: Option<usize>,
+    /// What every request spends outside its messages.
+    overhead: usize,
 }
 
 impl ContextWindow {
@@ -399,7 +404,40 @@ impl ContextWindow {
     pub fn new(config: ContextWindowConfig) -> Self {
         let estimator: Arc<dyn TokenEstimator> =
             Arc::new(CharRatioEstimator::new(config.tokens_per_char));
-        Self { config, estimator }
+        Self {
+            config,
+            estimator,
+            prompt_cap: None,
+            overhead: 0,
+        }
+    }
+
+    /// Caps the prompt alone at `tokens`.
+    ///
+    /// Some models accept less input than their window less the response:
+    /// a 400,000-token window may take a prompt of 272,000 at most. The
+    /// messages are then fitted to whichever bound is smaller.
+    #[must_use]
+    pub const fn with_prompt_cap(mut self, tokens: usize) -> Self {
+        self.prompt_cap = Some(tokens);
+        self
+    }
+
+    /// Sets aside `tokens` for what a request carries besides its messages.
+    ///
+    /// Tool definitions are sent with every request and count against the
+    /// window like anything else, but are not part of the history this
+    /// window fits. Replaces any earlier figure.
+    #[must_use]
+    pub const fn with_overhead(mut self, tokens: usize) -> Self {
+        self.overhead = tokens;
+        self
+    }
+
+    /// The cap on the prompt alone, when the model has one.
+    #[must_use]
+    pub const fn prompt_cap(&self) -> Option<usize> {
+        self.prompt_cap
     }
 
     /// Replaces the token estimator. Use to swap in
@@ -441,12 +479,19 @@ impl ContextWindow {
         messages.iter().map(|m| self.estimate_tokens(m)).sum()
     }
 
-    /// Returns the available tokens for context (after reserving for response).
+    /// Returns the tokens available to the messages of one request: the
+    /// window less what is reserved for the response, no more than the
+    /// model's cap on a prompt, less what the request carries besides its
+    /// messages.
     #[must_use]
     pub fn available_tokens(&self) -> usize {
-        self.config
+        let after_response = self
+            .config
             .max_tokens
-            .saturating_sub(self.config.reserved_for_response)
+            .saturating_sub(self.config.reserved_for_response);
+        self.prompt_cap
+            .map_or(after_response, |cap| after_response.min(cap))
+            .saturating_sub(self.overhead)
     }
 
     /// Fits messages within the context window.
@@ -758,6 +803,47 @@ impl ContextWindow {
 impl Default for ContextWindow {
     fn default() -> Self {
         Self::new(ContextWindowConfig::default())
+    }
+}
+
+// =============================================================================
+// Context Window Source
+// =============================================================================
+
+/// Where the size of a runtime's context window came from.
+///
+/// A window that is too small quietly costs the model its history, and one
+/// that is too large gets requests refused, so the size is worth being able
+/// to trace. Listed from the most to the least trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContextWindowSource {
+    /// A window handed to
+    /// [`ActonAIBuilder::context_window`](crate::facade::ActonAIBuilder::context_window).
+    Builder,
+    /// `context_window_tokens` on the provider.
+    ProviderSetting,
+    /// `max_tokens` under `[context]`.
+    ContextSetting,
+    /// The built-in table of hosted models, for a vendor's own endpoint.
+    Catalog,
+    /// What the provider's server answered when the runtime started.
+    Server,
+    /// Nothing was known about the model, so the window is the conservative
+    /// default. Almost certainly smaller than the model's real one.
+    Default,
+}
+
+impl std::fmt::Display for ContextWindowSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Builder => "set in code",
+            Self::ProviderSetting => "provider setting",
+            Self::ContextSetting => "[context] setting",
+            Self::Catalog => "known model",
+            Self::Server => "reported by the server",
+            Self::Default => "default for an unknown model",
+        })
     }
 }
 
@@ -1479,6 +1565,40 @@ mod tests {
         let cw = ContextWindow::default()
             .with_estimator(Arc::new(TiktokenEstimator::for_model("gpt-4o")));
         assert_eq!(cw.estimator_name(), "o200k_base");
+    }
+
+    #[test]
+    fn a_prompt_cap_and_an_overhead_both_narrow_what_messages_may_take() {
+        let window = ContextWindow::new(ContextWindowConfig {
+            max_tokens: 400_000,
+            truncation_strategy: TruncationStrategy::KeepSystemAndRecent,
+            reserved_for_response: 4_096,
+            tokens_per_char: 0.25,
+        });
+        assert_eq!(window.available_tokens(), 395_904);
+
+        // The model takes no more than 272,000 of prompt.
+        let capped = window.with_prompt_cap(272_000);
+        assert_eq!(capped.prompt_cap(), Some(272_000));
+        assert_eq!(capped.available_tokens(), 272_000);
+
+        // Tool definitions come out of the same budget, and setting the
+        // figure again replaces it.
+        let with_tools = capped.with_overhead(9_000).with_overhead(5_000);
+        assert_eq!(with_tools.available_tokens(), 267_000);
+
+        // A cap larger than the window less the response changes nothing.
+        let roomy = ContextWindow::default().with_prompt_cap(1_000_000);
+        assert_eq!(
+            roomy.available_tokens(),
+            ContextWindow::default().available_tokens()
+        );
+        assert_eq!(
+            ContextWindow::default()
+                .with_overhead(usize::MAX)
+                .available_tokens(),
+            0
+        );
     }
 
     #[test]

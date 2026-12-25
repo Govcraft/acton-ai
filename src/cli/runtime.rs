@@ -309,6 +309,10 @@ impl CliRuntime {
             max_tool_rounds = ai.default_max_tool_rounds(),
             skills_loaded = ai.skills().map(|r| r.len()).unwrap_or(0),
             context_max_tokens = ai.context_window().map(|c| c.config().max_tokens).unwrap_or(0),
+            context_source = %ai
+                .context_window_source(ai.default_provider_name())
+                .map(|source| source.to_string())
+                .unwrap_or_else(|| "disabled".to_string()),
             context_estimator = ai.context_window().map(|c| c.estimator_name()).unwrap_or("disabled"),
             db_path = %db_path,
             "runtime launched",

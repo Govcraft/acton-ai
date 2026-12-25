@@ -6,6 +6,7 @@ mod config;
 mod content;
 mod error;
 mod extra_body;
+pub mod limits;
 mod messages;
 pub mod sanitize;
 
@@ -20,6 +21,7 @@ pub use content::{
 };
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
+pub use limits::{catalog_limits, ModelLimits};
 pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
 pub use sanitize::sanitize_history;
 

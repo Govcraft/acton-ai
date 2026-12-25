@@ -358,7 +358,9 @@ acton-ai run-job review --image before.png --image after.png --record runs/ < no
 
 ## Context window size
 
-Models have very different native context limits: qwen2.5:7b is ~32k, gpt-4o is 128k, claude-sonnet-4 is 200k. Each provider section accepts a `context_window_tokens` field that sets the per-turn history budget applied by `Conversation`:
+Models have very different context limits, from a few thousand tokens on a small local model to a million on current hosted ones. You do not have to set one: the runtime knows the size of models served by their own vendor, and asks the server for any other, including Ollama, llama.cpp, LM Studio, vLLM and OpenRouter. A model nothing is known about gets 8192 tokens and a warning in the log.
+
+Each provider section also accepts a `context_window_tokens` field. Set it to use less than the model can hold, or when your server does not report a size:
 
 ```toml
 [providers.ollama]
@@ -372,7 +374,7 @@ model = "claude-sonnet-4-20250514"
 context_window_tokens = 200000
 ```
 
-When set, this value wins over the global `[context] max_tokens` fallback. Leave it off to let the global setting apply. See [Conversation management → Context window management](/docs/conversation-management#context-window-management) for full details on truncation strategy, token estimation, and opt-out.
+When set, this value wins over the global `[context] max_tokens` and over anything the runtime finds. Leave it off to use the model's real window. See [Conversation management → Context window management](/docs/conversation-management#context-window-management) for full details on truncation strategy, token estimation, and opt-out.
 
 ## Rate limiting configuration
 

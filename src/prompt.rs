@@ -1590,14 +1590,6 @@ impl PromptBuilder {
             .unwrap_or_else(|| runtime.default_provider_name().to_string());
         let accountant = runtime.budget_accountant().cloned();
         let policy = runtime.tool_policy().cloned();
-        // Summaries go to the provider the turn itself uses, under the same
-        // budget.
-        let compaction = CompactionGate::resolve(
-            &runtime,
-            provider_handle.clone(),
-            billed_provider.clone(),
-            accountant.clone(),
-        );
 
         // Images attached before the history was set would otherwise be
         // lost with the placeholder content the history replaces. They
@@ -1661,6 +1653,22 @@ impl PromptBuilder {
         if let Some(ref spec) = structured {
             tool_definitions.extend(spec.definitions());
         }
+
+        // The window of the provider this turn is sent to, less what the
+        // tool definitions take: they ride on every request and count
+        // against the model's window like the messages do.
+        let window = runtime
+            .context_window_for(&billed_provider)
+            .map(|window| with_tool_overhead(window, &tool_definitions));
+        // Summaries go to the provider the turn itself uses, under the same
+        // budget, and are sized by the same window.
+        let compaction = CompactionGate::resolve(
+            &runtime,
+            window.clone(),
+            provider_handle.clone(),
+            billed_provider.clone(),
+            accountant.clone(),
+        );
 
         // Checkpoint state, resolved once. `checkpoint_inputs` is what decides
         // whether a stored record describes *this* turn; the fingerprint
@@ -1788,7 +1796,16 @@ impl PromptBuilder {
                 } else {
                     names_where(&tools, |tool| tool.parallel)
                 },
-                window: runtime.context_window().cloned(),
+                window,
+                failover_windows: candidates
+                    .iter()
+                    .skip(1)
+                    .map(|(name, _)| {
+                        runtime
+                            .context_window_for(name)
+                            .map(|window| with_tool_overhead(window, &tool_definitions))
+                    })
+                    .collect(),
                 compacts: compaction.is_some(),
                 checkpointed: checkpoint.is_enabled(),
             },
@@ -2022,6 +2039,25 @@ fn content_bytes(content: &Content) -> u64 {
     u64::try_from(content.text_len().saturating_add(images)).unwrap_or(u64::MAX)
 }
 
+/// A provider's window with room set aside for the turn's tool definitions.
+///
+/// The definitions are estimated as the JSON they are sent as, which is
+/// close to how the providers count them.
+fn with_tool_overhead(
+    window: &crate::memory::ContextWindow,
+    tools: &[ToolDefinition],
+) -> crate::memory::ContextWindow {
+    let overhead = tools
+        .iter()
+        .map(|tool| {
+            window.estimate_string_tokens(&tool.name)
+                + window.estimate_string_tokens(&tool.description)
+                + window.estimate_string_tokens(&tool.input_schema.to_string())
+        })
+        .sum();
+    window.clone().with_overhead(overhead)
+}
+
 /// The auto-compaction step of the prompt loop.
 ///
 /// Resolved once per turn and only when the runtime has both a context window
@@ -2061,6 +2097,7 @@ impl CompactionGate {
     /// Builds the gate, or `None` when this runtime does not compact.
     fn resolve(
         runtime: &ActonAI,
+        window: Option<crate::memory::ContextWindow>,
         provider: ActorHandle,
         provider_name: String,
         accountant: Option<ActorHandle>,
@@ -2069,7 +2106,7 @@ impl CompactionGate {
         // No window means no budget to measure against, so a policy alone is
         // inert rather than an error: `without_context_window` is an explicit
         // choice to ship the whole history.
-        let window = runtime.context_window()?.clone();
+        let window = window?;
         Some(Self {
             window,
             config,

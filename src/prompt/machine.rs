@@ -60,8 +60,12 @@ pub(super) struct TurnConfig {
     pub(super) idempotent_tools: HashSet<String>,
     /// The tools whose calls may overlap with each other.
     pub(super) parallel_tools: HashSet<String>,
-    /// The bound every request has to fit.
+    /// The bound every request has to fit: the window of the provider the
+    /// caller chose.
     pub(super) window: Option<ContextWindow>,
+    /// The windows of the failover chain, in the order of `providers` after
+    /// the first. `None` for a provider with no window of its own.
+    pub(super) failover_windows: Vec<Option<ContextWindow>>,
     /// Whether to offer the history for compaction before each round.
     pub(super) compacts: bool,
     /// Whether to store progress as the turn advances.
@@ -537,6 +541,26 @@ impl TurnMachine {
         self.messages = fitted;
     }
 
+    /// The history as the provider at `candidate` can take it.
+    ///
+    /// A failover target with a smaller window than the caller's provider
+    /// gets a fitted copy. The turn's own history is left as it is: failing
+    /// over must not decide what the turn remembers.
+    fn messages_for(&self, candidate: usize) -> Vec<Message> {
+        let window = candidate
+            .checked_sub(1)
+            .and_then(|index| self.config.failover_windows.get(index))
+            .and_then(Option::as_ref);
+        match window {
+            Some(window)
+                if window.estimate_total_tokens(&self.messages) > window.available_tokens() =>
+            {
+                window.fit_messages(&self.messages)
+            }
+            _ => self.messages.clone(),
+        }
+    }
+
     fn admit(&mut self, walk: Walk) -> Step {
         let candidate = walk.candidate;
         self.phase = Phase::Admitting(walk);
@@ -550,7 +574,7 @@ impl TurnMachine {
         let command = Command::Dispatch {
             candidate: walk.candidate,
             dispatch: self.dispatches,
-            messages: self.messages.clone(),
+            messages: self.messages_for(walk.candidate),
             // Constrained only while extracting: a plain prompt sends no
             // `tool_choice` at all.
             tool_choice: self
@@ -960,6 +984,7 @@ mod tests {
             idempotent_tools: HashSet::new(),
             parallel_tools: HashSet::new(),
             window: None,
+            failover_windows: Vec::new(),
             compacts: false,
             checkpointed: false,
         }
