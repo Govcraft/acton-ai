@@ -273,6 +273,8 @@ And blocks paths containing:
 - `.git` (repository internals)
 - `.env` (environment/secrets files)
 
+A pattern is looked for in the part of a path inside an allowed directory, both as the path was written and as it resolves. A symlink named `notes.txt` that points at `.env` is blocked like `.env` itself. The allowed directory's own location is not checked, so a project under `/srv/site.github.io` works.
+
 ### Using PathValidator
 
 ```rust

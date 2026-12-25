@@ -251,6 +251,25 @@ mod tests {
             .join("target")
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_does_not_read_a_denied_file_through_a_link_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "token = from-git").unwrap();
+        std::fs::write(root.join(".env"), "KEY=from-env").unwrap();
+        std::os::unix::fs::symlink(root.join(".git/config"), root.join("settings.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+        let tool = ReadFileTool::new().with_root(root);
+
+        for name in ["settings.txt", "notes.txt"] {
+            let refused = tool.execute(json!({ "path": name })).await;
+            let error = refused.expect_err(name).to_string();
+            assert!(error.contains("denied pattern"), "{name}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn read_file_basic() {
         let mut file = NamedTempFile::new().unwrap();

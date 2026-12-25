@@ -738,10 +738,13 @@ impl LLMClient for OpenAIClient {
         let request_body = self.chat_request(request, false)?;
         let request = self.build_request(&request_body)?;
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| LLMError::network(format!("request failed: {}", e)))?;
+        let response = request.send().await.map_err(|e| {
+            if e.is_connect() {
+                LLMError::connection_failed(format!("request failed: {e}"))
+            } else {
+                LLMError::network(format!("request failed: {e}"))
+            }
+        })?;
 
         if !response.status().is_success() {
             return Err(self.parse_error_response(response).await);
@@ -810,10 +813,13 @@ impl LLMClient for OpenAIClient {
         let request_body = self.chat_request(request, true)?;
         let request = self.build_request(&request_body)?;
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| LLMError::network(format!("request failed: {}", e)))?;
+        let response = request.send().await.map_err(|e| {
+            if e.is_connect() {
+                LLMError::connection_failed(format!("request failed: {e}"))
+            } else {
+                LLMError::network(format!("request failed: {e}"))
+            }
+        })?;
 
         if !response.status().is_success() {
             return Err(self.parse_error_response(response).await);

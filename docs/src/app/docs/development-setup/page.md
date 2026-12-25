@@ -16,7 +16,7 @@ Install Rust via [rustup](https://rustup.rs):
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Use a current stable Rust toolchain. The main crate targets edition 2021 and declares Rust 1.89 as its minimum. Verify your installation and install cargo-nextest.
+Use a current stable Rust toolchain. The main crate targets edition 2021 and declares Rust 1.91 as its minimum. Verify your installation and install cargo-nextest.
 
 ```bash
 rustc --version

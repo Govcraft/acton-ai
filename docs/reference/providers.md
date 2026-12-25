@@ -186,6 +186,30 @@ if let Some(budget) = &usage.budget {
 
 See the [budget example](../../examples/budget.rs) for per-provider limits and usage reports.
 
+### Keeping a budget across restarts
+
+A budget is counted in memory, so a restarted process starts from zero. Name a ledger file and spending is written to it and counted by the next process.
+
+```toml
+[budget]
+total_usd = 5.00
+ledger = "spend.db"
+```
+
+```rust
+ActonAI::builder().budget(Budget::usd(5.00).ledger("spend.db"))
+```
+
+- The cap covers everything in the file and never resets. To start a new period, name a new file.
+- One process uses a file at a time. A second runtime that names a file in use fails to launch.
+- Before each request, an estimate of the most it can cost is set aside: one token for every three bytes of the request, plus the provider's whole `max_tokens` of output. A request whose estimate does not fit under the cap is refused with an error for which `is_budget_exceeded()` is true. Set `max_tokens` to what you expect to need, because a large limit makes every estimate large.
+- Requests are refused, not queued. With several in flight, one that does not fit is refused even if it would fit once the others finish.
+- The estimate is not a guarantee. Unusual text can run to more tokens, and `extra_body` settings that raise the output limit or ask for several answers are not seen. A request that costs more than was set aside is charged what it cost.
+- A request that was sent and then cancelled, cut off, or answered without usage is charged the whole amount set aside, because what the provider billed is not known. A request the provider refused costs nothing. A request in flight when the process dies is charged in full when the file is next opened.
+- If the file cannot be opened the launch fails. If a write to it fails later, no further requests are sent.
+
+The [crash recovery example](../../examples/crash_recovery.rs) kills a process mid-task and checks the budget afterwards.
+
 ## Failover and circuit breaking
 
 Use `failover` to try other providers in the same round when the selected provider cannot serve a request. The runtime charges usage to the provider that serves the request. Configure `fallback_model` if you want a different model when rate limited. Only include providers allowed to receive the prompt.
