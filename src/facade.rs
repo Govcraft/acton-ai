@@ -1166,20 +1166,21 @@ impl ActonAI {
     ///
     /// A policy that was asked for, with [`ActonAIBuilder::compaction`] or
     /// `auto_compact = true`, applies to every provider. With nothing said,
-    /// compaction is on for a provider whose window size is known and off
-    /// for one left on the small default for an unknown model: measured
-    /// against a window that small it would summarize on nearly every round,
-    /// and each summary is a paid request.
+    /// compaction is on for a provider whose window size is known and is at
+    /// least [`AUTO_COMPACT_MIN_WINDOW`](crate::memory::AUTO_COMPACT_MIN_WINDOW)
+    /// tokens. It is off for a smaller window, and for one left on the small
+    /// default for an unknown model: measured against a window that small it
+    /// would summarize every few rounds, and each summary is a paid request.
     #[must_use]
     pub fn compaction_for(&self, provider: &str) -> Option<&crate::memory::CompactionConfig> {
         match &self.inner.compaction {
             CompactionPolicy::Off => None,
             CompactionPolicy::On(config) => Some(config),
-            CompactionPolicy::WhereWindowKnown(config) => {
-                let known = self
-                    .context_window_source(provider)
-                    .is_some_and(|source| source != ContextWindowSource::Default);
-                known.then_some(config)
+            CompactionPolicy::WhereWindowAllows(config) => {
+                let (window, source) = self.inner.context_windows.get(provider)?;
+                let allows = *source != ContextWindowSource::Default
+                    && window.config().max_tokens >= crate::memory::AUTO_COMPACT_MIN_WINDOW;
+                allows.then_some(config)
             }
         }
     }
@@ -2849,8 +2850,8 @@ impl ActonAIBuilder {
     /// messages were, instead of failing at the provider.
     ///
     /// With no call here and no `auto_compact` in TOML, compaction is on for
-    /// each provider whose window size is known and off for the rest; see
-    /// [`ActonAI::compaction_for`]. This call turns it on for every provider
+    /// each provider whose window size is known and large enough, and off
+    /// for the rest; see [`ActonAI::compaction_for`]. This call turns it on for every provider
     /// with the policy given. Requires a context window — with
     /// [`without_context_window`](Self::without_context_window) there is no
     /// budget to compact against, and the policy is inert.
@@ -5198,8 +5199,8 @@ fn resolve_context_window(
 /// 1. [`ActonAIBuilder::compaction`] (explicit API call) → on.
 /// 2. [`ActonAIBuilder::without_compaction`] (explicit opt-out) → off.
 /// 3. `auto_compact` under `[context]` in TOML → on or off as written.
-/// 4. Nothing said → on where the window's size is known, with whatever
-///    threshold and turn count the TOML sets.
+/// 4. Nothing said → on where the window's size is known and large enough,
+///    with whatever threshold and turn count the TOML sets.
 ///
 /// # Errors
 ///
@@ -5228,7 +5229,7 @@ fn resolve_compaction(
     let policy = if asked == Some(true) {
         CompactionPolicy::On(config)
     } else {
-        CompactionPolicy::WhereWindowKnown(config)
+        CompactionPolicy::WhereWindowAllows(config)
     };
     tracing::info!(
         threshold = %config.threshold,
@@ -5246,10 +5247,11 @@ pub(crate) enum CompactionPolicy {
     Off,
     /// Asked for: applies wherever there is a window.
     On(crate::memory::CompactionConfig),
-    /// Nothing was said: applies where the window's size is known. Against
-    /// the small default for an unknown model it would summarize on nearly
-    /// every round, and each summary is a paid request.
-    WhereWindowKnown(crate::memory::CompactionConfig),
+    /// Nothing was said: applies where the window's size is known and large
+    /// enough for a summary to pay for itself. Against a small window, the
+    /// default for an unknown model included, it would summarize every few
+    /// rounds, and each summary is a paid request.
+    WhereWindowAllows(crate::memory::CompactionConfig),
 }
 
 #[cfg(test)]
@@ -6563,11 +6565,11 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_said_compaction_is_on_where_the_window_is_known() {
+    fn with_nothing_said_compaction_is_on_where_the_window_allows() {
         let default = crate::memory::CompactionConfig::default();
         assert_eq!(
             resolve_compaction(None, false, None).unwrap(),
-            CompactionPolicy::WhereWindowKnown(default),
+            CompactionPolicy::WhereWindowAllows(default),
         );
 
         // The threshold and turn count apply without `auto_compact`.
@@ -6576,7 +6578,7 @@ mod tests {
             keep_recent_turns: Some(2),
             ..Default::default()
         };
-        let CompactionPolicy::WhereWindowKnown(resolved) =
+        let CompactionPolicy::WhereWindowAllows(resolved) =
             resolve_compaction(None, false, Some(&context)).unwrap()
         else {
             panic!("nothing said should leave the default policy");
@@ -6670,12 +6672,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_is_on_by_default_only_where_the_window_is_known() {
+    async fn compaction_is_on_by_default_only_where_the_window_allows() {
         let launch = |builder: ActonAIBuilder| async {
             let config = crate::config::from_str(
                 "default_provider = \"known\"\n\
                  [providers.known]\ntype = \"ollama\"\nmodel = \"test\"\n\
                  context_window_tokens = 64000\n\
+                 [providers.floor]\ntype = \"ollama\"\nmodel = \"test\"\n\
+                 context_window_tokens = 32000\n\
+                 [providers.small]\ntype = \"ollama\"\nmodel = \"test\"\n\
+                 context_window_tokens = 16384\n\
                  [providers.guessed]\ntype = \"ollama\"\nmodel = \"test\"\n",
             )
             .expect("the config parses");
@@ -6690,11 +6696,16 @@ mod tests {
         let runtime = launch(ActonAI::builder()).await;
         let default = crate::memory::CompactionConfig::default();
         assert_eq!(runtime.compaction_for("known"), Some(&default));
+        assert_eq!(runtime.compaction_for("floor"), Some(&default));
+        // Known, but a summary would come due every few rounds.
+        assert_eq!(runtime.compaction_for("small"), None);
         assert_eq!(runtime.compaction_for("guessed"), None);
+        assert_eq!(runtime.compaction_for("no-such-provider"), None);
         assert_eq!(runtime.compaction(), Some(&default));
 
-        // Asked for, it applies to both. Refused, to neither.
+        // Asked for, it applies to all of them. Refused, to none.
         let on = launch(ActonAI::builder().compaction(default)).await;
+        assert_eq!(on.compaction_for("small"), Some(&default));
         assert_eq!(on.compaction_for("guessed"), Some(&default));
         let off = launch(ActonAI::builder().without_compaction()).await;
         assert_eq!(off.compaction_for("known"), None);

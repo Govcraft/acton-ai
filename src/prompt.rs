@@ -2212,12 +2212,14 @@ impl CompactionGate {
         collector: &ActorHandle,
         turn_id: &TurnId,
         messages: &[Message],
+        request: Option<&Message>,
     ) -> CompactionPass {
         let mut pass = CompactionPass::default();
         if self.stalled {
             return pass;
         }
-        let Some(plan) = crate::memory::plan_compaction(&self.window, &self.config, messages)
+        let Some(plan) =
+            crate::memory::plan_turn_compaction(&self.window, &self.config, messages, request)
         else {
             return pass;
         };
@@ -2324,7 +2326,7 @@ impl CompactionGate {
         );
 
         let record = crate::memory::CompactionRecord {
-            summary,
+            summary: plan.briefing(&summary),
             outcome,
             elided_prefix_len: plan.elided_prefix_len(),
         };

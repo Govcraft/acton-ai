@@ -275,8 +275,12 @@ pub(super) enum Notice {
 /// Work whose outcome the machine waits for.
 #[derive(Debug)]
 pub(super) enum Command {
-    /// Shorten this history if the policy calls for it.
-    Compact(Vec<Message>),
+    /// Shorten this history if the policy calls for it, keeping `request`
+    /// word for word.
+    Compact {
+        messages: Vec<Message>,
+        request: Option<Message>,
+    },
     /// Ask whether a provider may take the round.
     Admit { candidate: usize },
     /// Send the round to a provider.
@@ -524,7 +528,10 @@ impl TurnMachine {
         // same history, and failing over must not decide whether it shrank.
         if self.config.compacts {
             self.phase = Phase::Compacting;
-            return Step::perform(Command::Compact(self.messages.clone()));
+            return Step::perform(Command::Compact {
+                messages: self.messages.clone(),
+                request: self.request.clone(),
+            });
         }
         self.walk_providers()
     }
@@ -2032,7 +2039,7 @@ mod tests {
             seed(),
         );
         let step = machine.step(Event::Started);
-        assert!(matches!(command(step), Command::Compact(_)));
+        assert!(matches!(command(step), Command::Compact { .. }));
 
         let step = machine.step(Event::Compacted(CompactionPass {
             dispatched: true,

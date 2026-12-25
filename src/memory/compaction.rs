@@ -60,7 +60,9 @@
 //! }
 //! ```
 
-use crate::memory::context::{exchanges, ContextWindow};
+use crate::memory::context::{
+    exchanges, request_run, ContextWindow, EARLIER_REQUESTS_NOTICE, EARLIER_REQUESTS_SHARE,
+};
 use crate::messages::{Message, MessageRole};
 use std::fmt;
 use std::str::FromStr;
@@ -77,6 +79,37 @@ pub const COMPACTION_NOTICE: &str =
     "[conversation compacted] Earlier messages were summarized to stay within the context \
      window. What follows is the summary; treat it as fact, and ask rather than guess if \
      you need a detail it does not carry.";
+
+/// Opens the user's own messages inside a compacted history's summary message.
+///
+/// A summary is a paraphrase, and the exact paths, figures and output formats
+/// of a request are what a paraphrase loses. So the user's messages from the
+/// summarized part ride along word for word, after this line. Everything from
+/// it to the end of the message is what the user wrote.
+pub const KEPT_REQUESTS_NOTICE: &str =
+    "[the user's own words] The user's messages from the summarized part follow word for \
+     word, oldest first. Where the summary and these differ, these are right.";
+
+/// The least a pass must have to fold: one part in this many of the budget.
+///
+/// A summary is a paid request. When what must stay word for word, and the
+/// turns kept beside it, leave less than this to fold, a pass would buy a few
+/// rounds at most and run again straight after. Trimming is free and takes
+/// over there.
+const WORTHWHILE_SHARE: usize = 4;
+
+/// The smallest context window, in tokens, that is compacted without being
+/// asked: see [`ActonAI::compaction_for`](crate::facade::ActonAI::compaction_for).
+///
+/// A summary pays for itself when many rounds pass before the next one. After
+/// a pass the history is the summary, the request and the last three
+/// exchanges, some 5,000 tokens in a coding session, and the next pass comes
+/// at 80% of what the window leaves once the reply and the tool definitions
+/// are taken out. At 32,000 tokens that is about 20,000, so some 15,000
+/// tokens of new work separate two summaries. At 16,000 it is about 7,000,
+/// and a summary would come due every two or three rounds; at 8,000 the
+/// history after a pass is already over the line.
+pub const AUTO_COMPACT_MIN_WINDOW: usize = 32_000;
 
 /// The instruction sent to the provider alongside the elided transcript.
 ///
@@ -374,6 +407,7 @@ impl CompactionConfig {
 pub struct CompactionPlan {
     system: Option<Message>,
     elided: Vec<Message>,
+    kept_requests: Vec<String>,
     preserved: Vec<Message>,
     messages_before: usize,
     tokens_before: usize,
@@ -408,6 +442,35 @@ impl CompactionPlan {
     #[must_use]
     pub fn preserved(&self) -> &[Message] {
         &self.preserved
+    }
+
+    /// What the user said in the elided span that survives it word for word,
+    /// oldest first: the request being worked on, and as many earlier
+    /// messages as their share of the budget holds.
+    #[must_use]
+    pub fn kept_requests(&self) -> &[String] {
+        &self.kept_requests
+    }
+
+    /// The text that takes the elided span's place: the provider's `summary`,
+    /// then [`kept_requests`](Self::kept_requests) under
+    /// [`KEPT_REQUESTS_NOTICE`].
+    ///
+    /// This is what a [`CompactionRecord`] carries as its summary, so a stored
+    /// session and the wire hold the same words.
+    #[must_use]
+    pub fn briefing(&self, summary: &str) -> String {
+        let summary = summary.trim();
+        if self.kept_requests.is_empty() {
+            return summary.to_string();
+        }
+        let mut parts = Vec::with_capacity(self.kept_requests.len() + 2);
+        if !summary.is_empty() {
+            parts.push(summary);
+        }
+        parts.push(KEPT_REQUESTS_NOTICE);
+        parts.extend(self.kept_requests.iter().map(String::as_str));
+        parts.join("\n\n")
     }
 
     /// Estimated tokens of the history this plan was made from.
@@ -462,7 +525,9 @@ impl CompactionOutcome {
 /// [`CompactionOutcome::messages_elided`], and [`Self::adopt`] applies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionRecord {
-    /// The provider-written summary that replaced the elided span.
+    /// What replaced the elided span: the provider-written summary and,
+    /// under [`KEPT_REQUESTS_NOTICE`], what the user said in that span, word
+    /// for word. See [`CompactionPlan::briefing`].
     pub summary: String,
     /// The measured effect of the pass.
     pub outcome: CompactionOutcome,
@@ -525,13 +590,33 @@ impl CompactionRecord {
 /// - the history is below `config.threshold` of the window's available budget;
 /// - there is nothing left to elide once `config.keep_recent_turns` exchanges
 ///   are reserved;
+/// - what could be folded is less than a quarter of the budget, so a paid
+///   summary would not buy enough room to be worth it;
 /// - the window has no available budget at all, which is a misconfiguration
 ///   compaction cannot repair.
+///
+/// What the user said in the elided span is not left to the summary alone:
+/// see [`CompactionPlan::kept_requests`]. The newest user message is taken
+/// for the request being worked on.
 #[must_use]
 pub fn plan_compaction(
     window: &ContextWindow,
     config: &CompactionConfig,
     messages: &[Message],
+) -> Option<CompactionPlan> {
+    plan_turn_compaction(window, config, messages, None)
+}
+
+/// Plans like [`plan_compaction`], keeping `request` word for word in place
+/// of the newest user message.
+///
+/// The prompt loop writes user messages of its own, such as a note about a
+/// rejected tool call. The newest one is then not what the user asked.
+pub(crate) fn plan_turn_compaction(
+    window: &ContextWindow,
+    config: &CompactionConfig,
+    messages: &[Message],
+    request: Option<&Message>,
 ) -> Option<CompactionPlan> {
     let available = window.available_tokens();
     if available == 0 {
@@ -555,12 +640,150 @@ pub fn plan_compaction(
         return None;
     }
 
+    let kept_requests = kept_requests(window, &runs, split_at, request);
+    let kept_tokens: usize = kept_requests
+        .iter()
+        .map(|text| window.estimate_string_tokens(text))
+        .sum();
+    let foldable = window
+        .estimate_total_tokens(&elided)
+        .saturating_sub(kept_tokens);
+    if foldable < available / WORTHWHILE_SHARE {
+        return None;
+    }
+
     Some(CompactionPlan {
         system,
         elided,
+        kept_requests,
         preserved: flatten(&runs[split_at..]),
         messages_before: messages.len(),
         tokens_before,
+    })
+}
+
+/// Chooses what the user said in the elided span that outlives it word for
+/// word.
+///
+/// The request being worked on always does, when the span holds it. The
+/// user's messages from before it follow the rule trimming uses: the first
+/// one, then the rest from the newest back, within one part in
+/// [`EARLIER_REQUESTS_SHARE`] of the budget. User messages after the request
+/// are the loop's own notes, and are left to the summary.
+///
+/// A message may already hold the user's words in a joined form: a summary
+/// from an earlier pass, or a turn an earlier trim left. Those words are
+/// carried on, without the summary or notice around them.
+fn kept_requests(
+    window: &ContextWindow,
+    runs: &[&[Message]],
+    split_at: usize,
+    request: Option<&Message>,
+) -> Vec<String> {
+    let Some(asked) = request_run(runs, request) else {
+        return Vec::new();
+    };
+
+    // Each candidate with whether it is the request, which is always kept.
+    let mut said: Vec<(String, bool)> = Vec::new();
+    for (index, run) in runs.iter().enumerate().take(split_at.min(asked + 1)) {
+        let [message] = run else { continue };
+        if message.role != MessageRole::User {
+            continue;
+        }
+        let text = message.content.to_transcript();
+        said.extend(
+            own_words(&text)
+                .into_iter()
+                .map(|words| (words.to_string(), index == asked)),
+        );
+    }
+    drop_repeats(&mut said);
+
+    let available = window.available_tokens();
+    let cost = |text: &str| window.estimate_string_tokens(text);
+    let room = available.saturating_sub(
+        said.iter()
+            .filter(|(_, is_request)| *is_request)
+            .map(|(text, _)| cost(text))
+            .sum(),
+    );
+    let share = (available / EARLIER_REQUESTS_SHARE).min(room);
+
+    let mut keep: Vec<bool> = said.iter().map(|(_, is_request)| *is_request).collect();
+    let mut earlier = (0..said.len()).filter(|&index| !said[index].1);
+    let first = earlier.next();
+    let mut spent = 0;
+    for index in first.into_iter().chain(earlier.rev()) {
+        let tokens = cost(&said[index].0);
+        if spent + tokens <= share {
+            keep[index] = true;
+            spent += tokens;
+        }
+    }
+
+    said.into_iter()
+        .zip(keep)
+        .filter_map(|((text, _), kept)| kept.then_some(text))
+        .collect()
+}
+
+/// The parts of a user message that are the user's own words.
+///
+/// All of an ordinary message. Of a summary message, what stands before
+/// [`COMPACTION_NOTICE`] and what follows [`KEPT_REQUESTS_NOTICE`], which is
+/// how adjacent user turns read once they are sent as one. A turn an earlier
+/// trim left loses only its opening notice.
+fn own_words(text: &str) -> Vec<&str> {
+    let mut parts = text.split(COMPACTION_NOTICE);
+    let before = parts.next().unwrap_or_default();
+    let carried = parts.filter_map(|summarized| {
+        summarized
+            .split_once(KEPT_REQUESTS_NOTICE)
+            .map(|(_, kept)| kept)
+    });
+    std::iter::once(before)
+        .chain(carried)
+        .map(|words| {
+            let words = words.trim();
+            words
+                .strip_prefix(EARLIER_REQUESTS_NOTICE)
+                .unwrap_or(words)
+                .trim()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// Drops a candidate that another one already holds as whole paragraphs.
+///
+/// A stored session keeps each user message and, beside it, every summary
+/// that carried a copy of it on. Without this the copies would pile up.
+fn drop_repeats(said: &mut Vec<(String, bool)>) {
+    let mut index = 0;
+    while index < said.len() {
+        let holder = (0..said.len()).find(|&other| {
+            other != index
+                && holds(&said[other].0, &said[index].0)
+                && (said[other].0.len() > said[index].0.len() || other < index)
+        });
+        match holder {
+            Some(other) => {
+                let (_, is_request) = said.remove(index);
+                let other = if other > index { other - 1 } else { other };
+                said[other].1 |= is_request;
+            }
+            None => index += 1,
+        }
+    }
+}
+
+/// Whether `text` holds `part` between paragraph breaks.
+fn holds(text: &str, part: &str) -> bool {
+    text.match_indices(part).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + part.len()..]);
+        (before.is_empty() || before.ends_with("\n\n"))
+            && (after.is_empty() || after.starts_with("\n\n"))
     })
 }
 
@@ -699,7 +922,7 @@ pub fn apply_compaction(plan: &CompactionPlan, summary: &str) -> Vec<Message> {
     if let Some(system) = &plan.system {
         assembled.push(system.clone());
     }
-    assembled.push(summary_message(summary));
+    assembled.push(summary_message(&plan.briefing(summary)));
     assembled.extend(plan.preserved.iter().cloned());
 
     crate::llm::sanitize::sanitize_history(&assembled)
@@ -1306,7 +1529,7 @@ mod tests {
         let (compacted, outcome) =
             finish_compaction(&window(1_000), &plan, SUMMARY).expect("summary is smaller");
         let record = CompactionRecord {
-            summary: SUMMARY.to_string(),
+            summary: plan.briefing(SUMMARY),
             outcome,
             elided_prefix_len: plan.elided_prefix_len(),
         };
@@ -1319,6 +1542,273 @@ mod tests {
         let adopted = sanitize_history(&record.adopt(&owned));
         assert!(adopted.len() <= compacted.len());
         assert_eq!(adopted.as_slice(), &compacted[..adopted.len()]);
+    }
+
+    // -- the user's own words ----------------------------------------------
+
+    /// What a benchmark task looks like: exact paths, figures and a format,
+    /// which are what a paraphrase loses.
+    const REQUEST: &str = "Read /srv/data/ledger-2031.csv and write the 17 rows whose \
+                           amount exceeds 4,096.25 to /tmp/out/large.tsv, tab separated, \
+                           amount first, with no header line.";
+
+    /// One tool round, its result padded to `chars` characters.
+    fn tool_round(index: usize, chars: usize) -> Vec<Message> {
+        let id = format!("call_{index}");
+        vec![
+            Message::assistant_with_tools("", vec![tool_call(&id, "read_file")]),
+            Message::tool(id, format!("round {index} {}", "z".repeat(chars))),
+        ]
+    }
+
+    /// A single request followed by `rounds` tool rounds.
+    fn tool_loop(rounds: usize, chars: usize) -> Vec<Message> {
+        let mut messages = vec![Message::system("You are helpful."), Message::user(REQUEST)];
+        messages.extend((0..rounds).flat_map(|index| tool_round(index, chars)));
+        messages
+    }
+
+    fn user_turns(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .map(|message| message.text().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_request_outlives_the_span_it_was_in_word_for_word() {
+        let history = tool_loop(12, 400);
+        let request = Message::user(REQUEST);
+        let plan = plan_turn_compaction(
+            &window(1_500),
+            &CompactionConfig::default(),
+            &history,
+            Some(&request),
+        )
+        .expect("over threshold");
+
+        assert_eq!(plan.kept_requests(), [REQUEST]);
+
+        // A summary that got the figures wrong does not cost the request.
+        let (compacted, _) =
+            finish_compaction(&window(1_500), &plan, "The user wants some rows exported.")
+                .expect("smaller");
+        let turns = user_turns(&compacted);
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].starts_with(COMPACTION_NOTICE));
+        assert!(turns[0].ends_with(&format!("{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}")));
+    }
+
+    #[test]
+    fn the_request_is_carried_through_one_summary_after_another() {
+        let window = window(1_500);
+        let config = CompactionConfig::default();
+        let request = Message::user(REQUEST);
+        let mut history = tool_loop(12, 400);
+
+        for pass in 0..4 {
+            let plan = plan_turn_compaction(&window, &config, &history, Some(&request))
+                .unwrap_or_else(|| panic!("pass {pass} is over threshold"));
+            assert_eq!(plan.kept_requests(), [REQUEST], "pass {pass}");
+
+            let (compacted, _) =
+                finish_compaction(&window, &plan, &format!("briefing {pass}")).expect("smaller");
+            let turns = user_turns(&compacted);
+            assert_eq!(turns.len(), 1, "pass {pass}");
+            assert_eq!(turns[0].matches(REQUEST).count(), 1, "pass {pass}");
+            assert_eq!(
+                turns[0].matches(COMPACTION_NOTICE).count(),
+                1,
+                "pass {pass}"
+            );
+            assert!(turns[0].contains(&format!("briefing {pass}")));
+
+            // A trim after the summary still knows the request, though a
+            // note from the loop is by then the newest user message and the
+            // summary is larger than an earlier message's share.
+            let mut later = compacted.clone();
+            later.push(Message::user("[note from the loop] try that again"));
+            later.extend(tool_round(900 + pass, 400));
+            let fitted = self::window(400).fit_turn(&later, Some(&request));
+            assert!(
+                fitted
+                    .iter()
+                    .any(|message| message.text().contains(REQUEST)),
+                "pass {pass}: a trim after the summary lost the request",
+            );
+
+            history = compacted;
+            history.extend((0..12).flat_map(|index| tool_round(100 * (pass + 1) + index, 400)));
+        }
+    }
+
+    #[test]
+    fn a_note_the_loop_wrote_is_not_taken_for_the_users_words() {
+        let mut history = tool_loop(6, 400);
+        history.push(Message::user(
+            "[note from the loop] that tool call was rejected",
+        ));
+        history.extend((6..12).flat_map(|index| tool_round(index, 400)));
+        let request = Message::user(REQUEST);
+
+        let plan = plan_turn_compaction(
+            &window(1_500),
+            &CompactionConfig::default(),
+            &history,
+            Some(&request),
+        )
+        .expect("over threshold");
+
+        assert_eq!(plan.kept_requests(), [REQUEST]);
+    }
+
+    #[test]
+    fn the_users_earlier_messages_are_kept_within_their_share() {
+        // Five earlier turns of about 100 tokens each, then the request. A
+        // quarter of 2,000 tokens holds the first of them and the newest
+        // three, not all five.
+        let mut history = vec![Message::system("You are helpful.")];
+        for index in 0..5 {
+            history.push(Message::user(format!(
+                "earlier {index} {}",
+                "e".repeat(400)
+            )));
+            history.push(Message::assistant(format!("reply {index}")));
+        }
+        history.push(Message::user(REQUEST));
+        history.extend((0..14).flat_map(|index| tool_round(index, 400)));
+        let request = Message::user(REQUEST);
+
+        let plan = plan_turn_compaction(
+            &window(2_000),
+            &CompactionConfig::default(),
+            &history,
+            Some(&request),
+        )
+        .expect("over threshold");
+
+        let kept: Vec<&str> = plan
+            .kept_requests()
+            .iter()
+            .map(|text| &text[..text.len().min(9)])
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "earlier 0",
+                "earlier 2",
+                "earlier 3",
+                "earlier 4",
+                &REQUEST[..9]
+            ],
+        );
+        assert_eq!(
+            plan.kept_requests().last().map(String::as_str),
+            Some(REQUEST)
+        );
+    }
+
+    #[test]
+    fn a_request_still_among_the_recent_turns_is_left_where_it_is() {
+        let mut history = chatty_history(6, 400);
+        history.push(Message::user(REQUEST));
+        let request = Message::user(REQUEST);
+
+        let plan = plan_turn_compaction(
+            &window(1_000),
+            &CompactionConfig::default(),
+            &history,
+            Some(&request),
+        )
+        .expect("over threshold");
+
+        assert!(plan.preserved().contains(&request));
+        assert!(plan.kept_requests().iter().all(|text| text != REQUEST));
+    }
+
+    #[test]
+    fn a_stored_summary_and_the_message_it_copied_count_once() {
+        // A stored session holds the user's message and, after it, the
+        // summary that carried a copy of it.
+        let first = "Find every caller of parse_ledger and list them by file.";
+        let mut history = vec![
+            Message::system("You are helpful."),
+            Message::user(first),
+            summary_message(&format!("briefing\n\n{KEPT_REQUESTS_NOTICE}\n\n{first}")),
+            Message::assistant("Listed them."),
+            Message::user(REQUEST),
+        ];
+        history.extend((0..12).flat_map(|index| tool_round(index, 400)));
+        let request = Message::user(REQUEST);
+
+        let plan = plan_turn_compaction(
+            &window(1_500),
+            &CompactionConfig::default(),
+            &history,
+            Some(&request),
+        )
+        .expect("over threshold");
+
+        assert_eq!(plan.kept_requests(), [first, REQUEST]);
+    }
+
+    #[test]
+    fn a_short_message_is_not_dropped_for_being_part_of_a_longer_one() {
+        let mut said = vec![
+            ("yes".to_string(), false),
+            ("yes, and add the tests".to_string(), false),
+            ("first\n\nyes".to_string(), true),
+        ];
+        drop_repeats(&mut said);
+        // "yes" stands as a paragraph of the last entry, and nowhere else.
+        assert_eq!(
+            said,
+            [
+                ("yes, and add the tests".to_string(), false),
+                ("first\n\nyes".to_string(), true),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_users_words_are_read_out_of_a_joined_turn() {
+        assert_eq!(own_words("plain"), ["plain"]);
+        assert_eq!(
+            own_words(&format!("{EARLIER_REQUESTS_NOTICE}\n\nfirst\n\nsecond")),
+            ["first\n\nsecond"],
+        );
+        assert_eq!(
+            own_words(&format!(
+                "before\n\n{COMPACTION_NOTICE}\n\nbriefing\n\n{KEPT_REQUESTS_NOTICE}\n\nkept"
+            )),
+            ["before", "kept"],
+        );
+        // A summary that carried nothing on has none of the user's words.
+        assert!(own_words(&format!("{COMPACTION_NOTICE}\n\nbriefing")).is_empty());
+    }
+
+    #[test]
+    fn a_pass_with_too_little_to_fold_is_not_planned() {
+        // The request alone is most of the budget. Folding the few rounds
+        // beside it would buy next to nothing for a paid request.
+        let long_request = format!("{REQUEST} {}", "r".repeat(4_000));
+        let mut history = vec![
+            Message::system("You are helpful."),
+            Message::user(long_request.as_str()),
+        ];
+        history.extend((0..5).flat_map(|index| tool_round(index, 200)));
+        let request = Message::user(long_request.as_str());
+
+        let window = window(1_500);
+        assert!(window.estimate_total_tokens(&history) >= 1_200);
+        assert!(plan_turn_compaction(
+            &window,
+            &CompactionConfig::default(),
+            &history,
+            Some(&request)
+        )
+        .is_none());
     }
 
     #[test]

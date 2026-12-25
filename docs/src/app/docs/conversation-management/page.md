@@ -326,9 +326,12 @@ Auto-compaction summarizes them instead. When the running history crosses a frac
 ```text
 [system]   kept as-is, never elided
 [user]     "[conversation compacted] Earlier messages were summarized…"
-           followed by the provider-written summary of everything removed
+           followed by the provider-written summary of everything removed,
+           then "[the user's own words] …" and what the user asked, word for word
 [ ... ]    the last N exchanges, verbatim
 ```
+
+A summary is a paraphrase, and the exact paths, figures and output formats of a request are what a paraphrase loses. So the request the turn is working on is never left to the summary: it rides along in the same message exactly as it was written, through one summary after another. The user's earlier messages in a session ride along too, the first one and then the newest back, in up to a quarter of the budget. That is the same rule [truncation](#default-budget) follows, and a later trim still recognizes the request inside the summary message.
 
 This is deliberately different from truncation. Dropping the oldest exchanges silently erases what the model already found out, and it has no way to know. The summary tells the model what it forgot — and because the model that will continue the conversation is the one that wrote it, the summary keeps what *it* considers load-bearing.
 
@@ -336,16 +339,16 @@ The summarization is a paid request like any other round: it goes to the same pr
 
 ### When it runs
 
-With nothing set, compaction is on for every provider whose window size is known: from a setting of yours, the built-in table, or the provider's server. It measures against the budget described under [Default budget](#default-budget), so on a model's real window it runs only when a session has nearly filled it.
+With nothing set, compaction is on for every provider whose window size is known and is at least 32,000 tokens. Known means from a setting of yours, the built-in table, or the provider's server. It measures against the budget described under [Default budget](#default-budget), so on a model's real window it runs only when a session has nearly filled it.
 
-It is off for a provider left on the 8192-token fallback for an unknown model. Against a window that small it would summarize on nearly every round, and each summary is a paid request. Set `context_window_tokens` on that provider and compaction follows.
+It is off for a smaller window, whoever stated it, and for a provider left on the 8192-token fallback for an unknown model. After a pass the history is the summary, the request and the last three exchanges, about 5,000 tokens in a coding session. At 32,000 tokens some 15,000 tokens of new work separate two summaries. At 16,000 a summary would come due every two or three rounds, and each one is a paid request, so such a window is trimmed instead. Write `auto_compact = true` to compact it anyway.
 
 Each summary is a paid request and replaces history the model would otherwise see word for word. To refuse it, or to ask for it everywhere:
 
 ```toml
 [context]
 auto_compact = false       # never compact; trim instead
-# auto_compact = true      # compact for every provider, the unknown ones too
+# auto_compact = true      # compact for every provider, small and unknown windows too
 compact_threshold = 0.8    # compact at 80% of the available budget
 keep_recent_turns = 3      # trailing exchanges kept verbatim
 ```
@@ -383,6 +386,7 @@ Compaction needs a context window to measure against. With `without_context_wind
 - **Split an exchange.** `keep_recent_turns` counts whole exchanges: an assistant turn carrying tool calls travels with the tool results answering it. A `tool_use` block with no matching `tool_result` is rejected by every provider for the rest of the conversation, not just for the request that introduced it.
 - **Elide the system message.** It is held aside and re-emitted first.
 - **Compact when it would not help.** If the summary would be no smaller than the text it replaces — short histories summarize to more than themselves — the pass declines and nothing changes. This is also what stops an already-compacted history from being rewritten, and paid for, on every round.
+- **Summarize for a few rounds' worth of room.** A pass runs only when what it can fold is at least a quarter of the budget. When a very long request and the kept exchanges fill most of the window, there is little left to fold, a summary would come due again straight away, and the history is trimmed instead.
 - **Compact a history that fits.** A policy in force is not a licence to rewrite a history that was never in danger, or to spend money summarizing it.
 - **Interrupt the caller's stream.** The summarization round fires none of the turn's streaming callbacks; it is framework traffic, not the model's answer.
 

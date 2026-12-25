@@ -183,10 +183,11 @@ timeout_secs = 300
 # never silent. A summarization that fails leaves the turn to proceed with its
 # full history.
 #
-# On for each provider whose window size is known, and off for a model left
-# on the 8192 fallback, where it would run on nearly every round. Every
-# summary is a paid request: `auto_compact = false` refuses it, and
-# `auto_compact = true` asks for it everywhere.
+# On for each provider whose window size is known and at least 32,000 tokens.
+# Off for a smaller window and for a model left on the 8192 fallback, where
+# it would run every few rounds. Every summary is a paid request:
+# `auto_compact = false` refuses it, and `auto_compact = true` asks for it
+# everywhere. What the user asked is carried through a summary word for word.
 #
 # You do not have to set `max_tokens`. Left out, each provider's window is the
 # model's own: known for models served by their vendor, and asked of the

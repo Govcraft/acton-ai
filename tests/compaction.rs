@@ -31,7 +31,7 @@ mod mock_llm;
 
 use acton_ai::memory::{
     CompactionConfig, ContextWindow, ContextWindowConfig, KeepRecentTurns, TruncationStrategy,
-    COMPACTION_NOTICE, COMPACTION_PROMPT,
+    COMPACTION_NOTICE, COMPACTION_PROMPT, KEPT_REQUESTS_NOTICE,
 };
 use acton_ai::prelude::*;
 use mock_llm::{contains_ref, runtime_pointed_at, tool_named, MockServer, Round};
@@ -229,7 +229,10 @@ async fn a_tool_loop_that_outgrows_its_window_is_compacted_on_the_wire() {
     assert!(response.was_compacted());
     assert_eq!(response.compactions.len(), 1);
     let record = &response.compactions[0];
-    assert_eq!(record.summary, SUMMARY);
+    // The provider's summary, then the request it folded away, word for word.
+    assert!(record.summary.starts_with(SUMMARY));
+    assert!(record.summary.contains(KEPT_REQUESTS_NOTICE));
+    assert!(record.summary.ends_with("dump everything"));
     assert!(record.outcome.tokens_after < record.outcome.tokens_before);
     assert!(record.outcome.messages_elided > 0);
     assert!(
@@ -330,20 +333,15 @@ async fn a_runtime_without_compaction_sends_the_whole_history() {
 }
 
 #[tokio::test]
-async fn a_runtime_told_nothing_compacts_once_its_window_is_known() {
+async fn a_small_window_is_not_compacted_by_default() {
     // No policy and no refusal: the default. The window's size is known,
-    // here because the caller set it, so the default policy applies: trigger
-    // at 80% of the budget, keep the last three exchanges. Five exchanges of
-    // about 2,050 tokens pass 9,600 of 12,000, so the sixth iteration opens
-    // with a summarization.
-    let mut script: Vec<Round> = (0..5)
-        .map(|round| Round::tool_call(&format!("call-{round}"), "dump", json!({"which": round})))
-        .collect();
-    script.push(Round::text(SUMMARY));
-    script.push(Round::text("done"));
-    let server = MockServer::start(script).await;
+    // here because the caller set it, but it is under the 32,000 tokens the
+    // default asks for. Six exchanges of about 2,050 tokens pass 80% of
+    // 12,000, where a policy would summarize; the default leaves that to
+    // trimming, which costs nothing.
+    let server = MockServer::start(tool_loop_script(6)).await;
     let ai = ActonAI::builder()
-        .app_name("compaction-default")
+        .app_name("compaction-small-window")
         .provider(ProviderConfig::openai_compatible(
             server.base_url().to_string(),
             "mock-model",
@@ -352,30 +350,19 @@ async fn a_runtime_told_nothing_compacts_once_its_window_is_known() {
         .launch()
         .await
         .expect("launch");
+    assert_eq!(
+        ai.context_window_source(ai.default_provider_name()),
+        Some(ContextWindowSource::Builder)
+    );
+    assert!(ai.compaction().is_none());
 
     let response = run_dump_loop(&ai).await.expect("the loop must finish");
 
     let requests = server.requests();
-    assert_eq!(
-        requests.len(),
-        7,
-        "five tool rounds, one summarization, one answer"
-    );
-    assert!(
-        is_summarization(&requests[5]),
-        "the sixth request summarizes"
-    );
-    assert!(
-        carries_notice(&requests[6]),
-        "the answer is asked of the compacted history"
-    );
-    assert!(
-        messages_of(&requests[6])
-            .iter()
-            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call-4"),
-        "the newest exchanges survive verbatim",
-    );
-    assert!(response.was_compacted());
+    assert_eq!(requests.len(), 7, "six tool rounds and one answer");
+    assert!(!requests.iter().any(is_summarization));
+    assert!(!requests.iter().any(carries_notice));
+    assert!(!response.was_compacted());
 
     ai.shutdown().await.expect("clean shutdown");
 }

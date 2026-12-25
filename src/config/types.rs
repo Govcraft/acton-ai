@@ -749,9 +749,9 @@ pub struct ContextFileConfig {
     /// Whether auto-compaction runs. `true` turns it on wherever there is a
     /// context window and `false` turns it off. Unset, it runs for each
     /// provider whose window size is known, from a setting, the built-in
-    /// table or the provider's server, and not for one left on the small
-    /// default for an unknown model, where it would run on nearly every
-    /// round.
+    /// table or the provider's server, and is at least 32,000 tokens. It
+    /// does not run for a smaller window, or for one left on the small
+    /// default for an unknown model, where it would run every few rounds.
     #[serde(default)]
     pub auto_compact: Option<bool>,
     /// Fraction of the available budget at which compaction triggers.
