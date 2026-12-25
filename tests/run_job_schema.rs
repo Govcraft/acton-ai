@@ -307,7 +307,7 @@ async fn exhausted_repairs_print_the_last_error_and_no_answer() {
     std::fs::write(dir.path().join("config/score.json"), schema().to_string()).unwrap();
     let output = run(&dir, &["judge", "--json"]).await;
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert!(mock_llm::only_an_error(&output.stdout), "{output:?}");
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("after 3 attempts"), "{error}");
     assert!(
@@ -334,7 +334,7 @@ async fn bad_schemas_fail_before_dispatch_and_name_the_file() {
         }
         let output = run(&dir, &["judge", "--json"]).await;
         assert!(!output.status.success(), "{output:?}");
-        assert!(output.stdout.is_empty());
+        assert!(mock_llm::only_an_error(&output.stdout), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("score.json"),
             "{output:?}"

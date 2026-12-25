@@ -6,7 +6,7 @@
 //! *current* incarnation of a supervised server actor and asks it to make the
 //! call.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -278,11 +278,14 @@ impl ToolExecutorTrait for McpToolExecutor {
 ///
 /// Also owns the per-server [`SupervisedChild`] handles, which is what keeps
 /// the executors pointed at whichever incarnation is currently alive.
+///
+/// Everything is kept in name order, so the tools are offered to the model in
+/// the same order on every run whatever order the servers answered in.
 #[derive(Debug, Default)]
 pub struct McpTools {
-    configs: HashMap<String, ToolConfig>,
-    executors: HashMap<String, Arc<BoxedToolExecutor>>,
-    servers: HashMap<String, SupervisedChild>,
+    configs: BTreeMap<String, ToolConfig>,
+    executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
+    servers: BTreeMap<String, SupervisedChild>,
 }
 
 impl McpTools {
@@ -333,7 +336,7 @@ impl McpTools {
         self.executors.get(name).cloned()
     }
 
-    /// Iterates every registered tool configuration.
+    /// Iterates every registered tool configuration, in name order.
     pub fn configs(&self) -> impl Iterator<Item = (&String, &ToolConfig)> {
         self.configs.iter()
     }

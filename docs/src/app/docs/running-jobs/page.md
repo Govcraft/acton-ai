@@ -81,7 +81,7 @@ Use TOML booleans, numbers, arrays and inline tables. Plain strings work too. Qu
 
 ## Keep a record of each attempt
 
-Add `--record runs/` to write everything an attempt did to a JSON file in `runs/`: each request and reply, each tool call and whether it was approved, tokens, cost, timing, and the configuration in force after `--set` and `--unset`. The record is written when the attempt fails too. Set `record = "runs"` under `[cli]` to record every run.
+Add `--record runs/` to write everything an attempt did to a JSON file in `runs/`: each request and reply, each tool call and whether it was approved, tokens, cost, timing, and the configuration in force after `--set` and `--unset`. An attempt that starts and then fails leaves a record too. Set `record = "runs"` under `[cli]` to record every run.
 
 ```sh
 acton-ai --config jobs.toml --set providers.local.seed=43 run-job write --record runs/ < brief.txt

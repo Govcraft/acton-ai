@@ -294,4 +294,24 @@ mod tests {
         let config = WriteFileTool::config();
         assert!(config.sandboxed, "write_file tool should require sandbox");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_does_not_follow_a_dangling_symlink_out_of_its_root() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("created-outside.txt");
+        std::os::unix::fs::symlink(&target, workspace.join("notes.txt")).unwrap();
+
+        let tool = WriteFileTool::new().with_root(workspace);
+        let result = tool
+            .execute(json!({ "path": "notes.txt", "content": "escaped" }))
+            .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!target.exists(), "the write landed outside the root");
+    }
 }

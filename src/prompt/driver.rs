@@ -255,6 +255,7 @@ impl TurnDriver {
                     dispatch,
                     &request,
                     &self.origin,
+                    self.runtime.sampling_sent(name, request.sampling.as_ref()),
                 )
                 .await;
         }

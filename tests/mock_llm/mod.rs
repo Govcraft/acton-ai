@@ -44,3 +44,24 @@ pub fn contains_ref(value: &Value) -> bool {
         _ => false,
     }
 }
+
+/// Whether a failed `--json` run printed its error on stdout and nothing else.
+///
+/// A failure is one line holding one JSON object with `schemaVersion` and
+/// `error`. Anything more would be part of an answer, which a script could
+/// take for a result.
+pub fn only_an_error(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    let mut lines = text.lines();
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(fields)) => {
+            fields.len() == 2
+                && fields.contains_key("schemaVersion")
+                && fields.get("error").is_some_and(Value::is_object)
+        }
+        _ => false,
+    }
+}
