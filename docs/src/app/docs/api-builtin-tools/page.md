@@ -357,7 +357,7 @@ Searches file contents using regex patterns.
 **Behavior:**
 - Uses Rust's `regex` crate for pattern matching.
 - Returns up to 500 matches.
-- Skips hidden files (starting with `.`), binary files, and files larger than 10MB.
+- Skips hidden files and everything under a hidden directory (names starting with `.`), binary files, and files larger than 10MB.
 - When searching a directory, walks the tree recursively.
 - Context lines (before/after) are included when `context_lines > 0`.
 - If `path` is provided, it must be absolute, or relative to the directory the tool is confined to.

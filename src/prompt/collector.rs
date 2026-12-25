@@ -1,7 +1,7 @@
 //! One broker subscriber for all provider streams in the runtime.
 
 use super::caller::Line;
-use super::RoundResult;
+use super::{Hold, RoundResult};
 use crate::error::ActonAIError;
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
@@ -190,6 +190,7 @@ pub(super) async fn run_stream_round(
     request: LLMRequest,
     turn_id: &TurnId,
     line: Option<&Line>,
+    hold: Option<Hold>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
@@ -204,6 +205,12 @@ pub(super) async fn run_stream_round(
         .try_send(request)
         .await
         .map_err(|e| ActonAIError::provider_error(format!("could not dispatch request: {e}")))?;
+    // The provider has the request and will say how it ends. Nothing is
+    // awaited between the send and this line, so a caller that is stopped
+    // cannot land in between.
+    if let Some(hold) = hold {
+        hold.handed_over();
+    }
 
     while let Some(event) = receiver.recv().await {
         match event {

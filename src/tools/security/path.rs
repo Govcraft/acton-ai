@@ -88,6 +88,13 @@ impl std::error::Error for PathValidationError {}
 /// - Blocking paths containing denied patterns (like `..` or `.env`)
 /// - Canonicalizing paths to prevent symlink attacks
 ///
+/// A denied pattern is looked for in the part of a path that lies inside an
+/// allowed root, both as the path was written and as it resolves. So a link
+/// named `notes.txt` that points at `.env` is refused like `.env` itself,
+/// and a root at `/srv/site.github.io` does not deny everything under it
+/// for having `.git` in its own name: where the root is was the host's
+/// choice, not something a caller can steer.
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -164,7 +171,8 @@ impl PathValidator {
 
     /// Adds a denied pattern.
     ///
-    /// Paths containing this pattern (anywhere in the path string) will be rejected.
+    /// A path is rejected when the pattern appears anywhere in the part of
+    /// it that lies inside an allowed root, as written or as it resolves.
     #[must_use]
     pub fn with_denied_pattern(mut self, pattern: impl Into<String>) -> Self {
         self.denied_patterns.push(pattern.into());
@@ -204,9 +212,11 @@ impl PathValidator {
     /// Validates a path against the configured rules.
     ///
     /// Validation steps:
-    /// 1. Check for denied patterns in the original path string
+    /// 1. Check for denied patterns in the path as written
     /// 2. Canonicalize the path (resolves symlinks, normalizes)
     /// 3. Verify the canonical path is within an allowed root
+    /// 4. Check for denied patterns in the canonical path, so a link cannot
+    ///    give a denied file an innocent name
     ///
     /// # Returns
     ///
@@ -219,18 +229,12 @@ impl PathValidator {
     /// - The path cannot be canonicalized (doesn't exist, permission denied)
     /// - The canonical path is outside all allowed roots
     pub fn validate(&self, path: &Path) -> Result<PathBuf, PathValidationError> {
-        // 1. Check denied patterns in the original path string FIRST
-        // This catches path traversal attempts like "../../../etc/passwd"
-        // before we try to canonicalize
-        let path_str = path.to_string_lossy();
-        for pattern in &self.denied_patterns {
-            if path_str.contains(pattern) {
-                return Err(PathValidationError::DeniedPattern {
-                    path: path.to_path_buf(),
-                    pattern: pattern.clone(),
-                });
-            }
-        }
+        let roots = self.roots();
+
+        // 1. Check denied patterns in the path as written FIRST. This
+        // catches path traversal attempts like "../../../etc/passwd" before
+        // we try to canonicalize.
+        Self::refuse_denied(&self.denied_patterns, &roots, path, path)?;
 
         // 2. Canonicalize the path (resolves symlinks, normalizes)
         let canonical =
@@ -241,21 +245,73 @@ impl PathValidator {
                 })?;
 
         // 3. Check if canonical path is within an allowed root
-        let allowed = self.allowed_roots.iter().any(|root| {
-            // Canonicalize the root too for proper comparison
-            root.canonicalize()
-                .map(|canonical_root| canonical.starts_with(&canonical_root))
-                .unwrap_or(false)
-        });
-
-        if !allowed {
+        if !roots.contain(&canonical) {
             return Err(PathValidationError::OutsideAllowedRoots {
                 path: path.to_path_buf(),
                 allowed_roots: self.allowed_roots.clone(),
             });
         }
 
+        // 4. Check denied patterns again in what the path resolved to. The
+        // name a link goes by says nothing about the file it reads.
+        Self::refuse_denied(&self.denied_patterns, &roots, &canonical, path)?;
+
         Ok(canonical)
+    }
+
+    /// The allowed roots, as given and as they resolve.
+    fn roots(&self) -> Roots {
+        Roots {
+            canonical: self
+                .allowed_roots
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .collect(),
+            as_given: self.allowed_roots.clone(),
+        }
+    }
+
+    /// Fails when `examined` has a denied pattern in the part of it that
+    /// lies inside an allowed root. `named` is the path the caller asked
+    /// about, which is the one the error reports.
+    ///
+    /// A path under no root is examined whole: nothing says which part of
+    /// it the host chose. A path under several roots passes if it is clean
+    /// under any of them.
+    fn refuse_denied(
+        denied_patterns: &[String],
+        roots: &Roots,
+        examined: &Path,
+        named: &Path,
+    ) -> Result<(), PathValidationError> {
+        let first_denied = |part: &Path| {
+            let text = part.to_string_lossy();
+            denied_patterns
+                .iter()
+                .find(|pattern| text.contains(pattern.as_str()))
+                .cloned()
+        };
+
+        let mut inside = roots.parts_inside(examined).peekable();
+        let denied = if inside.peek().is_none() {
+            first_denied(examined)
+        } else {
+            let mut found = None;
+            for part in inside {
+                match first_denied(part) {
+                    None => return Ok(()),
+                    Some(pattern) => found = found.or(Some(pattern)),
+                }
+            }
+            found
+        };
+
+        denied.map_or(Ok(()), |pattern| {
+            Err(PathValidationError::DeniedPattern {
+                path: named.to_path_buf(),
+                pattern,
+            })
+        })
     }
 
     /// Validates a path for directory operations.
@@ -314,16 +370,10 @@ impl PathValidator {
     /// - The parent directory cannot be resolved
     /// - The parent is outside allowed roots
     pub fn validate_parent(&self, path: &Path) -> Result<PathBuf, PathValidationError> {
+        let roots = self.roots();
+
         // Check denied patterns first
-        let path_str = path.to_string_lossy();
-        for pattern in &self.denied_patterns {
-            if path_str.contains(pattern) {
-                return Err(PathValidationError::DeniedPattern {
-                    path: path.to_path_buf(),
-                    pattern: pattern.clone(),
-                });
-            }
-        }
+        Self::refuse_denied(&self.denied_patterns, &roots, path, path)?;
 
         // A symlink whose target does not exist yet looks like a file that
         // is not there, and writing to it would create the target wherever
@@ -363,18 +413,15 @@ impl PathValidator {
                         }
                     })?;
 
-                    let allowed = self.allowed_roots.iter().any(|root| {
-                        root.canonicalize()
-                            .map(|r| canonical_ancestor.starts_with(&r))
-                            .unwrap_or(false)
-                    });
-
-                    if !allowed {
+                    if !roots.contain(&canonical_ancestor) {
                         return Err(PathValidationError::OutsideAllowedRoots {
                             path: path.to_path_buf(),
                             allowed_roots: self.allowed_roots.clone(),
                         });
                     }
+
+                    // The ancestor may be a link into a denied directory.
+                    Self::refuse_denied(&self.denied_patterns, &roots, &canonical_ancestor, path)?;
 
                     // Parent would be created under an allowed ancestor
                     return Ok(path.to_path_buf());
@@ -387,6 +434,32 @@ impl PathValidator {
                 reason: "no existing ancestor directory found".to_string(),
             })
         }
+    }
+}
+
+/// A validator's allowed roots, resolved once for a call.
+struct Roots {
+    /// The roots as the host named them.
+    as_given: Vec<PathBuf>,
+    /// The roots that exist, with links resolved.
+    canonical: Vec<PathBuf>,
+}
+
+impl Roots {
+    /// Whether a canonical path lies under a root.
+    fn contain(&self, canonical: &Path) -> bool {
+        self.canonical
+            .iter()
+            .any(|root| canonical.starts_with(root))
+    }
+
+    /// For each root `path` lies under, by either spelling of the root, the
+    /// rest of `path` below that root.
+    fn parts_inside<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        self.as_given
+            .iter()
+            .chain(&self.canonical)
+            .filter_map(move |root| path.strip_prefix(root).ok())
     }
 }
 
@@ -735,6 +808,79 @@ mod tests {
             result,
             Err(PathValidationError::OutsideAllowedRoots { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_denied_file_is_refused_whatever_the_link_is_called() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[remote]").unwrap();
+        std::fs::write(root.join(".env"), "KEY=1").unwrap();
+        std::os::unix::fs::symlink(root.join(".git/config"), root.join("settings.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("history")).unwrap();
+
+        let validator = PathValidator::scoped(root.to_path_buf());
+
+        for name in ["settings.txt", "notes.txt", "history", "history/config"] {
+            let refused = validator.validate(&root.join(name));
+            assert!(
+                matches!(refused, Err(PathValidationError::DeniedPattern { .. })),
+                "{name}: {refused:?}"
+            );
+        }
+        // A new file cannot be made in a denied directory through a link
+        // either, at any depth.
+        for name in ["history/new.txt", "history/hooks/deep/new.txt"] {
+            let refused = validator.validate_parent(&root.join(name));
+            assert!(
+                matches!(refused, Err(PathValidationError::DeniedPattern { .. })),
+                "{name}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_whose_own_path_has_a_denied_pattern_in_it_still_works() {
+        let dir = TempDir::new().unwrap();
+        for name in ["site.github.io", ".environments", "notes..old"] {
+            let root = dir.path().join(name).join("project");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+            std::fs::write(root.join(".env"), "KEY=1").unwrap();
+
+            let validator = PathValidator::scoped(root.clone());
+
+            assert!(
+                validator.validate_file(&root.join("src/main.rs")).is_ok(),
+                "{name}"
+            );
+            // The canonical spelling of the same file, which is what a walk
+            // that began at a validated path hands back.
+            let canonical = root.canonicalize().unwrap().join("src").join("main.rs");
+            assert!(validator.validate_file(&canonical).is_ok(), "{name}");
+            assert!(
+                validator.validate_parent(&root.join("src/new.rs")).is_ok(),
+                "{name}"
+            );
+            // What is denied inside the root is still denied.
+            assert!(
+                matches!(
+                    validator.validate(&root.join(".env")),
+                    Err(PathValidationError::DeniedPattern { .. })
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    validator.validate(&root.join("src/../.env")),
+                    Err(PathValidationError::DeniedPattern { .. })
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -6,7 +6,7 @@
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, StopReason, SystemEvent, Usage, UsageReport,
+    LLMStreamToolCall, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage, UsageReport,
 };
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
@@ -607,6 +607,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 // this round — and its caller is blocked on the terminal
                 // event. Refusing a request is only fail-fast if the caller
                 // finds out fast.
+                settle_round(&broker, &correlation_id, RoundOutcome::NotServed).await;
                 broker
                     .broadcast(LLMStreamEnd {
                         correlation_id,
@@ -650,6 +651,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let broker = actor.broker().clone();
         let end = failed_round(correlation_id.clone(), configured_model(actor));
         Reply::pending(async move {
+            settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
         })
     });
@@ -757,6 +759,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let broker = actor.broker().clone();
         let end = failed_round(request.correlation_id, configured_model(actor));
         Reply::pending(async move {
+            // Every attempt was answered with a rate limit.
+            settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
         })
     });
@@ -1188,6 +1192,38 @@ async fn await_http<T>(
     }
 }
 
+/// Tells whoever keeps the books what is known about a finished request's
+/// cost. Sent before the round's terminal event, so the books are settled
+/// before the caller hears the round is over.
+async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outcome: RoundOutcome) {
+    broker
+        .broadcast(RoundSettled {
+            correlation_id: correlation_id.clone(),
+            outcome,
+        })
+        .await;
+}
+
+/// What a request that failed before any response says about its cost.
+///
+/// An error the provider answered with cost nothing, and neither did a
+/// connection that could not be made, because then nothing was sent. A
+/// timeout or a connection lost after the request went out says nothing
+/// either way: the provider may have received it and worked on it.
+fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
+    if error.never_sent() {
+        return RoundOutcome::NotServed;
+    }
+    match error.kind {
+        acton_llm::LLMErrorKind::RateLimited { .. }
+        | acton_llm::LLMErrorKind::ApiError { .. }
+        | acton_llm::LLMErrorKind::AuthenticationFailed { .. }
+        | acton_llm::LLMErrorKind::InvalidRequest { .. }
+        | acton_llm::LLMErrorKind::ModelOverloaded { .. } => RoundOutcome::NotServed,
+        _ => RoundOutcome::Unknown,
+    }
+}
+
 /// What a panic said, when it said it in words.
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
@@ -1403,6 +1439,14 @@ async fn process_streaming_request(
             // includes it. The caller walking away is no evidence for or
             // against the provider, so the breaker hears nothing about it.
             report_usage(ctx, request, usage).await;
+            // A stream that was cut short may be billed for more than it
+            // reported, so only a clean end counts as a known cost.
+            let outcome = if stop_reason == StopReason::Error {
+                RoundOutcome::Unknown
+            } else {
+                RoundOutcome::Served
+            };
+            settle_round(broker, correlation_id, outcome).await;
             if !was_cancelled {
                 ctx.provider.send(RequestOutcome { succeeded }).await;
             }
@@ -1433,6 +1477,8 @@ async fn process_streaming_request(
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            // It was sent. Whether the provider worked on it is not known.
+            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -1461,6 +1507,7 @@ async fn process_streaming_request(
             // caller-side re-dispatch exists only for streams that died after
             // they started.
             if !will_retry {
+                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                     .await;
@@ -1494,6 +1541,7 @@ async fn process_non_streaming_request(
 
             // Settled before the round ends, as for a streamed one.
             report_usage(ctx, request, usage).await;
+            settle_round(broker, correlation_id, RoundOutcome::Served).await;
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
 
             broker
@@ -1520,6 +1568,8 @@ async fn process_non_streaming_request(
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            // It was sent. Whether the provider worked on it is not known.
+            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -1535,6 +1585,7 @@ async fn process_non_streaming_request(
             let will_retry = e.retry_after().is_some();
             report_failure(ctx, request, &e).await;
             if !will_retry {
+                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                     .await;

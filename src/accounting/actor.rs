@@ -9,28 +9,52 @@
 //!
 //! # Shape
 //!
-//! - [`UsageReport`] folds in through `mutate_on`. The handler is pure — it
-//!   touches nothing but `actor.model` and returns `Reply::ready()`. No IO,
-//!   no `ask`, no spawning.
-//! - [`GetUsage`] is answered from `act_on` through the envelope's reply
-//!   address, so reads run concurrently with each other and never block the
-//!   fold.
-//! - Costs are computed **at snapshot time**, not as reports arrive, so
-//!   re-pricing is a config change rather than a data migration.
+//! - [`UsageReport`] folds in through `mutate_on`. It touches nothing but
+//!   `actor.model`; the only things it sends are budget events and, with a
+//!   ledger, a record for the journal.
+//! - [`GetUsage`] and [`CheckBudget`] are answered from `act_on` through the
+//!   envelope's reply address, so reads run concurrently with each other.
+//! - Token tallies are priced **at snapshot time**, so re-pricing is a
+//!   config change rather than a data migration.
+//!
+//! # With a ledger
+//!
+//! A budget that names a ledger file changes where spend comes from. The
+//! accountant then owns a double-entry ledger, rebuilt at launch from the
+//! file, and reads spend from it. A separate journal actor owns the file.
+//! The accountant sends it records and holds in batches, one batch at a
+//! time, and the journal answers each batch with a message. What the
+//! accountant decides while a batch is being written waits in the
+//! accountant's own queue, so the accountant never waits for the journal
+//! and never for room in its mailbox.
+//!
+//! - [`ReserveBudget`] sets an estimate of a request's worst case aside. It
+//!   is a mutation, so two requests cannot both be allowed against the same
+//!   room. The reply envelope is kept in the model and answered when the
+//!   journal reports the hold stored.
+//! - A [`UsageReport`] for a request with a hold is kept, not posted.
+//! - [`RoundSettled`], from the provider, settles the hold: the reported
+//!   cost for a clean answer, the whole hold for a request whose outcome is
+//!   unknown, nothing for one that was never served.
+//! - [`ReleaseBudget`] gives back a hold whose request never reached a
+//!   provider.
+//! - A write the journal could not make stops every later request.
 //!
 //! The accountant is a plain top-level actor, deliberately **not**
-//! supervised: it performs no IO and holds no connection, so it has no
-//! failure mode a restart would repair — and a restart would silently zero
-//! the very totals it exists to keep.
+//! supervised: a restart would zero the tallies it exists to keep.
 
 use crate::accounting::budget::{
-    self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetStatus, CheckBudget, Spend,
+    self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
+    ReleaseBudget, ReserveBudget, Spend,
 };
+use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
+use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
 use crate::accounting::pricing::{CostBreakdown, PricingTable};
-use crate::messages::{Usage, UsageReport};
+use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Asks the accountant for a snapshot of everything tallied so far.
@@ -132,6 +156,127 @@ struct ModelTally {
     requests: u64,
 }
 
+/// A budget's ledger file, as the accountant holds it.
+///
+/// The accountant owns the in-memory ledger and makes every decision from
+/// it. The journal actor owns the file. Records travel one way, accountant
+/// to journal; only a failed write travels back.
+#[derive(Debug, Clone)]
+pub(crate) struct DurableLedger {
+    /// Everything spent against this file, by any process that used it.
+    book: SpendLedger,
+    /// The actor that writes records to the file.
+    journal: ActorHandle,
+    /// Where the file is, for messages.
+    path: PathBuf,
+    /// Why the ledger can no longer be trusted, once a write has failed.
+    failure: Option<String>,
+    /// The most output each provider may be asked for, in tokens. Part of
+    /// the most a request can cost.
+    output_limits: HashMap<String, u64>,
+    /// Requests whose hold is being written. Each is answered when the
+    /// journal says the hold is on disk.
+    waiting: HashMap<String, OutboundEnvelope>,
+    /// Usage reported for requests that still have a hold. It is posted
+    /// when the provider says how the request ended, because a request that
+    /// was cut short can cost more than it reported.
+    reported: HashMap<String, SpendRecord>,
+    /// Writes decided and not yet sent to the journal, oldest first.
+    outbox: VecDeque<JournalWrite>,
+    /// Whether a batch is with the journal and not yet answered. While one
+    /// is, new writes wait in `outbox`.
+    awaiting_journal: bool,
+}
+
+impl DurableLedger {
+    /// Queues a write, if there is one, and returns the next batch for the
+    /// journal with the address to send it to.
+    ///
+    /// Returns nothing while an earlier batch is unanswered: the write stays
+    /// queued and goes out when [`BatchWritten`] arrives. One batch at a
+    /// time is what keeps the journal's mailbox from ever filling, so the
+    /// accountant never waits for room in it.
+    fn dispatch(&mut self, write: Option<JournalWrite>) -> Option<(MessageAddress, WriteBatch)> {
+        self.outbox.extend(write);
+        if self.awaiting_journal || self.outbox.is_empty() {
+            return None;
+        }
+        let count = self.outbox.len().min(BATCH_LIMIT);
+        let writes = self.outbox.drain(..count).collect();
+        self.awaiting_journal = true;
+        Some((self.journal.reply_address(), WriteBatch { writes }))
+    }
+
+    /// Rebuilds the ledger from the records a journal held when it was
+    /// opened.
+    ///
+    /// A stored record keeps the cost it was given. One stored without a
+    /// cost is priced now if its provider has rates today, so that adding
+    /// the missing rates is enough to make the cap usable again.
+    pub(crate) fn rebuild(
+        records: &[SpendRecord],
+        pricing: &PricingTable,
+        journal: ActorHandle,
+        path: PathBuf,
+    ) -> Result<Self, crate::error::ActonAIError> {
+        let priced = records.iter().map(|record| {
+            let mut record = record.clone();
+            if record.cost_microusd.is_none() {
+                record.cost_microusd = pricing
+                    .cost_for(&record.provider, &record.usage)
+                    .map(|cost| cost.total_microusd);
+            }
+            record
+        });
+        let mut book = SpendLedger::new();
+        for record in priced {
+            book.post(&record).map_err(|error| {
+                crate::error::ActonAIError::configuration(
+                    "budget.ledger",
+                    format!(
+                        "the spend ledger at {} could not be read: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+        }
+        Ok(Self {
+            book,
+            journal,
+            path,
+            failure: None,
+            output_limits: HashMap::new(),
+            waiting: HashMap::new(),
+            outbox: VecDeque::new(),
+            awaiting_journal: false,
+            reported: HashMap::new(),
+        })
+    }
+
+    /// Posts a record to the in-memory ledger and hands it back for the
+    /// journal. `None` when the key was already counted, or when it could
+    /// not be posted, which stops further requests.
+    fn post(&mut self, record: SpendRecord) -> Option<SpendRecord> {
+        match self.book.post(&record) {
+            Ok(true) => Some(record),
+            // Already counted: the same request reported twice.
+            Ok(false) => None,
+            Err(error) => {
+                tracing::error!(ledger = %self.path.display(), %error, "spend not recorded");
+                self.failure = Some(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Sets the most output each provider may be asked for, in tokens.
+    #[must_use]
+    pub(crate) fn with_output_limits(mut self, limits: HashMap<String, u64>) -> Self {
+        self.output_limits = limits;
+        self
+    }
+}
+
 /// State owned by the cost accountant.
 #[acton_actor]
 pub struct CostAccountant {
@@ -148,6 +293,10 @@ pub struct CostAccountant {
     /// entirely: [`CheckBudget`] is never asked, and the fold does no extra
     /// work.
     budget: Option<BudgetConfig>,
+    /// The budget's ledger file, when it keeps one. With a ledger, spend is
+    /// read from it and so includes what earlier processes spent. Without
+    /// one, spend is priced from this process's tallies.
+    ledger: Option<DurableLedger>,
 }
 
 impl CostAccountant {
@@ -163,6 +312,16 @@ impl CostAccountant {
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
     ) -> ActorHandle {
+        Self::spawn_with_ledger(runtime, pricing, budget, None).await
+    }
+
+    /// Spawns the accountant with a budget that keeps a ledger file.
+    pub(crate) async fn spawn_with_ledger(
+        runtime: &mut ActorRuntime,
+        pricing: PricingTable,
+        budget: Option<BudgetConfig>,
+        ledger: Option<DurableLedger>,
+    ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
 
@@ -171,10 +330,12 @@ impl CostAccountant {
         // anything at all.
         builder.model.pricing = pricing;
         builder.model.budget = budget;
+        builder.model.ledger = ledger;
 
         configure_handlers(&mut builder);
 
         builder.handle().subscribe::<UsageReport>().await;
+        builder.handle().subscribe::<RoundSettled>().await;
 
         builder.start().await
     }
@@ -197,24 +358,140 @@ impl CostAccountant {
     ///
     /// The before/after pricing pass only happens when a budget exists, so
     /// the unbudgeted fold stays exactly as cheap as it was.
-    fn record_and_detect(&mut self, report: &UsageReport) -> Vec<BudgetEvent> {
+    ///
+    /// With a ledger, the report is also posted to it, and the record to
+    /// store is returned for the journal.
+    fn record_and_detect(
+        &mut self,
+        report: &UsageReport,
+        now_ms: i64,
+    ) -> (Vec<BudgetEvent>, Option<SpendRecord>) {
         let Some(budget) = self.budget.clone() else {
             self.record(report);
-            return Vec::new();
+            return (Vec::new(), None);
         };
 
         let before = self.spend();
+        let cost_before = self.provider_cost(&report.provider);
         self.record(report);
+        let stored = self.post_to_ledger(report, cost_before, now_ms);
         let after = self.spend();
 
-        budget::crossings(&budget, &before, &after)
+        (budget::crossings(&budget, &before, &after), stored)
+    }
+
+    /// What this process's tally for one provider costs at today's rates, or
+    /// `None` when the provider has no rates.
+    fn provider_cost(&self, provider: &str) -> Option<u64> {
+        let usage = self
+            .by_provider
+            .get(provider)
+            .map(|tally| tally.usage)
+            .unwrap_or_default();
+        self.pricing
+            .cost_for(provider, &usage)
+            .map(|cost| cost.total_microusd)
+    }
+
+    /// Posts a report that has just been folded in to the ledger.
+    ///
+    /// The cost recorded is how much the report raised the provider's
+    /// priced tally. Adding those up gives exactly the figure `usage()`
+    /// shows, with no rounding lost between requests.
+    fn post_to_ledger(
+        &mut self,
+        report: &UsageReport,
+        cost_before: Option<u64>,
+        now_ms: i64,
+    ) -> Option<SpendRecord> {
+        let cost_after = self.provider_cost(&report.provider);
+        let ledger = self.ledger.as_mut()?;
+        let record = SpendRecord {
+            key: report.correlation_id.to_string(),
+            provider: report.provider.clone(),
+            model: report.model.clone(),
+            usage: report.usage,
+            cost_microusd: cost_after.map(|after| after.saturating_sub(cost_before.unwrap_or(0))),
+            posted_at_ms: now_ms,
+            unsettled_hold: false,
+        };
+        // A request with a hold is not posted yet. What it reported is kept
+        // until the provider says how it ended.
+        if ledger.book.hold(&record.key).is_some() {
+            ledger.reported.insert(record.key.clone(), record);
+            return None;
+        }
+        ledger.post(record)
+    }
+
+    /// Settles what was set aside for a request, now that the provider has
+    /// said how it ended.
+    ///
+    /// - Served in full, with usage: the reported cost replaces the hold.
+    /// - Never served: the hold is given back.
+    /// - Anything else, which is a request that was sent and cut short or
+    ///   one that reported no usage at all: the whole hold is charged, or
+    ///   the reported cost if that is larger. What it really cost is not
+    ///   known and is at most that.
+    ///
+    /// A request with no hold was posted when its usage arrived, and this
+    /// does nothing.
+    fn settle(
+        &mut self,
+        settled: &RoundSettled,
+        now_ms: i64,
+    ) -> (Vec<BudgetEvent>, Option<JournalWrite>) {
+        let key = settled.correlation_id.to_string();
+        let before = self.spend();
+        let Some(ledger) = self.ledger.as_mut() else {
+            return (Vec::new(), None);
+        };
+        let reported = ledger
+            .reported
+            .remove(&key)
+            .filter(|record| !record.usage.is_empty());
+        let Some(hold) = ledger.book.hold(&key).cloned() else {
+            return (Vec::new(), None);
+        };
+
+        let write = match (settled.outcome, reported) {
+            (RoundOutcome::Served | RoundOutcome::NotServed, Some(record)) => {
+                ledger.post(record).map(JournalWrite::Append)
+            }
+            (RoundOutcome::NotServed, None) => {
+                ledger.book.release(&key, now_ms);
+                Some(JournalWrite::Drop(key))
+            }
+            (RoundOutcome::Unknown, reported) | (RoundOutcome::Served, reported @ None) => {
+                let mut charge = hold.settled_in_full();
+                charge.posted_at_ms = now_ms;
+                if let Some(record) = reported {
+                    charge.usage = record.usage;
+                    charge.cost_microusd =
+                        Some(hold.bound_microusd.max(record.cost_microusd.unwrap_or(0)));
+                }
+                ledger.post(charge).map(JournalWrite::Append)
+            }
+        };
+
+        let events = match &self.budget {
+            Some(budget) => budget::crossings(budget, &before, &self.spend()),
+            None => Vec::new(),
+        };
+        (events, write)
     }
 
     /// Prices the tallies into spend per scope.
     ///
     /// Uses the same snapshot-time pricing [`Self::snapshot`] does, so a cap
     /// is compared against exactly the figure `usage()` reports.
+    ///
+    /// With a ledger the figure comes from it instead, so it includes what
+    /// earlier processes spent and keeps the cost each request was given.
     fn spend(&self) -> Spend {
+        if let Some(ledger) = &self.ledger {
+            return ledger.book.spend();
+        }
         Spend::from_usage(
             &self.pricing,
             self.by_provider
@@ -224,12 +501,130 @@ impl CostAccountant {
     }
 
     /// Decides whether one more request to `provider` may go out.
+    ///
+    /// Once a write to the ledger file has failed, every request is refused:
+    /// spend the file does not hold would be forgotten by the next process.
     fn check(&self, provider: &str) -> BudgetDecision {
+        if let Some(ledger) = &self.ledger {
+            if let Some(reason) = &ledger.failure {
+                return BudgetDecision::LedgerUnavailable {
+                    ledger: ledger.path.display().to_string(),
+                    reason: reason.clone(),
+                };
+            }
+        }
         self.budget
             .as_ref()
             .map_or(BudgetDecision::Allowed, |budget| {
                 budget::decide(budget, &self.spend(), provider)
             })
+    }
+
+    /// An estimate of the most a request can cost: every input token at the dearest input
+    /// rate, plus the provider's whole output limit. Zero for a provider
+    /// with no rates, which the unpriced check deals with.
+    fn upper_bound(&self, provider: &str, input_tokens: u64) -> u64 {
+        let output_tokens = self
+            .ledger
+            .as_ref()
+            .and_then(|ledger| ledger.output_limits.get(provider).copied())
+            .unwrap_or(0);
+        let priced = |usage: Usage| {
+            self.pricing
+                .cost_for(provider, &usage)
+                .map_or(0, |cost| cost.total_microusd)
+        };
+        let plain = priced(Usage {
+            input_tokens,
+            output_tokens,
+            ..Usage::default()
+        });
+        // Writing to a provider's cache can cost more than plain input.
+        let cached = priced(Usage {
+            cache_creation_tokens: input_tokens,
+            output_tokens,
+            ..Usage::default()
+        });
+        plain.max(cached)
+    }
+
+    /// Decides whether a request may go out and, with a ledger, sets its
+    /// worst-case cost aside.
+    ///
+    /// Without a ledger this is [`Self::check`]. With one, the request is
+    /// refused unless what is spent, what is set aside for requests in
+    /// flight, and this request's worst case all fit under every cap that
+    /// applies. That is what keeps a cap from being crossed.
+    ///
+    /// Returns the hold to store when one was placed. The caller answers
+    /// the request only once that hold is on disk.
+    fn reserve(
+        &mut self,
+        request: &ReserveBudget,
+        now_ms: i64,
+    ) -> (BudgetDecision, Option<SpendHold>) {
+        let decision = self.check(&request.provider);
+        if decision != BudgetDecision::Allowed || self.ledger.is_none() {
+            return (decision, None);
+        }
+        let Some(budget) = self.budget.clone() else {
+            return (decision, None);
+        };
+
+        let bound = self.upper_bound(&request.provider, request.input_tokens);
+        let spend = self.spend();
+        let Some(ledger) = self.ledger.as_mut() else {
+            return (decision, None);
+        };
+
+        let provider_exposure = spend
+            .for_provider(&request.provider)
+            .saturating_add(ledger.book.provider_held_microusd(&request.provider));
+        let total_exposure = spend
+            .total_microusd()
+            .saturating_add(ledger.book.held_microusd());
+        let over = |scope: BudgetScope, limit: Option<u64>, exposure: u64| {
+            limit
+                .filter(|limit| exposure.saturating_add(bound) > *limit)
+                .map(|limit| BudgetDecision::WouldExceed {
+                    scope,
+                    limit_microusd: limit,
+                    committed_microusd: exposure,
+                    request_microusd: bound,
+                })
+        };
+        if let Some(refused) = over(
+            BudgetScope::Provider(request.provider.clone()),
+            budget.provider_limit(&request.provider),
+            provider_exposure,
+        )
+        .or_else(|| over(BudgetScope::Total, budget.total_microusd(), total_exposure))
+        {
+            return (refused, None);
+        }
+
+        let hold = SpendHold {
+            key: request.key.clone(),
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            bound_microusd: bound,
+            placed_at_ms: now_ms,
+        };
+        match ledger.book.reserve(&hold) {
+            Ok(true) => (BudgetDecision::Allowed, Some(hold)),
+            // The key is already held or already posted: nothing to add.
+            Ok(false) => (BudgetDecision::Allowed, None),
+            Err(error) => {
+                ledger.failure = Some(error.to_string());
+                (
+                    BudgetDecision::LedgerUnavailable {
+                        ledger: ledger.path.display().to_string(),
+                        reason: error.to_string(),
+                    },
+                    None,
+                )
+            }
+        }
     }
 
     /// Renders the current tallies, pricing each entry as it goes.
@@ -292,8 +687,17 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // asynchronous thing it can produce is a broadcast, which is a *send* —
     // asking anything from `mutate_on` would deadlock the message loop.
     builder.mutate_on::<UsageReport>(|actor, envelope| {
-        let events = actor.model.record_and_detect(envelope.message());
-        if events.is_empty() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (events, record) = actor.model.record_and_detect(envelope.message(), now_ms);
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(record.map(JournalWrite::Append)))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        if events.is_empty() && batch.is_none() {
             return Reply::ready();
         }
 
@@ -301,9 +705,164 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         // `Fn`, so it cannot hold a borrow of the model across the await.
         let broker = actor.broker().clone();
         Reply::pending(async move {
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
             for event in events {
                 tracing::warn!(%event, "budget event");
                 broker.broadcast(event).await;
+            }
+        })
+    });
+
+    // The provider has said how a request ended. Its hold is settled here,
+    // which is also where the caps are checked for having been crossed.
+    builder.mutate_on::<RoundSettled>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (events, write) = actor.model.settle(envelope.message(), now_ms);
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(write))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        if events.is_empty() && batch.is_none() {
+            return Reply::ready();
+        }
+        let broker = actor.broker().clone();
+        Reply::pending(async move {
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+            for event in events {
+                tracing::warn!(%event, "budget event");
+                broker.broadcast(event).await;
+            }
+        })
+    });
+
+    // Pre-flight enforcement that also sets the request's worst case aside.
+    // A mutation, so two requests cannot both be allowed against the same
+    // headroom. With a hold to store, the answer is not sent from here: it
+    // waits in the model until the journal says the hold is on disk.
+    builder.mutate_on::<ReserveBudget>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (decision, hold) = actor.model.reserve(envelope.message(), now_ms);
+        let answer_now = hold.is_none();
+        if let Some((hold, ledger)) = hold.as_ref().zip(actor.model.ledger.as_mut()) {
+            ledger.waiting.insert(hold.key.clone(), reply.clone());
+        }
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(hold.map(JournalWrite::Hold)))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(async move {
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+            if answer_now {
+                reply.send(decision).await;
+            }
+        })
+    });
+
+    // The journal has finished a batch. Requests whose hold is on disk may
+    // go; a request whose hold could not be written is refused, and from
+    // then on the file is behind what was really spent, so the accountant
+    // stops allowing requests. Whatever was decided in the meantime goes
+    // out as the next batch.
+    builder.mutate_on::<BatchWritten>(|actor, envelope| {
+        let written = envelope.message();
+        let Some(ledger) = actor.model.ledger.as_mut() else {
+            return Reply::ready();
+        };
+        ledger.awaiting_journal = false;
+
+        let mut answers = Vec::new();
+        for (key, reason) in &written.failed {
+            let reason = ledger
+                .failure
+                .get_or_insert_with(|| format!("record '{key}' was not written: {reason}"))
+                .clone();
+            if let Some(waiting) = ledger.waiting.remove(key) {
+                let refusal = BudgetDecision::LedgerUnavailable {
+                    ledger: ledger.path.display().to_string(),
+                    reason,
+                };
+                answers.push((waiting, refusal));
+            }
+        }
+        for key in &written.holds_stored {
+            if let Some(waiting) = ledger.waiting.remove(key) {
+                answers.push((waiting, BudgetDecision::Allowed));
+            }
+        }
+
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(None))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(async move {
+            // The journal goes back to work before the callers are answered.
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+            for (waiting, decision) in answers {
+                waiting.send(decision).await;
+            }
+        })
+    });
+
+    // The caller left before the request reached a provider, so nothing was
+    // sent and nothing will report back. A caller that left while its hold
+    // was still being written gets no answer either.
+    builder.mutate_on::<ReleaseBudget>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let key = envelope.message().key.clone();
+        let released = actor.model.ledger.as_mut().and_then(|ledger| {
+            ledger.waiting.remove(&key);
+            ledger.reported.remove(&key);
+            ledger.book.release(&key, now_ms)
+        });
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(released.map(|_| JournalWrite::Drop(key))))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(async move {
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+        })
+    });
+
+    // A graceful stop sends the journal whatever is still queued, so the
+    // file is not left behind by a stop that came during a burst. The
+    // journal drains its mailbox before it stops.
+    builder.before_stop(|actor| {
+        let last = actor.model.ledger.as_ref().and_then(|ledger| {
+            (!ledger.outbox.is_empty()).then(|| {
+                let writes = ledger.outbox.iter().cloned().collect();
+                (ledger.journal.clone(), WriteBatch { writes })
+            })
+        });
+        Reply::pending(async move {
+            if let Some((journal, batch)) = last {
+                journal.send(batch).await;
             }
         })
     });
@@ -685,11 +1244,15 @@ mod tests {
         let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(4.00));
 
         // $2.70 of $4.00 is 67% — under the default 80% warning.
-        let quiet = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let quiet = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert!(quiet.is_empty(), "events = {quiet:?}");
 
         // $3.30 total is 82%: the warning fires, the cap does not.
-        let warned = accountant.record_and_detect(&report("claude", "sonnet", 200_000, 0));
+        let warned = accountant
+            .record_and_detect(&report("claude", "sonnet", 200_000, 0), 0)
+            .0;
         assert_eq!(warned.len(), 1, "events = {warned:?}");
         assert!(matches!(
             warned[0],
@@ -700,12 +1263,16 @@ mod tests {
         ));
 
         // Past the cap: exceeded fires, the warning does not fire twice.
-        let exceeded = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let exceeded = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert_eq!(exceeded.len(), 1, "events = {exceeded:?}");
         assert!(matches!(exceeded[0], BudgetEvent::Exceeded { .. }));
 
         // And nothing fires again however much more is spent.
-        let quiet_again = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let quiet_again = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert!(quiet_again.is_empty(), "events = {quiet_again:?}");
     }
 
@@ -716,7 +1283,9 @@ mod tests {
             ..CostAccountant::default()
         };
 
-        let events = accountant.record_and_detect(&report("claude", "sonnet", 1_000_000, 0));
+        let events = accountant
+            .record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0)
+            .0;
 
         assert!(events.is_empty());
         assert_eq!(accountant.snapshot().totals.input_tokens, 1_000_000);
@@ -770,5 +1339,845 @@ mod tests {
 
         assert_eq!(first.totals, second.totals);
         assert_eq!(second.requests, 1);
+    }
+
+    // -------------------------------------------------------------------
+    // A budget that keeps a ledger file
+    // -------------------------------------------------------------------
+
+    use crate::accounting::journal::SpendJournal;
+    use std::path::Path;
+
+    fn stored(key: &str, provider: &str, input: u64, cost: Option<u64>) -> SpendRecord {
+        SpendRecord {
+            key: key.to_owned(),
+            provider: provider.to_owned(),
+            model: "sonnet".to_owned(),
+            usage: Usage {
+                input_tokens: input,
+                ..Usage::default()
+            },
+            cost_microusd: cost,
+            posted_at_ms: 1_798_156_800_000,
+            unsettled_hold: false,
+        }
+    }
+
+    /// Opens the file at `path` and builds the ledger from what it holds,
+    /// with a running journal behind it.
+    async fn ledger_at(
+        runtime: &mut ActorRuntime,
+        path: &Path,
+        pricing: &PricingTable,
+        broken: bool,
+    ) -> DurableLedger {
+        let mut journal = SpendJournal::open(path).await.expect("the file opens");
+        if broken {
+            journal.break_for_test().await;
+        }
+        let records = std::mem::take(&mut journal.records);
+        let writer = SpendJournal::spawn(runtime, journal).await;
+        DurableLedger::rebuild(&records, pricing, writer, path.to_path_buf())
+            .expect("the records replay")
+    }
+
+    /// An accountant model with a ledger, for calling the fold directly.
+    async fn with_ledger(
+        runtime: &mut ActorRuntime,
+        path: &Path,
+        pricing: PricingTable,
+        cap: f64,
+    ) -> CostAccountant {
+        let ledger = ledger_at(runtime, path, &pricing, false).await;
+        CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(pricing, crate::accounting::Budget::usd(cap))
+        }
+    }
+
+    /// Asks the accountant until it gives the wanted kind of answer. The
+    /// journal answers on its own schedule, so the test waits for the effect
+    /// itself and fails if it never comes.
+    async fn decision_when(
+        accountant: &ActorHandle,
+        wanted: impl Fn(&BudgetDecision) -> bool,
+    ) -> BudgetDecision {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let decision = accountant
+                    .ask(CheckBudget::for_provider("claude"))
+                    .await
+                    .expect("the accountant answers");
+                if wanted(&decision) {
+                    return decision;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accountant never gave the expected answer")
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_ledger_counts_what_the_file_already_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+
+        let mut first = with_ledger(&mut app, &path, claude_pricing(), 5.0).await;
+        let (_, record) = first.record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0);
+        let record = record.expect("a priced report is handed to the journal");
+        assert_eq!(record.cost_microusd, Some(3_000_000));
+        assert_eq!(first.check("claude"), BudgetDecision::Allowed);
+
+        // A second process: nothing tallied, the same records in the file.
+        let journal = ActorHandle::clone(&first.ledger.as_ref().unwrap().journal);
+        let ledger =
+            DurableLedger::rebuild(&[record], &claude_pricing(), journal, path.clone()).unwrap();
+        let mut second = CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(claude_pricing(), crate::accounting::Budget::usd(5.0))
+        };
+        assert_eq!(second.spend().total_microusd(), 3_000_000);
+        assert_eq!(second.snapshot().requests, 0);
+
+        let (events, _) = second.record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, BudgetEvent::Exceeded { .. })),
+            "the second process crosses the cap with its first request: {events:?}"
+        );
+        assert_eq!(
+            second.check("claude"),
+            BudgetDecision::Denied {
+                scope: crate::accounting::BudgetScope::Total,
+                limit_microusd: 5_000_000,
+                spent_microusd: 6_000_000,
+            }
+        );
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_the_ledger_holds_equals_what_usage_reports() {
+        // At $0.50 per MTok one token costs half a micro-dollar. Priced one
+        // request at a time, three one-token requests would each round down
+        // to nothing.
+        let mut pricing = PricingTable::new();
+        pricing.insert("claude", ModelPricing::from_dollars_per_mtok(0.5, 0.0));
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant =
+            with_ledger(&mut app, &dir.path().join("spend.db"), pricing, 5.0).await;
+
+        let costs: Vec<Option<u64>> = (0..3)
+            .map(|_| {
+                let (_, record) =
+                    accountant.record_and_detect(&report("claude", "sonnet", 1, 0), 0);
+                record.expect("handed to the journal").cost_microusd
+            })
+            .collect();
+
+        assert_eq!(costs, [Some(0), Some(1), Some(0)]);
+        let snapshot = accountant.snapshot();
+        assert_eq!(snapshot.cost.unwrap().total_microusd, 1);
+        assert_eq!(snapshot.budget.unwrap().total.unwrap().spent_microusd, 1);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_same_request_reported_twice_is_counted_once_in_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = with_ledger(
+            &mut app,
+            &dir.path().join("spend.db"),
+            claude_pricing(),
+            50.0,
+        )
+        .await;
+        let once = report("claude", "sonnet", 1_000_000, 0);
+
+        let (_, first) = accountant.record_and_detect(&once, 0);
+        let (_, second) = accountant.record_and_detect(&once, 0);
+
+        assert!(first.is_some());
+        assert!(second.is_none(), "nothing more goes to the journal");
+        assert_eq!(accountant.spend().total_microusd(), 3_000_000);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_stored_without_a_cost_is_priced_once_rates_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let journal = ledger_at(&mut app, &path, &PricingTable::new(), false)
+            .await
+            .journal;
+        let records = [
+            stored("a", "claude", 1_000_000, None),
+            stored("b", "claude", 1_000_000, Some(1)),
+        ];
+
+        let unpriced = DurableLedger::rebuild(
+            &records,
+            &PricingTable::new(),
+            journal.clone(),
+            path.clone(),
+        )
+        .unwrap();
+        assert_eq!(unpriced.book.spend().unpriced(), ["claude".to_owned()]);
+
+        let priced = DurableLedger::rebuild(&records, &claude_pricing(), journal, path).unwrap();
+        assert!(priced.book.spend().unpriced().is_empty());
+        // The record that had a cost keeps it; only the other is priced now.
+        assert_eq!(priced.book.spend().total_microusd(), 3_000_001);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_report_sent_to_the_accountant_is_in_the_file_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
+        let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let sent = report("claude", "sonnet", 1_000_000, 10);
+        accountant.send(sent.clone()).await;
+        decision_when(&accountant, |decision| *decision == BudgetDecision::Allowed).await;
+        app.shutdown_all().await.unwrap();
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records.len(), 1);
+        let record = &reopened.records[0];
+        assert_eq!(record.key, sent.correlation_id.to_string());
+        assert_eq!(record.usage, sent.usage);
+        assert_eq!(record.cost_microusd, Some(3_000_150));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_stops_every_later_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), true).await;
+        let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        accountant.send(report("claude", "sonnet", 1_000, 0)).await;
+        let decision = decision_when(&accountant, |decision| {
+            matches!(decision, BudgetDecision::LedgerUnavailable { .. })
+        })
+        .await;
+
+        let BudgetDecision::LedgerUnavailable { ledger, reason } = decision else {
+            unreachable!("matched above");
+        };
+        assert_eq!(ledger, path.display().to_string());
+        assert!(reason.contains("was not written"), "{reason}");
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    // -------------------------------------------------------------------
+    // Setting a request's worst case aside
+    // -------------------------------------------------------------------
+
+    use crate::accounting::budget::{ReleaseBudget, ReserveBudget};
+
+    /// A request for `claude` with 100,000 input tokens. With a 10,000
+    /// token output limit its worst case is $0.30 + $0.15.
+    fn request(key: &str) -> ReserveBudget {
+        ReserveBudget {
+            provider: "claude".to_owned(),
+            model: "sonnet".to_owned(),
+            key: key.to_owned(),
+            input_tokens: 100_000,
+        }
+    }
+
+    const WORST_CASE: u64 = 450_000;
+
+    fn limits() -> HashMap<String, u64> {
+        HashMap::from([("claude".to_owned(), 10_000)])
+    }
+
+    async fn reserving(runtime: &mut ActorRuntime, path: &Path, cap: f64) -> CostAccountant {
+        let mut accountant = with_ledger(runtime, path, claude_pricing(), cap).await;
+        let ledger = accountant.ledger.take().unwrap();
+        accountant.ledger = Some(ledger.with_output_limits(limits()));
+        accountant
+    }
+
+    #[tokio::test]
+    async fn requests_are_refused_once_their_worst_cases_no_longer_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+
+        let (first, hold) = accountant.reserve(&request("a"), 0);
+        assert_eq!(first, BudgetDecision::Allowed);
+        assert_eq!(hold.unwrap().bound_microusd, WORST_CASE);
+        assert_eq!(
+            accountant.reserve(&request("b"), 0).0,
+            BudgetDecision::Allowed
+        );
+
+        // Nothing has been spent yet. Two requests are in flight, and a
+        // third could take the total to $1.35.
+        assert_eq!(accountant.spend().total_microusd(), 0);
+        assert_eq!(
+            accountant.reserve(&request("c"), 0),
+            (
+                BudgetDecision::WouldExceed {
+                    scope: BudgetScope::Total,
+                    limit_microusd: 1_000_000,
+                    committed_microusd: 2 * WORST_CASE,
+                    request_microusd: WORST_CASE,
+                },
+                None
+            )
+        );
+    }
+
+    /// Places a hold for a request and reports `input` tokens for it,
+    /// without saying yet how it ended.
+    fn held_and_reported(accountant: &mut CostAccountant, input: u64) -> RoundSettled {
+        let served = report("claude", "sonnet", input, 0);
+        let key = served.correlation_id.to_string();
+        let (decision, hold) = accountant.reserve(&ReserveBudget { key, ..request("") }, 0);
+        assert_eq!(decision, BudgetDecision::Allowed);
+        assert!(hold.is_some());
+        let (_, posted) = accountant.record_and_detect(&served, 0);
+        assert!(
+            posted.is_none(),
+            "a held request is not posted on its report"
+        );
+        RoundSettled {
+            correlation_id: served.correlation_id,
+            outcome: RoundOutcome::Served,
+        }
+    }
+
+    fn book(accountant: &CostAccountant) -> &SpendLedger {
+        &accountant.ledger.as_ref().unwrap().book
+    }
+
+    #[tokio::test]
+    async fn a_request_served_in_full_costs_what_it_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        let settled = held_and_reported(&mut accountant, 10_000);
+        assert_eq!(book(&accountant).held_microusd(), WORST_CASE);
+        assert_eq!(book(&accountant).total_microusd(), 0);
+
+        let (_, write) = accountant.settle(&settled, 5);
+
+        assert!(matches!(write, Some(JournalWrite::Append(record)) if !record.unsettled_hold));
+        assert_eq!(book(&accountant).total_microusd(), 30_000);
+        assert_eq!(book(&accountant).held_microusd(), 0);
+        assert!(book(&accountant).is_balanced());
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_short_is_charged_its_whole_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        // It reported 10,000 tokens before it broke. More may be billed.
+        let mut settled = held_and_reported(&mut accountant, 10_000);
+        settled.outcome = RoundOutcome::Unknown;
+
+        let (_, write) = accountant.settle(&settled, 5);
+
+        let Some(JournalWrite::Append(record)) = write else {
+            panic!("a charge must be stored: {write:?}");
+        };
+        assert!(record.unsettled_hold);
+        assert_eq!(record.cost_microusd, Some(WORST_CASE));
+        assert_eq!(record.usage.input_tokens, 10_000);
+        assert_eq!(book(&accountant).total_microusd(), WORST_CASE);
+        assert_eq!(book(&accountant).held_microusd(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_short_that_reported_more_than_its_hold_is_charged_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 5.0).await;
+        let mut settled = held_and_reported(&mut accountant, 1_000_000);
+        settled.outcome = RoundOutcome::Unknown;
+
+        accountant.settle(&settled, 5);
+
+        assert_eq!(book(&accountant).total_microusd(), 3_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_served_request_that_reported_no_usage_is_charged_its_whole_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        let settled = held_and_reported(&mut accountant, 0);
+
+        accountant.settle(&settled, 5);
+
+        assert_eq!(book(&accountant).total_microusd(), WORST_CASE);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_was_never_served_gets_its_hold_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        let mut settled = held_and_reported(&mut accountant, 0);
+        settled.outcome = RoundOutcome::NotServed;
+
+        let (_, write) = accountant.settle(&settled, 5);
+
+        assert_eq!(
+            write,
+            Some(JournalWrite::Drop(settled.correlation_id.to_string()))
+        );
+        assert_eq!(book(&accountant).total_microusd(), 0);
+        assert_eq!(book(&accountant).held_microusd(), 0);
+    }
+
+    #[tokio::test]
+    async fn settling_crosses_the_cap_where_the_charge_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 0.5).await;
+        let mut settled = held_and_reported(&mut accountant, 0);
+        settled.outcome = RoundOutcome::Unknown;
+
+        let (events, _) = accountant.settle(&settled, 5);
+
+        // $0.45 of $0.50 is past the 80% warning.
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, BudgetEvent::ThresholdCrossed { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_hold_is_posted_when_it_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        let direct = report("claude", "sonnet", 10_000, 0);
+
+        let (_, posted) = accountant.record_and_detect(&direct, 0);
+        assert!(posted.is_some());
+        let (_, write) = accountant.settle(
+            &RoundSettled {
+                correlation_id: direct.correlation_id,
+                outcome: RoundOutcome::Unknown,
+            },
+            5,
+        );
+
+        assert_eq!(write, None);
+        assert_eq!(book(&accountant).total_microusd(), 30_000);
+    }
+
+    #[tokio::test]
+    async fn releasing_a_hold_makes_room_for_another_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        accountant.reserve(&request("a"), 0);
+        accountant.reserve(&request("b"), 0);
+        assert!(matches!(
+            accountant.reserve(&request("c"), 0).0,
+            BudgetDecision::WouldExceed { .. }
+        ));
+
+        accountant.ledger.as_mut().unwrap().book.release("b", 0);
+
+        assert_eq!(
+            accountant.reserve(&request("c"), 0).0,
+            BudgetDecision::Allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_cap_is_held_against_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(
+            &mut app,
+            &dir.path().join("spend.db"),
+            &claude_pricing(),
+            false,
+        )
+        .await
+        .with_output_limits(limits());
+        let mut accountant = CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(
+                claude_pricing(),
+                crate::accounting::Budget::usd(100.0).provider("claude", 0.5),
+            )
+        };
+
+        assert_eq!(
+            accountant.reserve(&request("a"), 0).0,
+            BudgetDecision::Allowed
+        );
+        assert!(matches!(
+            accountant.reserve(&request("b"), 0).0,
+            BudgetDecision::WouldExceed {
+                scope: BudgetScope::Provider(_),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_a_ledger_reserving_is_the_plain_check() {
+        let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(0.01));
+
+        // The worst case is far over the cap, and without a ledger nothing
+        // is set aside, so the request goes as it always did.
+        assert_eq!(
+            accountant.reserve(&request("a"), 0),
+            (BudgetDecision::Allowed, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_allowed_request_already_has_its_hold_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        let budget = crate::accounting::Budget::usd(1.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let decision = accountant.ask(request("a")).await.unwrap();
+        assert_eq!(decision, BudgetDecision::Allowed);
+
+        // Read through a second connection, as a process starting after a
+        // kill would: the hold is there the moment the answer is.
+        {
+            let database = libsql::Builder::new_local(&path).build().await.unwrap();
+            let mut rows = database
+                .connect()
+                .unwrap()
+                .query("SELECT key, bound_microusd FROM holds", ())
+                .await
+                .unwrap();
+            let row = rows.next().await.unwrap().expect("one hold");
+            assert_eq!(row.get::<String>(0).unwrap(), "a");
+            assert_eq!(
+                row.get::<i64>(1).unwrap(),
+                i64::try_from(WORST_CASE).unwrap()
+            );
+        }
+
+        // The process ends without the request reporting back. The next one
+        // to open the file counts the hold in full.
+        app.shutdown_all().await.unwrap();
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records.len(), 1);
+        assert!(reopened.records[0].unsettled_hold);
+        assert_eq!(reopened.records[0].cost_microusd, Some(WORST_CASE));
+    }
+
+    #[tokio::test]
+    async fn a_released_request_leaves_no_hold_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        let budget = crate::accounting::Budget::usd(0.5).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        assert_eq!(
+            accountant.ask(request("a")).await.unwrap(),
+            BudgetDecision::Allowed
+        );
+        assert!(matches!(
+            accountant.ask(request("b")).await.unwrap(),
+            BudgetDecision::WouldExceed { .. }
+        ));
+        accountant
+            .send(ReleaseBudget {
+                key: "a".to_owned(),
+            })
+            .await;
+        assert_eq!(
+            accountant.ask(request("b")).await.unwrap(),
+            BudgetDecision::Allowed
+        );
+        accountant
+            .send(ReleaseBudget {
+                key: "b".to_owned(),
+            })
+            .await;
+        // Mailboxes are first in, first out: this answer comes after the
+        // release before it was handled.
+        accountant.ask(GetUsage).await.unwrap();
+        app.shutdown_all().await.unwrap();
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert!(reopened.records.is_empty(), "{:?}", reopened.records);
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_cannot_be_written_refuses_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), true)
+            .await
+            .with_output_limits(limits());
+        let budget = crate::accounting::Budget::usd(1.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let decision = accountant.ask(request("a")).await.unwrap();
+
+        assert!(
+            matches!(decision, BudgetDecision::LedgerUnavailable { .. }),
+            "{decision:?}"
+        );
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_before_dispatch_gives_its_hold_back() {
+        use crate::messages::{LLMRequest, Message};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        // Room for one request's $0.15 of output and not for two.
+        let budget = crate::accounting::Budget::usd(0.2).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+        let request = || LLMRequest {
+            correlation_id: CorrelationId::new(),
+            agent_id: AgentId::new(),
+            messages: vec![Message::user("hi")],
+            tools: None,
+            sampling: None,
+            tool_choice: None,
+        };
+
+        let hold = crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+            .await
+            .expect("the first request fits");
+        let refused = crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+            .await
+            .err()
+            .expect("a second does not fit beside it");
+        assert!(refused.is_budget_exceeded());
+
+        // The caller is stopped before the request is handed to a provider.
+        drop(hold);
+
+        let again = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+                    .await
+                {
+                    Ok(hold) => return hold,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .expect("the hold was never given back");
+
+        // Handed to a provider, the hold is the provider's to settle.
+        again.handed_over();
+        assert!(matches!(
+            accountant.ask(request_named("after")).await.unwrap(),
+            BudgetDecision::WouldExceed { .. }
+        ));
+        app.shutdown_all().await.unwrap();
+    }
+
+    fn request_named(key: &str) -> ReserveBudget {
+        ReserveBudget {
+            input_tokens: 1,
+            ..request(key)
+        }
+    }
+
+    /// Reserves and settles `rounds` requests from each of `callers` tasks
+    /// at once, and returns how many requests were settled as a cost.
+    ///
+    /// Every third request ends without being served, so its hold is
+    /// dropped; the others end unknown and are charged.
+    async fn burst(accountant: &ActorHandle, callers: usize, rounds: usize) -> usize {
+        let tasks: Vec<_> = (0..callers)
+            .map(|caller| {
+                let accountant = accountant.clone();
+                tokio::spawn(async move {
+                    let mut charged = 0;
+                    for round in 0..rounds {
+                        let id = CorrelationId::new();
+                        let decision = accountant
+                            .ask(request_named(&id.to_string()))
+                            .await
+                            .expect("the accountant answers");
+                        assert_eq!(decision, BudgetDecision::Allowed);
+                        let outcome = if (caller + round) % 3 == 0 {
+                            RoundOutcome::NotServed
+                        } else {
+                            charged += 1;
+                            RoundOutcome::Unknown
+                        };
+                        accountant
+                            .send(RoundSettled {
+                                correlation_id: id,
+                                outcome,
+                            })
+                            .await;
+                    }
+                    charged
+                })
+            })
+            .collect();
+        let mut charged = 0;
+        for task in tasks {
+            charged += task.await.expect("no caller panicked");
+        }
+        charged
+    }
+
+    /// Far more requests at once than either mailbox holds. Before the
+    /// accountant sent one batch at a time, it and the journal could each
+    /// end up waiting for room in the other's mailbox, and neither answered
+    /// again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifteen_hundred_requests_at_once_are_all_answered_and_all_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        let budget = crate::accounting::Budget::usd(100_000.0)
+            .to_config()
+            .unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let charged = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            burst(&accountant, 1_500, 2),
+        )
+        .await
+        .expect("the accountant and the journal stopped answering");
+
+        // Nothing was dropped on the way to the file: stopping sends what is
+        // still queued, and the file then holds one record for each request
+        // that was charged. A lost settlement would leave a hold, which
+        // opening the file turns into one record too many.
+        app.shutdown_all().await.unwrap();
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(charged, 2_000);
+        assert_eq!(reopened.records.len(), charged);
+    }
+
+    #[test]
+    fn writes_decided_while_the_journal_is_busy_go_out_together_and_in_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = ActonApp::launch_async().await;
+            let mut ledger = ledger_at(
+                &mut app,
+                &dir.path().join("spend.db"),
+                &claude_pricing(),
+                false,
+            )
+            .await;
+            let drop_of = |key: &str| Some(JournalWrite::Drop(key.to_owned()));
+
+            let (_, first) = ledger
+                .dispatch(drop_of("a"))
+                .expect("nothing is outstanding");
+            assert_eq!(first.writes, [JournalWrite::Drop("a".to_owned())]);
+
+            // The journal has not answered, so these wait.
+            assert!(ledger.dispatch(drop_of("b")).is_none());
+            assert!(ledger.dispatch(drop_of("c")).is_none());
+            assert!(ledger.dispatch(None).is_none());
+
+            // The answer arrives.
+            ledger.awaiting_journal = false;
+            let (_, second) = ledger.dispatch(None).expect("two writes are queued");
+            assert_eq!(
+                second.writes,
+                [
+                    JournalWrite::Drop("b".to_owned()),
+                    JournalWrite::Drop("c".to_owned())
+                ]
+            );
+            assert!(ledger.dispatch(None).is_none(), "nothing is left to send");
+            app.shutdown_all().await.unwrap();
+        });
     }
 }

@@ -619,6 +619,7 @@ impl TelemetryFileConfig {
 /// total_usd = 5.00
 /// warn_at_percent = 80        # optional, default 80; 0 disables warnings
 /// allow_unpriced = false      # optional, default false
+/// ledger = "spend.db"         # optional; keeps spending across restarts
 ///
 /// [budget.providers]
 /// claude = 2.00               # keyed by configured provider name
@@ -643,6 +644,12 @@ pub struct BudgetFileConfig {
     /// refusing the next request. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unpriced: Option<bool>,
+
+    /// A file to keep spending in, so the cap survives a restart. Relative
+    /// paths are read from the working directory. See
+    /// [`Budget::ledger`](crate::accounting::Budget::ledger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<std::path::PathBuf>,
 
     /// Per-provider caps in dollars, keyed by configured provider name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3141,6 +3148,7 @@ local = 0.25
     #[test]
     fn budget_survives_a_serialization_round_trip() {
         let config = ActonAIConfig::new().with_budget(BudgetFileConfig {
+            ledger: None,
             total_usd: Some(5.0),
             warn_at_percent: Some(90),
             allow_unpriced: None,
