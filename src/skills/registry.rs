@@ -4,7 +4,7 @@
 
 use super::types::{LoadedSkill, SkillInfo, SkillsError};
 use agent_skills::Skill;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Registry of loaded skills.
@@ -14,7 +14,7 @@ use std::path::Path;
 #[derive(Debug, Default)]
 pub struct SkillRegistry {
     /// Skills indexed by name
-    skills: HashMap<String, LoadedSkill>,
+    skills: BTreeMap<String, LoadedSkill>,
 }
 
 impl SkillRegistry {
@@ -22,7 +22,7 @@ impl SkillRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            skills: HashMap::new(),
+            skills: BTreeMap::new(),
         }
     }
 
