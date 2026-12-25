@@ -88,7 +88,7 @@ Add `--record runs/` to keep a complete record of a run as JSON: every request a
 
 Add `--trajectory FILE` to write the run as an ATIF trajectory for an eval harness. The [Harbor adapter](https://github.com/Govcraft/acton-ai/tree/main/integrations/harbor) runs acton-ai on Harbor benchmarks such as Terminal-Bench.
 
-`acton-ai eval JOB --dataset cases.jsonl` runs a job over a file of cases, checks each answer, repeats trials, compares the pass rate with an earlier run and exits nonzero on a regression. See [Evaluate a job](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job).
+`acton-ai eval JOB --dataset cases.jsonl` runs a job over a file of cases, checks each answer, repeats trials, compares the pass rate with an earlier run and exits nonzero on a regression. See [Evaluate a job](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job). `acton-ai case RECORD` turns the record of a run that went wrong into one of those cases.
 
 ## Run the agent loop on an ESP32
 

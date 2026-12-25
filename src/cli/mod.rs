@@ -119,6 +119,16 @@ pub enum Commands {
     )]
     Eval(commands::eval::EvalArgs),
 
+    /// Turn the record of a run into a case for `eval`.
+    #[command(
+        long_about = "Read a run record and write the input that run was given as one \
+                            case of an eval dataset, with the checks its answer should have \
+                            met. Only the input is taken from the record. Values marked as \
+                            credentials are replaced with [redacted]; private data is not \
+                            recognised, so read the case before committing it."
+    )]
+    Case(commands::eval::case::CaseArgs),
+
     /// Manage persistent sessions (list, show, delete).
     Session(commands::session::SessionArgs),
 
@@ -224,6 +234,7 @@ pub async fn run(cli: Cli) -> i32 {
         Commands::Eval(args) => {
             commands::eval::execute(args, &output, source, provider, &cli.trust).await
         }
+        Commands::Case(args) => commands::eval::case::execute(args, &output, source),
         Commands::Session(args) => {
             commands::session::execute(args, &output, source, provider).await
         }

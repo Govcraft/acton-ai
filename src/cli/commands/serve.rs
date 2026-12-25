@@ -492,6 +492,10 @@ mod tests {
 
     const RUNNING: u8 = 0;
     const DRAINING: u8 = 1;
+    /// The longest a wait here may take. Nothing waits this long unless it
+    /// is stuck: a loaded CI runner has taken more than five seconds to
+    /// print the backtrace of a pass that panics on purpose.
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     impl Bench {
         /// `panics` names the ticks whose pass panics instead of waiting.
@@ -540,7 +544,7 @@ mod tests {
         }
 
         async fn next_pass(&mut self) -> u64 {
-            tokio::time::timeout(Duration::from_secs(5), self.started.recv())
+            tokio::time::timeout(PATIENCE, self.started.recv())
                 .await
                 .expect("a pass starts")
                 .expect("the pass channel is open")
@@ -553,7 +557,7 @@ mod tests {
         }
 
         async fn drained(&mut self) {
-            tokio::time::timeout(Duration::from_secs(5), &mut self.drained)
+            tokio::time::timeout(PATIENCE, &mut self.drained)
                 .await
                 .expect("serve drains")
                 .expect("serve says it drained");

@@ -705,6 +705,25 @@ async fn a_run_that_is_killed_leaves_its_record_and_trajectory() {
         record.rounds.len() == 2 && !record.rounds[1].tool_calls.is_empty()
     })
     .await;
+    // The trajectory is written after the record, as a second file. Killing
+    // the run between the two would leave it one reply behind, which is
+    // whole and true but not what the rest of this test reads.
+    let trajectory_path = dir.path().join("trajectory.json");
+    let caught_up = async {
+        loop {
+            let tokens = std::fs::read_to_string(&trajectory_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .map(|trajectory| trajectory["final_metrics"]["total_prompt_tokens"].clone());
+            if tokens == Some(json!(3000)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), caught_up)
+        .await
+        .expect("the trajectory is written while the run goes");
     // No warning and no chance to tidy up, as a task timeout gives none.
     run.kill().await.expect("the run is killed");
 
@@ -718,10 +737,9 @@ async fn a_run_that_is_killed_leaves_its_record_and_trajectory() {
     assert_eq!(record.usage.input_tokens, 3000);
 
     // What an eval harness reads for tokens after its timeout.
-    let trajectory: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("trajectory.json")).expect("a trajectory"),
-    )
-    .expect("the trajectory is whole JSON");
+    let trajectory: Value =
+        serde_json::from_str(&std::fs::read_to_string(&trajectory_path).expect("a trajectory"))
+            .expect("the trajectory is whole JSON");
     assert_eq!(trajectory["final_metrics"]["total_prompt_tokens"], 3000);
     assert_eq!(trajectory["final_metrics"]["total_completion_tokens"], 150);
     assert_eq!(trajectory["extra"]["acton_ai"]["meta"]["status"], "running");

@@ -14,6 +14,7 @@
 //! - [`report`] prints what was found.
 
 mod bench;
+pub mod case;
 mod checks;
 mod dataset;
 mod report;
