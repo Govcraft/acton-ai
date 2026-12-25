@@ -217,6 +217,38 @@ pub(super) fn usable() -> bool {
     !classic && !dumb && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// Makes the window empty for the chat to draw on, when the chat is going
+/// to show the pinned input box. A piped run, a `--json` run and the line
+/// prompt are sent nothing.
+pub(super) fn start_on_an_empty_window() {
+    use std::io::Write as _;
+
+    if !usable() {
+        return;
+    }
+    let Ok((_, rows)) = crossterm::terminal::size() else {
+        return;
+    };
+    // A terminal that takes nothing is one the chat is about to find out
+    // about on its own.
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(emptied(rows).as_bytes());
+    let _ = out.flush();
+}
+
+/// What empties a window of `rows` rows without losing what is on it.
+///
+/// Erasing the screen would do it, and on most terminals what was erased
+/// is gone. Moving down as many rows as the window has instead scrolls
+/// every row down to the cursor's off the top, into the terminal's own
+/// scrollback, where it is still a scroll away. The cursor then goes to
+/// the top, and what is left under it, if anything was, is erased.
+fn emptied(rows: u16) -> String {
+    let mut out = "\n".repeat(usize::from(rows));
+    out.push_str("\x1b[H\x1b[J");
+    out
+}
+
 /// Puts the terminal in the mode the chat needs, and back when dropped,
 /// whichever way the chat ends.
 struct TerminalMode;
@@ -776,6 +808,29 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chat_starts_on_an_empty_window_and_what_was_there_is_a_scroll_away() {
+        // A shell's lines fill part of the window, or all of it.
+        for lines in [3_u16, 10] {
+            let mut terminal = vt100::Parser::new(10, 40, 100);
+            for n in 1..=lines {
+                terminal.process(format!("line {n}\r\n").as_bytes());
+            }
+            terminal.process(emptied(10).as_bytes());
+
+            let screen = terminal.screen();
+            assert_eq!(screen.contents(), "", "{lines} lines");
+            assert_eq!(screen.cursor_position(), (0, 0), "{lines} lines");
+
+            // One window's height back, which is all there was.
+            terminal.set_scrollback(10);
+            let kept = terminal.screen().contents();
+            for n in 1..=lines {
+                assert!(kept.contains(&format!("line {n}")), "{kept:?}");
+            }
+        }
+    }
     use crate::actor_host::ActorHost;
     use crate::cli::approval::Answer;
     use crate::policy::ToolInvocation;

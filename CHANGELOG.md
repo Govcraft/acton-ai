@@ -464,6 +464,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - The chat starts on an empty window. What was on the screen is moved
+    into the terminal's scrollback, not erased, and is a scroll away. Piped
+    and `--json` runs and the line prompt are sent nothing.
   - The model is told, in an interactive chat on this screen only, that its
     answers are formatted and that command output keeps its colours. The
     note is added on each run and is not stored with the session, and a

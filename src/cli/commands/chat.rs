@@ -289,6 +289,7 @@ pub async fn execute<'a>(
                 sandboxed: rt.ai.sandbox_config().is_some(),
                 instruction_files: rt.context_sources().len(),
             };
+            crate::cli::chat_ui::start_on_an_empty_window();
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
 
             // Per-turn persistence: each finished turn (and its tool-result

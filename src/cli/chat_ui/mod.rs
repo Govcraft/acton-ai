@@ -168,6 +168,13 @@ pub fn formats_answers() -> bool {
     live::usable() && crate::cli::output::OutputWriter::use_colors()
 }
 
+/// Empties the window before an interactive chat draws its banner and its
+/// input box. What was on the screen moves into the terminal's scrollback.
+/// Does nothing unless the chat is going to show the pinned input box.
+pub fn start_on_an_empty_window() {
+    live::start_on_an_empty_window();
+}
+
 /// Run the interactive chat REPL.
 ///
 /// Drives a reedline-based input loop, dispatches slash commands, and streams
