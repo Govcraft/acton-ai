@@ -4,7 +4,11 @@
 
 ## First run
 
-With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses `claude-opus-5-6`. For any other setup, write a config file first.
+With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses `claude-opus-5-6`.
+
+With no config file and no Anthropic key, `acton-ai chat` in a terminal asks which model to use before it starts. It lists what the machine has: an Ollama server and its models (at `OLLAMA_HOST`, or `localhost:11434`), and whether `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are set. It can also take the address of any server that speaks OpenAI's API, and asks that server for its models without sending it a key. The arrow keys choose, Enter selects, and Esc goes back a step or leaves. The answer is written to `./acton-ai.toml`, or to `~/.config/acton-ai/config.toml` for every project, and the chat starts with it. A file that exists is never changed.
+
+The question is asked only of a person: a piped run, `--message`, `--json`, `--config`, `--provider` and `ACTON_AI_CHAT_UI=classic` get the error that names `init` instead. To write the file without the question:
 
 ```bash
 # Use the provider whose API key is in the environment
@@ -184,6 +188,56 @@ The input box changes its mark and colour while it holds a command, and the stat
 - **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
 
 The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, doesn't run commands.
+
+## Settings
+
+`/settings` in a chat, and `acton-ai settings` in the shell, list the settings a chat runs with: what each is, and whether it came from a flag, the environment, the configuration file or the default. An API key is never shown, only whether one is set and where from.
+
+```text
+› /settings
+
+  Settings                                saved in ~/.config/acton-ai/config.toml
+
+  Model
+  › provider           local                    config file
+    model              gemma                    config file
+    reasoning effort   the model's own          default
+    temperature        0.7                      config file
+  Safety
+    approval           asks before changes      --approval flag
+    sandbox            on                       default
+    spend cap          none                     default
+```
+
+Move with the arrow keys and press Enter to change the marked setting, or do it in one line:
+
+```text
+/settings                       list them
+/settings approval              choose a value for one
+/settings temperature 0.2       change one for this chat
+/settings context 65536 --save  save one to the configuration file
+/settings effort default        go back to the default
+```
+
+Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
+
+**This chat or every chat.** A change is for the chat it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
+
+**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. One case is different: a chat whose configuration gives the provider an effort or a temperature cannot go back to `default` while it runs, because the provider sends that value with every request that names no other. `/settings temperature default` says so, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
+
+**Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
+
+From the shell, the same list and the same checks, always saved:
+
+```bash
+acton-ai settings                       # the list, with each setting's key
+acton-ai settings --json                # the same for a script
+acton-ai settings set temperature 0.2   # NAME is a setting's name or its key
+acton-ai settings set "spend cap" 5
+acton-ai settings unset temperature     # back to the default
+```
+
+`settings set` asks for the same typed word before it loosens safety, and refuses when nobody is at a terminal to type it. A chat that is already open keeps what it started with.
 
 ## Project memory
 

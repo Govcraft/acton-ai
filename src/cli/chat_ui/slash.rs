@@ -18,6 +18,9 @@ pub enum SlashAction<'a> {
     History,
     /// `/retry` — resend the previous user message.
     Retry,
+    /// `/settings`, `/config` or `/options` — show or change settings.
+    /// Carries what follows the command.
+    Settings(&'a str),
     /// `/receipt` — what the last turn took.
     Receipt,
     /// `/exit`, `/quit`, or `/q`.
@@ -36,11 +39,13 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         return SlashAction::NotSlash;
     }
     let cmd = trimmed.split_whitespace().next().unwrap_or("/");
+    let rest = trimmed[cmd.len()..].trim();
     match cmd {
         "/help" | "/?" => SlashAction::Help,
         "/clear" => SlashAction::Clear,
         "/history" => SlashAction::History,
         "/retry" => SlashAction::Retry,
+        "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
         "/receipt" => SlashAction::Receipt,
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
@@ -53,6 +58,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /clear            clear the conversation history\n  \
      /history          list messages in the current session\n  \
      /retry            resend the previous user message\n  \
+     /settings         show the settings and change one\n  \
+     /settings NAME VALUE [--save]\n  \
+     \x20                 change one for this chat, or for every chat\n  \
      /receipt          show what the last turn took and where its record is\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
@@ -65,11 +73,12 @@ pub const HELP_TEXT: &str = "Commands:\n  \
 /// The commands Tab offers, with what each does. One name per command: the
 /// aliases still work when typed, and offering them too would only make the
 /// list longer.
-pub const COMMANDS: [(&str, &str); 6] = [
+pub const COMMANDS: [(&str, &str); 7] = [
     ("/help", "show the commands and keys"),
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
+    ("/settings", "show the settings and change one"),
     ("/receipt", "show what the last turn took"),
     ("/exit", "end the session"),
 ];
@@ -124,6 +133,17 @@ mod tests {
         // whether to consume the args.
         assert_eq!(parse("/clear --force"), SlashAction::Clear);
         assert_eq!(parse("/history 10"), SlashAction::History);
+    }
+
+    #[test]
+    fn settings_carries_what_follows_it() {
+        assert_eq!(parse("/settings"), SlashAction::Settings(""));
+        assert_eq!(parse("/options"), SlashAction::Settings(""));
+        assert_eq!(parse("/config  effort"), SlashAction::Settings("effort"));
+        assert_eq!(
+            parse("  /settings approval auto --save  "),
+            SlashAction::Settings("approval auto --save")
+        );
     }
 
     #[test]

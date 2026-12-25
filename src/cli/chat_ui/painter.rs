@@ -51,6 +51,8 @@ const FIRST_SCREEN: &str = "\x1b[?1049l";
 pub(crate) struct Painter<W: Write> {
     out: W,
     colors: bool,
+    /// Whether the product's violet can be shown as itself.
+    violet: bool,
     width: usize,
     height: usize,
     /// How many rows there are from the row the next line of output goes
@@ -84,6 +86,7 @@ impl<W: Write> Painter<W> {
         Self {
             out,
             colors,
+            violet: false,
             width: width.max(1),
             height,
             below: below.clamp(1, height),
@@ -248,7 +251,7 @@ impl<W: Write> Painter<W> {
             if index > 0 {
                 text.push_str("\r\n");
             }
-            styled_into(&mut text, row, self.colors);
+            styled_into(&mut text, row, self.colors, self.violet);
             text.push_str("\x1b[K");
         }
         text.push_str("\x1b[J");
@@ -291,15 +294,23 @@ impl<W: Write> Painter<W> {
     }
 
     fn styled(&mut self, line: &Line) {
-        styled_into(&mut self.pending, line, self.colors);
+        styled_into(&mut self.pending, line, self.colors, self.violet);
+    }
+
+    /// Says whether the terminal has the 256 colours the product's violet
+    /// is one of. Without them the marks that carry it are cyan, one of
+    /// the terminal's own sixteen.
+    pub(crate) fn with_violet(mut self, violet: bool) -> Self {
+        self.violet = violet;
+        self
     }
 }
 
 /// Adds `line` to `out` as the terminal is to be sent it.
-fn styled_into(out: &mut String, line: &Line, colors: bool) {
+fn styled_into(out: &mut String, line: &Line, colors: bool, violet: bool) {
     for span in &line.0 {
         let codes = if colors {
-            codes_of(span.tone)
+            codes_of(span.tone, violet)
         } else {
             String::new()
         };
@@ -315,12 +326,56 @@ fn styled_into(out: &mut String, line: &Line, colors: bool) {
     }
 }
 
+/// Whether a terminal that names itself so shows 256 colours: `TERM` and
+/// `COLORTERM` as the environment has them.
+///
+/// A terminal that has only sixteen may read the three numbers of a
+/// 256-colour code as three codes of its own, one of which is blink, so
+/// the answer is yes only where the terminal says so.
+pub(crate) fn shows_256_colors(term: Option<&str>, colorterm: Option<&str>) -> bool {
+    /// Terminals whose name does not say what all of them can do.
+    const KNOWN: [&str; 7] = [
+        "alacritty",
+        "foot",
+        "ghostty",
+        "kitty",
+        "wezterm",
+        "contour",
+        "rio",
+    ];
+    if colorterm.is_some_and(|value| !value.trim().is_empty()) {
+        return true;
+    }
+    let term = term.unwrap_or_default().to_lowercase();
+    term.contains("256color")
+        || term.contains("direct")
+        || KNOWN.iter().any(|name| term.contains(name))
+}
+
+/// [`shows_256_colors`] for the terminal this process is on.
+pub(crate) fn terminal_shows_256_colors() -> bool {
+    // Every console of a Windows that can run this program shows them, and
+    // none of them sets TERM.
+    cfg!(windows)
+        || shows_256_colors(
+            std::env::var("TERM").ok().as_deref(),
+            std::env::var("COLORTERM").ok().as_deref(),
+        )
+}
+
+/// The product's violet, the one colour that is not the terminal's own:
+/// 256-colour 99, the same violet as the name in the banner.
+const VIOLET: &str = "38;5;99";
+
 /// The parameters of the escape sequence that gives a tone its look. Every
-/// colour is one of the terminal's own sixteen, which the person's theme
-/// has already made readable on their background. Only a command's own
-/// output can ask for another.
-fn codes_of(tone: Tone) -> String {
+/// colour but one is one of the terminal's own sixteen, which the person's
+/// theme has already made readable on their background. The one is the
+/// product's violet, on the two marks that carry it, where the terminal
+/// has it (`violet`). Only a command's own output can ask for another.
+fn codes_of(tone: Tone, violet: bool) -> String {
     let fixed = match tone {
+        Tone::Brand if violet => VIOLET,
+        Tone::Brand => "36",
         Tone::Plain => "",
         Tone::Dim | Tone::Comment => "2",
         Tone::Strong => "1",
@@ -917,5 +972,34 @@ mod tests {
             "{rows:?}"
         );
         assert!(!terminal.parser.screen().alternate_screen());
+    }
+    #[test]
+    fn the_brand_marks_are_violet_where_the_terminal_has_it_and_cyan_where_not() {
+        let mark = Line::of(Tone::Brand, "● ").with(Tone::Plain, "answer");
+        let shown = |colors: bool, violet: bool| {
+            let mut out = String::new();
+            styled_into(&mut out, &mark, colors, violet);
+            out
+        };
+        assert_eq!(shown(true, true), "\x1b[38;5;99m● \x1b[0manswer");
+        assert_eq!(shown(true, false), "\x1b[36m● \x1b[0manswer");
+        assert_eq!(shown(false, true), "● answer", "no colours means none");
+        // Nothing else takes the violet: words stay on the terminal's own.
+        for tone in [Tone::Accent, Tone::Title, Tone::Name, Tone::Link] {
+            assert!(!codes_of(tone, true).contains("38;5"), "{tone:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_is_asked_for_violet_only_when_it_says_it_has_256_colors() {
+        assert!(shows_256_colors(Some("xterm-256color"), None));
+        assert!(shows_256_colors(Some("tmux-256color"), None));
+        assert!(shows_256_colors(Some("xterm-kitty"), None));
+        assert!(shows_256_colors(Some("xterm"), Some("truecolor")));
+        assert!(!shows_256_colors(Some("xterm"), None));
+        assert!(!shows_256_colors(Some("xterm"), Some(" ")));
+        assert!(!shows_256_colors(Some("linux"), None));
+        assert!(!shows_256_colors(Some("vt100"), None));
+        assert!(!shows_256_colors(None, None));
     }
 }

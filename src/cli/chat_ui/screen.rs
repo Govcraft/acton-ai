@@ -27,7 +27,9 @@ use super::receipt::{tokens_in_short, Brief, Spend};
 use super::shell::{self, Ending, Shared};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{Did, Kept, Viewer};
-use super::{question, slash, tool_render, tool_view};
+use super::{question, settings_view, slash, tool_render, tool_view};
+
+mod settings;
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -65,6 +67,10 @@ const QUIET_MODEL: Duration = Duration::from_secs(10);
 /// How many outputs are kept for the person to open. The oldest goes when
 /// one more comes.
 const KEPT_OUTPUTS: usize = 20;
+
+/// How much text the kept outputs may hold between them. One command can
+/// print a megabyte, and twenty of those are not worth their memory.
+const KEPT_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long the row that answers a key with nothing to do stays up.
 const NOTICE: Duration = Duration::from_secs(4);
@@ -119,6 +125,8 @@ pub(crate) enum Effect {
     Quit,
     /// The person's answer to an approval question.
     Answer { ticket: u64, answer: Answer },
+    /// Something for the settings keeper.
+    Settings(settings_view::Ask),
 }
 
 /// How a turn came to its end.
@@ -313,6 +321,9 @@ pub(crate) struct Screen {
     said_trimmed: bool,
     /// The turn the chat itself is running, once it has started.
     own_turn: Option<TurnId>,
+    /// `/settings`: the panel, a change waiting for its word, and whether
+    /// the keeper has yet to answer.
+    settings: settings::Settings,
     /// What the person answered when asked about a call of this turn, by
     /// the call's id.
     answered: Vec<(String, Answer)>,
@@ -367,6 +378,7 @@ impl Screen {
             context: None,
             said_trimmed: false,
             own_turn: None,
+            settings: settings::Settings::default(),
             answered: Vec::new(),
             brief: None,
             failure: Vec::new(),
@@ -421,7 +433,9 @@ impl Screen {
     /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
-        if self.held {
+        // A message typed before `/settings` was answered waits until the
+        // person is done there: it is not sent under a panel.
+        if self.held || self.settings.holds_the_box() {
             return;
         }
         if let Some(next) = self.queued.pop_front() {
@@ -698,7 +712,9 @@ impl Screen {
     /// Whether what is in the input box is a command for the person's own
     /// shell.
     fn writing_command(&self) -> bool {
-        self.composer.text().starts_with(shell::MARK)
+        // While a change to a setting waits for its word, what is typed is
+        // an answer to that and nothing else, whatever it starts with.
+        !self.settings.holds_the_box() && self.composer.text().starts_with(shell::MARK)
     }
 
     // ---------------------------------------------------------------------
@@ -917,14 +933,7 @@ impl Screen {
             }
         }
         if let Some(rows) = view.whole {
-            if self.kept.len() == KEPT_OUTPUTS {
-                self.kept.remove(0);
-                // The view holds its output by where it is in the list.
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.moved_up();
-                }
-            }
-            self.kept.push(Kept {
+            self.keep(Kept {
                 title: head.clone(),
                 rows,
             });
@@ -1134,7 +1143,7 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        if self.asking.is_empty() && self.viewer.is_none() {
+        if self.asking.is_empty() && self.viewer.is_none() && !self.settings.panel_is_open() {
             self.composer.insert_str(text);
         }
     }
@@ -1149,6 +1158,17 @@ impl Screen {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        // A key that opens an output, or is pressed over one, is still a
+        // key pressed right behind an answer: the answer is taken back, as
+        // it is by any other key, and the question waits for them to stop.
+        if self.viewer.is_some() || (control && key.code == KeyCode::Char('o')) {
+            if let Some(asking) = self.asking.front_mut() {
+                if asking.chosen.take().is_some() {
+                    asking.typing = true;
+                    asking.asked = at;
+                }
+            }
+        }
         // While an output covers the window every key is for it: none is
         // typed into the box, and none answers a question.
         if let Some(viewer) = &mut self.viewer {
@@ -1199,6 +1219,10 @@ impl Screen {
             if let Some(answer) = answer {
                 asking.chosen = Some((answer, 0));
             }
+            return;
+        }
+
+        if self.settings_key(key) {
             return;
         }
 
@@ -1255,6 +1279,23 @@ impl Screen {
             KeyCode::Char('n') if control => self.composer.down(),
             KeyCode::Char(c) if !control && !alt => self.composer.insert(c),
             _ => {}
+        }
+    }
+
+    /// Keeps an output for the person to open, and lets the oldest go
+    /// while there are more than [`KEPT_OUTPUTS`] or they hold more than
+    /// [`KEPT_BYTES`] between them. The newest is kept whatever its size.
+    fn keep(&mut self, kept: Kept) {
+        self.kept.push(kept);
+        while self.kept.len() > 1
+            && (self.kept.len() > KEPT_OUTPUTS
+                || self.kept.iter().map(Kept::bytes).sum::<usize>() > KEPT_BYTES)
+        {
+            self.kept.remove(0);
+            // The view holds its output by where it is in the list.
+            if let Some(viewer) = &mut self.viewer {
+                viewer.moved_up();
+            }
         }
     }
 
@@ -1382,7 +1423,7 @@ impl Screen {
         // it with no gap.
         let (mark, block, said) = match shell::command_in(&text) {
             Some(command) => (Line::of(Tone::Busy, "! "), Block::Shell, command),
-            None => (Line::of(Tone::Accent, "› "), Block::User, text.trim()),
+            None => (Line::of(Tone::Brand, "› "), Block::User, text.trim()),
         };
         if block == Block::Shell && self.last_block == Some(Block::Shell) {
             // Set apart from the command before it.
@@ -1510,7 +1551,7 @@ impl Screen {
             return Vec::new();
         };
         let mut row = if self.answer_rows == 0 && self.partial_rows == 0 {
-            Line::of(Tone::Accent, "● ")
+            Line::of(Tone::Brand, "● ")
         } else {
             Line::plain("  ")
         };
@@ -1672,6 +1713,11 @@ impl Screen {
             ));
         }
 
+        // The settings panel takes what the terminal has left above the
+        // box, the rule and the status row.
+        let spare = self.height.saturating_sub(rows.len() + 5);
+        rows.extend(self.settings.panel_rows(room, spare));
+
         // The box takes the colour of the mark while it holds a command.
         let rule = if self.writing_command() {
             Line::of(Tone::Busy, "─".repeat(room))
@@ -1707,13 +1753,16 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: self.asking.is_empty().then_some(caret),
+            caret: (self.asking.is_empty() && !self.settings.panel_is_open()).then_some(caret),
         }
     }
 
     /// The input box's rows and where the cursor is among them.
     fn input_rows(&self, room: usize) -> (Vec<Line>, (usize, usize)) {
         let inner = room.saturating_sub(2).max(1);
+        if let Some(row) = self.settings.box_row(self.composer.is_empty(), inner) {
+            return (vec![row], (0, 2));
+        }
         if self.composer.is_empty() {
             let hint = if !self.asking.is_empty() {
                 "Answer the question above with y, a or n"
@@ -1722,7 +1771,7 @@ impl Screen {
             } else {
                 "Message the model, / for commands, ! to run a command yourself"
             };
-            let row = Line::of(Tone::Accent, "› ").with(Tone::Dim, truncate(hint, inner));
+            let row = Line::of(Tone::Brand, "› ").with(Tone::Dim, truncate(hint, inner));
             return (vec![row], (0, 2));
         }
         let (mut lines, cursor_line, mut cursor_offset) = self.composer.lines_and_cursor();
@@ -1783,7 +1832,7 @@ impl Screen {
                 let lead = if index == 0 && command {
                     Line::of(Tone::Busy, "! ")
                 } else if index == 0 {
-                    Line::of(Tone::Accent, "› ")
+                    Line::of(Tone::Brand, "› ")
                 } else if index == first {
                     Line::dim("↑ ")
                 } else {
@@ -1798,6 +1847,9 @@ impl Screen {
     fn status_row(&self, room: usize, now: Instant) -> Line {
         if let Some(command) = &self.command {
             return self.command_status(command, room, now);
+        }
+        if let Some(row) = self.settings.status_row(room) {
+            return row;
         }
         let Some(turn) = &self.turn else {
             // Before a command runs is when to say who will read it.
@@ -2071,7 +2123,7 @@ mod tests {
     use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
 
-    fn screen() -> Screen {
+    pub(super) fn screen() -> Screen {
         Screen::new(
             60,
             24,
@@ -2085,7 +2137,7 @@ mod tests {
         )
     }
 
-    fn press(code: KeyCode) -> KeyEvent {
+    pub(super) fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
@@ -2093,7 +2145,7 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn type_text(screen: &mut Screen, text: &str, at: Instant) {
+    pub(super) fn type_text(screen: &mut Screen, text: &str, at: Instant) {
         for c in text.chars() {
             screen.key(press(KeyCode::Char(c)), at);
         }
@@ -2106,7 +2158,7 @@ mod tests {
         }
     }
 
-    fn printed(effects: &[Effect]) -> Vec<String> {
+    pub(super) fn printed(effects: &[Effect]) -> Vec<String> {
         effects
             .iter()
             .filter_map(|effect| match effect {
@@ -2116,11 +2168,11 @@ mod tests {
             .collect()
     }
 
-    fn shown(screen: &Screen, now: Instant) -> Vec<String> {
+    pub(super) fn shown(screen: &Screen, now: Instant) -> Vec<String> {
         screen.frame(now).rows.iter().map(Line::text).collect()
     }
 
-    fn status(screen: &Screen, now: Instant) -> String {
+    pub(super) fn status(screen: &Screen, now: Instant) -> String {
         shown(screen, now).pop().unwrap_or_default()
     }
 
@@ -4132,5 +4184,62 @@ mod tests {
             open.last().map(|row| row.rsplit("of ").next()),
             after.last().map(|row| row.rsplit("of ").next())
         );
+    }
+    #[test]
+    fn opening_an_output_right_behind_an_answer_takes_the_answer_back() {
+        let start = Instant::now();
+        let mut screen = after_a_command(30, start);
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('y')), pressed);
+        // Within the pause in which any other key would cancel the "y".
+        screen.key(control('o'), pressed + Duration::from_millis(120));
+        assert!(screen.cover().is_some());
+        settle(&mut screen, pressed + Duration::from_secs(1));
+        screen.key(press(KeyCode::Esc), pressed + Duration::from_secs(3));
+        settle(&mut screen, pressed + Duration::from_secs(4));
+        assert!(
+            screen.take_effects().is_empty(),
+            "neither the y nor the esc that closed the view answered"
+        );
+        assert!(screen.is_asking());
+
+        // They read the output, come back, and answer.
+        screen.key(press(KeyCode::Char('y')), pressed + Duration::from_secs(8));
+        settle(&mut screen, pressed + Duration::from_secs(9));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Yes
+        }));
+    }
+
+    #[test]
+    fn the_kept_outputs_have_a_size_between_them_and_the_newest_always_stays() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        // Each a little over a third of what may be kept.
+        let line = "x".repeat(1_000);
+        let big: String = (0..KEPT_BYTES / 3 / 1_000 + 20)
+            .map(|_| format!("{line}\n"))
+            .collect();
+        let run = |screen: &mut Screen, id: &str, printed: &str| {
+            screen.tool_called(&call(id, "bash"), now);
+            let output = serde_json::json!({ "exit_code": 0, "stdout": printed, "stderr": "" });
+            screen.tool_finished(&finished(id, "bash", Some(output)), now);
+        };
+        run(&mut screen, "c1", &big);
+        run(&mut screen, "c2", &big);
+        assert_eq!(screen.kept.len(), 2);
+        run(&mut screen, "c3", &big);
+        assert_eq!(screen.kept.len(), 2, "the oldest went to make room");
+        // One output larger than the whole allowance is still kept: it is
+        // the one the person is most likely to open.
+        run(&mut screen, "c4", &big.repeat(4));
+        assert_eq!(screen.kept.len(), 1);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
     }
 }

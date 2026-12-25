@@ -1,0 +1,540 @@
+//! `/settings` on the screen: the panel, and the word that confirms a
+//! change which loosens safety.
+//!
+//! The panel is open between a key that asked for it and a key that
+//! closes it. While it is open the keys move through it and the input box
+//! takes nothing. A change that loosens what holds the model back is not
+//! made when it is chosen: its meaning goes to the scrollback and the box
+//! waits for one word. Only that word, typed and entered by itself,
+//! confirms it. Text that arrives in one read, as a paste does, is typed
+//! into the box like any other and its Enter is not taken as the person's.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{Block, Effect, Line, Screen, Tone};
+use crate::cli::chat_ui::settings_view::{self, Ask, Did, Panel};
+use crate::cli::chat_ui::text::truncate;
+use crate::cli::settings::keeper::{Outcome, Pending};
+use crate::cli::settings::Sheet;
+
+/// Where `/settings` stands.
+#[derive(Debug, Default)]
+pub(super) struct Settings {
+    panel: Option<Panel>,
+    /// The change waiting for its word.
+    confirming: Option<Pending>,
+    /// Whether the keeper has been asked something it has not answered.
+    asked: bool,
+}
+
+impl Settings {
+    pub(super) fn panel_is_open(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// Whether the input box is spoken for, so that a queued message must
+    /// wait.
+    pub(super) fn holds_the_box(&self) -> bool {
+        self.panel.is_some() || self.confirming.is_some() || self.asked
+    }
+
+    pub(super) fn panel_rows(&self, room: usize, most: usize) -> Vec<Line> {
+        match &self.panel {
+            Some(panel) => {
+                let mut rows = panel.rows(room, most.saturating_sub(1));
+                rows.push(Line::new());
+                rows
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// What the input box shows in place of what is typed: the panel's
+    /// keys, or the word to type.
+    pub(super) fn box_row(&self, box_is_empty: bool, inner: usize) -> Option<Line> {
+        if let Some(panel) = &self.panel {
+            return Some(Line::plain("  ").with(Tone::Dim, truncate(panel.keys(), inner)));
+        }
+        let pending = self.confirming.as_ref().filter(|_| box_is_empty)?;
+        Some(
+            Line::of(Tone::Accent, "› ")
+                .with(Tone::Dim, "Type ")
+                .with(Tone::Strong, pending.word.as_str())
+                .with(Tone::Dim, " and press Enter to confirm"),
+        )
+    }
+
+    pub(super) fn status_row(&self, room: usize) -> Option<Line> {
+        self.confirming.as_ref()?;
+        let left = Line::dim("  Esc cancels");
+        let right = Line::dim("only you can answer this, not the model");
+        Some(super::spread(left, right, room))
+    }
+}
+
+impl Screen {
+    /// The settings arrived for the panel. `open` names the setting to go
+    /// straight to.
+    pub(crate) fn settings_shown(&mut self, sheet: Sheet, open: Option<&str>) {
+        self.settings.asked = false;
+        self.flush_partial();
+        if let Some(named) = open {
+            let Some(entry) = sheet.find(named) else {
+                let words = sheet.words().join(", ");
+                self.say(settings_view::refused_lines(&format!(
+                    "`{named}` is not a setting. The settings are: {words}."
+                )));
+                self.settings_closed();
+                return;
+            };
+            // A value that is typed is typed in the box.
+            if let Some(text) = settings_view::typed(entry) {
+                self.say(settings_view::about_lines(entry));
+                self.composer.set(&text);
+                self.settings_closed();
+                return;
+            }
+        }
+        self.settings.panel = Some(Panel::new(sheet, open));
+    }
+
+    /// The keeper answered a change.
+    pub(crate) fn settings_outcome(&mut self, outcome: &Outcome) {
+        self.settings.asked = false;
+        self.flush_partial();
+        match outcome {
+            Outcome::Pending(pending) => {
+                for line in settings_view::pending_lines(pending) {
+                    self.print(Block::Note, line, 4);
+                }
+                self.settings.confirming = Some(pending.clone());
+            }
+            done => {
+                for line in settings_view::outcome_lines(done) {
+                    self.print(Block::Note, line, 4);
+                }
+                self.settings_closed();
+            }
+        }
+    }
+
+    /// The status row's account of how tool calls are held back changed.
+    pub(crate) fn safety_changed(&mut self, safety: String, short: String) {
+        self.facts.safety = safety;
+        self.facts.safety_short = short;
+    }
+
+    /// `/settings` was entered and the keeper is about to be asked.
+    pub(crate) fn settings_asked(&mut self, ask: Ask) {
+        self.settings.asked = true;
+        self.effects.push(Effect::Settings(ask));
+    }
+
+    /// Nothing of `/settings` is on screen any more: a message that
+    /// waited behind it can go.
+    fn settings_closed(&mut self) {
+        if self.settings.holds_the_box() || self.busy || self.held {
+            return;
+        }
+        if let Some(next) = self.queued.pop_front() {
+            self.submit(next);
+        }
+    }
+
+    /// Gives a key to `/settings` when it is the one to take it. Returns
+    /// whether it did.
+    pub(super) fn settings_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(panel) = self.settings.panel.as_mut() {
+            match panel.key(key) {
+                Did::Stay => {}
+                Did::Close => {
+                    self.settings.panel = None;
+                    self.settings_closed();
+                }
+                Did::Ask(ask) => {
+                    self.settings.panel = None;
+                    self.settings_asked(ask);
+                }
+                Did::Type(text) => {
+                    self.settings.panel = None;
+                    self.composer.set(&text);
+                    self.settings_closed();
+                }
+            }
+            return true;
+        }
+
+        let Some(pending) = self.settings.confirming.as_ref() else {
+            return false;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => self.not_confirmed(),
+            KeyCode::Char('c' | 'd') if control => self.not_confirmed(),
+            // Keys that came in one read are pasted text. Their Enter is
+            // part of the paste, not the person confirming.
+            KeyCode::Enter if self.burst => {}
+            KeyCode::Enter if plain => {
+                let typed = self.composer.take().unwrap_or_default();
+                if typed.trim() == pending.word {
+                    let ticket = pending.ticket.clone();
+                    self.settings.confirming = None;
+                    self.settings_asked(Ask::Confirm(ticket));
+                } else {
+                    self.not_confirmed();
+                }
+            }
+            // Anything else is typing: the box takes it as usual.
+            _ => return false,
+        }
+        true
+    }
+
+    /// Drops the change that was waiting for its word, and says so.
+    fn not_confirmed(&mut self) {
+        let Some(pending) = self.settings.confirming.take() else {
+            return;
+        };
+        self.composer.clear();
+        self.effects
+            .push(Effect::Settings(Ask::Withdraw(pending.ticket.clone())));
+        for line in settings_view::kept_lines(&pending) {
+            self.print(Block::Note, line, 4);
+        }
+        self.settings_closed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{press, printed, screen, shown, status, type_text};
+    use super::*;
+    use crate::cli::settings::keeper::{Change, Changed};
+    use crate::cli::settings::Keep;
+    use std::time::Instant;
+
+    fn pending() -> Pending {
+        let Outcome::Pending(pending) = crate::cli::settings::keeper::tests::a_pending_change()
+        else {
+            unreachable!("the helper returns a pending change");
+        };
+        pending
+    }
+
+    fn asks(effects: &[Effect]) -> Vec<&Ask> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Settings(ask) => Some(ask),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open(screen: &mut Screen) {
+        let sheet = crate::cli::settings::keeper::tests::a_sheet();
+        screen.settings_asked(Ask::Look { open: None });
+        screen.take_effects();
+        screen.settings_shown(sheet, None);
+    }
+
+    #[test]
+    fn the_panel_takes_the_keys_and_the_box_takes_none() {
+        let mut screen = screen();
+        let now = Instant::now();
+        open(&mut screen);
+
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter().any(|row| row.starts_with("  Settings")),
+            "{rows:#?}"
+        );
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Enter change · Esc close")));
+        assert_eq!(screen.frame(now).caret, None);
+
+        // Typing does not reach the box, and a paste does not either.
+        type_text(&mut screen, "x", now);
+        screen.pasted("pasted", now);
+        screen.key(press(KeyCode::Esc), now);
+        let rows = shown(&screen, now);
+        assert!(!rows.iter().any(|row| row.starts_with("  Settings")));
+        assert!(
+            rows.iter().any(|row| row.contains("Message the model")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn the_panel_fits_a_small_terminal() {
+        let mut screen = Screen::new(60, 14, super::super::Facts::default(), Vec::new());
+        open(&mut screen);
+        let rows = shown(&screen, Instant::now());
+
+        assert!(rows.len() <= 13, "{} rows: {rows:#?}", rows.len());
+        assert!(rows.iter().any(|row| row.contains("more")), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row.contains("Esc close")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn choosing_a_value_asks_the_keeper_and_closes_the_panel() {
+        let mut screen = screen();
+        let now = Instant::now();
+        let sheet = crate::cli::settings::keeper::tests::a_sheet();
+        screen.settings_shown(sheet, Some("approval"));
+
+        // The mark starts on the mode in effect, `ask`. Down is `auto`.
+        screen.key(press(KeyCode::Down), now);
+        screen.key(press(KeyCode::Enter), now);
+        let effects = screen.take_effects();
+        let [Ask::Change(Change { named, value, keep })] = asks(&effects)[..] else {
+            panic!("one change is asked for: {effects:?}");
+        };
+        assert_eq!((named.as_str(), value.as_str()), ("approval", "auto"));
+        assert_eq!(*keep, Keep::ThisChat);
+        assert!(!screen.settings.panel_is_open());
+    }
+
+    #[test]
+    fn a_message_queued_behind_settings_waits_until_the_person_is_done() {
+        let mut screen = screen();
+        let now = Instant::now();
+        // `/settings` is with the loop, and a message was typed behind it.
+        type_text(&mut screen, "/settings", now);
+        screen.key(press(KeyCode::Enter), now);
+        type_text(&mut screen, "next question", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.take_effects();
+
+        screen.settings_asked(Ask::Look { open: None });
+        screen.ready();
+        assert!(
+            !screen
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(_))),
+            "the message must not go while the panel is coming"
+        );
+        screen.settings_shown(crate::cli::settings::keeper::tests::a_sheet(), None);
+        screen.key(press(KeyCode::Esc), now);
+        assert!(screen
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Submit(text) if text == "next question")));
+    }
+
+    #[test]
+    fn a_loosening_change_waits_for_its_word_typed_and_entered() {
+        let mut screen = screen();
+        let now = Instant::now();
+        let waiting = pending();
+        screen.settings_outcome(&Outcome::Pending(waiting.clone()));
+
+        let said = printed(&screen.take_effects());
+        assert!(
+            said.iter().any(|line| line.contains("! approval")),
+            "{said:#?}"
+        );
+        assert!(said
+            .iter()
+            .any(|line| line.contains("without showing you first")));
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter()
+                .any(|row| row == "› Type auto and press Enter to confirm"),
+            "{rows:#?}"
+        );
+        assert!(status(&screen, now).contains("only you can answer this, not the model"));
+
+        type_text(&mut screen, "auto", now);
+        screen.key(press(KeyCode::Enter), now);
+        let effects = screen.take_effects();
+        assert!(
+            matches!(asks(&effects)[..], [Ask::Confirm(ticket)] if *ticket == waiting.ticket),
+            "{effects:?}"
+        );
+        // Not a message for the model.
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Submit(_))));
+    }
+
+    /// A line that starts with `!` would run in the person's own shell.
+    /// Typed where a word is waited for, it is not the word: nothing
+    /// runs, the box does not dress as a command, and the setting stays.
+    #[test]
+    fn a_command_typed_where_the_word_is_waited_for_does_not_run() {
+        let mut screen = screen();
+        let now = Instant::now();
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.take_effects();
+
+        type_text(&mut screen, "!touch made.txt", now);
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter().any(|row| row == "› !touch made.txt"),
+            "it is shown as typed, not as a command: {rows:#?}"
+        );
+        assert!(status(&screen, now).contains("only you can answer this"));
+
+        screen.key(press(KeyCode::Enter), now);
+        let effects = screen.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(_))),
+            "{effects:?}"
+        );
+        assert!(matches!(asks(&effects)[..], [Ask::Withdraw(_)]));
+        assert!(printed(&effects)
+            .iter()
+            .any(|line| line.contains("approval  stays asks before changes")));
+    }
+
+    /// A command entered before the question went up waits in the queue
+    /// like a message, and goes once the person is done.
+    #[test]
+    fn a_command_queued_behind_a_pending_change_waits_for_the_answer() {
+        let mut screen = screen();
+        let now = Instant::now();
+        // The loop is busy asking the keeper when the command is entered.
+        screen.settings_asked(Ask::Look { open: None });
+        screen.busy = true;
+        type_text(&mut screen, "!touch made.txt", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.ready();
+        let effects = screen.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(_))),
+            "{effects:?}"
+        );
+
+        screen.key(press(KeyCode::Esc), now);
+        let effects = screen.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(text) if text == "!touch made.txt")),
+            "the command goes once the change is dropped: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn any_other_word_or_escape_leaves_the_setting_as_it_was() {
+        for keys in ["yes", "", "auto please"] {
+            let mut screen = screen();
+            let now = Instant::now();
+            screen.settings_outcome(&Outcome::Pending(pending()));
+            screen.take_effects();
+
+            type_text(&mut screen, keys, now);
+            screen.key(press(KeyCode::Enter), now);
+            let effects = screen.take_effects();
+            assert!(
+                matches!(asks(&effects)[..], [Ask::Withdraw(_)]),
+                "{keys:?}: {effects:?}"
+            );
+            assert!(printed(&effects)
+                .iter()
+                .any(|line| line.contains("approval  stays asks before changes")));
+            assert!(shown(&screen, now)
+                .iter()
+                .any(|row| row.contains("Message the model")));
+        }
+
+        let mut screen = screen();
+        let now = Instant::now();
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.take_effects();
+        type_text(&mut screen, "auto", now);
+        screen.key(press(KeyCode::Esc), now);
+        assert!(matches!(
+            asks(&screen.take_effects())[..],
+            [Ask::Withdraw(_)]
+        ));
+    }
+
+    #[test]
+    fn pasted_text_never_confirms() {
+        use crossterm::event::Event;
+
+        let mut screen = screen();
+        let now = Instant::now();
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.take_effects();
+
+        // A terminal that does not mark pastes sends the keys in one read.
+        let burst: Vec<(Event, Instant)> = "auto"
+            .chars()
+            .map(KeyCode::Char)
+            .chain([KeyCode::Enter])
+            .map(|code| (Event::Key(press(code)), now))
+            .collect();
+        screen.input(&burst);
+        assert!(asks(&screen.take_effects()).is_empty());
+
+        // One that does mark them hands the text over whole.
+        screen.pasted("auto\n", now);
+        assert!(asks(&screen.take_effects()).is_empty());
+    }
+
+    #[test]
+    fn a_change_is_reported_in_the_scrollback() {
+        let mut screen = screen();
+        screen.settings_outcome(&Outcome::Changed(Changed {
+            name: "reasoning effort",
+            from: "the model's own".to_string(),
+            to: "high".to_string(),
+            saved_to: None,
+            in_effect: true,
+            mid_turn: false,
+        }));
+        let said = printed(&screen.take_effects());
+        assert!(
+            said.iter()
+                .any(|line| line == "  ✓ reasoning effort  the model's own → high  · this chat"),
+            "{said:#?}"
+        );
+
+        screen.settings_outcome(&Outcome::Refused("temperature takes a number.".to_string()));
+        let said = printed(&screen.take_effects());
+        assert!(said
+            .iter()
+            .any(|line| line == "  ✗ temperature takes a number."));
+        assert!(said.iter().any(|line| line == "    Nothing was changed."));
+    }
+
+    #[test]
+    fn naming_a_setting_that_is_typed_starts_the_command_in_the_box() {
+        let mut screen = screen();
+        let now = Instant::now();
+        let sheet = crate::cli::settings::keeper::tests::a_sheet();
+        screen.settings_shown(sheet.clone(), Some("temperature"));
+
+        let said = printed(&screen.take_effects());
+        assert!(
+            said.iter()
+                .any(|line| line.contains("a number from 0 to 2")),
+            "{said:#?}"
+        );
+        assert!(shown(&screen, now)
+            .iter()
+            .any(|row| row == "› /settings temperature "));
+
+        screen.settings_shown(sheet, Some("volume"));
+        let said = printed(&screen.take_effects());
+        assert!(said
+            .iter()
+            .any(|line| line.contains("`volume` is not a setting")));
+    }
+}
