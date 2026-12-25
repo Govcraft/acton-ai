@@ -104,7 +104,59 @@ fn person(terminal: &OwnedFd) -> Vec<u8> {
     drawn
 }
 
-fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
+/// Plays the person at the chat with the pinned input box: sends one
+/// message and keeps typing, has a burst of keys land as the approval
+/// question goes up, answers the question with `n`, then leaves. Returns
+/// everything the chat drew.
+fn person_at_the_pinned_box(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut answered, mut left) = (false, false, false);
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        if !sent && contains(&drawn, b"Message the model") {
+            let mut typed = b"go\r".to_vec();
+            typed.extend(std::iter::repeat_n(b'a', PASTED));
+            send(&typed);
+            sent = true;
+        }
+        if !answered && contains(&drawn, b"Allow ") {
+            // More keys land as the question goes up.
+            send(&[b'a'; PASTED]);
+            // Someone who was typing reads the question before answering.
+            std::thread::sleep(Duration::from_millis(1500));
+            send(b"n");
+            answered = true;
+        }
+        // The line that sums the turn up is drawn when the turn is over.
+        // Ctrl+C then clears what was typed and Ctrl+D leaves.
+        let turn_is_over =
+            find(&drawn, b"all finished").is_some_and(|at| contains(&drawn[at..], b"1 tool call"));
+        if !left && turn_is_over {
+            send(b"\x03");
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+/// Which chat the terminal gets.
+#[derive(Clone, Copy)]
+enum Ui {
+    /// The input box pinned at the bottom.
+    Pinned,
+    /// The line prompt, which a terminal that cannot move its cursor gets.
+    Line,
+}
+
+fn chat_on(terminal: &OwnedFd, dir: &Path, ui: Ui) -> tokio::process::Child {
     let end = || Stdio::from(terminal.try_clone().expect("the terminal can be shared"));
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
@@ -117,6 +169,13 @@ fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
         .env("TERM", "xterm")
+        .env(
+            "ACTON_AI_CHAT_UI",
+            match ui {
+                Ui::Pinned => "pinned",
+                Ui::Line => "classic",
+            },
+        )
         .stdin(end())
         .stdout(end())
         .stderr(end())
@@ -135,30 +194,7 @@ fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
 /// wait just as the question is drawn.
 #[tokio::test]
 async fn text_pasted_as_the_question_appears_does_not_answer_it() {
-    let server = MockServer::start(vec![
-        Round::tool_call("call_1", "bash", json!({ "command": "echo ran > ran.txt" })),
-        Round::text("all finished"),
-    ])
-    .await;
-    let dir = project(&server);
-    let pty = nix::pty::openpty(None, None).expect("a pseudo-terminal opens");
-
-    let mut chat = chat_on(&pty.slave, dir.path());
-    // Only the chat holds its end now, so the person's reads end when it
-    // exits.
-    drop(pty.slave);
-    let master = pty.master;
-    let played = tokio::task::spawn_blocking(move || person(&master));
-    let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
-        Ok(drawn) => drawn.expect("the person does not panic"),
-        Err(_) => {
-            let _ = chat.kill().await;
-            panic!("the chat did not finish");
-        }
-    };
-    let _ = chat.wait().await;
-
-    let drawn = String::from_utf8_lossy(&drawn);
+    let (drawn, dir, server) = played(Ui::Line).await;
     // The answer is drawn after the question. On a busy machine the paste
     // can reach the terminal while it still echoes what is typed, and the
     // echo then sits between the question and the answer. An answer of
@@ -175,4 +211,73 @@ async fn text_pasted_as_the_question_appears_does_not_answer_it() {
         "a declined command does not run"
     );
     assert_eq!(server.request_count(), 2);
+}
+
+/// The same at the pinned input box, where keys are read all the time and
+/// what is typed while the model works goes into the box. Keys that arrive
+/// as the question goes up are not its answer, and neither is anything
+/// typed until the person has stopped typing.
+#[tokio::test]
+async fn keys_typed_as_the_question_appears_do_not_answer_it_at_the_pinned_box() {
+    let (drawn, dir, server) = played(Ui::Pinned).await;
+    assert!(
+        drawn.contains("not allowed"),
+        "the question took `n` for its answer: {drawn}"
+    );
+    assert!(
+        !drawn.contains("allowed for the rest of this session"),
+        "an `a` typed ahead approved the tool: {drawn}"
+    );
+    assert!(
+        !dir.path().join("ran.txt").exists(),
+        "a declined command does not run"
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+/// Runs the chat on a pseudo-terminal with a person at it, and returns what
+/// was drawn.
+async fn played(ui: Ui) -> (String, TempDir, MockServer) {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "bash", json!({ "command": "echo ran > ran.txt" })),
+        Round::text("all finished"),
+    ])
+    .await;
+    let dir = project(&server);
+    let size = nix::pty::Winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&size), None).expect("a pseudo-terminal opens");
+    // Another test's chat, started while this terminal is open, must not
+    // inherit it: this person's reads end only when every holder of the
+    // chat's end has gone.
+    for end in [&pty.master, &pty.slave] {
+        nix::fcntl::fcntl(
+            end,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .expect("the terminal can be kept from other processes");
+    }
+
+    let mut chat = chat_on(&pty.slave, dir.path(), ui);
+    // Only the chat holds its end now, so the person's reads end when it
+    // exits.
+    drop(pty.slave);
+    let master = pty.master;
+    let played = tokio::task::spawn_blocking(move || match ui {
+        Ui::Pinned => person_at_the_pinned_box(&master),
+        Ui::Line => person(&master),
+    });
+    let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
+        Ok(drawn) => drawn.expect("the person does not panic"),
+        Err(_) => {
+            let _ = chat.kill().await;
+            panic!("the chat did not finish");
+        }
+    };
+    let _ = chat.wait().await;
+    (String::from_utf8_lossy(&drawn).into_owned(), dir, server)
 }

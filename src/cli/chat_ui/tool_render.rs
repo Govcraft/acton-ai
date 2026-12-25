@@ -104,7 +104,7 @@ pub fn render_plan(plan: &Plan, theme: &Theme) {
 /// For the common cases (`{ command: "..." }`, `{ path: "..." }`) this picks
 /// the single most informative field. Falls back to a truncated JSON
 /// rendering for less-structured argument payloads.
-fn args_preview(args: &serde_json::Value) -> String {
+pub(super) fn args_preview(args: &serde_json::Value) -> String {
     let object = match args.as_object() {
         Some(obj) => obj,
         None => return truncate(&args.to_string(), ARGS_PREVIEW_MAX),

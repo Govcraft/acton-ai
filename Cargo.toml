@@ -128,10 +128,11 @@ tempfile = "3"
 tracing-journald = "0.3.2"
 tiktoken-rs = "0.11.0"
 reedline = "0.47.0"
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["event-stream"] }
 indicatif = "0.18.4"
 strsim = "0.11.1"
 termimad = "0.34.1"
+unicode-width = "0.2"
 rmcp = { version = "3.1.2", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.2"
 serde_path_to_error = "0.1.20"
@@ -171,6 +172,7 @@ rmcp = { version = "3.1.2", features = ["server", "transport-async-rw"] }
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread"] }
 tokio-test = "0.4"
 trybuild = "1.0.120"
+vt100 = "0.15"
 
 # Targets that only compile with the feature they exercise. Without these,
 # `--all-targets --no-default-features` fails on code that legitimately cannot

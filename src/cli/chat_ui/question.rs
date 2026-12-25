@@ -32,7 +32,7 @@ const LEADING: [&str; 3] = ["command", "path", "url"];
 /// the directory it runs in. A value too long to show whole keeps its start
 /// and its end and says how much of the middle is missing.
 #[must_use]
-fn describe(invocation: &ToolInvocation) -> String {
+pub(super) fn describe(invocation: &ToolInvocation) -> String {
     let serde_json::Value::Object(fields) = &invocation.arguments else {
         return shown(&invocation.arguments);
     };
@@ -175,7 +175,7 @@ fn discard_typed_ahead() {
 /// standard input when that is a terminal, the controlling terminal
 /// otherwise.
 #[cfg(unix)]
-fn discard_terminal_input() {
+pub(super) fn discard_terminal_input() {
     use std::io::IsTerminal as _;
 
     let stdin = std::io::stdin();
@@ -189,7 +189,7 @@ fn discard_terminal_input() {
 /// The console hands crossterm its events one at a time and keeps no
 /// second queue behind them, so reading until none are ready empties it.
 #[cfg(not(unix))]
-fn discard_terminal_input() {}
+pub(super) fn discard_terminal_input() {}
 
 /// Drops every byte waiting to be read from `terminal`.
 #[cfg(unix)]

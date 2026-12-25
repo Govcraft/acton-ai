@@ -275,6 +275,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The interactive chat keeps its input box at the bottom of the terminal, with
+  a status row under it. Output stays ordinary terminal scrollback.
+  - The box takes keys while the model works. Enter during a turn queues the
+    message for when the turn ends, and Up takes the last queued one back.
+  - The status row says what the turn is doing now (waiting for the model,
+    writing, running a named tool, waiting for your answer), for how long,
+    and when nothing has arrived from the model for a while. Esc or Ctrl+C
+    stops the turn. Ctrl+C on an empty box, twice, leaves.
+  - Each tool call is one line, shown while it runs and printed with its
+    outcome when it ends. A finished turn ends with its tool calls, time and
+    tokens.
+  - An approval question is answered with a key from the same screen. A key
+    only counts once the keyboard has been quiet, for a second if you were
+    typing, and never when several keys arrive together.
+  - Log lines no longer print into the chat. They go to
+    `<data dir>/acton-ai/logs/chat.log`, and the chat says on its way out
+    when there were any.
+  - A terminal that cannot move its cursor (`TERM=dumb`), and
+    `ACTON_AI_CHAT_UI=classic`, keep the line prompt. Piped input, `-m` and
+    `--json` are unchanged.
 - **Breaking:** The functions in `memory` that take a `libsql::Connection` or
   `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
   dependency to 0.10 with this release.

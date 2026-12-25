@@ -28,3 +28,15 @@ pub fn render_to_stdout(markdown: &str) {
     let skin = termimad::MadSkin::default_dark();
     skin.print_text(markdown);
 }
+
+/// Markdown as styled text for a terminal `width` columns wide, for a
+/// caller that does its own writing. Plain when colours are off.
+pub(super) fn render_to_string(markdown: &str) -> String {
+    if !OutputWriter::use_colors() {
+        return markdown.to_string();
+    }
+    let width = crossterm::terminal::size().map_or(80, |(width, _)| usize::from(width));
+    let skin = termimad::MadSkin::default_dark();
+    skin.text(markdown, Some(width.saturating_sub(1).max(20)))
+        .to_string()
+}

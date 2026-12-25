@@ -1,0 +1,951 @@
+//! The chat with its input box kept at the bottom of the terminal.
+//!
+//! One actor, the screen, owns the terminal and everything shown on it. The
+//! keyboard, the model's stream, the tools, the approval desk and a clock
+//! all reach it as messages, so nothing is drawn by two writers and a key
+//! pressed while the model is answering is handled between two tokens like
+//! any other event. What each message changes is decided by the plain
+//! [`Screen`](super::screen::Screen) the actor holds; the handlers here
+//! only pass the message in and carry out what it asks for.
+//!
+//! The loop that runs turns stays outside the actor, as the boundary
+//! between the chat and the conversation. It hears from the screen over a
+//! channel: a message to send, a request to stop the turn, a request to
+//! leave.
+
+use std::collections::HashMap;
+use std::io::Stdout;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use acton_reactive::prelude::*;
+use crossterm::event::{Event, EventStream};
+use futures::StreamExt as _;
+use tokio::sync::{mpsc, watch};
+
+use crate::cli::approval::{Answered, Question};
+use crate::cli::error::CliError;
+use crate::conversation::{Conversation, StreamToken};
+use crate::error::ActonAIError;
+use crate::facade::ActonAI;
+use crate::messages::{
+    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
+};
+
+use super::composer::{append_history, load_history};
+use super::painter::Painter;
+use super::screen::{Effect, Ended, Facts, Screen};
+use super::text::{Line, Tone};
+use super::{flush_new_messages, persist_compactions, question, slash, PersistCtx, RunOptions};
+
+/// How often the spinner and the times on the status row move.
+const TICK: Duration = Duration::from_millis(100);
+
+/// How many signals from the screen the loop may have unread. One message
+/// is out at a time, so this only bounds repeated presses of a key.
+const SIGNALS: usize = 32;
+
+/// What the screen asks of the loop.
+#[derive(Debug)]
+enum Signal {
+    /// A message for the model, or a command.
+    Submit(String),
+    /// Stop the turn in progress.
+    Interrupt,
+    /// Leave the chat.
+    Quit,
+}
+
+/// The screen: the terminal's one owner.
+#[acton_actor(no_default)]
+struct LiveScreen {
+    screen: Screen,
+    painter: Painter<Stdout>,
+    /// Where signals for the loop go.
+    signals: Option<mpsc::Sender<Signal>>,
+    /// The session's history file.
+    history: Option<PathBuf>,
+    /// Who is waiting for the answer to each question on screen.
+    asked: HashMap<u64, OutboundEnvelope>,
+    /// Closes when the chat is over, which ends the tasks that watch for
+    /// keys and for abandoned calls.
+    closed: Option<watch::Receiver<()>>,
+}
+
+impl Default for LiveScreen {
+    fn default() -> Self {
+        Self {
+            screen: Screen::new(80, 24, Facts::default(), Vec::new()),
+            painter: Painter::new(std::io::stdout(), 80, false),
+            signals: None,
+            history: None,
+            asked: HashMap::new(),
+            closed: None,
+        }
+    }
+}
+
+impl LiveScreen {
+    /// Carries out what the last change asked for and brings the terminal
+    /// up to date. Returns the answers to send, which the handler awaits.
+    fn settle(&mut self) -> Vec<(OutboundEnvelope, Answered)> {
+        let mut answers = Vec::new();
+        for effect in self.screen.take_effects() {
+            match effect {
+                Effect::Print { line, hang } => self.painter.print(&line, hang),
+                Effect::PrintRaw(text) => self.painter.print_raw(&text),
+                Effect::Submit(text) => self.signal(Signal::Submit(text)),
+                Effect::Interrupt => self.signal(Signal::Interrupt),
+                Effect::Quit => self.signal(Signal::Quit),
+                Effect::Remember(text) => {
+                    if let Some(path) = &self.history {
+                        if let Err(error) = append_history(path, &text) {
+                            tracing::debug!(%error, "the message was not added to the history file");
+                        }
+                    }
+                }
+                Effect::Answer { ticket, answer } => {
+                    if let Some(asker) = self.asked.remove(&ticket) {
+                        answers.push((asker, Answered { ticket, answer }));
+                    }
+                }
+            }
+        }
+        self.painter.paint(&self.screen.frame(Instant::now()));
+        self.painter.flush();
+        answers
+    }
+
+    /// Tells the loop something without waiting for it. The loop may be in
+    /// the middle of asking this actor a question, so the screen never
+    /// waits on the loop. A full queue means the loop already has signals
+    /// it has not read, and one more press of the same key says nothing
+    /// new; a closed one means the chat is ending.
+    fn signal(&self, signal: Signal) {
+        if let Some(signals) = &self.signals {
+            if let Err(error) = signals.try_send(signal) {
+                tracing::debug!(%error, "a signal from the chat screen was not delivered");
+            }
+        }
+    }
+}
+
+/// Sends the answers a change produced.
+async fn answer(answers: Vec<(OutboundEnvelope, Answered)>) {
+    for (asker, answered) in answers {
+        asker.send(answered).await;
+    }
+}
+
+/// What the terminal reported since the screen was last told: keys, pastes
+/// and changes of size, each with when it was read. They come together so a
+/// burst of keys, such as a paste on a terminal that does not mark pastes,
+/// is one change to the screen and one redraw, and the screen never falls
+/// behind the keyboard.
+#[acton_message]
+struct Input {
+    events: Vec<(Event, Instant)>,
+}
+
+/// The terminal can no longer be read.
+#[acton_message]
+struct TerminalLost;
+
+/// Time has passed.
+#[acton_message]
+struct Tick;
+
+/// The loop is ready for the next message.
+#[acton_message]
+struct Ready;
+
+/// A turn is starting.
+#[acton_message]
+struct TurnBegan;
+
+/// A turn is over. Asked, so that the reply means everything the turn sent
+/// the screen before it has been drawn.
+#[acton_message]
+struct TurnOver {
+    ended: Ended,
+}
+
+/// The screen has drawn the turn.
+#[acton_message]
+struct Settled;
+
+impl Request for TurnOver {
+    type Response = Settled;
+}
+
+/// Lines from the loop: the outcome of a command, or why a turn failed.
+#[acton_message]
+struct Say {
+    lines: Vec<Line>,
+}
+
+/// Text from the loop that carries its own styling.
+#[acton_message]
+struct SayRaw {
+    text: String,
+}
+
+/// The call a question was about has been abandoned.
+#[acton_message]
+struct Withdrawn {
+    ticket: u64,
+}
+
+/// The chat is over: give the terminal back.
+#[acton_message]
+struct Close;
+
+/// The rows at the bottom are gone.
+#[acton_message]
+struct Closed;
+
+impl Request for Close {
+    type Response = Closed;
+}
+
+/// Whether this terminal can show the pinned input box.
+pub(super) fn usable() -> bool {
+    use std::io::IsTerminal as _;
+
+    let classic = std::env::var("ACTON_AI_CHAT_UI").is_ok_and(|ui| ui == "classic");
+    let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+    !classic && !dumb && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Puts the terminal in the mode the chat needs, and back when dropped,
+/// whichever way the chat ends.
+struct TerminalMode;
+
+impl TerminalMode {
+    fn enter() -> Result<Self, ActonAIError> {
+        crossterm::terminal::enable_raw_mode().map_err(|error| {
+            ActonAIError::prompt_failed(format!("the terminal could not be set up: {error}"))
+        })?;
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalMode {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableBracketedPaste,
+            crossterm::cursor::Show
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Runs the chat with the input box pinned at the bottom.
+pub(super) async fn run(
+    conv: &Conversation,
+    ai: &ActonAI,
+    options: RunOptions<'_>,
+) -> Result<(), ActonAIError> {
+    let RunOptions {
+        history_path,
+        persist,
+        render_markdown,
+        approvals,
+        facts,
+    } = options;
+
+    // A terminal that reports no size is taken to be the usual one.
+    let (width, height) = match crossterm::terminal::size() {
+        Ok((width, height)) if width > 0 && height > 0 => (width, height),
+        _ => (80, 24),
+    };
+    let history = history_path
+        .as_deref()
+        .map(load_history)
+        .unwrap_or_default();
+    let (signals, mut heard) = mpsc::channel(SIGNALS);
+    let (open, closed) = watch::channel(());
+
+    let mut runtime = ai.runtime().clone();
+    let mut screen = runtime.new_actor::<LiveScreen>();
+    screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
+        .below_other_output()
+        .with_whole_answers(render_markdown);
+    screen.model.painter = Painter::new(
+        std::io::stdout(),
+        usize::from(width),
+        crate::cli::output::OutputWriter::use_colors(),
+    );
+    screen.model.signals = Some(signals);
+    screen.model.history = history_path;
+    screen.model.closed = Some(closed.clone());
+    handle_messages(&mut screen);
+
+    screen.handle().subscribe::<LLMStreamStart>().await;
+    screen.handle().subscribe::<LLMStreamEnd>().await;
+    screen.handle().subscribe::<LLMStreamToolCall>().await;
+    screen.handle().subscribe::<LLMStreamToolResult>().await;
+    screen.handle().subscribe::<PlanUpdated>().await;
+
+    // From here the terminal belongs to the screen, and log lines written
+    // to it would land in the middle of the rows it keeps.
+    crate::cli::runtime::divert_logs();
+    let mode = TerminalMode::enter()?;
+    let screen = screen.start().await;
+    if let Some(approvals) = &approvals {
+        approvals.staff(&screen).await;
+    }
+    read_terminal(&screen, closed);
+    let ticking =
+        Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
+
+    let chat = Chat {
+        conv,
+        screen: &screen,
+        persist,
+        render_markdown,
+    };
+    let result = chat.run(&mut heard).await;
+
+    if let Some(ticking) = ticking {
+        ticking.cancel();
+    }
+    drop(open);
+    // The reply means the rows are off the terminal. A screen that has
+    // stopped has nothing on it to take off.
+    let _ = screen.ask(Close).await;
+    let _ = screen.stop().await;
+    drop(mode);
+    result
+}
+
+fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
+    screen.mutate_on::<Input>(|actor, ctx| {
+        let model = &mut actor.model;
+        model.screen.input(&ctx.message().events);
+        model.painter.resized(model.screen.width());
+        if model.screen.is_asking() {
+            // The end of a burst can stay unread in the terminal until the
+            // next key arrives, and would then come in with the person's
+            // answer. While a question is up nothing typed is kept anyway.
+            question::discard_terminal_input();
+        }
+        Reply::pending(answer(model.settle()))
+    });
+    screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
+        actor.model.signal(Signal::Quit);
+    });
+    screen.mutate_on_sync::<Tick>(|actor, _ctx| {
+        if actor.model.screen.tick(Instant::now()) {
+            actor.model.settle();
+        }
+    });
+
+    screen.mutate_on_sync::<Ready>(|actor, _ctx| {
+        actor.model.screen.ready();
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
+        actor.model.screen.turn_began(Instant::now());
+        actor.model.settle();
+    });
+    screen.mutate_on::<TurnOver>(|actor, ctx| {
+        actor
+            .model
+            .screen
+            .turn_over(ctx.message().ended, Instant::now());
+        actor.model.settle();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(Settled).await })
+    });
+    screen.mutate_on_sync::<Say>(|actor, ctx| {
+        actor.model.screen.say(ctx.message().lines.clone());
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<SayRaw>(|actor, ctx| {
+        actor.model.screen.say_raw(ctx.message().text.clone());
+        actor.model.settle();
+    });
+    screen.mutate_on::<Close>(|actor, ctx| {
+        actor.model.painter.close();
+        actor.model.painter.flush();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(Closed).await })
+    });
+
+    screen.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
+        actor.model.screen.round_began(Instant::now());
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
+        let usage = &ctx.message().usage;
+        let sent = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
+        actor.model.screen.round_ended(sent, usage.output_tokens);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<StreamToken>(|actor, ctx| {
+        actor
+            .model
+            .screen
+            .token(&ctx.message().text, Instant::now());
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<LLMStreamToolCall>(|actor, ctx| {
+        actor
+            .model
+            .screen
+            .tool_called(&ctx.message().tool_call, Instant::now());
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<LLMStreamToolResult>(|actor, ctx| {
+        let result = ctx.message();
+        actor.model.screen.tool_finished(
+            &result.tool_call_id,
+            &result.tool_name,
+            result.success,
+            &result.summary,
+            Instant::now(),
+        );
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<PlanUpdated>(|actor, ctx| {
+        actor.model.screen.plan_updated(&ctx.message().plan);
+        actor.model.settle();
+    });
+
+    // A tool call is waiting for a yes. The question goes on screen and the
+    // mailbox stays open: the answer is a key like any other, and the
+    // asker's envelope is kept until it comes.
+    screen.mutate_on_sync::<Question>(|actor, ctx| {
+        let Question {
+            ticket,
+            invocation,
+            leash,
+        } = ctx.message().clone();
+        // Only a key pressed after the question is up can answer it: what
+        // is still unread in the terminal was typed before.
+        question::discard_terminal_input();
+        actor.model.asked.insert(ticket, ctx.reply_envelope());
+        actor
+            .model
+            .screen
+            .asked(ticket, &invocation, Instant::now());
+        actor.model.settle();
+        watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
+    });
+    screen.mutate_on::<Withdrawn>(|actor, ctx| {
+        actor.model.screen.withdrawn(ctx.message().ticket);
+        Reply::pending(answer(actor.model.settle()))
+    });
+}
+
+/// Takes a question down when the call it is about is abandoned, as a
+/// stopped turn does.
+fn watch_leash(
+    screen: &ActorHandle,
+    ticket: u64,
+    mut leash: watch::Receiver<()>,
+    closed: Option<watch::Receiver<()>>,
+) {
+    let handle = screen.clone();
+    screen.tracker().spawn(async move {
+        let abandoned = async {
+            let _ = leash.changed().await;
+        };
+        match closed {
+            Some(mut closed) => {
+                tokio::select! {
+                    () = abandoned => {}
+                    _ = closed.changed() => return,
+                }
+            }
+            None => abandoned.await,
+        }
+        handle.send(Withdrawn { ticket }).await;
+    });
+}
+
+/// The most events sent to the screen as one change.
+const INPUT_BATCH: usize = 4096;
+
+/// Turns what the terminal reports into messages for the screen, until the
+/// chat is over or the terminal is gone.
+fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
+    let handle = screen.clone();
+    screen.tracker().spawn(async move {
+        let mut terminal = EventStream::new();
+        loop {
+            let first = tokio::select! {
+                _ = closed.changed() => break,
+                event = terminal.next() => event,
+            };
+            let Some(Ok(first)) = first else {
+                handle.send(TerminalLost).await;
+                break;
+            };
+            // Everything already waiting goes with it, each stamped as it
+            // is read: when a key arrived is what decides whether it
+            // answers a question. The rest is taken with the calls that
+            // do not wait. Polling the stream for it instead would leave
+            // the stream holding a waker that wakes nobody.
+            let mut events = vec![(first, Instant::now())];
+            let mut lost = false;
+            while events.len() < INPUT_BATCH
+                && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
+            {
+                match crossterm::event::read() {
+                    Ok(event) => events.push((event, Instant::now())),
+                    Err(_) => {
+                        lost = true;
+                        break;
+                    }
+                }
+            }
+            handle.send(Input { events }).await;
+            if lost {
+                handle.send(TerminalLost).await;
+                break;
+            }
+        }
+    });
+}
+
+/// Where the loop goes after a message.
+enum Next {
+    /// On to the next message.
+    Go,
+    /// Out of the chat.
+    Leave,
+}
+
+/// The loop that runs turns: the boundary between the screen and the
+/// conversation.
+struct Chat<'a> {
+    conv: &'a Conversation,
+    screen: &'a ActorHandle,
+    persist: Option<PersistCtx<'a>>,
+    render_markdown: bool,
+}
+
+impl Chat<'_> {
+    async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Result<(), ActonAIError> {
+        let mut last_message: Option<String> = None;
+        // Index of the next history message to save. Back to 0 on /clear.
+        let mut saved = self.conv.len();
+        loop {
+            self.screen.send(Ready).await;
+            let text = loop {
+                match heard.recv().await {
+                    Some(Signal::Submit(text)) => break text,
+                    // Nothing is running to stop.
+                    Some(Signal::Interrupt) => {}
+                    Some(Signal::Quit) | None => return Ok(()),
+                }
+            };
+            let next = match slash::parse(text.trim()) {
+                slash::SlashAction::NotSlash => {
+                    last_message = Some(text.clone());
+                    self.turn(&text, heard, &mut saved).await?
+                }
+                slash::SlashAction::Retry => match last_message.clone() {
+                    Some(previous) => self.turn(&previous, heard, &mut saved).await?,
+                    None => {
+                        self.say(vec![Line::dim("  There is no message to send again.")])
+                            .await;
+                        Next::Go
+                    }
+                },
+                slash::SlashAction::Help => {
+                    self.say(help()).await;
+                    Next::Go
+                }
+                slash::SlashAction::Clear => {
+                    self.conv.clear().await;
+                    last_message = None;
+                    // The database keeps the earlier messages; deleting
+                    // them would be a surprise. New ones start afresh.
+                    saved = 0;
+                    self.say(vec![Line::dim(
+                        "  The model starts from an empty conversation. Earlier messages stay saved.",
+                    )])
+                    .await;
+                    Next::Go
+                }
+                slash::SlashAction::History => {
+                    self.say(history_lines(&self.conv.history())).await;
+                    Next::Go
+                }
+                slash::SlashAction::Exit => Next::Leave,
+                slash::SlashAction::Unknown(name) => {
+                    self.say(vec![Line::plain("  ")
+                        .with(Tone::Bad, "✗")
+                        .with(Tone::Plain, format!(" {name} is not a command. "))
+                        .with(Tone::Dim, "/help lists them.")])
+                        .await;
+                    Next::Go
+                }
+            };
+            if matches!(next, Next::Leave) {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn say(&self, lines: Vec<Line>) {
+        self.screen.send(Say { lines }).await;
+    }
+
+    /// Runs one turn and saves what it added to the conversation.
+    ///
+    /// A turn the model or its provider failed is reported and the chat
+    /// goes on. Only a failure to save ends the chat, because carrying on
+    /// would lose what is said from here.
+    async fn turn(
+        &self,
+        content: &str,
+        heard: &mut mpsc::Receiver<Signal>,
+        saved: &mut usize,
+    ) -> Result<Next, ActonAIError> {
+        self.screen.send(TurnBegan).await;
+
+        let mut leaving = false;
+        let outcome = {
+            // In render mode the answer is not streamed: it is shown once,
+            // rendered, when the turn is over.
+            let work = async {
+                if self.render_markdown {
+                    self.conv.send(content).await
+                } else {
+                    self.conv.send_streaming(content, self.screen).await
+                }
+            };
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    outcome = &mut work => break Some(outcome),
+                    signal = heard.recv() => match signal {
+                        Some(Signal::Interrupt) => break None,
+                        Some(Signal::Quit) | None => {
+                            leaving = true;
+                            break None;
+                        }
+                        // The screen holds messages back while a turn runs.
+                        Some(Signal::Submit(_)) => {}
+                    },
+                }
+            }
+        };
+
+        let ended = match &outcome {
+            Some(Ok(_)) => Ended::Completed,
+            Some(Err(_)) => Ended::Failed,
+            None => Ended::Stopped,
+        };
+        if let Some(Ok(response)) = &outcome {
+            if self.render_markdown && !response.text.trim().is_empty() {
+                let text = super::render::render_to_string(&response.text);
+                self.screen.send(SayRaw { text }).await;
+            }
+        }
+        // Wait for the screen before saving: what the turn sent it is
+        // drawn, in order, ahead of anything said about the turn below.
+        let _ = self.screen.ask(TurnOver { ended }).await;
+
+        match outcome {
+            Some(Ok(response)) => {
+                persist_compactions(&response.compactions, &self.persist).await?;
+                flush_new_messages(self.conv, &self.persist, saved).await?;
+                if self.conv.should_exit() {
+                    return Ok(Next::Leave);
+                }
+            }
+            Some(Err(failure)) => {
+                // The message, and any tool calls that finished before the
+                // failure, are part of the session.
+                flush_new_messages(self.conv, &self.persist, saved).await?;
+                self.say(failure_lines(failure)).await;
+            }
+            None => flush_new_messages(self.conv, &self.persist, saved).await?,
+        }
+        Ok(if leaving { Next::Leave } else { Next::Go })
+    }
+}
+
+/// Why a turn failed, in the words the same failure gets when it ends a
+/// one-shot run, and how to send the message again.
+fn failure_lines(failure: ActonAIError) -> Vec<Line> {
+    let failure = CliError::from(failure);
+    let mut lines = vec![Line::plain("  ")
+        .with(Tone::Bad, "✗ ")
+        .with(Tone::Strong, failure.to_string())];
+    if let Some(hint) = failure.hint() {
+        lines.push(Line::plain("    ").with(Tone::Plain, hint));
+    }
+    lines.push(
+        Line::dim("    Your message is kept. ")
+            .with(Tone::Accent, "/retry")
+            .with(Tone::Dim, " sends it again."),
+    );
+    lines
+}
+
+fn help() -> Vec<Line> {
+    let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
+    for (name, what) in slash::COMMANDS {
+        lines.push(
+            Line::plain("    ")
+                .with(Tone::Accent, format!("{name:<20}"))
+                .with(Tone::Plain, what),
+        );
+    }
+    lines.push(Line::new());
+    lines.push(Line::of(Tone::Strong, "  Keys"));
+    for (key, what) in [
+        (
+            "Enter",
+            "send the message, or queue it while the model works",
+        ),
+        (
+            "Alt+Enter, Ctrl+J",
+            "start a new line; so does a \\ at the end of one",
+        ),
+        ("Esc, Ctrl+C", "stop the turn in progress"),
+        ("Ctrl+C", "clear the box; twice on an empty box leaves"),
+        ("Up, Down", "earlier messages; Up takes a queued one back"),
+        ("Tab", "complete a command"),
+        ("Ctrl+D", "leave"),
+    ] {
+        lines.push(
+            Line::plain("    ")
+                .with(Tone::Accent, format!("{key:<20}"))
+                .with(Tone::Plain, what),
+        );
+    }
+    lines
+}
+
+fn history_lines(messages: &[Message]) -> Vec<Line> {
+    if messages.is_empty() {
+        return vec![Line::dim("  No messages yet.")];
+    }
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let text = message.content.to_transcript().replace('\n', " ");
+            Line::dim(format!("  {index:>3} {:<9} ", message.role.to_string()))
+                .with(Tone::Plain, super::text::truncate(&text, 400))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor_host::ActorHost;
+    use crate::cli::approval::Answer;
+    use crate::policy::ToolInvocation;
+    use crate::types::{CorrelationId, TurnId};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// A screen actor on a real runtime, drawing to the test's own stdout,
+    /// with the loop's end of the channel in hand.
+    async fn started(runtime: &mut ActorRuntime) -> (ActorHandle, mpsc::Receiver<Signal>) {
+        let (signals, heard) = mpsc::channel(SIGNALS);
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.signals = Some(signals);
+        handle_messages(&mut screen);
+        (screen.start().await, heard)
+    }
+
+    fn key(code: KeyCode, at: Instant) -> Input {
+        Input {
+            events: vec![(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), at)],
+        }
+    }
+
+    async fn type_text(screen: &ActorHandle, text: &str) {
+        let at = Instant::now();
+        for c in text.chars() {
+            screen.send(key(KeyCode::Char(c), at)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_message_reaches_the_loop_when_enter_is_pressed() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, mut heard) = started(&mut runtime).await;
+
+        type_text(&screen, "hello").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+
+        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "hello"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_message_entered_during_a_turn_is_sent_when_the_loop_is_ready() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, mut heard) = started(&mut runtime).await;
+
+        type_text(&screen, "first").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "first"));
+
+        screen.send(TurnBegan).await;
+        type_text(&screen, "second").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+        screen
+            .ask(TurnOver {
+                ended: Ended::Completed,
+            })
+            .await
+            .expect("the screen answers");
+        assert!(
+            heard.try_recv().is_err(),
+            "held back until the loop is ready"
+        );
+
+        screen.send(Ready).await;
+        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "second"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn escape_during_a_turn_asks_the_loop_to_stop_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, mut heard) = started(&mut runtime).await;
+
+        screen.send(TurnBegan).await;
+        screen.send(key(KeyCode::Esc, Instant::now())).await;
+
+        assert!(matches!(heard.recv().await, Some(Signal::Interrupt)));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Stands where the approval desk does: asks the screen a question and
+    /// passes the answer on.
+    #[acton_actor]
+    struct Desk {
+        screen: Option<ActorHandle>,
+        answers: Option<mpsc::Sender<Answered>>,
+    }
+
+    #[acton_message]
+    struct Ask {
+        question: Question,
+    }
+
+    async fn desk(
+        runtime: &mut ActorRuntime,
+        screen: &ActorHandle,
+    ) -> (ActorHandle, mpsc::Receiver<Answered>) {
+        let (answers, answered) = mpsc::channel(4);
+        let mut desk = runtime.new_actor::<Desk>();
+        desk.model.screen = Some(screen.clone());
+        desk.model.answers = Some(answers);
+        desk.mutate_on::<Ask>(|actor, ctx| {
+            let question = ctx.message().question.clone();
+            let envelope = actor
+                .model
+                .screen
+                .as_ref()
+                .map(|screen| actor.handle().create_envelope(Some(screen.reply_address())));
+            Reply::pending(async move {
+                if let Some(envelope) = envelope {
+                    envelope.send(question).await;
+                }
+            })
+        });
+        desk.mutate_on::<Answered>(|actor, ctx| {
+            let answers = actor.model.answers.clone();
+            let answered = ctx.message().clone();
+            Reply::pending(async move {
+                if let Some(answers) = answers {
+                    let _ = answers.send(answered).await;
+                }
+            })
+        });
+        (desk.start().await, answered)
+    }
+
+    fn question(ticket: u64) -> (Question, watch::Sender<()>) {
+        let (hold, leash) = watch::channel(());
+        let question = Question {
+            ticket,
+            invocation: ToolInvocation {
+                tool_name: "bash".to_string(),
+                arguments: serde_json::json!({ "command": "ls" }),
+                tool_call_id: "call_1".to_string(),
+                correlation_id: CorrelationId::new(),
+                turn_id: TurnId::new(),
+                agent: None,
+                delegated_by: None,
+            },
+            leash,
+        };
+        (question, hold)
+    }
+
+    #[tokio::test]
+    async fn a_key_pressed_after_the_question_answers_whoever_asked() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, _heard) = started(&mut runtime).await;
+        let (desk, mut answered) = desk(&mut runtime, &screen).await;
+
+        let (question, hold) = question(7);
+        desk.send(Ask { question }).await;
+        // A query, so the question is on screen before the key is sent.
+        screen
+            .ask(TurnOver {
+                ended: Ended::Completed,
+            })
+            .await
+            .expect("the screen answers");
+        // Typed ahead, read before the question was shown: not an answer.
+        screen
+            .send(key(
+                KeyCode::Char('a'),
+                Instant::now() - Duration::from_secs(5),
+            ))
+            .await;
+        screen
+            .send(key(
+                KeyCode::Char('y'),
+                Instant::now() + Duration::from_secs(5),
+            ))
+            .await;
+
+        let answer = answered.recv().await.expect("an answer");
+        assert_eq!(answer.ticket, 7);
+        assert_eq!(answer.answer, Answer::Yes);
+        // The call is over, which ends the task watching for it to be
+        // abandoned.
+        drop(hold);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_call_is_answered_no_without_a_key() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, _heard) = started(&mut runtime).await;
+        let (desk, mut answered) = desk(&mut runtime, &screen).await;
+
+        let (question, hold) = question(9);
+        desk.send(Ask { question }).await;
+        screen
+            .ask(TurnOver {
+                ended: Ended::Completed,
+            })
+            .await
+            .expect("the screen answers");
+        drop(hold);
+
+        let answer = answered.recv().await.expect("an answer");
+        assert_eq!(answer.ticket, 9);
+        assert_eq!(answer.answer, Answer::No);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+}
