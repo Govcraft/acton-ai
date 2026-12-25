@@ -41,6 +41,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   introspection socket. A tick carries no timestamp, so a socket client
   cannot set the process's time. Heartbeat reports name the `tick` that
   started them.
+- A tick journal has one writer. A second process given a journal that is
+  in use refuses to start. A line left unfinished by a crash is removed when
+  the journal is next opened.
 
 ### Changed
 
@@ -65,7 +68,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Audit records, checkpoints, session activity and heartbeat reports take
   their timestamps from the runtime's `TimeSource`.
   `MemoryStore::spawn_with_time_source` and `AuditLog::spawn_with_time_source`
-  do the same for a store or log started by hand.
+  do the same for a store or log started by hand. The run record, stored
+  memories and SQLite's default `created_at` columns still read the wall
+  clock.
 - `ActonAIErrorKind` adds `Clock`.
 - A CLI run with no provider configured now says to run `acton-ai init`.
 

@@ -36,8 +36,16 @@
 //!
 //! ## What is and is not on the timeline
 //!
-//! Calendar time — timestamps in records, `next_due` comparisons, the time a
-//! heartbeat ran — comes from the [`TimeSource`]. Durations do not: timeouts,
+//! The calendar times that decide or record what the runtime did come from
+//! the [`TimeSource`]: audit entries, checkpoints, session activity,
+//! `next_due` comparisons, and the time a heartbeat ran.
+//!
+//! Some still read the wall clock, and a replay will see today's time in
+//! them: the run record and the name of its file, the `created_at` of a
+//! stored memory, and the `created_at` / `updated_at` columns SQLite fills in
+//! by default when a row is inserted.
+//!
+//! Durations are not on the timeline at all: timeouts,
 //! retry backoff, rate limits, and circuit-breaker cooldowns measure elapsed
 //! time with a monotonic [`Instant`](std::time::Instant), and replaying them
 //! would be meaningless. They belong to the calls whose *outcomes* a later

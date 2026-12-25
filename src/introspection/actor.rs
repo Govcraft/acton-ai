@@ -289,8 +289,9 @@ impl IntrospectionActor {
 /// Hands a socket tick to the clock and turns its answer into an ack.
 ///
 /// Bounded by [`COLLABORATOR_TIMEOUT`], like every other ask this actor
-/// makes: a wedged clock must produce a refusal the timer's log can show,
-/// not a hung `acton-ai tick`.
+/// makes: a wedged clock must produce an answer the timer's log can show,
+/// not a hung `acton-ai tick`. That answer cannot say what became of the
+/// tick, only that nobody knows yet.
 async fn forward_tick(clock: Option<ActorHandle>, admission: String) -> TickAck {
     let Some(clock) = clock else {
         return TickAck::refused(admission, "this process has no clock to tick");
@@ -309,11 +310,23 @@ async fn forward_tick(clock: Option<ActorHandle>, admission: String) -> TickAck 
             TickAck::recorded(ticked.seq, ticked.at.to_rfc3339(), admission)
         }
         Ok(TickRecorded { result: Err(error) }) => TickAck::refused(admission, error.to_string()),
-        Err(error) => TickAck::refused(
-            admission,
-            format!("the clock did not answer ({error}); the tick was not recorded"),
-        ),
+        Err(error) => unanswered_tick(admission, &error.to_string()),
     }
+}
+
+/// The ack for a tick the clock did not answer in time.
+///
+/// The request is still in the clock's inbox, so the tick may yet be stamped
+/// and journaled. Saying it was not recorded would invite a retry that
+/// records a second one.
+fn unanswered_tick(admission: String, error: &str) -> TickAck {
+    TickAck::refused(
+        admission,
+        format!(
+            "the clock did not answer in time ({error}), so it is not known whether the \
+             tick was recorded; check the tick journal before sending another"
+        ),
+    )
 }
 
 /// The prefix every tool of `turn_id` is recorded under.
@@ -464,6 +477,15 @@ async fn usage_summary(sources: &StatusSources) -> Option<UsageSummary> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tick_the_clock_did_not_answer_is_reported_as_unknown() {
+        let ack = super::unanswered_tick("running".to_string(), "timed out");
+        let error = ack.error.as_deref().unwrap_or_default();
+        assert_eq!(ack.seq, None);
+        assert!(error.contains("not known"), "{error}");
+        assert!(!error.contains("was not recorded"), "{error}");
+    }
+
     use super::*;
 
     #[test]

@@ -1834,6 +1834,9 @@ pub struct ActonAIBuilder {
     tick_journal: Option<PathBuf>,
     /// Callback registered with [`on_tick`](Self::on_tick).
     tick_callback: Option<Arc<dyn Fn(crate::clock::Ticked) + Send + Sync>>,
+    /// Actors of the crate's own to start before the clock; see
+    /// [`spawn_before_clock`](Self::spawn_before_clock).
+    early_actors: Vec<EarlyActor>,
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -1853,6 +1856,10 @@ enum TelemetrySetup {
     /// globals. Installs nothing and holds no guard.
     Globals,
 }
+
+/// Starts one actor during launch.
+type EarlyActor =
+    Box<dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send>;
 
 impl ActonAIBuilder {
     /// Sets the application name for logging and identification.
@@ -2527,6 +2534,24 @@ impl ActonAIBuilder {
         callback: impl Fn(crate::clock::Ticked) + Send + Sync + 'static,
     ) -> Self {
         self.tick_callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Starts an actor during launch, before the clock exists and before the
+    /// introspection socket opens.
+    ///
+    /// An actor that subscribes to [`Ticked`](crate::clock::Ticked) here
+    /// hears every tick the process ever records. One started after
+    /// [`launch`](Self::launch) returns can miss a tick sent in between,
+    /// because the socket is already answering by then.
+    #[must_use]
+    pub(crate) fn spawn_before_clock(
+        mut self,
+        spawn: impl for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()>
+            + Send
+            + 'static,
+    ) -> Self {
+        self.early_actors.push(Box::new(spawn));
         self
     }
 
@@ -3650,6 +3675,9 @@ impl ActonAIBuilder {
         // introspection, which forwards socket ticks to it.
         if let Some(callback) = self.tick_callback.take() {
             crate::clock::TickListener::spawn(&mut runtime, callback).await;
+        }
+        for spawn in std::mem::take(&mut self.early_actors) {
+            spawn(&mut runtime).await;
         }
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,

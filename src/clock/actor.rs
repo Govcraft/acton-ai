@@ -196,7 +196,7 @@ impl ClockActor {
             event: JournalEvent::Tick { origin },
         };
 
-        if let Some(writer) = &self.writer {
+        if let Some(writer) = &mut self.writer {
             writer.append(&entry)?;
         }
         tracing::debug!(seq = entry.seq, at = %entry.at, origin = origin.as_str(), "tick");
@@ -375,30 +375,27 @@ mod tests {
         runtime.shutdown_all().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn an_unwritable_journal_refuses_the_tick_and_keeps_the_timeline() {
+    #[test]
+    fn a_failed_append_refuses_the_tick_and_keeps_the_timeline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ticks.jsonl");
+        let (mut writer, _) = JournalWriter::open(&path).unwrap();
+        writer.fail_next_append();
+        let mut clock = ClockActor {
+            time: TimeSource::system(),
+            writer: Some(writer),
+            last: None,
+        };
 
-        let mut runtime = ActonApp::launch_async().await;
-        let clock = ClockActor::spawn(&mut runtime, TimeSource::system(), Some(&path))
-            .await
-            .unwrap();
-        // Replacing the file with a directory makes every append fail.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-
-        let error = record(&clock).await.unwrap_err();
+        let error = clock.record(TickOrigin::Socket).unwrap_err();
         assert!(error.is_journal_error(), "{error}");
 
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, "").unwrap();
         assert_eq!(
-            record(&clock).await.unwrap().seq,
+            clock.record(TickOrigin::Socket).unwrap().seq,
             1,
             "the refused tick did not consume a sequence number"
         );
-        runtime.shutdown_all().await.unwrap();
+        assert_eq!(read_journal(&path).unwrap().len(), 1);
     }
 
     #[tokio::test]

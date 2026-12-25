@@ -42,6 +42,11 @@ pub enum ClockErrorKind {
         /// What the operating system said.
         message: String,
     },
+    /// Another process is already writing the journal.
+    JournalBusy {
+        /// The journal file.
+        path: PathBuf,
+    },
     /// A journal line could not be decoded.
     JournalCorrupt {
         /// The journal file.
@@ -110,6 +115,14 @@ impl ClockError {
         })
     }
 
+    /// Creates a [`ClockErrorKind::JournalBusy`] error.
+    #[must_use]
+    pub fn journal_busy(path: &Path) -> Self {
+        Self::new(ClockErrorKind::JournalBusy {
+            path: path.to_path_buf(),
+        })
+    }
+
     /// Creates a [`ClockErrorKind::JournalCorrupt`] error.
     #[must_use]
     pub fn journal_corrupt(path: &Path, line: usize, message: impl Into<String>) -> Self {
@@ -166,6 +179,12 @@ impl fmt::Display for ClockError {
                 f,
                 "could not use the tick journal at {}: {message}; check the path exists and \
                  is writable by this user",
+                path.display()
+            ),
+            ClockErrorKind::JournalBusy { path } => write!(
+                f,
+                "another process is already writing the tick journal at {}; one journal \
+                 holds one timeline, so give each process its own --tick-journal",
                 path.display()
             ),
             ClockErrorKind::JournalCorrupt {

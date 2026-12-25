@@ -144,7 +144,8 @@ pub struct TickAck {
     /// Anything but `running` means the tick was recorded but the work it
     /// would start is being held back.
     pub admission: String,
-    /// Why the tick was not recorded, when it was not.
+    /// Why the tick was not confirmed as recorded, when it was not. After a
+    /// timeout the tick may still have been recorded; the text says so.
     pub error: Option<String>,
 }
 

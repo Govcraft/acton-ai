@@ -20,8 +20,8 @@
 //! reordered two would diverge from the run it claims to reproduce, and
 //! nothing downstream could tell.
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,11 @@ pub struct JournalEntry {
 
 /// Reads and validates a whole journal.
 ///
+/// A last line with no newline after it is left out. An append writes the
+/// line and its newline together and acknowledges the tick only once both
+/// are on disk, so an unterminated line is what a crash mid-write leaves
+/// behind: a tick nobody was told about.
+///
 /// # Errors
 ///
 /// Returns a journal I/O error when the file cannot be read, a corruption
@@ -90,22 +95,39 @@ pub struct JournalEntry {
 /// on a gap or repeat, and a time-went-backwards error when an entry is
 /// earlier than the one before it.
 pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, ClockError> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| ClockError::journal_io(path, error.to_string()))?;
-    let mut entries: Vec<JournalEntry> = Vec::new();
+    let bytes =
+        std::fs::read(path).map_err(|error| ClockError::journal_io(path, error.to_string()))?;
+    let complete = complete_len(&bytes);
+    if complete < bytes.len() {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = bytes.len() - complete,
+            "ignoring an unfinished last line in the tick journal",
+        );
+    }
+    parse_entries(path, &bytes[..complete])
+}
 
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line_number = index + 1;
-        let line = line.map_err(|error| ClockError::journal_io(path, error.to_string()))?;
-        if line.trim().is_empty() {
+/// How much of `bytes` is whole lines.
+fn complete_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+/// Decodes and validates newline-terminated entries.
+fn parse_entries(path: &Path, bytes: &[u8]) -> Result<Vec<JournalEntry>, ClockError> {
+    let mut entries: Vec<JournalEntry> = Vec::new();
+    for (index, line) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let entry: JournalEntry = serde_json::from_str(&line)
-            .map_err(|error| ClockError::journal_corrupt(path, line_number, error.to_string()))?;
+        let entry: JournalEntry = serde_json::from_slice(line)
+            .map_err(|error| ClockError::journal_corrupt(path, index + 1, error.to_string()))?;
         check_follows(entries.last(), &entry)?;
         entries.push(entry);
     }
-
     Ok(entries)
 }
 
@@ -136,29 +158,68 @@ pub(crate) fn check_follows(
 /// Each append is written and flushed to disk before it returns. Ticks arrive
 /// minutes apart, so paying for an `fsync` on every one is cheap, and it is
 /// what makes "the tick was acknowledged" mean "the tick will be replayed".
-#[derive(Debug, Clone, Default)]
+///
+/// The writer holds the file open and locked for as long as it lives, so one
+/// journal has one writer: two processes numbering ticks into the same file
+/// would each write sequence 1.
+#[derive(Debug, Default)]
 pub struct JournalWriter {
     path: PathBuf,
+    /// The locked journal. `None` only in a default-built writer.
+    file: Option<File>,
+    /// Length of the file up to the last acknowledged entry.
+    committed: u64,
+    /// Why the writer refuses further entries, once it does.
+    broken: Option<String>,
+    #[cfg(test)]
+    fail_next: bool,
 }
 
 impl JournalWriter {
     /// Opens `path` for appending, creating it if absent, and returns the
     /// entries already in it so the caller can continue the timeline.
     ///
+    /// An unfinished last line — what a crash in the middle of an append
+    /// leaves — is cut off, so the next entry starts on a line of its own.
+    ///
     /// # Errors
     ///
-    /// Anything [`read_journal`] can return for an existing file, or a
-    /// journal I/O error when the file cannot be created.
+    /// A journal-busy error when another process holds the journal, anything
+    /// [`read_journal`] can return for an existing file, or a journal I/O
+    /// error when the file cannot be created.
     pub fn open(path: &Path) -> Result<(Self, Vec<JournalEntry>), ClockError> {
-        let existing = if path.exists() {
-            read_journal(path)?
-        } else {
-            create_journal(path)?;
-            Vec::new()
-        };
+        let io = |error: std::io::Error| ClockError::journal_io(path, error.to_string());
+
+        let mut file = open_journal(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(ClockError::journal_busy(path)),
+            Err(TryLockError::Error(error)) => return Err(io(error)),
+        }
+
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io)?;
+        let complete = complete_len(&bytes);
+        let existing = parse_entries(path, &bytes[..complete])?;
+        if complete < bytes.len() {
+            tracing::warn!(
+                path = %path.display(),
+                bytes = bytes.len() - complete,
+                "removing an unfinished last line from the tick journal",
+            );
+            file.set_len(complete as u64)
+                .and_then(|()| file.sync_data())
+                .map_err(io)?;
+        }
+
         Ok((
             Self {
                 path: path.to_path_buf(),
+                file: Some(file),
+                committed: complete as u64,
+                broken: None,
+                #[cfg(test)]
+                fail_next: false,
             },
             existing,
         ))
@@ -177,32 +238,98 @@ impl JournalWriter {
     ///
     /// # Errors
     ///
-    /// A journal I/O error when the write or the sync fails. The entry must
-    /// then be treated as not recorded.
-    pub fn append(&self, entry: &JournalEntry) -> Result<(), ClockError> {
-        let mut line = serde_json::to_string(entry)
-            .map_err(|error| ClockError::journal_io(&self.path, error.to_string()))?;
-        line.push('\n');
+    /// A journal I/O error when the write or the sync fails. The entry is
+    /// then not recorded: whatever part of it reached the file is cut off
+    /// again, so the same sequence number can be used for the next entry. If
+    /// that cannot be done either, the file may hold an entry nobody was told
+    /// about, and the writer refuses every later append.
+    pub fn append(&mut self, entry: &JournalEntry) -> Result<(), ClockError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next) {
+            return self.append_with(
+                entry,
+                |file, line| {
+                    file.write_all(line)?;
+                    Err(std::io::Error::other("sync failed"))
+                },
+                cut_back,
+            );
+        }
+        self.append_with(entry, write_and_sync, cut_back)
+    }
 
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
+    /// Makes the next append fail after its line has reached the file.
+    #[cfg(test)]
+    pub(crate) fn fail_next_append(&mut self) {
+        self.fail_next = true;
+    }
+
+    /// [`append`](Self::append), with the two file operations supplied, so a
+    /// test can make either fail.
+    fn append_with(
+        &mut self,
+        entry: &JournalEntry,
+        write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+        undo: impl FnOnce(&mut File, u64) -> std::io::Result<()>,
+    ) -> Result<(), ClockError> {
+        if let Some(reason) = &self.broken {
+            return Err(ClockError::journal_io(
+                &self.path,
+                format!(
+                    "an earlier write failed and could not be undone ({reason}), so no \
+                     more ticks are recorded until the process restarts"
+                ),
+            ));
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(ClockError::journal_io(
+                &self.path,
+                "the journal is not open",
+            ));
+        };
+
+        let mut line = serde_json::to_vec(entry)
             .map_err(|error| ClockError::journal_io(&self.path, error.to_string()))?;
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.sync_data())
-            .map_err(|error| ClockError::journal_io(&self.path, error.to_string()))
+        line.push(b'\n');
+
+        let written = file
+            .seek(SeekFrom::Start(self.committed))
+            .and_then(|_| write(file, &line));
+        match written {
+            Ok(()) => {
+                self.committed += line.len() as u64;
+                Ok(())
+            }
+            Err(error) => {
+                if let Err(undo_error) = undo(file, self.committed) {
+                    self.broken = Some(format!("{error}; then {undo_error}"));
+                }
+                Err(ClockError::journal_io(&self.path, error.to_string()))
+            }
+        }
     }
 }
 
-/// Creates an empty journal with owner-only permissions, and its directory.
-fn create_journal(path: &Path) -> Result<(), ClockError> {
+fn write_and_sync(file: &mut File, line: &[u8]) -> std::io::Result<()> {
+    file.write_all(line)?;
+    file.sync_data()
+}
+
+fn cut_back(file: &mut File, committed: u64) -> std::io::Result<()> {
+    file.set_len(committed)?;
+    file.sync_data()
+}
+
+/// Opens the journal for reading and writing, creating it with owner-only
+/// permissions, and its directory, if absent.
+fn open_journal(path: &Path) -> Result<File, ClockError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|error| ClockError::journal_io(path, error.to_string()))?;
     }
 
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -210,7 +337,6 @@ fn create_journal(path: &Path) -> Result<(), ClockError> {
     }
     options
         .open(path)
-        .map(drop)
         .map_err(|error| ClockError::journal_io(path, error.to_string()))
 }
 
@@ -247,10 +373,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("ticks.jsonl");
 
-        let (writer, existing) = JournalWriter::open(&path).unwrap();
+        let (mut writer, existing) = JournalWriter::open(&path).unwrap();
         assert!(existing.is_empty());
         writer.append(&tick(1, "2026-09-23T03:00:00Z")).unwrap();
         writer.append(&tick(2, "2026-09-23T03:30:00Z")).unwrap();
+        drop(writer);
 
         let (_, reopened) = JournalWriter::open(&path).unwrap();
         assert_eq!(
@@ -344,6 +471,142 @@ mod tests {
         let good = serde_json::to_string(&tick(1, "2026-09-23T03:00:00Z")).unwrap();
         std::fs::write(&path, format!("\n{good}\n\n")).unwrap();
         assert_eq!(read_journal(&path).unwrap().len(), 1);
+    }
+
+    fn journal_with(dir: &tempfile::TempDir, contents: &str) -> PathBuf {
+        let path = dir.path().join("ticks.jsonl");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn line(seq: u64, time: &str) -> String {
+        format!("{}\n", serde_json::to_string(&tick(seq, time)).unwrap())
+    }
+
+    #[test]
+    fn a_crash_mid_append_does_not_stop_the_journal_opening_again() {
+        // What a process killed halfway through writing tick 2 leaves.
+        let dir = tempfile::tempdir().unwrap();
+        let first = line(1, "2026-09-23T03:00:00Z");
+        let path = journal_with(&dir, &format!("{first}{{\"seq\":2,\"at\":\"2026-09"));
+
+        assert_eq!(read_journal(&path).unwrap().len(), 1);
+
+        let (mut writer, existing) = JournalWriter::open(&path).unwrap();
+        assert_eq!(existing, vec![tick(1, "2026-09-23T03:00:00Z")]);
+        // The torn line is gone, so tick 2 lands on a line of its own.
+        writer.append(&tick(2, "2026-09-23T03:30:00Z")).unwrap();
+        drop(writer);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{first}{}", line(2, "2026-09-23T03:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn a_whole_entry_with_no_newline_was_never_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = line(1, "2026-09-23T03:00:00Z");
+        let second = line(2, "2026-09-23T03:30:00Z");
+        let path = journal_with(&dir, &format!("{first}{}", second.trim_end()));
+
+        let (_writer, existing) = JournalWriter::open(&path).unwrap();
+        assert_eq!(existing.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn a_partial_write_is_cut_off_before_the_next_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticks.jsonl");
+        let (mut writer, _) = JournalWriter::open(&path).unwrap();
+        writer.append(&tick(1, "2026-09-23T03:00:00Z")).unwrap();
+
+        // Half the line reaches the file, then the disk fills.
+        let error = writer
+            .append_with(
+                &tick(2, "2026-09-23T03:30:00Z"),
+                |file, line| {
+                    file.write_all(&line[..line.len() / 2])?;
+                    Err(std::io::Error::other("no space left on device"))
+                },
+                cut_back,
+            )
+            .unwrap_err();
+        assert!(matches!(error.kind(), ClockErrorKind::JournalIo { .. }));
+
+        // The next tick is not glued onto the half-written one.
+        writer.append(&tick(2, "2026-09-23T04:00:00Z")).unwrap();
+        drop(writer);
+        assert_eq!(
+            read_journal(&path).unwrap(),
+            vec![
+                tick(1, "2026-09-23T03:00:00Z"),
+                tick(2, "2026-09-23T04:00:00Z")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_sync_does_not_leave_a_sequence_number_used_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticks.jsonl");
+        let (mut writer, _) = JournalWriter::open(&path).unwrap();
+
+        // The whole line lands, then the sync fails: the caller is told the
+        // tick was not recorded, and will use sequence 1 again.
+        writer
+            .append_with(
+                &tick(1, "2026-09-23T03:00:00Z"),
+                |file, line| {
+                    file.write_all(line)?;
+                    Err(std::io::Error::other("sync failed"))
+                },
+                cut_back,
+            )
+            .unwrap_err();
+        writer.append(&tick(1, "2026-09-23T03:30:00Z")).unwrap();
+        drop(writer);
+
+        let (_, reopened) = JournalWriter::open(&path).unwrap();
+        assert_eq!(reopened, vec![tick(1, "2026-09-23T03:30:00Z")]);
+    }
+
+    #[test]
+    fn a_write_that_cannot_be_undone_stops_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticks.jsonl");
+        let (mut writer, _) = JournalWriter::open(&path).unwrap();
+
+        writer
+            .append_with(
+                &tick(1, "2026-09-23T03:00:00Z"),
+                |file, line| {
+                    file.write_all(line)?;
+                    Err(std::io::Error::other("sync failed"))
+                },
+                |_, _| Err(std::io::Error::other("truncate failed")),
+            )
+            .unwrap_err();
+
+        // The file may hold a tick nobody was told about, so nothing more is
+        // written after it.
+        let error = writer.append(&tick(1, "2026-09-23T03:30:00Z")).unwrap_err();
+        assert!(error.to_string().contains("could not be undone"), "{error}");
+    }
+
+    #[test]
+    fn a_journal_has_one_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticks.jsonl");
+        let (first, _) = JournalWriter::open(&path).unwrap();
+
+        let error = JournalWriter::open(&path).unwrap_err();
+        assert!(matches!(error.kind(), ClockErrorKind::JournalBusy { .. }));
+
+        // The claim lasts as long as the writer.
+        drop(first);
+        JournalWriter::open(&path).unwrap();
     }
 
     #[test]

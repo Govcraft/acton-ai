@@ -322,7 +322,7 @@ fn tick_outcome(ack: &crate::introspection::TickAck) -> Result<(), CliError> {
         return Ok(());
     }
     Err(CliError::configuration(format!(
-        "the process did not record the tick: {}",
+        "the process did not confirm the tick: {}",
         ack.error.as_deref().unwrap_or("no reason given")
     )))
 }
