@@ -26,7 +26,7 @@ The CLI applies three limits by default.
 
 **A workspace.** The file and shell tools work in one directory: the current one, or `--workspace DIR`. `read_file`, `write_file`, `edit_file`, `list_directory`, `glob` and `grep` refuse paths outside it, and read a relative path as relative to it. Shell commands start there.
 
-**A sandbox.** Shell commands and file writes run in a child process that starts in the workspace. The child gets a short list of environment variables such as `PATH` and `HOME`, so a command the model writes doesn't find your provider API keys in its environment. On Linux, the kernel also refuses writing, creating, deleting and truncating files outside the workspace and the command's temp directory. macOS and Windows have no kernel enforcement, so there the approval step is the control.
+**A sandbox.** Shell commands and file writes run in a child process that starts in the workspace. The child gets a short list of environment variables such as `PATH` and `HOME`, so a command the model writes doesn't find your provider API keys in its environment. On Linux, the kernel also refuses writing, creating, deleting and truncating files outside the workspace and the command's temp directory. macOS has no kernel enforcement, so there the approval step is the control for writes. On Windows the sandbox is off unless a `[sandbox]` section turns it on: it has not been tested there, so commands see your environment and approval is the only control.
 
 The sandbox has limits you should know:
 

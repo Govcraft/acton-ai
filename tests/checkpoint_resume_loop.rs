@@ -34,6 +34,14 @@ use std::time::Duration;
 /// A missing reply is a bug, not a slow database.
 const REPLY_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long a store may take to create its database file and schema.
+///
+/// That is disk work, and a loaded CI runner has taken longer than
+/// [`REPLY_DEADLINE`] over it: the Windows job once timed out here with
+/// nothing wrong. The wait is still bounded, so a store that never comes up
+/// fails the test instead of hanging it.
+const STORE_READY_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The tool the interrupted turns were working with.
 fn note_tool() -> ToolDefinition {
     ToolDefinition {
@@ -409,7 +417,7 @@ async fn seed_interrupted_turn(db_path: &str) -> CheckpointId {
             ListConversations {
                 agent_id: AgentId::new(),
             },
-            REPLY_DEADLINE,
+            STORE_READY_DEADLINE,
         )
         .await
         .expect("the store must answer once initialized");
