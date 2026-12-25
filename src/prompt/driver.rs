@@ -57,6 +57,8 @@ pub(super) struct TurnDriver {
     pub(super) counts: TurnCounts,
     /// Whether this turn continues an earlier attempt.
     pub(super) resumed: bool,
+    /// The caller's full record of the turn, when it asked for one.
+    pub(super) recorder: Option<crate::record::RunRecorder>,
 }
 
 /// What came of a command.
@@ -243,6 +245,10 @@ impl TurnDriver {
             tool_choice,
         };
 
+        let recorded = self.recorder.as_ref().map(|recorder| {
+            recorder.round_started(&self.turn_id.to_string(), name, dispatch, &request)
+        });
+
         let started = std::time::Instant::now();
         let result = run_stream_round(
             &self.runtime.inner.stream_collector,
@@ -273,6 +279,23 @@ impl TurnDriver {
         };
         metrics::record_request_duration(name, model, outcome, elapsed);
         span.finish(&usage, stop_reason, outcome, model);
+        if let (Some(recorder), Some(index)) = (&self.recorder, recorded) {
+            let end = match &result {
+                Ok(round) => crate::record::RoundEnd::Answered {
+                    model,
+                    text: &round.text,
+                    tool_calls: &round.tool_calls,
+                    stop_reason: round.stop_reason,
+                    usage: &round.usage,
+                    error: round.transient_error.as_deref(),
+                },
+                Err(error) => crate::record::RoundEnd::Failed {
+                    model,
+                    error: error.to_string(),
+                },
+            };
+            recorder.round_finished(index, started.elapsed(), end);
+        }
 
         match result {
             Ok(result) => Event::RoundEnded {
@@ -307,6 +330,7 @@ impl TurnDriver {
             audit: self.audit.clone(),
             resumed: self.resumed,
             started: Instant::now(),
+            recorder: self.recorder.clone(),
         }
     }
 }

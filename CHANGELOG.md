@@ -5,7 +5,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
+  Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
+- The CLI adds the project's `AGENTS.md` files to the system prompt of every
+  chat and job. Set `agents_md = false` under `[cli]` to leave them out.
+- `--workspace DIR` chooses the directory the CLI's file and shell tools work
+  in. `ActonAIBuilder::workspace` does the same for a runtime, and
+  `ActonAI::workspace` reports it.
+- `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
+  when the model asks for a tool that can change something.
+- `[sandbox] enabled = false` turns the process sandbox off.
+- `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
+  of each run as JSON: every request and reply, every tool call and whether
+  it was approved, tokens, cost, timing, and the configuration in force. The
+  record is written when the run fails too.
+- `PromptBuilder::record` writes the same record for a library caller. See
+  the new `acton_ai::record` module.
+- A filesystem tool that is confined to a directory reads a relative path as
+  relative to that directory.
+
 ### Changed
+
+- **Breaking:** The CLI confines its file and shell tools to the workspace,
+  which is the current directory unless `--workspace` names another. They
+  could previously also reach the system temp directory.
+- **Breaking:** The CLI runs shell commands and file writes in the process
+  sandbox by default, starting in the workspace. On Linux the kernel refuses
+  writes outside it. Files a sandboxed command creates now stay in the
+  workspace; they were previously lost with a throwaway directory. Commands
+  no longer see environment variables outside a short list, so they cannot
+  read provider API keys. Add a `[sandbox]` section to set your own limits.
+- **Breaking:** The CLI asks before running `bash`, `write_file`, `edit_file`,
+  `web_fetch` and any MCP or custom tool in an interactive chat. `run-job`,
+  `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
+  list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
+  or pass `--approval auto`.
+- A CLI run with no provider configured now says to run `acton-ai init`.
 
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its

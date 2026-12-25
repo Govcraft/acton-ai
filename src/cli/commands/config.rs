@@ -123,7 +123,9 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
+/// Replaces every credential the config can hold with a marker, so the
+/// result is safe to print or to store beside a run.
+pub(in crate::cli) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
     for provider in cfg.providers.values_mut() {
         if provider.api_key.is_some() {
             provider.api_key = Some("[redacted]".to_string());
@@ -400,14 +402,27 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
     }
 
     if let Some(cli) = &report.config.cli {
-        if cli.default_session.is_some() || cli.default_system_prompt.is_some() {
+        let mut lines = Vec::new();
+        if let Some(s) = &cli.default_session {
+            lines.push(format!("  default_session:       {s}"));
+        }
+        if let Some(p) = &cli.default_system_prompt {
+            lines.push(format!("  default_system_prompt: {p}"));
+        }
+        if let Some(mode) = cli.approval {
+            lines.push(format!("  approval:              {mode}"));
+        }
+        if let Some(on) = cli.agents_md {
+            lines.push(format!("  agents_md:             {on}"));
+        }
+        if let Some(path) = &cli.record {
+            lines.push(format!("  record:                {}", path.display()));
+        }
+        if !lines.is_empty() {
             output.write_line("")?;
             output.write_line("CLI defaults:")?;
-            if let Some(s) = &cli.default_session {
-                output.write_line(&format!("  default_session:       {s}"))?;
-            }
-            if let Some(p) = &cli.default_system_prompt {
-                output.write_line(&format!("  default_system_prompt: {p}"))?;
+            for line in lines {
+                output.write_line(&line)?;
             }
         }
     }

@@ -41,7 +41,17 @@ const HISTORY_SIZE: usize = 1000;
 /// current turn. The actor takes the spinner out on the first streamed token
 /// and clears it; the run loop takes it out on stream completion (covering
 /// tools-only / empty-response turns).
-type SpinnerSlot = Arc<Mutex<Option<ProgressBar>>>;
+pub type SpinnerSlot = Arc<Mutex<Option<ProgressBar>>>;
+
+/// Stops and erases whatever spinner is parked in `slot`.
+///
+/// Anything that needs the terminal line mid-turn calls this first; the
+/// approval question is the case outside this module.
+pub fn clear_spinner(slot: &SpinnerSlot) {
+    if let Some(pb) = take_spinner(slot) {
+        pb.finish_and_clear();
+    }
+}
 
 /// Resolve the on-disk reedline history file for the given session, creating
 /// parent directories if necessary. Returns `None` when the platform has no
@@ -92,6 +102,9 @@ pub struct RunOptions<'a> {
     /// once streaming completes. Token-by-token display is suppressed —
     /// the spinner carries the "still working" signal instead.
     pub render_markdown: bool,
+    /// Where each turn parks its spinner. Created by the caller so that
+    /// whatever else needs the terminal mid-turn can clear it.
+    pub spinner_slot: SpinnerSlot,
 }
 
 /// Run the interactive chat REPL.
@@ -113,10 +126,10 @@ pub async fn run(
         history_path,
         persist,
         render_markdown,
+        spinner_slot,
     } = options;
 
     let theme = Theme::resolve();
-    let spinner_slot: SpinnerSlot = Arc::new(Mutex::new(None));
     // When the user cancels a turn with Ctrl+C we flip this to silence the
     // remaining token and tool-call renders from the still-running stream.
     // The bool is cleared at the top of each turn.

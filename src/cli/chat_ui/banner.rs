@@ -27,6 +27,26 @@ pub struct BannerInfo<'a> {
     pub history_len: usize,
     /// Total number of providers configured (1 when only the default is set).
     pub provider_count: usize,
+    /// The directory the file and shell tools are confined to.
+    pub workspace: &'a std::path::Path,
+    /// What happens when the model asks for a tool that can change something.
+    pub approval: crate::config::ApprovalMode,
+    /// Whether shell commands and file writes run in the process sandbox.
+    pub sandboxed: bool,
+    /// How many `AGENTS.md` files joined the system prompt.
+    pub instruction_files: usize,
+}
+
+/// Says what the sandbox does on this build, not what was asked of it.
+fn sandbox_label(sandboxed: bool) -> &'static str {
+    match (
+        sandboxed,
+        cfg!(all(target_os = "linux", feature = "sandbox-hardening")),
+    ) {
+        (false, _) => "off",
+        (true, true) => "on",
+        (true, false) => "on (no kernel enforcement on this platform)",
+    }
 }
 
 /// Print the banner on stderr. Suppressed when stderr is not a TTY, `NO_COLOR`
@@ -54,6 +74,18 @@ pub fn print_startup(info: &BannerInfo<'_>, output: &OutputWriter, theme: &Theme
             format!("{dim_on} (+{} more){dim_off}", info.provider_count - 1)
         } else {
             String::new()
+        },
+    );
+    eprintln!(
+        "{dim_on}workspace={dim_off}{workspace}{dim_on}  |  approval={dim_off}{approval}\
+         {dim_on}  |  sandbox={dim_off}{sandbox}{agents}",
+        workspace = info.workspace.display(),
+        approval = info.approval,
+        sandbox = sandbox_label(info.sandboxed),
+        agents = match info.instruction_files {
+            0 => String::new(),
+            1 => format!("{dim_on}  |  {dim_off}AGENTS.md"),
+            n => format!("{dim_on}  |  {dim_off}AGENTS.md x{n}"),
         },
     );
     eprintln!("{dim_on}Type {dim_off}/help{dim_on} for commands, Ctrl+D to exit.{dim_off}");

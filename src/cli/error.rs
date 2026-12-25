@@ -63,6 +63,12 @@ pub enum CliErrorKind {
     Framework(ActonAIError),
     /// No input provided (neither --message nor stdin).
     NoInput,
+    /// No config file names a provider and the environment does not settle
+    /// one.
+    NoProvider {
+        /// Whether `OPENAI_API_KEY` is set, which changes the next step.
+        openai_key: bool,
+    },
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -142,6 +148,14 @@ impl CliError {
             kind: CliErrorKind::NoInput,
         }
     }
+
+    /// Creates the error for a run with no provider to talk to.
+    #[must_use]
+    pub fn no_provider(openai_key: bool) -> Self {
+        Self {
+            kind: CliErrorKind::NoProvider { openai_key },
+        }
+    }
 }
 
 impl CliError {
@@ -179,6 +193,16 @@ impl CliError {
             ),
             CliErrorKind::ProviderUnavailable { .. } => Some(
                 "check the provider config in acton-ai.toml; run with `-vv` for details"
+                    .to_string(),
+            ),
+            CliErrorKind::NoProvider { openai_key: true } => Some(
+                "OPENAI_API_KEY is set: run `acton-ai init --provider openai --model <model-id>` \
+                 to write acton-ai.toml"
+                    .to_string(),
+            ),
+            CliErrorKind::NoProvider { openai_key: false } => Some(
+                "set ANTHROPIC_API_KEY and run again, or run `acton-ai init` to write \
+                 acton-ai.toml for another provider"
                     .to_string(),
             ),
             CliErrorKind::Configuration(_) => {
@@ -231,6 +255,11 @@ impl fmt::Display for CliError {
             CliErrorKind::NoInput => {
                 write!(f, "no input provided; use --message or pipe via stdin")
             }
+            CliErrorKind::NoProvider { .. } => write!(
+                f,
+                "no model provider is configured: there is no acton-ai.toml here or in \
+                 ~/.config/acton-ai, and no API key in the environment settles one"
+            ),
             CliErrorKind::AuditChainBroken { path, break_found } => {
                 write!(
                     f,

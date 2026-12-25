@@ -225,13 +225,8 @@ impl ToolExecutorTrait for GrepTool {
             // Determine and validate search path
             let search_path = match &args.path {
                 Some(p) => {
-                    let path = Path::new(p);
-                    if !path.is_absolute() {
-                        return Err(ToolError::validation_failed(
-                            "grep",
-                            "path must be absolute",
-                        ));
-                    }
+                    let path = super::named_path("grep", root.as_deref(), p)?;
+                    let path = path.as_path();
                     // Validate the search path using PathValidator for security
                     validator
                         .validate(path)

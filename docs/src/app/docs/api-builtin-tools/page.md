@@ -171,7 +171,7 @@ Reads file contents with line numbers.
 **Returns:** `{ content, total_lines, start_line, end_line, truncated }`
 
 **Behavior:**
-- Path must be absolute. Relative paths are rejected.
+- Path must be absolute, unless the tool is confined to a directory. A confined tool reads a relative path as relative to that directory.
 - Content is returned with line numbers in `cat -n` style format.
 - Lines longer than 2000 characters are truncated.
 - Binary files are detected and rejected.
@@ -205,7 +205,7 @@ Writes content to a file, creating parent directories if needed.
 **Returns:** `{ success, path, bytes_written }`
 
 **Behavior:**
-- Path must be absolute.
+- Path must be absolute, or relative to the directory the tool is confined to.
 - Parent directories are created automatically if they do not exist.
 - Overwrites existing files.
 - Marked as requiring sandbox (`sandboxed: true`).
@@ -246,7 +246,7 @@ Makes targeted string replacements in a file.
 **Returns:** `{ success, path, replacements, diff }`
 
 **Behavior:**
-- Path must be absolute.
+- Path must be absolute, or relative to the directory the tool is confined to.
 - When `replace_all` is `false` (default), the `old_string` must appear exactly once in the file. If it appears multiple times, the tool returns an error suggesting to use `replace_all: true` or provide more context.
 - `old_string` and `new_string` must be different.
 - Returns a simple diff-style output showing what changed.
@@ -276,7 +276,7 @@ Lists directory contents with metadata (type, size, modified time).
 **Returns:** `{ path, entries: [{ name, entry_type, size, modified }], count }`
 
 **Behavior:**
-- Path must be absolute.
+- Path must be absolute, or relative to the directory the tool is confined to.
 - Each entry includes its type (`"file"`, `"dir"`, or `"symlink"`), size (for files), and last modified time in ISO 8601 format.
 - Results are sorted alphabetically by name.
 
@@ -311,7 +311,7 @@ Finds files matching a glob pattern.
 - Supports recursive patterns with `**`.
 - Returns up to 1000 matching paths.
 - Results are sorted alphabetically.
-- If `path` is provided, it must be absolute.
+- If `path` is provided, it must be absolute, or relative to the directory the tool is confined to.
 
 ---
 
@@ -360,7 +360,7 @@ Searches file contents using regex patterns.
 - Skips hidden files (starting with `.`), binary files, and files larger than 10MB.
 - When searching a directory, walks the tree recursively.
 - Context lines (before/after) are included when `context_lines > 0`.
-- If `path` is provided, it must be absolute.
+- If `path` is provided, it must be absolute, or relative to the directory the tool is confined to.
 
 ---
 
@@ -399,7 +399,7 @@ Executes shell commands and captures output.
 - Runs the command via `bash -c`.
 - stdin is connected to `/dev/null` (no interactive input).
 - Output is captured and truncated at 1MB per stream (stdout/stderr).
-- If `cwd` is provided, it must be an absolute path to an existing directory.
+- If `cwd` is provided, it must be an existing directory: an absolute path, or one relative to the directory the tool is confined to.
 - Rejects obviously dangerous commands (`rm -rf /`, fork bombs, `mkfs`, `dd` to devices).
 - Marked as requiring sandbox (`sandboxed: true`).
 - Killed after the timeout expires.

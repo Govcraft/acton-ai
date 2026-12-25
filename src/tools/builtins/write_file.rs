@@ -90,20 +90,15 @@ impl ToolExecutorTrait for WriteFileTool {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
         let validator = self.validator();
+        let root = self.root.clone();
         Box::pin(async move {
             let args: WriteFileArgs = serde_json::from_value(args).map_err(|e| {
                 ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
             })?;
 
-            let path = Path::new(&args.path);
-
-            // Validate path is absolute
-            if !path.is_absolute() {
-                return Err(ToolError::validation_failed(
-                    "write_file",
-                    "path must be absolute",
-                ));
-            }
+            // Relative to the root for a confined tool; absolute otherwise.
+            let path = super::named_path("write_file", root.as_deref(), &args.path)?;
+            let path = path.as_path();
 
             let validated_path = if path.exists() {
                 // File exists - validate the file path directly

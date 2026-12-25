@@ -135,6 +135,30 @@ pub(crate) fn scoped_validator(root: Option<&std::path::PathBuf>) -> PathValidat
     })
 }
 
+/// Resolves a path the model named for a filesystem builtin.
+///
+/// A confined tool reads a relative path as relative to its root, the way a
+/// person in that directory would mean it. The model then does not have to
+/// learn an absolute path it has no way to know before it can open a file.
+/// An unconfined tool has no root to resolve against, and guessing the
+/// process working directory is how a call lands in the wrong place, so
+/// there a relative path is still refused.
+///
+/// The result is only *named*: the caller still runs it through the
+/// validator, which is what keeps `../` and symlinks inside the boundary.
+pub(crate) fn named_path(
+    tool: &str,
+    root: Option<&std::path::Path>,
+    path: &str,
+) -> Result<std::path::PathBuf, ToolError> {
+    let path = std::path::Path::new(path);
+    match (path.is_absolute(), root) {
+        (true, _) => Ok(path.to_path_buf()),
+        (false, Some(root)) => Ok(root.join(path)),
+        (false, None) => Err(ToolError::validation_failed(tool, "path must be absolute")),
+    }
+}
+
 /// Builds a filesystem-capable builtin confined to `root`.
 ///
 /// `None` means the named tool has no filesystem boundary to confine — a

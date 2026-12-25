@@ -6,9 +6,12 @@
 pub mod chat_ui;
 pub mod commands;
 pub mod error;
+mod first_run;
 pub mod output;
 mod overrides;
+mod run_record;
 pub mod runtime;
+pub mod trust;
 
 use clap::{Parser, Subcommand};
 use error::exit_code;
@@ -43,6 +46,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub provider: Option<String>,
 
+    /// What this invocation may touch, and who approves it.
+    #[command(flatten)]
+    pub trust: trust::TrustArgs,
+
     /// Increase verbosity (-v info, -vv debug, -vvv trace).
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
@@ -64,6 +71,13 @@ const RESPONSE_HELP: &str = "With --json, schemaVersion 2 reports the final stop
 /// Available CLI commands.
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Write a starter configuration file for this project.
+    ///
+    /// Picks the provider whose API key is in the environment, or the one
+    /// named by --provider (anthropic, openai or ollama). The file names the environment variable to read
+    /// the key from and never contains the key itself.
+    Init(commands::init::InitArgs),
+
     /// Autonomous wake-up cycle — review and execute due heartbeat entries.
     Heartbeat(commands::heartbeat::HeartbeatArgs),
 
@@ -157,17 +171,20 @@ pub async fn run(cli: Cli) -> i32 {
     let provider = cli.provider.as_deref();
 
     let result = match &cli.command {
-        Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_)
+        Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_) | Commands::Init(_)
             if !cli.overrides.is_empty() => Err(error::CliError::configuration(
                 "--set and --unset require a runtime, config or session command. Use --file for audit or --socket for runtime controls.",
             )),
+        Commands::Init(args) => commands::init::execute(args, &output, provider),
         Commands::Heartbeat(args) => {
-            commands::heartbeat::execute(args, &output, source, provider).await
+            commands::heartbeat::execute(args, &output, source, provider, &cli.trust).await
         }
         Commands::Audit(args) => commands::audit::execute(args, &output, config_path),
-        Commands::Chat(args) => commands::chat::execute(args, &output, source, provider).await,
+        Commands::Chat(args) => {
+            commands::chat::execute(args, &output, source, provider, &cli.trust).await
+        }
         Commands::RunJob(args) => {
-            commands::run_job::execute(args, &output, source, provider).await
+            commands::run_job::execute(args, &output, source, provider, &cli.trust).await
         }
         Commands::Session(args) => {
             commands::session::execute(args, &output, source, provider).await

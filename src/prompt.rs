@@ -484,6 +484,8 @@ pub struct PromptBuilder {
     turn_id: Option<TurnId>,
     /// Metadata-only fingerprints of context sources that steered this turn.
     context_sources: Vec<crate::audit::ContextSource>,
+    /// Where the turn writes its full record, when the caller asked for one.
+    recorder: Option<crate::record::RunRecorder>,
 }
 
 impl PromptBuilder {
@@ -511,6 +513,7 @@ impl PromptBuilder {
             resume_seed: None,
             turn_id: None,
             context_sources: Vec::new(),
+            recorder: None,
         }
     }
 
@@ -1202,6 +1205,19 @@ impl PromptBuilder {
         self
     }
 
+    /// Writes everything this turn does into `recorder`.
+    ///
+    /// Every request and its answer, every tool call and the decision made
+    /// about it, with timing and cost. The same recorder can follow several
+    /// prompts; take the result with
+    /// [`RunRecorder::snapshot`](crate::record::RunRecorder::snapshot). See
+    /// [`crate::record`] for what the record contains.
+    #[must_use]
+    pub fn record(mut self, recorder: &crate::record::RunRecorder) -> Self {
+        self.recorder = Some(recorder.clone());
+        self
+    }
+
     /// Enables the built-in tools configured on the runtime.
     ///
     /// This method adds all tools that were configured via
@@ -1228,7 +1244,12 @@ impl PromptBuilder {
     /// ```
     #[must_use]
     pub fn use_builtins(self) -> Self {
-        self.register_builtins(None)
+        // A runtime launched with a workspace confines its built-ins to it
+        // without each prompt having to say so again.
+        match self.runtime.workspace().map(std::path::Path::to_path_buf) {
+            Some(root) => self.register_builtins(Some(&root)),
+            None => self.register_builtins(None),
+        }
     }
 
     /// Registers the configured built-in tools, confined to `root`.
@@ -1448,6 +1469,7 @@ impl PromptBuilder {
             // announced itself before getting here.
             turn_id: _,
             context_sources: _,
+            recorder,
         } = self;
 
         // Resolve the provider handle
@@ -1670,6 +1692,7 @@ impl PromptBuilder {
             sampling,
             counts: crate::policy::TurnCounts::new(),
             resumed,
+            recorder,
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }

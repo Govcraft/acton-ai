@@ -64,8 +64,9 @@ pub async fn execute<'a>(
     output: &OutputWriter,
     config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
+    trust: &crate::cli::trust::TrustArgs,
 ) -> Result<(), CliError> {
-    let rt = CliRuntime::new(config_path, provider_override, &[]).await?;
+    let rt = CliRuntime::new(config_path, provider_override, &[], trust).await?;
     let conn = rt.connection().await?;
 
     // Query due entries — either all or filtered by session.
