@@ -1151,6 +1151,21 @@ impl ActonAI {
             .map(|(_, source)| *source)
     }
 
+    /// Returns what to tell the person running `provider`'s model when its
+    /// context window is too small to work in comfortably, and `None` when
+    /// it is not.
+    ///
+    /// The runtime logs the same text as a warning when it starts. An
+    /// application that keeps its log out of sight, as a full-screen chat
+    /// does, can show it where the person will see it. See
+    /// [`small_window_notice`](crate::memory::small_window_notice).
+    #[must_use]
+    pub fn small_window_notice(&self, provider: &str) -> Option<String> {
+        let (window, source) = self.inner.context_windows.get(provider)?;
+        let model = self.provider_model(provider).unwrap_or_default();
+        crate::memory::small_window_notice(provider, model, window, *source)
+    }
+
     /// Returns the auto-compaction policy applied inside the prompt loop
     /// for the default provider.
     ///
@@ -5055,15 +5070,10 @@ async fn resolve_context_windows(
                 discovered,
             )?;
             let config = window.config();
-            if source == ContextWindowSource::Default {
-                tracing::warn!(
-                    provider = %name,
-                    model = %seed.model,
-                    max_tokens = config.max_tokens,
-                    "could not learn this model's context window, so a small default is in \
-                     force and long histories will be cut to fit it; set \
-                     `context_window_tokens` on the provider to the model's real size",
-                );
+            if let Some(notice) =
+                crate::memory::small_window_notice(&name, &seed.model, &window, source)
+            {
+                tracing::warn!(provider = %name, model = %seed.model, "{notice}");
             }
             tracing::info!(
                 provider = %name,
@@ -5162,14 +5172,14 @@ fn resolve_context_window(
         (None, None) => (default_cfg.max_tokens, ContextWindowSource::Default, None),
     };
 
-    // The providers enforce `prompt + completion <= window`, so the fit
-    // budget must reserve the full completion the request will ask for —
-    // reserving less admits prompts the API then rejects as too long.
-    // Clamped to half the window so a completion cap that rivals a small
-    // window cannot starve the prompt entirely.
+    // The providers enforce `prompt + completion <= window`. A window with
+    // room to spare reserves the full completion the provider is configured
+    // for. A small one reserves a share, so that a completion cap that
+    // rivals it cannot starve the prompt, and each request then asks for no
+    // more than its prompt leaves: see `ContextWindow::reply_room`.
     let reserved_for_response = context_config
         .and_then(|c| c.reserved_for_response)
-        .unwrap_or_else(|| seed.completion_tokens.min(max_tokens / 2));
+        .unwrap_or_else(|| crate::memory::reply_reserve(seed.completion_tokens, max_tokens));
 
     let strategy = context_config
         .and_then(|c| c.strategy.as_deref())

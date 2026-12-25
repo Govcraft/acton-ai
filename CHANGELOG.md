@@ -59,6 +59,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ActonAIBuilder::context_window` still win over all of it. When a
   server takes more than two seconds to answer, as Ollama does while it
   loads a model, the log says what the launch is waiting for.
+- A runtime warns at launch when a provider's context window leaves under
+  8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`). The
+  warning gives the size, says where it came from and names what to raise:
+  the server's own setting when the server reported the size, such as
+  `OLLAMA_CONTEXT_LENGTH`, and `context_window_tokens` when the size was
+  assumed. `ActonAI::small_window_notice` returns the same text, and
+  `memory::small_window_notice` builds it.
+- `LLMRequest` and `acton_llm::ClientRequest` have a `max_tokens` field, the
+  most a reply may take when that is less than the provider's own limit. The
+  built-in clients send the smaller of the two.
+  `ClientRequest::reply_limit` works it out for a custom client.
 - Each provider has its own context window. `ActonAI::context_window_for`
   and `ActonAI::context_window_source` report its size and where the size
   came from. A request that fails over to a provider with a smaller window is
@@ -578,6 +589,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that records a structured answer is not affected.
 - `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
   exhaustive Rust literals of it.
+- A small context window is divided so that work fits in it. A window under
+  16,384 tokens holds back a quarter for the reply, and no less than 2048
+  tokens or half of itself (`memory::reply_reserve`). It held back half
+  before, which left a model loaded with 8192 tokens about 1,700 for the
+  conversation once the built-in tools and the system prompt were in. Each
+  request now asks for a reply no longer than its own prompt leaves room
+  for, up to the provider's `max_tokens`, so the `max_tokens` a provider
+  receives can be lower than the one configured. A window of 16,384 tokens or
+  more is divided as before, unless `max_tokens` is more than a quarter of it.
+- The newest tool result is cut to fit when it is larger than the room left,
+  and no longer replaced whole. The model gets its start and its end, with a
+  line between them that says how many characters were left out and how to
+  read a smaller piece. A small model that was told only that the output was
+  dropped made the same call again, round after round. Older results that no
+  longer fit are still replaced by the line that says so.
+- A model whose window is assumed logs the small-window warning in place of
+  the one that began "could not learn this model's context window".
 - Auto-compaction is on by default for each provider whose context window
   size is known and is at least 32,000 tokens
   (`memory::AUTO_COMPACT_MIN_WINDOW`). A history that reaches 80% of the

@@ -340,6 +340,25 @@ pub(crate) const OVERSIZED_TOOL_RESULT_PLACEHOLDER: &str =
     "[tool output exceeded the available model context and was dropped; \
      re-run the tool with a narrower query if the output is still needed]";
 
+/// The least of a tool result worth sending in part. A smaller piece tells
+/// the model less than [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] does.
+const SHORTENED_RESULT_MIN_TOKENS: usize = 256;
+
+/// What stands where the middle of a tool result was left out.
+///
+/// The model called the tool a moment ago and is about to act on what came
+/// back, so it is told how much is missing and how to get it in pieces that
+/// fit. Told only that the output was dropped, a model with a small window
+/// makes the same call again, and gets the same answer.
+pub(crate) fn shortened_result_notice(omitted_chars: usize) -> String {
+    format!(
+        "\n[... {omitted_chars} characters left out here: this tool output was too large for \
+         the model's context window, so only its start and its end are shown. To see the \
+         rest, call the tool again for a smaller piece: a line range (`offset` and `limit`), \
+         a narrower pattern, or a command that prints less. ...]\n"
+    )
+}
+
 /// The exchanges kept from the end of a history.
 struct Taken {
     messages: Vec<Message>,
@@ -435,6 +454,24 @@ pub(crate) fn exchanges(messages: &[Message]) -> Vec<&[Message]> {
     }
 
     runs
+}
+
+/// The last character boundary of `text` at or before `index`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// The first character boundary of `text` at or after `index`.
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 // =============================================================================
@@ -555,6 +592,24 @@ impl ContextWindow {
         self.prompt_cap
             .map_or(after_response, |cap| after_response.min(cap))
             .saturating_sub(self.overhead)
+    }
+
+    /// The most a reply to `messages` may take: what they leave of the
+    /// window, and never less than what the window reserves for a reply.
+    ///
+    /// A prompt and its reply share the window. Holding the whole reserve
+    /// back from a short prompt would waste the room; asking for more than
+    /// the prompt leaves gets the reply cut off, or the start of the prompt
+    /// pushed out by a local server that makes room as it writes.
+    #[must_use]
+    pub fn reply_room(&self, messages: &[Message]) -> usize {
+        let prompt = self
+            .estimate_total_tokens(messages)
+            .saturating_add(self.overhead);
+        self.config
+            .max_tokens
+            .saturating_sub(prompt)
+            .max(self.config.reserved_for_response)
     }
 
     /// Fits messages within the context window.
@@ -760,7 +815,10 @@ impl ContextWindow {
     /// An exchange too large to fit whole is not dropped outright: when its
     /// bulk is tool results, those are replaced — largest first — with
     /// [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until the exchange fits, keeping
-    /// the call/result pairing the providers require. Only when an exchange
+    /// the call/result pairing the providers require. The newest exchange
+    /// keeps the start and the end of each result instead, as
+    /// [`shorten_run_to_fit`](Self::shorten_run_to_fit) describes, since the
+    /// model has not acted on those yet. Only when an exchange
     /// cannot fit even emptied of tool output does taking stop. The
     /// last exchange is the exception: it is always kept,
     /// over budget or not, because a request without the latest step in it is
@@ -775,7 +833,7 @@ impl ContextWindow {
             took_all: true,
         };
 
-        for run in runs.iter().rev() {
+        for (age, run) in runs.iter().rev().enumerate() {
             let tokens = self.estimate_run_tokens(run);
             if taken.total + tokens <= available {
                 taken.messages.splice(0..0, run.iter().cloned());
@@ -783,7 +841,13 @@ impl ContextWindow {
                 continue;
             }
             let budget = available.saturating_sub(taken.total);
-            if let Some(rewritten) = self.rewrite_run_to_fit(run, budget) {
+            // The newest results are what the model is about to act on, so
+            // as much of them as fits is kept. Older ones were acted on
+            // already and give way whole.
+            let shortened = (age == 0)
+                .then(|| self.shorten_run_to_fit(run, budget))
+                .flatten();
+            if let Some(rewritten) = shortened.or_else(|| self.rewrite_run_to_fit(run, budget)) {
                 taken.total += self.estimate_run_tokens(&rewritten);
                 taken.messages.splice(0..0, rewritten);
                 continue;
@@ -808,6 +872,78 @@ impl ContextWindow {
         }
 
         taken
+    }
+
+    /// Shrinks the newest exchange by cutting the middle out of its tool
+    /// results, largest first, until it fits `budget`.
+    ///
+    /// Each result keeps its start and its end around
+    /// [`shortened_result_notice`], and no less than
+    /// [`SHORTENED_RESULT_MIN_TOKENS`]. Returns `None` when the exchange does
+    /// not fit even so, or holds no tool result that is text alone.
+    fn shorten_run_to_fit(&self, run: &[Message], budget: usize) -> Option<Vec<Message>> {
+        let mut messages: Vec<Message> = run.to_vec();
+        let mut tool_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == MessageRole::Tool && m.content.as_text().is_some())
+            .map(|(i, _)| i)
+            .collect();
+        tool_indices.sort_by_key(|&i| std::cmp::Reverse(self.estimate_tokens(&messages[i])));
+
+        for index in tool_indices {
+            let total = self.estimate_run_tokens(&messages);
+            if total <= budget {
+                break;
+            }
+            let size = self.estimate_tokens(&messages[index]);
+            let target = size
+                .saturating_sub(total - budget)
+                .max(SHORTENED_RESULT_MIN_TOKENS);
+            if target >= size {
+                continue;
+            }
+            if let Some(shortened) = self.shortened(&messages[index], target) {
+                messages[index] = shortened;
+            }
+        }
+
+        (self.estimate_run_tokens(&messages) <= budget).then_some(messages)
+    }
+
+    /// `message` with the middle of its text left out, so that it takes at
+    /// most `target` tokens. Two thirds of what is kept is the start.
+    fn shortened(&self, message: &Message, target: usize) -> Option<Message> {
+        let text = message.content.as_text()?;
+        let whole = self.estimate_tokens(message);
+        if whole == 0 || text.is_empty() {
+            return None;
+        }
+        // A first guess from the text's own characters per token, then
+        // smaller until the estimator agrees: the notice and the cut ends
+        // have a cost that the ratio does not know.
+        let mut keep = text.len().saturating_mul(target) / whole;
+        for _ in 0..12 {
+            let head = floor_char_boundary(text, keep * 2 / 3);
+            let tail = ceil_char_boundary(text, text.len() - keep / 3);
+            if head == 0 || tail <= head {
+                return None;
+            }
+            let omitted = text[head..tail].chars().count();
+            let mut shortened = message.clone();
+            shortened.content = format!(
+                "{}{}{}",
+                &text[..head],
+                shortened_result_notice(omitted),
+                &text[tail..]
+            )
+            .into();
+            if self.estimate_tokens(&shortened) <= target {
+                return Some(shortened);
+            }
+            keep = keep * 4 / 5;
+        }
+        None
     }
 
     /// Shrinks one exchange by replacing tool results with a placeholder,
@@ -1028,6 +1164,93 @@ impl std::fmt::Display for ContextWindowSource {
     }
 }
 
+/// The least room for a prompt that work with tools fits in.
+///
+/// The built-in tools and the default system prompt take about 2,400 tokens
+/// of every request before the conversation starts. Reading one source file
+/// and acting on it takes a few thousand more. Below this a session still
+/// runs, on cut tool output and a history a few steps long, so a runtime
+/// says so when it starts: see [`small_window_notice`].
+pub const WORKABLE_PROMPT_TOKENS: usize = 8_000;
+
+/// The share of a context window kept free for the reply when the history
+/// has filled the rest.
+///
+/// A reply gets more than this whenever the prompt leaves it: see
+/// [`ContextWindow::reply_room`].
+pub const REPLY_SHARE: usize = 4;
+
+/// The least a window keeps free for the reply, where half the window
+/// allows it: enough to write a file of about 8 KB in one tool call.
+pub const MIN_REPLY_TOKENS: usize = 2_048;
+
+/// What a window of `window` tokens keeps free for a reply of up to
+/// `completion` tokens, with no setting to say otherwise.
+///
+/// The provider's own limit where a quarter of the window covers it, which
+/// is every window from 16,384 tokens up at the default limit of 4,096. A
+/// smaller window keeps a quarter, and no less than [`MIN_REPLY_TOKENS`] or
+/// half of itself. Half was the rule for every small window before, and it
+/// left an 8,192-token window with less room for the conversation than the
+/// built-in tool list takes.
+///
+/// ```
+/// use acton_ai::memory::reply_reserve;
+///
+/// assert_eq!(reply_reserve(4_096, 200_000), 4_096);
+/// assert_eq!(reply_reserve(4_096, 8_192), 2_048);
+/// assert_eq!(reply_reserve(4_096, 4_096), 2_048);
+/// assert_eq!(reply_reserve(4_096, 2_000), 1_000);
+/// ```
+#[must_use]
+pub fn reply_reserve(completion: usize, window: usize) -> usize {
+    let share = (window / REPLY_SHARE).max(MIN_REPLY_TOKENS.min(window / 2));
+    completion.min(share)
+}
+
+/// What to tell the person running a model whose window leaves less than
+/// [`WORKABLE_PROMPT_TOKENS`] for the prompt, or `None` when it leaves
+/// enough.
+///
+/// Names what to change, which depends on where the size came from. A size
+/// the server reported is the server's to raise: telling the runtime a
+/// larger number would only have the server cut the prompt itself, without
+/// saying so. A window handed over in code is taken as meant.
+#[must_use]
+pub fn small_window_notice(
+    provider: &str,
+    model: &str,
+    window: &ContextWindow,
+    source: ContextWindowSource,
+) -> Option<String> {
+    let room = window.available_tokens();
+    if room >= WORKABLE_PROMPT_TOKENS || source == ContextWindowSource::Builder {
+        return None;
+    }
+    let size = window.config().max_tokens;
+    let effect = format!(
+        "which leaves {room} for the system prompt, the tool list and the conversation \
+         together. Tool output will be cut short and earlier steps forgotten"
+    );
+    Some(match source {
+        ContextWindowSource::Server => format!(
+            "`{model}` on provider `{provider}` is loaded with a context window of {size} \
+             tokens, {effect}. To give it more, raise the size its server loads it with and \
+             restart the server (Ollama: `OLLAMA_CONTEXT_LENGTH=16384` or more; llama.cpp: \
+             `--ctx-size`). A larger window takes more memory."
+        ),
+        ContextWindowSource::Default => format!(
+            "Could not learn the context window of `{model}` on provider `{provider}`, so \
+             {size} tokens are assumed, {effect}. Set `context_window_tokens` on the provider \
+             to the model's real size."
+        ),
+        _ => format!(
+            "The context window of `{model}` on provider `{provider}` is set to {size} tokens \
+             ({source}), {effect}. Raise the setting if the model is loaded with more."
+        ),
+    })
+}
+
 // =============================================================================
 // Context Stats
 // =============================================================================
@@ -1194,6 +1417,225 @@ mod tests {
 
         let tuned = CharRatioEstimator::default().with_image_tokens(300);
         assert_eq!(tuned.estimate_message(&pictured), text_tokens + 300);
+    }
+
+    /// A window of `max_tokens` that keeps `reserve` of them for the reply.
+    fn window_reserving(max_tokens: usize, reserve: usize) -> ContextWindow {
+        ContextWindow::new(ContextWindowConfig {
+            max_tokens,
+            truncation_strategy: TruncationStrategy::KeepSystemAndRecent,
+            reserved_for_response: reserve,
+            tokens_per_char: 0.25,
+        })
+    }
+
+    /// A file of numbered lines between two markers, about `lines * 10`
+    /// tokens.
+    fn numbered_file(lines: usize) -> String {
+        let body: String = (1..=lines)
+            .map(|n| format!("{n:>5}: let value_{n} = compute({n});\n"))
+            .collect();
+        format!("FILE-START\n{body}FILE-END")
+    }
+
+    #[test]
+    fn the_newest_tool_result_is_cut_to_fit_and_says_how_to_read_the_rest() {
+        // A file read of about 10,000 tokens against a window with 2,000 to
+        // spare. Told only that the output was dropped, a small model reads
+        // the same file again, and is told the same thing.
+        let file = numbered_file(1_000);
+        let mut messages = vec![msg(MessageRole::User, "what does the file do?")];
+        messages.push(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "tc_read".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+            }],
+        ));
+        messages.push(Message::tool("tc_read", file.clone()));
+
+        let window = window_reserving(2_000, 0);
+        let fitted = window.fit_messages(&messages);
+
+        assert!(tool_pairing_is_intact(&fitted), "{fitted:#?}");
+        assert!(window.estimate_total_tokens(&fitted) <= window.available_tokens());
+        let result = fitted.last().expect("the result is still there");
+        assert_eq!(result.role, MessageRole::Tool);
+        let text = result.text();
+        assert!(text.starts_with("FILE-START"), "the start is kept: {text}");
+        assert!(text.ends_with("FILE-END"), "the end is kept: {text}");
+        assert!(!text.contains(OVERSIZED_TOOL_RESULT_PLACEHOLDER));
+
+        // It says how much is missing, and it is right about it.
+        let kept = text.len() - shortened_result_notice(0).len();
+        let omitted = file.len() - kept;
+        let stated = (omitted - 8..=omitted + 8)
+            .find(|n| text.contains(&shortened_result_notice(*n)))
+            .expect("the notice counts what it left out");
+        assert!(stated > file.len() / 2, "most of the file had to go");
+        assert!(text.contains("`offset` and `limit`"), "{text}");
+        // Most of the room went to the file, not to the notice.
+        assert!(
+            window.estimate_tokens(result) > 1_500,
+            "kept only {} tokens",
+            window.estimate_tokens(result)
+        );
+    }
+
+    #[test]
+    fn only_the_newest_result_is_kept_in_part_and_an_older_one_gives_way_whole() {
+        let read = |id: &str, text: String| {
+            vec![
+                Message::assistant_with_tools(
+                    "",
+                    vec![ToolCall {
+                        id: id.to_string(),
+                        name: "read_file".to_string(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                Message::tool(id, text),
+            ]
+        };
+        let mut messages = vec![msg(MessageRole::User, "compare the two files")];
+        messages.extend(read("tc_old", numbered_file(600).replace("FILE", "OLD")));
+        messages.extend(read("tc_new", numbered_file(600).replace("FILE", "NEW")));
+
+        let window = window_reserving(2_000, 0);
+        let fitted = window.fit_messages(&messages);
+
+        assert!(tool_pairing_is_intact(&fitted), "{fitted:#?}");
+        assert!(window.estimate_total_tokens(&fitted) <= window.available_tokens());
+        let result = |id: &str| {
+            fitted
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .map(|m| m.text().into_owned())
+                .expect("both calls keep a result")
+        };
+        assert!(result("tc_new").starts_with("NEW-START"));
+        assert!(result("tc_new").contains("left out here"));
+        assert_eq!(result("tc_old"), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+    }
+
+    #[test]
+    fn a_result_cut_once_is_not_cut_again_while_it_fits() {
+        let mut messages = vec![msg(MessageRole::User, "what does the file do?")];
+        messages.push(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "tc_read".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({}),
+            }],
+        ));
+        messages.push(Message::tool("tc_read", numbered_file(1_000)));
+
+        let window = window_reserving(2_000, 0);
+        let once = window.fit_messages(&messages);
+        assert_eq!(window.fit_messages(&once), once);
+    }
+
+    #[test]
+    fn a_cut_never_lands_inside_a_character() {
+        let mut messages = vec![msg(MessageRole::User, "read it")];
+        messages.push(Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "tc_read".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({}),
+            }],
+        ));
+        // Three bytes to a character, so most byte offsets are not a
+        // boundary.
+        messages.push(Message::tool("tc_read", "日本語のテキスト。".repeat(2_000)));
+
+        let window = window_reserving(2_000, 0);
+        let fitted = window.fit_messages(&messages);
+        let text = fitted.last().expect("a result").text().into_owned();
+        assert!(text.contains("left out here"), "{text}");
+        assert!(text.starts_with('日') && text.ends_with('。'));
+    }
+
+    #[test]
+    fn a_reply_gets_what_the_prompt_leaves_and_never_less_than_its_reserve() {
+        let window = window_reserving(8_192, 2_048);
+        let short = vec![msg(MessageRole::User, "hello")];
+        let used = window.estimate_total_tokens(&short);
+        assert_eq!(window.reply_room(&short), 8_192 - used);
+
+        // What the tool list takes is not the reply's to use.
+        let with_tools = window.clone().with_overhead(2_000);
+        assert_eq!(with_tools.reply_room(&short), 8_192 - 2_000 - used);
+
+        // A history that fills its budget leaves the reserve, and one sent
+        // over budget because nothing could be left out leaves no less.
+        let full = vec![msg(MessageRole::User, &"x".repeat(4 * 6_144))];
+        assert!((2_048..2_100).contains(&window.reply_room(&full)));
+        let over = vec![msg(MessageRole::User, &"x".repeat(4 * 9_000))];
+        assert_eq!(window.reply_room(&over), 2_048);
+    }
+
+    #[test]
+    fn a_small_window_keeps_a_quarter_for_the_reply_and_enough_to_write_a_file() {
+        // Every window that has a quarter to spare for the provider's limit
+        // reserves that limit, as before.
+        assert_eq!(reply_reserve(4_096, 1_000_000), 4_096);
+        assert_eq!(reply_reserve(4_096, 16_384), 4_096);
+        assert_eq!(reply_reserve(64_000, 1_000_000), 64_000);
+        // Below that the reply gets a quarter, where half used to go.
+        assert_eq!(reply_reserve(4_096, 12_000), 3_000);
+        assert_eq!(reply_reserve(4_096, 8_192), 2_048);
+        // Never less than a file's worth while half the window covers it.
+        assert_eq!(reply_reserve(4_096, 6_000), 2_048);
+        assert_eq!(reply_reserve(4_096, 4_096), 2_048);
+        assert_eq!(reply_reserve(4_096, 3_000), 1_500);
+        // A provider configured for less keeps its own limit.
+        assert_eq!(reply_reserve(512, 8_192), 512);
+    }
+
+    #[test]
+    fn a_window_too_small_to_work_in_says_so_and_names_what_to_change() {
+        let small = window_reserving(4_096, 2_048);
+
+        let loaded = small_window_notice("local", "qwen3:4b", &small, ContextWindowSource::Server)
+            .expect("2,048 tokens for a prompt is too few");
+        assert!(loaded.contains("`qwen3:4b`") && loaded.contains("`local`"));
+        assert!(loaded.contains("4096 tokens") && loaded.contains("leaves 2048"));
+        assert!(loaded.contains("OLLAMA_CONTEXT_LENGTH") && loaded.contains("--ctx-size"));
+        // The server cuts a prompt larger than it loaded the model for, so
+        // the runtime's own setting is not the one to raise.
+        assert!(!loaded.contains("context_window_tokens"), "{loaded}");
+
+        let unknown = small_window_notice("local", "mystery", &small, ContextWindowSource::Default)
+            .expect("an assumed window this small is worth saying");
+        assert!(unknown.contains("`context_window_tokens`"), "{unknown}");
+
+        let set = small_window_notice(
+            "local",
+            "qwen3:4b",
+            &small,
+            ContextWindowSource::ProviderSetting,
+        )
+        .expect("a small setting is worth saying");
+        assert!(set.contains("provider setting") && set.contains("Raise the setting"));
+
+        // A window handed over in code is taken as meant.
+        assert_eq!(
+            small_window_notice("local", "qwen3:4b", &small, ContextWindowSource::Builder),
+            None
+        );
+        // Enough room is not remarked on, wherever the size came from.
+        let roomy = window_reserving(16_384, 4_096);
+        for source in [
+            ContextWindowSource::Server,
+            ContextWindowSource::Default,
+            ContextWindowSource::ProviderSetting,
+        ] {
+            assert_eq!(small_window_notice("local", "m", &roomy, source), None);
+        }
     }
 
     #[test]

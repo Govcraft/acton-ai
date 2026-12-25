@@ -123,6 +123,15 @@ pub struct LLMRequest {
     /// provider's own default applies — that is the behavior every request
     /// had before this field existed.
     pub tool_choice: Option<ToolChoice>,
+    /// The most tokens the reply may take, where that is less than the
+    /// provider's own `max_tokens`.
+    ///
+    /// The prompt and the reply share the model's context window, so a
+    /// prompt that fills most of a small window leaves less than the
+    /// configured limit for the reply. `None` (the default) leaves the
+    /// provider's limit in force; a larger value is ignored.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 /// Asks a provider to stop working on one request.
@@ -164,6 +173,7 @@ impl LLMRequest {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         }
     }
 
@@ -191,6 +201,7 @@ impl LLMRequest {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         }
     }
 
@@ -241,6 +252,7 @@ pub struct LLMRequestBuilder {
     tools: Option<Vec<ToolDefinition>>,
     sampling: Option<SamplingParams>,
     tool_choice: Option<ToolChoice>,
+    max_tokens: Option<u32>,
 }
 
 impl LLMRequestBuilder {
@@ -330,6 +342,16 @@ impl LLMRequestBuilder {
         self
     }
 
+    /// Asks for a reply of at most `max_tokens`.
+    ///
+    /// Only ever lowers the provider's own `max_tokens`: a larger value
+    /// leaves the provider's limit in force.
+    #[must_use]
+    pub const fn max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
     /// Builds the LLM request.
     ///
     /// IDs are auto-generated if not explicitly set.
@@ -342,6 +364,7 @@ impl LLMRequestBuilder {
             tools: self.tools,
             sampling: self.sampling,
             tool_choice: self.tool_choice,
+            max_tokens: self.max_tokens,
         }
     }
 }

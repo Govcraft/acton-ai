@@ -530,6 +530,19 @@ impl EarlierBriefingFate {
     pub fn is_kept(self) -> bool {
         matches!(self, Self::Kept | Self::KeptBesideALossyRewrite)
     }
+
+    /// A stable name for logs: `none`, `kept`, `rewritten`,
+    /// `kept_beside_lossy_rewrite` or `lost_to_lossy_rewrite`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kept => "kept",
+            Self::Rewritten => "rewritten",
+            Self::KeptBesideALossyRewrite => "kept_beside_lossy_rewrite",
+            Self::LostToALossyRewrite => "lost_to_lossy_rewrite",
+        }
+    }
 }
 
 impl CompactionPlan {

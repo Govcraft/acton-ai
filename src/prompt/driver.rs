@@ -191,8 +191,9 @@ impl TurnDriver {
                 dispatch,
                 messages,
                 tool_choice,
+                reply_limit,
             } => {
-                self.dispatch(candidate, dispatch, messages, tool_choice)
+                self.dispatch(candidate, dispatch, messages, tool_choice, reply_limit)
                     .await
             }
             Command::BackOff(delay) => return Done::Rest(delay),
@@ -274,6 +275,7 @@ impl TurnDriver {
         dispatch: usize,
         messages: Vec<Message>,
         tool_choice: Option<ToolChoice>,
+        reply_limit: Option<usize>,
     ) -> Event {
         let (name, handle) = &self.candidates[candidate];
         let configured_model = || self.runtime.provider_model(name).unwrap_or_default();
@@ -287,6 +289,7 @@ impl TurnDriver {
             tools: (!self.tool_definitions.is_empty()).then(|| self.tool_definitions.clone()),
             sampling: self.sampling.clone(),
             tool_choice,
+            max_tokens: reply_limit.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)),
         };
 
         // With a budget that keeps a ledger, the most this request can cost
