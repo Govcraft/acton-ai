@@ -133,17 +133,6 @@ impl<W: Write> Painter<W> {
         }
     }
 
-    /// Adds text that carries its own styling to the scrollback.
-    pub(crate) fn print_raw(&mut self, text: &str) {
-        self.erase();
-        for row in text.trim_end_matches('\n').split('\n') {
-            self.pending.push_str(row.trim_end_matches('\r'));
-            self.pending.push_str(RESET);
-            self.pending.push_str("\r\n");
-            self.below = self.below.saturating_sub(1).max(1);
-        }
-    }
-
     /// Draws the rows at the bottom, unless they are on the terminal
     /// already.
     pub(crate) fn paint(&mut self, frame: &Frame) {
@@ -245,6 +234,8 @@ impl<W: Write> Painter<W> {
                 Tone::Good => "\x1b[32m",
                 Tone::Bad => "\x1b[31m",
                 Tone::Busy => "\x1b[33m",
+                Tone::Emph => "\x1b[3m",
+                Tone::Link => "\x1b[4m",
             };
             self.pending.push_str(code);
             self.pending.push_str(&span.text);

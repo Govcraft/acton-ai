@@ -19,6 +19,7 @@ use crate::policy::ToolInvocation;
 use crate::tools::plan::{Plan, PlanStepStatus};
 
 use super::composer::Composer;
+use super::markdown::{Markdown, Piece};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::{question, slash, tool_render};
 
@@ -85,8 +86,6 @@ pub(crate) enum Effect {
     /// A finished line for the scrollback. Rows after the first are
     /// indented by `hang` columns.
     Print { line: Line, hang: usize },
-    /// Text that carries its own styling, written as it is.
-    PrintRaw(String),
     /// A message for the model, or a command.
     Submit(String),
     /// A message to add to the history file.
@@ -215,8 +214,14 @@ pub(crate) struct Screen {
     muted: bool,
     running: Vec<Running>,
     asking: VecDeque<Asking>,
-    /// The last line of the answer, not finished yet.
+    /// The line of the answer that is still arriving, as the model wrote
+    /// it.
     partial: String,
+    /// How many rows of that line are in the scrollback already: a
+    /// paragraph is one long line, and its rows go up as they fill.
+    partial_rows: usize,
+    /// Where the answer's markdown has left off.
+    markdown: Markdown,
     /// How many rows of the current answer are in the scrollback. The first
     /// row carries the bullet.
     answer_rows: usize,
@@ -226,9 +231,6 @@ pub(crate) struct Screen {
     last_block: Option<Block>,
     notice: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
-    /// Whether the answer is shown only once it is complete, so that
-    /// hearing nothing while the model works is what to expect.
-    whole_answers: bool,
     last_key: Option<Instant>,
     /// Whether the keys being handled arrived together, as a paste on a
     /// terminal that does not mark pastes does. Nobody answers a question
@@ -256,12 +258,13 @@ impl Screen {
             running: Vec::new(),
             asking: VecDeque::new(),
             partial: String::new(),
+            partial_rows: 0,
+            markdown: Markdown::new(true),
             answer_rows: 0,
             blanks: 0,
             last_block: None,
             notice: None,
             quit_armed: None,
-            whole_answers: false,
             last_key: None,
             burst: false,
             spin: 0,
@@ -278,10 +281,11 @@ impl Screen {
         self
     }
 
-    /// For a chat that shows each answer once it is complete.
+    /// For a terminal without colours: the answer's markdown is left as
+    /// written, since its marks are then all that says what was meant.
     #[must_use]
-    pub(crate) fn with_whole_answers(mut self, whole: bool) -> Self {
-        self.whole_answers = whole;
+    pub(crate) fn with_plain_answers(mut self, plain: bool) -> Self {
+        self.markdown = Markdown::new(!plain);
         self
     }
 
@@ -326,13 +330,6 @@ impl Screen {
         for line in lines {
             self.print(Block::Note, line, 2);
         }
-    }
-
-    /// As [`say`](Self::say), for text that carries its own styling.
-    pub(crate) fn say_raw(&mut self, text: String) {
-        self.flush_partial();
-        self.gap_before(Block::Answer);
-        self.effects.push(Effect::PrintRaw(text));
     }
 
     pub(crate) fn turn_began(&mut self, now: Instant) {
@@ -422,17 +419,24 @@ impl Screen {
             let line: String = self.partial.drain(..=end).collect();
             self.answer_line(line.trim_end_matches(['\n', '\r']));
         }
+        // A table ends where a line begins that is not one of its rows. It
+        // is laid out now, not when that line is finished.
+        let begun = self.partial.trim_start();
+        if self.markdown.in_table() && !begun.is_empty() && !begun.starts_with('|') {
+            for piece in self.markdown.end_table(self.answer_room()) {
+                self.answer_piece(&piece, 0);
+            }
+        }
         // A paragraph is one long line. Its full rows go to the scrollback
         // as they fill, and only the row being written stays down here.
-        // The painter keeps the last column free and the lead takes two.
-        let room = self.width.saturating_sub(3).max(1);
-        if width(&self.partial) > room {
-            let mut rows = Line::plain(self.partial.as_str()).wrap(room);
-            let last = rows.pop().map(|row| row.text()).unwrap_or_default();
-            for row in rows {
-                self.answer_line(&row.text());
+        if let Some(piece) = self.markdown.preview(&self.partial) {
+            let rows = self.answer_rows_of(&piece);
+            let full = rows.len().saturating_sub(1);
+            if full > self.partial_rows {
+                let first = self.partial_rows;
+                self.partial_rows = full;
+                self.answer_print(&rows[first..full]);
             }
-            self.partial = last;
         }
     }
 
@@ -904,30 +908,71 @@ impl Screen {
             let partial = std::mem::take(&mut self.partial);
             self.answer_line(&partial);
         }
+        for piece in self.markdown.finish(self.answer_room()) {
+            self.answer_piece(&piece, 0);
+        }
+        self.partial_rows = 0;
         self.blanks = 0;
     }
 
-    fn answer_line(&mut self, text: &str) {
-        if text.trim().is_empty() {
+    /// How wide the answer's text may be: the painter keeps the last column
+    /// free and the answer's lead takes two.
+    fn answer_room(&self) -> usize {
+        self.width.saturating_sub(3).max(1)
+    }
+
+    /// A finished line of the answer.
+    fn answer_line(&mut self, raw: &str) {
+        // Rows of it that went up while it was arriving are not shown twice.
+        let shown = std::mem::take(&mut self.partial_rows);
+        let pieces = self.markdown.line(raw, self.answer_room());
+        let last = pieces.len().saturating_sub(1);
+        for (index, piece) in pieces.iter().enumerate() {
+            self.answer_piece(piece, if index == last { shown } else { 0 });
+        }
+    }
+
+    /// Shows one piece of the answer, leaving out its first `shown` rows.
+    fn answer_piece(&mut self, piece: &Piece, shown: usize) {
+        if *piece == Piece::Blank {
             if self.answer_rows > 0 {
                 self.blanks += 1;
             }
             return;
         }
-        for _ in 0..self.blanks.min(1) {
-            self.effects.push(Effect::Print {
-                line: Line::new(),
-                hang: 0,
-            });
-        }
-        self.blanks = 0;
-        let line = if self.answer_rows == 0 {
-            Line::of(Tone::Accent, "● ").with(Tone::Plain, text)
-        } else {
-            Line::plain("  ").with(Tone::Plain, text)
+        let rows = self.answer_rows_of(piece);
+        self.answer_print(rows.get(shown..).unwrap_or_default());
+    }
+
+    /// A piece of the answer as rows of the screen's width. The first row
+    /// of an answer carries its bullet.
+    fn answer_rows_of(&self, piece: &Piece) -> Vec<Line> {
+        let Piece::Text { line, hang, fitted } = piece else {
+            return Vec::new();
         };
-        self.answer_rows += 1;
-        self.print(Block::Answer, line, 2);
+        let mut row = if self.answer_rows == 0 && self.partial_rows == 0 {
+            Line::of(Tone::Accent, "● ")
+        } else {
+            Line::plain("  ")
+        };
+        row.0.extend(line.0.iter().cloned());
+        if *fitted {
+            return vec![row];
+        }
+        row.wrap_with_indent(self.answer_room() + 2, hang + 2)
+    }
+
+    fn answer_print(&mut self, rows: &[Line]) {
+        for row in rows {
+            if std::mem::take(&mut self.blanks) > 0 {
+                self.effects.push(Effect::Print {
+                    line: Line::new(),
+                    hang: 0,
+                });
+            }
+            self.answer_rows += 1;
+            self.print(Block::Answer, row.clone(), 0);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -941,17 +986,33 @@ impl Screen {
         let room = self.width.saturating_sub(1).max(10);
         let mut rows: Vec<Line> = Vec::new();
 
-        if !self.partial.trim().is_empty() {
-            let lead = if self.answer_rows == 0 {
-                // The answer's first row is set apart from what is above
-                // it, as it will be once it is in the scrollback.
-                rows.push(Line::new());
-                Line::of(Tone::Accent, "● ")
-            } else {
-                Line::plain("  ")
-            };
-            rows.push(lead.with(Tone::Plain, truncate(&self.partial, room - 2)));
+        // The part of the answer that is not in the scrollback yet: a
+        // table still arriving, and the row being written.
+        let mut arriving: Vec<Line> = self
+            .markdown
+            .open_table(self.answer_room())
+            .into_iter()
+            .map(|row| {
+                let mut line = Line::plain("  ");
+                line.0.extend(row.0);
+                line
+            })
+            .collect();
+        // A long table must not push the box off the screen.
+        let most = self.height.saturating_sub(10).max(3);
+        if arriving.len() > most {
+            arriving.drain(..arriving.len() - most);
         }
+        if let Some(piece) = self.markdown.preview(&self.partial) {
+            arriving.extend(self.answer_rows_of(&piece).pop());
+        }
+        arriving.retain(|row| !row.text().trim().is_empty());
+        if !arriving.is_empty() && (self.answer_rows == 0 || self.blanks > 0) {
+            // Set apart from what is above it, as it will be once it is in
+            // the scrollback.
+            rows.push(Line::new());
+        }
+        rows.extend(arriving.into_iter().map(|row| row.fit(room)));
         let spin = SPINNER[self.spin % SPINNER.len()];
         // A call waiting for a yes is shown by its question, not here.
         let running: Vec<&Running> = self
@@ -1197,7 +1258,7 @@ impl Screen {
             row.push(Tone::Dim, format!(" {step_took}"));
         } else {
             match turn.step {
-                Step::Waiting if step_for >= SLOW_START && !self.whole_answers => {
+                Step::Waiting if step_for >= SLOW_START => {
                     row.push(Tone::Busy, format!("{spin} Waiting for the model"));
                     row.push(Tone::Dim, format!(" {step_took}"));
                     row.push(Tone::Busy, " · nothing received yet");
@@ -1563,18 +1624,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_that_shows_whole_answers_does_not_call_the_wait_silence() {
-        let start = Instant::now();
-        let mut screen = screen().with_whole_answers(true);
-        screen.turn_began(start);
-        let row = status(&screen, start + Duration::from_secs(200));
-        assert!(
-            row.contains("Waiting for the model 3m20s · esc to stop"),
-            "{row}"
-        );
-    }
-
-    #[test]
     fn finished_lines_of_the_answer_go_up_and_the_rest_stays_below() {
         let now = Instant::now();
         let mut screen = screen();
@@ -1642,6 +1691,123 @@ mod tests {
             ["", "  1 tool call · 12s · 2.1k tokens in, 310 out"]
         );
         assert!(status(&screen, now).ends_with("24% context · /help"));
+    }
+
+    #[test]
+    fn the_answer_is_styled_as_it_arrives() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token("## Plan\n\n- fix the **median**\n- run `pytest`\n", now);
+        let effects = screen.take_effects();
+        assert_eq!(
+            printed(&effects),
+            ["● Plan", "", "  • fix the median", "  • run pytest"]
+        );
+        let tones: Vec<Tone> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Print { line, .. } => line.0.last().map(|span| span.tone),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tones, [Tone::Strong, Tone::Strong, Tone::Accent]);
+    }
+
+    #[test]
+    fn bold_text_that_runs_over_a_row_is_bold_on_both_rows() {
+        let now = Instant::now();
+        let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        // The first row goes up before the closing mark has arrived.
+        for part in ["It is **very ", "important to ", "check", "** first.\n"] {
+            screen.token(part, now);
+        }
+        let effects = screen.take_effects();
+        assert_eq!(
+            printed(&effects),
+            ["● It is very important", "  to check first."]
+        );
+        let Effect::Print { line, .. } = &effects[0] else {
+            panic!("a printed row");
+        };
+        let bold: String = line
+            .0
+            .iter()
+            .filter(|span| span.tone == Tone::Strong)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(bold, "very important");
+    }
+
+    #[test]
+    fn a_wrapped_list_item_stays_under_its_own_text() {
+        let now = Instant::now();
+        let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        screen.token("- one two three four five six\n", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["● • one two three four", "    five six"]
+        );
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_lines_and_loses_its_fences() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token("Run:\n```sh\ncargo test\n\ncargo fmt\n```\nDone.\n", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "● Run:",
+                "    sh",
+                "    cargo test",
+                "    ",
+                "    cargo fmt",
+                "  Done."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_seen_while_it_arrives_and_printed_when_it_ends() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token(
+            "Results:\n| task | runs |\n|---|--:|\n| fix-git | 3 |\n| co",
+            now,
+        );
+        assert_eq!(printed(&screen.take_effects()), ["● Results:"]);
+        let rows = shown(&screen, now);
+        assert_eq!(
+            rows[..3],
+            ["  task    │ runs", "  ────────┼─────", "  fix-git │    3"]
+        );
+
+        // The line after the table ends it, before that line is finished.
+        screen.token("bol | 12 |\nThat", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  task    │ runs",
+                "  ────────┼─────",
+                "  fix-git │    3",
+                "  cobol   │   12",
+            ]
+        );
+        assert_eq!(shown(&screen, now)[0], "  That");
+    }
+
+    #[test]
+    fn without_colours_the_answer_keeps_its_marks() {
+        let now = Instant::now();
+        let mut screen = screen().with_plain_answers(true);
+        screen.turn_began(now);
+        screen.token("**bold** and `code`\n", now);
+        assert_eq!(printed(&screen.take_effects()), ["● **bold** and `code`"]);
     }
 
     #[test]

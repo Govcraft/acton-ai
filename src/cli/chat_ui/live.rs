@@ -95,7 +95,6 @@ impl LiveScreen {
         for effect in self.screen.take_effects() {
             match effect {
                 Effect::Print { line, hang } => self.painter.print(&line, hang),
-                Effect::PrintRaw(text) => self.painter.print_raw(&text),
                 Effect::Submit(text) => self.signal(Signal::Submit(text)),
                 Effect::Interrupt => self.signal(Signal::Interrupt),
                 Effect::Quit => self.signal(Signal::Quit),
@@ -190,12 +189,6 @@ struct Say {
     lines: Vec<Line>,
 }
 
-/// Text from the loop that carries its own styling.
-#[acton_message]
-struct SayRaw {
-    text: String,
-}
-
 /// The call a question was about has been abandoned.
 #[acton_message]
 struct Withdrawn {
@@ -281,7 +274,10 @@ pub(super) async fn run(
     let RunOptions {
         history_path,
         persist,
-        render_markdown,
+        // The answer is styled as it streams here, so there is nothing for
+        // the option to turn on. It still means what it did at the line
+        // prompt.
+        render_markdown: _,
         approvals,
         facts,
     } = options;
@@ -302,7 +298,7 @@ pub(super) async fn run(
     let mut screen = runtime.new_actor::<LiveScreen>();
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
-        .with_whole_answers(render_markdown);
+        .with_plain_answers(!crate::cli::output::OutputWriter::use_colors());
     screen.model.painter = Painter::new(
         std::io::stdout(),
         (usize::from(width), usize::from(height)),
@@ -336,7 +332,6 @@ pub(super) async fn run(
         conv,
         screen: &screen,
         persist,
-        render_markdown,
     };
     let result = chat.run(&mut heard).await;
 
@@ -401,10 +396,6 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
         actor.model.screen.say(ctx.message().lines.clone());
-        actor.model.settle();
-    });
-    screen.mutate_on_sync::<SayRaw>(|actor, ctx| {
-        actor.model.screen.say_raw(ctx.message().text.clone());
         actor.model.settle();
     });
     screen.mutate_on::<Close>(|actor, ctx| {
@@ -576,7 +567,6 @@ struct Chat<'a> {
     conv: &'a Conversation,
     screen: &'a ActorHandle,
     persist: Option<PersistCtx<'a>>,
-    render_markdown: bool,
 }
 
 impl Chat<'_> {
@@ -662,15 +652,7 @@ impl Chat<'_> {
 
         let mut leaving = false;
         let outcome = {
-            // In render mode the answer is not streamed: it is shown once,
-            // rendered, when the turn is over.
-            let work = async {
-                if self.render_markdown {
-                    self.conv.send(content).await
-                } else {
-                    self.conv.send_streaming(content, self.screen).await
-                }
-            };
+            let work = self.conv.send_streaming(content, self.screen);
             tokio::pin!(work);
             loop {
                 tokio::select! {
@@ -693,12 +675,6 @@ impl Chat<'_> {
             Some(Err(_)) => Ended::Failed,
             None => Ended::Stopped,
         };
-        if let Some(Ok(response)) = &outcome {
-            if self.render_markdown && !response.text.trim().is_empty() {
-                let text = super::render::render_to_string(&response.text);
-                self.screen.send(SayRaw { text }).await;
-            }
-        }
         // Wait for the screen before saving: what the turn sent it is
         // drawn, in order, ahead of anything said about the turn below.
         let _ = self.screen.ask(TurnOver { ended }).await;

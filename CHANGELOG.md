@@ -347,6 +347,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the terminal when the chat started is kept: it moves down to meet the
     box, or up into the scrollback when the window is full. Leaving the
     chat puts the shell's prompt right under the conversation.
+  - Answers are shown formatted as they stream, without their markdown
+    marks: headings, bold, italics, inline code, links with their address,
+    lists, task boxes, quotes, code blocks and tables. A table is laid out
+    in columns when it ends, or one row at a time when the window is too
+    narrow for it. Text is styled as it arrives and nothing already shown
+    is redrawn. `--render` is no longer needed for this; it only matters at
+    the line prompt. With colours off (`NO_COLOR`, or output that is not a
+    terminal) the answer is shown as the model wrote it.
   - The box takes keys while the model works. Enter during a turn queues the
     message for when the turn ends, and Up takes the last queued one back.
   - The status row says what the turn is doing now (waiting for the model,
