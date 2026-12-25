@@ -31,6 +31,8 @@ authorization = "Bearer ..."
 
 The exporter uses OTLP over HTTP with protobuf. Spans omit tool arguments and results. Correlation and agent IDs appear only on spans to limit the number of metric series. If you already have an OpenTelemetry provider, call `.telemetry_from_globals()`. See the [telemetry example](../../examples/telemetry.rs).
 
+On a system without CA certificates, such as a slim container image, the exporter uses Mozilla's. An export there times out after 10 seconds, and `OTEL_EXPORTER_OTLP_TIMEOUT` has no effect.
+
 ## Live introspection
 
 On Unix, the default `ipc` feature lets an application expose a local control socket. Enable it explicitly on the builder or in configuration.
