@@ -219,7 +219,10 @@ impl IntrospectionActor {
                 }
                 // Not counted: the turn is still running, and how it ends is
                 // told by its `TurnFinished`.
-                TurnLifecycle::RoundsRepeating { .. } => {}
+                TurnLifecycle::RoundsRepeating { .. }
+                | TurnLifecycle::ContextCompacting { .. }
+                | TurnLifecycle::ContextMeasured { .. }
+                | TurnLifecycle::ContextTrimmed { .. } => {}
             }
             Reply::ready()
         });

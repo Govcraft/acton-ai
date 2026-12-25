@@ -31,6 +31,7 @@ use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
+    TurnLifecycle,
 };
 
 use super::composer::{append_history, load_history};
@@ -315,6 +316,7 @@ pub(super) async fn run(
     screen.handle().subscribe::<LLMStreamToolCall>().await;
     screen.handle().subscribe::<LLMStreamToolResult>().await;
     screen.handle().subscribe::<PlanUpdated>().await;
+    screen.handle().subscribe::<TurnLifecycle>().await;
 
     // From here the terminal belongs to the screen, and log lines written
     // to it would land in the middle of the rows it keeps.
@@ -407,6 +409,27 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
 
     screen.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
         actor.model.screen.round_began(actor.model.clock.now());
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        let screen = &mut actor.model.screen;
+        match ctx.message() {
+            TurnLifecycle::ContextCompacting { .. } => screen.summarizing(now),
+            TurnLifecycle::ContextCompacted {
+                tokens_before,
+                tokens_after,
+                messages_elided,
+                ..
+            } => screen.summarized(*messages_elided, *tokens_before, *tokens_after, now),
+            TurnLifecycle::ContextTrimmed { .. } => screen.trimmed(),
+            TurnLifecycle::ContextMeasured {
+                history_tokens,
+                history_room,
+                ..
+            } => screen.context(*history_tokens, *history_room),
+            _ => return,
+        }
         actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {

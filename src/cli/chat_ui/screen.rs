@@ -80,8 +80,6 @@ pub struct Facts {
     /// How tool calls are held back, such as `sandbox on · asks before
     /// changes`.
     pub safety: String,
-    /// How many tokens the model can be sent, when that is known.
-    pub context_window: Option<u64>,
     /// The directory the tools work in. A path under it is shown without
     /// it, as the person would type it.
     pub workspace: Option<std::path::PathBuf>,
@@ -145,6 +143,18 @@ enum Step {
     Writing,
     /// A tool is running.
     Tool,
+    /// The model was asked to summarize the older part of the history.
+    Summarizing,
+}
+
+/// Where a request to summarize older messages stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Summary {
+    No,
+    /// Announced; its request has not begun.
+    Asked,
+    /// Its request is with the model.
+    Sent,
 }
 
 #[derive(Debug)]
@@ -171,6 +181,9 @@ struct Running {
     began: Instant,
     /// Whether the call is still waiting for the person's OK.
     waiting: bool,
+    /// Whether the person was shown the change this call makes when they
+    /// were asked about it.
+    seen: bool,
 }
 
 #[derive(Debug)]
@@ -225,6 +238,8 @@ pub(crate) struct Screen {
     /// until the next turn begins.
     muted: bool,
     running: Vec<Running>,
+    /// Where a request for a summary stands.
+    summary: Summary,
     /// The plan last shown.
     plan: Option<Plan>,
     /// What the model said as it asked to end the conversation, until it
@@ -254,9 +269,14 @@ pub(crate) struct Screen {
     /// with several keys at once.
     burst: bool,
     spin: usize,
-    /// Tokens the last request to the model took, which is how full its
-    /// context is.
+    /// Tokens the last request to the model took: how full its context is
+    /// when nothing better is known.
     context_used: u64,
+    /// The size of the conversation and the room the model has for it, in
+    /// tokens, when the model's window is known.
+    context: Option<(u64, u64)>,
+    /// Whether this turn has already said that old messages were left out.
+    said_trimmed: bool,
     effects: Vec<Effect>,
 }
 
@@ -273,6 +293,7 @@ impl Screen {
             turn: None,
             muted: false,
             running: Vec::new(),
+            summary: Summary::No,
             plan: None,
             farewell: None,
             asking: VecDeque::new(),
@@ -288,6 +309,8 @@ impl Screen {
             burst: false,
             spin: 0,
             context_used: 0,
+            context: None,
+            said_trimmed: false,
             effects: Vec::new(),
         }
     }
@@ -351,8 +374,15 @@ impl Screen {
         }
     }
 
+    /// How large the conversation is and how much room the model has for
+    /// it, after its instructions, its tools and its reply are taken out.
+    pub(crate) fn context(&mut self, used: u64, room: u64) {
+        self.context = Some((used, room));
+    }
+
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
+        self.said_trimmed = false;
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -421,13 +451,71 @@ impl Screen {
         self.flush_partial();
         self.answer_rows = 0;
         self.blanks = 0;
+        // The request for a summary begins like any other. The row keeps
+        // saying what it is for until the request after it begins.
+        let summary = std::mem::replace(&mut self.summary, Summary::No);
+        if summary == Summary::Asked {
+            self.summary = Summary::Sent;
+        } else {
+            self.step(Step::Waiting, now);
+        }
+    }
+
+    /// The model was asked to summarize the older part of the history.
+    pub(crate) fn summarizing(&mut self, now: Instant) {
+        if self.muted {
+            return;
+        }
+        self.flush_partial();
+        self.summary = Summary::Asked;
+        self.step(Step::Summarizing, now);
+    }
+
+    /// Older messages were replaced by a summary of them.
+    pub(crate) fn summarized(&mut self, messages: u64, before: u64, after: u64, now: Instant) {
+        self.summary = Summary::No;
         self.step(Step::Waiting, now);
+        if self.muted {
+            return;
+        }
+        self.flush_partial();
+        let line = Line::dim(format!(
+            "  ◦ {messages} older {} summarized to fit the model's context ({} → {} tokens)",
+            if messages == 1 {
+                "message was"
+            } else {
+                "messages were"
+            },
+            count(before),
+            count(after),
+        ));
+        self.print(Block::Note, line, 4);
+    }
+
+    /// Older parts of the conversation did not fit and were left out of a
+    /// request. Said once a turn: every later request of the turn leaves
+    /// them out too.
+    pub(crate) fn trimmed(&mut self) {
+        if self.muted || std::mem::replace(&mut self.said_trimmed, true) {
+            return;
+        }
+        self.flush_partial();
+        let line = Line::dim(
+            "  ◦ the model's context is full: older parts of this conversation are left out of \
+             what it is sent, and it no longer sees them. /clear starts over",
+        );
+        self.print(Block::Note, line, 4);
     }
 
     /// The model reported what a request used.
     pub(crate) fn round_ended(&mut self, tokens_in: u64, tokens_out: u64) {
         if tokens_in + tokens_out > 0 {
             self.context_used = tokens_in + tokens_out;
+        }
+        // The history was measured as the request went out. What came back
+        // is part of it from here on.
+        if let Some((used, _)) = self.context.as_mut() {
+            *used += tokens_out;
         }
         if let Some(turn) = self.turn.as_mut() {
             turn.tokens_in += tokens_in;
@@ -503,6 +591,7 @@ impl Screen {
             args: call.arguments.clone(),
             began: now,
             waiting: false,
+            seen: false,
         });
         self.step(Step::Tool, now);
     }
@@ -566,7 +655,10 @@ impl Screen {
             }
         }
         let note = Line::of(if view.failed { Tone::Bad } else { Tone::Dim }, note);
-        let mut body = view.body;
+        // An edit the person has just read line by line in the question
+        // is not drawn a second time under its result.
+        let seen = ran.as_ref().is_some_and(|ran| ran.seen) && !view.failed;
+        let mut body = if seen { Vec::new() } else { view.body };
         // The note ends the call's line, in a column that a wide terminal
         // does not move out of sight of the name.
         let room = self.width.saturating_sub(1).min(NOTE_COLUMN);
@@ -633,8 +725,10 @@ impl Screen {
         head.push(Tone::Strong, invocation.tool_name.replace('\n', " "));
         head.push(Tone::Dim, "  needs your OK");
         self.print(Block::Tool, head, 6);
-        for row in question::describe(invocation).lines() {
-            self.print(Block::Tool, Line::plain("      ").with(Tone::Plain, row), 6);
+        for row in question::rows(invocation) {
+            let mut line = Line::plain("      ");
+            line.0.extend(row.0);
+            self.print(Block::Tool, line, 8);
         }
         if let Some(tool) = self
             .running
@@ -642,6 +736,7 @@ impl Screen {
             .find(|tool| tool.id == invocation.tool_call_id)
         {
             tool.waiting = true;
+            tool.seen = question::shows_an_edit(invocation);
         }
         self.asking.push_back(Asking {
             ticket,
@@ -1329,14 +1424,19 @@ impl Screen {
     }
 
     fn idle_gauge(&self) -> Line {
-        let used = match (self.context_used, self.facts.context_window) {
-            (0, _) => String::new(),
-            (used, Some(window)) if window > 0 => {
-                format!("{}% context · ", (used * 100 / window).min(100))
+        let mut gauge = Line::new();
+        match (self.context, self.context_used) {
+            (Some((0, _)), _) | (None, 0) => {}
+            // More conversation than the model has room for: the next
+            // request leaves the oldest of it out.
+            (Some((used, room)), _) if used >= room => gauge.push(Tone::Busy, "context full · "),
+            (Some((used, room)), _) => {
+                gauge.push(Tone::Dim, format!("{}% context · ", used * 100 / room));
             }
-            (used, _) => format!("{} tokens · ", count(used)),
-        };
-        Line::dim(format!("{used}/help"))
+            (None, used) => gauge.push(Tone::Dim, format!("{} tokens · ", count(used))),
+        }
+        gauge.push(Tone::Dim, "/help");
+        gauge
     }
 
     /// What is happening now, for how long, and how to stop it.
@@ -1377,6 +1477,10 @@ impl Screen {
                 }
                 Step::Writing => {
                     row.push(Tone::Busy, format!("{spin} Writing"));
+                    row.push(Tone::Dim, format!(" {step_took}"));
+                }
+                Step::Summarizing => {
+                    row.push(Tone::Busy, format!("{spin} Summarizing older messages"));
                     row.push(Tone::Dim, format!(" {step_took}"));
                 }
                 Step::Tool => {
@@ -1453,7 +1557,6 @@ mod tests {
             Facts {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
-                context_window: Some(10_000),
                 workspace: Some("/work/app".into()),
             },
             Vec::new(),
@@ -1605,6 +1708,108 @@ mod tests {
         screen.turn_over(Ended::Completed, now);
         let lines = printed(&screen.take_effects());
         assert!(lines.contains(&"● Goodbye!".to_string()), "{lines:?}");
+    }
+
+    #[test]
+    fn an_edit_read_in_the_question_is_not_drawn_again_under_its_result() {
+        let now = Instant::now();
+        let diff = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let edit = |id: &str| ToolCall {
+            id: id.to_string(),
+            name: "edit_file".to_string(),
+            arguments: serde_json::json!({
+                "path": "a.txt", "old_string": "old", "new_string": "new"
+            }),
+        };
+        let result =
+            |id: &str| finished(id, "edit_file", Some(serde_json::json!({ "diff": diff })));
+
+        // Asked about: the question shows the lines, the result only counts.
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&edit("call_1"), now);
+        screen.asked(
+            7,
+            &ToolInvocation {
+                arguments: edit("call_1").arguments,
+                ..invocation("edit_file")
+            },
+            now,
+        );
+        let asked = printed(&screen.take_effects());
+        assert!(asked.contains(&"      - old".to_string()), "{asked:?}");
+        assert!(asked.contains(&"      + new".to_string()), "{asked:?}");
+        screen.tool_finished(&result("call_1"), now);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("+1 −1"), "{lines:?}");
+
+        // Allowed without a question: the result shows the lines.
+        let mut screen = self::screen();
+        screen.turn_began(now);
+        screen.tool_called(&edit("c2"), now);
+        screen.tool_finished(&result("c2"), now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines.len() > 1, "{lines:?}");
+    }
+
+    #[test]
+    fn a_summary_is_named_while_it_runs_and_reported_when_it_is_done() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.summarizing(now);
+        // The summary's own request begins and ends like any other.
+        screen.round_began(now);
+        assert!(status(&screen, now).contains("Summarizing older messages"));
+        screen.round_ended(900, 80);
+        assert!(status(&screen, now).contains("Summarizing older messages"));
+        screen.take_effects();
+
+        screen.summarized(14, 9_100, 2_300, now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  ◦ 14 older messages were summarized to fit the model's context (9.1k → 2.3k \
+                 tokens)"
+            ]
+        );
+        screen.round_began(now);
+        assert!(status(&screen, now).contains("Waiting for the model"));
+    }
+
+    #[test]
+    fn a_summary_that_failed_does_not_keep_its_name_on_the_next_request() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.summarizing(now);
+        screen.round_began(now);
+        screen.round_ended(900, 0);
+        // No outcome was announced: the request after it is the turn's own.
+        screen.round_began(now);
+        assert!(status(&screen, now).contains("Waiting for the model"));
+    }
+
+    #[test]
+    fn messages_left_out_of_a_request_are_said_once_a_turn() {
+        let now = Instant::now();
+        let mut screen = screen();
+        let said = |screen: &mut Screen| {
+            printed(&screen.take_effects())
+                .iter()
+                .any(|line| line.contains("the model's context is full"))
+        };
+        screen.turn_began(now);
+        screen.trimmed();
+        assert!(said(&mut screen));
+        screen.trimmed();
+        assert!(!said(&mut screen));
+        screen.turn_over(Ended::Completed, now);
+        screen.take_effects();
+        screen.turn_began(now);
+        screen.trimmed();
+        assert!(said(&mut screen));
     }
 
     #[test]
@@ -1929,7 +2134,14 @@ mod tests {
             printed(&screen.take_effects()),
             ["", "  1 tool call · 12s · 2.1k tokens in, 310 out"]
         );
-        assert!(status(&screen, now).ends_with("24% context · /help"));
+        assert!(status(&screen, now).ends_with("2.4k tokens · /help"));
+        screen.context(1_200, 4_000);
+        assert!(status(&screen, now).ends_with("30% context · /help"));
+        // What the model answers counts from the moment it has answered.
+        screen.round_ended(0, 400);
+        assert!(status(&screen, now).ends_with("40% context · /help"));
+        screen.context(4_100, 4_000);
+        assert!(status(&screen, now).ends_with("context full · /help"));
     }
 
     #[test]
@@ -2468,7 +2680,6 @@ mod tests {
             Facts {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
-                context_window: None,
                 workspace: None,
             },
             Vec::new(),

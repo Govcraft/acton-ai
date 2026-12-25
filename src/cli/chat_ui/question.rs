@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::text::{Line, Tone};
 use crate::cli::approval::Answer;
 use crate::policy::ToolInvocation;
 
@@ -55,6 +56,104 @@ pub(super) fn describe(invocation: &ToolInvocation) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The most rows of a change shown before a question.
+const CHANGE_ROWS: usize = 80;
+
+/// How many of those rows are taken from the end of a longer change.
+const CHANGE_TAIL_ROWS: usize = 20;
+
+/// The longest `similar` may spend comparing the two texts of an edit. Past
+/// it the comparison is coarser, never wrong: every removed and every added
+/// line is still shown.
+const COMPARE_FOR: Duration = Duration::from_millis(200);
+
+/// What the pinned chat shows before a question: the call's arguments, with
+/// the change a file edit or a file write would make drawn as a diff.
+///
+/// The rule of [`describe`] holds here too. Every argument is shown, the
+/// two texts of an edit line by line, and a change too long to show whole
+/// keeps its start and its end and says how many rows are missing.
+#[must_use]
+pub(super) fn rows(invocation: &ToolInvocation) -> Vec<Line> {
+    let plain = |text: String| -> Vec<Line> { text.lines().map(Line::plain).collect() };
+    let serde_json::Value::Object(fields) = &invocation.arguments else {
+        return plain(describe(invocation));
+    };
+    let text = |name: &str| fields.get(name).and_then(serde_json::Value::as_str);
+    let (change, drawn): (Vec<Line>, &[&str]) = match (text("old_string"), text("new_string")) {
+        (Some(old), Some(new)) => (compared(old, new), &["old_string", "new_string"]),
+        _ => match text("content") {
+            Some(content) => (compared("", content), &["content"]),
+            None => return plain(describe(invocation)),
+        },
+    };
+    let mut rest = fields.clone();
+    for name in drawn {
+        rest.remove(*name);
+    }
+    let mut rows = if rest.is_empty() {
+        Vec::new()
+    } else {
+        plain(describe(&ToolInvocation {
+            arguments: serde_json::Value::Object(rest),
+            ..invocation.clone()
+        }))
+    };
+    rows.extend(shortened(change));
+    rows
+}
+
+/// Whether [`rows`] draws this call as a change to a file, so the person
+/// has seen the lines that go and come before the call runs.
+#[must_use]
+pub(super) fn shows_an_edit(invocation: &ToolInvocation) -> bool {
+    let text = |name: &str| {
+        invocation
+            .arguments
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+    };
+    text("old_string").is_some() && text("new_string").is_some()
+}
+
+/// Two texts line by line: what goes, what comes, and what stays between.
+fn compared(old: &str, new: &str) -> Vec<Line> {
+    let (old, new) = (sanitize_block(old), sanitize_block(new));
+    let diff = similar::TextDiff::configure()
+        .timeout(COMPARE_FOR)
+        .diff_lines(&old, &new);
+    diff.iter_all_changes()
+        .map(|change| {
+            let (mark, tone) = match change.tag() {
+                similar::ChangeTag::Delete => ("- ", Tone::Bad),
+                similar::ChangeTag::Insert => ("+ ", Tone::Good),
+                similar::ChangeTag::Equal => ("  ", Tone::Dim),
+            };
+            let text = change.value();
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            Line::of(tone, format!("{mark}{text}"))
+        })
+        .collect()
+}
+
+/// The rows of a change, or its start and its end around a row that says
+/// how many are not shown.
+fn shortened(mut rows: Vec<Line>) -> Vec<Line> {
+    if rows.len() <= CHANGE_ROWS {
+        return rows;
+    }
+    let total = rows.len();
+    let tail = rows.split_off(total - CHANGE_TAIL_ROWS);
+    rows.truncate(CHANGE_ROWS - CHANGE_TAIL_ROWS);
+    let hidden = total - CHANGE_ROWS;
+    rows.push(Line::of(
+        Tone::Busy,
+        format!("[... {hidden} of {total} lines not shown ...]"),
+    ));
+    rows.extend(tail);
+    rows
 }
 
 /// One argument's value as text: a string as written, anything else as JSON.
@@ -270,6 +369,75 @@ mod tests {
             agent: None,
             delegated_by: None,
         }
+    }
+
+    fn texts(rows: &[Line]) -> Vec<String> {
+        rows.iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn an_edit_is_asked_about_as_the_lines_that_go_and_come() {
+        let rows = rows(&call(
+            "edit_file",
+            json!({
+                "path": "src/calc.py",
+                "old_string": "def mean(xs):\n    return sum(xs) / len(xs)\n",
+                "new_string": "def average(xs):\n    return sum(xs) / len(xs)\n",
+                "replace_all": true,
+            }),
+        ));
+        assert_eq!(
+            texts(&rows),
+            [
+                "path: src/calc.py",
+                "replace_all: true",
+                "- def mean(xs):",
+                "+ def average(xs):",
+                "      return sum(xs) / len(xs)",
+            ]
+        );
+        assert_eq!(rows[2].0[0].tone, Tone::Bad);
+        assert_eq!(rows[3].0[0].tone, Tone::Good);
+    }
+
+    #[test]
+    fn a_file_write_is_asked_about_as_the_lines_it_writes() {
+        let rows = rows(&call(
+            "write_file",
+            json!({ "path": "notes.txt", "content": "one\ntwo\n" }),
+        ));
+        assert_eq!(texts(&rows), ["path: notes.txt", "+ one", "+ two"]);
+    }
+
+    #[test]
+    fn a_long_change_keeps_its_start_and_end_and_says_what_is_missing() {
+        let content: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        let rows = texts(&rows(&call(
+            "write_file",
+            json!({ "path": "big.txt", "content": content }),
+        )));
+        assert_eq!(rows.len(), 1 + CHANGE_ROWS + 1);
+        assert_eq!(rows[1], "+ line 1");
+        assert_eq!(rows[61], "[... 120 of 200 lines not shown ...]");
+        assert_eq!(rows.last().map(String::as_str), Some("+ line 200"));
+    }
+
+    #[test]
+    fn a_change_cannot_draw_over_the_question() {
+        let rows = texts(&rows(&call(
+            "edit_file",
+            json!({ "path": "a", "old_string": "x\u{1b}[2Ay", "new_string": "z\rw" }),
+        )));
+        assert!(
+            rows.iter().all(|row| !row.contains(['\u{1b}', '\r'])),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn any_other_call_is_asked_about_by_its_arguments() {
+        let rows = rows(&call("bash", json!({ "command": "ls", "cwd": "/tmp" })));
+        assert_eq!(texts(&rows), ["command: ls", "cwd: /tmp"]);
     }
 
     /// More than crossterm reads at once, typed before the question: none of

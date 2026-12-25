@@ -7,6 +7,10 @@ use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The longest the diff of an edit may take to work out.
+const DIFF_TIME_LIMIT: Duration = Duration::from_millis(500);
 
 /// Edit file tool executor.
 ///
@@ -100,7 +104,12 @@ impl EditFileTool {
     /// The change as a unified diff: the lines that changed, three lines
     /// around each place, and where in the file they are.
     fn generate_diff(old_content: &str, new_content: &str, path: &str) -> String {
-        similar::TextDiff::from_lines(old_content, new_content)
+        // Bounded, so an edit that touches most lines of a very large file
+        // cannot hold the turn up. Past the limit the diff is coarser, never
+        // wrong: it still turns the old text into the new.
+        similar::TextDiff::configure()
+            .timeout(DIFF_TIME_LIMIT)
+            .diff_lines(old_content, new_content)
             .unified_diff()
             .context_radius(3)
             .header(path, path)

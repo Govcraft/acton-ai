@@ -98,6 +98,38 @@ impl TurnDriver {
                     })
                     .await;
             }
+            Notice::Measured {
+                history_tokens,
+                history_room,
+            } => {
+                self.runtime
+                    .runtime()
+                    .broker()
+                    .broadcast(TurnLifecycle::ContextMeasured {
+                        turn_id: self.turn_id.clone(),
+                        history_tokens: history_tokens as u64,
+                        history_room: history_room as u64,
+                    })
+                    .await;
+            }
+            Notice::Trimmed {
+                tokens_before,
+                tokens_available,
+                messages_before,
+                messages_after,
+            } => {
+                self.runtime
+                    .runtime()
+                    .broker()
+                    .broadcast(TurnLifecycle::ContextTrimmed {
+                        turn_id: self.turn_id.clone(),
+                        tokens_before: tokens_before as u64,
+                        tokens_available: tokens_available as u64,
+                        messages_before: messages_before as u64,
+                        messages_after: messages_after as u64,
+                    })
+                    .await;
+            }
             Notice::FailedOver { from, to } => {
                 self.runtime
                     .runtime()

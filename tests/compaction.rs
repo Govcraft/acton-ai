@@ -500,6 +500,10 @@ async fn a_failed_summarization_never_costs_the_turn() {
 #[acton_actor]
 struct LifecycleSpy {
     compactions: Vec<(u64, u64, u64)>,
+    /// Summaries announced as requested, counted when each one's outcome
+    /// arrives.
+    asked: usize,
+    asked_before_each: Vec<usize>,
 }
 
 #[acton_message]
@@ -512,12 +516,18 @@ impl Request for GetCompactions {
 #[acton_message]
 struct SeenCompactions {
     events: Vec<(u64, u64, u64)>,
+    /// How many summaries had been announced as requested by the time each
+    /// compaction was announced.
+    asked_before_each: Vec<usize>,
 }
 
 async fn spawn_lifecycle_spy(runtime: &mut ActorRuntime) -> ActorHandle {
     let mut builder = runtime.new_actor_with_name::<LifecycleSpy>("lifecycle_spy".to_string());
 
     builder.mutate_on::<TurnLifecycle>(|actor, envelope| {
+        if let TurnLifecycle::ContextCompacting { .. } = envelope.message() {
+            actor.model.asked += 1;
+        }
         if let TurnLifecycle::ContextCompacted {
             tokens_before,
             tokens_after,
@@ -529,6 +539,8 @@ async fn spawn_lifecycle_spy(runtime: &mut ActorRuntime) -> ActorHandle {
                 .model
                 .compactions
                 .push((*tokens_before, *tokens_after, *messages_elided));
+            let asked = actor.model.asked;
+            actor.model.asked_before_each.push(asked);
         }
         Reply::ready()
     });
@@ -536,8 +548,14 @@ async fn spawn_lifecycle_spy(runtime: &mut ActorRuntime) -> ActorHandle {
     builder.act_on::<GetCompactions>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let events = actor.model.compactions.clone();
+        let asked_before_each = actor.model.asked_before_each.clone();
         Reply::pending(async move {
-            reply.send(SeenCompactions { events }).await;
+            reply
+                .send(SeenCompactions {
+                    events,
+                    asked_before_each,
+                })
+                .await;
         })
     });
 
@@ -572,6 +590,11 @@ async fn every_compaction_announces_itself_on_the_lifecycle_channel() {
     for (before, after, elided) in &seen.events {
         assert!(after < before, "reported {after} tokens after {before}");
         assert!(*elided > 0, "an event must name what it removed");
+    }
+    // Each summary is announced when it is asked for, before its outcome:
+    // a screen can say why the turn is quiet while it waits.
+    for (nth, asked) in seen.asked_before_each.iter().enumerate() {
+        assert!(*asked > nth, "compaction {nth} followed {asked} requests");
     }
 
     ai.shutdown().await.expect("clean shutdown");
