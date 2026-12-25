@@ -130,6 +130,11 @@ pub enum CliErrorKind {
         /// Whether `OPENAI_API_KEY` is set, which changes the next step.
         openai_key: bool,
     },
+    /// Something failed after the command had already printed its answer.
+    ///
+    /// The answer stands and is on stdout. The command still fails, with the
+    /// failure inside, because part of what was asked for did not happen.
+    AfterAnswer(Box<CliError>),
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -146,11 +151,29 @@ impl CliError {
         self.class().exit_code()
     }
 
+    /// Wraps a failure that happened after the answer was printed.
+    #[must_use]
+    pub fn after_answer(failure: Self) -> Self {
+        Self {
+            kind: CliErrorKind::AfterAnswer(Box::new(failure)),
+        }
+    }
+
+    /// Whether the command's answer is already on stdout.
+    ///
+    /// When it is, the failure is reported on stderr only: stdout holds one
+    /// result, and that result names what went wrong itself.
+    #[must_use]
+    pub fn answer_was_printed(&self) -> bool {
+        matches!(self.kind, CliErrorKind::AfterAnswer(_))
+    }
+
     /// What kind of failure this is.
     #[must_use]
     pub fn class(&self) -> FailureClass {
         use crate::error::ActonAIErrorKind as Kind;
         match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => failure.class(),
             CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
             CliErrorKind::Configuration(_)
             | CliErrorKind::SessionNotFound { .. }
@@ -269,6 +292,7 @@ impl CliError {
     #[must_use]
     pub fn hint(&self) -> Option<String> {
         match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => failure.hint(),
             CliErrorKind::SessionNotFound {
                 available,
                 suggestion,
@@ -332,6 +356,7 @@ fn closest_match(input: &str, candidates: &[String], threshold: f64) -> Option<S
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => write!(f, "{failure}"),
             CliErrorKind::Configuration(msg) => write!(f, "configuration error: {msg}"),
             CliErrorKind::SessionNotFound { name, .. } => {
                 write!(f, "session '{name}' not found")
@@ -380,6 +405,7 @@ impl std::error::Error for CliError {
         match &self.kind {
             CliErrorKind::Io(err) => Some(err),
             CliErrorKind::Framework(err) => Some(err),
+            CliErrorKind::AfterAnswer(failure) => Some(failure.as_ref()),
             _ => None,
         }
     }

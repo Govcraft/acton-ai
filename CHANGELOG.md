@@ -29,13 +29,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether
-  it was approved, tokens, cost, timing, and the configuration in force. The
-  record is written when the run fails too.
+  it was approved, tokens, cost, timing, and the configuration in force. A
+  run that starts and then fails leaves a record too. Only the file's owner
+  can read it.
 - `ActonAI::record_run` and `PromptBuilder::record` write the same record
   for a library caller. The recorder is an actor that owns the record. See
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- New public items in the CLI's Rust API: `cli::approval`, `cli::trust`,
+  `config::ApprovalMode`, `CliFileConfig::{approval, agents_md, record}`,
+  `SandboxFileConfig::enabled` with `is_enabled`,
+  `chat_ui::RunOptions::approvals`, `RunJobArgs::record`, and
+  `CliRuntime::{approvals, effective_config, system_prompt, context_sources}`.
 - Each round in a run record has a `sampling` field with the settings the
   request was sent with.
 - `ActonAIErrorKind::ToolRoundsExceeded`, with
@@ -50,6 +56,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   filesystem that can neither hard-link nor rename without replacing, such as
   FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
   caller holding the trail lock for the second promise. The runtime does.
+- `grep` and `glob` stay inside the directory they are confined to. `grep`
+  read through symlinks that pointed outside it and searched files under
+  `.git`. `glob` followed an absolute pattern or one with `..` out of it.
+- `write_file` refuses a symlink whose target does not exist. It created the
+  target wherever the link pointed.
+- On Linux a sandboxed command can no longer truncate a file outside its
+  directories, or move one across them. The kernel rules asked for the first
+  version of Landlock only.
+- `acton-ai config` and the run record remove credentials from URLs, MCP
+  server arguments and `extra_body` fields, as well as the fields they
+  already covered.
 - Tools reach the model in the same order on every run. Built-in, MCP and
   skill tools were kept in unordered maps, so two runs with the same seed
   sent different prompts and a provider's prompt cache could not hit. They
@@ -67,14 +84,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sandbox by default, starting in the workspace. On Linux the kernel refuses
   writes outside it. Files a sandboxed command creates now stay in the
   workspace; they were previously lost with a throwaway directory. Commands
-  no longer see environment variables outside a short list, so they cannot
-  read provider API keys. Add a `[sandbox]` section to set your own limits.
+  no longer see environment variables outside a short list, so provider API
+  keys are not in their environment. Add a `[sandbox]` section to set your
+  own limits.
 - **Breaking:** The CLI asks before running `bash`, `write_file`, `edit_file`,
   `web_fetch` and any MCP or custom tool in an interactive chat. `run-job`,
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
+- **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
+  `run-job` and `heartbeat` take the run's trust settings as a new argument.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- The approval question shows every argument of the call by name. A value
+  too long to show keeps its start and its end and says how much is missing.
 - **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for
   a wrong config or request, 5 for a provider failure, 6 for a run stopped at
   its tool round limit or spending cap, and 7 for a job that got no

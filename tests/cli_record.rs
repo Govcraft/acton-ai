@@ -393,3 +393,80 @@ async fn the_record_shows_the_sampling_the_provider_was_configured_with() {
     assert_eq!(second.top_p, Some(0.9), "the prompt's own value wins");
     ai.shutdown().await.expect("clean shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_record_is_readable_only_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let dir = project(&server, "");
+    let output = acton(
+        dir.path(),
+        &["run-job", "unapproved", "--record", "run.json"],
+        "",
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+
+    let mode = std::fs::metadata(dir.path().join("run.json"))
+        .expect("the record exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+#[tokio::test]
+async fn an_answer_is_printed_even_when_its_record_cannot_be_written() {
+    let server = MockServer::start(vec![Round::text("the answer")]).await;
+    let dir = project(&server, "");
+    // A file where the record's directory would have to be.
+    std::fs::write(dir.path().join("blocked"), "").expect("a file is written");
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "run-job",
+            "unapproved",
+            "--record",
+            "blocked/run.json",
+        ],
+        "",
+    )
+    .await;
+
+    assert!(!output.status.success(), "the command still fails");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "one object on stdout: {stdout}");
+    let response: Value = serde_json::from_str(lines[0]).expect("the line is JSON");
+    assert_eq!(response["text"], "the answer");
+    assert!(response["record_error"].is_string(), "{response}");
+    assert_eq!(response.get("record"), None);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not write the run record"));
+}
+
+#[tokio::test]
+async fn credentials_in_the_config_stay_out_of_the_record() {
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let dir = project(
+        &server,
+        r#"
+        extra_body = { metadata = { api_key = "sk-in-extra-body-0001", user = "u-kept" } }
+        "#,
+    );
+    let output = acton(
+        dir.path(),
+        &["run-job", "unapproved", "--record", "run.json"],
+        "",
+    )
+    .await;
+
+    let text = std::fs::read_to_string(dir.path().join("run.json"));
+    let text = text.unwrap_or_else(|error| panic!("no record ({error}): {output:?}"));
+    for secret in ["sk-not-for-the-record", "sk-in-extra-body-0001"] {
+        assert!(!text.contains(secret), "{secret} is in the record");
+    }
+    assert!(text.contains("u-kept"), "plain fields are kept");
+}

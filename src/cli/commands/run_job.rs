@@ -88,6 +88,9 @@ struct JobResponse<'a> {
     /// Where the run's record was written, when one was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<&'a Path>,
+    /// Why the record that was asked for could not be written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -386,10 +389,17 @@ pub async fn execute<'a>(
             }
             Err(error)
         }
-        (Ok(_), Some(Err(unwritten))) => Err(unwritten),
         (Ok((response, structured)), written) => {
-            let record = written.and_then(Result::ok);
-            report(Finished {
+            // The answer was paid for, so it is printed whatever became of
+            // the record. A record that could not be written still fails
+            // the command, after the answer is out.
+            let (record, unwritten) = match written {
+                Some(Ok(path)) => (Some(path), None),
+                Some(Err(unwritten)) => (None, Some(unwritten)),
+                None => (None, None),
+            };
+            let record_error = unwritten.as_ref().map(ToString::to_string);
+            let reported = report(Finished {
                 rt: &rt,
                 response: &response,
                 structured: structured.as_ref(),
@@ -398,8 +408,13 @@ pub async fn execute<'a>(
                 message: &message,
                 system_prompt: &system_prompt,
                 record: record.as_deref(),
+                record_error: record_error.as_deref(),
             })
-            .await
+            .await;
+            match (reported, unwritten) {
+                (Ok(()), Some(unwritten)) => Err(CliError::after_answer(unwritten)),
+                (reported, _) => reported,
+            }
         }
     };
     // A failed extraction still needs to drain the runtime. Keep the
@@ -455,6 +470,8 @@ struct Finished<'a> {
     system_prompt: &'a str,
     /// Where the run's record was written, when it kept one.
     record: Option<&'a Path>,
+    /// Why the record that was asked for could not be written.
+    record_error: Option<&'a str>,
 }
 
 /// Prints the answer and stores the exchange in the session, if any.
@@ -468,6 +485,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         message,
         system_prompt,
         record,
+        record_error,
     } = finished;
     match output.mode() {
         OutputMode::Json => {
@@ -477,6 +495,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
                 answer: Answer::of(response, structured),
                 token_count: response.token_count,
                 record,
+                record_error,
             })?;
         }
         OutputMode::Plain => {
