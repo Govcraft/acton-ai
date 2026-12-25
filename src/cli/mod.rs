@@ -12,6 +12,7 @@ mod first_run;
 pub mod output;
 mod overrides;
 mod project;
+mod project_memory;
 mod redact;
 mod run_record;
 pub mod runtime;
@@ -179,6 +180,12 @@ pub enum Commands {
     /// Manage persistent sessions (list, show, delete).
     Session(commands::session::SessionArgs),
 
+    /// See and control what the model has saved about this project.
+    #[command(
+        long_about = "A chat saves facts about the project it is started in and tells                             them to every later chat there. List them and where each came                             from, add one, correct one, forget one, read the history of                             every change, or export them. The project is the Git checkout                             the workspace is part of. `chat --no-memory` or `[cli] memory =                             false` turns memory off."
+    )]
+    Memory(commands::memory::MemoryArgs),
+
     /// Show the resolved configuration file and effective values.
     #[command(long_about = "Display which configuration file the CLI loaded (or \
                             was overridden to load via --config), the full search \
@@ -284,6 +291,9 @@ pub async fn run(cli: Cli) -> i32 {
         Commands::Case(args) => commands::eval::case::execute(args, &output, source),
         Commands::Session(args) => {
             commands::session::execute(args, &output, source, provider).await
+        }
+        Commands::Memory(args) => {
+            commands::memory::execute(args, &output, source, &cli.trust).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Status(args) => {

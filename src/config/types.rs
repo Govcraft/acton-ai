@@ -1889,6 +1889,15 @@ pub struct CliFileConfig {
     /// `--record` flag overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<PathBuf>,
+
+    /// Whether `chat` keeps facts about a project from one chat to the
+    /// next: tells the model the facts saved for the project it is started
+    /// in, and gives it the tools to save, correct and forget them.
+    /// `chat --no-memory` turns it off for one invocation.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<bool>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

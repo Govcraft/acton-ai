@@ -235,6 +235,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working
   at its round limit.
+- Chats remember facts about a project. The model saves one sentence worth
+  knowing next time with the new `memory_save` tool, and every later chat in
+  that project is told the saved facts after the system prompt and the
+  `AGENTS.md` files, under a heading that says they are notes and not
+  instructions. `memory_search`, `memory_update` and `memory_forget` look
+  one up, correct it and remove it. The facts take at most a twentieth of
+  the context window, between 200 and 2,000 tokens, and when they don't all
+  fit the newest are kept. Facts live in the sessions database, belong to
+  one project, and each records the session and turn it came from. Saving,
+  correcting and forgetting wait for approval like `write_file`: an
+  interactive chat shows the fact and asks, and a one-shot chat refuses
+  unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
+  and `memory = false` under `[cli]` turn memory off.
+- `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
+  `forget`, `log` and `export`. `log` lists every save, change and forget
+  with its earlier wording, by the model or by you, so nothing the model
+  does to its memory is lost. `forget ID --erase` also removes a fact's text
+  from that history and overwrites the space it took in the database file.
+- `run-job --memory` and `eval --memory` tell a job the project's facts,
+  read-only. Without the flag a job is told none, so a run does not change
+  with what a chat saved. The run record names the facts it was given, and
+  a hash of their text, under `meta.settings.memory`.
+- Library: `memory::facts` holds the rules and database functions for
+  facts, `MemoryStore` answers `SaveFact`, `UpdateFact`, `ForgetFact`,
+  `EraseFactHistory`, `ListFacts`, `ListFactEvents` and `ListFactProjects`,
+  and `MemoryTools` adds the four tools to a `ConversationBuilder`. A new
+  `MemoryChangeId` (`memchg_`) names a row of the history.
+- The sessions database moves to schema version 7: seven more columns
+  on `memories` and a new `memory_changes` table. Earlier versions read an
+  upgraded database as before.
 
 ### Fixed
 

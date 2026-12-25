@@ -398,6 +398,7 @@ async fn chat_and_session_share_config_relative_storage_and_consistent_defaults(
         [cli]
         default_session = "editor"
         default_system_prompt = "File default"
+        memory = false
         [persistence]
         db_path = "file.db"
     "#,
