@@ -118,6 +118,14 @@ acton-ai --config jobs.toml --set providers.local.model=qwen3:8b \
 
 The first command exits with code 8 if any trial fails. The second compares its pass rate with the first run, case by case, and exits with code 8 only if it fell by more than five points. `--out` keeps `results.json` and a run record for every trial. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) lists the checks, the grader command and how the numbers are worked out.
 
+When a run goes wrong in production, turn its record into a case:
+
+```sh
+acton-ai case runs/RECORD.json --expect '{"contains": "5 days"}' --dataset cases.jsonl
+```
+
+Only the run's input is copied. Values marked as credentials are replaced with `[redacted]`, but private data is not recognised, so read the case before you commit it.
+
 ## Return one proposed action
 
 When another program owns the decision to change data, let the model propose a single operation. Save a JSON array of native tool definitions as `outline-tools.json` beside `jobs.toml`.

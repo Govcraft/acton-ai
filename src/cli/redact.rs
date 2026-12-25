@@ -144,6 +144,24 @@ fn looks_generated(value: &str) -> bool {
 /// Text that is not a URL is returned unchanged, so this is safe to call on
 /// a field that only sometimes holds one.
 pub(super) fn url(text: &str) -> String {
+    url_without(text, Generated::Removed)
+}
+
+/// What becomes of a value that only looks generated: a UUID, a hash, or a
+/// key with nothing else to mark it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Generated {
+    /// It is removed. Right for a printed config, where losing an id costs
+    /// less than printing a key.
+    Removed,
+    /// It stays. Right for text that has to keep meaning what it meant,
+    /// where an order number is as likely as a key.
+    Kept,
+}
+
+/// [`url`], with a say over values that only look generated.
+fn url_without(text: &str, generated: Generated) -> String {
+    let removed = |value: &str| generated == Generated::Removed && looks_generated(value);
     let Ok(mut parsed) = url::Url::parse(text) else {
         return text.to_string();
     };
@@ -163,9 +181,7 @@ pub(super) fn url(text: &str) -> String {
             .iter()
             .map(|segment| {
                 let secret = !segment.is_empty()
-                    && (after_secret_name
-                        || looks_like_a_token(segment)
-                        || looks_generated(segment));
+                    && (after_secret_name || looks_like_a_token(segment) || removed(segment));
                 after_secret_name = is_secret_name(segment);
                 if secret {
                     "redacted".to_string()
@@ -189,7 +205,7 @@ pub(super) fn url(text: &str) -> String {
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(name, value)| {
-                if is_secret_name(&name) || looks_like_a_token(&value) || looks_generated(&value) {
+                if is_secret_name(&name) || looks_like_a_token(&value) || removed(&value) {
                     query_changed = true;
                     (name.into_owned(), REDACTED.to_string())
                 } else {
@@ -282,6 +298,128 @@ fn header(argument: &str) -> Option<(&str, &str)> {
     (named && !value.is_empty()).then_some((name, value))
 }
 
+/// Text with the credentials taken out of it, and what was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Prose {
+    /// The text, with each credential replaced by [`REDACTED`].
+    pub(super) text: String,
+    /// How many values were replaced.
+    pub(super) removed: usize,
+    /// How many values were left that only look generated: an id, a hash,
+    /// or a key with nothing else to mark it.
+    pub(super) generated: usize,
+}
+
+/// Names that hold a credential when written `name: value`, even as a
+/// single word. Other single words, `key` or `token`, are too often prose.
+const SECRET_LABELS: [&str; 5] = [
+    "authorization",
+    "password",
+    "passwd",
+    "passphrase",
+    "cookie",
+];
+
+/// Removes credentials from text a person or a program wrote, and leaves
+/// the rest exactly as it was.
+///
+/// Removed: each of `known` wherever it appears, a value after `Bearer` or
+/// `Basic`, a value that begins the way a well-known credential does,
+/// `NAME=VALUE` and `"name": "value"` with a name like a credential,
+/// `name: value` where the name is unmistakable, and the credentials a URL
+/// carries. A value that only looks generated is kept and counted: in a
+/// customer's message it is as likely an order number as a key.
+///
+/// This finds what is marked as a credential. A password with nothing to
+/// mark it, and private data of any kind, pass through.
+pub(super) fn prose(text: &str, known: &[String]) -> Prose {
+    use regex::{Captures, Regex};
+    use std::sync::LazyLock;
+
+    static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{8,})").expect("a valid pattern")
+    });
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"("([^"\\]{1,64})"\s*:\s*")([^"\\]+)(")"#).expect("a valid pattern")
+    });
+    static LABELLED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([A-Za-z][A-Za-z0-9_-]*)(\s*:[ \t]*)([^\s,;]+)").expect("a valid pattern")
+    });
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"[^\s"'`<>()\[\]{},;]+"#).expect("a valid pattern"));
+
+    let mut removed = 0;
+    let mut generated = 0;
+    let mut cleaned = text.to_string();
+    for secret in known.iter().filter(|secret| secret.len() >= 8) {
+        removed += cleaned.matches(secret.as_str()).count();
+        cleaned = cleaned.replace(secret.as_str(), REDACTED);
+    }
+    let cleaned = SCHEME.replace_all(&cleaned, |found: &Captures<'_>| {
+        removed += 1;
+        // A full stop after the value ends the sentence, not the value.
+        let value = &found[2];
+        let stop = &value[value.trim_end_matches('.').len()..];
+        format!("{}{REDACTED}{stop}", &found[1])
+    });
+    let cleaned = QUOTED.replace_all(&cleaned, |found: &Captures<'_>| {
+        if is_secret_name(&found[2]) && &found[3] != REDACTED {
+            removed += 1;
+            format!("{}{REDACTED}{}", &found[1], &found[4])
+        } else {
+            found[0].to_string()
+        }
+    });
+    let cleaned = LABELLED.replace_all(&cleaned, |found: &Captures<'_>| {
+        let (name, value) = (&found[1], &found[3]);
+        let unmistakable = SECRET_LABELS.contains(&name.to_lowercase().as_str())
+            || (is_secret_name(name) && name.contains(['-', '_']));
+        let scheme = value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic");
+        // `https://host` is a word with a colon in it, not a label.
+        if unmistakable && !scheme && value != REDACTED && !value.starts_with("//") {
+            removed += 1;
+            format!("{name}{}{REDACTED}", &found[2])
+        } else {
+            found[0].to_string()
+        }
+    });
+    let cleaned = WORD.replace_all(&cleaned, |found: &Captures<'_>| {
+        let word = &found[0];
+        if word.contains(REDACTED) {
+            return word.to_string();
+        }
+        if is_a_url(word) {
+            let without = url_without(word, Generated::Kept);
+            if without != word {
+                removed += 1;
+            }
+            return without;
+        }
+        if let Some((name, value)) = word.split_once('=') {
+            if is_secret_name(name) && !value.is_empty() {
+                removed += 1;
+                return format!("{name}={REDACTED}");
+            }
+        }
+        // A sentence ends its last word with punctuation that is not part
+        // of the value.
+        let value = word.trim_end_matches(['.', ':', '!', '?']);
+        if looks_like_a_token(value) {
+            removed += 1;
+            return format!("{REDACTED}{}", &word[value.len()..]);
+        }
+        if looks_generated(value) {
+            generated += 1;
+        }
+        word.to_string()
+    });
+    Prose {
+        text: cleaned.into_owned(),
+        removed,
+        generated,
+    }
+}
+
 /// Removes credentials from a JSON value, at any depth: the value of every
 /// field named like a credential, and every string that begins the way a
 /// well-known credential does or is a URL carrying one.
@@ -315,6 +453,86 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    fn cleaned(text: &str) -> String {
+        prose(text, &[]).text
+    }
+
+    #[test]
+    fn prose_loses_what_is_marked_as_a_credential_and_nothing_else() {
+        for (written, wanted) in [
+            (
+                "curl -H 'Authorization: Bearer abc123def456ghi' https://api.example.com/v1",
+                "curl -H 'Authorization: Bearer [redacted]' https://api.example.com/v1",
+            ),
+            (
+                "It says 401 for Bearer abc123def456ghi789. Then it stops.",
+                "It says 401 for Bearer [redacted]. Then it stops.",
+            ),
+            (
+                "My key is sk-live-0123456789abcdef. Why is it refused?",
+                "My key is [redacted]. Why is it refused?",
+            ),
+            (
+                "export API_KEY=hunter2hunter2 && ./deploy --token=abcd1234",
+                "export API_KEY=[redacted] && ./deploy --token=[redacted]",
+            ),
+            (
+                r#"{"user": "ada", "password": "correct horse", "note": "hi"}"#,
+                r#"{"user": "ada", "password": "[redacted]", "note": "hi"}"#,
+            ),
+            (
+                "x-api-key: 9f8e7d6c\npassword: hunter2\nsubject: hello",
+                "x-api-key: [redacted]\npassword: [redacted]\nsubject: hello",
+            ),
+            (
+                "clone https://ada:s3cret@git.example.com/repo.git?ref=main please",
+                "clone https://redacted@git.example.com/repo.git?ref=main please",
+            ),
+        ] {
+            assert_eq!(cleaned(written), wanted);
+        }
+    }
+
+    #[test]
+    fn prose_that_only_mentions_credentials_is_left_as_written() {
+        for written in [
+            "The key: understanding recursion. What is a token: a unit of text?",
+            "Reset my password please, the auth page says max_tokens=100.",
+            "Why does https://shop.example.com/orders/1234?page=2 time out?",
+            "Use claude-sonnet-4-20250514 on x86_64-unknown-linux-gnu.",
+            "line one\n\tline two  with   spaces\n",
+        ] {
+            assert_eq!(prose(written, &[]).removed, 0, "{written}");
+            assert_eq!(cleaned(written), written);
+        }
+    }
+
+    #[test]
+    fn a_value_that_only_looks_generated_is_kept_and_counted() {
+        let order = "Where is order 3f2c9a7e-51b4-4c8d-9e2a-7b6d5c4f3a21? \
+                     See https://shop.example.com/orders/3f2c9a7e51b44c8d9e2a7b6d5c4f3a21";
+
+        let found = prose(order, &[]);
+
+        assert_eq!(found.text, order);
+        assert_eq!(found.removed, 0);
+        // The id on its own. The one inside the URL is part of a longer word.
+        assert_eq!(found.generated, 1);
+    }
+
+    #[test]
+    fn a_known_secret_is_removed_wherever_it_stands() {
+        let known = strings(&["plainlookingsecret"]);
+
+        let found = prose(
+            "it printed plainlookingsecret twice: plainlookingsecret",
+            &known,
+        );
+
+        assert_eq!(found.text, "it printed [redacted] twice: [redacted]");
+        assert_eq!(found.removed, 2);
     }
 
     #[test]

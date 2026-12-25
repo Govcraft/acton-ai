@@ -18,6 +18,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the pass rate is under `--fail-under` or fell more than `--max-drop`
   from the baseline. See
   [Evaluate a job](docs/reference/cli.md#evaluate-a-job).
+- `acton-ai case RECORD --expect JSON --dataset cases.jsonl` turns the record
+  of a run into a case `eval` can run, so a failure in production becomes a
+  regression test in one command. Only the run's input moves into the case.
+  Values marked as credentials are replaced with `[redacted]`, and the
+  command warns about values it kept that could be keys. See
+  [Turn a failed run into a case](docs/reference/cli.md#turn-a-failed-run-into-a-case).
 - `eval` tells an outage from worse answers. When the bar is missed and the
   trials that failed at the provider could account for all of it, the command
   exits with code 5, `provider`, and `verdict.undecided` is true in the

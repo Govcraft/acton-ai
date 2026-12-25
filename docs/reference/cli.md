@@ -364,6 +364,56 @@ written, so a CI step needs no parsing:
 A dataset or baseline that can't be read, or a case the job can't turn into
 a message, exits with code 4 before any model is called.
 
+### Turn a failed run into a case
+
+`case RECORD` reads a [run record](#record-a-run) and writes the input that
+run was given as one case, with the checks its answer should have met. A run
+that went wrong in production becomes a test `eval` runs from then on.
+
+```bash
+acton-ai case runs/20261225T071502Z-support-4f9c2a1b.json \
+    --id refund-refused \
+    --expect '{"contains": "5 days", "not_contains": "not possible"}' \
+    --dataset cases.jsonl
+acton-ai eval support --dataset cases.jsonl
+```
+
+```json
+{"id":"refund-refused","input":"Where is my refund?","params":{"tier":"Gold"},"expect":{"contains":"5 days","not_contains":"not possible"},"meta":{"from_run":"turn_01abc","job":"support","run_status":"completed"}}
+```
+
+`--expect` takes the same object a dataset's `expect` holds, and a check
+`eval` does not know is refused. `--unchecked` writes a case with no checks,
+for an evaluation judged by `--grader`. `--id` defaults to the run's id.
+`--dataset FILE` adds the case to the file, creating it if needed, and
+refuses an id the dataset already uses. The case is printed on stdout either
+way. A record of any run of a job works, whether it failed, finished with a
+wrong answer or was killed part way.
+
+A dataset gets committed, so only the input moves: what was piped in and the
+`--param` values. The answer, the tool results, the system prompt and the
+configuration stay in the record. In the input, values marked as credentials
+are replaced with `[redacted]`:
+
+- the API keys of the providers in your configuration, wherever they appear
+- a value after `Bearer` or `Basic`, and one that begins like a well-known
+  key, such as `sk-`, `ghp_` or a JSON Web Token
+- `NAME=VALUE`, `"name": "value"` and a parameter with a name like a
+  credential, and `name: value` for names such as `password` or `x-api-key`
+- the user, password and credential parameters of a URL
+
+The command says how many values it replaced. `--as-recorded` keeps the
+input exactly as the run was given it.
+
+Two things it cannot do for you. A long value of mixed letters and digits
+could be an order number or a key, so it is kept and counted in a warning.
+And private data is not recognised at all: a name, an address or a card
+number in the customer's message is in the case. Read the case before you
+commit the dataset.
+
+A run that was sent images becomes a case without them, with a warning: a
+case holds text only.
+
 ## Let the model propose an action
 
 The job's `proposal_tools` field points to a
