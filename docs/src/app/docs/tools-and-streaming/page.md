@@ -204,6 +204,38 @@ let response = runtime
     .await?;
 ```
 
+### When a turn repeats itself
+
+A model that is stuck makes a call it has already made, gets the result it has already had, and makes the call again. Without a check it does that until `max_tool_rounds`. Acton AI watches for it and stops the turn sooner.
+
+A round counts as a repeat when its tool calls and their arguments match a round from the last six, and every result is the same as it was then. Any round with a new call or a new result sets the count back to zero, so these are never repeats:
+
+- checking on a build whose output moves,
+- running the tests again after an edit, since the edit was new,
+- reading a file again after it changed.
+
+On the second repeat in a row the model is told, at the end of the call's result, that nothing is changing and how many repeats are left. On the sixth, `collect()` returns an error whose kind is `ActonAIErrorKind::NoProgress`.
+
+```rust
+let result = runtime
+    .prompt("Fix the failing test")
+    .use_builtins()
+    .max_tool_rounds(100)
+    .max_repeated_rounds(6) // the default; 0 turns the check off
+    .collect()
+    .await;
+
+match result {
+    Err(error) if error.is_no_progress() => { /* the model was stuck */ }
+    Err(error) if error.is_tool_rounds_exceeded() => { /* it was still working */ }
+    other => { /* ... */ }
+}
+```
+
+Set it for every prompt with `ActonAIBuilder::max_repeated_rounds` or `max_repeated_rounds` under `[defaults]`. Raise it, or turn it off, for a tool that is meant to be called over and over with the same arguments and that answers the same way each time. `TurnLifecycle::RoundsRepeating` is broadcast each time the model is told, for a UI that wants to show it.
+
+A turn that ends with an empty reply is handled in a similar way. The model is asked to answer, up to twice, and a turn that still says nothing fails with `ActonAIErrorKind::EmptyAnswer` instead of returning an empty `response.text`.
+
 {% callout type="note" title="Tool calls in CollectedResponse" %}
 After `collect()` completes, `response.tool_calls` contains a `Vec<ExecutedToolCall>` with every tool call that was executed during the conversation, including the arguments passed and the results returned (or errors).
 {% /callout %}

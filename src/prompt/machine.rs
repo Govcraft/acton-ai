@@ -18,10 +18,15 @@
 //!
 //! `Saving` sits between any two of these when the turn is checkpointed: the
 //! next transition waits until the record of this one is stored.
+//!
+//! Two things end a turn that the model did not end itself. `max_rounds`
+//! bounds how long it may work. [`Progress`] stops it sooner when the rounds
+//! have stopped changing anything: see [`TurnMachine::close_round`].
 
+use super::progress::{repeat_note, Progress, Verdict};
 use super::{
-    tool_call_correction, RoundResult, ToolOutcome, MAX_CORRECTION_ROUNDS, MAX_STREAM_RETRIES,
-    STREAM_RETRY_BACKOFF, STRUCTURED_OUTPUT_NUDGE,
+    tool_call_correction, RoundResult, ToolOutcome, EMPTY_ANSWER_NUDGE, MAX_CORRECTION_ROUNDS,
+    MAX_EMPTY_ANSWERS, MAX_STREAM_RETRIES, STREAM_RETRY_BACKOFF, STRUCTURED_OUTPUT_NUDGE,
 };
 use crate::checkpoint::{
     resolve_pending_call, FinalAnswer, PendingCallAction, PendingCallState, PendingRound,
@@ -52,6 +57,9 @@ pub(super) struct TurnConfig {
     pub(super) providers: Vec<String>,
     /// How many rounds the turn may take.
     pub(super) max_rounds: usize,
+    /// How many rounds in a row may repeat earlier ones, calls and results
+    /// alike, before the turn is stopped. Zero never stops it.
+    pub(super) max_repeated_rounds: usize,
     /// The answer to extract, when the caller asked for one.
     pub(super) structured: Option<AnswerSpec>,
     /// Whether the model has tools besides the one that records an answer.
@@ -253,6 +261,13 @@ pub(super) enum Notice {
         call: ToolCall,
         feedback: String,
     },
+    /// The turn is repeating itself, and the model was told so.
+    Repeating {
+        /// Rounds in a row that repeated an earlier one.
+        repeats: usize,
+        /// How many more may repeat before the turn is stopped.
+        left: usize,
+    },
 }
 
 /// Work whose outcome the machine waits for.
@@ -414,6 +429,10 @@ pub(super) struct TurnMachine {
     nudged: bool,
     /// Answers rejected by validation so far.
     repairs: usize,
+    /// Whether the rounds are still changing anything.
+    progress: Progress,
+    /// Replies in a row that said nothing and asked for nothing.
+    empty_answers: u32,
 }
 
 impl TurnMachine {
@@ -421,6 +440,8 @@ impl TurnMachine {
         // With no tools to work through there is nothing to do but answer.
         let force_structured = config.structured.is_some() && !config.has_caller_tools;
         Self {
+            progress: Progress::new(config.max_repeated_rounds),
+            empty_answers: 0,
             config,
             phase: Phase::Ready(seed.interrupted),
             request: seed
@@ -754,6 +775,9 @@ impl TurnMachine {
             return self.save_then(AfterSave::NextCall(round));
         }
         if self.config.structured.is_none() {
+            if text.trim().is_empty() {
+                return self.empty_answer(stop_reason);
+            }
             return self.finish(text, stop_reason, None);
         }
 
@@ -770,6 +794,33 @@ impl TurnMachine {
             self.messages.push(Message::assistant(text));
         }
         self.messages.push(Message::user(STRUCTURED_OUTPUT_NUDGE));
+        self.begin_round()
+    }
+
+    /// The model ended its turn without saying anything.
+    ///
+    /// That is not an answer: whoever asked gets nothing, and a script that
+    /// reads the exit status would take the run for one that worked. The
+    /// model is told and given another round, more than once because a small
+    /// model can come back empty twice. After that the turn fails as a turn
+    /// with no answer.
+    fn empty_answer(&mut self, stop_reason: StopReason) -> Step {
+        self.empty_answers += 1;
+        let asked = self.empty_answers - 1;
+        // Out of rounds as well: the empty reply is the failure to report,
+        // not the limit the nudge would have run into.
+        let out_of_rounds =
+            acton_ai_core::next_round(self.rounds, self.config.max_rounds).is_none();
+        if asked >= MAX_EMPTY_ANSWERS || out_of_rounds {
+            return Step::fail(ActonAIError::empty_answer(stop_reason, asked));
+        }
+        tracing::warn!(
+            ?stop_reason,
+            attempt = self.empty_answers,
+            max_attempts = MAX_EMPTY_ANSWERS + 1,
+            "the model ended its turn with an empty reply; asking it to answer"
+        );
+        self.messages.push(Message::user(EMPTY_ANSWER_NUDGE));
         self.begin_round()
     }
 
@@ -880,8 +931,29 @@ impl TurnMachine {
     }
 
     /// Adds a finished round to the history, ready for the next request.
+    ///
+    /// This is also where the turn is checked for going nowhere. A round
+    /// that only repeats earlier ones, with the same calls and the same
+    /// results, changed nothing. After a few in a row the model is told, in
+    /// the result of the call it just repeated, and after
+    /// `max_repeated_rounds` the turn is stopped instead of spending the rest
+    /// of its rounds on the same call.
     fn close_round(&mut self, round: ToolRound) -> Step {
         self.executed.extend(round.executed.into_values());
+        // Tool work was done since any empty reply, so the next one is the
+        // first of its own run.
+        self.empty_answers = 0;
+
+        let verdict = self
+            .progress
+            .observe(round.ledger.calls.iter().map(|entry| {
+                let result = match &entry.state {
+                    PendingCallState::Completed { result } => result.as_str(),
+                    _ => "",
+                };
+                (&entry.call, result)
+            }));
+
         let mut calls = Vec::new();
         let mut answers = Vec::new();
         for PendingToolCall { call, state } in round.ledger.calls {
@@ -890,12 +962,42 @@ impl TurnMachine {
             }
             calls.push(call);
         }
+
+        let mut notices = Vec::new();
+        match verdict {
+            Verdict::Moving => {}
+            Verdict::Stuck { repeats } => {
+                tracing::warn!(
+                    repeats,
+                    tools = ?calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+                    "the turn kept repeating the same calls with the same results; stopping it"
+                );
+                return Step::fail(ActonAIError::no_progress(repeats));
+            }
+            Verdict::Repeating { repeats, left } => {
+                tracing::warn!(
+                    repeats,
+                    left,
+                    tools = ?calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+                    "the turn is repeating the same calls with the same results; telling the model"
+                );
+                // In the result itself: it is read with the call it answers,
+                // and it adds no message of a role some chat templates would
+                // refuse after a tool result.
+                match answers.last_mut() {
+                    Some(answer) => answer.content.push_text(repeat_note(repeats, left)),
+                    None => answers.push(Message::user(repeat_note(repeats, left).trim_start())),
+                }
+                notices.push(Notice::Repeating { repeats, left });
+            }
+        }
+
         self.messages.push(Message::assistant_with_tools(
             round.ledger.assistant_text,
             calls,
         ));
         self.messages.extend(answers);
-        self.save_then(AfterSave::BeginRound)
+        self.save_then(AfterSave::BeginRound).after(notices)
     }
 
     fn finish(
@@ -987,6 +1089,7 @@ mod tests {
         TurnConfig {
             providers: vec!["primary".to_string()],
             max_rounds: 5,
+            max_repeated_rounds: 0,
             structured: None,
             has_caller_tools: true,
             idempotent_tools: HashSet::new(),
@@ -1166,6 +1269,185 @@ mod tests {
             error.contains("exceeded maximum tool rounds (1)"),
             "{error}"
         );
+    }
+
+    /// One round in which the model makes `call` and gets `result`. Returns
+    /// the step that follows the round.
+    #[track_caller]
+    fn tool_round(machine: &mut TurnMachine, call: &ToolCall, result: &str) -> Step {
+        admit(machine);
+        let step = machine.step(round("", StopReason::ToolUse, vec![call.clone()]));
+        assert!(matches!(command(step), Command::RunTool { .. }));
+        machine.step(ran(0, call, json!(result)))
+    }
+
+    /// A turn that stops after `max_repeated_rounds` repeats in a row.
+    fn watched(max_repeated_rounds: usize) -> TurnMachine {
+        start(TurnConfig {
+            max_rounds: 50,
+            max_repeated_rounds,
+            ..config()
+        })
+    }
+
+    #[test]
+    fn a_turn_that_repeats_itself_is_told_and_then_stopped() {
+        let edit = call("1", "edit_file");
+        let mut machine = watched(4);
+
+        // The first time, and one repeat: nothing is said.
+        for _ in 0..2 {
+            let step = tool_round(&mut machine, &edit, "refused");
+            assert!(step.notices.is_empty(), "{:?}", step.notices);
+        }
+
+        // The second and third repeats: the model reads about it in the
+        // result of the call, and whoever is listening is told.
+        for (repeats, left) in [(2, 2), (3, 1)] {
+            let step = tool_round(&mut machine, &edit, "refused");
+            assert!(matches!(
+                step.notices.as_slice(),
+                [Notice::Repeating { repeats: r, left: l }] if (*r, *l) == (repeats, left)
+            ));
+            assert!(matches!(command(step), Command::Admit { .. }));
+        }
+        let messages = admit(&mut machine);
+        let last = messages.last().expect("a history").text().into_owned();
+        assert!(last.starts_with("\"refused\""), "{last}");
+        assert!(last.contains("Do not make the same call again"), "{last}");
+        assert!(last.contains("after 1 more repeated round."), "{last}");
+        let noted = messages
+            .iter()
+            .filter(|message| message.text().contains("Note from the harness"))
+            .count();
+        assert_eq!(noted, 2, "one note per repeat, each in its own result");
+
+        // The fourth repeat ends the turn, with rounds to spare.
+        let step = machine.step(round("", StopReason::ToolUse, vec![edit.clone()]));
+        assert!(matches!(command(step), Command::RunTool { .. }));
+        let step = machine.step(ran(0, &edit, json!("refused")));
+        let Next::Finish(Err(error)) = step.next else {
+            panic!("the turn should have been stopped");
+        };
+        assert!(error.is_no_progress(), "{error}");
+        assert!(error.to_string().contains("4 rounds in a row"), "{error}");
+        assert_eq!(machine.dispatches(), 5);
+    }
+
+    #[test]
+    fn a_round_with_something_new_in_it_is_never_a_repeat() {
+        let (poll, edit, test) = (call("1", "bash"), call("2", "edit_file"), call("3", "bash"));
+        let mut machine = watched(2);
+
+        // The same call, and the output moves each time.
+        for line in ["1/4", "2/4", "3/4", "4/4"] {
+            let step = tool_round(&mut machine, &poll, line);
+            assert!(step.notices.is_empty(), "{:?}", step.notices);
+            assert!(matches!(command(step), Command::Admit { .. }));
+        }
+
+        // The same failing test after every edit, and each edit is new.
+        for attempt in 0..4 {
+            let mut edit = edit.clone();
+            edit.arguments = json!({ "new": attempt });
+            let step = tool_round(&mut machine, &edit, "edited");
+            assert!(matches!(command(step), Command::Admit { .. }));
+            let mut test = test.clone();
+            test.arguments = json!({ "command": "cargo test" });
+            let step = tool_round(&mut machine, &test, "1 failed");
+            assert!(step.notices.is_empty(), "{:?}", step.notices);
+            assert!(matches!(command(step), Command::Admit { .. }));
+        }
+
+        admit(&mut machine);
+        assert_eq!(
+            completed(machine.step(answer("done"))).response.text,
+            "done"
+        );
+    }
+
+    #[test]
+    fn a_turn_with_the_check_off_repeats_until_its_rounds_run_out() {
+        let edit = call("1", "edit_file");
+        let mut machine = start(TurnConfig {
+            max_rounds: 8,
+            max_repeated_rounds: 0,
+            ..config()
+        });
+        for _ in 0..7 {
+            let step = tool_round(&mut machine, &edit, "refused");
+            assert!(step.notices.is_empty());
+            assert!(matches!(command(step), Command::Admit { .. }));
+        }
+        let error = failure(tool_round(&mut machine, &edit, "refused"));
+        assert!(
+            error.contains("exceeded maximum tool rounds (8)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_is_not_an_answer() {
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        // Asked twice, in the model's own history.
+        for asked in 1..=MAX_EMPTY_ANSWERS as usize {
+            let step = machine.step(answer("  \n"));
+            assert!(matches!(command(step), Command::Admit { .. }));
+            let messages = admit(&mut machine);
+            assert_eq!(messages.len(), 1 + asked);
+            assert_eq!(messages.last().unwrap().content, EMPTY_ANSWER_NUDGE);
+        }
+
+        let Next::Finish(Err(error)) = machine.step(answer("")).next else {
+            panic!("an empty reply must not complete the turn");
+        };
+        assert!(error.is_empty_answer(), "{error}");
+        assert!(error.to_string().contains("each of the 2 times"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_after_an_empty_reply_completes_the_turn() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        machine.step(answer(""));
+        admit(&mut machine);
+        let completion = completed(machine.step(answer("the file is written")));
+        assert_eq!(completion.response.text, "the file is written");
+        assert_eq!(machine.dispatches(), 2);
+    }
+
+    #[test]
+    fn an_empty_reply_in_the_last_round_fails_as_an_empty_answer() {
+        let mut machine = start(TurnConfig {
+            max_rounds: 1,
+            ..config()
+        });
+        admit(&mut machine);
+        let Next::Finish(Err(error)) = machine.step(answer("")).next else {
+            panic!("an empty reply must not complete the turn");
+        };
+        assert!(error.is_empty_answer(), "not the round limit: {error}");
+    }
+
+    #[test]
+    fn tool_work_between_empty_replies_starts_their_count_again() {
+        let read = call("1", "read");
+        let mut machine = start(TurnConfig {
+            max_rounds: 50,
+            ..config()
+        });
+        admit(&mut machine);
+        for _ in 0..MAX_EMPTY_ANSWERS + 1 {
+            assert!(matches!(
+                command(machine.step(answer(""))),
+                Command::Admit { .. }
+            ));
+            let step = tool_round(&mut machine, &read, "text");
+            assert!(matches!(command(step), Command::Admit { .. }));
+            admit(&mut machine);
+        }
     }
 
     #[test]

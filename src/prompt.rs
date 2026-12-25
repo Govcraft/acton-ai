@@ -70,6 +70,7 @@ mod driver;
 mod machine;
 mod origin;
 pub mod portable;
+mod progress;
 mod tool_call;
 mod turn;
 pub(crate) use background::BackgroundTurn;
@@ -89,6 +90,28 @@ pub(crate) use turn::{quiesce, start_turns};
 /// supplies `max_tool_rounds`. Per-prompt calls to
 /// [`PromptBuilder::max_tool_rounds`] still win over this value.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
+
+/// Framework fallback for how many rounds in a row a turn may repeat itself
+/// before it is stopped.
+///
+/// A round repeats when it makes calls the turn made a few rounds ago and
+/// every result comes back the same. The model is told from the second
+/// repeat in a row, in the result of the call. With this value a call made
+/// seven times running, with the same result every time, ends the turn with
+/// [`ActonAIErrorKind::NoProgress`](crate::error::ActonAIErrorKind::NoProgress).
+///
+/// Used when neither a `[defaults]` TOML block nor a builder override
+/// supplies `max_repeated_rounds`. Per-prompt calls to
+/// [`PromptBuilder::max_repeated_rounds`] still win over this value.
+pub const DEFAULT_MAX_REPEATED_ROUNDS: usize = 6;
+
+/// How many times a turn that ended in an empty reply is asked to answer
+/// before it fails with
+/// [`ActonAIErrorKind::EmptyAnswer`](crate::error::ActonAIErrorKind::EmptyAnswer).
+const MAX_EMPTY_ANSWERS: u32 = 2;
+
+/// What the model is told when it ends its turn with an empty reply.
+const EMPTY_ANSWER_NUDGE: &str = "Your last reply was empty. If the task is finished, reply     with a short summary of what you did and what the result is. If it is not finished,     carry on with it.";
 
 /// Nudge appended when an extraction round ends in prose instead of a
 /// recorded answer. Sent once per extraction, immediately before the round
@@ -488,6 +511,8 @@ pub struct PromptBuilder {
     max_tool_rounds: usize,
     /// How long one tool call may run. Zero and `None` both mean no limit.
     tool_timeout: Option<Duration>,
+    /// How many rounds in a row may repeat earlier ones. Zero is no limit.
+    max_repeated_rounds: usize,
     /// Name of the provider to use (None = default provider)
     provider_name: Option<String>,
     /// Optional sampling parameters for this prompt
@@ -534,6 +559,7 @@ impl PromptBuilder {
         let user_content = user_content.into();
         let max_tool_rounds = runtime.default_max_tool_rounds();
         let tool_timeout = runtime.default_tool_timeout();
+        let max_repeated_rounds = runtime.default_max_repeated_rounds();
         Self {
             runtime,
             user_content,
@@ -543,6 +569,7 @@ impl PromptBuilder {
             tools: Vec::new(),
             max_tool_rounds,
             tool_timeout,
+            max_repeated_rounds,
             provider_name: None,
             sampling: None,
             structured: None,
@@ -1011,6 +1038,46 @@ impl PromptBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.max_tool_rounds = max;
+        self
+    }
+
+    /// Sets how many rounds in a row may repeat themselves before the turn
+    /// is stopped.
+    ///
+    /// A model that is stuck makes a call it has already made, gets the
+    /// result it has already had, and makes the call again until its rounds
+    /// run out. A round counts as a repeat when its calls and their
+    /// arguments match a round from the last few, and every result is the
+    /// same as it was then. Any round with a new call or a new result sets
+    /// the count back to zero, so reading a file again after it changed,
+    /// running the tests again after an edit, and checking on a build whose
+    /// output moves are never repeats.
+    ///
+    /// From the second repeat in a row the model is told, in the result of
+    /// the call, that nothing is changing and how many repeats are left. At
+    /// `max` repeats the turn fails with
+    /// [`ActonAIErrorKind::NoProgress`](crate::error::ActonAIErrorKind::NoProgress).
+    ///
+    /// Zero turns the check off, which leaves
+    /// [`max_tool_rounds`](Self::max_tool_rounds) as the only bound. Turn it
+    /// off, or raise it, for a tool that is meant to be called over and over
+    /// with the same arguments and answers the same way each time, such as
+    /// one that presses a key. The default is
+    /// [`DEFAULT_MAX_REPEATED_ROUNDS`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// runtime
+    ///     .prompt("Wait for the deploy and report its status")
+    ///     .use_builtins()
+    ///     .max_repeated_rounds(20)
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn max_repeated_rounds(mut self, max: usize) -> Self {
+        self.max_repeated_rounds = max;
         self
     }
 
@@ -1568,6 +1635,7 @@ impl PromptBuilder {
             tools,
             max_tool_rounds,
             tool_timeout,
+            max_repeated_rounds,
             provider_name,
             sampling,
             structured,
@@ -1799,6 +1867,7 @@ impl PromptBuilder {
             TurnConfig {
                 providers: candidates.iter().map(|(name, _)| name.clone()).collect(),
                 max_rounds: max_tool_rounds,
+                max_repeated_rounds,
                 structured,
                 has_caller_tools,
                 idempotent_tools: names_where(&tools, |tool| tool.idempotent),
@@ -2273,6 +2342,10 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
     match &error.kind {
         Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
+        // A team watching a fleet wants these apart from the round limit:
+        // one says the work was long, these say the model was lost.
+        Kind::NoProgress { .. } => "no_progress",
+        Kind::EmptyAnswer { .. } => "empty_answer",
         Kind::Configuration { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",

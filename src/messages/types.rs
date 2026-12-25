@@ -654,6 +654,25 @@ pub enum TurnLifecycle {
         /// Messages the summary replaced.
         messages_elided: u64,
     },
+    /// A turn is repeating itself, and its model has just been told so.
+    ///
+    /// Published each time a round only repeats earlier ones, with the same
+    /// tool calls and the same results, once that has happened a few times
+    /// in a row. The model reads the same news in the result of the call it
+    /// repeated. A turn that carries on to `left == 0` is not announced
+    /// here: it ends, and its [`Self::TurnFinished`] follows with
+    /// [`ActonAIErrorKind::NoProgress`](crate::error::ActonAIErrorKind::NoProgress)
+    /// returned to the caller. See
+    /// [`PromptBuilder::max_repeated_rounds`](crate::prompt::PromptBuilder::max_repeated_rounds).
+    #[non_exhaustive]
+    RoundsRepeating {
+        /// The turn that is repeating itself.
+        turn_id: TurnId,
+        /// How many rounds in a row repeated an earlier one.
+        repeated_rounds: u64,
+        /// How many more may repeat before the turn is stopped.
+        left: u64,
+    },
 }
 
 /// A plan the model published, broadcast the moment it is recorded.

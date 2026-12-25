@@ -120,6 +120,17 @@ impl TurnDriver {
                     })
                     .await;
             }
+            Notice::Repeating { repeats, left } => {
+                self.runtime
+                    .runtime()
+                    .broker()
+                    .broadcast(TurnLifecycle::RoundsRepeating {
+                        turn_id: self.turn_id.clone(),
+                        repeated_rounds: repeats as u64,
+                        left: left as u64,
+                    })
+                    .await;
+            }
             // The earlier attempt died before it could record this call, so
             // this is the only place the audit trail can account for it.
             Notice::LeftUncertain {
