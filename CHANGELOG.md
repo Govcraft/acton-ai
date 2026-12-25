@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- The audit trail starts on exFAT and FAT32, which have no hard links
+  ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
+  identity is still never written partially and never replaces another. On a
+  filesystem that can neither hard-link nor rename without replacing, such as
+  FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
+  caller holding the trail lock for the second promise. The runtime does.
+
 ## 0.42.0 - 2026-12-21
 
 ### Added
