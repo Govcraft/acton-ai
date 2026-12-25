@@ -97,10 +97,82 @@ struct Turns {
     started: u64,
     /// Separately numbered children for device-authorized calls.
     delegated: u64,
+    /// How many stopped children are being forgotten right now. Each one is
+    /// a message on its way back to this mailbox.
+    releasing: usize,
+    /// Set when the runtime is about to stop. From then on a stopped child
+    /// is not forgotten: its record goes with the supervisor.
+    closing: bool,
+    /// Who is waiting to hear that nothing more is on its way here.
+    asked: Option<OutboundEnvelope>,
+}
+
+impl Turns {
+    /// A child stopped. Returns whether its record should be forgotten.
+    fn child_stopped(&mut self) -> bool {
+        if self.closing {
+            return false;
+        }
+        self.releasing += 1;
+        true
+    }
+
+    /// A stopped child has been forgotten, or could not be.
+    fn released(&mut self) {
+        self.releasing = self.releasing.saturating_sub(1);
+    }
+
+    /// The runtime is about to stop.
+    fn close(&mut self) {
+        self.closing = true;
+    }
+
+    /// Whether the supervisor can be stopped without a message of its own
+    /// arriving after its mailbox has closed.
+    fn quiet(&self) -> bool {
+        self.closing && self.releasing == 0
+    }
+
+    /// Whoever is waiting to hear that the supervisor is quiet, once it is.
+    /// They are told once.
+    fn take_asker_when_quiet(&mut self) -> Option<OutboundEnvelope> {
+        self.quiet().then(|| self.asked.take()).flatten()
+    }
 }
 
 #[acton_message]
 struct StartTurn(Parcel<Assignment>);
+
+/// Asks the supervisor to get ready to stop.
+///
+/// Forgetting a stopped turn is a message the supervisor sends itself, from
+/// a task. A turn that has just answered is still stopping when its caller
+/// shuts the runtime down, so without this the message could arrive at a
+/// mailbox that had closed in the meantime, which the framework reports as
+/// a failed delivery at the end of a run that went well.
+#[acton_message]
+struct Quiesce;
+
+/// Nothing more is on its way to the supervisor.
+#[acton_message]
+pub(crate) struct Quiet;
+
+impl Request for Quiesce {
+    type Response = Quiet;
+}
+
+/// A stopped child has been forgotten, or could not be.
+#[acton_message]
+struct Released;
+
+/// Gets the turn supervisor ready for the runtime to stop.
+///
+/// Returns once the supervisor has no message of its own in flight. It does
+/// not wait for running turns: stopping the runtime is what ends those. A
+/// supervisor that has already stopped has nothing in flight either.
+pub(crate) async fn quiesce(turns: &ActorHandle) {
+    let _ = turns.ask(Quiesce).await;
+}
 
 /// Starts the supervisor every turn in the runtime runs under.
 pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
@@ -145,10 +217,49 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     });
 
     turns.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
-        release(actor.handle(), &ctx.message().child_id);
+        if actor.model.child_stopped() {
+            release_and_report(actor.handle(), &ctx.message().child_id);
+        }
+    });
+
+    turns.mutate_on::<Released>(|actor, _ctx| {
+        actor.model.released();
+        answer_when_quiet(actor)
+    });
+
+    turns.mutate_on::<Quiesce>(|actor, ctx| {
+        actor.model.close();
+        actor.model.asked = Some(ctx.reply_envelope());
+        answer_when_quiet(actor)
     });
 
     turns.start().await.into()
+}
+
+/// Tells whoever asked that the supervisor is quiet, once it is.
+fn answer_when_quiet(
+    actor: &mut ManagedActor<Started, Turns, Supervising>,
+) -> BoxFuture<'static, ()> {
+    let asked = actor.model.take_asker_when_quiet();
+    Reply::pending(async move {
+        if let Some(asked) = asked {
+            asked.send(Quiet).await;
+        }
+    })
+}
+
+/// Forgets a stopped turn and tells the supervisor when that is done, so it
+/// knows what is still on its way to its own mailbox.
+fn release_and_report(supervisor: &ActorHandle, child: &Ern) {
+    let (handle, child) = (supervisor.clone(), child.clone());
+    // Releasing waits on the supervisor's mailbox, so it cannot happen in the
+    // handler that asked for it.
+    supervisor.tracker().spawn(async move {
+        if let Err(error) = handle.release(&child).await {
+            tracing::debug!(%child, %error, "a stopped actor was not released");
+        }
+        handle.send(Released).await;
+    });
 }
 
 /// Forgets a child that has stopped, whose record the supervisor would
@@ -1001,5 +1112,85 @@ impl Identity {
             Ending::Interrupted => {}
             Ending::Panicked(payload) => self.line.panicked(payload),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor_host::ActorHost;
+
+    #[test]
+    fn a_supervisor_is_not_quiet_until_it_is_asked_to_be() {
+        let mut turns = Turns::default();
+        assert!(!turns.quiet(), "a running supervisor keeps tidying up");
+
+        turns.close();
+
+        assert!(turns.quiet());
+    }
+
+    #[test]
+    fn a_supervisor_with_a_release_in_flight_is_quiet_when_it_lands() {
+        let mut turns = Turns::default();
+        assert!(turns.child_stopped(), "a stopped turn is forgotten");
+
+        turns.close();
+        assert!(!turns.quiet(), "the release is still on its way here");
+
+        turns.released();
+        assert!(turns.quiet());
+    }
+
+    #[test]
+    fn a_child_that_stops_during_shutdown_is_left_alone() {
+        let mut turns = Turns::default();
+        turns.close();
+
+        assert!(
+            !turns.child_stopped(),
+            "nothing new is sent to a mailbox that is about to close"
+        );
+        assert!(turns.quiet());
+    }
+
+    /// A child that stopped a moment ago, as the framework reports it.
+    fn stopped_child() -> ChildTerminated {
+        ChildTerminated::new(
+            Ern::with_root("turn-gone").expect("a name"),
+            TerminationReason::Normal,
+            RestartPolicy::Temporary,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_idle_supervisor_goes_quiet_at_once() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
+        let turns = start_turns(&mut runtime).await;
+
+        assert!(turns.ask(Quiesce).await.is_ok(), "the supervisor answers");
+        runtime.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_goes_quiet_only_after_a_release_in_flight_lands() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
+        let turns = start_turns(&mut runtime).await;
+
+        // The child's stop is handled first, so its release is in flight
+        // when the supervisor is asked to go quiet. The answer waits for it.
+        turns.send(stopped_child()).await;
+        assert!(turns.ask(Quiesce).await.is_ok(), "the supervisor answers");
+
+        runtime.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn asking_a_stopped_supervisor_does_not_wait() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
+        let turns = start_turns(&mut runtime).await;
+        runtime.shutdown_all().await.expect("shutdown");
+
+        quiesce(&turns).await;
     }
 }
