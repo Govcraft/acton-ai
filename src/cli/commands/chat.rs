@@ -308,6 +308,7 @@ pub async fn execute<'a>(
                         .ai
                         .context_window()
                         .and_then(|window| u64::try_from(window.config().max_tokens).ok()),
+                    workspace: Some(trust.workspace.clone()),
                 },
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;

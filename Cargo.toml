@@ -132,6 +132,7 @@ indicatif = "0.18.4"
 strsim = "0.11.1"
 termimad = "0.34.1"
 unicode-width = "0.2"
+similar = "3"
 rmcp = { version = "3.1.2", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.2"
 serde_path_to_error = "0.1.20"

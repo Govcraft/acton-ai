@@ -520,6 +520,15 @@ pub struct LLMStreamToolResult {
     /// one line and truncated to ~200 chars. Full payload is still
     /// available via `CollectedResponse::tool_calls`.
     pub summary: String,
+    /// What the tool returned, or for a call that failed, its error in
+    /// full as a string. `None` when the call never ran.
+    ///
+    /// For a consumer that shows more than the one-line summary can hold,
+    /// such as the diff an edit made. It is not redacted and not bounded
+    /// beyond what the tool itself bounds, so it is for the person's own
+    /// screen and not for a log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
 }
 
 /// The lifecycle bracket of one turn and of the tools it runs.

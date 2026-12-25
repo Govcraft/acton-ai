@@ -402,9 +402,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     writing, running a named tool, waiting for your answer), for how long,
     and when nothing has arrived from the model for a while. Esc or Ctrl+C
     stops the turn. Ctrl+C on an empty box, twice, leaves.
-  - Each tool call is one line, shown while it runs and printed with its
-    outcome when it ends. A finished turn ends with its tool calls, time and
-    tokens.
+  - Each tool call is one line, shown while it runs and printed when it
+    ends with a few words on how it went: the lines read, the files or
+    matches found, the bytes written, the lines added and removed. An edit
+    shows its diff under the line, with line numbers. A shell command shows
+    the start and the end of its output. A path inside the workspace is
+    shown without the workspace. A finished turn ends with its tool calls,
+    time and tokens.
+  - When a turn is stopped, a tool that had started says `stopped` and one
+    that was still waiting for an answer says `not run`.
+  - A plan the model sends again without changes is not printed again.
+  - The model no longer ends the chat. When it calls `exit_conversation`
+    its goodbye is shown and the chat stays open; Ctrl+D, `/exit` or Ctrl+C
+    twice leaves. A single message (`-m` or piped) is unchanged.
   - An approval question is answered with one key from the same screen. The
     key counts only when the keyboard was quiet before it and stays quiet
     after it, so a message being typed as the question appears does not
@@ -419,6 +429,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A terminal that cannot move its cursor (`TERM=dumb`), and
     `ACTON_AI_CHAT_UI=classic`, keep the line prompt. Piped input, `-m` and
     `--json` are unchanged.
+- **Breaking:** `LLMStreamToolResult` has a new public field, `output`: what
+  the tool returned, as the model receives it, or `None` when the call failed
+  or never ran. Code that builds the struct by naming its fields has to add
+  it. It is not redacted, so it is for the person's own screen and not for a
+  log.
+- `edit_file` returns a unified diff in `diff`: only the lines that changed,
+  three lines around each place, and `@@` headers that say where. It used to
+  compare the files line by line, so one added line marked every line after
+  it as changed.
 - **Breaking:** An empty final answer no longer counts as a finished turn.
   When the model ends its turn with no text and no tool call, it is asked to
   answer, up to twice. If it still says nothing, the turn fails with the new
