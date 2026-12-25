@@ -416,6 +416,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn glob_lists_a_workspace_whose_own_path_looks_denied() {
+        let dir = TempDir::new().unwrap();
+        for name in ["site.github.io", ".environments", "notes..old"] {
+            let workspace = dir.path().join(name).join("project");
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src").join("inside.txt"), "content").unwrap();
+            fs::write(workspace.join(".env"), "KEY=value").unwrap();
+            let tool = GlobTool::new().with_root(workspace);
+
+            let all = tool
+                .execute(json!({ "pattern": "**/*.txt" }))
+                .await
+                .unwrap();
+            let under = tool
+                .execute(json!({ "pattern": "*.txt", "path": "src" }))
+                .await
+                .unwrap();
+            let env = tool.execute(json!({ "pattern": ".env*" })).await.unwrap();
+
+            assert_eq!(all["count"], 1, "{name}: {all}");
+            assert_eq!(under["count"], 1, "{name}: {under}");
+            assert_eq!(env["count"], 0, "{name}: {env}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_does_not_list_a_link_to_a_denied_file() {
+        let (_dir, workspace, _outside) = workspace_with_a_neighbour();
+        fs::write(workspace.join(".env"), "KEY=value").unwrap();
+        std::os::unix::fs::symlink(workspace.join(".env"), workspace.join("notes.txt")).unwrap();
+        let tool = GlobTool::new().with_root(workspace);
+
+        let listed = tool.execute(json!({ "pattern": "*.txt" })).await.unwrap();
+
+        let matches = listed["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{matches:?}");
+        assert!(matches[0].as_str().unwrap().ends_with("inside.txt"));
+    }
+
+    #[tokio::test]
     async fn glob_does_not_list_what_the_validator_denies() {
         let (_dir, workspace, _outside) = workspace_with_a_neighbour();
         fs::create_dir_all(workspace.join(".git")).unwrap();
