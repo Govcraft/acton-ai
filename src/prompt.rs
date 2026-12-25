@@ -2186,7 +2186,7 @@ impl CompactionGate {
         provider_name: String,
         accountant: Option<ActorHandle>,
     ) -> Option<Self> {
-        let config = *runtime.compaction()?;
+        let config = *runtime.compaction_for(&provider_name)?;
         // No window means no budget to measure against, so a policy alone is
         // inert rather than an error: `without_context_window` is an explicit
         // choice to ship the whole history.

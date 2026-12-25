@@ -223,12 +223,8 @@ pub(crate) struct ActonAIInner {
             crate::memory::ContextWindowSource,
         ),
     >,
-    /// The auto-compaction policy in force, when one was configured.
-    ///
-    /// `None` — the default — is what lets the prompt loop skip the whole
-    /// step rather than plan a compaction and discard it on every round, the
-    /// same shape `budget` and `tool_policy` use.
-    pub(crate) compaction: Option<crate::memory::CompactionConfig>,
+    /// The auto-compaction policy in force.
+    pub(crate) compaction: CompactionPolicy,
     /// Handle to the cost accountant, when usage tracking is enabled.
     ///
     /// `None` means tracking was switched off, which
@@ -1155,13 +1151,37 @@ impl ActonAI {
             .map(|(_, source)| *source)
     }
 
-    /// Returns the auto-compaction policy applied inside the prompt loop.
+    /// Returns the auto-compaction policy applied inside the prompt loop
+    /// for the default provider.
     ///
-    /// `None` means compaction is off, which is the default. See
-    /// [`ActonAIBuilder::compaction`].
+    /// `None` means its turns are not compacted. See
+    /// [`compaction_for`](Self::compaction_for).
     #[must_use]
     pub fn compaction(&self) -> Option<&crate::memory::CompactionConfig> {
-        self.inner.compaction.as_ref()
+        self.compaction_for(self.default_provider_name())
+    }
+
+    /// Returns the auto-compaction policy applied to turns that use
+    /// `provider`.
+    ///
+    /// A policy that was asked for, with [`ActonAIBuilder::compaction`] or
+    /// `auto_compact = true`, applies to every provider. With nothing said,
+    /// compaction is on for a provider whose window size is known and off
+    /// for one left on the small default for an unknown model: measured
+    /// against a window that small it would summarize on nearly every round,
+    /// and each summary is a paid request.
+    #[must_use]
+    pub fn compaction_for(&self, provider: &str) -> Option<&crate::memory::CompactionConfig> {
+        match &self.inner.compaction {
+            CompactionPolicy::Off => None,
+            CompactionPolicy::On(config) => Some(config),
+            CompactionPolicy::WhereWindowKnown(config) => {
+                let known = self
+                    .context_window_source(provider)
+                    .is_some_and(|source| source != ContextWindowSource::Default);
+                known.then_some(config)
+            }
+        }
     }
 
     /// Returns a handle that executes tools under this runtime's sandbox.
@@ -2828,7 +2848,10 @@ impl ActonAIBuilder {
     /// provider for summarization and splices the summary in where the elided
     /// messages were, instead of failing at the provider.
     ///
-    /// Off by default. Requires a context window — with
+    /// With no call here and no `auto_compact` in TOML, compaction is on for
+    /// each provider whose window size is known and off for the rest; see
+    /// [`ActonAI::compaction_for`]. This call turns it on for every provider
+    /// with the policy given. Requires a context window — with
     /// [`without_context_window`](Self::without_context_window) there is no
     /// budget to compact against, and the policy is inert.
     ///
@@ -2848,8 +2871,9 @@ impl ActonAIBuilder {
         self
     }
 
-    /// Refuses auto-compaction, including an `auto_compact = true` under
-    /// `[context]` in TOML that would otherwise switch it on.
+    /// Refuses auto-compaction: the default for providers whose window size
+    /// is known, and an `auto_compact = true` under `[context]` in TOML.
+    /// `auto_compact = false` does the same from the config file.
     #[must_use]
     pub fn without_compaction(mut self) -> Self {
         self.compaction_disabled = true;
@@ -5171,10 +5195,11 @@ fn resolve_context_window(
 /// Resolves the runtime compaction policy at [`ActonAIBuilder::launch`] time.
 ///
 /// Precedence (highest to lowest):
-/// 1. [`ActonAIBuilder::compaction`] (explicit API call).
-/// 2. [`ActonAIBuilder::without_compaction`] (explicit opt-out) → `None`.
-/// 3. `auto_compact = true` under `[context]` in TOML.
-/// 4. `None` — compaction is off unless asked for.
+/// 1. [`ActonAIBuilder::compaction`] (explicit API call) → on.
+/// 2. [`ActonAIBuilder::without_compaction`] (explicit opt-out) → off.
+/// 3. `auto_compact` under `[context]` in TOML → on or off as written.
+/// 4. Nothing said → on where the window's size is known, with whatever
+///    threshold and turn count the TOML sets.
 ///
 /// # Errors
 ///
@@ -5186,30 +5211,45 @@ fn resolve_compaction(
     override_config: Option<crate::memory::CompactionConfig>,
     disabled: bool,
     context_config: Option<&crate::config::ContextFileConfig>,
-) -> Result<Option<crate::memory::CompactionConfig>, ActonAIError> {
+) -> Result<CompactionPolicy, ActonAIError> {
     if let Some(config) = override_config {
-        return Ok(Some(config));
+        return Ok(CompactionPolicy::On(config));
     }
-    if disabled {
-        return Ok(None);
+    let asked = context_config.and_then(|section| section.auto_compact);
+    if disabled || asked == Some(false) {
+        return Ok(CompactionPolicy::Off);
     }
 
-    let Some(section) = context_config else {
-        return Ok(None);
+    let config = context_config
+        .map(crate::config::ContextFileConfig::compaction_settings)
+        .transpose()
+        .map_err(|error| ActonAIError::configuration("context", error.to_string()))?
+        .unwrap_or_default();
+    let policy = if asked == Some(true) {
+        CompactionPolicy::On(config)
+    } else {
+        CompactionPolicy::WhereWindowKnown(config)
     };
+    tracing::info!(
+        threshold = %config.threshold,
+        keep_recent_turns = %config.keep_recent_turns,
+        everywhere = asked == Some(true),
+        "auto-compaction enabled",
+    );
+    Ok(policy)
+}
 
-    let resolved = section
-        .resolve_compaction()
-        .map_err(|error| ActonAIError::configuration("context", error.to_string()))?;
-
-    if let Some(config) = resolved {
-        tracing::info!(
-            threshold = %config.threshold,
-            keep_recent_turns = %config.keep_recent_turns,
-            "auto-compaction enabled",
-        );
-    }
-    Ok(resolved)
+/// Whether the prompt loop summarizes a history that nears its window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CompactionPolicy {
+    /// Refused, in code or with `auto_compact = false`.
+    Off,
+    /// Asked for: applies wherever there is a window.
+    On(crate::memory::CompactionConfig),
+    /// Nothing was said: applies where the window's size is known. Against
+    /// the small default for an unknown model it would summarize on nearly
+    /// every round, and each summary is a paid request.
+    WhereWindowKnown(crate::memory::CompactionConfig),
 }
 
 #[cfg(test)]
@@ -6523,17 +6563,25 @@ mod tests {
     }
 
     #[test]
-    fn compaction_is_off_when_nothing_asks_for_it() {
-        assert_eq!(resolve_compaction(None, false, None).unwrap(), None);
+    fn with_nothing_said_compaction_is_on_where_the_window_is_known() {
+        let default = crate::memory::CompactionConfig::default();
+        assert_eq!(
+            resolve_compaction(None, false, None).unwrap(),
+            CompactionPolicy::WhereWindowKnown(default),
+        );
 
+        // The threshold and turn count apply without `auto_compact`.
         let context = crate::config::ContextFileConfig {
             max_tokens: Some(4096),
+            keep_recent_turns: Some(2),
             ..Default::default()
         };
-        assert_eq!(
-            resolve_compaction(None, false, Some(&context)).unwrap(),
-            None,
-        );
+        let CompactionPolicy::WhereWindowKnown(resolved) =
+            resolve_compaction(None, false, Some(&context)).unwrap()
+        else {
+            panic!("nothing said should leave the default policy");
+        };
+        assert_eq!(resolved.keep_recent_turns.get(), 2);
     }
 
     #[test]
@@ -6542,11 +6590,10 @@ mod tests {
             .with_keep_recent_turns(crate::memory::KeepRecentTurns::new(9).unwrap());
         let context = context_with_compaction(None, Some(2));
 
-        let resolved = resolve_compaction(Some(explicit), false, Some(&context))
-            .unwrap()
-            .expect("explicit policy should survive");
-
-        assert_eq!(resolved.keep_recent_turns.get(), 9);
+        assert_eq!(
+            resolve_compaction(Some(explicit), false, Some(&context)).unwrap(),
+            CompactionPolicy::On(explicit),
+        );
     }
 
     #[test]
@@ -6555,19 +6602,35 @@ mod tests {
 
         assert_eq!(
             resolve_compaction(None, true, Some(&context)).unwrap(),
-            None
+            CompactionPolicy::Off,
         );
     }
 
     #[test]
-    fn auto_compact_in_toml_switches_compaction_on() {
+    fn auto_compact_in_toml_switches_compaction_on_everywhere() {
         let context = context_with_compaction(Some(0.5), None);
 
-        let resolved = resolve_compaction(None, false, Some(&context))
-            .unwrap()
-            .expect("auto_compact = true should yield a policy");
-
+        let CompactionPolicy::On(resolved) =
+            resolve_compaction(None, false, Some(&context)).unwrap()
+        else {
+            panic!("auto_compact = true should yield a policy for every provider");
+        };
         assert_eq!(resolved.threshold.get(), 0.5);
+    }
+
+    #[test]
+    fn auto_compact_false_in_toml_switches_compaction_off() {
+        // Even with settings that would not validate: off is off.
+        let context = crate::config::ContextFileConfig {
+            auto_compact: Some(false),
+            compact_threshold: Some(1.5),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_compaction(None, false, Some(&context)).unwrap(),
+            CompactionPolicy::Off,
+        );
     }
 
     #[test]
@@ -6596,11 +6659,44 @@ mod tests {
             Some(crate::memory::CompactionConfig::default()),
         );
 
-        let off = ActonAI::builder()
+        // Nothing said, and nothing known about the model: its window is
+        // the small default, which is not one to compact against.
+        let unknown = ActonAI::builder()
             .ollama("test-model")
             .launch()
             .await
             .expect("launch");
-        assert_eq!(off.compaction(), None);
+        assert_eq!(unknown.compaction(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_is_on_by_default_only_where_the_window_is_known() {
+        let launch = |builder: ActonAIBuilder| async {
+            let config = crate::config::from_str(
+                "default_provider = \"known\"\n\
+                 [providers.known]\ntype = \"ollama\"\nmodel = \"test\"\n\
+                 context_window_tokens = 64000\n\
+                 [providers.guessed]\ntype = \"ollama\"\nmodel = \"test\"\n",
+            )
+            .expect("the config parses");
+            builder
+                .apply_config(config)
+                .expect("apply_config")
+                .launch()
+                .await
+                .expect("launch")
+        };
+
+        let runtime = launch(ActonAI::builder()).await;
+        let default = crate::memory::CompactionConfig::default();
+        assert_eq!(runtime.compaction_for("known"), Some(&default));
+        assert_eq!(runtime.compaction_for("guessed"), None);
+        assert_eq!(runtime.compaction(), Some(&default));
+
+        // Asked for, it applies to both. Refused, to neither.
+        let on = launch(ActonAI::builder().compaction(default)).await;
+        assert_eq!(on.compaction_for("guessed"), Some(&default));
+        let off = launch(ActonAI::builder().without_compaction()).await;
+        assert_eq!(off.compaction_for("known"), None);
     }
 }

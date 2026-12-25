@@ -34,7 +34,7 @@ use acton_ai::memory::{
     COMPACTION_NOTICE, COMPACTION_PROMPT,
 };
 use acton_ai::prelude::*;
-use mock_llm::{contains_ref, tool_named, MockServer, Round};
+use mock_llm::{contains_ref, runtime_pointed_at, tool_named, MockServer, Round};
 use serde_json::{json, Value};
 
 /// A tool result big enough that two of them outgrow the test window.
@@ -285,12 +285,11 @@ async fn a_compacted_request_still_answers_every_tool_call_it_carries() {
 
 #[tokio::test]
 async fn a_runtime_without_compaction_sends_the_whole_history() {
-    // The control. Same tool, no policy: the history grows round on round,
-    // no summarization request ever goes out, and the response carries no
-    // records — the disabled path is the behavior this crate always had.
+    // The control. Same tool, compaction refused: the history grows round on
+    // round, no summarization request ever goes out, and the response
+    // carries no records.
     let server = MockServer::start(tool_loop_script(4)).await;
-    // No policy asking for anything to be done about the history, and a
-    // window with room for all of it. Against the default window the last
+    // A window with room for all of it. Against the default window the last
     // round is trimmed instead, and how much is left then turns on a few
     // dozen tokens of tool definitions, which is not what this is about.
     let ai = ActonAI::builder()
@@ -300,6 +299,7 @@ async fn a_runtime_without_compaction_sends_the_whole_history() {
             "mock-model",
         ))
         .context_window(tight_window(100_000))
+        .without_compaction()
         .launch()
         .await
         .expect("launching the runtime must succeed");
@@ -325,6 +325,81 @@ async fn a_runtime_without_compaction_sends_the_whole_history() {
         (2, 10),
         "the history should have gone out whole: four tool rounds after the first two messages",
     );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_runtime_told_nothing_compacts_once_its_window_is_known() {
+    // No policy and no refusal: the default. The window's size is known,
+    // here because the caller set it, so the default policy applies: trigger
+    // at 80% of the budget, keep the last three exchanges. Five exchanges of
+    // about 2,050 tokens pass 9,600 of 12,000, so the sixth iteration opens
+    // with a summarization.
+    let mut script: Vec<Round> = (0..5)
+        .map(|round| Round::tool_call(&format!("call-{round}"), "dump", json!({"which": round})))
+        .collect();
+    script.push(Round::text(SUMMARY));
+    script.push(Round::text("done"));
+    let server = MockServer::start(script).await;
+    let ai = ActonAI::builder()
+        .app_name("compaction-default")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .context_window(tight_window(12_000))
+        .launch()
+        .await
+        .expect("launch");
+
+    let response = run_dump_loop(&ai).await.expect("the loop must finish");
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        7,
+        "five tool rounds, one summarization, one answer"
+    );
+    assert!(
+        is_summarization(&requests[5]),
+        "the sixth request summarizes"
+    );
+    assert!(
+        carries_notice(&requests[6]),
+        "the answer is asked of the compacted history"
+    );
+    assert!(
+        messages_of(&requests[6])
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call-4"),
+        "the newest exchanges survive verbatim",
+    );
+    assert!(response.was_compacted());
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_model_of_unknown_size_is_not_compacted_by_default() {
+    // The same default, and a model nothing is known about: the server
+    // states no size, so the window is the small fallback. Compacting
+    // against it would summarize on nearly every round of any real task,
+    // and each summary is a paid request. The history is trimmed instead.
+    let server = MockServer::start(tool_loop_script(4)).await;
+    let ai = runtime_pointed_at(&server, "compaction-unknown-window").await;
+    assert_eq!(
+        ai.context_window_source(ai.default_provider_name()),
+        Some(ContextWindowSource::Default)
+    );
+
+    let response = run_dump_loop(&ai).await.expect("the loop must finish");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5, "four tool rounds and one answer");
+    assert!(!requests.iter().any(is_summarization));
+    assert!(!requests.iter().any(carries_notice));
+    assert!(!response.was_compacted());
 
     ai.shutdown().await.expect("clean shutdown");
 }

@@ -183,7 +183,10 @@ timeout_secs = 300
 # never silent. A summarization that fails leaves the turn to proceed with its
 # full history.
 #
-# Off unless `auto_compact = true`, because every summary is a paid request.
+# On for each provider whose window size is known, and off for a model left
+# on the 8192 fallback, where it would run on nearly every round. Every
+# summary is a paid request: `auto_compact = false` refuses it, and
+# `auto_compact = true` asks for it everywhere.
 #
 # You do not have to set `max_tokens`. Left out, each provider's window is the
 # model's own: known for models served by their vendor, and asked of the
@@ -195,8 +198,10 @@ timeout_secs = 300
 # reserved_for_response = 1024
 # strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
 #
-# # Summarize older history instead of failing at the provider. Off by default.
-# auto_compact = true
+# # Summarize older history instead of dropping it. Unset, this is on where
+# # the window's size is known. `false` refuses it; `true` asks for it for
+# # every provider.
+# auto_compact = false
 # # Fraction of the available budget at which compaction triggers.
 # compact_threshold = 0.8
 # # Trailing turns kept verbatim, counted in whole exchanges: an assistant

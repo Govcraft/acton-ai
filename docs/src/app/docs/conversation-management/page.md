@@ -201,7 +201,7 @@ Every turn of a `Conversation` sends the **entire accumulated history** to the L
 
 By default, acton-ai truncates the history to fit a configurable token budget using the `KeepSystemAndRecent` strategy: the system prompt and the newest user message are kept, and older exchanges are dropped until everything fits. It checks at the start of a turn and before every round inside one, so a long run of tool calls loses its oldest rounds and never the request it is answering. `KeepRecent` keeps the newest user message too, but drops the system prompt once the history outgrows the budget.
 
-In a session the newest user message is often a short one such as "continue", and the request it refers to is much older. So what you said earlier is kept ahead of the model's own turns and tool output: your first message, then your others from the newest back, in up to a quarter of the budget. When the turns around them are dropped, they are sent under a line that begins `[earlier messages dropped]` (`memory::EARLIER_REQUESTS_NOTICE`), which tells the model that the replies between them are gone. This costs no extra request. For a summary of everything that was dropped, turn on [auto-compaction](#auto-compaction).
+In a session the newest user message is often a short one such as "continue", and the request it refers to is much older. So what you said earlier is kept ahead of the model's own turns and tool output: your first message, then your others from the newest back, in up to a quarter of the budget. When the turns around them are dropped, they are sent under a line that begins `[earlier messages dropped]` (`memory::EARLIER_REQUESTS_NOTICE`), which tells the model that the replies between them are gone. This costs no extra request. A history is only trimmed this way when [auto-compaction](#auto-compaction) is off or could not keep it within the window; compaction keeps a summary of what was dropped.
 
 The estimate counts text, images, and the name and arguments of each tool call. The tool definitions sent with every request are counted too, and come out of the budget before any message does.
 
@@ -334,21 +334,23 @@ This is deliberately different from truncation. Dropping the oldest exchanges si
 
 The summarization is a paid request like any other round: it goes to the same provider, under the same budget caps, and its usage folds into the turn's totals. If it fails — provider error, empty reply, budget refusal — the turn proceeds with its full history and takes its chances, which is strictly better than proceeding with a hole where its history used to be; a failed attempt also stops compaction for the rest of that turn rather than paying for a doomed retry every round.
 
-### Enabling it
+### When it runs
 
-Off by default: every summary is a paid request, and it replaces history the model would otherwise see word for word, so it is yours to switch on. It measures against the budget described under [Default budget](#default-budget), which is the model's real window unless you set a smaller one.
+With nothing set, compaction is on for every provider whose window size is known: from a setting of yours, the built-in table, or the provider's server. It measures against the budget described under [Default budget](#default-budget), so on a model's real window it runs only when a session has nearly filled it.
+
+It is off for a provider left on the 8192-token fallback for an unknown model. Against a window that small it would summarize on nearly every round, and each summary is a paid request. Set `context_window_tokens` on that provider and compaction follows.
+
+Each summary is a paid request and replaces history the model would otherwise see word for word. To refuse it, or to ask for it everywhere:
 
 ```toml
-[providers.claude]
-type = "anthropic"
-model = "claude-sonnet-4-20250514"
-context_window_tokens = 200000
-
 [context]
-auto_compact = true        # off unless this says otherwise
+auto_compact = false       # never compact; trim instead
+# auto_compact = true      # compact for every provider, the unknown ones too
 compact_threshold = 0.8    # compact at 80% of the available budget
 keep_recent_turns = 3      # trailing exchanges kept verbatim
 ```
+
+`compact_threshold` and `keep_recent_turns` apply whether or not `auto_compact` is written. `ActonAI::compaction_for(provider)` reports the policy a provider's turns run under.
 
 Or in code:
 
@@ -365,8 +367,7 @@ let runtime = ActonAI::builder()
     .launch()
     .await?;
 
-// Or refuse it, including an `auto_compact = true` in TOML that would
-// otherwise switch it on.
+// Or refuse it: the default, and an `auto_compact = true` in TOML.
 let runtime = ActonAI::builder()
     .app_name("my-app")
     .ollama("qwen2.5:7b")

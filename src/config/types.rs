@@ -725,7 +725,8 @@ pub struct SkillsFileConfig {
 /// max_tokens = 8192
 /// reserved_for_response = 1024
 /// strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
-/// auto_compact = true        # summarize older history instead of truncating
+/// auto_compact = true        # summarize older history instead of truncating;
+///                            # unset, this is on where the window's size is known
 /// compact_threshold = 0.8    # trigger at 80% of the available budget
 /// keep_recent_turns = 3      # trailing exchanges kept verbatim
 /// ```
@@ -745,9 +746,12 @@ pub struct ContextFileConfig {
     /// Truncation strategy. See [`parse_truncation_strategy`].
     #[serde(default)]
     pub strategy: Option<String>,
-    /// Whether auto-compaction runs. Defaults to `false`: leaving it unset
-    /// (or writing `auto_compact = false`) changes nothing about how a
-    /// runtime behaves today.
+    /// Whether auto-compaction runs. `true` turns it on wherever there is a
+    /// context window and `false` turns it off. Unset, it runs for each
+    /// provider whose window size is known, from a setting, the built-in
+    /// table or the provider's server, and not for one left on the small
+    /// default for an unknown model, where it would run on nearly every
+    /// round.
     #[serde(default)]
     pub auto_compact: Option<bool>,
     /// Fraction of the available budget at which compaction triggers.
@@ -765,9 +769,10 @@ impl ContextFileConfig {
     /// Resolves this section's compaction keys into a validated
     /// [`CompactionConfig`](crate::memory::CompactionConfig).
     ///
-    /// Returns `Ok(None)` unless `auto_compact = true`: compaction is opt-in,
-    /// and threshold or turn-count keys written without it are inert rather
-    /// than an implicit request.
+    /// Returns `Ok(None)` unless `auto_compact = true`: this is the policy
+    /// the section asks for outright. What a runtime does when the key is
+    /// unset is its own default, built from
+    /// [`compaction_settings`](Self::compaction_settings).
     ///
     /// # Errors
     ///
@@ -776,11 +781,23 @@ impl ContextFileConfig {
     pub fn resolve_compaction(
         &self,
     ) -> Result<Option<crate::memory::CompactionConfig>, crate::memory::CompactionConfigError> {
-        use crate::memory::{CompactionConfig, CompactionThreshold, KeepRecentTurns};
-
         if !self.auto_compact.unwrap_or(false) {
             return Ok(None);
         }
+        self.compaction_settings().map(Some)
+    }
+
+    /// The threshold and turn count this section sets, over the defaults,
+    /// whatever `auto_compact` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactionConfigError`](crate::memory::CompactionConfigError)
+    /// naming the first setting that is out of range.
+    pub fn compaction_settings(
+        &self,
+    ) -> Result<crate::memory::CompactionConfig, crate::memory::CompactionConfigError> {
+        use crate::memory::{CompactionConfig, CompactionThreshold, KeepRecentTurns};
 
         let mut resolved = CompactionConfig::default();
         if let Some(threshold) = self.compact_threshold {
@@ -789,7 +806,7 @@ impl ContextFileConfig {
         if let Some(turns) = self.keep_recent_turns {
             resolved.keep_recent_turns = KeepRecentTurns::new(turns)?;
         }
-        Ok(Some(resolved))
+        Ok(resolved)
     }
 }
 

@@ -381,6 +381,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that records a structured answer is not affected.
 - `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
   exhaustive Rust literals of it.
+- Auto-compaction is on by default for each provider whose context window
+  size is known. A history that reaches 80% of the budget has its older part
+  summarized by one extra request to the same provider, which is billed and
+  counts against a budget. It stays off for a model left on the 8192-token
+  fallback, where it would run on nearly every round. `auto_compact = false`
+  under `[context]` or `ActonAIBuilder::without_compaction()` refuses it, and
+  `auto_compact = true` asks for it everywhere. `compact_threshold` and
+  `keep_recent_turns` now apply without `auto_compact`.
+  `ActonAI::compaction_for` reports the policy for a provider.
 - **Breaking:** The functions in `memory` that take a `libsql::Connection` or
   `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
   dependency to 0.10 with this release.
