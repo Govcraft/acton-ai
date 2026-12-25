@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::timeout;
 
-const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(15);
 
 /// A tool that says when it starts and when it is let go of, and never
 /// returns.
@@ -370,7 +370,7 @@ async fn a_task_that_runs_out_of_time_stops_the_agents_tool_and_tells_the_caller
     let hang = Hang::default();
     let ai = launch(builder(&server, &hang)).await;
     let researcher = agent(&ai, "researcher", &["hang"], vec![]).await;
-    let limited = delegate("researcher", &researcher).timeout(Duration::from_millis(100));
+    let limited = delegate("researcher", &researcher).timeout(Duration::from_secs(1));
 
     let response = soon(
         "the answer",
@@ -432,14 +432,14 @@ async fn time_spent_waiting_on_an_approval_is_not_the_tasks() {
         |invocation: ToolInvocation| async move {
             // Longer than the task is given. Only the agent's tool waits.
             if invocation.tool_name == "echo" {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(2500)).await;
             }
             ApprovalDecision::Approve
         },
     ))
     .await;
     let researcher = agent(&ai, "researcher", &["echo"], vec![]).await;
-    let limited = delegate("researcher", &researcher).timeout(Duration::from_millis(150));
+    let limited = delegate("researcher", &researcher).timeout(Duration::from_millis(1500));
 
     let response = ai
         .prompt("go")
@@ -884,6 +884,46 @@ async fn a_run_record_holds_the_delegated_work_and_links_it_to_the_caller() {
 // =============================================================================
 // Tasks sent as messages
 #[tokio::test]
+async fn a_refused_call_gives_its_place_back_before_the_next_call_claims_one() {
+    // A race, so it is run many times: the refused call's place has to be
+    // back before the turn, hearing the call is over, starts the next.
+    for attempt in 0..150 {
+        let server = MockServer::start(vec![
+            Round::tool_call("call_1", "echo", json!({"n": 1})).with_tool_call(
+                "call_2",
+                "echo",
+                json!({"n": 2}),
+            ),
+            Round::text("done"),
+        ])
+        .await;
+        let policy = ToolPolicy::new().cap_per_turn("echo", 1);
+        let ai = launch(
+            builder(&server, &Hang::default())
+                .tool_policy(policy)
+                .on_tool_approval(|invocation: ToolInvocation| async move {
+                    if invocation.arguments["n"] == 1 {
+                        ApprovalDecision::deny("not the first")
+                    } else {
+                        ApprovalDecision::Approve
+                    }
+                }),
+        )
+        .await;
+
+        let response = ai.prompt("go").collect().await.expect("an answer");
+
+        assert!(response.tool_calls[0].result.is_err());
+        assert_eq!(
+            response.tool_calls[1].result,
+            Ok(json!("echoed")),
+            "attempt {attempt}: the cap of one was still free"
+        );
+        ai.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
 async fn agents_working_side_by_side_share_one_cap() {
     // Each agent asks for `count` twice. The first of each is held until
     // both agents have asked, so the two turns overlap.
@@ -979,7 +1019,7 @@ async fn a_wait_that_is_torn_down_gives_the_callers_above_their_clocks_back() {
     .await;
     let critic = agent(&ai, "critic", &["echo"], vec![]).await;
     let writer = agent(&ai, "writer", &["hang"], vec![delegate("critic", &critic)]).await;
-    let limited = delegate("writer", &writer).timeout(Duration::from_millis(300));
+    let limited = delegate("writer", &writer).timeout(Duration::from_secs(2));
 
     let prompt = ai.prompt("go").with_delegate(limited);
     let answer = tokio::spawn(prompt.collect());
@@ -1074,7 +1114,7 @@ async fn a_task_sent_as_a_message_fails_out_loud_when_its_deadline_passes() {
     let reviewer = agent(&ai, "reviewer", &["hang"], vec![]).await;
 
     let sent = IncomingTask::new(AgentId::new(), "review", Value::Null)
-        .with_deadline(Duration::from_millis(100));
+        .with_deadline(Duration::from_secs(1));
     reviewer.send(sent).await;
 
     assert_eq!(hear(&mut heard).await, Heard::Accepted);

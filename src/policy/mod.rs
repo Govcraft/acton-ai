@@ -130,6 +130,13 @@ impl ToolPolicy {
     /// The cap resets at the start of every turn, not every round: a model
     /// that spreads five `bash` calls across five rounds still hits a cap of
     /// three.
+    ///
+    /// A turn's cap also covers the agents the turn delegates to, and the
+    /// agents below those. A call counts from the moment it is considered,
+    /// so a call that is waiting on an approval hook holds its place until
+    /// the hook answers. While it waits, another call to the same tool can
+    /// be refused for the cap, even if the hook then says no and the place
+    /// comes free.
     #[must_use]
     pub fn cap_per_turn(mut self, pattern: impl Into<String>, limit: u32) -> Self {
         self.caps.insert(pattern.into(), limit);

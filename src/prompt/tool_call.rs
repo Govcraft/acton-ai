@@ -33,6 +33,7 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -224,6 +225,10 @@ struct ToolCaller {
     /// The place this call claimed under the caps and has not used: who
     /// keeps the counts, and the tool. Given back if the call stops first.
     held: Option<(ActorHandle, String)>,
+    /// Set once the call has begun to stop. Messages already queued are
+    /// still handled after that, and must not start anything the call has
+    /// already said goodbye for.
+    stopping: AtomicBool,
 }
 
 impl std::fmt::Debug for ToolCaller {
@@ -339,6 +344,9 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
         Reply::pending(async move { call.send(Begin).await })
     });
     call.mutate_on::<Begin>(|actor, _| {
+        if actor.model.stopping.load(Ordering::SeqCst) {
+            return Reply::ready();
+        }
         let Some(assignment) = actor.model.assignment.as_ref() else {
             return stop(actor);
         };
@@ -352,6 +360,10 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
         Reply::pending(async move { claim.send(Claim { tool }).await })
     });
     call.mutate_on::<Claimed>(|actor, ctx| {
+        // The place was given back when the call began to stop.
+        if actor.model.stopping.load(Ordering::SeqCst) {
+            return Reply::ready();
+        }
         if let Some(assignment) = actor.model.assignment.as_mut() {
             assignment.step.counts.clone_from(&ctx.message().counts);
         }
@@ -383,6 +395,7 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
 /// was in, or one it had passed on, would otherwise hold that call's clock
 /// for good.
 fn leave(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
+    actor.model.stopping.store(true, Ordering::SeqCst);
     let run = actor.model.run.as_ref();
     let open = run
         .and_then(|run| run.task.as_ref())
@@ -661,6 +674,11 @@ fn deliberating(
     actor: &mut ManagedActor<Started, ToolCaller>,
     waiting: bool,
 ) -> BoxFuture<'static, ()> {
+    // A call that is stopping has already told the call above that every
+    // wait below it is over. Passing on one more would never be taken back.
+    if actor.model.stopping.load(Ordering::SeqCst) {
+        return Reply::ready();
+    }
     let Some(run) = actor.model.run.as_mut() else {
         return Reply::ready();
     };
@@ -748,7 +766,13 @@ fn refuse(
     };
     let step = Arc::clone(&run.step);
     run.stage = Stage::Settling;
+    // The place goes back before the turn hears that the call is over, or
+    // the turn's next call could claim while this one still counted.
+    let held = actor.model.held.take();
     settle(actor, panic, async move {
+        if let Some((keeper, tool)) = held {
+            keeper.send(Release { tool }).await;
+        }
         step.refuse(&reason, decided_by).await
     });
 }

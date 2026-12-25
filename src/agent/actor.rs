@@ -733,6 +733,11 @@ fn end_task(
     task_id: TaskId,
     result: Result<CollectedResponse, String>,
 ) -> BoxFuture<'static, ()> {
+    // A stopping agent has told every asker that its task did not finish.
+    // A result that was already on its way must not follow that.
+    if actor.model.stopping.load(Ordering::SeqCst) {
+        return Reply::ready();
+    }
     let Some(task) = actor.model.tasks.remove(&task_id) else {
         return Reply::ready();
     };
