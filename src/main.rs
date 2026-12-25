@@ -54,7 +54,8 @@ fn cli_main() {
         .expect("failed to build acton tokio runtime");
     let exit_code = runtime.block_on(async {
         let cli = Cli::parse();
-        acton_ai::cli::run(cli).await
+        acton_ai::cli::stopping::run(cli).await
     });
+    acton_ai::cli::stopping::stop_commands();
     std::process::exit(exit_code);
 }

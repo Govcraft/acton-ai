@@ -220,6 +220,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Stopping a shell command stops everything it started. A turn stopped with
+  Esc or Ctrl+C, a command out of time and a dropped `execute` future ended
+  only the process they had started, with and without the sandbox. The
+  command itself, its children and what it had put in the background ran on
+  and kept changing files. All of it ends now: the process group on Unix, on
+  Linux also descendants in groups of their own, such as those of `timeout`,
+  and a job object on Windows. A command that finishes keeps what it left
+  running in the background. A daemon that left its group and its parent is
+  still out of reach, and so is everything on Unix when acton-ai itself is
+  killed with `SIGKILL`.
+- Ctrl+C ends `run-job`, `eval`, `heartbeat`, `serve` and a single-message
+  `chat` with exit code 130 and stops the command they were running.
+  Closing the terminal does the same for the interactive chat. Without the
+  sandbox a command now has a process group of its own, so a host that
+  embeds `BashTool` and is ended by a signal has to call the new
+  `acton_sandbox::stop_all` before it exits, as the CLI does, to stop a
+  command that is running.
+- `bash` without the sandbox no longer hangs until its time limit when a
+  command fills its error output before it closes its standard output.
 - A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
   401 and an error whose type is `invalid_request_error`, so it was logged
   as "invalid request ... check request parameters", and the run failed with

@@ -58,9 +58,12 @@ pub fn supports(tool_name: &str) -> bool {
 fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExecutorTrait>> {
     let root = root.map(Path::to_path_buf);
     match tool_name {
-        "bash" => Some(Box::new(match root {
-            Some(root) => BashTool::new().with_root(root),
-            None => BashTool::new(),
+        "bash" => Some(Box::new({
+            let bash = BashTool::new().in_callers_group();
+            match root {
+                Some(root) => bash.with_root(root),
+                None => bash,
+            }
         }) as Box<dyn ToolExecutorTrait>),
         "write_file" => Some(Box::new(match root {
             Some(root) => WriteFileTool::new().with_root(root),
