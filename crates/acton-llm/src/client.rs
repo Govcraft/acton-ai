@@ -8,8 +8,72 @@ use futures::Stream;
 use std::fmt;
 use std::pin::Pin;
 
+/// One request to a model: the conversation and how to answer it.
+///
+/// Build it with [`new`](Self::new) and add what applies. New fields can be
+/// added without breaking a client that reads only the ones it knows.
+///
+/// ```
+/// use acton_llm::{ClientRequest, Message, ToolChoice};
+///
+/// let messages = [Message::user("Hello!")];
+/// let request = ClientRequest::new(&messages).tool_choice(&ToolChoice::Auto);
+/// assert_eq!(request.messages.len(), 1);
+/// assert!(request.tools.is_none());
+/// ```
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ClientRequest<'a> {
+    /// The conversation so far.
+    pub messages: &'a [Message],
+    /// The tools the model may call.
+    pub tools: Option<&'a [ToolDefinition]>,
+    /// Sampling parameters for this request.
+    pub sampling: Option<&'a SamplingParams>,
+    /// How the model picks a tool. `None` leaves the provider's default.
+    pub tool_choice: Option<&'a ToolChoice>,
+}
+
+impl<'a> ClientRequest<'a> {
+    /// A request with no tools, default sampling and the provider's own
+    /// tool choice.
+    #[must_use]
+    pub const fn new(messages: &'a [Message]) -> Self {
+        Self {
+            messages,
+            tools: None,
+            sampling: None,
+            tool_choice: None,
+        }
+    }
+
+    /// Offers these tools to the model.
+    #[must_use]
+    pub const fn tools(mut self, tools: &'a [ToolDefinition]) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// Uses these sampling parameters.
+    #[must_use]
+    pub const fn sampling(mut self, sampling: &'a SamplingParams) -> Self {
+        self.sampling = Some(sampling);
+        self
+    }
+
+    /// Constrains how the model picks a tool.
+    #[must_use]
+    pub const fn tool_choice(mut self, tool_choice: &'a ToolChoice) -> Self {
+        self.tool_choice = Some(tool_choice);
+        self
+    }
+}
+
 /// A streaming event from an LLM provider.
+///
+/// Marked `#[non_exhaustive]`: match with a wildcard arm.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum LLMStreamEvent {
     /// Stream has started with the given response ID
     Start {
@@ -81,7 +145,21 @@ impl fmt::Debug for LLMStreamEvent {
 }
 
 /// Response from a non-streaming LLM request.
+///
+/// Build one with [`new`](Self::new):
+///
+/// ```
+/// use acton_llm::{LLMClientResponse, StopReason, Usage};
+///
+/// let reply = LLMClientResponse::new("Hi", StopReason::EndTurn).with_usage(Usage {
+///     input_tokens: 3,
+///     output_tokens: 1,
+///     ..Usage::default()
+/// });
+/// assert_eq!(reply.content, "Hi");
+/// ```
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct LLMClientResponse {
     /// The generated answer, separate from [`Self::reasoning`].
     pub content: String,
@@ -99,6 +177,64 @@ pub struct LLMClientResponse {
     pub usage: Usage,
 }
 
+impl LLMClientResponse {
+    /// An answer with no reasoning, no tool calls and no reported usage.
+    #[must_use]
+    pub fn new(content: impl Into<String>, stop_reason: StopReason) -> Self {
+        Self {
+            content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            stop_reason,
+            usage: Usage::default(),
+        }
+    }
+
+    /// Adds reasoning text the provider shared.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = Some(reasoning.into());
+        self
+    }
+
+    /// Adds the tool calls the model asked for.
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    /// Adds the token usage the provider reported.
+    #[must_use]
+    pub const fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// The same reply as a stream that is already complete: reasoning,
+    /// the answer, each tool call, then the end.
+    #[must_use]
+    pub fn into_stream(self) -> LLMEventStream {
+        let mut events = vec![LLMStreamEvent::Start { id: String::new() }];
+        if let Some(text) = self.reasoning {
+            events.push(LLMStreamEvent::Reasoning { text });
+        }
+        if !self.content.is_empty() {
+            events.push(LLMStreamEvent::Token { text: self.content });
+        }
+        events.extend(
+            self.tool_calls
+                .into_iter()
+                .map(|tool_call| LLMStreamEvent::ToolCall { tool_call }),
+        );
+        events.push(LLMStreamEvent::End {
+            stop_reason: self.stop_reason,
+            usage: self.usage,
+        });
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+}
+
 impl fmt::Debug for LLMClientResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LLMClientResponse")
@@ -114,77 +250,86 @@ impl fmt::Debug for LLMClientResponse {
 /// Type alias for boxed stream of LLM events.
 pub type LLMEventStream = Pin<Box<dyn Stream<Item = Result<LLMStreamEvent, LLMError>> + Send>>;
 
-/// Trait for LLM API clients.
+/// A client for one model API.
 ///
-/// Implementations translate provider-specific formats into shared messages.
+/// Implement it to connect a model this crate has no client for. Only
+/// [`send_request`](Self::send_request) and
+/// [`provider_name`](Self::provider_name) are required:
+///
+/// ```
+/// use acton_llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, StopReason};
+/// use async_trait::async_trait;
+///
+/// #[derive(Debug)]
+/// struct Echo;
+///
+/// #[async_trait]
+/// impl LLMClient for Echo {
+///     async fn send_request(
+///         &self,
+///         request: ClientRequest<'_>,
+///     ) -> Result<LLMClientResponse, LLMError> {
+///         let last = request.messages.last().map(|m| m.text().into_owned());
+///         Ok(LLMClientResponse::new(last.unwrap_or_default(), StopReason::EndTurn))
+///     }
+///
+///     fn provider_name(&self) -> &'static str {
+///         "echo"
+///     }
+/// }
+/// ```
+///
+/// # What a client must do
+///
+/// - **Report failures with the right [`LLMError`].** A caller decides what
+///   to retry from it: [`LLMError::rate_limited`] is waited out,
+///   [`LLMError::network`] and [`LLMError::timeout`] count as transient, and
+///   [`LLMError::invalid_request`] is never sent again.
+/// - **Be safe to drop.** A caller cancels a request by dropping its future
+///   or its stream, at any `.await`. Hold nothing that a drop leaves broken.
+/// - **Check the images.** [`validate_images`](crate::validate_images) rejects
+///   what no provider accepts. Return [`LLMError::invalid_request`] if the
+///   model takes no images at all.
 ///
 /// # Example
 ///
 /// ```no_run
-/// use acton_llm::{LLMClient, ProviderConfig, Message, AnthropicClient};
+/// use acton_llm::{AnthropicClient, ClientRequest, LLMClient, Message, ProviderConfig};
 /// # async fn example() -> Result<(), acton_llm::LLMError> {
 ///
 /// let config = ProviderConfig::anthropic("api-key");
 /// let client = AnthropicClient::new(config)?;
 ///
 /// let messages = vec![Message::user("Hello!")];
-/// let response = client.send_request(&messages, None, None, None).await?;
+/// let response = client.send_request(ClientRequest::new(&messages)).await?;
 /// # Ok(())
 /// # }
 /// ```
 #[async_trait]
 pub trait LLMClient: Send + Sync + std::fmt::Debug {
-    /// Sends a non-streaming request to the LLM.
-    ///
-    /// # Arguments
-    ///
-    /// * `messages` - The conversation messages
-    /// * `tools` - Optional tool definitions available to the LLM
-    /// * `sampling` - Optional sampling parameters for this request
-    /// * `tool_choice` - Optional constraint on how the model picks a tool.
-    ///   `None` omits the field from the wire request, leaving the
-    ///   provider's default in force.
-    ///
-    /// # Returns
-    ///
-    /// The complete response from the LLM.
+    /// Sends a request and waits for the whole reply.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails.
-    async fn send_request(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
-    ) -> Result<LLMClientResponse, LLMError>;
+    async fn send_request(&self, request: ClientRequest<'_>)
+        -> Result<LLMClientResponse, LLMError>;
 
-    /// Sends a streaming request to the LLM.
+    /// Sends a request and returns the reply as it arrives.
     ///
-    /// # Arguments
-    ///
-    /// * `messages` - The conversation messages
-    /// * `tools` - Optional tool definitions available to the LLM
-    /// * `sampling` - Optional sampling parameters for this request
-    /// * `tool_choice` - Optional constraint on how the model picks a tool.
-    ///   `None` omits the field from the wire request, leaving the
-    ///   provider's default in force.
-    ///
-    /// # Returns
-    ///
-    /// A stream of events from the LLM.
+    /// The default waits for [`send_request`](Self::send_request) and hands
+    /// back its reply as one finished stream. Override it for a model that
+    /// streams.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails to start.
     async fn send_streaming_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
-    ) -> Result<LLMEventStream, LLMError>;
+        request: ClientRequest<'_>,
+    ) -> Result<LLMEventStream, LLMError> {
+        Ok(self.send_request(request).await?.into_stream())
+    }
 
     /// Returns the name of this provider for logging/metrics.
     fn provider_name(&self) -> &'static str;
@@ -193,6 +338,71 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Fixed;
+
+    #[async_trait]
+    impl LLMClient for Fixed {
+        async fn send_request(
+            &self,
+            request: ClientRequest<'_>,
+        ) -> Result<LLMClientResponse, LLMError> {
+            Ok(
+                LLMClientResponse::new(request.messages.len().to_string(), StopReason::ToolUse)
+                    .with_reasoning("because")
+                    .with_tool_calls(vec![ToolCall {
+                        id: "tc_1".to_string(),
+                        name: "search".to_string(),
+                        arguments: serde_json::json!({}),
+                    }])
+                    .with_usage(Usage {
+                        output_tokens: 7,
+                        ..Usage::default()
+                    }),
+            )
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "fixed"
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_stream_replays_the_whole_reply_in_order() {
+        use futures::TryStreamExt;
+
+        let messages = [Message::user("a"), Message::user("b")];
+        let events: Vec<LLMStreamEvent> = Fixed
+            .send_streaming_request(ClientRequest::new(&messages))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert!(matches!(&events[0], LLMStreamEvent::Start { .. }));
+        assert!(matches!(&events[1], LLMStreamEvent::Reasoning { text } if text == "because"));
+        assert!(matches!(&events[2], LLMStreamEvent::Token { text } if text == "2"));
+        assert!(
+            matches!(&events[3], LLMStreamEvent::ToolCall { tool_call } if tool_call.id == "tc_1")
+        );
+        assert!(matches!(
+            &events[4],
+            LLMStreamEvent::End { stop_reason: StopReason::ToolUse, usage } if usage.output_tokens == 7
+        ));
+        assert_eq!(events.len(), 5);
+    }
+
+    #[test]
+    fn a_request_carries_only_what_was_added() {
+        let messages = [Message::user("a")];
+        let sampling = SamplingParams::default();
+        let request = ClientRequest::new(&messages).sampling(&sampling);
+        assert!(request.sampling.is_some());
+        assert!(request.tools.is_none());
+        assert!(request.tool_choice.is_none());
+    }
 
     #[test]
     fn llm_stream_event_is_debug() {

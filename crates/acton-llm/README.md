@@ -8,7 +8,7 @@ request or continue the conversation.
 ```no_run
 # #[cfg(feature = "transport")]
 # async fn example() -> Result<(), acton_llm::LLMError> {
-use acton_llm::{build_client, Message, ProviderConfig, ReasoningEffort, SamplingParams};
+use acton_llm::{build_client, ClientRequest, Message, ProviderConfig, ReasoningEffort, SamplingParams};
 
 let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "thinking-model");
 let client = build_client(&config)?;
@@ -16,7 +16,7 @@ let messages = [Message::user("What is a circuit breaker?")];
 let sampling = SamplingParams::default()
     .with_top_k(64)
     .with_reasoning_effort(ReasoningEffort::High);
-let response = client.send_request(&messages, None, Some(&sampling), None).await?;
+let response = client.send_request(ClientRequest::new(&messages).sampling(&sampling)).await?;
 println!("{}", response.content);
 # Ok(())
 # }
@@ -42,7 +42,7 @@ from your model server's request schema.
 ```no_run
 # #[cfg(feature = "transport")]
 # async fn example() -> Result<(), acton_llm::LLMError> {
-use acton_llm::{build_client, Message, ProviderConfig, SamplingParams};
+use acton_llm::{build_client, ClientRequest, Message, ProviderConfig, SamplingParams};
 use serde_json::json;
 
 let config = ProviderConfig::openai_compatible("http://localhost:8080/v1", "local-model")
@@ -51,7 +51,7 @@ let client = build_client(&config)?;
 let writing = SamplingParams::new()
     .with_extra_body(json!({"lora": [{"id": 0, "scale": 1}]}))?;
 let messages = [Message::user("Rewrite the opening paragraph.")];
-let answer = client.send_request(&messages, None, Some(&writing), None).await?;
+let answer = client.send_request(ClientRequest::new(&messages).sampling(&writing)).await?;
 println!("{}", answer.content);
 # Ok(())
 # }

@@ -3,6 +3,7 @@
 
 pub mod breaker;
 mod config;
+mod content;
 mod error;
 mod extra_body;
 mod messages;
@@ -13,6 +14,10 @@ pub use config::{
     ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
     DEFAULT_FAILURE_THRESHOLD,
 };
+pub use content::{
+    sniff_media_type, validate_images, Content, ContentPart, Image, ImageDetail, ImageSource,
+    SUPPORTED_IMAGE_MEDIA_TYPES,
+};
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
 pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
@@ -20,7 +25,7 @@ pub use sanitize::sanitize_history;
 
 #[cfg(feature = "transport")]
 mod anthropic;
-#[cfg(feature = "transport")]
+#[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "transport")]
 mod openai;
@@ -29,8 +34,8 @@ mod sse;
 
 #[cfg(feature = "transport")]
 pub use anthropic::AnthropicClient;
-#[cfg(feature = "transport")]
-pub use client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+#[cfg(feature = "client")]
+pub use client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 #[cfg(feature = "transport")]
 pub use openai::OpenAIClient;
 #[cfg(feature = "transport")]
