@@ -15,7 +15,7 @@ async fn events_from(body: String) -> Result<Vec<LLMStreamEvent>, LLMError> {
     let router = Router::new().route("/v1/chat/completions", post(|| async move { body }));
     let server = tokio::spawn(async move { axum::serve(socket, router).await });
 
-    let client = build_client(&ProviderConfig::ollama("local").with_base_url(url))?;
+    let client = build_client(&ProviderConfig::openai_compatible(url, "local"))?;
     let events = client
         .send_streaming_request(ClientRequest::new(&[Message::user("echo")]))
         .await?

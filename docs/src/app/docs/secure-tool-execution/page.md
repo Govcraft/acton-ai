@@ -151,7 +151,7 @@ default_provider = "ollama"
 [providers.ollama]
 type = "ollama"
 model = "qwen2.5:7b"
-base_url = "http://localhost:11434/v1"
+base_url = "http://localhost:11434"
 
 [sandbox]
 hardening = "besteffort"    # "off" | "besteffort" | "enforce"

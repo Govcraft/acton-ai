@@ -288,7 +288,7 @@ pub fn limits_from_llamacpp_props(body: &Value) -> Option<ModelLimits> {
 /// Whether two Ollama model names mean the same model.
 ///
 /// Ollama treats a name with no tag as `:latest`.
-fn same_ollama_model(left: &str, right: &str) -> bool {
+pub(crate) fn same_ollama_model(left: &str, right: &str) -> bool {
     let tagged = |name: &str| {
         if name
             .rsplit('/')

@@ -75,13 +75,13 @@ export function ThemeSelector(
         <LightIcon
           className={clsx(
             'h-4 w-4 dark:hidden',
-            theme === 'system' ? 'fill-slate-400' : 'fill-purple-400',
+            theme === 'system' ? 'fill-slate-400' : 'fill-brand-400',
           )}
         />
         <DarkIcon
           className={clsx(
             'hidden h-4 w-4 dark:block',
-            theme === 'system' ? 'fill-slate-400' : 'fill-purple-400',
+            theme === 'system' ? 'fill-slate-400' : 'fill-brand-400',
           )}
         />
       </ListboxButton>
@@ -94,7 +94,7 @@ export function ThemeSelector(
               clsx(
                 'flex cursor-pointer items-center rounded-[0.625rem] p-1 select-none',
                 {
-                  'text-purple-500': selected,
+                  'text-brand-500 dark:text-brand-300': selected,
                   'text-slate-900 dark:text-white': focus && !selected,
                   'text-slate-700 dark:text-slate-400': !focus && !selected,
                   'bg-slate-100 dark:bg-slate-900/40': focus,
@@ -109,7 +109,7 @@ export function ThemeSelector(
                     className={clsx(
                       'h-4 w-4',
                       selected
-                        ? 'fill-purple-400 dark:fill-purple-400'
+                        ? 'fill-brand-400 dark:fill-brand-400'
                         : 'fill-slate-400',
                     )}
                   />

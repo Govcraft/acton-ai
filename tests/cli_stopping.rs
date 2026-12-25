@@ -1,4 +1,5 @@
-//! Ctrl+C on the real binary while a command of the model's is running.
+//! Ctrl+C and a closed terminal on the real binary while a command of the
+//! model's is running.
 //!
 //! The command runs in a process group of its own, out of the terminal's
 //! reach, so the program has to stop it on its way out.
@@ -21,13 +22,17 @@ async fn appears(path: &Path) {
     panic!("the command never started");
 }
 
-async fn ctrl_c_ends_the_run_and_its_command(sandbox: bool, args: &[&str]) {
-    let command = "(sleep 1.5; touch late) & touch started; sleep 20; touch late";
-    let server = MockServer::start(vec![Round::tool_call(
-        "call_1",
-        "bash",
-        json!({ "command": command }),
-    )])
+/// A run of the binary, under `nohup` if asked, whose model calls `bash`.
+async fn start(
+    sandbox: bool,
+    nohup: bool,
+    args: &[&str],
+    command: &str,
+) -> (tokio::process::Child, tempfile::TempDir, MockServer) {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "bash", json!({ "command": command })),
+        Round::text("done"),
+    ])
     .await;
     let dir = tempfile::tempdir().expect("a temp dir");
     let config = format!(
@@ -50,7 +55,12 @@ async fn ctrl_c_ends_the_run_and_its_command(sandbox: bool, args: &[&str]) {
     );
     std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
 
-    let mut run = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+    let binary = env!("CARGO_BIN_EXE_acton-ai");
+    let mut program = tokio::process::Command::new(if nohup { "nohup" } else { binary });
+    if nohup {
+        program.arg(binary);
+    }
+    let run = program
         .current_dir(dir.path())
         .args(args)
         .env_remove("ACTON_SESSION")
@@ -67,36 +77,74 @@ async fn ctrl_c_ends_the_run_and_its_command(sandbox: bool, args: &[&str]) {
         .spawn()
         .expect("the binary starts");
     appears(&dir.path().join("started")).await;
+    (run, dir, server)
+}
 
+fn send(signal: &str, run: &tokio::process::Child) {
     let pid = run.id().expect("it is running").to_string();
     let sent = std::process::Command::new("kill")
-        .args(["-INT", &pid])
+        .args([signal, &pid])
         .status()
         .expect("kill runs");
     assert!(sent.success());
+}
+
+async fn the_signal_ends_the_run_and_its_command(
+    signal: &str,
+    code: i32,
+    sandbox: bool,
+    args: &[&str],
+) {
+    let command = "(sleep 1.5; touch late) & touch started; sleep 20; touch late";
+    let (mut run, dir, _server) = start(sandbox, false, args, command).await;
+    send(signal, &run);
 
     let status = tokio::time::timeout(Duration::from_secs(5), run.wait())
         .await
         .expect("it ends promptly")
         .expect("it is waited for");
-    // What a shell reports for a program that Ctrl+C ended.
-    assert_eq!(status.code(), Some(130));
+    // What a shell reports for a program that the signal ended.
+    assert_eq!(status.code(), Some(code));
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!dir.path().join("late").exists(), "the command went on");
 }
 
 #[tokio::test]
 async fn ctrl_c_ends_a_job_and_its_sandboxed_command() {
-    ctrl_c_ends_the_run_and_its_command(true, &["run-job", "work"]).await;
+    the_signal_ends_the_run_and_its_command("-INT", 130, true, &["run-job", "work"]).await;
 }
 
 #[tokio::test]
 async fn ctrl_c_ends_a_job_and_its_command() {
-    ctrl_c_ends_the_run_and_its_command(false, &["run-job", "work"]).await;
+    the_signal_ends_the_run_and_its_command("-INT", 130, false, &["run-job", "work"]).await;
 }
 
 #[tokio::test]
 async fn ctrl_c_ends_a_single_message_and_its_command() {
     let args = ["chat", "--create", "--approval", "auto", "--message", "go"];
-    ctrl_c_ends_the_run_and_its_command(true, &args).await;
+    the_signal_ends_the_run_and_its_command("-INT", 130, true, &args).await;
+}
+
+#[tokio::test]
+async fn closing_the_terminal_ends_a_job_and_its_sandboxed_command() {
+    the_signal_ends_the_run_and_its_command("-HUP", 129, true, &["run-job", "work"]).await;
+}
+
+#[tokio::test]
+async fn closing_the_terminal_ends_a_job_and_its_command() {
+    the_signal_ends_the_run_and_its_command("-HUP", 129, false, &["run-job", "work"]).await;
+}
+
+/// `nohup` asks for a run that outlives its terminal.
+#[tokio::test]
+async fn a_job_under_nohup_survives_the_closing_of_its_terminal() {
+    let command = "touch started; sleep 1.5; touch finished";
+    let (mut run, dir, _server) = start(true, true, &["run-job", "work"], command).await;
+    send("-HUP", &run);
+    let status = tokio::time::timeout(Duration::from_secs(30), run.wait())
+        .await
+        .expect("it ends")
+        .expect("it is waited for");
+    assert_eq!(status.code(), Some(0));
+    assert!(dir.path().join("finished").exists());
 }

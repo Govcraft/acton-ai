@@ -124,7 +124,9 @@ pub(super) fn args_preview(args: &serde_json::Value) -> String {
     }
 
     // Common single-field shortcuts — show just the salient value.
-    for key in ["command", "path", "query", "expression", "url"] {
+    // `content` comes last: a file write names its path, and a fact being
+    // saved has nothing else to show.
+    for key in ["command", "path", "query", "expression", "url", "content"] {
         if let Some(value) = text(key) {
             return truncate(value, ARGS_PREVIEW_MAX);
         }

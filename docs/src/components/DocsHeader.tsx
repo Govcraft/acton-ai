@@ -17,7 +17,7 @@ export function DocsHeader({ title }: { title?: string }) {
   return (
     <header className="mb-9 space-y-1">
       {section && (
-        <p className="font-display text-sm font-medium text-purple-500">
+        <p className="font-display text-sm font-medium text-brand-500 dark:text-brand-300">
           {section.title}
         </p>
       )}

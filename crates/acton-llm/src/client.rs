@@ -38,6 +38,12 @@ pub struct ClientRequest<'a> {
     /// window is asked for a shorter reply, so that the prompt and the reply
     /// fit the window together. `None` leaves the configured limit.
     pub max_tokens: Option<u32>,
+    /// The context window to load the model with, for a server that sizes
+    /// it request by request: Ollama's `num_ctx`. It is what
+    /// [`LLMClient::settle_window`] settled, and has to be the same on every
+    /// request, since a different value makes such a server load the model
+    /// again. A client for any other kind of server ignores it.
+    pub context_window: Option<usize>,
 }
 
 impl<'a> ClientRequest<'a> {
@@ -51,6 +57,7 @@ impl<'a> ClientRequest<'a> {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            context_window: None,
         }
     }
 
@@ -83,11 +90,66 @@ impl<'a> ClientRequest<'a> {
         self
     }
 
+    /// Names the context window a server that sizes it per request should
+    /// load the model with.
+    #[must_use]
+    pub const fn context_window(mut self, tokens: usize) -> Self {
+        self.context_window = Some(tokens);
+        self
+    }
+
     /// The reply limit to send: the request's own, never above `configured`.
     #[must_use]
     pub fn reply_limit(&self, configured: u32) -> u32 {
         self.max_tokens
             .map_or(configured, |cap| cap.min(configured))
+    }
+}
+
+/// What a client and its server settled about the model's context window.
+///
+/// The answer of [`LLMClient::settle_window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WindowSettlement {
+    /// What the model takes, as the server has it now.
+    pub limits: ModelLimits,
+    /// The window to name on every request, as
+    /// [`ClientRequest::context_window`]. `None` for a server that fixes the
+    /// window itself.
+    pub per_request: Option<usize>,
+    /// What the person running the program should be told about how the
+    /// window was chosen: that a larger one did not fit, or that the model
+    /// does not fit the video memory. One sentence each.
+    pub notices: Vec<String>,
+}
+
+impl WindowSettlement {
+    /// A window the server fixed: nothing to send, nothing to say.
+    #[must_use]
+    pub const fn fixed(limits: ModelLimits) -> Self {
+        Self {
+            limits,
+            per_request: None,
+            notices: Vec::new(),
+        }
+    }
+
+    /// A window of `tokens` that every request has to name.
+    #[must_use]
+    pub const fn per_request(tokens: usize) -> Self {
+        Self {
+            limits: ModelLimits::new(tokens),
+            per_request: Some(tokens),
+            notices: Vec::new(),
+        }
+    }
+
+    /// Adds something the person should be told.
+    #[must_use]
+    pub fn with_notice(mut self, notice: impl Into<String>) -> Self {
+        self.notices.push(notice.into());
+        self
     }
 }
 
@@ -363,6 +425,34 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
     /// with, which is often far less than the model was trained with.
     async fn model_limits(&self) -> Option<ModelLimits> {
         None
+    }
+
+    /// Settles the context window with the server before the first request.
+    ///
+    /// `wanted` is the window the user set, when they set one. A runtime
+    /// calls this once, when it starts, and from then on sizes every request
+    /// by the answer and passes
+    /// [`per_request`](WindowSettlement::per_request) back on each one as
+    /// [`ClientRequest::context_window`].
+    ///
+    /// Most servers fix the window themselves, so the default only reports
+    /// what [`model_limits`](Self::model_limits) says. A client for a server
+    /// that loads the model with whatever window a request names, as Ollama
+    /// does, chooses one here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server cannot give the window the user set,
+    /// or is not the kind of server this client speaks to. A runtime should
+    /// refuse to start on it, since every request would fail or be cut
+    /// short. A server that is not reachable is not an error here: the
+    /// first request says so.
+    async fn settle_window(
+        &self,
+        wanted: Option<usize>,
+    ) -> Result<Option<WindowSettlement>, LLMError> {
+        let _ = wanted;
+        Ok(self.model_limits().await.map(WindowSettlement::fixed))
     }
 
     /// Returns the name of this provider for logging/metrics.

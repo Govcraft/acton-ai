@@ -6,8 +6,9 @@
 //! holds instead, with line numbers, and what to do about it:
 //!
 //! - text that is not in the file: the lines that differ from it only in
-//!   whitespace, or word that the replacement is already there, or the
-//!   closest lines the file has;
+//!   whitespace, or that it spells a line break as a backslash and a letter,
+//!   or word that the replacement is already there, or the closest text the
+//!   file has;
 //! - old and new text that are the same: that nothing would change, and
 //!   whether the file already has that text;
 //! - text found more than once: where;
@@ -17,7 +18,12 @@
 //! arguments, so it is tested without a file or a runtime. The answers are
 //! kept to a few lines: they are read by a model with a budget, and shown to
 //! a person in the chat.
+//!
+//! A line can be a whole paragraph. Text is looked for inside such a line,
+//! section by section, and the part quoted is the part that is close, not
+//! the start of the line.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// The most lines of the file one answer quotes.
@@ -44,6 +50,25 @@ const CLOSE_ENOUGH: f64 = 0.5;
 /// How many lines of a file are searched for the closest text.
 const MAX_LINES_SEARCHED: usize = 50_000;
 
+/// How many bytes of a file are searched for the closest text.
+const MAX_BYTES_SEARCHED: usize = 4_000_000;
+
+/// The most characters of one line of `old_string` that are compared.
+const MAX_WANTED_CHARS: usize = 2_000;
+
+/// How many characters of a long line are shown ahead of the text of
+/// interest, so it is read in its setting.
+const LEAD_CHARS: usize = 20;
+
+/// How far to either side of the closest section its exact start is looked
+/// for. The search for the section counts shared pairs of characters, which
+/// places it to within a few characters.
+const ALIGN_REACH: usize = 8;
+
+/// The fewest characters the file and the wanted text have to share from a
+/// place for the two to count as lined up there.
+const MIN_ALIGNED_CHARS: usize = 4;
+
 /// How many places that resemble the first line are compared on the lines
 /// that follow it.
 const CANDIDATES: usize = 5;
@@ -52,24 +77,52 @@ const CANDIDATES: usize = 5;
 pub(super) fn not_found(content: &str, old: &str, new: &str) -> String {
     let lines = file_lines(content);
 
-    if let Some((first, last)) = find_ignoring_whitespace(content, old) {
-        let shown = (last - first + 1).min(MAX_SHOWN_LINES);
-        let quoted = &lines[first - 1..first - 1 + shown];
-        let why = if quoted.iter().any(|line| line.contains('\t')) && !old.contains('\t') {
+    if let Some(found) = find_ignoring_whitespace(content, old) {
+        let quotes = found.quotes(&lines, old);
+        let why = if quotes.iter().any(|quote| lines[quote.index].contains('\t'))
+            && !old.contains('\t')
+        {
             " (the file uses tabs there)"
         } else if content.contains("\r\n") && !old.contains('\r') {
             " (the file's lines end with \\r\\n)"
         } else {
             ""
         };
-        let has = if first == last { "has" } else { "have" };
+        let has = if found.first == found.last {
+            "has"
+        } else {
+            "have"
+        };
+        let (quoted, cut) = excerpt(&lines, &quotes);
         return format!(
             "old_string was not found exactly, so nothing was changed. But {} {has} the \
-             same text with different whitespace{why}:\n{}\nCopy old_string from the file \
-             exactly, spaces, tabs and line breaks included.",
-            span(first, last),
-            excerpt(&lines, first - 1, shown),
+             same text with different whitespace{why}:\n{quoted}\nCopy old_string from the \
+             file exactly, spaces, tabs and line breaks included.{}",
+            span(found.first, found.last),
+            cut_note(cut),
         );
+    }
+
+    if let Some(spelled) = SpelledBreaks::read(old) {
+        if let Some(found) = find_ignoring_whitespace(content, &spelled.real) {
+            let (quoted, cut) = excerpt(&lines, &found.quotes(&lines, &spelled.real));
+            let the_text = if content.contains(&spelled.real) {
+                "the text is"
+            } else {
+                "the same text with different whitespace is"
+            };
+            return format!(
+                "old_string was not found in the file, so nothing was changed. It has {} \
+                 where the file has none. With {} read as {}, {the_text} at {}:\n{quoted}\n\
+                 Send line breaks and tabs as the characters themselves, not as a backslash \
+                 and a letter.{}",
+                spelled.what,
+                spelled.that,
+                spelled.as_what,
+                span(found.first, found.last),
+                cut_note(cut),
+            );
+        }
     }
 
     // A replacement that is part of the text it replaces is what an edit
@@ -95,17 +148,80 @@ pub(super) fn not_found(content: &str, old: &str, new: &str) -> String {
     }
 
     match closest(&lines, old) {
-        Some((first, shown)) => format!(
-            "old_string was not found in the file, so nothing was changed. The closest \
-             text is at {}:\n{}\nCopy old_string from the file exactly, or read the file \
-             again if this is not the place you meant.",
-            span(first + 1, first + shown),
-            excerpt(&lines, first, shown),
-        ),
-        None => "old_string was not found in the file, so nothing was changed, and no line \
-                 in the file is close to it. Read the file again before the next edit: it \
-                 may not say what you expect."
+        Closest::At(quotes) => {
+            let (quoted, cut) = excerpt(&lines, &quotes);
+            let first = quotes.first().map_or(0, |quote| quote.index);
+            format!(
+                "old_string was not found in the file, so nothing was changed. The closest \
+                 text is at {}:\n{quoted}\nCopy old_string from the file exactly, or read \
+                 the file again if this is not the place you meant.{}",
+                span(first + 1, first + quotes.len()),
+                cut_note(cut),
+            )
+        }
+        Closest::Nowhere => "old_string was not found in the file, so nothing was changed, \
+                             and nothing in the file is close to it. Read the file again \
+                             before the next edit: it may not say what you expect."
             .to_string(),
+        // Nothing may be said about the part that was not looked at.
+        Closest::NotInThePartSearched => "old_string was not found in the file, so nothing \
+                                          was changed. The file is too large to look \
+                                          through all of it for the closest text, and \
+                                          nothing in the part that was searched is close. \
+                                          Read the part you mean to change before the next \
+                                          edit."
+            .to_string(),
+    }
+}
+
+/// What is added to an answer that quotes part of a long line.
+fn cut_note(cut: bool) -> &'static str {
+    if cut {
+        " Long lines are cut at the dots."
+    } else {
+        ""
+    }
+}
+
+/// An `old_string` that spells a line break or a tab as two characters, a
+/// backslash and a letter, read with the real characters instead.
+///
+/// A model that escapes once too often sends this, and the text it means is
+/// in the file.
+struct SpelledBreaks {
+    /// The text with real line breaks and tabs.
+    real: String,
+    /// What the text has, in words.
+    what: &'static str,
+    /// "that" or "those".
+    that: &'static str,
+    /// What it is read as, in words.
+    as_what: &'static str,
+}
+
+impl SpelledBreaks {
+    /// `None` when `old` has neither spelling in it.
+    fn read(old: &str) -> Option<Self> {
+        let (what, that, as_what) = match (old.contains("\\n"), old.contains("\\t")) {
+            (true, true) => (
+                "a backslash followed by the letter n or t",
+                "those",
+                "real line breaks and tabs",
+            ),
+            (true, false) => (
+                "a backslash followed by the letter n",
+                "that",
+                "a real line break",
+            ),
+            (false, true) => ("a backslash followed by the letter t", "that", "a real tab"),
+            (false, false) => return None,
+        };
+        Some(Self {
+            real: old.replace("\\n", "\n").replace("\\t", "\t"),
+            what,
+            that,
+            as_what,
+        })
     }
 }
 
@@ -286,24 +402,79 @@ fn places(lines: &[usize], more: bool) -> String {
     format!("lines {listed}")
 }
 
-/// `count` lines of the file from the 0-based `first`, numbered the way
-/// `read_file` numbers them.
-fn excerpt(lines: &[&str], first: usize, count: usize) -> String {
-    let last = (first + count).min(lines.len());
+/// One line of the file to quote, and the part of it to show when it is too
+/// long to show whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Quote {
+    /// The 0-based line.
+    index: usize,
+    /// The character the text of interest starts at.
+    start: usize,
+    /// The character that has to be in view: where the line first differs
+    /// from the text that was wanted, when that is known.
+    focus: usize,
+}
+
+impl Quote {
+    /// A line of interest from its start.
+    fn whole(index: usize) -> Self {
+        Self {
+            index,
+            start: 0,
+            focus: 0,
+        }
+    }
+}
+
+/// The quoted lines, numbered the way `read_file` numbers them, and whether
+/// any of them was cut.
+fn excerpt(lines: &[&str], quotes: &[Quote]) -> (String, bool) {
+    let last = quotes
+        .iter()
+        .map(|quote| quote.index + 1)
+        .max()
+        .unwrap_or(1);
     let width = last.to_string().len().max(4);
     let mut text = String::new();
-    for (index, line) in lines.iter().enumerate().take(last).skip(first) {
+    let mut any_cut = false;
+    for quote in quotes {
+        let Some(line) = lines.get(quote.index) else {
+            continue;
+        };
+        let (shown, cut) = part_of(line, quote.start, quote.focus);
+        any_cut |= cut;
         if !text.is_empty() {
             text.push('\n');
         }
-        let _ = write!(
-            text,
-            "{:>width$}\t{}",
-            index + 1,
-            clipped(line, MAX_LINE_CHARS)
-        );
+        let _ = write!(text, "{:>width$}\t{shown}", quote.index + 1);
     }
-    text
+    (text, any_cut)
+}
+
+/// `line` whole when it is short enough, and otherwise the part of it that
+/// begins a little before `start` and has `focus` in view, with dots where
+/// it was cut. Also whether it was cut.
+fn part_of(line: &str, start: usize, focus: usize) -> (String, bool) {
+    let count = line.chars().count();
+    if count <= MAX_LINE_CHARS {
+        return (line.to_string(), false);
+    }
+
+    let mut from = start.saturating_sub(LEAD_CHARS);
+    if focus + LEAD_CHARS > from + MAX_LINE_CHARS {
+        from = focus.saturating_sub(MAX_LINE_CHARS / 3);
+    }
+    let from = from.min(count - MAX_LINE_CHARS);
+
+    let mut shown = String::new();
+    if from > 0 {
+        shown.push_str("...");
+    }
+    shown.extend(line.chars().skip(from).take(MAX_LINE_CHARS));
+    if from + MAX_LINE_CHARS < count {
+        shown.push_str("...");
+    }
+    (shown, true)
 }
 
 /// `text`, cut to `max` characters with a mark when it was longer.
@@ -314,13 +485,49 @@ fn clipped(text: &str, max: usize) -> String {
     }
 }
 
-/// The 1-based first and last line of the first place in the file that reads
-/// as `old` once whitespace is left out of both.
+/// A place in the file that reads as the wanted text once whitespace is left
+/// out of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SameApartFromWhitespace {
+    /// The 1-based line it starts on.
+    first: usize,
+    /// The 1-based line it ends on.
+    last: usize,
+    /// The character of the first line it starts at.
+    start: usize,
+}
+
+impl SameApartFromWhitespace {
+    /// The lines to quote. In the first, the place where the whitespace of
+    /// the file and of `wanted` first differ is kept in view, which matters
+    /// when the text sits deep in a long line.
+    fn quotes(&self, lines: &[&str], wanted: &str) -> Vec<Quote> {
+        let index = self.first - 1;
+        let same = lines.get(index).map_or(0, |line| {
+            line.chars()
+                .skip(self.start)
+                .zip(wanted.trim_start().chars())
+                .take_while(|(found, wanted)| found == wanted)
+                .count()
+        });
+        let shown = (self.last - self.first + 1).min(MAX_SHOWN_LINES);
+        let mut quotes = vec![Quote {
+            index,
+            start: self.start,
+            focus: self.start + same,
+        }];
+        quotes.extend((index + 1..index + shown).map(Quote::whole));
+        quotes
+    }
+}
+
+/// The first place in the file that reads as `old` once whitespace is left
+/// out of both.
 ///
 /// This is what a wrong indent, a tab for spaces, a trailing space or a
 /// different line ending looks like: the commonest reasons text that is
 /// plainly in the file is not found.
-fn find_ignoring_whitespace(content: &str, old: &str) -> Option<(usize, usize)> {
+fn find_ignoring_whitespace(content: &str, old: &str) -> Option<SameApartFromWhitespace> {
     let needle: String = old.chars().filter(|c| !c.is_whitespace()).collect();
     if needle.is_empty() {
         return None;
@@ -338,94 +545,305 @@ fn find_ignoring_whitespace(content: &str, old: &str) -> Option<(usize, usize)> 
     // A blank line starts where the next line with text does, so the line
     // that holds an offset is the last one starting at or before it.
     let line_of = |offset: usize| starts.partition_point(|start| *start <= offset);
-    Some((line_of(at), line_of(at + needle.len() - 1)))
+    let first = line_of(at);
+
+    // Back from the place in the squeezed line to the place in the line.
+    let before = squeezed[starts[first - 1]..at].chars().count();
+    let start = content
+        .split('\n')
+        .nth(first - 1)
+        .and_then(|line| {
+            line.chars()
+                .enumerate()
+                .filter(|(_, c)| !c.is_whitespace())
+                .nth(before)
+        })
+        .map_or(0, |(index, _)| index);
+
+    Some(SameApartFromWhitespace {
+        first,
+        last: line_of(at + needle.len() - 1),
+        start,
+    })
 }
 
-/// The 0-based first line, and how many lines to show, of the place in the
-/// file most like `old`. `None` when nothing is close enough.
+/// Where the text most like `old_string` is.
+#[derive(Debug, PartialEq, Eq)]
+enum Closest {
+    /// These lines.
+    At(Vec<Quote>),
+    /// Nothing in the file is close enough.
+    Nowhere,
+    /// Nothing is close enough in the part of the file that was searched,
+    /// and the rest was too much to search.
+    NotInThePartSearched,
+}
+
+/// The lines to quote from the place in the file most like `old`.
 ///
 /// The first line of `old` with text on it is compared with every line of
-/// the file. The few best places are then compared on the lines that follow,
+/// the file, and inside a line longer than it with every section of its own
+/// length. The few best places are then compared on the lines that follow,
 /// so a first line the file has in many places, such as a closing brace,
 /// still leads to the right one.
-fn closest(lines: &[&str], old: &str) -> Option<(usize, usize)> {
-    let wanted: Vec<&str> = old
+fn closest(lines: &[&str], old: &str) -> Closest {
+    closest_within(lines, old, MAX_LINES_SEARCHED, MAX_BYTES_SEARCHED)
+}
+
+/// [`closest`], looking at no more than `max_lines` lines and `max_bytes`
+/// bytes from the top of the file. The line that crosses the byte limit is
+/// searched up to it, so a file that is one enormous line is bounded too.
+fn closest_within(lines: &[&str], old: &str, max_lines: usize, max_bytes: usize) -> Closest {
+    let mut wanted: Vec<Wanted> = old
         .lines()
         .map(str::trim)
         .skip_while(|line| line.is_empty())
         .take(MAX_SHOWN_LINES)
+        .map(Wanted::new)
         .collect();
-    let first = wanted.first()?;
-    let first_pairs = pairs(first);
+    let Some((first, rest)) = wanted.split_first_mut() else {
+        return Closest::Nowhere;
+    };
 
-    let mut candidates: Vec<(f64, usize)> = lines
-        .iter()
-        .take(MAX_LINES_SEARCHED)
-        .enumerate()
-        .map(|(index, line)| (likeness(first, &first_pairs, line.trim()), index))
-        .filter(|(score, _)| *score >= CLOSE_ENOUGH)
-        .collect();
+    let mut room = max_bytes;
+    let mut searched_all = lines.len() <= max_lines;
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(max_lines) {
+        if room == 0 {
+            searched_all = false;
+            break;
+        }
+        let line = if line.len() > room {
+            searched_all = false;
+            let mut end = room;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        } else {
+            line
+        };
+        room -= line.len();
+        let (score, start) = first.nearest(line);
+        if score >= CLOSE_ENOUGH {
+            candidates.push((score, index, start));
+        }
+    }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     candidates.truncate(CANDIDATES);
 
-    let mut best: Option<(f64, usize)> = None;
-    for (first_score, index) in candidates {
-        let rest: f64 = wanted
-            .iter()
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (first_score, index, start) in candidates {
+        let following: f64 = rest
+            .iter_mut()
             .enumerate()
-            .skip(1)
-            .map(|(offset, line)| {
+            .map(|(offset, wanted)| {
                 lines
-                    .get(index + offset)
-                    .map_or(0.0, |found| likeness(line, &pairs(line), found.trim()))
+                    .get(index + offset + 1)
+                    .map_or(0.0, |line| wanted.nearest(line).0)
             })
             .sum();
-        let score = (first_score + rest) / wanted.len() as f64;
-        if best.is_none_or(|(top, _)| score > top) {
-            best = Some((score, index));
+        let score = (first_score + following) / (rest.len() + 1) as f64;
+        if best.is_none_or(|(top, ..)| score > top) {
+            best = Some((score, index, start));
         }
     }
 
-    let (_, index) = best?;
-    Some((index, wanted.len().min(lines.len() - index)))
+    let Some((_, index, start)) = best else {
+        return if searched_all {
+            Closest::Nowhere
+        } else {
+            Closest::NotInThePartSearched
+        };
+    };
+    let mut quotes = vec![first.lined_up(lines[index], index, start)];
+    for (offset, wanted) in rest.iter_mut().enumerate() {
+        let at = index + offset + 1;
+        let Some(line) = lines.get(at) else {
+            break;
+        };
+        let (score, start) = wanted.nearest(line);
+        quotes.push(if score >= CLOSE_ENOUGH {
+            wanted.lined_up(line, at, start)
+        } else {
+            Quote::whole(at)
+        });
+    }
+    Closest::At(quotes)
 }
 
-/// The pairs of neighbouring characters in `text`, sorted.
-fn pairs(text: &str) -> Vec<(char, char)> {
-    let mut pairs: Vec<(char, char)> = text
-        .chars()
-        .take(MAX_LINE_CHARS)
-        .zip(text.chars().take(MAX_LINE_CHARS).skip(1))
-        .collect();
-    pairs.sort_unstable();
-    pairs
+/// One line of the text that was wanted, ready to be compared with many
+/// lines of the file.
+///
+/// Two texts are compared by the pairs of neighbouring characters they
+/// share: twice the shared pairs over the pairs both have, from 0 (nothing
+/// shared) to 1 (the same). It is cheap enough to run over every line of a
+/// large file, and over every section of a long line.
+struct Wanted {
+    /// The line's characters, without the whitespace around it.
+    chars: Vec<char>,
+    /// Its pairs of neighbouring characters, sorted.
+    pairs: Vec<(char, char)>,
+    /// For each of its pairs, how often the line has it, and how often the
+    /// section of the file being looked at does. The second is scratch, and
+    /// zero between calls.
+    counts: HashMap<(char, char), (u32, u32)>,
 }
 
-/// How alike two lines are, from 0 (nothing shared) to 1 (the same): twice
-/// the pairs of neighbouring characters they share, over the pairs both
-/// have. Cheap enough to run over every line of a large file.
-fn likeness(wanted: &str, wanted_pairs: &[(char, char)], found: &str) -> f64 {
-    if wanted == found {
-        return 1.0;
-    }
-    let found_pairs = pairs(found);
-    if wanted_pairs.is_empty() || found_pairs.is_empty() {
-        return 0.0;
+impl Wanted {
+    fn new(line: &str) -> Self {
+        let chars: Vec<char> = line.trim().chars().take(MAX_WANTED_CHARS).collect();
+        let pairs = sorted_pairs(&chars);
+        let mut counts = HashMap::new();
+        for pair in &pairs {
+            counts.entry(*pair).or_insert((0, 0)).0 += 1;
+        }
+        Self {
+            chars,
+            pairs,
+            counts,
+        }
     }
 
-    let (mut shared, mut a, mut b) = (0_usize, 0, 0);
-    while a < wanted_pairs.len() && b < found_pairs.len() {
-        match wanted_pairs[a].cmp(&found_pairs[b]) {
-            std::cmp::Ordering::Less => a += 1,
-            std::cmp::Ordering::Greater => b += 1,
-            std::cmp::Ordering::Equal => {
-                shared += 1;
-                a += 1;
-                b += 1;
+    /// How alike the wanted line and the part of `line` most like it are,
+    /// and the character of `line` that part starts at.
+    ///
+    /// A line no longer than the wanted one is compared whole. A longer one
+    /// is compared section by section, each as long as the wanted line, so
+    /// a sentence is found in the middle of a paragraph that is one line.
+    fn nearest(&mut self, line: &str) -> (f64, usize) {
+        let lead = line.chars().take_while(|c| c.is_whitespace()).count();
+        // Bounded here as well: the lines after a close first line are
+        // compared too, and any of them can be enormous.
+        let found: Vec<char> = line.trim().chars().take(MAX_BYTES_SEARCHED).collect();
+        if found == self.chars {
+            return (1.0, lead);
+        }
+        if self.chars.len() < 2 || found.len() < 2 {
+            return (0.0, lead);
+        }
+        if found.len() <= self.chars.len() {
+            return (self.whole(&found), lead);
+        }
+        let (score, at) = self.best_section(&found);
+        (score, lead + at)
+    }
+
+    /// How alike the wanted line and all of `found` are.
+    fn whole(&self, found: &[char]) -> f64 {
+        let both = (self.pairs.len() + found.len() - 1) as f64;
+        // No more pairs can be shared than the shorter text has.
+        if 2.0 * (found.len() - 1) as f64 / both < CLOSE_ENOUGH {
+            return 0.0;
+        }
+        let found_pairs = sorted_pairs(found);
+        let (mut shared, mut a, mut b) = (0_usize, 0, 0);
+        while a < self.pairs.len() && b < found_pairs.len() {
+            match self.pairs[a].cmp(&found_pairs[b]) {
+                std::cmp::Ordering::Less => a += 1,
+                std::cmp::Ordering::Greater => b += 1,
+                std::cmp::Ordering::Equal => {
+                    shared += 1;
+                    a += 1;
+                    b += 1;
+                }
             }
         }
+        2.0 * shared as f64 / both
     }
-    2.0 * shared as f64 / (wanted_pairs.len() + found_pairs.len()) as f64
+
+    /// The section of `found`, as long as the wanted line, that is most like
+    /// it: how alike, and the character it starts at. `found` is the longer.
+    ///
+    /// The section moves along one character at a time, and the count of
+    /// shared pairs is kept up as a pair enters and a pair leaves, so the
+    /// whole line costs one pass.
+    fn best_section(&mut self, found: &[char]) -> (f64, usize) {
+        let width = self.chars.len() - 1;
+        let mut shared = 0_usize;
+        let mut best = (0_usize, 0_usize);
+        for entering in 0..found.len() - 1 {
+            if let Some((wanted, here)) =
+                self.counts.get_mut(&(found[entering], found[entering + 1]))
+            {
+                *here += 1;
+                if *here <= *wanted {
+                    shared += 1;
+                }
+            }
+            if entering >= width {
+                let leaving = entering - width;
+                if let Some((wanted, here)) =
+                    self.counts.get_mut(&(found[leaving], found[leaving + 1]))
+                {
+                    if *here <= *wanted {
+                        shared -= 1;
+                    }
+                    *here -= 1;
+                }
+            }
+            if entering + 1 >= width && shared > best.0 {
+                best = (shared, entering + 1 - width);
+            }
+        }
+        for (_, here) in self.counts.values_mut() {
+            *here = 0;
+        }
+        (best.0 as f64 / width as f64, best.1)
+    }
+
+    /// The quote for `line`, whose part most like the wanted line starts
+    /// near the character `start`.
+    ///
+    /// The exact start is the place nearby from which the file and the
+    /// wanted line agree for longest, and the place they stop agreeing is
+    /// what the quote keeps in view: in a long line, that is where the
+    /// reader has to look.
+    fn lined_up(&self, line: &str, index: usize, start: usize) -> Quote {
+        // Only the stretch around `start` is looked at, however long the
+        // line is.
+        let from = start.saturating_sub(ALIGN_REACH);
+        let nearby: Vec<char> = line
+            .chars()
+            .skip(from)
+            .take(2 * ALIGN_REACH + self.chars.len())
+            .collect();
+        let mut best = (0_usize, start);
+        for offset in 0..=(2 * ALIGN_REACH).min(nearby.len()) {
+            let same = nearby[offset..]
+                .iter()
+                .zip(&self.chars)
+                .take_while(|(found, wanted)| found == wanted)
+                .count();
+            if same > best.0 {
+                best = (same, from + offset);
+            }
+        }
+        let (same, at) = best;
+        if same < MIN_ALIGNED_CHARS {
+            return Quote {
+                index,
+                start,
+                focus: start,
+            };
+        }
+        Quote {
+            index,
+            start: at,
+            focus: if same < self.chars.len() {
+                at + same
+            } else {
+                at
+            },
+        }
+    }
+}
+
+/// The pairs of neighbouring characters in `chars`, sorted.
+fn sorted_pairs(chars: &[char]) -> Vec<(char, char)> {
+    let mut pairs: Vec<(char, char)> = chars.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 #[cfg(test)]
@@ -589,7 +1007,7 @@ if a {
 
         assert_eq!(
             answer,
-            "old_string was not found in the file, so nothing was changed, and no line in \
+            "old_string was not found in the file, so nothing was changed, and nothing in \
              the file is close to it. Read the file again before the next edit: it may \
              not say what you expect."
         );
@@ -618,13 +1036,297 @@ if a {
     }
 
     #[test]
-    fn a_very_long_line_is_cut() {
+    fn a_very_long_line_is_cut_around_the_place_it_differs() {
         let file = format!("let data = \"{}\";\n", "x".repeat(1000));
         let old = format!("let data = \"{}y\";", "x".repeat(999));
         let answer = not_found(&file, &old, "let data = \"\";");
 
         assert!(answer.len() < 600, "{} bytes", answer.len());
-        assert!(answer.contains("xxx...\n"), "{answer}");
+        // The two agree for a thousand characters; the end is where to look.
+        assert!(answer.contains("   1\t...xxx"), "{answer}");
+        assert!(answer.contains("xxx\";\nCopy old_string"), "{answer}");
+        assert!(
+            answer.ends_with("Long lines are cut at the dots."),
+            "{answer}"
+        );
+    }
+
+    /// A paragraph kept on one line, as prose and LaTeX often are: about
+    /// 1,500 characters, with the sentence of interest in the middle.
+    fn paragraph() -> String {
+        let filler = "The quick brown fox jumps over the lazy dog near the old stone bridge. ";
+        format!(
+            "{}She answered every question with great knowledge and uncommon patience. {}",
+            filler.repeat(10),
+            filler.repeat(10)
+        )
+    }
+
+    #[test]
+    fn a_sentence_inside_a_long_line_is_found_and_that_part_is_quoted() {
+        let file = format!("\\section{{One}}\n\n{}\n\n\\section{{Two}}\n", paragraph());
+        let answer = not_found(
+            &file,
+            "She answered every question with great sagacity and uncommon patience.",
+            "She answered each question wisely and patiently.",
+        );
+
+        assert!(
+            answer.contains("The closest text is at line 3:"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("answered every question with great knowledge and uncommon patience."),
+            "the part that is close is quoted, with the file's own word: {answer}"
+        );
+        assert!(answer.contains("   3\t..."), "{answer}");
+        assert!(
+            answer.ends_with("Long lines are cut at the dots."),
+            "{answer}"
+        );
+        assert!(answer.len() < 600, "{} bytes", answer.len());
+    }
+
+    #[test]
+    fn a_whole_long_line_with_one_word_wrong_is_quoted_where_it_differs() {
+        let file = format!("{}\n", paragraph());
+        let old = paragraph().replace("knowledge", "sagacity");
+
+        let answer = not_found(&file, &old, "A shorter paragraph altogether.");
+
+        assert!(
+            answer.contains("The closest text is at line 1:"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("with great knowledge and uncommon"),
+            "the place the two part ways is in view: {answer}"
+        );
+        assert!(answer.len() < 600, "{} bytes", answer.len());
+    }
+
+    #[test]
+    fn text_deep_in_a_long_line_with_other_whitespace_is_quoted_there() {
+        let file = format!("{}\n", paragraph());
+        let answer = not_found(
+            &file,
+            "with great  knowledge and\nuncommon patience.",
+            "with patience.",
+        );
+
+        assert!(
+            answer.contains("But line 1 has the same text with different whitespace"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("with great knowledge and uncommon patience."),
+            "{answer}"
+        );
+        assert!(answer.contains("   1\t..."), "{answer}");
+        assert!(
+            answer.ends_with("Long lines are cut at the dots."),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_line_break_spelled_as_a_backslash_and_a_letter_is_named() {
+        let answer = not_found(
+            FILE,
+            "    let total = width * height;\\n    total",
+            "    width * height",
+        );
+
+        assert_eq!(
+            answer,
+            "old_string was not found in the file, so nothing was changed. It has a \
+             backslash followed by the letter n where the file has none. With that read \
+             as a real line break, the text is at lines 2 to 3:\n   \
+             2\t    let total = width * height;\n   3\t    total\n\
+             Send line breaks and tabs as the characters themselves, not as a backslash \
+             and a letter."
+        );
+    }
+
+    #[test]
+    fn a_tab_spelled_as_a_backslash_and_a_letter_is_named() {
+        let file = "if ready {\n\tgo();\n}\n";
+
+        let answer = not_found(file, "if ready {\\n\\tgo();", "if ready {\\n\\tstop();");
+        assert!(
+            answer.contains("a backslash followed by the letter n or t where the file has none"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains(
+                "With those read as real line breaks and tabs, the text is at lines 1 to 2:"
+            ),
+            "{answer}"
+        );
+
+        let answer = not_found(file, "\\tgo();", "\\tstop();");
+        assert!(
+            answer.contains("With that read as a real tab, the text is at line 2:"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_spelled_line_break_with_other_whitespace_wrong_too_says_both() {
+        let answer = not_found(
+            FILE,
+            "let total = width * height;\\ntotal",
+            "width * height",
+        );
+
+        assert!(
+            answer.contains(
+                "With that read as a real line break, the same text with different \
+                 whitespace is at lines 2 to 3:"
+            ),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_backslash_and_a_letter_the_file_really_has_is_not_taken_for_a_line_break() {
+        // LaTeX is full of them. The typo is elsewhere, and the answer is
+        // the closest text, not a word about line breaks.
+        let file = "\\noindent The first paragraph.\n\\textbf{Bold} and \\newline more.\n";
+
+        let answer = not_found(file, "\\noindent The frist paragraph.", "\\noindent One.");
+        assert!(!answer.contains("backslash"), "{answer}");
+        assert!(
+            answer.contains("The closest text is at line 1:"),
+            "{answer}"
+        );
+
+        let answer = not_found(
+            file,
+            "\\textbf{Bold} and \\newline mroe.",
+            "\\textbf{Bold}.",
+        );
+        assert!(!answer.contains("backslash"), "{answer}");
+        assert!(
+            answer.contains("The closest text is at line 2:"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_file_too_large_to_search_is_not_said_to_hold_nothing_close() {
+        let file: String = (0..MAX_LINES_SEARCHED + 10)
+            .map(|n| format!("row {n}\n"))
+            .collect();
+
+        let answer = not_found(&file, "SELECT name FROM users", "SELECT id FROM users");
+
+        assert_eq!(
+            answer,
+            "old_string was not found in the file, so nothing was changed. The file is too \
+             large to look through all of it for the closest text, and nothing in the part \
+             that was searched is close. Read the part you mean to change before the next \
+             edit."
+        );
+    }
+
+    #[test]
+    fn the_search_stops_at_its_limits_and_says_when_it_did() {
+        let lines = ["alpha beta", "gamma delta", "the wanted text here", "omega"];
+        let wanted = "the wanted test here";
+
+        // Within the limits the text is found, and nothing close is nothing.
+        assert!(matches!(
+            closest_within(&lines, wanted, 10, 1000),
+            Closest::At(_)
+        ));
+        assert_eq!(
+            closest_within(&lines, "zzzz yyyy", 10, 1000),
+            Closest::Nowhere
+        );
+
+        // Past the line limit, or the byte limit, it is not looked at.
+        assert_eq!(
+            closest_within(&lines, wanted, 2, 1000),
+            Closest::NotInThePartSearched
+        );
+        assert_eq!(
+            closest_within(&lines, wanted, 10, 15),
+            Closest::NotInThePartSearched
+        );
+        // A file searched to its very end has nothing left to be unsure of.
+        let all: usize = lines.iter().map(|line| line.len()).sum();
+        assert_eq!(
+            closest_within(&lines, "zzzz yyyy", 4, all),
+            Closest::Nowhere
+        );
+    }
+
+    #[test]
+    fn one_enormous_line_is_searched_as_far_as_the_limit() {
+        let line = format!("{} ", paragraph()).repeat(4);
+        let sentence = "with great sagacity and uncommon patience.";
+        let at = line.find("with great knowledge").expect("the sentence");
+
+        // The limit falls after the sentence: it is found.
+        assert!(matches!(
+            closest_within(&[&line], sentence, 10, at + 200),
+            Closest::At(_)
+        ));
+        // The limit falls before it: the rest of the line is not looked at.
+        assert_eq!(
+            closest_within(&[&line], sentence, 10, at - 200),
+            Closest::NotInThePartSearched
+        );
+        // A limit inside a character is moved back to the character's start.
+        assert_eq!(
+            closest_within(&["ééééé"], "zzzz yyyy", 10, 3),
+            Closest::NotInThePartSearched
+        );
+    }
+
+    #[test]
+    fn looking_inside_one_long_line_leaves_nothing_behind_for_the_next() {
+        let line = paragraph();
+        let mut wanted = Wanted::new("with great sagacity and uncommon patience.");
+
+        let first = wanted.nearest(&line);
+        let again = wanted.nearest(&line);
+
+        assert_eq!(first, again);
+        assert!(first.0 > 0.7, "{first:?}");
+        assert!(wanted.counts.values().all(|(_, here)| *here == 0));
+    }
+
+    #[test]
+    fn a_short_line_is_shown_whole_wherever_the_text_of_interest_is() {
+        assert_eq!(
+            part_of("let x = 1;", 4, 8),
+            ("let x = 1;".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn the_part_shown_of_a_long_line_has_dots_only_where_it_was_cut() {
+        let line: String = ('a'..='z').cycle().take(400).collect();
+
+        let (start, _) = part_of(&line, 0, 0);
+        assert!(
+            !start.starts_with("...") && start.ends_with("..."),
+            "{start}"
+        );
+        assert_eq!(start.chars().count(), MAX_LINE_CHARS + 3);
+
+        let (middle, _) = part_of(&line, 200, 200);
+        assert!(
+            middle.starts_with("...") && middle.ends_with("..."),
+            "{middle}"
+        );
+        assert_eq!(middle.chars().nth(3 + LEAD_CHARS), line.chars().nth(200));
+
+        let (end, cut) = part_of(&line, 390, 399);
+        assert!(end.starts_with("...") && !end.ends_with("..."), "{end}");
+        assert!(end.ends_with(&line[390..]) && cut, "{end}");
     }
 
     #[test]

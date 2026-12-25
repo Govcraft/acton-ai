@@ -35,7 +35,6 @@ async fn only_compatible_providers_send_configured_top_k_in_both_modes() -> Resu
     let defaults = SamplingParams::new().with_seed(42).with_temperature(1.0);
     for (config, supports_top_k) in [
         (ProviderConfig::openai_compatible(&url, "local"), true),
-        (ProviderConfig::ollama("local").with_base_url(&url), true),
         (ProviderConfig::openai("key").with_base_url(&url), false),
     ] {
         let client = build_client(&config)?;

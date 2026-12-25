@@ -873,7 +873,7 @@ impl MemoryStore {
     /// Callers turn the error into a reply so that a request issued before
     /// initialization completes, or during shutdown, gets a definite answer
     /// instead of silence.
-    fn ready_connection(&self) -> Result<Connection, PersistenceError> {
+    pub(super) fn ready_connection(&self) -> Result<Connection, PersistenceError> {
         if self.shutting_down {
             return Err(PersistenceError::shutting_down());
         }
@@ -889,10 +889,10 @@ impl MemoryStore {
 // =============================================================================
 
 /// Both immediate replies and database operations run in the actor.
-type ReplyFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+pub(super) type ReplyFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Sends a reply that is already known without touching the database.
-fn reply_now<M>(reply: OutboundEnvelope, message: M) -> ReplyFuture
+pub(super) fn reply_now<M>(reply: OutboundEnvelope, message: M) -> ReplyFuture
 where
     M: ActonMessage + 'static,
 {
@@ -918,6 +918,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     configure_state_handlers(builder);
     configure_memory_write_handlers(builder);
     configure_memory_read_handlers(builder);
+    super::fact_store::configure_fact_handlers(builder);
     configure_checkpoint_write_handlers(builder);
     configure_checkpoint_read_handlers(builder);
 }

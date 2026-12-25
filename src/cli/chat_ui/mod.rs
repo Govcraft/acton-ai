@@ -25,6 +25,7 @@ pub mod style;
 mod text;
 pub mod tool_render;
 mod tool_view;
+mod viewer;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -166,7 +167,7 @@ pub const SCREEN_NOTE: &str = "\
 DISPLAY: Your answers appear in a terminal that formats Markdown: headings, lists, tables, and \
 code blocks, colored by language when the fence names one. A shell command's output is shown in \
 its own colors, but when it has more than 5 lines the person sees only its first and last \
-lines: put what they must see in your answer. If asked for colored text, write ANSI color codes \
+lines until they press Ctrl+O: put what they must see in your answer. If asked for colored text, write ANSI color codes \
 in a code block; never put them in ordinary code.";
 
 /// Whether an interactive chat in this terminal formats what the model
