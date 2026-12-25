@@ -785,6 +785,25 @@ mod tests {
     }
 
     #[test]
+    fn an_image_costs_a_flat_estimate_not_the_length_of_its_data() {
+        // A megabyte of image data would be a quarter of a million tokens if
+        // it were counted as text.
+        let big = Image::from_bytes("image/png", &vec![0_u8; 1_000_000]);
+        let text_only = Message::user("describe this");
+        let pictured = Message::user(crate::messages::Content::from("describe this").image(big));
+
+        let estimator = CharRatioEstimator::default();
+        let text_tokens = estimator.estimate_message(&text_only);
+        assert_eq!(
+            estimator.estimate_message(&pictured),
+            text_tokens + DEFAULT_IMAGE_TOKENS
+        );
+
+        let tuned = CharRatioEstimator::default().with_image_tokens(300);
+        assert_eq!(tuned.estimate_message(&pictured), text_tokens + 300);
+    }
+
+    #[test]
     fn an_oversized_tool_result_is_rewritten_not_dropped() {
         // One exchange whose tool result alone dwarfs the window: dropping
         // it wholesale would hand the provider an empty history mid-turn.

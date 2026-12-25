@@ -34,6 +34,11 @@ mod sse;
 
 #[cfg(feature = "transport")]
 pub use anthropic::AnthropicClient;
+/// The attribute an implementation of [`LLMClient`] is written with,
+/// re-exported so a custom client does not need its own dependency on
+/// `async-trait`.
+#[cfg(feature = "client")]
+pub use async_trait::async_trait;
 #[cfg(feature = "client")]
 pub use client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 #[cfg(feature = "transport")]

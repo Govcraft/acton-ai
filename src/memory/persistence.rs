@@ -2046,4 +2046,122 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(snapshot.system_prompt, deserialized.system_prompt);
         assert_eq!(snapshot.conversation.len(), deserialized.conversation.len());
     }
+
+    fn png() -> crate::messages::Image {
+        crate::messages::Image::from_bytes(
+            "image/png",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+    }
+
+    /// The `content_parts` column of every message row, oldest first.
+    async fn stored_parts(conn: &Connection) -> Vec<(String, Option<String>)> {
+        let mut rows = conn
+            .query(
+                "SELECT content, content_parts FROM messages ORDER BY rowid ASC",
+                (),
+            )
+            .await
+            .expect("the rows read");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.expect("the rows read") {
+            out.push((
+                row.get(0).expect("content is text"),
+                row.get(1).expect("content_parts is text or null"),
+            ));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_message_with_an_image_comes_back_with_its_parts_in_order() {
+        let conn = fresh_connection().await;
+        let conversation = create_conversation(&conn, &AgentId::new())
+            .await
+            .expect("creating succeeds");
+
+        let plain = Message::user("just text");
+        let pictured = Message::user(Content::from("before").image(png()).text("after").image(
+            crate::messages::Image::from_url("https://example.com/a.png"),
+        ));
+        let answer = Message::assistant("a square");
+        for message in [&plain, &pictured, &answer] {
+            save_message(&conn, &conversation, message)
+                .await
+                .expect("saving succeeds");
+        }
+
+        let loaded = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("loading succeeds");
+        assert_eq!(loaded, vec![plain, pictured, answer]);
+
+        // A text-only message is the row it always was: its text in
+        // `content` and nothing beside it. Only the message with images
+        // fills the new column, and its `content` still holds the text for
+        // anything that reads the table as text.
+        let rows = stored_parts(&conn).await;
+        assert_eq!(rows[0], ("just text".to_string(), None));
+        assert_eq!(rows[1].0, "before\nafter");
+        assert!(rows[1]
+            .1
+            .as_deref()
+            .is_some_and(|json| json.contains("image/png")));
+        assert_eq!(rows[2], ("a square".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn a_session_written_before_images_existed_opens_and_takes_images() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        // The messages table here is the one every version up to 0.42
+        // created: no `content_parts` column.
+        conn.execute_batch(V2_SESSIONS)
+            .await
+            .expect("the old schema applies");
+        let conversation = ConversationId::new();
+        conn.execute_batch(&format!(
+            "INSERT INTO conversations (id, agent_id) VALUES ('{conversation}', 'a');
+             INSERT INTO messages (id, conversation_id, role, content)
+                 VALUES ('m1', '{conversation}', 'user', 'an old question');
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls)
+                 VALUES ('m2', '{conversation}', 'assistant', 'an old answer', NULL);"
+        ))
+        .await
+        .expect("old rows insert");
+        assert!(!has_column(
+            &table_columns(&conn, "messages").await.unwrap(),
+            MESSAGE_PARTS_COLUMN
+        ));
+
+        initialize_schema(&conn).await.expect("the upgrade applies");
+        // Applying it again changes nothing.
+        initialize_schema(&conn)
+            .await
+            .expect("the upgrade is idempotent");
+        assert_eq!(schema_version(&conn).await, SCHEMA_VERSION);
+
+        let old = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("old rows load");
+        assert_eq!(
+            old,
+            vec![
+                Message::user("an old question"),
+                Message::assistant("an old answer")
+            ]
+        );
+
+        let pictured = Message::user(Content::from("and this picture?").image(png()));
+        save_message(&conn, &conversation, &pictured)
+            .await
+            .expect("the upgraded table takes an image");
+        let all = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("everything loads");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2], pictured);
+    }
 }

@@ -30,6 +30,12 @@ pub struct ChatArgs {
     #[arg(short, long)]
     pub message: Option<String>,
 
+    /// Image file to send with the message (repeatable). JPEG, PNG, GIF or
+    /// WebP. Needs --message or piped input, and a model that accepts
+    /// images. The images stay in the session.
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
+
     /// System prompt override.
     #[arg(long)]
     pub system: Option<String>,
@@ -213,13 +219,14 @@ pub async fn execute<'a>(
                 "sending message",
             );
             // Single-shot mode: send one message and output response
-            let response = conv.send(&msg).await?;
+            let content = super::message_with_images(&msg, &args.images)?;
+            let response = conv.send(content.clone()).await?;
 
             // Persist user message, any compaction summaries the turn
             // produced, and the assistant response. Storing the summary rows
             // keeps the session transparent: a stored conversation records
             // that — and what — the model was told it forgot.
-            let user_msg = Message::user(&msg);
+            let user_msg = Message::user(content);
             let assistant_msg = Message::assistant(&response.text);
             persistence::save_message(&conn, &conversation_id, &user_msg).await?;
             for record in &response.compactions {
@@ -248,6 +255,15 @@ pub async fn execute<'a>(
             // Interactive mode — only valid when stdin is a TTY
             if !OutputWriter::stdin_is_tty() {
                 return Err(CliError::no_input());
+            }
+            // An image belongs to one message, and in the interactive loop
+            // there is not one yet. Refusing is better than attaching it to
+            // whatever happens to be typed first.
+            if !args.images.is_empty() {
+                return Err(CliError::configuration(
+                    "--image needs a message to go with: add --message \"...\" or pipe the \
+                     message on stdin",
+                ));
             }
 
             tracing::info!(mode = "interactive", "entering chat loop");

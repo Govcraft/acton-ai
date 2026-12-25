@@ -565,3 +565,76 @@ fn read_trail(path: &Path) -> Vec<AuditEntry> {
     let contents = std::fs::read_to_string(path).expect("the trail must exist");
     acton_ai::audit::parse_entries(&contents).expect("the trail must parse")
 }
+
+// =============================================================================
+// An image in the interrupted turn is still there when it resumes
+// =============================================================================
+
+#[tokio::test]
+async fn a_resumed_turn_sends_the_image_the_interrupted_turn_was_asked_about() {
+    let server = MockServer::start(vec![Round::text("the chart shows growth")]).await;
+    let ai = launch_with_checkpoints(&server, "resume-image", ":memory:", {
+        ResumePolicy::ResumeOnRequest
+    })
+    .await;
+    let store = ai.checkpoint_store().expect("checkpointing is configured");
+
+    let chart = Image::from_bytes(
+        "image/png",
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    );
+    let mut record = interrupted_record(
+        PendingRound {
+            assistant_text: "noting it first".to_string(),
+            calls: vec![pending_call(
+                "call_1",
+                "chart seen",
+                PendingCallState::Completed {
+                    result: "\"noted\"".to_string(),
+                },
+            )],
+        },
+        vec![ExecutedToolCall::success(
+            "call_1",
+            "note",
+            json!({ "text": "chart seen" }),
+            json!("noted"),
+        )],
+    );
+    record.messages = vec![Message::user(
+        Content::from("what does this chart show?").image(chart.clone()),
+    )];
+    save_record(&store, record.clone()).await;
+
+    // The store hands back exactly what was saved, image included.
+    let stored = load_record(&store, &record.id).await.expect("stored");
+    assert_eq!(stored.messages, record.messages);
+
+    let response = ai
+        .resume_turn(stored)
+        .expect("the runtime is checkpointing")
+        .with_tool(note_tool(), |_args| async move { Ok(json!("unused")) })
+        .collect()
+        .await
+        .expect("the resumed turn must complete");
+    assert_eq!(response.text, "the chart shows growth");
+
+    // The one request the resume made carries the image on the wire, as the
+    // OpenAI-compatible client sends it: an `image_url` part holding a data
+    // URI, after the text it was attached to.
+    assert_eq!(server.request_count(), 1);
+    let request = &server.requests()[0];
+    let user = request["messages"]
+        .as_array()
+        .expect("the request carries messages")
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("the user message is sent");
+    assert_eq!(user["content"][0]["type"], "text");
+    assert_eq!(user["content"][0]["text"], "what does this chart show?");
+    assert_eq!(user["content"][1]["type"], "image_url");
+    assert_eq!(
+        user["content"][1]["image_url"]["url"],
+        chart.to_url().as_ref()
+    );
+}

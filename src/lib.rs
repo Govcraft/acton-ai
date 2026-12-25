@@ -180,7 +180,7 @@ pub mod prelude {
     };
     pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
-        AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest, ExtraBody,
+        async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest, ExtraBody,
         FailoverEvent, InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError,
         LLMErrorKind, LLMEventStream, LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig,
         ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
