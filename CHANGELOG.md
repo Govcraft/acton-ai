@@ -377,6 +377,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The interactive chat starts with the name in block letters two rows high,
+  "ACTON" in the violet of the website's logo. The facts under it are the
+  same as before, set as `session dev (resumed, 46 msg) · provider gemma`
+  and `~/code/app · approval ask · sandbox on · AGENTS.md`, and move to the
+  next row where the window is too narrow for them. A window under about 35
+  columns gets the name in ordinary letters, and so does `TERM=dumb`, with
+  nothing outside ASCII. With `NO_COLOR` the banner and the line that says
+  how to resume a session are now shown without colours; before, they were
+  left out.
 - `LLMStreamEnd` has a new field, `failure_reason`: what the caller of a turn
   may be told about a failed round, in the runtime's own words. It is set for
   a refused API key and `None` otherwise. Code that builds an `LLMStreamEnd`
