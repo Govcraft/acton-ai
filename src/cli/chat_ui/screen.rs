@@ -171,6 +171,9 @@ struct Running {
     began: Instant,
     /// Whether the call is still waiting for the person's OK.
     waiting: bool,
+    /// Whether the person was shown the change this call makes when they
+    /// were asked about it.
+    seen: bool,
 }
 
 #[derive(Debug)]
@@ -503,6 +506,7 @@ impl Screen {
             args: call.arguments.clone(),
             began: now,
             waiting: false,
+            seen: false,
         });
         self.step(Step::Tool, now);
     }
@@ -566,7 +570,10 @@ impl Screen {
             }
         }
         let note = Line::of(if view.failed { Tone::Bad } else { Tone::Dim }, note);
-        let mut body = view.body;
+        // An edit the person has just read line by line in the question
+        // is not drawn a second time under its result.
+        let seen = ran.as_ref().is_some_and(|ran| ran.seen) && !view.failed;
+        let mut body = if seen { Vec::new() } else { view.body };
         // The note ends the call's line, in a column that a wide terminal
         // does not move out of sight of the name.
         let room = self.width.saturating_sub(1).min(NOTE_COLUMN);
@@ -633,8 +640,10 @@ impl Screen {
         head.push(Tone::Strong, invocation.tool_name.replace('\n', " "));
         head.push(Tone::Dim, "  needs your OK");
         self.print(Block::Tool, head, 6);
-        for row in question::describe(invocation).lines() {
-            self.print(Block::Tool, Line::plain("      ").with(Tone::Plain, row), 6);
+        for row in question::rows(invocation) {
+            let mut line = Line::plain("      ");
+            line.0.extend(row.0);
+            self.print(Block::Tool, line, 8);
         }
         if let Some(tool) = self
             .running
@@ -642,6 +651,7 @@ impl Screen {
             .find(|tool| tool.id == invocation.tool_call_id)
         {
             tool.waiting = true;
+            tool.seen = question::shows_an_edit(invocation);
         }
         self.asking.push_back(Asking {
             ticket,
@@ -1605,6 +1615,49 @@ mod tests {
         screen.turn_over(Ended::Completed, now);
         let lines = printed(&screen.take_effects());
         assert!(lines.contains(&"● Goodbye!".to_string()), "{lines:?}");
+    }
+
+    #[test]
+    fn an_edit_read_in_the_question_is_not_drawn_again_under_its_result() {
+        let now = Instant::now();
+        let diff = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let edit = |id: &str| ToolCall {
+            id: id.to_string(),
+            name: "edit_file".to_string(),
+            arguments: serde_json::json!({
+                "path": "a.txt", "old_string": "old", "new_string": "new"
+            }),
+        };
+        let result =
+            |id: &str| finished(id, "edit_file", Some(serde_json::json!({ "diff": diff })));
+
+        // Asked about: the question shows the lines, the result only counts.
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&edit("call_1"), now);
+        screen.asked(
+            7,
+            &ToolInvocation {
+                arguments: edit("call_1").arguments,
+                ..invocation("edit_file")
+            },
+            now,
+        );
+        let asked = printed(&screen.take_effects());
+        assert!(asked.contains(&"      - old".to_string()), "{asked:?}");
+        assert!(asked.contains(&"      + new".to_string()), "{asked:?}");
+        screen.tool_finished(&result("call_1"), now);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("+1 −1"), "{lines:?}");
+
+        // Allowed without a question: the result shows the lines.
+        let mut screen = self::screen();
+        screen.turn_began(now);
+        screen.tool_called(&edit("c2"), now);
+        screen.tool_finished(&result("c2"), now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines.len() > 1, "{lines:?}");
     }
 
     #[test]

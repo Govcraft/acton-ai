@@ -409,6 +409,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the start and the end of its output. A path inside the workspace is
     shown without the workspace. A finished turn ends with its tool calls,
     time and tokens.
+  - A question about a file edit shows the lines that go and the lines that
+    come, and one about a new file shows the lines it writes, instead of the
+    raw arguments. Every other argument is still listed. An edit you
+    approved this way is not drawn a second time under its result.
   - When a turn is stopped, a tool that had started says `stopped` and one
     that was still waiting for an answer says `not run`.
   - A plan the model sends again without changes is not printed again.
@@ -438,6 +442,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   three lines around each place, and `@@` headers that say where. It used to
   compare the files line by line, so one added line marked every line after
   it as changed.
+- `edit_file` spends at most half a second working out its diff. Past that
+  the diff is coarser, and still correct.
 - **Breaking:** An empty final answer no longer counts as a finished turn.
   When the model ends its turn with no text and no tool call, it is asked to
   answer, up to twice. If it still says nothing, the turn fails with the new
