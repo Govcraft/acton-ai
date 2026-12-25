@@ -454,15 +454,16 @@ async fn take_turn(
         Err(failure) => {
             // The message, and any tool calls that finished before the
             // failure, are part of the session.
-            flush_new_messages(ctx.conv, persist, cursor).await?;
+            flush_new_messages(ctx.conv, persist, cursor, &[]).await?;
             report_failed_turn(failure, ctx.theme);
             return Ok(Next::Prompt);
         }
     };
-    if let TurnOutcome::Completed(ref records) = outcome {
-        persist_compactions(records, persist).await?;
-    }
-    flush_new_messages(ctx.conv, persist, cursor).await?;
+    let records: &[crate::memory::CompactionRecord] = match &outcome {
+        TurnOutcome::Completed(records) => records,
+        _ => &[],
+    };
+    flush_new_messages(ctx.conv, persist, cursor, records).await?;
     if matches!(outcome, TurnOutcome::Completed(_)) && ctx.conv.should_exit() {
         return Ok(Next::Exit);
     }
@@ -587,50 +588,62 @@ enum TurnSelectResult {
     Canceled,
 }
 
-/// Persist the compaction summaries a turn produced, ahead of the turn's own
-/// rows: each summary stands in for history *older* than the turn, so that is
-/// where it reads correctly on reload. No-op when no persist context was
-/// supplied (e.g. tests driving the loop directly).
-async fn persist_compactions(
-    records: &[crate::memory::CompactionRecord],
-    persist: &Option<PersistCtx<'_>>,
-) -> Result<(), ActonAIError> {
-    let Some(ctx) = persist.as_ref() else {
-        return Ok(());
-    };
-    for record in records {
-        persistence::save_message(ctx.conn, ctx.conversation_id, &record.as_message())
-            .await
-            .map_err(|e| {
-                ActonAIError::prompt_failed(format!("failed to save compaction summary: {e}"))
-            })?;
-    }
-    Ok(())
-}
-
-/// Persist messages added since the last flush. No-op when no persist
-/// context was supplied (e.g. tests driving the loop directly).
+/// Saves what a turn added to the conversation: the message that was sent,
+/// the summaries the turn made, and the answer when there is one. No-op
+/// when no persist context was supplied (e.g. tests driving the loop
+/// directly).
+///
+/// In that order, which is the order they happened in. Each summary is
+/// saved with the number of earlier messages it replaced, so the session
+/// reads back as the conversation held it: see
+/// [`persistence::load_conversation_history`].
+///
+/// A turn with no summary added messages at the end of the history, from
+/// `cursor` on. A turn with one left the history shorter than it found it,
+/// so a position from before the turn no longer says what is new. The
+/// conversation keeps the message that was sent and its answer as the last
+/// two, after the summary and what it kept, and those are the two to save.
 async fn flush_new_messages(
     conv: &Conversation,
     persist: &Option<PersistCtx<'_>>,
     cursor: &mut usize,
+    records: &[crate::memory::CompactionRecord],
 ) -> Result<(), ActonAIError> {
     let Some(ctx) = persist.as_ref() else {
         return Ok(());
     };
     let history = conv.history();
-    if history.len() <= *cursor {
+    let from = if records.is_empty() {
+        *cursor
+    } else {
+        history.len().saturating_sub(2)
+    };
+    if history.len() <= from {
         return Ok(());
     }
-    for msg in &history[*cursor..] {
-        persistence::save_message(ctx.conn, ctx.conversation_id, msg)
+    let (asked, answered) = history[from..].split_at(1);
+    save_messages(ctx, asked).await?;
+    for record in records {
+        persistence::save_compaction(ctx.conn, ctx.conversation_id, record)
             .await
-            .map_err(|e| ActonAIError::prompt_failed(format!("failed to save message: {e}")))?;
+            .map_err(|e| {
+                ActonAIError::prompt_failed(format!("failed to save compaction summary: {e}"))
+            })?;
     }
+    save_messages(ctx, answered).await?;
     persistence::touch_session(ctx.conn, ctx.session_name, ctx.time.now())
         .await
         .map_err(|e| ActonAIError::prompt_failed(format!("failed to touch session: {e}")))?;
     *cursor = history.len();
+    Ok(())
+}
+
+async fn save_messages(ctx: &PersistCtx<'_>, messages: &[Message]) -> Result<(), ActonAIError> {
+    for msg in messages {
+        persistence::save_message(ctx.conn, ctx.conversation_id, msg)
+            .await
+            .map_err(|e| ActonAIError::prompt_failed(format!("failed to save message: {e}")))?;
+    }
     Ok(())
 }
 
@@ -663,6 +676,121 @@ fn preview(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
+    use crate::memory::{
+        CompactionConfig, ContextWindow, ContextWindowConfig, PersistenceConfig, COMPACTION_NOTICE,
+        COMPACTION_PROMPT,
+    };
+    use crate::messages::StopReason;
+
+    /// Answers every question in a line, and a summarization in another.
+    #[derive(Debug)]
+    struct Scripted;
+
+    #[async_trait::async_trait]
+    impl LLMClient for Scripted {
+        async fn send_request(
+            &self,
+            request: ClientRequest<'_>,
+        ) -> Result<LLMClientResponse, LLMError> {
+            let summarizing = request
+                .messages
+                .iter()
+                .any(|message| message.text().contains(COMPACTION_PROMPT));
+            let text = if summarizing {
+                "they talked".to_string()
+            } else {
+                format!("answer {}", "reply ".repeat(60))
+            };
+            Ok(LLMClientResponse::new(text, StopReason::EndTurn))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    /// The chat saves a turn by its place in the history, and a turn that is
+    /// summarized leaves the history shorter than it found it. Every message
+    /// must still be saved once, and the session must read back as the
+    /// conversation holds it, whichever turn it is left on.
+    #[tokio::test]
+    async fn every_turn_is_saved_once_through_summaries_and_reads_back_as_it_was_left() {
+        let ai = ActonAI::builder()
+            .app_name("chat-saves-through-summaries")
+            .provider_client(
+                "mine",
+                ProviderConfig::custom("scripted-model"),
+                std::sync::Arc::new(Scripted),
+            )
+            .context_window(ContextWindow::new(ContextWindowConfig {
+                max_tokens: 4_000,
+                reserved_for_response: 0,
+                ..ContextWindowConfig::default()
+            }))
+            .compaction(CompactionConfig::default())
+            .launch()
+            .await
+            .expect("a runtime with a supplied client must launch");
+        let conv = ai.conversation().build().await;
+
+        let (_db, conn) = persistence::connect(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        persistence::initialize_schema(&conn).await.expect("schema");
+        let agent = crate::types::AgentId::new();
+        let conversation_id = persistence::create_session(&conn, "main", &agent, None, None)
+            .await
+            .expect("a session");
+        let persist = Some(PersistCtx {
+            conn: &conn,
+            conversation_id: &conversation_id,
+            session_name: "main",
+            time: ai.time_source(),
+        });
+
+        let mut cursor = conv.len();
+        let mut summaries = 0;
+        for turn in 1..=30 {
+            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
+            let response = conv.send(asked).await.expect("the turn answers");
+            summaries += response.compactions.len();
+            flush_new_messages(&conv, &persist, &mut cursor, &response.compactions)
+                .await
+                .expect("the turn is saved");
+
+            let resumed = persistence::load_conversation_history(&conn, &conversation_id)
+                .await
+                .expect("loads");
+            assert_eq!(resumed, conv.history(), "after turn {turn}");
+        }
+        assert!(summaries >= 2, "{summaries} summaries");
+
+        // Each question and each answer is there once, in order, with the
+        // summaries between a question and its answer.
+        let saved = persistence::load_conversation_messages(&conn, &conversation_id)
+            .await
+            .expect("loads");
+        assert_eq!(saved.len(), 60 + summaries);
+        let questions: Vec<String> = saved
+            .iter()
+            .filter(|message| message.text().starts_with("ask "))
+            .map(|message| message.text()[..6].to_string())
+            .collect();
+        let expected: Vec<String> = (1..=30).map(|turn| format!("ask {turn:02}")).collect();
+        assert_eq!(questions, expected);
+        for (index, message) in saved.iter().enumerate() {
+            if message.text().starts_with(COMPACTION_NOTICE) {
+                assert!(saved[index - 1].text().starts_with("ask "), "row {index}");
+                assert!(
+                    saved[index + 1].text().starts_with("answer "),
+                    "row {index}"
+                );
+            }
+        }
+
+        ai.shutdown().await.expect("clean shutdown");
+    }
 
     #[test]
     fn sanitize_session_rejects_path_separators() {

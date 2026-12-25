@@ -90,6 +90,15 @@ pub const KEPT_REQUESTS_NOTICE: &str =
     "[the user's own words] The user's messages from the summarized part follow word for \
      word, oldest first. Where the summary and these differ, these are right.";
 
+/// Stands between two of the user's messages under [`KEPT_REQUESTS_NOTICE`].
+///
+/// The next summary has to choose among those messages again: the first is
+/// what the session set out to do, and the rest give way from the oldest.
+/// Joined with a blank line they read back as one message, which was kept
+/// or dropped whole, and the first request went with it once the lot
+/// outgrew its share.
+const KEPT_REQUEST_SEPARATOR: &str = "\n\n---\n\n";
+
 /// The least a pass must have to fold: one part in this many of the budget.
 ///
 /// A summary is a paid request. When what must stay word for word, and the
@@ -469,7 +478,8 @@ impl CompactionPlan {
             parts.push(summary);
         }
         parts.push(KEPT_REQUESTS_NOTICE);
-        parts.extend(self.kept_requests.iter().map(String::as_str));
+        let kept = self.kept_requests.join(KEPT_REQUEST_SEPARATOR);
+        parts.push(&kept);
         parts.join("\n\n")
     }
 
@@ -569,14 +579,30 @@ impl CompactionRecord {
     /// result exactly once.
     #[must_use]
     pub fn adopt(&self, history: &[Message]) -> Vec<Message> {
-        let (system, rest) = split_leading_system(history);
-        let dropped = self.elided_prefix_len.min(rest.len());
-        let mut adopted = Vec::with_capacity(rest.len() - dropped + 2);
-        adopted.extend(system);
-        adopted.push(self.as_message());
-        adopted.extend(rest[dropped..].iter().cloned());
-        adopted
+        adopt_summary(history, self.as_message(), self.elided_prefix_len)
     }
+}
+
+/// Puts a summary message in place of the first `elided_prefix_len` messages
+/// of `history` after a leading system message, as
+/// [`CompactionRecord::adopt`] does.
+///
+/// For a history read back from storage, where the summary is a message
+/// already and the count was saved beside it: applying each stored summary
+/// in order gives the history the session held when it was left.
+#[must_use]
+pub fn adopt_summary(
+    history: &[Message],
+    summary: Message,
+    elided_prefix_len: usize,
+) -> Vec<Message> {
+    let (system, rest) = split_leading_system(history);
+    let dropped = elided_prefix_len.min(rest.len());
+    let mut adopted = Vec::with_capacity(rest.len() - dropped + 2);
+    adopted.extend(system);
+    adopted.push(summary);
+    adopted.extend(rest[dropped..].iter().cloned());
+    adopted
 }
 
 // =============================================================================
@@ -737,11 +763,13 @@ fn kept_requests(
 fn own_words(text: &str) -> Vec<&str> {
     let mut parts = text.split(COMPACTION_NOTICE);
     let before = parts.next().unwrap_or_default();
-    let carried = parts.filter_map(|summarized| {
-        summarized
-            .split_once(KEPT_REQUESTS_NOTICE)
-            .map(|(_, kept)| kept)
-    });
+    let carried = parts
+        .filter_map(|summarized| {
+            summarized
+                .split_once(KEPT_REQUESTS_NOTICE)
+                .map(|(_, kept)| kept)
+        })
+        .flat_map(|kept| kept.split(KEPT_REQUEST_SEPARATOR));
     std::iter::once(before)
         .chain(carried)
         .map(|words| {

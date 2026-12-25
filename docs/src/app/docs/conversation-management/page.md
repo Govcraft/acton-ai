@@ -404,6 +404,31 @@ INFO acton_ai::prompt: compacted conversation history to stay within the context
 
 The `CollectedResponse` a turn returns carries one `CompactionRecord` per pass, with the summary text and the measured effect; `record.as_message()` is the exact marked message the model saw, ready to store. The CLI's `chat` and `run-job` sessions persist those rows automatically, so a stored session records that — and what — the model was told it forgot.
 
+### Across turns
+
+A `Conversation` takes each summary in place of the messages it covers, so the next turn starts from the summary and the exchanges kept after it. A long session pays for a summary each time it fills the budget again, not on every turn. `Conversation::history()` then opens with the summary message, and the message you sent and its answer are always the last two. A summary that a failed or cancelled turn paid for is not kept: the history stays as it was, and the next turn asks again.
+
+The records a `Conversation` hands back count what each summary replaced in the conversation's own history (`elided_prefix_len`). To store a session and resume it as it was left, save each turn in the order it happened, and load it back with the summaries applied:
+
+```rust
+use acton_ai::memory::persistence::{load_conversation_history, save_compaction, save_message};
+
+save_message(&conn, &id, &Message::user(question)).await?;
+for record in &response.compactions {
+    save_compaction(&conn, &id, record).await?;
+}
+save_message(&conn, &id, &Message::assistant(&response.text)).await?;
+
+// Later: what the conversation held, with each summary standing in for
+// what it covers.
+let history = load_conversation_history(&conn, &id).await?;
+let conversation = runtime.conversation().restore(history).build().await;
+```
+
+Nothing is removed from the store. `load_conversation_messages` still returns every message ever saved, and `acton-ai session` shows them. `acton-ai chat` saves and resumes its sessions this way.
+
+If you keep the history yourself and call `prompt` with it each turn, apply `record.adopt(&history)` for each record before you add the answer. A history that is sent whole every turn crosses the threshold on every turn, and each one pays for a summary of all of it.
+
 `acton-ai status` reports the running total once it is nonzero:
 
 ```text

@@ -38,7 +38,7 @@ use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::text::{Line, Tone};
-use super::{flush_new_messages, persist_compactions, question, slash, PersistCtx, RunOptions};
+use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -698,8 +698,7 @@ impl Chat<'_> {
 
         match outcome {
             Some(Ok(response)) => {
-                persist_compactions(&response.compactions, &self.persist).await?;
-                flush_new_messages(self.conv, &self.persist, saved).await?;
+                flush_new_messages(self.conv, &self.persist, saved, &response.compactions).await?;
                 // The model can say goodbye; only the person ends the
                 // chat.
                 if self.conv.should_exit() {
@@ -711,10 +710,10 @@ impl Chat<'_> {
             Some(Err(failure)) => {
                 // The message, and any tool calls that finished before the
                 // failure, are part of the session.
-                flush_new_messages(self.conv, &self.persist, saved).await?;
+                flush_new_messages(self.conv, &self.persist, saved, &[]).await?;
                 self.say(failure_lines(failure)).await;
             }
-            None => flush_new_messages(self.conv, &self.persist, saved).await?,
+            None => flush_new_messages(self.conv, &self.persist, saved, &[]).await?,
         }
         Ok(if leaving { Next::Leave } else { Next::Go })
     }

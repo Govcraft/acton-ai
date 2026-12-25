@@ -61,10 +61,11 @@ mod store;
 // Re-export compaction types
 pub(crate) use compaction::plan_turn_compaction;
 pub use compaction::{
-    apply_compaction, finish_compaction, plan_compaction, summarization_messages, summary_message,
-    transcript, CompactionConfig, CompactionConfigError, CompactionConfigErrorKind,
-    CompactionOutcome, CompactionPlan, CompactionRecord, CompactionThreshold, KeepRecentTurns,
-    AUTO_COMPACT_MIN_WINDOW, COMPACTION_NOTICE, COMPACTION_PROMPT, KEPT_REQUESTS_NOTICE,
+    adopt_summary, apply_compaction, finish_compaction, plan_compaction, summarization_messages,
+    summary_message, transcript, CompactionConfig, CompactionConfigError,
+    CompactionConfigErrorKind, CompactionOutcome, CompactionPlan, CompactionRecord,
+    CompactionThreshold, KeepRecentTurns, AUTO_COMPACT_MIN_WINDOW, COMPACTION_NOTICE,
+    COMPACTION_PROMPT, KEPT_REQUESTS_NOTICE,
 };
 
 // Re-export context window types
