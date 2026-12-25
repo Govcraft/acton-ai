@@ -604,7 +604,7 @@ impl AnthropicClient {
         if error.is_timeout() {
             LLMError::timeout(self.config.timeout)
         } else if error.is_connect() {
-            LLMError::network(format!("connection failed: {}", error))
+            LLMError::connection_failed(format!("connection failed: {}", error))
         } else {
             LLMError::network(error.to_string())
         }

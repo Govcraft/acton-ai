@@ -546,6 +546,41 @@ async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
 }
 
 #[tokio::test]
+async fn a_refused_connection_costs_nothing_and_holds_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // A port that was open a moment ago and has nothing listening now.
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        listener.local_addr().expect("an address")
+    };
+    // Room for one request and not for two, so a hold that was kept or
+    // charged would refuse the next attempt.
+    let toml = format!(
+        "[providers.claude]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"http://{closed}/v1\"\n\
+         {PRICING}{}",
+        ledger_budget(&dir, 0.10)
+    );
+    let ai = runtime_from_toml(&toml, "budget-ledger-refused").await;
+
+    for attempt in 0..3 {
+        let error = ai
+            .prompt("go")
+            .collect()
+            .await
+            .expect_err("nothing is listening");
+        assert!(
+            !error.is_budget_exceeded(),
+            "attempt {attempt}: an outage must not use up the budget: {error}"
+        );
+    }
+
+    assert_eq!(spent(&ai).await, 0);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn a_second_runtime_on_a_ledger_in_use_fails_to_launch() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let server = MockServer::start(vec![]).await;

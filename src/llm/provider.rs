@@ -1091,19 +1091,20 @@ async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outc
 
 /// What a request that failed before any response says about its cost.
 ///
-/// An error the provider answered with, or one raised before anything was
-/// sent, cost nothing. A failure of the connection says nothing either way:
-/// the provider may have received the request and worked on it.
+/// An error the provider answered with cost nothing, and neither did a
+/// connection that could not be made, because then nothing was sent. A
+/// timeout or a connection lost after the request went out says nothing
+/// either way: the provider may have received it and worked on it.
 fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
+    if error.never_sent() {
+        return RoundOutcome::NotServed;
+    }
     match error.kind {
         acton_llm::LLMErrorKind::RateLimited { .. }
         | acton_llm::LLMErrorKind::ApiError { .. }
         | acton_llm::LLMErrorKind::AuthenticationFailed { .. }
         | acton_llm::LLMErrorKind::InvalidRequest { .. }
-        | acton_llm::LLMErrorKind::InvalidConfig { .. }
-        | acton_llm::LLMErrorKind::ModelOverloaded { .. }
-        | acton_llm::LLMErrorKind::CircuitOpen { .. }
-        | acton_llm::LLMErrorKind::ShuttingDown => RoundOutcome::NotServed,
+        | acton_llm::LLMErrorKind::ModelOverloaded { .. } => RoundOutcome::NotServed,
         _ => RoundOutcome::Unknown,
     }
 }

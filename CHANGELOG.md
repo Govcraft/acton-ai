@@ -52,7 +52,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cost replaces the hold when the request finishes cleanly. A request that
   was sent and cancelled, cut off, or answered without usage is charged the
   whole hold, because what it cost is not known. A request the provider
-  refused gives its hold back. A hold left by a process that died is counted
+  refused, or that could not connect at all, gives its hold back. A hold
+  left by a process that died is counted
   in full on restart. Set `max_tokens` to what you expect to need: a large
   limit makes every estimate large. The estimate is not a guarantee: a
   request can cost more than was set aside, and is then charged what it cost.
