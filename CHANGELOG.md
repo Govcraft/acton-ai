@@ -523,11 +523,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - Colour codes a model writes into its answer are shown as colours, in a
+    code block, a paragraph or a table cell, where they used to show as
+    stray characters. They are read as a command's output is: colours and
+    text styles only, written by the chat itself, and every other
+    instruction to the terminal is left out whole. A code still arriving is
+    held back until it is whole, a colour left on ends with its code block
+    or paragraph, and a block with colours of its own is not coloured by
+    language as well. A code written out as text, such as `\033[34m`, is
+    left as written. With `NO_COLOR` the codes are left out and the text
+    stays.
   - The chat starts on an empty window. What was on the screen is moved
     into the terminal's scrollback, not erased, and is a scroll away. Piped
     and `--json` runs and the line prompt are sent nothing.
   - The model is told, in an interactive chat on this screen only, that its
-    answers are formatted and that command output keeps its colours. The
+    answers are formatted, that command output keeps its colours, that the
+    person sees only the first and last lines of output longer than five
+    lines, and that colour codes in a code block are shown as colours. The
     note is added on each run and is not stored with the session, and a
     piped or `--json` run is sent the prompt unchanged.
   - The chat says so, once a turn, when the model's context is full and

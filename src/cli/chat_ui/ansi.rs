@@ -10,20 +10,85 @@
 //!
 //! What reaches the terminal is therefore never a byte the command wrote as
 //! an instruction. The worst a command can do is choose a colour.
+//!
+//! A model's answer is read the same way. Asked for colour, a model writes
+//! the same instructions into its answer, and what it writes is trusted no
+//! further than a command's output is.
 
 use super::text::{Color, Line, Paint, Tone};
 
 /// Reads a command's output a line at a time. The look a command turned on
 /// in one line holds in the next until the command turns it off.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Shown {
     paint: Paint,
 }
 
+/// The characters an instruction to the terminal begins with: the escape
+/// character, and the single characters some terminals take for an escape
+/// and the character after it.
+pub(crate) fn begins_an_instruction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1b}' | '\u{9b}' | '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}'
+    )
+}
+
+/// Whether `raw` holds an instruction to the terminal.
+pub(crate) fn instructs(raw: &str) -> bool {
+    raw.chars().any(begins_an_instruction)
+}
+
+/// `raw` up to an instruction its end cuts short. A line still arriving
+/// is shown this far: what the instruction is, and whether any of it is
+/// text, cannot be told before it ends.
+pub(crate) fn settled(raw: &str) -> &str {
+    let mut reader = Shown::default();
+    let mut rest = raw;
+    while let Some(at) = rest.find(begins_an_instruction) {
+        let begun = raw.len() - rest.len() + at;
+        let mut chars = rest[at..].chars();
+        let Some(first) = chars.next() else { break };
+        if !reader.sequence(first, &mut chars) {
+            return &raw[..begun];
+        }
+        rest = chars.as_str();
+    }
+    raw
+}
+
+/// `raw` with its instructions to the terminal left out, for where there
+/// are no colours to show.
+pub(crate) fn text_of(raw: &str) -> String {
+    Shown::default().written(raw, Tone::Plain).text()
+}
+
 impl Shown {
+    /// Whether text read now has a look of its own.
+    pub(crate) fn painted(&self) -> bool {
+        self.paint != Paint::default()
+    }
+
+    /// The look in force, when there is one.
+    pub(crate) fn paint(&self) -> Option<Paint> {
+        self.painted().then_some(self.paint)
+    }
+
     /// One line of output as spans. Text the command gave no look of its own
     /// takes `base`.
     pub(crate) fn line(&mut self, raw: &str, base: Tone) -> Line {
+        self.read(raw, base, true)
+    }
+
+    /// One line of something written to be read, not printed by a program:
+    /// a model's answer. A carriage return in it starts nothing over. A
+    /// line of an answer is shown while it arrives, and what has been shown
+    /// is not taken back.
+    pub(crate) fn written(&mut self, raw: &str, base: Tone) -> Line {
+        self.read(raw, base, false)
+    }
+
+    fn read(&mut self, raw: &str, base: Tone, returns: bool) -> Line {
         let mut line = Line::new();
         let mut run = String::new();
         // Whether the command has gone back to the start of the line. What
@@ -34,12 +99,12 @@ impl Shown {
         let mut chars = raw.chars();
         while let Some(c) = chars.next() {
             match c {
-                '\u{1b}' | '\u{9b}' | '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+                c if begins_an_instruction(c) => {
                     let tone = self.tone(base);
                     line.push(tone, std::mem::take(&mut run));
                     self.sequence(c, &mut chars);
                 }
-                '\r' => returned = true,
+                '\r' => returned = returns,
                 c if c.is_control() && c != '\t' => {}
                 c => {
                     if std::mem::take(&mut returned) {
@@ -63,8 +128,9 @@ impl Shown {
     }
 
     /// Takes one instruction off `chars`, whose first character was `first`,
-    /// and carries it out if all it does is change how text looks.
-    fn sequence(&mut self, first: char, chars: &mut std::str::Chars<'_>) {
+    /// and carries it out if all it does is change how text looks. Returns
+    /// whether the instruction ended, and `false` when the text did first.
+    pub(crate) fn sequence(&mut self, first: char, chars: &mut impl Iterator<Item = char>) -> bool {
         // The two-character forms and the single characters some terminals
         // take for the same thing.
         let kind = match first {
@@ -74,33 +140,39 @@ impl Shown {
             _ => Some('P'),
         };
         match kind {
-            Some('[') => {
-                if let Some(codes) = control(chars) {
+            Some('[') => match control(chars) {
+                Control::Look(codes) => {
                     self.look(&codes);
+                    true
                 }
-            }
+                Control::Other => true,
+                Control::Cut => false,
+            },
             // Titles, links, clipboard writes and other strings addressed
             // to the terminal: they end at a bell or a string terminator.
             Some(']' | 'P' | 'X' | '^' | '_') => {
                 let mut escaped = false;
                 for c in chars.by_ref() {
                     if matches!(c, '\u{7}' | '\u{9c}') || (escaped && c == '\\') {
-                        break;
+                        return true;
                     }
                     escaped = c == '\u{1b}';
                 }
+                false
             }
             // A sequence with intermediates, such as choosing a character
             // set: it ends at the first character that is not one.
             Some(' '..='/') => {
                 for c in chars.by_ref() {
                     if !(' '..='/').contains(&c) {
-                        break;
+                        return true;
                     }
                 }
+                false
             }
             // Any other is two characters long, and both are taken.
-            Some(_) | None => {}
+            Some(_) => true,
+            None => false,
         }
     }
 
@@ -198,10 +270,18 @@ fn low(n: u16) -> u8 {
     u8::try_from(n).unwrap_or(u8::MAX)
 }
 
-/// Takes a control sequence off `chars`, after its introducer. Returns its
-/// numbers when it is the one that changes how text looks, and `None` for
-/// every other: cursor moves, clears, scrolling, modes, reports.
-fn control(chars: &mut std::str::Chars<'_>) -> Option<String> {
+/// A control sequence, as far as this reader tells them apart.
+enum Control {
+    /// The one that changes how text looks, with its numbers.
+    Look(String),
+    /// Every other: cursor moves, clears, scrolling, modes, reports.
+    Other,
+    /// The text ended before the sequence did.
+    Cut,
+}
+
+/// Takes a control sequence off `chars`, after its introducer.
+fn control(chars: &mut impl Iterator<Item = char>) -> Control {
     let mut codes = String::new();
     let mut plain = true;
     for c in chars.by_ref() {
@@ -210,12 +290,11 @@ fn control(chars: &mut std::str::Chars<'_>) -> Option<String> {
             // A private marker or an intermediate makes it another
             // instruction, whatever its last character.
             ' '..='?' => plain = false,
-            'm' => return plain.then_some(codes),
-            _ => return None,
+            'm' if plain => return Control::Look(codes),
+            _ => return Control::Other,
         }
     }
-    // Cut off before it ended.
-    None
+    Control::Cut
 }
 
 #[cfg(test)]
@@ -390,5 +469,41 @@ mod tests {
         };
         assert_eq!(paint.codes(), "1;4;91;48;2;1;2;3");
         assert_eq!(Paint::default().codes(), "");
+    }
+    #[test]
+    fn a_line_still_arriving_is_settled_up_to_an_instruction_cut_short() {
+        for (raw, settled_part) in [
+            ("text", "text"),
+            ("text\u{1b}", "text"),
+            ("text\u{1b}[", "text"),
+            ("text\u{1b}[38;5", "text"),
+            ("text\u{1b}[31m", "text\u{1b}[31m"),
+            ("a\u{1b}[31mb\u{1b}[0", "a\u{1b}[31mb"),
+            ("a\u{1b}]0;title", "a"),
+            ("a\u{1b}]0;title\u{1b}", "a"),
+            ("a\u{1b}]0;title\u{1b}\\b", "a\u{1b}]0;title\u{1b}\\b"),
+            ("a\u{1b}(", "a"),
+            ("a\u{1b}(B", "a\u{1b}(B"),
+            ("a\u{9b}3", "a"),
+            ("naïve\u{1b}[2", "naïve"),
+        ] {
+            assert_eq!(settled(raw), settled_part, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn written_text_does_not_start_over_at_a_carriage_return() {
+        let line = Shown::default().written("one\rtwo\r", Tone::Plain);
+        assert_eq!(spans(&line), [(Tone::Plain, "onetwo")]);
+    }
+
+    #[test]
+    fn text_without_its_instructions_is_only_the_text() {
+        assert_eq!(
+            text_of("\u{1b}[1;31mred\u{1b}[0m \u{1b}[2Jand\u{7} plain"),
+            "red and plain"
+        );
+        assert!(instructs("a\u{1b}[0m"));
+        assert!(!instructs("\\033[0m"));
     }
 }
