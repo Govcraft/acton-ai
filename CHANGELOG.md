@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
+  model. A local server answers with the rounds you script, including tool
+  calls, token usage, rate limits and broken streams, and records every
+  request the agent sent. See the
+  [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
 - The [crash recovery example](examples/crash_recovery.rs) kills an agent
   mid-task, restarts it and checks the result: no finished tool call ran
   twice, the audit trail verifies and the spending cap refuses. It runs

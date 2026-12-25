@@ -24,10 +24,7 @@
 mod mock_llm;
 
 use acton_ai::prelude::*;
-use mock_llm::{
-    contains_ref, models_requested, provider_toml, runtime_pointed_at, tool_named, MockServer,
-    Round,
-};
+use mock_llm::{contains_ref, provider_toml, runtime_pointed_at, tool_named, MockServer, Round};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -396,7 +393,7 @@ async fn a_rate_limited_provider_degrades_to_its_fallback_model_on_the_wire() {
 
     // The wire is the only honest witness to which model served.
     assert_eq!(
-        models_requested(&server),
+        server.models_requested(),
         vec!["expensive-model".to_string(), "cheap-model".to_string()],
         "the retry must go out under the fallback model",
     );
