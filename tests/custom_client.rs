@@ -14,7 +14,6 @@
 //! future is dropped.
 
 use acton_ai::prelude::*;
-use acton_ai::record::RunRecorder;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -342,7 +341,6 @@ async fn a_rate_limit_from_the_client_is_queued_and_retried() {
 async fn a_failing_client_fails_over_to_the_next_provider() {
     let primary = ScriptedClient::new([Err(LLMError::api_error(500, "the primary is down", None))]);
     let backup = ScriptedClient::new([answer("served by the backup")]);
-    let recorder = RunRecorder::new();
     let ai = ActonAI::builder()
         .app_name("custom-client-failover")
         .provider_client(
@@ -359,6 +357,7 @@ async fn a_failing_client_fails_over_to_the_next_provider() {
         .launch()
         .await
         .expect("the runtime must launch");
+    let recorder = ai.record_run().await;
 
     let response = ai
         .prompt("anyone?")
@@ -373,7 +372,7 @@ async fn a_failing_client_fails_over_to_the_next_provider() {
 
     // The run record names each provider by its configured name and model,
     // in the order they were tried.
-    let record = recorder.snapshot();
+    let record = recorder.finish().await.expect("the recorder answers");
     let tried: Vec<(&str, &str)> = record
         .rounds
         .iter()
@@ -490,7 +489,7 @@ async fn shutting_down_drops_a_request_the_client_is_still_working_on() {
 async fn the_run_record_keeps_the_image_that_was_sent() {
     let client = ScriptedClient::new([answer("a chart")]);
     let ai = runtime("custom-client-record", config(), client).await;
-    let recorder = RunRecorder::new();
+    let recorder = ai.record_run().await;
 
     ai.prompt("describe")
         .image(png())
@@ -499,7 +498,7 @@ async fn the_run_record_keeps_the_image_that_was_sent() {
         .await
         .expect("the turn must complete");
 
-    let record = recorder.snapshot();
+    let record = recorder.finish().await.expect("the recorder answers");
     assert_eq!(record.rounds.len(), 1);
     assert_eq!(record.rounds[0].provider, "mine");
     assert_eq!(record.rounds[0].model, "scripted-model");

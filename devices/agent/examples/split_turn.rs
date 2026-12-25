@@ -10,8 +10,6 @@ mod control;
 mod host;
 #[path = "support/inference.rs"]
 mod inference;
-#[path = "../../../tests/mock_llm/mod.rs"]
-pub mod mock_llm;
 #[path = "support/quorum.rs"]
 mod quorum;
 #[path = "../scenario.rs"]
@@ -25,6 +23,7 @@ use std::{num::NonZeroU16, path::PathBuf, time::Duration};
 
 use acton_ai::prelude::TurnId;
 use acton_ai_device::{Request, Response, Step, Stop, TurnKey};
+use acton_ai_testkit::{MockServer, Round};
 use acton_core::{
     link::{
         datagram::{Channel, Role, MAX_PACKET_LEN},
@@ -37,7 +36,6 @@ use acton_reactive::prelude::{ActonApp, ActorRuntime};
 use anyhow::{ensure, Result};
 use cluster::{Launch, Service};
 use inference::Model;
-use mock_llm::{MockServer, Round};
 use scenario::{Boot, Progress};
 use serde_json::json;
 use zeroize::Zeroizing;

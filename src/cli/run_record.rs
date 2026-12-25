@@ -33,7 +33,7 @@ impl Recording {
     /// config's path is relative to the config file, like every other path
     /// in it. A directory receives one file per run, named so that a plain
     /// listing sorts by time.
-    pub(super) fn plan(
+    pub(super) async fn plan(
         flag: Option<&Path>,
         cli: Option<&CliFileConfig>,
         config_dir: &Path,
@@ -52,48 +52,44 @@ impl Recording {
             target
         };
         Some(Self {
-            recorder: RunRecorder::new().with_pricing(rt.pricing()),
+            recorder: rt.ai.record_run().await,
             id,
             path,
         })
     }
 
-    /// Where the record goes.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Writes the record, complete or not. Called once, after the run.
+    /// Takes the record, complete or not, and writes it. Returns where.
     ///
     /// The file appears whole or not at all: it is written beside its final
     /// name and moved into place, so a reader never finds half a record.
-    pub(super) fn write(&self, meta: &RunMeta<'_>) -> Result<(), CliError> {
-        let mut record: RunRecord = self.recorder.snapshot();
-        record.meta = serde_json::to_value(meta).map_err(|error| self.failed(&error))?;
-        let mut body = serde_json::to_vec_pretty(&record).map_err(|error| self.failed(&error))?;
+    pub(super) async fn finish(self, meta: &RunMeta<'_>) -> Result<PathBuf, CliError> {
+        let Self { recorder, path, .. } = self;
+        let failed = |error: &dyn std::fmt::Display| {
+            CliError::configuration(format!(
+                "could not write the run record to '{}': {error}",
+                path.display()
+            ))
+        };
+        let mut record: RunRecord = recorder.finish().await.map_err(|error| failed(&error))?;
+        record.meta = serde_json::to_value(meta).map_err(|error| failed(&error))?;
+        let mut body = serde_json::to_vec_pretty(&record).map_err(|error| failed(&error))?;
         body.push(b'\n');
 
-        let directory = match self.path.parent() {
+        let directory = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        std::fs::create_dir_all(directory).map_err(|error| self.failed(&error))?;
-        let mut partial = self.path.clone().into_os_string();
+        std::fs::create_dir_all(directory).map_err(|error| failed(&error))?;
+        let mut partial = path.clone().into_os_string();
         partial.push(format!(".{}.partial", std::process::id()));
         let partial = PathBuf::from(partial);
         std::fs::write(&partial, body)
-            .and_then(|()| std::fs::rename(&partial, &self.path))
+            .and_then(|()| std::fs::rename(&partial, &path))
             .map_err(|error| {
                 let _ = std::fs::remove_file(&partial);
-                self.failed(&error)
-            })
-    }
-
-    fn failed(&self, error: &dyn std::fmt::Display) -> CliError {
-        CliError::configuration(format!(
-            "could not write the run record to '{}': {error}",
-            self.path.display()
-        ))
+                failed(&error)
+            })?;
+        Ok(path)
     }
 }
 

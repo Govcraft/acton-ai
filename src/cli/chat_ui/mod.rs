@@ -7,6 +7,7 @@
 //! [`Conversation::send_streaming`] API.
 
 pub mod banner;
+mod question;
 pub mod render;
 pub mod slash;
 pub mod spinner;
@@ -15,14 +16,13 @@ pub mod tool_render;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use acton_reactive::prelude::*;
 use indicatif::ProgressBar;
 use libsql::Connection;
 use reedline::{DefaultPrompt, DefaultPromptSegment, FileBackedHistory, Reedline, Signal};
 
+use crate::cli::approval::{Answered, Approvals, Question};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -36,22 +36,6 @@ use self::style::Theme;
 
 /// Number of lines kept in the persistent reedline history file.
 const HISTORY_SIZE: usize = 1000;
-
-/// Shared handle used to hand a live spinner to the token actor for the
-/// current turn. The actor takes the spinner out on the first streamed token
-/// and clears it; the run loop takes it out on stream completion (covering
-/// tools-only / empty-response turns).
-pub type SpinnerSlot = Arc<Mutex<Option<ProgressBar>>>;
-
-/// Stops and erases whatever spinner is parked in `slot`.
-///
-/// Anything that needs the terminal line mid-turn calls this first; the
-/// approval question is the case outside this module.
-pub fn clear_spinner(slot: &SpinnerSlot) {
-    if let Some(pb) = take_spinner(slot) {
-        pb.finish_and_clear();
-    }
-}
 
 /// Resolve the on-disk reedline history file for the given session, creating
 /// parent directories if necessary. Returns `None` when the platform has no
@@ -79,10 +63,54 @@ fn sanitize_session_for_path(session: &str) -> String {
         .collect()
 }
 
-/// Token-rendering actor state. Holds the slot the spinner is parked in so
-/// the token handler can dismiss it on the first streamed token.
-#[derive(Default, Debug)]
-struct ChatUiActor;
+/// The chat screen: everything that draws during a turn.
+///
+/// One actor owns the spinner and the per-turn display state, so tokens,
+/// tool lines, the plan and an approval question each take the terminal in
+/// the order they arrive and never draw over one another.
+#[acton_actor]
+struct ChatUiActor {
+    /// The "thinking…" spinner, while nothing has been drawn this turn.
+    spinner: Option<ProgressBar>,
+    /// Set when the user cancels a turn, to silence what the still-running
+    /// stream sends afterwards. Cleared when the next turn begins.
+    muted: bool,
+    /// Whether this turn's "Assistant:" label is on screen. It is printed
+    /// with the first token, so a turn without text leaves no orphan label.
+    label_printed: bool,
+}
+
+impl ChatUiActor {
+    /// Takes the spinner off its line so something else can be drawn there.
+    fn clear_spinner(&mut self) {
+        if let Some(spinner) = self.spinner.take() {
+            spinner.finish_and_clear();
+        }
+    }
+}
+
+/// A turn is starting: reset the display and show the spinner.
+#[acton_message]
+struct TurnBegan;
+
+/// A turn is over, one way or the other.
+///
+/// Asked rather than told: the reply means everything sent to the screen
+/// before it has been drawn and the spinner is gone, so the caller may
+/// print.
+#[acton_message]
+struct TurnOver {
+    /// The user cancelled, so whatever the stream still sends stays hidden.
+    canceled: bool,
+}
+
+/// The screen is quiet.
+#[acton_message]
+struct Settled;
+
+impl Request for TurnOver {
+    type Response = Settled;
+}
 
 /// Per-session persistence handles passed to [`run`]. When present, each turn
 /// is flushed to the database as it completes so a Ctrl+C or crash loses at
@@ -102,9 +130,9 @@ pub struct RunOptions<'a> {
     /// once streaming completes. Token-by-token display is suppressed —
     /// the spinner carries the "still working" signal instead.
     pub render_markdown: bool,
-    /// Where each turn parks its spinner. Created by the caller so that
-    /// whatever else needs the terminal mid-turn can clear it.
-    pub spinner_slot: SpinnerSlot,
+    /// The run's approvals, when calls can wait for an answer. The screen
+    /// staffs them: it is where the person is.
+    pub approvals: Option<Approvals>,
 }
 
 /// Run the interactive chat REPL.
@@ -126,94 +154,88 @@ pub async fn run(
         history_path,
         persist,
         render_markdown,
-        spinner_slot,
+        approvals,
     } = options;
 
     let theme = Theme::resolve();
-    // When the user cancels a turn with Ctrl+C we flip this to silence the
-    // remaining token and tool-call renders from the still-running stream.
-    // The bool is cleared at the top of each turn.
-    let muted: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    // Flipped true the first time a token lands for a turn so the "Assistant:"
-    // label is printed exactly once — and only when the model actually
-    // produced text. Empty / errored turns leave no orphan label.
-    let label_printed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-
     // Chat-UI actor.
     //
-    // Receives three kinds of events:
+    // Receives:
+    //   * `TurnBegan` / `TurnOver` from the loop below, around each turn.
     //   * `StreamToken` (sent directly by the conversation's send_streaming
-    //     path) — writes the token to stdout and dismisses any active
-    //     spinner on first arrival.
-    //   * `LLMStreamToolCall` (broadcast by the LLM provider) — renders a
-    //     dim bracketed line so the user sees which tools ran.
+    //     path) — writes the token to stdout and dismisses the spinner on
+    //     first arrival.
+    //   * `LLMStreamStart`, `LLMStreamToolCall`, `LLMStreamToolResult` and
+    //     `PlanUpdated` (broadcast) — the inline lines that show what ran.
+    //   * `Question` from the approval desk — asks on the terminal and
+    //     replies with the answer.
     let mut actor_runtime = ai.runtime().clone();
     let mut token_actor = actor_runtime.new_actor::<ChatUiActor>();
 
-    let slot_for_actor = spinner_slot.clone();
-    let muted_for_token = muted.clone();
+    token_actor.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
+        actor.model.muted = false;
+        actor.model.label_printed = false;
+        // In streaming mode the first token dismisses it; in render mode it
+        // stays up until the turn is over.
+        actor.model.spinner = Some(spinner::build("thinking…"));
+    });
+
+    token_actor.mutate_on::<TurnOver>(|actor, ctx| {
+        if ctx.message().canceled {
+            actor.model.muted = true;
+        }
+        // Empty responses (errors, tools-only turns, canceled) may not emit
+        // a `StreamToken`, so the spinner can still be up.
+        actor.model.clear_spinner();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(Settled).await })
+    });
+
     let label_for_actor = theme.assistant_label.clone();
-    let label_printed_for_actor = label_printed.clone();
-    token_actor.mutate_on::<StreamToken>(move |_actor, ctx| {
-        if muted_for_token.load(Ordering::Relaxed) {
-            return Reply::ready();
+    token_actor.mutate_on_sync::<StreamToken>(move |actor, ctx| {
+        if actor.model.muted {
+            return;
         }
-        // Mutex contention is limited to the first token per turn — on
-        // subsequent tokens `.take()` returns None and the lock is released
-        // immediately.
-        if let Some(pb) = take_spinner(&slot_for_actor) {
-            pb.finish_and_clear();
-        }
+        actor.model.clear_spinner();
         // Print the "Assistant:" label once per turn, right before the first
         // token. Deferring the label keeps the spinner on a clean line and
         // avoids an orphan label when a turn ends without any tokens.
-        if !label_printed_for_actor.swap(true, Ordering::Relaxed) {
+        if !actor.model.label_printed {
+            actor.model.label_printed = true;
             print!("{label_for_actor}");
         }
         print!("{}", ctx.message().text);
         std::io::stdout().flush().ok();
-        Reply::ready()
     });
 
     let theme_for_tool = theme.clone();
-    let slot_for_tool = spinner_slot.clone();
-    let muted_for_tool = muted.clone();
-    token_actor.mutate_on::<LLMStreamToolCall>(move |_actor, ctx| {
-        if muted_for_tool.load(Ordering::Relaxed) {
-            return Reply::ready();
+    token_actor.mutate_on_sync::<LLMStreamToolCall>(move |actor, ctx| {
+        if actor.model.muted {
+            return;
         }
         // Stop the spinner (tools fire after initial tokens may have streamed
         // or, for tools-first turns, before any tokens) so the inline line
         // isn't overlapped by the spinner animation.
-        if let Some(pb) = take_spinner(&slot_for_tool) {
-            pb.finish_and_clear();
-        }
+        actor.model.clear_spinner();
         tool_render::render_tool_call(&ctx.message().tool_call, &theme_for_tool);
-        Reply::ready()
     });
 
     // The model's plan, rendered as a checklist whenever it publishes one.
     // Same shape as the tool-call handler above: stop the spinner so the
     // block lands on a clean line, and stay silent on a cancelled turn.
     let theme_for_plan = theme.clone();
-    let slot_for_plan = spinner_slot.clone();
-    let muted_for_plan = muted.clone();
-    token_actor.mutate_on::<PlanUpdated>(move |_actor, ctx| {
-        if muted_for_plan.load(Ordering::Relaxed) {
-            return Reply::ready();
+    token_actor.mutate_on_sync::<PlanUpdated>(move |actor, ctx| {
+        if actor.model.muted {
+            return;
         }
-        if let Some(pb) = take_spinner(&slot_for_plan) {
-            pb.finish_and_clear();
-        }
+        actor.model.clear_spinner();
         tool_render::render_plan(&ctx.message().plan, &theme_for_plan);
-        Reply::ready()
     });
 
     let theme_for_result = theme.clone();
-    let muted_for_result = muted.clone();
-    token_actor.mutate_on::<LLMStreamToolResult>(move |_actor, ctx| {
-        if muted_for_result.load(Ordering::Relaxed) {
-            return Reply::ready();
+    token_actor.mutate_on_sync::<LLMStreamToolResult>(move |actor, ctx| {
+        if actor.model.muted {
+            return;
         }
         let msg = ctx.message();
         tool_render::render_tool_result(
@@ -222,26 +244,39 @@ pub async fn run(
             &msg.summary,
             &theme_for_result,
         );
-        Reply::ready()
     });
 
     // On each new round AFTER the first of a turn, emit a blank line so
     // the model's follow-up response is visually separated from the
-    // preceding tool result. We key on `label_printed` — it flips true
-    // when the token handler emits the turn's "Assistant:" label, so a
-    // subsequent `LLMStreamStart` means we're already mid-turn and need
-    // a round separator.
-    let muted_for_start = muted.clone();
-    let label_for_start = label_printed.clone();
-    token_actor.mutate_on::<LLMStreamStart>(move |_actor, _ctx| {
-        if muted_for_start.load(Ordering::Relaxed) {
-            return Reply::ready();
+    // preceding tool result. We key on `label_printed` — it is set when the
+    // token handler emits the turn's "Assistant:" label, so a subsequent
+    // `LLMStreamStart` means we're already mid-turn and need a round
+    // separator.
+    token_actor.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
+        if actor.model.muted {
+            return;
         }
-        if label_for_start.load(Ordering::Relaxed) {
+        if actor.model.label_printed {
             println!();
             std::io::stdout().flush().ok();
         }
-        Reply::ready()
+    });
+
+    // A tool call is waiting for a yes. The screen holds its mailbox while
+    // the question is up, so nothing else draws until the person answers or
+    // the call is abandoned.
+    token_actor.mutate_on::<Question>(|actor, ctx| {
+        actor.model.clear_spinner();
+        let Question {
+            ticket,
+            invocation,
+            leash,
+        } = ctx.message().clone();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move {
+            let answer = question::ask(&invocation, leash).await;
+            reply.send(Answered { ticket, answer }).await;
+        })
     });
 
     // Subscribe to broadcast events BEFORE starting. `StreamToken` is sent
@@ -256,6 +291,9 @@ pub async fn run(
     token_actor.handle().subscribe::<PlanUpdated>().await;
 
     let token_handle = token_actor.start().await;
+    if let Some(approvals) = &approvals {
+        approvals.staff(&token_handle).await;
+    }
 
     let mut editor = build_editor(history_path.as_deref());
     let left_prompt = DefaultPrompt::new(
@@ -320,9 +358,6 @@ pub async fn run(
             conv,
             token_handle: &token_handle,
             theme: &theme,
-            spinner_slot: &spinner_slot,
-            muted: &muted,
-            label_printed: &label_printed,
             render_markdown,
         };
 
@@ -412,25 +447,13 @@ struct TurnContext<'a> {
     conv: &'a Conversation,
     token_handle: &'a ActorHandle,
     theme: &'a Theme,
-    spinner_slot: &'a SpinnerSlot,
-    muted: &'a Arc<AtomicBool>,
-    label_printed: &'a Arc<AtomicBool>,
     render_markdown: bool,
 }
 
 async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, ActonAIError> {
-    // Reset per-turn signals so the token handler emits the label again and
-    // any previous cancel no longer silences output.
-    ctx.muted.store(false, Ordering::Relaxed);
-    ctx.label_printed.store(false, Ordering::Relaxed);
-
-    // Park a spinner in the shared slot. In streaming mode the token handler
-    // dismisses it on first token (and prints the "Assistant:" label); in
-    // render mode it stays up until we clear it ourselves post-stream.
-    let pb = spinner::build("thinking…");
-    if let Ok(mut slot) = ctx.spinner_slot.lock() {
-        *slot = Some(pb.clone());
-    }
+    // Reset the screen for this turn: the label is due again, a previous
+    // cancel no longer silences output, and the spinner goes up.
+    ctx.token_handle.send(TurnBegan).await;
 
     // Race the stream against a SIGINT. Reedline releases raw-mode at the
     // prompt, so Ctrl+C during streaming delivers a real SIGINT that
@@ -442,26 +465,20 @@ async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, 
     let outcome = if ctx.render_markdown {
         tokio::select! {
             res = ctx.conv.send(content) => TurnSelectResult::Done(Box::new(res)),
-            _ = tokio::signal::ctrl_c() => {
-                ctx.muted.store(true, Ordering::Relaxed);
-                TurnSelectResult::Canceled
-            }
+            _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     } else {
         tokio::select! {
             res = ctx.conv.send_streaming(content, ctx.token_handle) => TurnSelectResult::Done(Box::new(res)),
-            _ = tokio::signal::ctrl_c() => {
-                ctx.muted.store(true, Ordering::Relaxed);
-                TurnSelectResult::Canceled
-            }
+            _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     };
 
-    // Empty responses (errors, tools-only turns, canceled) may not emit a
-    // `StreamToken` so the slot can still be occupied. Clear any leftover.
-    if let Some(pb) = take_spinner(ctx.spinner_slot) {
-        pb.finish_and_clear();
-    }
+    // Wait for the screen to settle before printing here: what the turn
+    // already sent it is drawn, and the spinner is down. A screen that has
+    // stopped has nothing left to draw either.
+    let canceled = matches!(outcome, TurnSelectResult::Canceled);
+    let _ = ctx.token_handle.ask(TurnOver { canceled }).await;
 
     match outcome {
         TurnSelectResult::Done(res) => {
@@ -546,15 +563,6 @@ async fn flush_new_messages(
         .map_err(|e| ActonAIError::prompt_failed(format!("failed to touch session: {e}")))?;
     *cursor = history.len();
     Ok(())
-}
-
-fn take_spinner(slot: &SpinnerSlot) -> Option<ProgressBar> {
-    // Recover from a poisoned lock rather than panicking — the data it
-    // protects is an `Option<ProgressBar>` and no invariants can be broken.
-    match slot.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
-    }
 }
 
 fn build_editor(history_path: Option<&Path>) -> Reedline {

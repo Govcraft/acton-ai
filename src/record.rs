@@ -10,17 +10,19 @@
 //! Recording is opt-in per prompt and costs nothing when it is off:
 //!
 //! ```rust,ignore
-//! use acton_ai::record::RunRecorder;
-//!
-//! let recorder = RunRecorder::new();
+//! let recorder = ai.record_run().await;
 //! let response = ai.prompt("Fix the failing test.")
 //!     .record(&recorder)
 //!     .collect()
 //!     .await?;
 //!
-//! let record = recorder.snapshot();
+//! let record = recorder.finish().await?;
 //! std::fs::write("run.json", serde_json::to_string_pretty(&record)?)?;
 //! ```
+//!
+//! The recorder is an actor that owns the record. The prompt loop sends it
+//! each request and each tool call as a message, so the record is written
+//! in one place, in order, however many tool calls run at once.
 //!
 //! # What is in it, and what that means for where it goes
 //!
@@ -34,12 +36,14 @@
 //! the record.
 
 use crate::accounting::{CostBreakdown, PricingTable};
+use crate::error::ActonAIError;
+use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The version of the [`RunRecord`] layout. Raised when a field changes
@@ -48,16 +52,183 @@ pub const RUN_RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// Collects a [`RunRecord`] while prompts run.
 ///
-/// Cheap to clone; every clone writes to the same record. Hand it to each
-/// prompt whose work belongs to the run with
-/// [`PromptBuilder::record`](crate::prompt::PromptBuilder::record), then take
-/// the result with [`snapshot`](Self::snapshot).
+/// A handle to an actor that owns the record. The prompt loop tells it about
+/// each request and each tool call as they happen, in the order they happen,
+/// so tool calls that run side by side never write to the same record at
+/// once. Cheap to clone; every clone addresses the same record.
+///
+/// Start one with [`ActonAI::record_run`], hand it to each prompt whose work
+/// belongs to the run with
+/// [`PromptBuilder::record`](crate::prompt::PromptBuilder::record), and take
+/// the result with [`finish`](Self::finish).
 #[derive(Debug, Clone)]
 pub struct RunRecorder {
-    inner: Arc<Mutex<Recording>>,
+    actor: ActorHandle,
 }
 
-#[derive(Debug)]
+impl ActonAI {
+    /// Starts recording a run. The run's clock starts now.
+    ///
+    /// Requests are priced with the runtime's own pricing, so a provider
+    /// without a price yields no cost rather than a zero one.
+    pub async fn record_run(&self) -> RunRecorder {
+        let mut runtime = self.runtime().clone();
+        let mut recording = runtime.new_actor::<Recording>();
+        recording.model.pricing = self.pricing().clone();
+
+        recording.mutate_on_sync::<RoundStarted>(|actor, ctx| {
+            actor.model.round_started(ctx.message());
+        });
+        recording.mutate_on_sync::<RoundFinished>(|actor, ctx| {
+            actor.model.round_finished(ctx.message());
+        });
+        recording.mutate_on_sync::<ToolCallFinished>(|actor, ctx| {
+            actor.model.tool_call_finished(ctx.message());
+        });
+        // Asked through the same ordered path as the changes, so the answer
+        // holds everything sent before the question.
+        recording.mutate_on::<GetRunRecord>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let record = actor.model.snapshot();
+            Reply::pending(async move { reply.send(record).await })
+        });
+
+        RunRecorder {
+            actor: recording.start().await,
+        }
+    }
+}
+
+impl RunRecorder {
+    /// The record so far. Callable at any time, including while a request is
+    /// in flight and after a failure.
+    ///
+    /// # Errors
+    ///
+    /// When the recorder has already been finished or the runtime has shut
+    /// down.
+    pub async fn snapshot(&self) -> Result<RunRecord, ActonAIError> {
+        self.actor.ask(GetRunRecord).await.map_err(|error| {
+            ActonAIError::configuration(
+                "record",
+                format!("the run recorder is no longer running: {error}"),
+            )
+        })
+    }
+
+    /// Takes the record and stops recording.
+    ///
+    /// Call it once the prompts it followed have returned. A recorder that
+    /// is never finished keeps its record until the runtime shuts down.
+    ///
+    /// # Errors
+    ///
+    /// When the recorder has already been finished or the runtime has shut
+    /// down.
+    pub async fn finish(self) -> Result<RunRecord, ActonAIError> {
+        let record = self.snapshot().await;
+        if let Err(error) = self.actor.stop().await {
+            tracing::debug!(%error, "the run recorder did not stop cleanly");
+        }
+        record
+    }
+
+    /// Notes a request the loop is about to send.
+    pub(crate) async fn round_started(
+        &self,
+        turn_id: String,
+        provider: String,
+        dispatch: usize,
+        request: &LLMRequest,
+    ) {
+        self.actor
+            .send(RoundStarted {
+                turn_id,
+                provider,
+                dispatch,
+                correlation_id: request.correlation_id.to_string(),
+                messages: request.messages.clone(),
+                tools: request.tools.clone().unwrap_or_default(),
+                sampling: request.sampling.clone(),
+                tool_choice: request.tool_choice.clone(),
+            })
+            .await;
+    }
+
+    /// Notes how a request ended.
+    pub(crate) async fn round_finished(&self, finished: RoundFinished) {
+        self.actor.send(finished).await;
+    }
+
+    /// Notes a tool call, however it ended.
+    pub(crate) async fn tool_call_finished(&self, finished: ToolCallFinished) {
+        self.actor.send(finished).await;
+    }
+}
+
+/// A request is about to be sent.
+#[acton_message]
+struct RoundStarted {
+    turn_id: String,
+    provider: String,
+    dispatch: usize,
+    correlation_id: String,
+    messages: Vec<Message>,
+    tools: Vec<ToolDefinition>,
+    sampling: Option<SamplingParams>,
+    tool_choice: Option<ToolChoice>,
+}
+
+/// A request ended, as the loop saw it.
+#[acton_message]
+pub(crate) struct RoundFinished {
+    pub(crate) correlation_id: String,
+    pub(crate) elapsed: Duration,
+    /// The model that answered, or the configured one when none did.
+    pub(crate) model: String,
+    pub(crate) end: RoundEnd,
+}
+
+/// How a request ended.
+#[derive(Debug, Clone)]
+pub(crate) enum RoundEnd {
+    /// The provider answered, possibly with an error stop.
+    Answered {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+        stop_reason: StopReason,
+        usage: Usage,
+        error: Option<String>,
+    },
+    /// The request never produced an answer.
+    Failed { error: String },
+}
+
+/// A tool call finished, as the loop saw it.
+#[acton_message]
+pub(crate) struct ToolCallFinished {
+    pub(crate) turn_id: String,
+    /// The request that asked for the call.
+    pub(crate) correlation_id: String,
+    pub(crate) call: ToolCall,
+    /// The arguments the tool ran with, when the gate let it run.
+    pub(crate) arguments_run: Option<serde_json::Value>,
+    pub(crate) decision: ToolDecision,
+    pub(crate) decided_by: String,
+    pub(crate) elapsed: Duration,
+    pub(crate) result: ToolResult,
+}
+
+/// Asks for the record so far.
+#[acton_message]
+struct GetRunRecord;
+
+impl Request for GetRunRecord {
+    type Response = RunRecord;
+}
+
+/// The record's owner. Everything that changes it arrives as a message.
+#[acton_actor(no_default)]
 struct Recording {
     started: Instant,
     started_at: String,
@@ -70,64 +241,159 @@ struct Recording {
     tool_calls: Vec<ToolCallRecord>,
 }
 
-impl Default for RunRecorder {
+impl Default for Recording {
     fn default() -> Self {
-        Self::new()
+        Self {
+            started: Instant::now(),
+            started_at: now(),
+            pricing: PricingTable::new(),
+            context: Vec::new(),
+            tools: Vec::new(),
+            sampling: None,
+            rounds: Vec::new(),
+            tool_calls: Vec::new(),
+        }
     }
 }
 
-impl RunRecorder {
-    /// Starts a record. The run's clock starts now.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Recording {
-                started: Instant::now(),
-                started_at: now(),
-                pricing: PricingTable::new(),
-                context: Vec::new(),
-                tools: Vec::new(),
-                sampling: None,
-                rounds: Vec::new(),
-                tool_calls: Vec::new(),
-            })),
+impl Recording {
+    fn round_started(&mut self, started: &RoundStarted) {
+        let carried = self
+            .context
+            .iter()
+            .zip(&started.messages)
+            .take_while(|(before, now)| before == now)
+            .count();
+        // The request extends the last one, or it replaces it: a history that
+        // compaction rewrote shares a prefix with the old one and nothing
+        // more, and recording that prefix as "carried" would suggest the rest
+        // was still there.
+        let carried = if carried == self.context.len() {
+            carried
+        } else {
+            0
+        };
+        let added = started.messages[carried..].to_vec();
+        self.context.clone_from(&started.messages);
+
+        for tool in &started.tools {
+            if !self.tools.iter().any(|known| known.name == tool.name) {
+                self.tools.push(tool.clone());
+            }
+        }
+        if self.sampling.is_none() {
+            self.sampling.clone_from(&started.sampling);
+        }
+
+        self.rounds.push(RoundRecord {
+            index: self.rounds.len(),
+            turn_id: started.turn_id.clone(),
+            correlation_id: started.correlation_id.clone(),
+            provider: started.provider.clone(),
+            model: String::new(),
+            dispatch: started.dispatch,
+            started_at: now(),
+            duration_ms: 0,
+            messages_carried: carried,
+            messages_added: added,
+            tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
+            tool_choice: started.tool_choice.clone(),
+            text: String::new(),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            usage: Usage::default(),
+            cost: None,
+            error: None,
+        });
+    }
+
+    fn round_finished(&mut self, finished: &RoundFinished) {
+        let Some(round) = self
+            .rounds
+            .iter_mut()
+            .rev()
+            .find(|round| round.correlation_id == finished.correlation_id)
+        else {
+            return;
+        };
+        round.duration_ms = millis(finished.elapsed);
+        round.model.clone_from(&finished.model);
+        match &finished.end {
+            RoundEnd::Answered {
+                text,
+                tool_calls,
+                stop_reason,
+                usage,
+                error,
+            } => {
+                round.text.clone_from(text);
+                round.tool_calls.clone_from(tool_calls);
+                round.stop_reason = Some(*stop_reason);
+                round.usage = *usage;
+                round.cost = if usage.is_empty() {
+                    None
+                } else {
+                    self.pricing.cost_for(&round.provider, usage)
+                };
+                // A failure the provider gave up on arrives without its
+                // cause, which went to the log. The round still has to say
+                // that it failed.
+                round.error = error.clone().or_else(|| {
+                    (*stop_reason == StopReason::Error)
+                        .then(|| "the request failed; the provider's log has the cause".to_string())
+                });
+            }
+            RoundEnd::Failed { error } => {
+                round.stop_reason = Some(StopReason::Error);
+                round.error = Some(error.clone());
+            }
         }
     }
 
-    /// Prices each request with this table, keyed by configured provider
-    /// name. Without it, or for a provider it does not name, cost is absent
-    /// rather than zero.
-    #[must_use]
-    pub fn with_pricing(self, pricing: PricingTable) -> Self {
-        self.lock().pricing = pricing;
-        self
+    fn tool_call_finished(&mut self, finished: &ToolCallFinished) {
+        let round = self
+            .rounds
+            .iter()
+            .rposition(|round| round.correlation_id == finished.correlation_id);
+        let started_at = chrono::Utc::now()
+            - chrono::Duration::from_std(finished.elapsed)
+                .unwrap_or_else(|_| chrono::Duration::zero());
+        self.tool_calls.push(ToolCallRecord {
+            turn_id: finished.turn_id.clone(),
+            round,
+            id: finished.call.id.clone(),
+            name: finished.call.name.clone(),
+            arguments: finished.call.arguments.clone(),
+            arguments_run: finished
+                .arguments_run
+                .clone()
+                .filter(|run| *run != finished.call.arguments),
+            decision: finished.decision,
+            decided_by: finished.decided_by.clone(),
+            started_at: timestamp(started_at),
+            duration_ms: millis(finished.elapsed),
+            result: finished.result.clone(),
+        });
     }
 
-    /// The record so far. Callable at any time, including after a failure.
-    #[must_use]
-    pub fn snapshot(&self) -> RunRecord {
-        let recording = self.lock();
+    fn snapshot(&self) -> RunRecord {
         let mut usage = Usage::default();
         let mut cost: Option<CostBreakdown> = None;
-        for round in &recording.rounds {
-            usage.input_tokens += round.usage.input_tokens;
-            usage.output_tokens += round.usage.output_tokens;
-            usage.reasoning_tokens += round.usage.reasoning_tokens;
-            usage.cache_read_tokens += round.usage.cache_read_tokens;
-            usage.cache_creation_tokens += round.usage.cache_creation_tokens;
+        for round in &self.rounds {
+            usage += round.usage;
             if let Some(round_cost) = round.cost {
                 cost = Some(cost.map_or(round_cost, |total| total + round_cost));
             }
         }
         // A total that leaves out an unpriced request would understate the
         // spend while looking exact.
-        let unpriced = recording
+        let unpriced = self
             .rounds
             .iter()
             .any(|round| round.cost.is_none() && !round.usage.is_empty());
 
-        let mut messages = recording.context.clone();
-        if let Some(last) = recording.rounds.last() {
+        let mut messages = self.context.clone();
+        if let Some(last) = self.rounds.last() {
             if last.error.is_none() && (!last.text.is_empty() || !last.tool_calls.is_empty()) {
                 let mut reply = Message::assistant(&last.text);
                 if !last.tool_calls.is_empty() {
@@ -139,190 +405,19 @@ impl RunRecorder {
 
         RunRecord {
             schema_version: RUN_RECORD_SCHEMA_VERSION,
-            started_at: recording.started_at.clone(),
+            started_at: self.started_at.clone(),
             finished_at: now(),
-            duration_ms: millis(recording.started.elapsed()),
+            duration_ms: millis(self.started.elapsed()),
             meta: serde_json::Value::Null,
             usage,
             cost: if unpriced { None } else { cost },
-            tools: recording.tools.clone(),
-            sampling: recording.sampling.clone(),
+            tools: self.tools.clone(),
+            sampling: self.sampling.clone(),
             messages,
-            rounds: recording.rounds.clone(),
-            tool_calls: recording.tool_calls.clone(),
+            rounds: self.rounds.clone(),
+            tool_calls: self.tool_calls.clone(),
         }
     }
-
-    /// Notes a request the loop is about to send. Returns the round's index,
-    /// which [`round_finished`](Self::round_finished) takes back.
-    pub(crate) fn round_started(
-        &self,
-        turn_id: &str,
-        provider: &str,
-        dispatch: usize,
-        request: &LLMRequest,
-    ) -> usize {
-        let mut recording = self.lock();
-        let carried = recording
-            .context
-            .iter()
-            .zip(&request.messages)
-            .take_while(|(before, now)| before == now)
-            .count();
-        // The request extends the last one, or it replaces it: a history that
-        // compaction rewrote shares a prefix with the old one and nothing
-        // more, and recording that prefix as "carried" would suggest the rest
-        // was still there.
-        let carried = if carried == recording.context.len() {
-            carried
-        } else {
-            0
-        };
-        let added = request.messages[carried..].to_vec();
-        recording.context.clone_from(&request.messages);
-
-        for tool in request.tools.iter().flatten() {
-            if !recording.tools.iter().any(|known| known.name == tool.name) {
-                recording.tools.push(tool.clone());
-            }
-        }
-        if recording.sampling.is_none() {
-            recording.sampling.clone_from(&request.sampling);
-        }
-
-        let index = recording.rounds.len();
-        recording.rounds.push(RoundRecord {
-            index,
-            turn_id: turn_id.to_string(),
-            correlation_id: request.correlation_id.to_string(),
-            provider: provider.to_string(),
-            model: String::new(),
-            dispatch,
-            started_at: now(),
-            duration_ms: 0,
-            messages_carried: carried,
-            messages_added: added,
-            tools: request
-                .tools
-                .iter()
-                .flatten()
-                .map(|tool| tool.name.clone())
-                .collect(),
-            tool_choice: request.tool_choice.clone(),
-            text: String::new(),
-            tool_calls: Vec::new(),
-            stop_reason: None,
-            usage: Usage::default(),
-            cost: None,
-            error: None,
-        });
-        index
-    }
-
-    /// Notes how the request at `index` ended.
-    pub(crate) fn round_finished(&self, index: usize, elapsed: Duration, end: RoundEnd<'_>) {
-        let mut recording = self.lock();
-        let cost = match &end {
-            RoundEnd::Answered { usage, .. } if !usage.is_empty() => recording
-                .rounds
-                .get(index)
-                .and_then(|round| recording.pricing.cost_for(&round.provider, usage)),
-            _ => None,
-        };
-        let Some(round) = recording.rounds.get_mut(index) else {
-            return;
-        };
-        round.duration_ms = millis(elapsed);
-        match end {
-            RoundEnd::Answered {
-                model,
-                text,
-                tool_calls,
-                stop_reason,
-                usage,
-                error,
-            } => {
-                round.model = model.to_string();
-                round.text = text.to_string();
-                round.tool_calls = tool_calls.to_vec();
-                round.stop_reason = Some(stop_reason);
-                round.usage = *usage;
-                round.cost = cost;
-                // A failure the provider gave up on arrives without its
-                // cause, which went to the log. The round still has to say
-                // that it failed.
-                round.error = error.map(str::to_string).or_else(|| {
-                    (stop_reason == StopReason::Error)
-                        .then(|| "the request failed; the provider's log has the cause".to_string())
-                });
-            }
-            RoundEnd::Failed { model, error } => {
-                round.model = model.to_string();
-                round.stop_reason = Some(StopReason::Error);
-                round.error = Some(error);
-            }
-        }
-    }
-
-    /// Notes a tool call, however it ended.
-    pub(crate) fn tool_call(&self, call: ToolCallEnd<'_>) {
-        let mut recording = self.lock();
-        let round = recording
-            .rounds
-            .iter()
-            .rposition(|round| round.correlation_id == call.correlation_id);
-        let started_at = chrono::Utc::now()
-            - chrono::Duration::from_std(call.elapsed).unwrap_or_else(|_| chrono::Duration::zero());
-        recording.tool_calls.push(ToolCallRecord {
-            turn_id: call.turn_id.to_string(),
-            round,
-            id: call.call.id.clone(),
-            name: call.call.name.clone(),
-            arguments: call.call.arguments.clone(),
-            arguments_run: call
-                .arguments_run
-                .filter(|run| **run != call.call.arguments)
-                .cloned(),
-            decision: call.decision,
-            decided_by: call.decided_by,
-            started_at: timestamp(started_at),
-            duration_ms: millis(call.elapsed),
-            result: call.result,
-        });
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Recording> {
-        // A panic elsewhere must not cost the record of the run it ended.
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// How a request ended, as the loop saw it.
-pub(crate) enum RoundEnd<'a> {
-    /// The provider answered, possibly with an error stop.
-    Answered {
-        model: &'a str,
-        text: &'a str,
-        tool_calls: &'a [ToolCall],
-        stop_reason: StopReason,
-        usage: &'a Usage,
-        error: Option<&'a str>,
-    },
-    /// The request never produced an answer.
-    Failed { model: &'a str, error: String },
-}
-
-/// One finished tool call, as the loop saw it.
-pub(crate) struct ToolCallEnd<'a> {
-    pub(crate) turn_id: &'a str,
-    pub(crate) correlation_id: &'a str,
-    pub(crate) call: &'a ToolCall,
-    /// The arguments the tool ran with, when the gate let it run.
-    pub(crate) arguments_run: Option<&'a serde_json::Value>,
-    pub(crate) decision: ToolDecision,
-    pub(crate) decided_by: String,
-    pub(crate) elapsed: Duration,
-    pub(crate) result: ToolResult,
 }
 
 /// Everything a run did, in the order it did it.
@@ -500,34 +595,43 @@ fn millis(elapsed: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    //! The record's rules, on the model the actor owns. The actor itself is
+    //! exercised by a real prompt in `tests/cli_record.rs`.
+
     use super::*;
     use crate::accounting::ModelPricing;
-    use crate::types::{AgentId, CorrelationId};
 
-    fn request(messages: Vec<Message>) -> LLMRequest {
-        LLMRequest {
-            correlation_id: CorrelationId::new(),
-            agent_id: AgentId::new(),
-            messages,
-            tools: None,
-            sampling: None,
-            tool_choice: None,
+    impl Recording {
+        /// Starts a round and returns the id its answer must carry.
+        fn ask(&mut self, provider: &str, messages: &[Message]) -> String {
+            let correlation_id = format!("request-{}", self.rounds.len());
+            self.round_started(&RoundStarted {
+                turn_id: "turn".to_string(),
+                provider: provider.to_string(),
+                dispatch: self.rounds.len() + 1,
+                correlation_id: correlation_id.clone(),
+                messages: messages.to_vec(),
+                tools: Vec::new(),
+                sampling: None,
+                tool_choice: None,
+            });
+            correlation_id
         }
-    }
 
-    fn answer(recorder: &RunRecorder, index: usize, text: &str, usage: Usage) {
-        recorder.round_finished(
-            index,
-            Duration::from_millis(5),
-            RoundEnd::Answered {
-                model: "m",
-                text,
-                tool_calls: &[],
-                stop_reason: StopReason::EndTurn,
-                usage: &usage,
-                error: None,
-            },
-        );
+        fn answer(&mut self, correlation_id: &str, text: &str, usage: Usage) {
+            self.round_finished(&RoundFinished {
+                correlation_id: correlation_id.to_string(),
+                elapsed: Duration::from_millis(5),
+                model: "m".to_string(),
+                end: RoundEnd::Answered {
+                    text: text.to_string(),
+                    tool_calls: Vec::new(),
+                    stop_reason: StopReason::EndTurn,
+                    usage,
+                    error: None,
+                },
+            });
+        }
     }
 
     fn tokens(input: u64, output: u64) -> Usage {
@@ -540,18 +644,18 @@ mod tests {
 
     #[test]
     fn a_request_that_extends_the_last_one_records_only_what_is_new() {
-        let recorder = RunRecorder::new();
+        let mut recording = Recording::default();
         let first = vec![Message::system("s"), Message::user("u")];
         let mut second = first.clone();
         second.push(Message::assistant("a"));
         second.push(Message::user("again"));
 
-        let one = recorder.round_started("turn", "p", 1, &request(first.clone()));
-        answer(&recorder, one, "a", Usage::default());
-        let two = recorder.round_started("turn", "p", 2, &request(second.clone()));
-        answer(&recorder, two, "b", Usage::default());
+        let one = recording.ask("p", &first);
+        recording.answer(&one, "a", Usage::default());
+        let two = recording.ask("p", &second);
+        recording.answer(&two, "b", Usage::default());
 
-        let record = recorder.snapshot();
+        let record = recording.snapshot();
         assert_eq!(record.rounds[0].messages_carried, 0);
         assert_eq!(record.rounds[0].messages_added, first);
         assert_eq!(record.rounds[1].messages_carried, 2);
@@ -564,7 +668,7 @@ mod tests {
 
     #[test]
     fn a_rewritten_history_is_recorded_whole() {
-        let recorder = RunRecorder::new();
+        let mut recording = Recording::default();
         let long = vec![
             Message::system("s"),
             Message::user("one"),
@@ -579,12 +683,12 @@ mod tests {
             Message::user("three"),
         ];
 
-        let one = recorder.round_started("turn", "p", 1, &request(long));
-        answer(&recorder, one, "x", Usage::default());
-        let two = recorder.round_started("turn", "p", 2, &request(compacted.clone()));
-        answer(&recorder, two, "y", Usage::default());
+        let one = recording.ask("p", &long);
+        recording.answer(&one, "x", Usage::default());
+        let two = recording.ask("p", &compacted);
+        recording.answer(&two, "y", Usage::default());
 
-        let record = recorder.snapshot();
+        let record = recording.snapshot();
         assert_eq!(record.rounds[1].messages_carried, 0);
         assert_eq!(record.rounds[1].messages_added, compacted);
         assert_eq!(record.request_messages(1), Some(compacted));
@@ -592,21 +696,21 @@ mod tests {
 
     #[test]
     fn a_retry_of_the_same_request_adds_nothing() {
-        let recorder = RunRecorder::new();
+        let mut recording = Recording::default();
         let messages = vec![Message::user("u")];
-        let one = recorder.round_started("turn", "p", 1, &request(messages.clone()));
-        recorder.round_finished(
-            one,
-            Duration::from_millis(1),
-            RoundEnd::Failed {
-                model: "m",
+        let one = recording.ask("p", &messages);
+        recording.round_finished(&RoundFinished {
+            correlation_id: one,
+            elapsed: Duration::from_millis(1),
+            model: "m".to_string(),
+            end: RoundEnd::Failed {
                 error: "connection reset".to_string(),
             },
-        );
-        let two = recorder.round_started("turn", "p", 2, &request(messages));
-        answer(&recorder, two, "ok", Usage::default());
+        });
+        let two = recording.ask("p", &messages);
+        recording.answer(&two, "ok", Usage::default());
 
-        let record = recorder.snapshot();
+        let record = recording.snapshot();
         assert_eq!(record.rounds[0].error.as_deref(), Some("connection reset"));
         assert_eq!(record.rounds[0].stop_reason, Some(StopReason::Error));
         assert_eq!(record.rounds[1].messages_carried, 1);
@@ -616,21 +720,22 @@ mod tests {
 
     #[test]
     fn cost_is_a_whole_sum_or_absent() {
-        let mut pricing = PricingTable::new();
-        pricing.insert("priced", ModelPricing::from_dollars_per_mtok(1.0, 2.0));
-        let recorder = RunRecorder::new().with_pricing(pricing);
+        let mut recording = Recording::default();
+        recording
+            .pricing
+            .insert("priced", ModelPricing::from_dollars_per_mtok(1.0, 2.0));
 
-        let one = recorder.round_started("turn", "priced", 1, &request(vec![Message::user("u")]));
-        answer(&recorder, one, "a", tokens(1_000_000, 500_000));
-        let priced = recorder.snapshot();
+        let one = recording.ask("priced", &[Message::user("u")]);
+        recording.answer(&one, "a", tokens(1_000_000, 500_000));
+        let priced = recording.snapshot();
         assert_eq!(priced.cost.expect("priced").total_microusd, 2_000_000);
         assert_eq!(priced.usage.input_tokens, 1_000_000);
 
         // One round on a provider nobody priced: the total would be wrong,
         // so there is no total.
-        let two = recorder.round_started("turn", "free", 2, &request(vec![Message::user("u")]));
-        answer(&recorder, two, "b", tokens(10, 10));
-        let mixed = recorder.snapshot();
+        let two = recording.ask("free", &[Message::user("u")]);
+        recording.answer(&two, "b", tokens(10, 10));
+        let mixed = recording.snapshot();
         assert!(mixed.rounds[0].cost.is_some());
         assert_eq!(mixed.rounds[1].cost, None);
         assert_eq!(mixed.cost, None);
@@ -639,11 +744,9 @@ mod tests {
 
     #[test]
     fn a_tool_call_names_its_round_and_keeps_rewritten_arguments_apart() {
-        let recorder = RunRecorder::new();
-        let asked = request(vec![Message::user("u")]);
-        let correlation = asked.correlation_id.to_string();
-        let one = recorder.round_started("turn", "p", 1, &asked);
-        answer(&recorder, one, "", Usage::default());
+        let mut recording = Recording::default();
+        let correlation = recording.ask("p", &[Message::user("u")]);
+        recording.answer(&correlation, "", Usage::default());
 
         let call = ToolCall {
             id: "call_1".to_string(),
@@ -651,12 +754,12 @@ mod tests {
             arguments: serde_json::json!({ "command": "rm -rf build" }),
         };
         let rewritten = serde_json::json!({ "command": "rm -rf ./build" });
-        for arguments_run in [Some(&call.arguments), Some(&rewritten)] {
-            recorder.tool_call(ToolCallEnd {
-                turn_id: "turn",
-                correlation_id: &correlation,
-                call: &call,
-                arguments_run,
+        for arguments_run in [call.arguments.clone(), rewritten.clone()] {
+            recording.tool_call_finished(&ToolCallFinished {
+                turn_id: "turn".to_string(),
+                correlation_id: correlation.clone(),
+                call: call.clone(),
+                arguments_run: Some(arguments_run),
                 decision: ToolDecision::Approved,
                 decided_by: "callback".to_string(),
                 elapsed: Duration::from_millis(40),
@@ -664,7 +767,7 @@ mod tests {
             });
         }
 
-        let record = recorder.snapshot();
+        let record = recording.snapshot();
         assert_eq!(record.tool_calls[0].round, Some(0));
         assert_eq!(record.tool_calls[0].arguments_run, None);
         assert_eq!(record.tool_calls[1].arguments_run, Some(rewritten));
