@@ -7,6 +7,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `acton-ai eval JOB --dataset cases.jsonl` runs a job over a dataset and
+  scores the answers. Each case names its input and the checks its answer has
+  to meet: `contains`, `not_contains`, `equals`, `regex`, `json`,
+  `tools_called` and `tools_not_called`, plus an optional `--grader` command.
+  `--trials` repeats each case, `--concurrency` runs trials side by side, and
+  `--out` keeps `results.json` with one run record per trial. `--baseline`
+  compares the run with an earlier one case by case and reports the change
+  with a 95% interval. The command exits with the new code 8, `eval_failed`,
+  when the pass rate is under `--fail-under` or fell more than `--max-drop`
+  from the baseline. See
+  [Evaluate a job](docs/reference/cli.md#evaluate-a-job).
+- `eval` tells an outage from worse answers. When the bar is missed and the
+  trials that failed at the provider could account for all of it, the command
+  exits with code 5, `provider`, and `verdict.undecided` is true in the
+  results. It exits 8 only when the bar is still missed with those trials
+  counted as passes.
+- `eval` refuses a dataset with a case that has no checks under `expect`
+  when there is no `--grader`, since any answer would pass it.
+- `eval --grader-timeout SECONDS` stops a grader that takes longer over one
+  answer and fails that answer. The default is 120.
+- The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
+  instruction to the run as a file, so an instruction of any length works.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom

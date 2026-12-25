@@ -1,0 +1,626 @@
+//! `acton-ai eval` through the real binary: a dataset of cases run against
+//! the scripted model, the results it writes, and the exit code a script
+//! reads to know whether the answers met the bar.
+mod mock_llm;
+
+use mock_llm::{MockServer, Round};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Output, Stdio};
+use tempfile::TempDir;
+
+/// A project whose config points at the scripted model, with `cases` as
+/// its dataset.
+fn project(server: &MockServer, cases: &[Value]) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"
+        [providers.local]
+        type = "openai-compatible"
+        model = "scripted"
+        base_url = "{}"
+        api_key = "sk-test"
+
+        [jobs.support]
+        system_prompt = "Answer the customer."
+        message_template = "{{{{tier}}}} customer asks: {{{{input}}}}"
+
+        [jobs.sums]
+        system_prompt = "Do the sum."
+        tools = ["calculate"]
+        "#,
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    write_cases(dir.path(), "cases.jsonl", cases);
+    dir
+}
+
+fn write_cases(dir: &Path, name: &str, cases: &[Value]) {
+    let lines: Vec<String> = cases.iter().map(Value::to_string).collect();
+    std::fs::write(dir.join(name), lines.join("\n")).expect("the dataset is written");
+}
+
+async fn acton(dir: &Path, args: &[&str]) -> Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ACTON_RECORD")
+        .env_remove("ACTON_TRAJECTORY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+/// The one JSON object `eval --json` prints on stdout.
+fn results_on_stdout(output: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "exactly one line on stdout: {stdout:?}");
+    serde_json::from_str(lines[0]).expect("the line is JSON")
+}
+
+fn read_json(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()));
+    serde_json::from_str(&text).expect("the file is JSON")
+}
+
+/// The text of the last user message a request carried.
+fn asked(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+fn refund_and_cancel() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "refund",
+            "input": "Where is my refund?",
+            "params": { "tier": "Gold" },
+            "expect": { "contains": "5 days", "not_contains": "sorry" },
+        }),
+        json!({
+            "id": "cancel",
+            "input": "Cancel my plan.",
+            "params": { "tier": "Free" },
+            "expect": { "regex": "(?i)cancelled" },
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn every_case_runs_as_the_job_would_run_it_and_passing_exits_0() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("Your plan is cancelled."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--out",
+            "run1",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["schemaVersion"], 1);
+    assert_eq!(results["job"], "support");
+    assert_eq!(results["provider"]["model"], "scripted");
+    assert_eq!(results["dataset"]["cases"], 2);
+    assert_eq!(results["summary"]["trials"], 2);
+    assert_eq!(results["summary"]["passed"], 2);
+    assert_eq!(results["summary"]["pass_rate"], 1.0);
+    assert_eq!(results["verdict"]["passed"], true);
+    assert_eq!(results["cases"][0]["id"], "refund");
+    assert_eq!(
+        results["cases"][0]["trials"][0]["answer"],
+        "Your refund arrives in 5 days."
+    );
+
+    // Each case reached the model through the job's template.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        asked(&requests[0]).contains("Gold customer asks: Where is my refund?"),
+        "{}",
+        asked(&requests[0])
+    );
+    assert!(asked(&requests[1]).contains("Free customer asks: Cancel my plan."));
+
+    // The same results are on disk, with one record per trial beside them.
+    let on_disk = read_json(&dir.path().join("run1/results.json"));
+    assert_eq!(on_disk, results);
+    let record = results["cases"][1]["trials"][0]["record"]
+        .as_str()
+        .expect("the trial names its record");
+    assert_eq!(record, "records/0002-cancel-t1.json");
+    let record = read_json(&dir.path().join("run1").join(record));
+    assert_eq!(record["meta"]["command"], "eval");
+    assert_eq!(record["meta"]["job"], "support");
+    assert_eq!(
+        record["meta"]["eval"],
+        json!({ "case": "cancel", "trial": 1 })
+    );
+    assert_eq!(record["meta"]["input"]["stdin"], "Cancel my plan.");
+    assert_eq!(record["meta"]["status"], "completed");
+    assert_eq!(record["rounds"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn an_answer_that_misses_its_check_fails_the_run_with_exit_8() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("I cannot help with that."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    // The results are the one thing on stdout. The failure is in them and
+    // on stderr, not in a second object.
+    let results = results_on_stdout(&output);
+    assert_eq!(results["summary"]["passed"], 1);
+    assert_eq!(results["summary"]["pass_rate"], 0.5);
+    assert_eq!(results["verdict"]["passed"], false);
+    assert_eq!(
+        results["verdict"]["reasons"][0],
+        "the pass rate is 50.0%, under the 100.0% asked for"
+    );
+    assert_eq!(
+        results["cases"][1]["trials"][0]["failures"][0],
+        "the answer does not match /(?i)cancelled/"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the evaluation did not pass"),
+        "stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_rate_at_the_floor_passes() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("I cannot help with that."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &[
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--fail-under",
+            "0.5",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PASS  refund  1/1"), "{stdout}");
+    assert!(stdout.contains("FAIL  cancel  0/1"), "{stdout}");
+    assert!(
+        stdout.contains("1 of 2 trials passed, pass rate 50.0%"),
+        "{stdout}"
+    );
+    // Progress goes to stderr, one line as each trial comes in.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[1/2] refund #1: pass"), "{stderr}");
+    assert!(stderr.contains("[2/2] cancel #1: fail"), "{stderr}");
+}
+
+#[tokio::test]
+async fn repeated_trials_run_each_case_again_and_count_separately() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("Your plan is cancelled."),
+        Round::text("We are sorry, 5 days."),
+        Round::text("Your plan is cancelled."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--trials",
+            "2",
+            "--fail-under",
+            "0.75",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(server.request_count(), 4);
+    assert_eq!(results["trials_per_case"], 2);
+    assert_eq!(results["summary"]["trials"], 4);
+    assert_eq!(results["summary"]["passed"], 3);
+    assert_eq!(results["summary"]["pass_rate"], 0.75);
+    assert_eq!(results["cases"][0]["pass_rate"], 0.5);
+    assert_eq!(results["cases"][0]["trials"][1]["passed"], false);
+    assert_eq!(results["cases"][1]["pass_rate"], 1.0);
+    // Two cases at 0.5 and 1.0 give an error bar.
+    assert_eq!(results["summary"]["pass_rate_stderr"], 0.25);
+}
+
+#[tokio::test]
+async fn a_run_is_held_to_an_earlier_one_case_by_case() {
+    let cases = refund_and_cancel();
+    let server = MockServer::start(vec![
+        // The baseline: both pass.
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("Your plan is cancelled."),
+        // The run under test, twice: the second case no longer passes.
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("I cannot help with that."),
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("I cannot help with that."),
+    ])
+    .await;
+    let dir = project(&server, &cases);
+    let eval = |extra: &'static [&'static str]| {
+        let mut args = vec!["--json", "eval", "support", "--dataset", "cases.jsonl"];
+        args.extend_from_slice(extra);
+        args
+    };
+
+    let before = acton(dir.path(), &eval(&["--out", "before"])).await;
+    assert_eq!(before.status.code(), Some(0), "{before:?}");
+
+    let after = acton(dir.path(), &eval(&["--baseline", "before/results.json"])).await;
+    assert_eq!(after.status.code(), Some(8), "{after:?}");
+    let results = results_on_stdout(&after);
+    let comparison = &results["comparison"];
+    assert_eq!(comparison["shared_cases"], 2);
+    assert_eq!(comparison["baseline_pass_rate"], 1.0);
+    assert_eq!(comparison["pass_rate"], 0.5);
+    assert_eq!(comparison["change"], -0.5);
+    assert_eq!(comparison["regressed"][0]["id"], "cancel");
+    assert_eq!(comparison["dataset_changed"], false);
+    assert_eq!(
+        results["verdict"]["reasons"][0],
+        "the pass rate fell 50.0 points from the baseline (100.0% to 50.0%), more than the \
+         0.0 points allowed"
+    );
+
+    // The same fall is fine when that much is allowed. With a baseline the
+    // run is held to the comparison, not to every trial passing.
+    let allowed = acton(
+        dir.path(),
+        &eval(&["--baseline", "before/results.json", "--max-drop", "0.5"]),
+    )
+    .await;
+    assert_eq!(allowed.status.code(), Some(0), "{allowed:?}");
+    assert_eq!(results_on_stdout(&allowed)["verdict"]["passed"], true);
+}
+
+#[tokio::test]
+async fn a_check_can_ask_which_tools_the_run_called() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "calculate", json!({ "expression": "2 + 2" })),
+        Round::text("4"),
+        Round::text("4"),
+    ])
+    .await;
+    let cases = [
+        json!({ "id": "uses-it", "input": "2 + 2?",
+                "expect": { "equals": "4", "tools_called": "calculate" } }),
+        json!({ "id": "guesses", "input": "2 + 2?",
+                "expect": { "equals": "4", "tools_called": "calculate" } }),
+    ];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "sums", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["cases"][0]["trials"][0]["passed"], true);
+    assert_eq!(
+        results["cases"][0]["trials"][0]["tool_calls"],
+        json!(["calculate"])
+    );
+    // The right answer without the tool is not what the case asked for.
+    assert_eq!(
+        results["cases"][1]["trials"][0]["failures"],
+        json!(["the tool \"calculate\" was not called"])
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_is_down_fails_the_trials_and_exits_5_not_8() {
+    let server = MockServer::start(vec![Round::server_error(); 16]).await;
+    let cases = [json!({
+        "id": "only",
+        "input": "hello",
+        "params": { "tier": "Gold" },
+        "expect": { "contains": "hello" },
+    })];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    // The evaluation ran to the end and printed what it found. Nothing in
+    // it says the answers got worse, so the exit code is the provider's 5
+    // and not the 8 of a missed bar.
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["summary"]["errors"], 1);
+    assert_eq!(results["summary"]["passed"], 0);
+    let trial = &results["cases"][0]["trials"][0];
+    assert_eq!(trial["passed"], false);
+    assert_eq!(trial["error"]["kind"], "provider");
+    assert_eq!(results["verdict"]["passed"], false);
+    assert_eq!(results["verdict"]["undecided"], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not be judged"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_wrong_answer_beside_a_provider_failure_is_still_exit_8() {
+    // The first case is answered wrongly. Every request after that fails.
+    let mut rounds = vec![Round::text("I can't help with that.")];
+    rounds.extend(vec![Round::server_error(); 16]);
+    let server = MockServer::start(rounds).await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    // Even with the lost run counted as a pass, the bar is missed.
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["cases"][0]["trials"][0]["passed"], false);
+    assert_eq!(results["cases"][0]["trials"][0]["error"], Value::Null);
+    assert_eq!(
+        results["cases"][1]["trials"][0]["error"]["kind"],
+        "provider"
+    );
+    assert_eq!(results["verdict"].get("undecided"), None);
+}
+
+#[tokio::test]
+async fn a_case_that_checks_nothing_is_refused_before_any_model_is_called() {
+    let server = MockServer::start(vec![]).await;
+    let cases = [
+        json!({ "id": "checked", "input": "hello", "expect": { "contains": "hi" } }),
+        json!({ "id": "unchecked", "input": "hello", "params": { "tier": "Gold" } }),
+    ];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(mock_llm::only_an_error(&output.stdout), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("case 'unchecked' has no checks"),
+        "{stderr}"
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_grader_alone_is_enough_to_judge_a_case_with_no_checks() {
+    let server = MockServer::start(vec![Round::text("It takes 5 days.")]).await;
+    let cases = [json!({ "id": "only", "input": "hello", "params": { "tier": "Gold" } })];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--grader",
+            "grep -q days",
+            "--grader-timeout",
+            "30",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(results_on_stdout(&output)["summary"]["passed"], 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_grader_judges_answers_the_checks_cannot() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund arrives in 5 days."),
+        Round::text("Your plan is cancelled."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+    // Passes an answer only when it says how long something takes.
+    let grader = r#"grep -q days || { echo "does not say when"; exit 1; }"#;
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--grader",
+            grader,
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["cases"][0]["trials"][0]["passed"], true);
+    assert_eq!(
+        results["cases"][1]["trials"][0]["failures"],
+        json!(["the grader failed it: does not say when"])
+    );
+}
+
+#[tokio::test]
+async fn a_dataset_that_cannot_be_read_stops_before_any_model_is_called() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(
+        &server,
+        &[json!({ "input": "hello", "expect": { "contain": "typo" } })],
+    );
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(mock_llm::only_an_error(&output.stdout), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("line 1"), "{stderr}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn a_baseline_with_none_of_these_cases_stops_before_any_model_is_called() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server, &refund_and_cancel());
+    let other = json!({
+        "schemaVersion": 1,
+        "dataset": { "path": "other.jsonl", "blake3": "x", "cases": 1 },
+        "cases": [{ "id": "something-else", "pass_rate": 1.0 }],
+    });
+    std::fs::write(dir.path().join("other.json"), other.to_string()).expect("written");
+
+    let output = acton(
+        dir.path(),
+        &[
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--baseline",
+            "other.json",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("nothing to compare"), "{stderr}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn trials_run_side_by_side_when_asked() {
+    let rounds = vec![Round::text("Your refund arrives in 5 days."); 6];
+    let server = MockServer::start(rounds).await;
+    let cases: Vec<Value> = (1..=6)
+        .map(|n| {
+            json!({ "id": format!("case-{n}"), "input": "Where is my refund?",
+                    "params": { "tier": "Gold" }, "expect": { "contains": "5 days" } })
+        })
+        .collect();
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--concurrency",
+            "3",
+            "--out",
+            "out",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["concurrency"], 3);
+    assert_eq!(results["summary"]["passed"], 6);
+    assert_eq!(server.request_count(), 6);
+    // Results stay in dataset order however the trials finished, and every
+    // trial kept its own record.
+    let ids: Vec<&str> = results["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .filter_map(|case| case["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["case-1", "case-2", "case-3", "case-4", "case-5", "case-6"]
+    );
+    let records = std::fs::read_dir(dir.path().join("out/records"))
+        .expect("the records directory exists")
+        .count();
+    assert_eq!(records, 6);
+}

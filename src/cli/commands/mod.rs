@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod chat;
 pub mod config;
+pub mod eval;
 pub mod heartbeat;
 pub mod init;
 pub mod introspect;
@@ -27,6 +28,20 @@ fn message_with_images(
     text: &str,
     images: &[std::path::PathBuf],
 ) -> Result<crate::messages::Content, crate::cli::error::CliError> {
+    let mut content = attached(images)?;
+    content.push_text(text);
+    Ok(content)
+}
+
+/// Reads the images a message is sent with, before its text is known.
+///
+/// # Errors
+///
+/// Returns a configuration error naming the file that could not be read or
+/// is not a JPEG, PNG, GIF or WebP image.
+fn attached(
+    images: &[std::path::PathBuf],
+) -> Result<crate::messages::Content, crate::cli::error::CliError> {
     let mut content = crate::messages::Content::new();
     for path in images {
         let image = crate::messages::Image::from_file(path).map_err(|error| {
@@ -39,7 +54,6 @@ fn message_with_images(
         })?;
         content.push_image(image);
     }
-    content.push_text(text);
     Ok(content)
 }
 

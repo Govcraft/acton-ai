@@ -14,7 +14,10 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-const PATIENCE: Duration = Duration::from_secs(5);
+/// The longest any wait here may take. Nothing waits this long unless it
+/// is stuck: a loaded CI runner has taken more than five seconds to print
+/// the backtrace of a tool's panic, so the limit leaves room for that.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A tool that says when it starts, when it is let go of, and that returns
 /// only once released.

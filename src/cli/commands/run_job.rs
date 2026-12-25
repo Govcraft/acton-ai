@@ -7,7 +7,8 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::{
-    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings, Written,
+    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
+    Written,
 };
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
@@ -122,14 +123,14 @@ enum Answer<'a> {
 
 /// A flag replaces the entire answer mode. Never open a shadowed file.
 async fn answer_spec(
-    args: &RunJobArgs,
+    setup: &JobSetup<'_>,
     job: &crate::config::JobConfig,
     config_dir: &Path,
 ) -> Result<Option<AnswerSpec>, CliError> {
-    if let Some(path) = &args.tools {
+    if let Some(path) = setup.tools {
         return read_proposals(path).await.map(Some);
     }
-    if let Some(path) = &args.schema {
+    if let Some(path) = setup.schema {
         return read_schema(path).await.map(Some);
     }
     if let Some(path) = &job.proposal_tools {
@@ -222,6 +223,229 @@ fn expand_tools(names: &[String]) -> Vec<&str> {
     tools
 }
 
+/// What a command asks of a job, beyond its name: the flags that shape the
+/// request. `run-job` and `eval` both fill one in.
+pub(crate) struct JobSetup<'a> {
+    /// The job's name in the config.
+    pub(crate) name: &'a str,
+    /// Sampling flags, laid over the job's and the provider's settings.
+    pub(crate) sampling: &'a SamplingArgs,
+    /// Extra request fields from the command line.
+    pub(crate) extra_body: Option<&'a crate::llm::ExtraBody>,
+    /// A tool round limit from the command line.
+    pub(crate) max_rounds: Option<usize>,
+    /// A schema file that replaces the job's answer mode.
+    pub(crate) schema: Option<&'a Path>,
+    /// A proposal tools file that replaces the job's answer mode.
+    pub(crate) tools: Option<&'a Path>,
+}
+
+/// A job that is set up and ready to be given input.
+///
+/// Everything that is the same for every input is decided once here: the
+/// config, the provider, the tools and what approves them, the system
+/// prompt, the sampling settings and the shape of the answer. `run-job`
+/// makes one and runs it once. `eval` makes one and runs it for every case,
+/// so each trial is the run `run-job` would have made.
+pub(crate) struct JobPlan {
+    /// The runtime the job runs on.
+    pub(crate) rt: CliRuntime,
+    /// The job's name.
+    pub(crate) name: String,
+    /// What the run may do.
+    pub(crate) trust: crate::cli::trust::Trust,
+    /// The provider the job runs against, when it is not the default.
+    pub(crate) provider: Option<String>,
+    /// The directory relative paths in the config are read from.
+    pub(crate) config_dir: PathBuf,
+    /// The config file that was loaded, when one was.
+    pub(crate) config_file: Option<PathBuf>,
+    /// The system prompt as the job wrote it.
+    pub(crate) system_prompt: String,
+    template: Option<String>,
+    sampling: crate::llm::SamplingParams,
+    tools: Option<Vec<String>>,
+    answer: Option<AnswerSpec>,
+    max_rounds: Option<usize>,
+}
+
+impl JobPlan {
+    /// Reads the config, finds the job and launches the runtime it needs.
+    pub(crate) async fn prepare(
+        setup: &JobSetup<'_>,
+        source: ConfigSource<'_>,
+        provider_override: Option<&str>,
+        trust: &crate::cli::trust::TrustArgs,
+    ) -> Result<Self, CliError> {
+        let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
+
+        let available = available_job_names(&loaded_config.jobs);
+        let job = loaded_config
+            .jobs
+            .as_ref()
+            .and_then(|jobs| jobs.get(setup.name))
+            .ok_or_else(|| CliError::job_not_found(setup.name, available))?
+            .clone();
+        let sampling = job
+            .sampling()
+            .merge_with(&setup.sampling.params(setup.extra_body));
+
+        let answer = answer_spec(setup, &job, &config_dir).await?;
+        // Config parsing guarantees exactly one prompt source. Read a file only
+        // once so the model and a new session receive identical text.
+        let system_prompt = if let Some(file) = &job.system_prompt_file {
+            let path = config_dir.join(file);
+            tokio::fs::read_to_string(&path).await.map_err(|error| {
+                CliError::configuration(format!(
+                    "job '{}' failed to read system_prompt_file '{}': {error}",
+                    setup.name,
+                    path.display()
+                ))
+            })?
+        } else {
+            job.system_prompt.clone().unwrap_or_default()
+        };
+
+        // Select the provider once for the completion limit, context and prompt.
+        let provider = provider_override
+            .or(job.provider.as_deref())
+            .map(str::to_string);
+        apply_completion_limit(
+            &mut loaded_config,
+            provider.as_deref(),
+            setup.sampling.max_tokens.or(job.max_tokens),
+        );
+
+        let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
+            // A proposal is data. Avoid launching external programs or loading
+            // skills even if the normal tool set includes an executable namesake.
+            loaded_config.mcp_servers.clear();
+            loaded_config.skills = None;
+            Some(Vec::new())
+        } else {
+            job.tools.as_deref().map(expand_tools)
+        };
+        // A job runs with nobody to ask. The tools its definition names are the
+        // operator's approval in writing; anything else that can change
+        // something is refused unless the run or the config says otherwise.
+        let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
+        let trust = match &tools {
+            Some(names) => trust.with_only(names.iter().copied()),
+            None => trust,
+        };
+        let rt = CliRuntime::from_config(
+            loaded_config,
+            source.explicit,
+            provider.as_deref(),
+            &[],
+            tools.as_deref(),
+            &trust,
+        )
+        .await?;
+
+        Ok(Self {
+            rt,
+            name: setup.name.to_string(),
+            trust,
+            provider,
+            config_dir,
+            config_file,
+            system_prompt,
+            template: job.message_template.clone(),
+            sampling,
+            tools: tools.map(|names| names.into_iter().map(str::to_string).collect()),
+            answer,
+            max_rounds: setup.max_rounds.or(job.max_tool_rounds),
+        })
+    }
+
+    /// The message one input becomes: the job's template filled in, or the
+    /// input itself when the job has no template.
+    pub(crate) fn message(
+        &self,
+        input: Option<&str>,
+        params: &[(String, String)],
+    ) -> Result<String, CliError> {
+        match (&self.template, input) {
+            (Some(template), _) => Ok(apply_template(template, input, params)),
+            (None, Some(input)) => Ok(input.to_string()),
+            (None, None) => Err(CliError::no_input()),
+        }
+    }
+
+    /// The sampling settings every request of this job is sent with, before
+    /// the provider's own defaults.
+    pub(crate) fn sampling(&self) -> &crate::llm::SamplingParams {
+        &self.sampling
+    }
+
+    /// The system prompt the model is sent: the job's, with what the CLI
+    /// adds to every prompt.
+    pub(crate) fn system_prompt_sent(&self) -> String {
+        self.rt.system_prompt(&self.system_prompt)
+    }
+
+    /// One request for one message, set up as the job asks.
+    pub(crate) fn prompt(&self, message: impl Into<crate::messages::Content>) -> PromptBuilder {
+        let mut prompt = self
+            .rt
+            .ai
+            .prompt(message)
+            .system(self.system_prompt_sent())
+            .context_sources(self.rt.context_sources());
+        if !self.sampling.is_empty() {
+            prompt = prompt.sampling(self.sampling.clone());
+        }
+        if let Some(names) = &self.tools {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            prompt = prompt.only_tools(&names);
+        }
+        if let Some(max) = self.max_rounds {
+            prompt = prompt.max_tool_rounds(max);
+        }
+        prompt
+    }
+
+    /// What the record says about one run of this job: how it ended, and
+    /// the provider, settings and configuration it ran under.
+    pub(in crate::cli) fn meta<'a>(&'a self, ran: Ran<'a>) -> RunMeta<'a> {
+        let (status, error, stop_reason, answer) = match ran.outcome {
+            None => (RunStatus::Running, None, None, None),
+            Some(Ok((response, structured))) => (
+                RunStatus::Completed,
+                None,
+                Some(response.stop_reason),
+                serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
+            ),
+            Some(Err(error)) => (RunStatus::Failed, Some(error.to_string()), None, None),
+        };
+        RunMeta {
+            id: ran.id,
+            acton_ai_version: env!("CARGO_PKG_VERSION"),
+            command: ran.command,
+            job: &self.name,
+            status,
+            error,
+            stop_reason,
+            answer,
+            provider: ProviderMeta::of(&self.rt, self.provider.as_deref()),
+            settings: Settings::of(&self.rt, &self.trust, ran.max_tool_rounds),
+            input: ran.input,
+            eval: ran.eval,
+            config: ConfigMeta::of(&self.rt, self.config_file.as_deref()),
+            platform: Platform::current(),
+        }
+    }
+
+    /// Runs one prompt to its answer, checked if the job asks for that.
+    pub(crate) async fn run(
+        &self,
+        prompt: PromptBuilder,
+    ) -> Result<(CollectedResponse, Option<Structured>), CliError> {
+        run(prompt, self.answer.clone()).await
+    }
+}
+
 /// Execute the run-job command.
 pub async fn execute<'a>(
     args: &RunJobArgs,
@@ -230,35 +454,23 @@ pub async fn execute<'a>(
     provider_override: Option<&str>,
     trust: &crate::cli::trust::TrustArgs,
 ) -> Result<(), CliError> {
-    let source = config_path.into();
-    let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
+    // Read before anything is launched: a mistyped path should cost nothing.
+    let mut user_content = super::attached(&args.images)?;
 
-    let available = available_job_names(&loaded_config.jobs);
-    let job = loaded_config
-        .jobs
-        .as_ref()
-        .and_then(|jobs| jobs.get(&args.name))
-        .ok_or_else(|| CliError::job_not_found(&args.name, available))?
-        .clone();
-    let sampling = job
-        .sampling()
-        .merge_with(&args.sampling.params(args.extra_body.as_ref()));
-
-    let answer = answer_spec(args, &job, &config_dir).await?;
-    // Config parsing guarantees exactly one prompt source. Read a file only
-    // once so the model and a new session receive identical text.
-    let system_prompt = if let Some(file) = &job.system_prompt_file {
-        let path = config_dir.join(file);
-        tokio::fs::read_to_string(&path).await.map_err(|error| {
-            CliError::configuration(format!(
-                "job '{}' failed to read system_prompt_file '{}': {error}",
-                args.name,
-                path.display()
-            ))
-        })?
-    } else {
-        job.system_prompt.unwrap_or_default()
-    };
+    let plan = JobPlan::prepare(
+        &JobSetup {
+            name: &args.name,
+            sampling: &args.sampling,
+            extra_body: args.extra_body.as_ref(),
+            max_rounds: args.max_rounds,
+            schema: args.schema.as_deref(),
+            tools: args.tools.as_deref(),
+        },
+        config_path.into(),
+        provider_override,
+        trust,
+    )
+    .await?;
 
     // Only consume stdin when piped or redirected.
     let stdin_input = if !OutputWriter::stdin_is_tty() {
@@ -273,51 +485,16 @@ pub async fn execute<'a>(
     } else {
         None
     };
-
-    let message = if let Some(ref template) = job.message_template {
-        apply_template(template, stdin_input.as_deref(), &args.params)
-    } else if let Some(ref input) = stdin_input {
-        input.clone()
-    } else {
-        return Err(CliError::no_input());
+    let message = match plan.message(stdin_input.as_deref(), &args.params) {
+        Ok(message) => message,
+        Err(error) => {
+            // The runtime is up by now, so it is taken down before leaving.
+            let _ = plan.rt.shutdown().await;
+            return Err(error);
+        }
     };
-    // Read before anything is launched: a mistyped path should cost nothing.
-    let user_content = super::message_with_images(&message, &args.images)?;
-
-    // Select the provider once for the completion limit, context and prompt.
-    let effective_provider = provider_override.or(job.provider.as_deref());
-    apply_completion_limit(
-        &mut loaded_config,
-        effective_provider,
-        args.sampling.max_tokens.or(job.max_tokens),
-    );
-
-    let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
-        // A proposal is data. Avoid launching external programs or loading
-        // skills even if the normal tool set includes an executable namesake.
-        loaded_config.mcp_servers.clear();
-        loaded_config.skills = None;
-        Some(Vec::new())
-    } else {
-        job.tools.as_deref().map(expand_tools)
-    };
-    // A job runs with nobody to ask. The tools its definition names are the
-    // operator's approval in writing; anything else that can change
-    // something is refused unless the run or the config says otherwise.
-    let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
-    let trust = match &tools {
-        Some(names) => trust.with_only(names.iter().copied()),
-        None => trust,
-    };
-    let rt = CliRuntime::from_config(
-        loaded_config,
-        source.explicit,
-        effective_provider,
-        &[],
-        tools.as_deref(),
-        &trust,
-    )
-    .await?;
+    user_content.push_text(&message);
+    let rt = &plan.rt;
 
     // A session's database is opened before the model is called, so one
     // that will not open fails the run before anything is paid for, and
@@ -328,65 +505,46 @@ pub async fn execute<'a>(
             Ok(connection) => Some(Session {
                 name,
                 connection,
-                clock: &rt,
+                clock: rt,
             }),
             Err(error) => {
                 // The failure to report is the database's.
-                let _ = rt.shutdown().await;
+                let _ = plan.rt.shutdown().await;
                 return Err(error);
             }
         },
     };
 
-    let system_prompt = rt.system_prompt(&system_prompt);
-    let mut prompt = rt
-        .ai
-        .prompt(user_content.clone())
-        .system(&system_prompt)
-        .context_sources(rt.context_sources());
-    if !sampling.is_empty() {
-        prompt = prompt.sampling(sampling);
-    }
-    if let Some(names) = tools {
-        prompt = prompt.only_tools(&names);
-    }
-
-    if let Some(max) = args.max_rounds.or(job.max_tool_rounds) {
-        prompt = prompt.max_tool_rounds(max);
-    }
+    let mut prompt = plan.prompt(user_content.clone());
+    let system_prompt = plan.system_prompt_sent();
 
     let recording = Recording::plan(
         args.record.as_deref(),
         args.trajectory.as_deref(),
         rt.effective_config().cli.as_ref(),
-        &config_dir,
+        &plan.config_dir,
         &args.name,
-        &rt,
+        rt,
     )
     .await;
     let max_tool_rounds = prompt.current_max_tool_rounds();
     // What the record says of the run, at whatever point it is written.
-    let describe = |id: &crate::types::TurnId, ended: Ended| RunMeta {
-        id: id.to_string(),
-        acton_ai_version: env!("CARGO_PKG_VERSION"),
-        command: "run-job",
-        job: &args.name,
-        status: ended.status,
-        error: ended.error,
-        stop_reason: ended.stop_reason,
-        answer: ended.answer,
-        provider: ProviderMeta::of(&rt, effective_provider),
-        settings: Settings::of(&rt, &trust, max_tool_rounds),
-        input: Input {
-            params: args
-                .params
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect(),
-            stdin: stdin_input.as_deref(),
-        },
-        config: ConfigMeta::of(&rt, config_file.as_deref()),
-        platform: Platform::current(),
+    let describe = |id: &crate::types::TurnId, outcome| {
+        plan.meta(Ran {
+            id: id.to_string(),
+            command: "run-job",
+            outcome,
+            input: Input {
+                params: args
+                    .params
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect(),
+                stdin: stdin_input.as_deref(),
+            },
+            max_tool_rounds,
+            eval: None,
+        })
     };
     if let Some(recording) = &recording {
         // The run takes its turn's id, so the record, the audit trail and
@@ -397,32 +555,18 @@ pub async fn execute<'a>(
         // Written as the run goes: a run that is killed, by a task timeout
         // for instance, is the one whose record is wanted most.
         recording
-            .keep_as_it_goes(&describe(&recording.id, Ended::not_yet()))
+            .keep_as_it_goes(&describe(&recording.id, None))
             .await;
     }
 
-    let ran = run(prompt, answer).await;
+    let ran = plan.run(prompt).await;
 
     // Written before anything is reported, and whether or not the run
     // worked: a failed run is the one whose record gets read.
     let recorded = match recording {
         None => None,
         Some(recording) => {
-            let ended = match &ran {
-                Ok((response, structured)) => Ended {
-                    status: RunStatus::Completed,
-                    error: None,
-                    stop_reason: Some(response.stop_reason),
-                    answer: serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
-                },
-                Err(error) => Ended {
-                    status: RunStatus::Failed,
-                    error: Some(error.to_string()),
-                    stop_reason: None,
-                    answer: None,
-                },
-            };
-            let meta = describe(&recording.id, ended);
+            let meta = describe(&recording.id, Some(&ran));
             Some(recording.finish(&meta).await)
         }
     };
@@ -474,33 +618,39 @@ pub async fn execute<'a>(
     };
     // A failed extraction still needs to drain the runtime. Keep the
     // original diagnostic if shutdown also fails.
-    result.and(rt.shutdown().await)
+    result.and(plan.rt.shutdown().await)
 }
 
-/// How far a run has got, for its record.
-struct Ended {
-    status: RunStatus,
-    error: Option<String>,
-    stop_reason: Option<crate::messages::StopReason>,
-    answer: Option<serde_json::Value>,
-}
-
-impl Ended {
-    /// The run is still going.
-    const fn not_yet() -> Self {
-        Self {
-            status: RunStatus::Running,
-            error: None,
-            stop_reason: None,
-            answer: None,
-        }
-    }
+/// One run of a job, as its record describes it.
+pub(in crate::cli) struct Ran<'a> {
+    /// The run's id, which is also its turn's.
+    pub(in crate::cli) id: String,
+    /// The command that made the run.
+    pub(in crate::cli) command: &'static str,
+    /// How the run ended, or `None` while it is still going.
+    pub(in crate::cli) outcome:
+        Option<&'a Result<(CollectedResponse, Option<Structured>), CliError>>,
+    /// What the run was given.
+    pub(in crate::cli) input: Input<'a>,
+    /// The tool round limit the run was held to.
+    pub(in crate::cli) max_tool_rounds: usize,
+    /// The evaluation trial this run was, when it was one.
+    pub(in crate::cli) eval: Option<EvalRef<'a>>,
 }
 
 /// A validated answer, when the job asked for one.
-enum Structured {
+pub(crate) enum Structured {
     Value(serde_json::Value),
     ToolCall(serde_json::Value),
+}
+
+impl Structured {
+    /// The checked JSON, whichever kind of answer it is.
+    pub(crate) fn value(&self) -> &serde_json::Value {
+        match self {
+            Self::Value(value) | Self::ToolCall(value) => value,
+        }
+    }
 }
 
 impl<'a> Answer<'a> {

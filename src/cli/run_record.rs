@@ -101,6 +101,21 @@ impl Recording {
         })
     }
 
+    /// Starts a record for one run among many, which the caller reads when
+    /// the run is over. `record` is the file it is also written to.
+    pub(super) async fn of_one(record: Option<PathBuf>, rt: &CliRuntime) -> Self {
+        let files = Files {
+            record,
+            trajectory: None,
+            secrets: rt.secrets().to_vec(),
+        };
+        Self {
+            recorder: rt.ai.record_run().await,
+            id: TurnId::new(),
+            keeper: keeper(&mut rt.ai.runtime().clone(), files).await,
+        }
+    }
+
     /// Has the files written while the run goes, not only when it ends.
     ///
     /// From here on, each request, reply and tool call is followed by the
@@ -122,6 +137,14 @@ impl Recording {
     ///
     /// A run that never reached a model has a record and no trajectory.
     pub(super) async fn finish(self, meta: &RunMeta<'_>) -> Result<Written, CliError> {
+        self.finish_and_keep(meta).await.map(|(written, _)| written)
+    }
+
+    /// [`finish`](Self::finish), handing back the record as well.
+    pub(super) async fn finish_and_keep(
+        self,
+        meta: &RunMeta<'_>,
+    ) -> Result<(Written, RunRecord), CliError> {
         let Self {
             recorder, keeper, ..
         } = self;
@@ -138,11 +161,21 @@ impl Recording {
                 ))),
                 Ok(meta) => {
                     record.meta = meta;
+                    // The caller's copy is the one that is written: with
+                    // the credentials in its request settings removed.
+                    scrub(&mut record);
                     match keeper
-                        .ask_with_timeout(Keep { record }, LONGEST_FINAL_WRITE)
+                        .ask_with_timeout(
+                            Keep {
+                                record: record.clone(),
+                            },
+                            LONGEST_FINAL_WRITE,
+                        )
                         .await
                     {
-                        Ok(Kept { written }) => written.map_err(CliError::configuration),
+                        Ok(Kept { written }) => written
+                            .map(|written| (written, record))
+                            .map_err(CliError::configuration),
                         Err(error) => Err(CliError::configuration(format!(
                             "could not write the run record: {error}"
                         ))),
@@ -154,6 +187,21 @@ impl Recording {
             tracing::debug!(%error, "the record keeper did not stop cleanly");
         }
         kept
+    }
+}
+
+/// Takes credentials out of a record before it is stored.
+///
+/// The settings each request was sent with include the provider's own
+/// request fields, which is one more place a credential can sit.
+fn scrub(record: &mut RunRecord) {
+    let sent = record
+        .rounds
+        .iter_mut()
+        .filter_map(|round| round.sampling.as_mut())
+        .chain(record.sampling.as_mut());
+    for sampling in sent {
+        sampling.extra_body = crate::cli::commands::config::scrub_extra_body(&sampling.extra_body);
     }
 }
 
@@ -316,16 +364,7 @@ fn write_next(actor: &mut ManagedActor<Started, Keeper>) {
 
 /// Writes the files that were asked for and says where they went.
 fn write_files(files: &Files, mut record: RunRecord) -> Result<Written, String> {
-    // The settings each request was sent with include the provider's own
-    // request fields, which is one more place a credential can sit.
-    let sent = record
-        .rounds
-        .iter_mut()
-        .filter_map(|round| round.sampling.as_mut())
-        .chain(record.sampling.as_mut());
-    for sampling in sent {
-        sampling.extra_body = crate::cli::commands::config::scrub_extra_body(&sampling.extra_body);
-    }
+    scrub(&mut record);
 
     let mut written = Written::default();
     if let Some(path) = &files.record {
@@ -375,7 +414,7 @@ fn without_secrets(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
 
 /// Writes `value` as pretty JSON, whole or not at all: beside its final
 /// name first, then moved into place, so a reader never finds half a file.
-fn write_whole(
+pub(super) fn write_whole(
     path: &Path,
     what: &str,
     value: &impl Serialize,
@@ -479,8 +518,20 @@ pub(super) struct RunMeta<'a> {
     pub(super) provider: ProviderMeta,
     pub(super) settings: Settings,
     pub(super) input: Input<'a>,
+    /// The evaluation trial this run was, when it was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) eval: Option<EvalRef<'a>>,
     pub(super) config: ConfigMeta,
     pub(super) platform: Platform,
+}
+
+/// Which trial of an evaluation a run was.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct EvalRef<'a> {
+    /// The case's id in its dataset.
+    pub(super) case: &'a str,
+    /// Which run of the case, counted from 1.
+    pub(super) trial: usize,
 }
 
 /// How the command ended.

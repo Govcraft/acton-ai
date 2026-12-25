@@ -109,6 +109,16 @@ pub enum Commands {
     #[command(name = "run-job", after_long_help = RESPONSE_HELP)]
     RunJob(commands::run_job::RunJobArgs),
 
+    /// Run a job over a dataset of cases and score the answers.
+    #[command(
+        long_about = "Run a job once or more for every case in a dataset, check each \
+                            answer against its case, and report the pass rate. Compare \
+                            with an earlier run using --baseline. Exits with code 8 when \
+                            the answers miss the bar set by --fail-under and --max-drop. \
+                            With neither flag and no baseline, every trial has to pass."
+    )]
+    Eval(commands::eval::EvalArgs),
+
     /// Manage persistent sessions (list, show, delete).
     Session(commands::session::SessionArgs),
 
@@ -210,6 +220,9 @@ pub async fn run(cli: Cli) -> i32 {
         }
         Commands::RunJob(args) => {
             commands::run_job::execute(args, &output, source, provider, &cli.trust).await
+        }
+        Commands::Eval(args) => {
+            commands::eval::execute(args, &output, source, provider, &cli.trust).await
         }
         Commands::Session(args) => {
             commands::session::execute(args, &output, source, provider).await
