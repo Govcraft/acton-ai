@@ -481,6 +481,27 @@ approval = "ask"
         OutputWriter::new(OutputMode::Plain).with_quiet(true)
     }
 
+    /// A help text written over several lines has each line end in a
+    /// backslash. Without it the indentation becomes part of the sentence.
+    #[test]
+    fn the_help_reads_as_sentences() {
+        use clap::CommandFactory as _;
+
+        let cli = crate::cli::Cli::command();
+        let settings = cli
+            .find_subcommand("settings")
+            .expect("the command is there");
+        let helps = std::iter::once(settings)
+            .chain(settings.get_subcommands())
+            .filter_map(|command| command.get_long_about().map(ToString::to_string));
+        let mut seen = 0;
+        for help in helps {
+            assert!(!help.contains("  "), "a run of spaces in: {help}");
+            seen += 1;
+        }
+        assert_eq!(seen, 2, "`settings` and `settings set` say more");
+    }
+
     #[test]
     fn the_list_names_each_setting_its_source_and_its_key_and_no_secret() {
         let folder = tempfile::tempdir().expect("a folder");

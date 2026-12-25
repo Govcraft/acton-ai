@@ -263,7 +263,9 @@ impl Sheet {
             Keep::Saved => Source::File,
             Keep::ThisChat => Source::ThisChat,
         };
-        if entry.when == When::AtOnce || !in_chat {
+        // A change the chat did not take is one for the next chat, even to
+        // a setting a chat can usually take.
+        if proposal.live.is_some() || !in_chat {
             entry.value.clone_from(&proposal.value);
             entry.shown.clone_from(&proposal.to);
             entry.source = if proposal.value.is_none() && keep == Keep::Saved {
@@ -277,7 +279,10 @@ impl Sheet {
             entry.next = Some(proposal.to.clone());
         }
         match proposal.id {
-            Id::SpendCap => self.context.capped = proposal.value.is_some(),
+            Id::SpendCap => {
+                self.context.capped = proposal.value.is_some();
+                self.context.saved_cap = proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
             Id::Sandbox => self.context.sandbox_saved = proposal.value.as_deref() != Some("off"),
             _ => {}
         }

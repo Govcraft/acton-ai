@@ -333,6 +333,56 @@ mod in_a_chat {
         assert_eq!(config(dir.path()), before, "nothing was saved");
     }
 
+    /// The file gives the provider a temperature, and the provider sends
+    /// it with every request that names no other. A reset to the default
+    /// therefore cannot take effect in the running chat: for this chat it
+    /// is refused, and saved it is reported for the next chat. The request
+    /// that follows still carries what the chat was started with.
+    #[tokio::test]
+    async fn a_reset_to_the_default_is_not_reported_as_done_while_the_file_value_is_sent() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"/settings temperature default\r"],
+            },
+            Step {
+                after: "Nothing was changed.",
+                typed: &[b"/settings temperature default --save\r"],
+            },
+            Step {
+                after: "Starts with your next chat.",
+                typed: &[b"go\r"],
+            },
+            Step {
+                after: "all finished",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(vec![Round::text("all finished")]).await;
+        let dir = project(&server);
+        let with_temperature =
+            config(dir.path()).replace("[cli]", "temperature = 0.7   # steady answers\n\n[cli]");
+        std::fs::write(dir.path().join("acton-ai.toml"), &with_temperature)
+            .expect("config is written");
+
+        let drawn = played(dir.path(), STEPS).await;
+
+        assert!(
+            drawn.contains("started with temperature 0.7"),
+            "the reset for this chat was refused: {drawn}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{drawn}");
+        assert_eq!(
+            requests[0]["temperature"], 0.7,
+            "the chat goes on with what it started with: {drawn}"
+        );
+        assert!(
+            !config(dir.path()).contains("temperature"),
+            "the next chat starts without it"
+        );
+    }
+
     /// The word has to be typed. A paste that holds the word and its Enter
     /// confirms nothing, and neither does another word: approval stays as
     /// it was and the model's command waits for a yes it does not get.

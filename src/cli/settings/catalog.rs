@@ -182,6 +182,18 @@ pub(crate) fn sheet(
             sandboxed: running.map_or(sandbox_saved, |running| running.sandboxed),
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
+            saved_cap: budget.and_then(|budget| budget.total_usd),
+            started_with: chosen
+                .filter(|_| running.is_some())
+                .map(|provider| {
+                    let effort = provider.reasoning_effort.map(|level| level.to_string());
+                    let temperature = provider.temperature.map(number);
+                    [(Id::Effort, effort), (Id::Temperature, temperature)]
+                        .into_iter()
+                        .filter_map(|(id, held)| Some((id, held?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
     })
 }

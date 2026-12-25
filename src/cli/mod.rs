@@ -193,7 +193,14 @@ pub enum Commands {
 
     /// List the settings, or save a change to one.
     #[command(
-        long_about = "List the settings a chat runs with: what each is and where the                             value came from (a flag, the environment, the configuration                             file or the default). An API key is never shown, only whether                             one is set and where from.\n\n                            `settings set NAME VALUE` checks a value and saves it to the                             configuration file, keeping the file's comments. Inside a                             chat, `/settings` lists the same settings and can also change                             some of them for that chat alone."
+        long_about = "List the settings a chat runs with: what each is and where the \
+                            value came from (a flag, the environment, the configuration \
+                            file or the default). An API key is never shown, only whether \
+                            one is set and where from.\n\n\
+                            `settings set NAME VALUE` checks a value and saves it to the \
+                            configuration file, keeping the file's comments. Inside a \
+                            chat, `/settings` lists the same settings and can also change \
+                            some of them for that chat alone."
     )]
     Settings(commands::settings::SettingsArgs),
 

@@ -428,6 +428,41 @@ pub(crate) mod tests {
         keeper.ask(request).await.expect("the keeper answers")
     }
 
+    /// The file gives the provider its temperature, and the provider goes
+    /// on sending it. Taking it out of the file is a change for the next
+    /// chat, and the keeper says so instead of reporting a reset that
+    /// did not happen.
+    #[tokio::test]
+    async fn a_reset_the_running_chat_cannot_take_is_reported_for_the_next_one() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _approvals, file) = keeper_in(&mut runtime, folder.path()).await;
+
+        let here = ask(&keeper, change("temperature", "default", Keep::ThisChat)).await;
+        assert!(
+            matches!(&here, Outcome::Refused(why) if why.contains("started with temperature 0.7")),
+            "{here:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("there"), FILE);
+
+        let Outcome::Changed(saved) =
+            ask(&keeper, change("temperature", "default", Keep::Saved)).await
+        else {
+            panic!("saving it is a change");
+        };
+        assert!(!saved.in_effect, "this chat goes on with 0.7");
+        assert_eq!(saved.saved_to.as_deref(), Some(file.as_path()));
+        assert!(!std::fs::read_to_string(&file)
+            .expect("there")
+            .contains("temperature"));
+
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        let temperature = sheet.find("temperature").expect("listed");
+        assert_eq!(temperature.shown, "0.7");
+        assert_eq!(temperature.next.as_deref(), Some("the provider's own"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     #[tokio::test]
     async fn a_change_for_this_chat_reaches_the_desk_and_leaves_the_file_alone() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");

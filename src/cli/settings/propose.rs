@@ -23,6 +23,13 @@ pub(crate) struct Context {
     pub(crate) sandbox_saved: bool,
     /// The workspace, as a person would type it, in a chat.
     pub(crate) workspace: Option<String>,
+    /// The cap the configuration file holds, which the next chat starts
+    /// with. A chat that is running may still have another.
+    pub(crate) saved_cap: Option<f64>,
+    /// The reasoning effort and the temperature the chat's provider was
+    /// started with, as they are shown. A request that sets neither is
+    /// sent with these, so a running chat cannot go back to sending none.
+    pub(crate) started_with: Vec<(Id, String)>,
 }
 
 /// A change that takes away something that holds the model back.
@@ -67,6 +74,8 @@ pub(crate) enum Refusal {
     NeedsSaving { name: &'static str },
     /// The change would stop the next chat from starting, or make no sense.
     WouldBreak { name: &'static str, why: String },
+    /// A running chat cannot drop a value its provider was started with.
+    StartedWith { name: &'static str, held: String },
 }
 
 impl Refusal {
@@ -87,6 +96,11 @@ impl Refusal {
                  --save to save it for your next chat."
             ),
             Self::WouldBreak { why, .. } => why.clone(),
+            Self::StartedWith { name, held } => format!(
+                "This chat was started with {name} {held} from the configuration, and a \
+                 running chat cannot go back to sending none. Give a value to change it \
+                 here, or add --save to take it out of the file for your next chat."
+            ),
         }
     }
 }
@@ -236,6 +250,24 @@ impl Sheet {
             });
         }
         self.would_break(entry, value.as_deref())?;
+        // The provider was started with a value of its own, and sends it
+        // with every request that does not name another. Taking the
+        // setting back to its default therefore changes the file, and the
+        // next chat, but not this one.
+        let held = value
+            .is_none()
+            .then(|| {
+                let started = &self.context.started_with;
+                started.iter().find(|(id, _)| *id == entry.id)
+            })
+            .flatten()
+            .filter(|_| self.in_chat);
+        if let (Some((_, held)), Keep::ThisChat) = (held, keep) {
+            return Err(Refusal::StartedWith {
+                name: entry.name,
+                held: held.clone(),
+            });
+        }
 
         let edits = match (entry.id, value.as_deref()) {
             // The section's presence switches a sandbox on, and one with
@@ -250,7 +282,7 @@ impl Sheet {
             id: entry.id,
             name: entry.name,
             from: entry.next.clone().unwrap_or_else(|| entry.shown.clone()),
-            live: live(entry.id, value.as_deref()).filter(|_| self.in_chat),
+            live: live(entry.id, value.as_deref()).filter(|_| self.in_chat && held.is_none()),
             loosens: self.loosening(entry, value.as_deref(), &to, keep),
             to,
             value,
@@ -339,7 +371,7 @@ impl Sheet {
         let context = &self.context;
         let kept = match (keep, self.in_chat) {
             (Keep::ThisChat, _) => "For this chat only. Nothing is saved.".to_string(),
-            (Keep::Saved, true) if entry.when == When::AtOnce => {
+            (Keep::Saved, true) if entry.when == When::AtOnce && value.is_some() => {
                 "For this chat and, saved, for every chat after it.".to_string()
             }
             (Keep::Saved, true) => {
@@ -380,7 +412,9 @@ impl Sheet {
                 vec!["Nothing will stop a run on what it has spent.".to_string()]
             }
             (Id::SpendCap, Some(new)) => {
-                let before: f64 = entry.value.as_deref()?.parse().ok()?;
+                // Against the cap the file holds, which is the one being
+                // replaced: a chat that is running may have another.
+                let before = context.saved_cap?;
                 let after: f64 = new.parse().ok()?;
                 if after <= before {
                     return None;
@@ -579,10 +613,6 @@ mod tests {
             Some(Live::Effort(Some(ReasoningEffort::Low)))
         );
         assert_eq!(live("temperature", "0"), Some(Live::Temperature(Some(0.0))));
-        assert_eq!(
-            live("temperature", "default"),
-            Some(Live::Temperature(None))
-        );
 
         // Outside a chat there is nothing for a change to take effect in.
         let outside = sheet_of(FILE, None);
@@ -590,6 +620,99 @@ mod tests {
             .propose("effort", "low", Keep::Saved)
             .expect("a valid change");
         assert_eq!(proposal.live, None);
+    }
+
+    /// The provider sends what it was started with on every request that
+    /// names nothing else. So a chat can drop a value it gave itself, and
+    /// cannot drop one the configuration gave its provider.
+    #[test]
+    fn a_chat_goes_back_to_the_default_only_where_its_provider_holds_no_value() {
+        let mut sheet = in_chat();
+
+        // Nothing in the file sets the effort: what this chat set, it can
+        // take back.
+        let high = sheet
+            .propose("effort", "high", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&high, Keep::ThisChat);
+        let back = sheet
+            .propose("effort", "default", Keep::ThisChat)
+            .expect("the chat set it, so the chat can drop it");
+        assert_eq!(back.live, Some(Live::Effort(None)));
+
+        // The file sets the temperature, and the provider was started
+        // with it.
+        let refused = sheet
+            .propose("temperature", "default", Keep::ThisChat)
+            .expect_err("the provider would go on sending 0.7");
+        assert_eq!(
+            refused,
+            Refusal::StartedWith {
+                name: "temperature",
+                held: "0.7".to_string()
+            }
+        );
+        assert!(refused.said().contains("started with temperature 0.7"));
+        // The same after the chat has given itself another value: dropping
+        // that would uncover 0.7, not the provider's own.
+        let cooler = sheet
+            .propose("temperature", "0.2", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&cooler, Keep::ThisChat);
+        assert!(matches!(
+            sheet.propose("temperature", "default", Keep::ThisChat),
+            Err(Refusal::StartedWith { .. })
+        ));
+
+        // Saved, it comes out of the file for the next chat, and this
+        // chat is told nothing and keeps what it has.
+        let saved_default = sheet
+            .propose("temperature", "default", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(saved_default.live, None);
+        assert!(!saved(&saved_default).contains("temperature"));
+        sheet.accept(&saved_default, Keep::Saved);
+        let temperature = sheet.entry(Id::Temperature).expect("listed");
+        assert_eq!(temperature.shown, "0.2", "this chat still sends 0.2");
+        assert_eq!(temperature.next.as_deref(), Some("the provider's own"));
+
+        // Outside a chat nothing is running to hold a value.
+        let outside = sheet_of(FILE, None);
+        assert!(outside
+            .propose("temperature", "default", Keep::Saved)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_cap_is_compared_with_the_one_saved_not_the_one_running() {
+        const CAPPED: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+
+[providers.local.pricing]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+
+[budget]
+total_usd = 5.0
+"#;
+        let mut sheet = sheet_of(CAPPED, Some(&running()));
+        let lower = sheet
+            .propose("cap", "1", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(lower.loosens, None, "a lower cap loosens nothing");
+        sheet.accept(&lower, Keep::Saved);
+
+        // The chat still runs with 5, but the file now says 1: going back
+        // to 5 raises it.
+        let raised = sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect("a valid change");
+        assert!(raised.loosens.is_some(), "{raised:?}");
     }
 
     #[test]
