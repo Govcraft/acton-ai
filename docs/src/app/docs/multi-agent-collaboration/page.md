@@ -307,7 +307,7 @@ let response = ai
 
 for round in &recorder.finish().await?.rounds {
     let who = round.agent.as_deref().unwrap_or("caller");
-    println!("{who}: {} tokens", round.usage.input_tokens + round.usage.output_tokens);
+    println!("{who}: {} tokens", round.usage.total_tokens());
 }
 ```
 

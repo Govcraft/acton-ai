@@ -64,8 +64,11 @@ async fn main() -> anyhow::Result<()> {
         &runtime,
         AgentConfig::new(
             "You are a research specialist. Use the web_fetch tool to retrieve data from \
-             URLs. Country facts are at https://restcountries.com/v3.1/name/{country}. \
-             Answer with the facts you found and where they came from.",
+             URLs. A country's latest population is at \
+             https://api.worldbank.org/v2/country/{code}/indicator/SP.POP.TOTL?format=json&mrv=1, \
+             where {code} is the country's three-letter ISO code, such as USA or FRA. \
+             Answer with the facts you found and where they came from. If a page does not \
+             have the answer, say so. Never fill it in from memory.",
         )
         .with_name("researcher")
         .with_tools(&["web_fetch"]),
@@ -162,8 +165,7 @@ fn summarize(record: &RunRecord) {
             .iter()
             .filter(|round| round.agent.as_deref().unwrap_or("lead") == who);
         let (requests, tokens) = rounds.fold((0, 0), |(requests, tokens), round| {
-            let used = round.usage.input_tokens + round.usage.output_tokens;
-            (requests + 1, tokens + used)
+            (requests + 1, tokens + round.usage.total_tokens())
         });
         println!(
             "  {:<11} {} requests, {} tokens",
