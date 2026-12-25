@@ -23,7 +23,9 @@ use crate::clock::TimeSource;
 use crate::memory::context::{ContextStats, ContextWindow, ContextWindowConfig};
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
-use crate::memory::persistence::{self, AgentStateSnapshot, PersistenceConfig, SessionInfo};
+use crate::memory::persistence::{
+    self, AgentStateSnapshot, NewProjectSession, PersistenceConfig, ProjectSession, SessionInfo,
+};
 use crate::messages::Message;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use acton_reactive::prelude::*;
@@ -38,10 +40,19 @@ use std::sync::Arc;
 // =============================================================================
 
 /// Message to initialize the Memory Store with configuration.
+///
+/// Answered once the database is open and the store has been handed its
+/// connection, so `ask` it to learn whether the store came up and why not if
+/// it did not. Everything sent after the answer arrives finds the store
+/// ready.
 #[acton_message]
 pub struct InitMemoryStore {
     /// The persistence configuration
     pub config: PersistenceConfig,
+}
+
+impl Request for InitMemoryStore {
+    type Response = OperationCompleted;
 }
 
 /// Request to create a new conversation.
@@ -227,6 +238,28 @@ pub struct SessionCreated {
 
 impl Request for CreateSession {
     type Response = SessionCreated;
+}
+
+/// Request for a project's own chat, creating it the first time.
+///
+/// A project has at most one such session. Asking again, from this process
+/// or another one, answers with the session the first request created.
+#[acton_message]
+pub struct OpenProjectSession {
+    /// The project and what its chat is created with when it has none yet.
+    pub request: NewProjectSession,
+}
+
+/// Reply to [`OpenProjectSession`].
+#[acton_message]
+pub struct ProjectSessionOpened {
+    /// The project's chat and whether this request created it, or why it
+    /// could not be opened.
+    pub result: Result<ProjectSession, PersistenceError>,
+}
+
+impl Request for OpenProjectSession {
+    type Response = ProjectSessionOpened;
 }
 
 /// Request to look a session up by name.
@@ -969,21 +1002,32 @@ fn configure_init_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
     });
 
     builder.mutate_on::<InitMemoryStore>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
         let config = envelope.message().config.clone();
         let actor_handle = actor.handle().clone();
         actor.model.config = Some(config.clone());
 
         Reply::pending(async move {
-            match initialize_database(&config).await {
+            let result = match initialize_database(&config).await {
                 Ok((_db, conn)) => {
-                    // Send connection back to actor via message
+                    // The connection goes back to the actor as a message,
+                    // and it is in the mailbox before the answer below is
+                    // sent: whatever the asker sends next is behind it.
                     actor_handle.send(SetConnection { conn }).await;
                     tracing::info!(db_path = %config.db_path, "Memory Store initialized with database");
+                    Ok(())
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Memory Store initialization failed");
+                    Err(e)
                 }
-            }
+            };
+            reply
+                .send(OperationCompleted {
+                    operation: "init_memory_store",
+                    result,
+                })
+                .await;
         })
     });
 }
@@ -1237,6 +1281,28 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             .await;
             log_failure("create_session", &result);
             reply.send(SessionCreated { result }).await;
+        })
+    });
+
+    // A check and a creation in one step, so it is a write and takes its
+    // turn: two requests for one project are answered with one session.
+    builder.mutate_on::<OpenProjectSession>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let request = envelope.message().request.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, ProjectSessionOpened { result: Err(e) }),
+        };
+        let counters = actor.model.metrics.counters.clone();
+
+        Reply::pending(async move {
+            let result = persistence::open_project_session(&conn, &request).await;
+            log_failure("open_project_session", &result);
+            if matches!(&result, Ok(opened) if opened.created) {
+                counters.sessions_created.fetch_add(1, Ordering::Relaxed);
+            }
+            reply.send(ProjectSessionOpened { result }).await;
         })
     });
 

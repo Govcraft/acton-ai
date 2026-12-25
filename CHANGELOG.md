@@ -669,6 +669,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `WouldExceed`; `ActonAIErrorKind` has a new variant,
   `BudgetWouldBeExceeded`; and `BudgetFileConfig` has a new field, `ledger`.
 
+- A plain `acton-ai chat` opens the chat of the project it is started in. It
+  used to open one session named `main` in every directory, so a
+  conversation about one codebase followed you into the next. The project is
+  the Git checkout the workspace is part of, so starting in a subdirectory
+  finds the same chat, and outside a checkout it is the workspace itself.
+  The session is named after the directory, as `api`, or `api-2` when that
+  name is taken. Sessions you already have are untouched: `acton-ai chat
+  --session main` opens the old shared one, and the first project chat says
+  so when `main` has messages in it. `--session`, `ACTON_SESSION` and `[cli]
+  default_session` still open the session they name in every directory, so
+  set `default_session = "main"` to keep the old behaviour. `session list`
+  and `session show` name the project a chat belongs to. The sessions
+  database moves to schema version 6, which adds the nullable
+  `sessions.project` column; `SessionInfo` has a matching `project` field.
+- `InitMemoryStore` is answered. `ask` it and the reply says whether the
+  store opened its database, and everything sent after the reply finds the
+  store ready. A `send` works as before.
+- `OpenProjectSession` asks the `MemoryStore` actor for a project's chat and
+  creates it the first time. Requests that arrive together, from one process
+  or several, are answered with the same session.
+
 ## 0.42.0 - 2026-12-21
 
 ### Added

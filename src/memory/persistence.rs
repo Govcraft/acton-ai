@@ -34,7 +34,12 @@ use std::time::Duration;
 /// messages the summary took the place of, so a session read back holds the
 /// summary and not also everything it covers. Every other row leaves it
 /// `NULL`, and so does a summary saved by an older version.
-pub const SCHEMA_VERSION: u32 = 5;
+///
+/// Version 6 added the nullable `sessions.project` column and a unique index
+/// over it. A session that is a project's own chat names the project's root
+/// directory there; every other session leaves it `NULL`, so sessions
+/// written by an older version keep their names and read back unchanged.
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The column a compaction summary keeps the count of messages it replaced
 /// in.
@@ -48,6 +53,15 @@ const MESSAGE_PARTS_COLUMN: &str = "content_parts";
 /// Free-form text — JSON by convention — that the store never interprets.
 /// Named here so the migration and the fresh-schema definition agree.
 const SESSION_METADATA_COLUMN: &str = "metadata";
+
+/// The column a project's own chat names its project in.
+const SESSION_PROJECT_COLUMN: &str = "project";
+
+/// At most one session is a given project's own chat. Created after the
+/// column is known to exist, so it is not part of [`CREATE_SCHEMA`]: that
+/// batch runs first, against a table an older version may have written.
+const CREATE_SESSION_PROJECT_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS \
+    idx_sessions_project ON sessions(project) WHERE project IS NOT NULL";
 
 /// SQL statements for schema creation.
 const CREATE_SCHEMA: &str = r"
@@ -101,7 +115,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     system_prompt TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     last_active TEXT NOT NULL DEFAULT (datetime('now')),
-    metadata TEXT
+    metadata TEXT,
+    project TEXT
 );
 
 CREATE TABLE IF NOT EXISTS heartbeat_entries (
@@ -358,6 +373,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     ensure_session_metadata_column(&setup).await?;
     ensure_message_parts_column(&setup).await?;
     ensure_message_elided_column(&setup).await?;
+    ensure_session_project_column(&setup).await?;
 
     // Set schema version
     setup
@@ -439,6 +455,34 @@ async fn ensure_message_elided_column(conn: &Connection) -> Result<(), Persisten
         column = MESSAGE_ELIDED_COLUMN,
         "upgraded the messages table to schema version {SCHEMA_VERSION}"
     );
+    Ok(())
+}
+
+/// Adds `sessions.project` and its unique index to a database created before
+/// schema version 6.
+///
+/// The column is added only when it is missing. The index is created
+/// whenever it is: a fresh database gets the column from the table
+/// definition and still needs the index.
+async fn ensure_session_project_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "sessions").await?;
+    if !has_column(&columns, SESSION_PROJECT_COLUMN) {
+        conn.execute(
+            &format!("ALTER TABLE sessions ADD COLUMN {SESSION_PROJECT_COLUMN} TEXT"),
+            (),
+        )
+        .await
+        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+        tracing::info!(
+            column = SESSION_PROJECT_COLUMN,
+            "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+        );
+    }
+
+    conn.execute(CREATE_SESSION_PROJECT_INDEX, ())
+        .await
+        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
     Ok(())
 }
 
@@ -1280,6 +1324,12 @@ pub struct SessionInfo {
     /// schema version 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+    /// The root directory of the project this session is the chat of.
+    ///
+    /// `None` for a session that was named by whoever created it, including
+    /// every session written before schema version 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Creates a new session, including its backing conversation.
@@ -1353,7 +1403,7 @@ pub async fn resolve_session(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata
+                    s.metadata, s.project
              FROM sessions s WHERE s.name = ?1",
             [name.to_string()],
         )
@@ -1371,6 +1421,157 @@ pub async fn resolve_session(
     }
 }
 
+/// The session that is a project's own chat, and whether this call made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSession {
+    /// The session.
+    pub session: SessionInfo,
+    /// Whether the session was created by this call. `false` when the
+    /// project already had its chat.
+    pub created: bool,
+}
+
+/// What a project's chat is to be created with, the first time it is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProjectSession {
+    /// The project's root directory, as the caller identifies it. Compared
+    /// byte for byte, so the caller resolves symlinks and relative parts
+    /// before it asks.
+    pub project: String,
+    /// The name the session should get when nothing else holds it, usually
+    /// the project directory's own name.
+    pub preferred_name: String,
+    /// The agent owning the session's conversation.
+    pub agent_id: AgentId,
+    /// The system prompt the session runs under, if it has one.
+    pub system_prompt: Option<String>,
+}
+
+/// The first name of `preferred`, `preferred-2`, `preferred-3`, ... that
+/// `is_taken` does not hold.
+///
+/// Two projects can share a directory name, and a person can have named a
+/// session after one. Each keeps its own chat, so the later one takes a
+/// numbered name instead of the other's conversation.
+#[must_use]
+pub fn free_session_name(preferred: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(preferred) {
+        return preferred.to_string();
+    }
+    (2u32..)
+        .map(|number| format!("{preferred}-{number}"))
+        .find(|candidate| !is_taken(candidate))
+        .unwrap_or_else(|| preferred.to_string())
+}
+
+/// Finds the session that is `project`'s own chat.
+pub async fn resolve_project_session(
+    conn: &Connection,
+    project: &str,
+) -> Result<Option<SessionInfo>, PersistenceError> {
+    let mut rows = conn
+        .query(
+            "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
+                    s.created_at, s.last_active,
+                    (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
+                    s.metadata, s.project
+             FROM sessions s WHERE s.project = ?1",
+            [project.to_string()],
+        )
+        .await
+        .map_err(|e| PersistenceError::query_failed("resolve_project_session", e.to_string()))?;
+
+    match rows
+        .next()
+        .await
+        .map_err(|e| PersistenceError::query_failed("resolve_project_session", e.to_string()))?
+    {
+        Some(row) => Ok(Some(parse_session_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Opens a project's own chat, creating it the first time.
+///
+/// The look and the creation are one transaction that takes the write lock
+/// before it reads. Two processes started in the same project at the same
+/// moment therefore agree: one creates the session and the other finds it.
+///
+/// # Errors
+///
+/// Returns [`PersistenceErrorKind::Busy`](super::error::PersistenceErrorKind::Busy)
+/// when another process kept the database busy for longer than
+/// [`BUSY_WAIT`], and a query failure for anything else.
+pub async fn open_project_session(
+    conn: &Connection,
+    request: &NewProjectSession,
+) -> Result<ProjectSession, PersistenceError> {
+    const OPERATION: &str = "open_project_session";
+    let failed = |e: libsql::Error| {
+        if is_busy(&e) {
+            PersistenceError::busy("open the project's chat", BUSY_WAIT.as_secs())
+        } else {
+            PersistenceError::query_failed(OPERATION, e.to_string())
+        }
+    };
+
+    // A read first, with no lock: every start after the first finds the
+    // session here and holds nobody up.
+    if let Some(session) = resolve_project_session(conn, &request.project).await? {
+        return Ok(ProjectSession {
+            session,
+            created: false,
+        });
+    }
+
+    let work = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(failed)?;
+
+    // Looked at again under the lock: another process may have created it
+    // between the read above and the lock.
+    if let Some(session) = resolve_project_session(&work, &request.project).await? {
+        work.commit().await.map_err(failed)?;
+        return Ok(ProjectSession {
+            session,
+            created: false,
+        });
+    }
+
+    let taken: std::collections::HashSet<String> = list_sessions(&work)
+        .await?
+        .into_iter()
+        .map(|session| session.name)
+        .collect();
+    let name = free_session_name(&request.preferred_name, |name| taken.contains(name));
+
+    let conversation_id = create_conversation(&work, &request.agent_id).await?;
+    work.execute(
+        "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, project)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        libsql::params![
+            name.clone(),
+            conversation_id.to_string(),
+            request.agent_id.to_string(),
+            request.system_prompt.clone(),
+            request.project.clone(),
+        ],
+    )
+    .await
+    .map_err(failed)?;
+
+    let session = resolve_session(&work, &name)
+        .await?
+        .ok_or_else(|| PersistenceError::not_found("session", &name))?;
+    work.commit().await.map_err(failed)?;
+
+    Ok(ProjectSession {
+        session,
+        created: true,
+    })
+}
+
 /// Lists all sessions.
 pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, PersistenceError> {
     let mut rows = conn
@@ -1378,7 +1579,7 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata
+                    s.metadata, s.project
              FROM sessions s ORDER BY s.last_active DESC",
             (),
         )
@@ -1453,6 +1654,9 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
     let metadata: Option<String> = row
         .get(7)
         .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    let project: Option<String> = row
+        .get(8)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
     Ok(SessionInfo {
         name,
@@ -1465,6 +1669,7 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
         last_active,
         message_count: msg_count as usize,
         metadata,
+        project,
     })
 }
 
@@ -2384,6 +2589,163 @@ CREATE TABLE IF NOT EXISTS sessions (
             .expect("re-initializing an upgraded database succeeds");
         let again = table_columns(&conn, "sessions").await.unwrap();
         assert_eq!(again, columns);
+    }
+
+    fn project_chat(project: &str, preferred_name: &str) -> NewProjectSession {
+        NewProjectSession {
+            project: project.to_string(),
+            preferred_name: preferred_name.to_string(),
+            agent_id: AgentId::new(),
+            system_prompt: Some("Be brief.".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_taken_session_name_gives_way_to_the_next_numbered_one() {
+        let taken = ["api", "api-2", "web"];
+        let is_taken = |name: &str| taken.contains(&name);
+
+        assert_eq!(free_session_name("docs", is_taken), "docs");
+        assert_eq!(free_session_name("web", is_taken), "web-2");
+        assert_eq!(free_session_name("api", is_taken), "api-3");
+    }
+
+    #[tokio::test]
+    async fn a_project_gets_one_chat_and_finds_it_again() {
+        let conn = fresh_connection().await;
+
+        let first = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .expect("the first open creates the chat");
+        assert!(first.created);
+        assert_eq!(first.session.name, "api");
+        assert_eq!(first.session.project.as_deref(), Some("/work/api"));
+        assert_eq!(first.session.system_prompt.as_deref(), Some("Be brief."));
+
+        // A later open asks for a different prompt and agent, and gets the
+        // chat that is there, as it was made.
+        let again = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .expect("the second open finds it");
+        assert!(!again.created);
+        assert_eq!(again.session, first.session);
+        assert_eq!(list_sessions(&conn).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_projects_with_one_directory_name_keep_separate_chats() {
+        let conn = fresh_connection().await;
+        // A session somebody named by hand is not a project's chat, and is
+        // never handed out as one.
+        create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .expect("a named session is created");
+
+        let work = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        let play = open_project_session(&conn, &project_chat("/play/api", "api"))
+            .await
+            .unwrap();
+
+        assert_eq!(work.session.name, "api-2");
+        assert_eq!(play.session.name, "api-3");
+        assert_ne!(work.session.conversation_id, play.session.conversation_id);
+
+        let named = resolve_session(&conn, "api").await.unwrap().unwrap();
+        assert_eq!(named.project, None);
+        assert_eq!(
+            resolve_project_session(&conn, "/play/api")
+                .await
+                .unwrap()
+                .map(|session| session.name),
+            Some("api-3".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_database_refuses_a_second_chat_for_one_project() {
+        let conn = fresh_connection().await;
+        open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+
+        // Whatever a future caller does, the index holds the rule.
+        let refused = conn
+            .execute(
+                "INSERT INTO sessions (name, conversation_id, agent_id, project)
+                 VALUES ('other', 'c', 'a', '/work/api')",
+                (),
+            )
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_projects_chat_lets_the_project_start_a_new_one() {
+        let conn = fresh_connection().await;
+        let first = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        delete_session(&conn, "api").await.unwrap();
+
+        let second = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+
+        assert!(second.created);
+        assert_eq!(second.session.name, "api");
+        assert_ne!(
+            second.session.conversation_id,
+            first.session.conversation_id
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_database_gains_the_project_column_and_keeps_its_sessions() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        // The sessions table as versions 3 to 5 had it.
+        conn.execute_batch(V2_SESSIONS)
+            .await
+            .expect("the older schema applies");
+        conn.execute("ALTER TABLE sessions ADD COLUMN metadata TEXT", ())
+            .await
+            .expect("the version 3 column applies");
+        conn.execute(
+            "INSERT INTO sessions (name, conversation_id, agent_id) VALUES ('main', ?1, ?2)",
+            [
+                ConversationId::new().to_string(),
+                AgentId::new().to_string(),
+            ],
+        )
+        .await
+        .expect("an older row inserts");
+
+        initialize_schema(&conn).await.expect("the upgrade applies");
+
+        let columns = table_columns(&conn, "sessions").await.unwrap();
+        assert!(has_column(&columns, SESSION_PROJECT_COLUMN), "{columns:?}");
+        assert_eq!(schema_version(&conn).await, SCHEMA_VERSION);
+
+        // The old session is still found by its name and belongs to no
+        // project, so no project is handed its conversation.
+        let listed = list_sessions(&conn).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "main");
+        assert_eq!(listed[0].project, None);
+        let opened = open_project_session(&conn, &project_chat("/work/main", "main"))
+            .await
+            .expect("a project opens its chat in the upgraded database");
+        assert_eq!(opened.session.name, "main-2");
+
+        // Running the initializer again changes nothing.
+        initialize_schema(&conn)
+            .await
+            .expect("re-initializing an upgraded database succeeds");
+        assert_eq!(table_columns(&conn, "sessions").await.unwrap(), columns);
     }
 
     #[test]

@@ -386,6 +386,45 @@ impl CliRuntime {
         Ok(conn)
     }
 
+    /// Starts the actor that owns the session database for this run, and
+    /// answers once it is ready.
+    ///
+    /// The store is a root actor on the runtime, so
+    /// [`shutdown`](Self::shutdown) stops it with everything else. Started on
+    /// request and not at launch: a command that keeps no session, as most
+    /// runs of an eval do not, never opens the database.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be opened, or another process kept it busy
+    /// for longer than the store waits.
+    pub async fn open_store(&self) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
+        use acton_reactive::prelude::ActorHandleInterface as _;
+
+        let mut runtime = self.ai.runtime().clone();
+        let store = crate::memory::MemoryStore::spawn_with_time_source(
+            &mut runtime,
+            self.ai.time_source().clone(),
+        )
+        .await;
+        store
+            .ask_with_timeout(
+                crate::memory::InitMemoryStore {
+                    config: PersistenceConfig::new(&self.db_path),
+                },
+                crate::cli::chat_session::STORE_REPLY,
+            )
+            .await
+            .map_err(|error| {
+                CliError::request(format!(
+                    "the session store did not come up for '{}': {error}",
+                    self.db_path
+                ))
+            })?
+            .result?;
+        Ok(store)
+    }
+
     /// Gracefully shut down the runtime.
     pub async fn shutdown(self) -> Result<(), CliError> {
         self.ai.shutdown().await?;

@@ -82,7 +82,11 @@ acton-ai chat -m "What is Rust?"
 # Pipe from stdin
 echo "Explain ownership" | acton-ai chat
 
-# Keep context across invocations in a named session
+# Keep context across invocations: each project has its own chat
+acton-ai chat -m "Start a plan for this project"
+acton-ai chat -m "Add a testing section"
+
+# Or name a session, which opens from any directory
 acton-ai chat --session work --create -m "Start a new project plan"
 acton-ai chat --session work -m "Add a testing section"
 
@@ -92,6 +96,8 @@ acton-ai chat -m "List 3 colors" --json | jq .text
 # Interactive terminal chat
 acton-ai chat
 ```
+
+Without `--session`, `chat` opens the chat of the project it is started in and creates it the first time. The project is the Git checkout the workspace is part of, so a subdirectory finds the same chat, and outside a checkout it is the workspace itself. The session is named after the directory, with a number added when the name is taken. Set `default_session` under `[cli]` to open one named session everywhere instead.
 
 ## Jobs
 
@@ -466,7 +472,7 @@ support `SKILL.md` can load the same directory. The skill uses the
 ## Manage sessions
 
 ```bash
-acton-ai session list                  # List all sessions
+acton-ai session list                  # List all sessions, each with its project
 acton-ai session show work             # Session metadata + recent messages
 acton-ai session delete work --force   # Delete session and history
 ```

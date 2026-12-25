@@ -49,6 +49,8 @@ timeout_secs = 300
 
 # CLI behaviour (optional)
 # [cli]
+# # One named session for every directory. Without it, each project gets its
+# # own chat.
 # default_session = "main"
 # # What happens when the model asks for a tool that can change something:
 # # "ask" (the default in an interactive chat), "auto", or "deny" (the default
