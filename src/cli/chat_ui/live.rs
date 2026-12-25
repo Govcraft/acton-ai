@@ -1067,7 +1067,10 @@ impl Chat<'_> {
                     let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
                 }
                 let turn = recording.id.clone();
-                let meta = records.meta(&turn, content, Some(&end));
+                // The mode the turn ended under: a change made while it ran
+                // took effect from its next call.
+                let approval = records.approval().await;
+                let meta = records.meta(&turn, content, Some(&end), approval);
                 // The record is read here and written below, once the turn
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {

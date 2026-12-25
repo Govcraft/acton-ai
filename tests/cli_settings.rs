@@ -327,6 +327,26 @@ mod in_a_chat {
             "the command ran without a question: {drawn}"
         );
         assert!(!drawn.contains("Allow "), "nothing was asked: {drawn}");
+        // The turn's record states what it ran under, not what the chat
+        // was started with.
+        let turns = dir.path().join(".data").join("acton-ai").join("turns");
+        let record = std::fs::read_dir(&turns)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|conversation| std::fs::read_dir(conversation.path()).ok())
+            .flat_map(|turns| turns.flatten().map(|turn| turn.path()))
+            .next()
+            .unwrap_or_else(|| panic!("the turn was recorded under {}", turns.display()));
+        let record: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&record).expect("the record can be read"),
+        )
+        .expect("the record is JSON");
+        assert_eq!(
+            record["meta"]["settings"]["approval"], "auto",
+            "{:#}",
+            record["meta"]["settings"]
+        );
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{drawn}");
         assert_eq!(requests[0]["temperature"], 0.2, "{drawn}");

@@ -134,6 +134,13 @@ impl Approvals {
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
             actor.model.set_mode(ctx.message().mode);
         });
+        // Answered in the mailbox's order, so it follows every change
+        // sent before it.
+        desk.mutate_on::<Mode>(|actor, ctx| {
+            let mode = ModeIs(actor.model.rules.mode);
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(mode).await })
+        });
 
         let _ = self.desk.set(desk.start().await);
     }
@@ -162,6 +169,14 @@ impl Approvals {
         };
         desk.send(SetMode { mode }).await;
         true
+    }
+
+    /// The mode the desk rules by now: the one it opened with, or the last
+    /// one [`set_mode`](Self::set_mode) gave it. `None` where no desk is
+    /// open or it does not answer.
+    pub async fn mode(&self) -> Option<ApprovalMode> {
+        let desk = self.desk.get()?;
+        desk.ask(Mode).await.ok().map(|ModeIs(mode)| mode)
     }
 
     /// Decides one call. This is the body of the tool-approval hook.
@@ -212,6 +227,18 @@ struct Staffed {
 #[acton_message]
 struct SetMode {
     mode: ApprovalMode,
+}
+
+/// Asks the desk which mode it rules by.
+#[acton_message]
+struct Mode;
+
+/// The desk's mode.
+#[acton_message]
+struct ModeIs(ApprovalMode);
+
+impl Request for Mode {
+    type Response = ModeIs;
 }
 
 /// A call waiting for a person.
@@ -663,6 +690,22 @@ mod tests {
     async fn a_mode_cannot_be_changed_where_no_desk_is_open() {
         let approvals = Approvals::new(ApprovalRules::default());
         assert!(!approvals.set_mode(ApprovalMode::Auto).await);
+        assert_eq!(approvals.mode().await, None);
+    }
+
+    #[tokio::test]
+    async fn the_desk_says_the_mode_it_rules_by_after_a_change() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = Approvals::new(ApprovalRules {
+            mode: ApprovalMode::Ask,
+            preapproved: Vec::new(),
+        });
+        approvals.open(&mut runtime).await;
+        assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
+
+        assert!(approvals.set_mode(ApprovalMode::Auto).await);
+        assert_eq!(approvals.mode().await, Some(ApprovalMode::Auto));
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     /// The desk's own state, with someone to ask and three calls taken in.
