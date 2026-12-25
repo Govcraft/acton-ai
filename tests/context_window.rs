@@ -639,3 +639,146 @@ async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
 
     ai.shutdown().await.expect("clean shutdown");
 }
+
+// =============================================================================
+// A window too small for the work
+// =============================================================================
+
+/// A model that reads one file and then answers. It keeps what it was sent
+/// and the reply limit each request carried.
+#[derive(Debug)]
+struct OneRead {
+    limits: ModelLimits,
+    seen: Mutex<Vec<(Vec<Message>, Option<u32>)>>,
+}
+
+#[async_trait]
+impl LLMClient for OneRead {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        let round = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((request.messages.to_vec(), request.max_tokens));
+            seen.len() - 1
+        };
+        if round == 1 {
+            return Ok(LLMClientResponse::new("done", StopReason::EndTurn));
+        }
+        Ok(
+            LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![ToolCall {
+                id: "call-0".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+            }]),
+        )
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        Some(self.limits)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "one-read"
+    }
+}
+
+/// A local model loaded with 8,192 tokens reads a file of about 15,000.
+///
+/// This is the first thing many people try: a small model on their own
+/// machine, asked about a file. The result used to be replaced whole with a
+/// line saying it was dropped, so the model read the file again, round after
+/// round, and half the window sat reserved for a reply it never wrote.
+#[tokio::test]
+async fn a_file_too_large_for_a_small_window_is_read_in_part_and_the_model_is_told() {
+    let client = Arc::new(OneRead {
+        limits: ModelLimits::new(8_192),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ai = ActonAI::builder()
+        .app_name("small-window")
+        .provider_client(
+            "local",
+            ProviderConfig::custom("small-model"),
+            client.clone(),
+        )
+        .launch()
+        .await
+        .expect("a runtime with a supplied client must launch");
+
+    // A quarter of the window is kept for the reply, where half used to be.
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 8_192);
+    assert_eq!(window.config().reserved_for_response, 2_048);
+
+    // The person running it is told the window is small, and what to raise.
+    let notice = ai
+        .small_window_notice("local")
+        .expect("6,144 tokens for a prompt is worth a warning");
+    assert!(notice.contains("8192 tokens"), "{notice}");
+    assert!(notice.contains("OLLAMA_CONTEXT_LENGTH"), "{notice}");
+
+    let file: String = (1..=1_500)
+        .map(|n| format!("{n:>5}: let value_{n} = compute({n});\n"))
+        .collect();
+    let file = format!("FILE-START\n{file}FILE-END");
+    ai.prompt(TASK)
+        .system(SYSTEM)
+        .tool(
+            "read_file",
+            "Reads a file",
+            json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            }),
+            move |_args: Value| {
+                let file = file.clone();
+                async move { Ok(Value::String(file)) }
+            },
+        )
+        .collect()
+        .await
+        .expect("the turn must finish");
+
+    let seen = client.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    let configured = ProviderConfig::custom("small-model").max_tokens;
+
+    // Before the read the prompt is short, so the reply may be as long as
+    // the provider allows: long enough to write a file in one call.
+    let (_, first_limit) = &seen[0];
+    assert!(
+        first_limit.is_some_and(|limit| limit >= configured),
+        "{first_limit:?}"
+    );
+
+    // After it, the model has the start and the end of the file, is told
+    // what is missing and how to read it, and the request fits its window.
+    let (messages, second_limit) = &seen[1];
+    assert!(holds(messages, SYSTEM) && holds(messages, TASK));
+    let result = messages.last().expect("a message");
+    assert_eq!(result.role, MessageRole::Tool);
+    let text = result.content.to_text();
+    assert!(text.contains("FILE-START"), "the start is gone: {text}");
+    assert!(text.contains("FILE-END"), "the end is gone: {text}");
+    assert!(text.contains("characters left out here"), "{text}");
+    assert!(text.contains("`offset` and `limit`"), "{text}");
+    assert!(
+        window.estimate_tokens(result) > 3_000,
+        "most of the room should go to the file, not {} tokens",
+        window.estimate_tokens(result)
+    );
+
+    // The reply is asked to fit in what that prompt leaves: its reserve, and
+    // not the provider's full limit, which the window no longer has.
+    let limit = second_limit.expect("a turn with a window sets the limit") as usize;
+    assert!((2_048..configured as usize).contains(&limit), "{limit}");
+    assert!(
+        window.estimate_total_tokens(messages) + limit <= 8_192,
+        "prompt and reply must fit the window together"
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
