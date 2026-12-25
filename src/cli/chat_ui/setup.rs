@@ -233,6 +233,10 @@ impl Setup {
 
     /// A server answered, or did not: `models` is what it listed.
     pub(crate) fn listed(&mut self, what: &Lookup, heard: impl Into<Heard>) {
+        // The person may have gone back and asked for something else since.
+        if !matches!(&self.step, Step::Looking { what: asked } if asked == what) {
+            return;
+        }
         let heard = heard.into();
         let wants_key = heard == Heard::WantsKey;
         if let (Heard::Unreachable, Lookup::Server { address }) = (&heard, what) {
@@ -250,10 +254,6 @@ impl Setup {
             Heard::Models(models) => Some(models),
             Heard::Nothing | Heard::Unreachable | Heard::WantsKey => None,
         };
-        // The person may have gone back and asked for something else since.
-        if !matches!(&self.step, Step::Looking { what: asked } if asked == what) {
-            return;
-        }
         self.step = match what {
             Lookup::Ollama { address } => {
                 self.found.ollama.clone_from(&models);
@@ -1635,5 +1635,29 @@ mod tests {
         // Enter tries the same address again.
         setup.key(key(KeyCode::Enter));
         assert_eq!(setup.take_lookup(), Some(asked));
+    }
+    #[test]
+    fn a_late_answer_does_not_pull_someone_back_who_has_moved_on() {
+        let mut setup = Setup::new(local(&["qwen3:4b"]));
+        at_the_address(&mut setup);
+        typed(&mut setup, "http://127.0.0.1:1/v1");
+        setup.key(key(KeyCode::Enter));
+        let asked = setup.take_lookup().expect("asked");
+        // They do not wait: back to the address, back to the providers,
+        // and on to Ollama's models.
+        setup.key(key(KeyCode::Esc));
+        setup.key(key(KeyCode::Esc));
+        setup.key(key(KeyCode::Enter));
+        let before = rows(&setup);
+        assert_eq!(before[0], "  Which model of Ollama?");
+        for late in [
+            Heard::Unreachable,
+            Heard::Nothing,
+            Heard::WantsKey,
+            Heard::Models(Vec::new()),
+        ] {
+            setup.listed(&asked, late);
+            assert_eq!(rows(&setup), before);
+        }
     }
 }
