@@ -352,7 +352,10 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("link")).unwrap();
 
-        let link = dir.path().join("link");
+        // The tool resolves the directory it searches and the crate does not.
+        // On macOS and Windows those are two names for a temporary directory,
+        // so what is compared is the path below it.
+        let resolved = dir.path().canonicalize().unwrap();
         for pattern in [
             "*",
             "*.rs",
@@ -375,16 +378,18 @@ mod tests {
             "link/**/*.rs",
             "*/one.rs",
         ] {
-            let mut expected: Vec<String> = glob::glob(&dir.path().join(pattern).to_string_lossy())
-                .unwrap()
-                .flatten()
-                // The one intended difference: `**` stays out of links, so a
-                // file is listed once and a search stays in its directory.
-                .filter(|path| {
-                    !pattern.starts_with("**") || *path == link || !path.starts_with(&link)
-                })
-                .map(|path| path.to_string_lossy().trim_end_matches('/').to_string())
-                .collect();
+            let mut expected: Vec<PathBuf> =
+                glob::glob(&dir.path().join(pattern).to_string_lossy())
+                    .unwrap()
+                    .flatten()
+                    .map(|path| path.strip_prefix(dir.path()).unwrap().to_path_buf())
+                    // The one intended difference: `**` stays out of links, so a
+                    // file is listed once and a search stays in its directory.
+                    .filter(|path| {
+                        let is_link = path.as_path() == Path::new("link");
+                        !pattern.starts_with("**") || is_link || !path.starts_with("link")
+                    })
+                    .collect();
             expected.sort();
             let result = GlobTool::new()
                 .execute(json!({
@@ -394,7 +399,14 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(result["matches"], json!(expected), "{pattern}");
+            let found: Vec<PathBuf> = result["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| Path::new(path.as_str().unwrap()))
+                .map(|path| path.strip_prefix(&resolved).unwrap().to_path_buf())
+                .collect();
+            assert_eq!(found, expected, "{pattern}");
         }
     }
 
