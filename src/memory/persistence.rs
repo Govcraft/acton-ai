@@ -39,7 +39,15 @@ use std::time::Duration;
 /// over it. A session that is a project's own chat names the project's root
 /// directory there; every other session leaves it `NULL`, so sessions
 /// written by an older version keep their names and read back unchanged.
-pub const SCHEMA_VERSION: u32 = 6;
+///
+/// Version 7 added what a project's fact carries to `memories`: `project`,
+/// `origin`, `session`, `turn`, `updated_at`, `updated_by` and `revision`,
+/// with an index over `project`. A memory saved without them, by an older
+/// version or through [`save_memory`], leaves all but `revision` `NULL` and
+/// belongs to no project. It also added the `memory_changes` table, one row
+/// for each time a fact was saved, changed or forgotten. A row there names
+/// its fact without a foreign key, because it has to outlive the fact.
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// The column a compaction summary keeps the count of messages it replaced
 /// in.
@@ -56,6 +64,23 @@ const SESSION_METADATA_COLUMN: &str = "metadata";
 
 /// The column a project's own chat names its project in.
 const SESSION_PROJECT_COLUMN: &str = "project";
+
+/// The columns a project's fact adds to a memory, each with its type, in
+/// the order schema version 7 added them.
+const MEMORY_FACT_COLUMNS: [(&str, &str); 7] = [
+    ("project", "TEXT"),
+    ("origin", "TEXT"),
+    ("session", "TEXT"),
+    ("turn", "INTEGER"),
+    ("updated_at", "TEXT"),
+    ("updated_by", "TEXT"),
+    ("revision", "INTEGER NOT NULL DEFAULT 1"),
+];
+
+/// Finds a project's facts without reading every memory. Created after the
+/// column exists, so it is not part of [`CREATE_SCHEMA`].
+const CREATE_MEMORY_PROJECT_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project)";
 
 /// At most one session is a given project's own chat. Created after the
 /// column is known to exist, so it is not part of [`CREATE_SCHEMA`]: that
@@ -97,7 +122,14 @@ CREATE TABLE IF NOT EXISTS memories (
     agent_id TEXT NOT NULL,
     content TEXT NOT NULL,
     embedding BLOB,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    project TEXT,
+    origin TEXT,
+    session TEXT,
+    turn INTEGER,
+    updated_at TEXT,
+    updated_by TEXT,
+    revision INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_agent_id ON memories(agent_id);
@@ -153,6 +185,23 @@ CREATE TABLE IF NOT EXISTS memory_tags (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_tags_tag ON memory_tags(tag);
+
+CREATE TABLE IF NOT EXISTS memory_changes (
+    id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    action TEXT NOT NULL,
+    content TEXT,
+    tags TEXT,
+    origin TEXT NOT NULL,
+    session TEXT,
+    turn INTEGER,
+    revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_changes_project ON memory_changes(project);
+CREATE INDEX IF NOT EXISTS idx_memory_changes_memory ON memory_changes(memory_id);
 
 CREATE TABLE IF NOT EXISTS turn_checkpoints (
     id TEXT PRIMARY KEY,
@@ -374,6 +423,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     ensure_message_parts_column(&setup).await?;
     ensure_message_elided_column(&setup).await?;
     ensure_session_project_column(&setup).await?;
+    ensure_memory_fact_columns(&setup).await?;
 
     // Set schema version
     setup
@@ -481,6 +531,37 @@ async fn ensure_session_project_column(conn: &Connection) -> Result<(), Persiste
     }
 
     conn.execute(CREATE_SESSION_PROJECT_INDEX, ())
+        .await
+        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+    Ok(())
+}
+
+/// Adds what a project's fact carries to `memories`, and the index over
+/// `project`, in a database created before schema version 7.
+///
+/// Each column is added only when it is missing. The index is created
+/// whenever it is: a fresh database gets the columns from the table
+/// definition and still needs the index.
+async fn ensure_memory_fact_columns(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "memories").await?;
+    for (column, kind) in MEMORY_FACT_COLUMNS {
+        if has_column(&columns, column) {
+            continue;
+        }
+        conn.execute(
+            &format!("ALTER TABLE memories ADD COLUMN {column} {kind}"),
+            (),
+        )
+        .await
+        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+        tracing::info!(
+            column,
+            "upgraded the memories table to schema version {SCHEMA_VERSION}"
+        );
+    }
+
+    conn.execute(CREATE_MEMORY_PROJECT_INDEX, ())
         .await
         .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
     Ok(())
@@ -2832,6 +2913,65 @@ CREATE TABLE IF NOT EXISTS sessions (
             .await
             .expect("re-initializing an upgraded database succeeds");
         assert_eq!(table_columns(&conn, "sessions").await.unwrap(), columns);
+    }
+
+    #[tokio::test]
+    async fn an_older_database_gains_the_fact_columns_and_keeps_its_memories() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        // The memories table as versions 1 to 6 had it.
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                 id TEXT PRIMARY KEY,
+                 agent_id TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 embedding BLOB,
+                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )
+        .await
+        .expect("the older schema applies");
+        let agent = AgentId::new();
+        let id = MemoryId::new();
+        conn.execute(
+            "INSERT INTO memories (id, agent_id, content) VALUES (?1, ?2, 'kept from before')",
+            [id.to_string(), agent.to_string()],
+        )
+        .await
+        .expect("an older row inserts");
+
+        initialize_schema(&conn).await.expect("the upgrade applies");
+
+        let columns = table_columns(&conn, "memories").await.unwrap();
+        for (column, _) in MEMORY_FACT_COLUMNS {
+            assert!(has_column(&columns, column), "{column} in {columns:?}");
+        }
+        assert_eq!(schema_version(&conn).await, SCHEMA_VERSION);
+
+        // The old memory reads back for its agent, and is no project's fact.
+        let kept = load_memories_for_agent(&conn, &agent, None).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, id);
+        assert_eq!(kept[0].content, "kept from before");
+        let mut rows = conn
+            .query(
+                "SELECT project, origin, revision FROM memories WHERE id = ?1",
+                [id.to_string()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("the row is there");
+        assert_eq!(row.get::<Option<String>>(0).unwrap(), None);
+        assert_eq!(row.get::<Option<String>>(1).unwrap(), None);
+        assert_eq!(row.get::<i64>(2).unwrap(), 1);
+
+        // Running the initializer again changes nothing.
+        initialize_schema(&conn)
+            .await
+            .expect("re-initializing an upgraded database succeeds");
+        assert_eq!(table_columns(&conn, "memories").await.unwrap(), columns);
     }
 
     /// A turn of the session `name`: a question, the summaries it made and

@@ -24,6 +24,7 @@ use crate::cli::error::CliError;
 use crate::config::{ApprovalMode, CliFileConfig};
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::extract::STRUCTURED_OUTPUT_TOOL;
+use crate::memory::MEMORY_SEARCH_TOOL;
 use crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL;
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 
@@ -247,6 +248,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     GET_CONTEXT_REMAINING_TOOL,
     EXIT_CONVERSATION_TOOL,
     STRUCTURED_OUTPUT_TOOL,
+    // Looking a saved fact up changes nothing. Saving, correcting and
+    // forgetting one change what every later chat is told, so they wait.
+    MEMORY_SEARCH_TOOL,
 ];
 
 /// Whether a call to this tool has to be approved before it runs.

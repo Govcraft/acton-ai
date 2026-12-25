@@ -12,6 +12,7 @@ readme = "README.md"
 base64 = "0.23.1"
 async-trait = { version = "0.1.92", optional = true }
 futures = { version = "0.3.34", optional = true }
+mti = { version = "2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["fips", "std"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -20,7 +21,7 @@ serde_json = "1.0.157"
 [features]
 default = ["tls-ring"]
 client = ["dep:async-trait", "dep:futures"]
-transport = ["client", "dep:reqwest"]
+transport = ["client", "dep:reqwest", "dep:mti"]
 tls-ring = ["transport", "reqwest/rustls-tls"]
 fips = ["transport", "dep:rustls", "reqwest/rustls-tls-webpki-roots-no-provider"]
 

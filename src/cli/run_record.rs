@@ -566,6 +566,11 @@ pub(super) struct Settings {
     /// The `AGENTS.md` files that joined the system prompt: path and
     /// content hash. Their text is in the first message.
     instruction_files: Vec<crate::audit::ContextSource>,
+    /// The project's saved facts that joined the system prompt: which
+    /// project, which facts and a hash of the text. Their text is in the
+    /// first message. Absent for a run that was told none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<crate::cli::project_memory::MemoryUse>,
 }
 
 /// What the operator fed the job.
@@ -607,13 +612,19 @@ impl ProviderMeta {
 }
 
 impl Settings {
-    pub(super) fn of(rt: &CliRuntime, trust: &Trust, max_tool_rounds: usize) -> Self {
+    pub(super) fn of(
+        rt: &CliRuntime,
+        trust: &Trust,
+        max_tool_rounds: usize,
+        memory: Option<crate::cli::project_memory::MemoryUse>,
+    ) -> Self {
         Self {
             max_tool_rounds,
             workspace: trust.workspace.clone(),
             approval: trust.approval,
             sandbox: rt.ai.sandbox_config().is_some(),
             instruction_files: rt.context_sources(),
+            memory,
         }
     }
 }

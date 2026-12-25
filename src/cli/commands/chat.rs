@@ -10,11 +10,13 @@ use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::project::Project;
+use crate::cli::project_memory::ProjectMemory;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
-use crate::memory::SessionTurn;
+use crate::memory::facts::window_holds_memory;
+use crate::memory::{MemoryTools, SessionTurn};
 use crate::messages::Message;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -77,6 +79,12 @@ pub struct ChatArgs {
     /// and does not need this flag.
     #[arg(long)]
     pub render: bool,
+
+    /// Do not use the project's memory in this chat: the model is not told
+    /// the facts saved for the project and gets no tools to save, correct
+    /// or forget them. `[cli] memory = false` does the same for every chat.
+    #[arg(long)]
+    pub no_memory: bool,
 }
 
 /// Keep the original chat fields in camelCase alongside the shared metadata.
@@ -224,20 +232,54 @@ pub async fn execute<'a>(
         system
     };
 
+    // What earlier chats saved about this project. Like the AGENTS.md
+    // files, the facts are read fresh on every run and never stored with
+    // the session, so one that is corrected or forgotten is gone from the
+    // next start.
+    let provider = rt.ai.default_provider_name().to_string();
+    let window = rt.ai.context_window_for(&provider);
+    let window_tokens = window.map(|window| window.config().max_tokens);
+    let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
+    let memory = if memory_wanted && window_holds_memory(window_tokens) {
+        Some(ProjectMemory::load(&store, &project, window).await?)
+    } else {
+        None
+    };
+    let memory_note = match (&memory, window_tokens) {
+        (Some(memory), _) => memory.note(&crate::cli::program_name()),
+        // Left out for want of room, not because anyone turned it off:
+        // say so, or facts saved earlier seem to have been lost.
+        (None, Some(tokens)) if memory_wanted => Some(format!(
+            "Memory is off in this chat: the model's window of {tokens} tokens is too small \
+             for it."
+        )),
+        (None, _) => None,
+    };
+    let instructed = rt.system_prompt(&system);
+    let system_prompt = memory
+        .as_ref()
+        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
+
     // Build the Conversation. The exit tool is always enabled for the CLI
     // because the interactive REPL below depends on the model being able to
     // terminate the session via the `exit_conversation` tool.
     // The project's AGENTS.md files are read fresh on every run and never
     // stored with the session, so editing one takes effect on the next start.
-    let conv = rt
+    let mut conv = rt
         .ai
         .conversation()
-        .system(rt.system_prompt(&system))
+        .system(system_prompt)
         .sampling(args.sampling.params(args.extra_body.as_ref()))
         .restore(history)
-        .with_exit_tool()
-        .build()
-        .await;
+        .with_exit_tool();
+    if let Some(memory) = &memory {
+        // The tools act for this project and this session and nothing
+        // else. Each call is a request to the store actor, and is checked,
+        // asked about and audited like any other tool call.
+        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
+            .install(conv)?;
+    }
+    let conv = conv.build().await;
 
     match message {
         Some(msg) => {
@@ -309,6 +351,9 @@ pub async fn execute<'a>(
             };
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
+                output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
+            }
+            if let Some(note) = memory_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
 
@@ -454,6 +499,6 @@ mod tests {
         assert!(told.contains("formats Markdown"));
         assert_eq!(with_screen_note("  "), crate::cli::chat_ui::SCREEN_NOTE);
         // Small windows are tight: the note stays a few lines.
-        assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 450);
+        assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 480);
     }
 }

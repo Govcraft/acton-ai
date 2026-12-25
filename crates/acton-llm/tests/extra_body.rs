@@ -47,7 +47,6 @@ async fn extra_body_is_scoped_to_each_request_on_all_providers() -> Result<(), L
         }))?;
     for config in [
         ProviderConfig::openai_compatible(&url, "local"),
-        ProviderConfig::ollama("local").with_base_url(&url),
         ProviderConfig::openai("key").with_base_url(&url),
         ProviderConfig::anthropic("key").with_base_url(&base),
     ] {

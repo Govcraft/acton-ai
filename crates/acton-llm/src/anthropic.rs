@@ -27,6 +27,10 @@ pub struct AnthropicClient {
     config: ProviderConfig,
 }
 
+/// The room kept for the answer when a request's reply limit would fall
+/// into a fixed thinking budget. See [`AnthropicClient::reply_limit`].
+const ANSWER_BEYOND_THINKING: u32 = 1_024;
+
 /// Request body for the Anthropic messages API.
 #[derive(Debug, Clone, Serialize)]
 struct MessagesRequest {
@@ -457,13 +461,14 @@ impl AnthropicClient {
         crate::limits::limits_from_anthropic_model(&body)
     }
 
-    /// Build a single wire format for both response modes.
-    async fn send(
+    /// The request as it goes on the wire, the same for both response modes.
+    fn request_body(
         &self,
         request: ClientRequest<'_>,
         stream: bool,
-    ) -> Result<reqwest::Response, LLMError> {
-        let max_tokens = request.reply_limit(self.config.max_tokens);
+    ) -> Result<MessagesRequest, LLMError> {
+        let extra_body = self.config.extra_body.for_request(request.sampling);
+        let max_tokens = self.reply_limit(&request, &extra_body);
         let ClientRequest {
             messages,
             tools,
@@ -474,7 +479,7 @@ impl AnthropicClient {
         crate::validate_images(messages)?;
         let (system, api_messages) = self.convert_messages(messages);
 
-        let request_body = MessagesRequest {
+        Ok(MessagesRequest {
             model: self.config.model.clone(),
             max_tokens,
             system,
@@ -486,8 +491,43 @@ impl AnthropicClient {
             top_k: sampling.and_then(|s| s.top_k),
             top_p: sampling.and_then(|s| s.top_p),
             stop_sequences: sampling.and_then(|s| s.stop_sequences.clone()),
-            extra_body: self.config.extra_body.for_request(sampling),
-        };
+            extra_body,
+        })
+    }
+
+    /// The `max_tokens` to send: the request's own limit, never above the
+    /// configured one.
+    ///
+    /// A fixed thinking budget, set through `extra_body`, is spent out of
+    /// `max_tokens`, and the API refuses a request whose `max_tokens` is
+    /// not larger than the budget. So a request's limit is not lowered into
+    /// the budget: the budget and [`ANSWER_BEYOND_THINKING`] tokens for the
+    /// answer are kept, up to the configured limit. A model that thinks
+    /// adaptively has no budget to keep.
+    fn reply_limit(&self, request: &ClientRequest<'_>, extra_body: &ExtraBody) -> u32 {
+        let configured = self.config.max_tokens;
+        let limit = request.reply_limit(configured);
+        let budget = extra_body
+            .as_object()
+            .get("thinking")
+            .and_then(|thinking| thinking.get("budget_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|budget| u32::try_from(budget).ok());
+        match budget {
+            Some(budget) => limit
+                .max(budget.saturating_add(ANSWER_BEYOND_THINKING))
+                .min(configured),
+            None => limit,
+        }
+    }
+
+    /// Sends a request in either response mode.
+    async fn send(
+        &self,
+        request: ClientRequest<'_>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LLMError> {
+        let request_body = self.request_body(request, stream)?;
 
         self.client
             .post(self.config.messages_endpoint())
@@ -1154,6 +1194,83 @@ mod tests {
             extra_body: ExtraBody::default(),
         };
         serde_json::to_value(&request).unwrap()
+    }
+
+    /// The `max_tokens` a client configured with `config` sends for `request`.
+    fn wire_limit(config: ProviderConfig, request: ClientRequest<'_>) -> serde_json::Value {
+        let client = AnthropicClient::new(config).unwrap();
+        let body = client.request_body(request, false).unwrap();
+        serde_json::to_value(&body).unwrap()["max_tokens"].clone()
+    }
+
+    #[test]
+    fn a_requests_own_reply_limit_goes_on_the_wire_when_it_is_the_smaller() {
+        let config = || ProviderConfig::anthropic("key").with_max_tokens(4_096);
+
+        assert_eq!(wire_limit(config(), ClientRequest::new(&[])), 4_096);
+        assert_eq!(
+            wire_limit(config(), ClientRequest::new(&[]).max_tokens(4_095)),
+            4_095
+        );
+        assert_eq!(
+            wire_limit(config(), ClientRequest::new(&[]).max_tokens(4_097)),
+            4_096
+        );
+    }
+
+    #[test]
+    fn a_reply_limit_is_not_lowered_into_a_thinking_budget() {
+        // The API refuses `max_tokens` at or under `thinking.budget_tokens`.
+        let thinking = |budget: u32| {
+            ProviderConfig::anthropic("key")
+                .with_max_tokens(16_000)
+                .with_extra_body(serde_json::json!({
+                    "thinking": {"type": "enabled", "budget_tokens": budget},
+                }))
+                .unwrap()
+        };
+        let lowered =
+            |budget, limit| wire_limit(thinking(budget), ClientRequest::new(&[]).max_tokens(limit));
+
+        // Above the budget and room for an answer, the limit stands.
+        assert_eq!(lowered(10_000, 12_000), 12_000);
+        // Below, the budget and an answer are kept.
+        assert_eq!(lowered(10_000, 8_000), 11_024);
+        assert_eq!(lowered(10_000, 10_000), 11_024);
+        // Never above what the provider is configured for.
+        assert_eq!(lowered(15_500, 8_000), 16_000);
+        // Without a request limit nothing changes.
+        assert_eq!(
+            wire_limit(thinking(10_000), ClientRequest::new(&[])),
+            16_000
+        );
+
+        // A budget set for one request counts the same way.
+        let per_request = SamplingParams::new()
+            .with_extra_body(serde_json::json!({
+                "thinking": {"type": "enabled", "budget_tokens": 6_000},
+            }))
+            .unwrap();
+        let plain = ProviderConfig::anthropic("key").with_max_tokens(16_000);
+        assert_eq!(
+            wire_limit(
+                plain,
+                ClientRequest::new(&[])
+                    .sampling(&per_request)
+                    .max_tokens(2_048)
+            ),
+            7_024
+        );
+
+        // Thinking with no fixed budget takes nothing out of the limit.
+        let adaptive = ProviderConfig::anthropic("key")
+            .with_max_tokens(16_000)
+            .with_extra_body(serde_json::json!({"thinking": {"type": "adaptive"}}))
+            .unwrap();
+        assert_eq!(
+            wire_limit(adaptive, ClientRequest::new(&[]).max_tokens(2_048)),
+            2_048
+        );
     }
 
     #[test]
