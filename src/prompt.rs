@@ -48,7 +48,8 @@ use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, Usage,
+    Content, ContentPart, Image, ImageSource, LLMRequest, Message, MessageRole, StopReason,
+    ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
@@ -56,6 +57,7 @@ use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +68,7 @@ mod caller;
 mod collector;
 mod driver;
 mod machine;
+mod origin;
 pub mod portable;
 mod tool_call;
 mod turn;
@@ -75,6 +78,7 @@ use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
+pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
 pub(crate) use turn::start_turns;
 use turn::Prepared;
@@ -182,6 +186,15 @@ use crate::tools::ToolFuture;
 pub trait ToolExecutorFn: Send + Sync {
     /// Executes the tool with the given arguments.
     fn call(&self, args: serde_json::Value) -> ToolFuture;
+
+    /// The agent this tool stands for, when it is a
+    /// [`Delegate`](crate::agent::Delegate).
+    ///
+    /// A turn sends such a call to the agent instead of running
+    /// [`call`](Self::call). Every other tool leaves this as it is.
+    fn delegate(&self) -> Option<&crate::agent::Delegate> {
+        None
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -338,6 +351,15 @@ impl SharedToolSpec {
         }
     }
 
+    /// Builds the tool that offers an agent, as
+    /// [`PromptBuilder::with_delegate`] does.
+    pub(crate) fn from_delegate(delegate: crate::agent::Delegate) -> Self {
+        Self {
+            definition: delegate.definition(),
+            executor: Arc::new(crate::agent::DelegateExecutor(delegate)),
+        }
+    }
+
     /// The name the model calls this tool by.
     pub(crate) fn name(&self) -> &str {
         &self.definition.name
@@ -439,8 +461,8 @@ struct StreamCallbacks {
 pub struct PromptBuilder {
     /// The ActonAI runtime (cheaply cloned via Arc)
     runtime: ActonAI,
-    /// The user's prompt content
-    user_content: String,
+    /// The user's prompt content: text, and any images attached to it
+    user_content: Content,
     /// Optional system prompt
     system_prompt: Option<String>,
     /// Optional conversation history (replaces user_content when set)
@@ -486,6 +508,8 @@ pub struct PromptBuilder {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where the turn writes its full record, when the caller asked for one.
     recorder: Option<crate::record::RunRecorder>,
+    /// The agent running the turn and the call that delegated it, if any.
+    origin: Origin,
 }
 
 impl PromptBuilder {
@@ -493,7 +517,8 @@ impl PromptBuilder {
     ///
     /// This is called internally by `ActonAI::prompt()`.
     #[must_use]
-    pub(crate) fn new(runtime: ActonAI, user_content: String) -> Self {
+    pub(crate) fn new(runtime: ActonAI, user_content: impl Into<Content>) -> Self {
+        let user_content = user_content.into();
         let max_tool_rounds = runtime.default_max_tool_rounds();
         let tool_timeout = runtime.default_tool_timeout();
         Self {
@@ -514,6 +539,7 @@ impl PromptBuilder {
             turn_id: None,
             context_sources: Vec::new(),
             recorder: None,
+            origin: Origin::default(),
         }
     }
 
@@ -521,6 +547,48 @@ impl PromptBuilder {
     #[must_use]
     pub fn current_max_tool_rounds(&self) -> usize {
         self.max_tool_rounds
+    }
+
+    /// Attaches an image to the prompt, after its text.
+    ///
+    /// Call it once per image; they reach the model in the order given. The
+    /// provider has to accept images: the Anthropic client and the
+    /// OpenAI-compatible client both send them, and a model that cannot see
+    /// answers with the provider's own error.
+    ///
+    /// When the builder was given a history (through
+    /// [`messages`](Self::messages) or
+    /// [`ActonAI::continue_with`](crate::facade::ActonAI::continue_with)), the image
+    /// joins the history's last user message, which is the one this turn
+    /// answers.
+    ///
+    /// For full control over where images sit between pieces of text, build a
+    /// [`Content`] and pass it to [`ActonAI::prompt`](crate::facade::ActonAI::prompt).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::prelude::*;
+    ///
+    /// let answer = runtime
+    ///     .prompt("What does this chart show?")
+    ///     .image(Image::from_file("chart.png")?)
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn image(mut self, image: Image) -> Self {
+        let in_history = self.conversation_history.as_mut().and_then(|history| {
+            history
+                .iter_mut()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+        });
+        match in_history {
+            Some(message) => message.content.push_image(image),
+            None => self.user_content.push_image(image),
+        }
+        self
     }
 
     /// Sets the system prompt for this request.
@@ -822,6 +890,33 @@ impl PromptBuilder {
             executor: Arc::new(TraitToolExecutor { tool }),
             on_result: None,
         });
+        self
+    }
+
+    /// Offers an agent to the model as a tool.
+    ///
+    /// The model calls it with a task, the agent runs the task as a turn of
+    /// its own, and the agent's final answer is the tool's result. See
+    /// [`Delegate`](crate::agent::Delegate) for what covers the agent's work.
+    ///
+    /// ```rust,ignore
+    /// let response = runtime
+    ///     .prompt("How many people live in France, and what is 15% of that?")
+    ///     .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher))
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn with_delegate(mut self, delegate: crate::agent::Delegate) -> Self {
+        self.tools
+            .push(SharedToolSpec::from_delegate(delegate).to_tool_spec());
+        self
+    }
+
+    /// Says which agent runs this turn, and for which call.
+    #[must_use]
+    pub(crate) fn origin(mut self, origin: Origin) -> Self {
+        self.origin = origin;
         self
     }
 
@@ -1471,6 +1566,7 @@ impl PromptBuilder {
             turn_id: _,
             context_sources: _,
             recorder,
+            origin,
         } = self;
 
         // Resolve the provider handle
@@ -1503,12 +1599,31 @@ impl PromptBuilder {
             accountant.clone(),
         );
 
+        // Images attached before the history was set would otherwise be
+        // lost with the placeholder content the history replaces. They
+        // belong to the message this turn answers, whichever order the
+        // builder methods were called in.
+        let mut conversation_history = conversation_history;
+        let mut user_content = user_content;
+        if let Some(question) = conversation_history.as_mut().and_then(|history| {
+            history
+                .iter_mut()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+        }) {
+            for part in std::mem::take(&mut user_content).into_parts() {
+                if let ContentPart::Image(image) = part {
+                    question.content.push_image(image);
+                }
+            }
+        }
+
         // What this turn is actually about, for the checkpoint fingerprint.
         // Resolved before the history is moved into `messages`: with a
         // history, `user_content` is the empty placeholder `continue_with`
         // passed and the real question is the history's last user message.
         let fingerprint_content =
-            turn_user_content(conversation_history.as_deref(), &user_content).to_string();
+            turn_user_content(conversation_history.as_deref(), &user_content).into_owned();
 
         // Build the initial messages
         let mut messages = Vec::new();
@@ -1520,8 +1635,15 @@ impl PromptBuilder {
         if let Some(history) = conversation_history {
             messages.extend(history);
         } else {
-            messages.push(Message::user(&user_content));
+            messages.push(Message::user(user_content));
         }
+
+        // An image no provider can be sent is refused here, with the reason,
+        // before anything is dispatched: the caller learns what is wrong
+        // with it, and a provider's circuit breaker never hears of a
+        // mistake that was not the provider's.
+        acton_llm::validate_images(&messages)
+            .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
 
         // Filter the offer, keeping the executor list intact for the gate
         // and audit trail if the provider invents a hidden call. The synthetic
@@ -1676,6 +1798,7 @@ impl PromptBuilder {
             audit: runtime
                 .audit()
                 .map(|(handle, config)| (handle.clone(), config.clone())),
+            time: runtime.time_source().clone(),
             runtime,
             turn,
             turn_id,
@@ -1691,9 +1814,16 @@ impl PromptBuilder {
             tool_timeout: tool_timeout.filter(|limit| !limit.is_zero()),
             tool_definitions,
             sampling,
-            counts: crate::policy::TurnCounts::new(),
+            // A delegated turn starts from what the turns above it have
+            // used, so delegating does not reset a cap.
+            counts: origin
+                .delegation
+                .as_ref()
+                .map(|delegation| delegation.counts.clone())
+                .unwrap_or_default(),
             resumed,
             recorder,
+            origin,
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }
@@ -1750,7 +1880,22 @@ impl std::fmt::Display for DisplayId<'_> {
 /// message is the question this turn answers, and it is what goes into the
 /// hash instead. Without a history, or with one that holds no user message,
 /// the placeholder `user_content` stands.
-fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) -> &'a str {
+///
+/// Images count: a turn that asks the same words about a different picture
+/// is a different turn. Each image adds a digest of its bytes (or of its URL)
+/// after the text, so a prompt with no image hashes exactly as it did before
+/// images existed and a checkpoint written by an earlier version still
+/// matches.
+fn turn_user_content<'a>(
+    history: Option<&'a [Message]>,
+    user_content: &'a Content,
+) -> Cow<'a, str> {
+    fingerprint_text(turn_content(history, user_content))
+}
+
+/// The content this turn answers: the history's last user message when
+/// there is one, the builder's own content otherwise.
+fn turn_content<'a>(history: Option<&'a [Message]>, user_content: &'a Content) -> &'a Content {
     history
         .and_then(|messages| {
             messages
@@ -1758,12 +1903,51 @@ fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) 
                 .rev()
                 .find(|message| message.role == MessageRole::User)
         })
-        .map_or(user_content, |message| message.content.as_str())
+        .map_or(user_content, |message| &message.content)
+}
+
+/// The string a checkpoint fingerprint hashes for `content`.
+///
+/// The text alone when there are no images. Otherwise the text followed by
+/// one line per image holding the BLAKE3 digest of what identifies it. The
+/// separator starts with a NUL, which no prompt text typed by a person
+/// contains, so text cannot be written to collide with an image line.
+fn fingerprint_text(content: &Content) -> Cow<'_, str> {
+    if !content.has_images() {
+        return content.to_text();
+    }
+    let mut out = content.to_text().into_owned();
+    for image in content.images() {
+        let mut hasher = blake3::Hasher::new();
+        match &image.source {
+            ImageSource::Base64 { media_type, data } => {
+                hasher.update(b"base64\0");
+                hasher.update(media_type.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(data.as_bytes());
+            }
+            ImageSource::Url(url) => {
+                hasher.update(b"url\0");
+                hasher.update(url.as_bytes());
+            }
+            // A source this version does not know still has to change the
+            // fingerprint; its debug form is stable within a build.
+            other => {
+                hasher.update(b"other\0");
+                hasher.update(format!("{other:?}").as_bytes());
+            }
+        }
+        out.push_str("\n\u{0}image:");
+        out.push_str(hasher.finalize().to_hex().as_str());
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone)]
 struct TurnAuditContext {
     audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where the entry's timestamp comes from.
+    time: crate::clock::TimeSource,
     correlation_id: CorrelationId,
     conversation_id: Option<crate::types::ConversationId>,
     turn_id: TurnId,
@@ -1771,6 +1955,7 @@ struct TurnAuditContext {
     provider: String,
     model: String,
     context_sources: Vec<crate::audit::ContextSource>,
+    origin: Origin,
 }
 
 impl TurnAuditContext {
@@ -1782,7 +1967,7 @@ impl TurnAuditContext {
     ) -> Option<TurnRecord> {
         let (_, config) = self.audit.as_ref()?;
         Some(TurnRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: self.time.now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
             conversation_id: self.conversation_id.clone(),
             user: config.user().map(str::to_string),
@@ -1794,6 +1979,8 @@ impl TurnAuditContext {
             model: self.model.clone(),
             usage,
             context_sources: self.context_sources.clone(),
+            agent: self.origin.agent.clone(),
+            delegated_by: self.origin.delegated_by().cloned(),
         })
     }
 
@@ -1822,6 +2009,17 @@ impl TurnAuditContext {
 
 fn byte_count(value: &str) -> u64 {
     u64::try_from(value.len()).unwrap_or(u64::MAX)
+}
+
+/// The size of a prompt for the audit record: its text, plus the bytes of
+/// every image sent inline. An image given by address adds the length of the
+/// address, which is all of it the runtime sends.
+fn content_bytes(content: &Content) -> u64 {
+    let images: usize = content
+        .images()
+        .map(|image| image.byte_len().unwrap_or_else(|| image.to_url().len()))
+        .sum();
+    u64::try_from(content.text_len().saturating_add(images)).unwrap_or(u64::MAX)
 }
 
 /// The auto-compaction step of the prompt loop.
@@ -2039,6 +2237,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         // errors, or a clean rollout looks like an incident.
         Kind::TurnsNotAdmitted { .. } => "turns_not_admitted",
         Kind::Checkpoint { .. } => "checkpoint",
+        Kind::Clock { .. } => "clock",
     }
 }
 
@@ -2233,7 +2432,10 @@ mod tests {
 
     #[test]
     fn without_a_history_the_placeholder_content_is_the_turn() {
-        assert_eq!(turn_user_content(None, "what is 2 + 2?"), "what is 2 + 2?");
+        assert_eq!(
+            turn_user_content(None, &"what is 2 + 2?".into()),
+            "what is 2 + 2?"
+        );
     }
 
     #[test]
@@ -2246,7 +2448,10 @@ mod tests {
             Message::user("And borrowing?"),
         ];
 
-        assert_eq!(turn_user_content(Some(&history), ""), "And borrowing?");
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            "And borrowing?"
+        );
     }
 
     #[test]
@@ -2256,15 +2461,40 @@ mod tests {
             Message::assistant("Deploying."),
         ];
 
-        assert_eq!(turn_user_content(Some(&history), ""), "Deploy the fix");
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            "Deploy the fix"
+        );
+    }
+
+    #[test]
+    fn an_image_changes_the_fingerprint_text_and_plain_text_does_not() {
+        let png = |byte: u8| Image::from_base64("image/png", format!("AAAA{byte}"));
+        let text_only = Content::from("describe this");
+        assert_eq!(turn_user_content(None, &text_only), "describe this");
+
+        let first = Content::from("describe this").image(png(1));
+        let second = Content::from("describe this").image(png(2));
+        let first_text = turn_user_content(None, &first).into_owned();
+        let second_text = turn_user_content(None, &second).into_owned();
+        assert!(first_text.starts_with("describe this\n\u{0}image:"));
+        assert_ne!(first_text, second_text);
+        assert_eq!(first_text, turn_user_content(None, &first));
+
+        // The history's last user message carries its images too.
+        let history = vec![Message::user(first.clone())];
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            first_text
+        );
     }
 
     #[test]
     fn a_history_without_a_user_message_falls_back_to_the_placeholder() {
         let history = vec![Message::system("Be brief."), Message::assistant("Hello.")];
 
-        assert_eq!(turn_user_content(Some(&history), "seed"), "seed");
-        assert_eq!(turn_user_content(Some(&[]), ""), "");
+        assert_eq!(turn_user_content(Some(&history), &"seed".into()), "seed");
+        assert_eq!(turn_user_content(Some(&[]), &Content::new()), "");
     }
 
     #[test]

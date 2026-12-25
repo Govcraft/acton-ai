@@ -176,7 +176,7 @@ async fn conversation_round_trips_through_the_store() {
 
     // Both rows carry the same whole-second `created_at`, so this only holds
     // because the query breaks the tie on the monotonic rowid.
-    let contents: Vec<&str> = loaded.iter().map(|m| m.content.as_str()).collect();
+    let contents: Vec<String> = loaded.iter().map(|m| m.text().into_owned()).collect();
     assert_eq!(contents, vec!["first", "second"]);
 
     let latest = store

@@ -1,7 +1,7 @@
 //! The public clients must apply provider extensions even without a runtime.
 #![cfg(feature = "transport")]
 
-use acton_llm::{build_client, LLMError, Message, ProviderConfig, SamplingParams};
+use acton_llm::{build_client, ClientRequest, LLMError, Message, ProviderConfig, SamplingParams};
 use axum::{routing::post, Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -57,14 +57,12 @@ async fn extra_body_is_scoped_to_each_request_on_all_providers() -> Result<(), L
         let client = build_client(&config)?;
         for stream in [false, true] {
             for sampling in [Some(&params), None] {
+                let mut request = ClientRequest::new(&messages);
+                request.sampling = sampling;
                 if stream {
-                    drop(
-                        client
-                            .send_streaming_request(&messages, None, sampling, None)
-                            .await?,
-                    );
+                    drop(client.send_streaming_request(request).await?);
                 } else {
-                    client.send_request(&messages, None, sampling, None).await?;
+                    client.send_request(request).await?;
                 }
                 let body = rx.recv().await.unwrap();
                 assert_eq!(body["stream"], stream);

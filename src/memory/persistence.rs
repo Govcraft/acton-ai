@@ -7,9 +7,10 @@
 use crate::checkpoint::{
     decode_row, encode_record, CheckpointColumns, CheckpointRecord, CheckpointStatus,
 };
+use crate::clock::EventTime;
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Content, Message, MessageRole};
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use libsql::{Connection, Database};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,16 @@ use std::path::Path;
 /// Version 3 added the nullable `sessions.metadata` column. A database
 /// written at version 2 is upgraded in place by [`initialize_schema`], which
 /// adds the column when it is missing and leaves everything else untouched.
-pub const SCHEMA_VERSION: u32 = 3;
+///
+/// Version 4 added the nullable `messages.content_parts` column, which holds
+/// a message's ordered text and image parts as JSON when the message carries
+/// an image. Text-only messages leave it `NULL`, so a database written by an
+/// older version reads back unchanged and an older reader still finds every
+/// message's text in `content`.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The column a message with images keeps its ordered parts in.
+const MESSAGE_PARTS_COLUMN: &str = "content_parts";
 
 /// The column an embedder keeps its own per-session state in.
 ///
@@ -49,7 +59,8 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     tool_calls TEXT,
     tool_call_id TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    content_parts TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
@@ -248,6 +259,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     // each guarded by a look at what the table actually has. Idempotent:
     // a database already at the current version is not touched.
     ensure_session_metadata_column(conn).await?;
+    ensure_message_parts_column(conn).await?;
 
     // Set schema version
     conn.execute(
@@ -279,6 +291,30 @@ async fn ensure_session_metadata_column(conn: &Connection) -> Result<(), Persist
     tracing::info!(
         column = SESSION_METADATA_COLUMN,
         "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// Adds `messages.content_parts` to a database created before schema
+/// version 4.
+///
+/// A no-op when the column is already there.
+async fn ensure_message_parts_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "messages").await?;
+    if has_column(&columns, MESSAGE_PARTS_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE messages ADD COLUMN {MESSAGE_PARTS_COLUMN} TEXT"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = MESSAGE_PARTS_COLUMN,
+        "upgraded the messages table to schema version {SCHEMA_VERSION}"
     );
     Ok(())
 }
@@ -369,16 +405,28 @@ pub async fn save_message(
         .transpose()
         .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
 
+    // `content` always holds the message's text, so anything that reads the
+    // table as text (an older version, a SQL query) keeps working. The
+    // ordered parts are written beside it only when there is an image to
+    // keep; a text-only row is the same row it always was.
+    let content_parts = message
+        .content
+        .has_images()
+        .then(|| serde_json::to_string(&message.content))
+        .transpose()
+        .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
+
     conn.execute(
-        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, content_parts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         libsql::params![
             msg_id.to_string(),
             conversation_id.to_string(),
             message.role.to_string(),
-            message.content.clone(),
+            message.content.to_text().into_owned(),
             tool_calls,
             message.tool_call_id.clone(),
+            content_parts,
         ],
     )
     .await
@@ -411,7 +459,7 @@ pub async fn load_conversation_messages(
 ) -> Result<Vec<Message>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT role, content, tool_calls, tool_call_id FROM messages
+            "SELECT role, content, tool_calls, tool_call_id, content_parts FROM messages
              WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
             [conversation_id.to_string()],
         )
@@ -438,11 +486,20 @@ pub async fn load_conversation_messages(
             .get(3)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
+        let content_parts: Option<String> = row
+            .get(4)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+
         let role = parse_message_role(&role_str)?;
         let tool_calls = tool_calls_json
             .map(|json| serde_json::from_str(&json))
             .transpose()
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        let content = match content_parts {
+            Some(json) => serde_json::from_str::<Content>(&json)
+                .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?,
+            None => Content::from(content),
+        };
 
         messages.push(Message {
             role,
@@ -503,6 +560,7 @@ pub async fn get_latest_conversation(
 ///
 /// * `conn` - The database connection
 /// * `snapshot` - The agent state snapshot to save
+/// * `now` - The time recorded as `updated_at`
 ///
 /// # Errors
 ///
@@ -510,14 +568,15 @@ pub async fn get_latest_conversation(
 pub async fn save_agent_state(
     conn: &Connection,
     snapshot: &AgentStateSnapshot,
+    now: EventTime,
 ) -> Result<(), PersistenceError> {
     let state_json = serde_json::to_string(snapshot)
         .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
 
     conn.execute(
         "INSERT OR REPLACE INTO agent_state (agent_id, state, updated_at)
-         VALUES (?1, ?2, datetime('now'))",
-        [snapshot.agent_id.to_string(), state_json],
+         VALUES (?1, ?2, ?3)",
+        [snapshot.agent_id.to_string(), state_json, now.to_sql()],
     )
     .await
     .map_err(|e| PersistenceError::query_failed("save_agent_state", e.to_string()))?;
@@ -1136,11 +1195,15 @@ pub async fn delete_session(conn: &Connection, name: &str) -> Result<(), Persist
     Ok(())
 }
 
-/// Updates the last_active timestamp for a session.
-pub async fn touch_session(conn: &Connection, name: &str) -> Result<(), PersistenceError> {
+/// Sets a session's `last_active` to `now`.
+pub async fn touch_session(
+    conn: &Connection,
+    name: &str,
+    now: EventTime,
+) -> Result<(), PersistenceError> {
     conn.execute(
-        "UPDATE sessions SET last_active = datetime('now') WHERE name = ?1",
-        [name.to_string()],
+        "UPDATE sessions SET last_active = ?2 WHERE name = ?1",
+        [name.to_string(), now.to_sql()],
     )
     .await
     .map_err(|e| PersistenceError::query_failed("touch_session", e.to_string()))?;
@@ -1222,18 +1285,22 @@ pub async fn create_heartbeat_entry(
     summary: &str,
     schedule: Option<&str>,
     tools: Option<&str>,
+    now: EventTime,
 ) -> Result<String, PersistenceError> {
     let id = format!("hb_{}", MemoryId::new());
 
+    // `created_at` is bound rather than defaulted because it orders the due
+    // list, and the order entries run in is part of what a replay reproduces.
     conn.execute(
-        "INSERT INTO heartbeat_entries (id, session_name, summary, schedule, tools)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO heartbeat_entries (id, session_name, summary, schedule, tools, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         libsql::params![
             id.clone(),
             session_name.to_string(),
             summary.to_string(),
             schedule.map(|s| s.to_string()),
             tools.map(|s| s.to_string()),
+            now.to_sql(),
         ],
     )
     .await
@@ -1242,15 +1309,23 @@ pub async fn create_heartbeat_entry(
     Ok(id)
 }
 
-/// Lists all due heartbeat entries (active entries where next_due <= now or next_due is null).
-pub async fn list_due_entries(conn: &Connection) -> Result<Vec<HeartbeatEntry>, PersistenceError> {
+/// Lists the heartbeat entries due at `now`: active, with a `next_due` at or
+/// before `now` or none at all.
+///
+/// `now` is an argument rather than SQLite's `datetime('now')` so that what
+/// counts as due is decided by the runtime's timeline — a replayed tick asks
+/// "what was due then", not "what is due today".
+pub async fn list_due_entries(
+    conn: &Connection,
+    now: EventTime,
+) -> Result<Vec<HeartbeatEntry>, PersistenceError> {
     let mut rows = conn
         .query(
             "SELECT id, session_name, summary, schedule, tools, last_run, next_due, status, created_at
              FROM heartbeat_entries
-             WHERE status = 'active' AND (next_due IS NULL OR next_due <= datetime('now'))
+             WHERE status = 'active' AND (next_due IS NULL OR next_due <= ?1)
              ORDER BY created_at ASC",
-            (),
+            [now.to_sql()],
         )
         .await
         .map_err(|e| PersistenceError::query_failed("list_due_entries", e.to_string()))?;
@@ -1266,19 +1341,22 @@ pub async fn list_due_entries(conn: &Connection) -> Result<Vec<HeartbeatEntry>, 
     Ok(entries)
 }
 
-/// Lists heartbeat entries for a specific session.
+/// Lists the heartbeat entries of one session that are due at `now`.
+///
+/// See [`list_due_entries`] for why `now` is an argument.
 pub async fn list_entries_for_session(
     conn: &Connection,
     session_name: &str,
+    now: EventTime,
 ) -> Result<Vec<HeartbeatEntry>, PersistenceError> {
     let mut rows = conn
         .query(
             "SELECT id, session_name, summary, schedule, tools, last_run, next_due, status, created_at
              FROM heartbeat_entries
              WHERE session_name = ?1 AND status = 'active'
-             AND (next_due IS NULL OR next_due <= datetime('now'))
+             AND (next_due IS NULL OR next_due <= ?2)
              ORDER BY created_at ASC",
-            [session_name.to_string()],
+            [session_name.to_string(), now.to_sql()],
         )
         .await
         .map_err(|e| PersistenceError::query_failed("list_entries_for_session", e.to_string()))?;
@@ -1294,15 +1372,20 @@ pub async fn list_entries_for_session(
     Ok(entries)
 }
 
-/// Updates a heartbeat entry after execution.
+/// Records that a heartbeat entry ran at `ran_at`, and when it is next due.
 pub async fn update_entry_after_run(
     conn: &Connection,
     id: &str,
     next_due: Option<&str>,
+    ran_at: EventTime,
 ) -> Result<(), PersistenceError> {
     conn.execute(
-        "UPDATE heartbeat_entries SET last_run = datetime('now'), next_due = ?2 WHERE id = ?1",
-        libsql::params![id.to_string(), next_due.map(|s| s.to_string()),],
+        "UPDATE heartbeat_entries SET last_run = ?3, next_due = ?2 WHERE id = ?1",
+        libsql::params![
+            id.to_string(),
+            next_due.map(|s| s.to_string()),
+            ran_at.to_sql()
+        ],
     )
     .await
     .map_err(|e| PersistenceError::query_failed("update_entry_after_run", e.to_string()))?;
@@ -1558,7 +1641,8 @@ const CHECKPOINT_COLUMNS: &str = "id, conversation_id, fingerprint, format_versi
 /// An upsert rather than an insert: a turn writes its checkpoint after every
 /// round, and the point of the record is the latest progress, not a history of
 /// it. `created_at` survives the update so the row still says when the turn
-/// first started.
+/// first started. `now` is written as `updated_at`, and as `created_at` on the
+/// first save.
 ///
 /// # Errors
 ///
@@ -1566,6 +1650,7 @@ const CHECKPOINT_COLUMNS: &str = "id, conversation_id, fingerprint, format_versi
 pub async fn save_checkpoint(
     conn: &Connection,
     record: &CheckpointRecord,
+    now: EventTime,
 ) -> Result<(), PersistenceError> {
     let columns =
         encode_record(record).map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
@@ -1574,8 +1659,8 @@ pub async fn save_checkpoint(
         "INSERT INTO turn_checkpoints
              (id, conversation_id, fingerprint, format_version, status, rounds_completed,
               token_count, usage, messages, tool_calls, final_text, stop_reason,
-              structured_output, pending_round, resume_attempts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+              structured_output, pending_round, resume_attempts, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)
          ON CONFLICT(id) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              fingerprint = excluded.fingerprint,
@@ -1591,7 +1676,7 @@ pub async fn save_checkpoint(
              structured_output = excluded.structured_output,
              pending_round = excluded.pending_round,
              resume_attempts = excluded.resume_attempts,
-             updated_at = datetime('now')",
+             updated_at = excluded.updated_at",
         libsql::params![
             columns.id,
             columns.conversation_id,
@@ -1608,6 +1693,7 @@ pub async fn save_checkpoint(
             columns.structured_output,
             columns.pending_round,
             columns.resume_attempts,
+            now.to_sql(),
         ],
     )
     .await
@@ -1854,6 +1940,79 @@ CREATE TABLE IF NOT EXISTS sessions (
         u32::try_from(version).expect("the version is small")
     }
 
+    fn at(text: &str) -> EventTime {
+        EventTime::parse_rfc3339(text).expect("a valid timestamp")
+    }
+
+    #[tokio::test]
+    async fn what_is_due_is_decided_by_the_time_passed_in() {
+        let conn = fresh_connection().await;
+        create_session(&conn, "main", &AgentId::new(), None, None)
+            .await
+            .expect("creating succeeds");
+        let id = create_heartbeat_entry(
+            &conn,
+            "main",
+            "check the disk",
+            None,
+            None,
+            at("2026-01-01T00:00:00Z"),
+        )
+        .await
+        .expect("creating succeeds");
+
+        // Ran on the 1st, next due on the 3rd.
+        update_entry_after_run(
+            &conn,
+            &id,
+            Some("2026-01-03 00:00:00"),
+            at("2026-01-01T09:30:00Z"),
+        )
+        .await
+        .expect("updating succeeds");
+
+        // Dates chosen far from today, so a comparison against SQLite's own
+        // clock would give the opposite answer to both of these.
+        let on_the_2nd = list_due_entries(&conn, at("2026-01-02T00:00:00Z"))
+            .await
+            .expect("listing succeeds");
+        assert!(on_the_2nd.is_empty(), "not due yet on the 2nd");
+
+        let on_the_3rd = list_due_entries(&conn, at("2026-01-03T00:00:00Z"))
+            .await
+            .expect("listing succeeds");
+        assert_eq!(on_the_3rd.len(), 1, "due exactly at next_due");
+        assert_eq!(
+            on_the_3rd[0].last_run.as_deref(),
+            Some("2026-01-01 09:30:00")
+        );
+        assert_eq!(on_the_3rd[0].created_at, "2026-01-01 00:00:00");
+
+        let for_session = list_entries_for_session(&conn, "main", at("2026-01-02T00:00:00Z"))
+            .await
+            .expect("listing succeeds");
+        assert!(for_session.is_empty(), "the per-session query agrees");
+    }
+
+    #[tokio::test]
+    async fn touching_a_session_records_the_time_passed_in() {
+        let conn = fresh_connection().await;
+        create_session(&conn, "main", &AgentId::new(), None, None)
+            .await
+            .expect("creating succeeds");
+        touch_session(&conn, "main", at("2030-06-01T12:00:00Z"))
+            .await
+            .expect("touching succeeds");
+
+        let session = list_sessions(&conn)
+            .await
+            .expect("listing succeeds")
+            .into_iter()
+            .find(|s| s.name == "main")
+            .expect("the session exists");
+        assert_eq!(session.last_active, "2030-06-01 12:00:00");
+    }
+
     #[tokio::test]
     async fn a_session_keeps_its_metadata_through_the_database() {
         let conn = fresh_connection().await;
@@ -1989,5 +2148,123 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(snapshot.agent_id, deserialized.agent_id);
         assert_eq!(snapshot.system_prompt, deserialized.system_prompt);
         assert_eq!(snapshot.conversation.len(), deserialized.conversation.len());
+    }
+
+    fn png() -> crate::messages::Image {
+        crate::messages::Image::from_bytes(
+            "image/png",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+    }
+
+    /// The `content_parts` column of every message row, oldest first.
+    async fn stored_parts(conn: &Connection) -> Vec<(String, Option<String>)> {
+        let mut rows = conn
+            .query(
+                "SELECT content, content_parts FROM messages ORDER BY rowid ASC",
+                (),
+            )
+            .await
+            .expect("the rows read");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.expect("the rows read") {
+            out.push((
+                row.get(0).expect("content is text"),
+                row.get(1).expect("content_parts is text or null"),
+            ));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_message_with_an_image_comes_back_with_its_parts_in_order() {
+        let conn = fresh_connection().await;
+        let conversation = create_conversation(&conn, &AgentId::new())
+            .await
+            .expect("creating succeeds");
+
+        let plain = Message::user("just text");
+        let pictured = Message::user(Content::from("before").image(png()).text("after").image(
+            crate::messages::Image::from_url("https://example.com/a.png"),
+        ));
+        let answer = Message::assistant("a square");
+        for message in [&plain, &pictured, &answer] {
+            save_message(&conn, &conversation, message)
+                .await
+                .expect("saving succeeds");
+        }
+
+        let loaded = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("loading succeeds");
+        assert_eq!(loaded, vec![plain, pictured, answer]);
+
+        // A text-only message is the row it always was: its text in
+        // `content` and nothing beside it. Only the message with images
+        // fills the new column, and its `content` still holds the text for
+        // anything that reads the table as text.
+        let rows = stored_parts(&conn).await;
+        assert_eq!(rows[0], ("just text".to_string(), None));
+        assert_eq!(rows[1].0, "before\nafter");
+        assert!(rows[1]
+            .1
+            .as_deref()
+            .is_some_and(|json| json.contains("image/png")));
+        assert_eq!(rows[2], ("a square".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn a_session_written_before_images_existed_opens_and_takes_images() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        // The messages table here is the one every version up to 0.42
+        // created: no `content_parts` column.
+        conn.execute_batch(V2_SESSIONS)
+            .await
+            .expect("the old schema applies");
+        let conversation = ConversationId::new();
+        conn.execute_batch(&format!(
+            "INSERT INTO conversations (id, agent_id) VALUES ('{conversation}', 'a');
+             INSERT INTO messages (id, conversation_id, role, content)
+                 VALUES ('m1', '{conversation}', 'user', 'an old question');
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls)
+                 VALUES ('m2', '{conversation}', 'assistant', 'an old answer', NULL);"
+        ))
+        .await
+        .expect("old rows insert");
+        assert!(!has_column(
+            &table_columns(&conn, "messages").await.unwrap(),
+            MESSAGE_PARTS_COLUMN
+        ));
+
+        initialize_schema(&conn).await.expect("the upgrade applies");
+        // Applying it again changes nothing.
+        initialize_schema(&conn)
+            .await
+            .expect("the upgrade is idempotent");
+        assert_eq!(schema_version(&conn).await, SCHEMA_VERSION);
+
+        let old = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("old rows load");
+        assert_eq!(
+            old,
+            vec![
+                Message::user("an old question"),
+                Message::assistant("an old answer")
+            ]
+        );
+
+        let pictured = Message::user(Content::from("and this picture?").image(png()));
+        save_message(&conn, &conversation, &pictured)
+            .await
+            .expect("the upgraded table takes an image");
+        let all = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("everything loads");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2], pictured);
     }
 }

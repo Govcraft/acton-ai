@@ -233,7 +233,7 @@ async fn a_tool_loop_that_outgrows_its_window_is_compacted_on_the_wire() {
     assert!(record.outcome.tokens_after < record.outcome.tokens_before);
     assert!(record.outcome.messages_elided > 0);
     assert!(
-        record.as_message().content.starts_with(COMPACTION_NOTICE),
+        record.as_message().text().starts_with(COMPACTION_NOTICE),
         "the persistable message is the marked one",
     );
 

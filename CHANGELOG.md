@@ -61,6 +61,50 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- `acton_ai::clock` makes time an input. A `TimeSource` is the wall clock or
+  a driven timeline that moves only when told to. A `ClockActor` numbers each
+  tick, stamps it, appends it to an optional JSONL journal and then broadcasts
+  `Ticked`. The builder adds `time_source`, `tick_journal` and `on_tick`. The
+  runtime adds `now`, `time_source`, `tick` and `replay_journal`.
+- `acton-ai serve` stays resident and runs one heartbeat pass per tick,
+  against the tick's time. `acton-ai tick` asks it for one over the
+  introspection socket. A tick carries no timestamp, so a socket client
+  cannot set the process's time. Heartbeat reports name the `tick` that
+  started them.
+- A tick journal has one writer. A second process given a journal that is
+  in use refuses to start. A line left unfinished by a crash is removed when
+  the journal is next opened.
+- One agent can call another as a tool. A `Delegate` offers an `Agent` to a
+  model, which calls it with a task; the agent runs the task as a turn of its
+  own and its answer is the tool's result. Give one to an agent with
+  `AgentConfig::with_delegate`, or to a prompt or conversation with
+  `with_delegate`. The tool policy, the approval hook, the budget and the
+  audit trail cover the agent's work. A per-turn cap counts the caller and
+  every agent below it together, agents working side by side included. Each
+  delegate has a time limit and a depth limit.
+- Audit entries and run records name the agent whose turn they belong to and
+  the turn that delegated it, in `agent` and `delegated_by`. Both are left
+  out when empty, so existing trails still verify.
+- `AddDelegate` gives a running agent another agent to call, for agents that
+  call each other.
+- Messages can carry images. `PromptBuilder::image` attaches one to a prompt,
+  and `ActonAI::prompt` and `Conversation::send` accept a `Content` of text
+  and images in any order. Build an `Image` from a file, bytes, base64 or a
+  URL. The Anthropic and OpenAI-compatible clients send them.
+- `chat --image PATH` and `run-job --image PATH` send image files with the
+  message. Both can be repeated.
+- `ActonAIBuilder::provider_client` registers your own `LLMClient` as a
+  provider, with `ProviderConfig::custom` for its settings. Rate limits,
+  retries, the circuit breaker, failover, cancellation, usage and the run
+  record apply to it as they do to the built-in clients.
+  `LLMProvider::spawn_with_client` does the same for one provider actor. See
+  the new Custom Model Clients guide and `examples/custom_client.rs`.
+- Sessions, checkpoints and run records keep a message's images. A turn's
+  checkpoint fingerprint covers them.
+- The context window counts each image as 1,600 tokens. Set another figure
+  with `with_image_tokens` on `CharRatioEstimator` or `TiktokenEstimator`.
+- `acton-llm` has a `client` feature that provides `LLMClient` without the
+  HTTP clients, and re-exports `async_trait`.
 - New public items in the CLI's Rust API: `cli::approval`, `cli::trust`,
   `config::ApprovalMode`, `CliFileConfig::{approval, agents_md, record}`,
   `SandboxFileConfig::enabled` with `is_enabled`,
@@ -135,6 +179,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
+- **Breaking:** Persistence functions that read SQLite's `datetime('now')`
+  take the time as an `EventTime` argument: `save_agent_state`,
+  `touch_session`, `create_heartbeat_entry`, `list_due_entries`,
+  `list_entries_for_session`, `update_entry_after_run` and `save_checkpoint`.
+- Audit records, checkpoints, session activity and heartbeat reports take
+  their timestamps from the runtime's `TimeSource`.
+  `MemoryStore::spawn_with_time_source` and `AuditLog::spawn_with_time_source`
+  do the same for a store or log started by hand. The run record, stored
+  memories and SQLite's default `created_at` columns still read the wall
+  clock.
+- `ActonAIErrorKind` adds `Clock`.
 - **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
   `run-job` and `heartbeat` take the run's trust settings as a new argument.
 - `grep` skips everything under a hidden directory, one whose name starts
@@ -142,6 +197,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   but searched ordinary files inside hidden directories. To search one, name
   it in `path`. A name containing `.git` or `.env` is still refused.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- **Breaking:** `ToolInvocation`, which the approval hook receives, has two new
+  fields, `agent` and `delegated_by`. Code that builds one by hand must set
+  them; a hook that only reads it is unaffected.
+- **Breaking:** `AgentConfig` has a new field, `delegates`. Build a config
+  with `AgentConfig::new` rather than a struct literal.
+- **Breaking:** `AuditEntry`, `InvocationRecord` and `TurnRecord` in
+  `acton_ai::audit` each have two new fields, `agent` and `delegated_by`.
+  Code that builds one by hand must set them, to `None` for a turn no agent
+  ran.
+- **Behavior change:** An agent now runs an `IncomingTask`. It used to mark
+  the task accepted and do nothing. Each task is a model turn, which costs
+  what a prompt costs, uses the agent's tools, and ends in a `TaskCompleted`
+  or `TaskFailed` broadcast. An agent that is stopping refuses the task with
+  `TaskFailed`, and a task with the id of one still running is ignored.
+- `examples/multi_agent.rs` now delegates between agents. It used to chain
+  three prompts.
 - The approval question shows every argument of the call by name. A value
   too long to show keeps its start and its end and says how much is missing.
 - **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for
@@ -156,6 +227,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed fails with `ActonAIErrorKind::ProviderError`. Both were
   `PromptFailed`. The trace outcome for the first is `tool_rounds_exceeded`.
 
+- **Breaking:** `Message::content` is a `Content`, an ordered list of text and
+  image parts, in place of a `String`. Constructors still take text. Read
+  text with `Message::text()`. A text-only message serializes as the same
+  JSON as before, so stored histories, checkpoints and records read back
+  unchanged.
+- **Breaking:** `LLMClient::send_request` and `send_streaming_request` take
+  one `ClientRequest` in place of four arguments, and
+  `send_streaming_request` has a default. `LLMClientResponse` is built with
+  `LLMClientResponse::new`. `LLMStreamEvent`, `LLMClientResponse` and
+  `ProviderType` are non-exhaustive.
+- **Breaking:** `InitLLMProvider` has a `client` field. Pass `None` to build
+  the client the configuration describes.
+- Trimming history to fit the context window always keeps the newest exchange.
+  One that exceeded the budget on its own was dropped, which sent the model
+  an empty conversation.
+- The sessions database moves to schema version 4, which adds one nullable
+  column to `messages`. Existing rows are not changed.
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its
   [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).

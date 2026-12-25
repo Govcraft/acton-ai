@@ -29,7 +29,8 @@
 //! ```
 
 use crate::memory::Memory;
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Image, Message, MessageRole};
+pub use acton_llm::DEFAULT_IMAGE_TOKENS;
 use std::sync::Arc;
 
 // =============================================================================
@@ -139,7 +140,19 @@ const ROLE_OVERHEAD_TOKENS: usize = 4;
 /// ([`CharRatioEstimator`]) or a real BPE tokenizer ([`TiktokenEstimator`]).
 pub trait TokenEstimator: std::fmt::Debug + Send + Sync {
     /// Estimates tokens for a single message, including role framing overhead.
+    ///
+    /// Count the text with [`estimate_string`](Self::estimate_string) and
+    /// each image with [`estimate_image`](Self::estimate_image). Never count
+    /// the length of an image's data: a one-megabyte image is well over a
+    /// million characters and costs a model a few thousand tokens at most.
     fn estimate_message(&self, message: &Message) -> usize;
+    /// Estimates tokens for one image.
+    ///
+    /// The default is [`DEFAULT_IMAGE_TOKENS`], whatever the image. A real
+    /// count depends on its dimensions and the model.
+    fn estimate_image(&self, _image: &Image) -> usize {
+        DEFAULT_IMAGE_TOKENS
+    }
     /// Estimates tokens for a bare string (no framing overhead).
     fn estimate_string(&self, text: &str) -> usize;
     /// Short identifier for logging and diagnostics (e.g., "char-ratio", "cl100k_base").
@@ -152,14 +165,36 @@ pub trait TokenEstimator: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct CharRatioEstimator {
     tokens_per_char: f32,
+    image_tokens: usize,
 }
 
 impl CharRatioEstimator {
     /// Creates an estimator with the given `tokens_per_char` ratio.
     #[must_use]
     pub fn new(tokens_per_char: f32) -> Self {
-        Self { tokens_per_char }
+        Self {
+            tokens_per_char,
+            image_tokens: DEFAULT_IMAGE_TOKENS,
+        }
     }
+
+    /// Counts each image as this many tokens in place of
+    /// [`DEFAULT_IMAGE_TOKENS`].
+    #[must_use]
+    pub const fn with_image_tokens(mut self, tokens: usize) -> Self {
+        self.image_tokens = tokens;
+        self
+    }
+}
+
+/// Tokens for a message: its text, its images and the role framing.
+fn estimate_parts(estimator: &(impl TokenEstimator + ?Sized), message: &Message) -> usize {
+    let images: usize = message
+        .content
+        .images()
+        .map(|image| estimator.estimate_image(image))
+        .sum();
+    estimator.estimate_string(&message.content.to_text()) + images + ROLE_OVERHEAD_TOKENS
 }
 
 impl Default for CharRatioEstimator {
@@ -170,8 +205,11 @@ impl Default for CharRatioEstimator {
 
 impl TokenEstimator for CharRatioEstimator {
     fn estimate_message(&self, message: &Message) -> usize {
-        let content_tokens = (message.content.len() as f32 * self.tokens_per_char).ceil() as usize;
-        content_tokens + ROLE_OVERHEAD_TOKENS
+        estimate_parts(self, message)
+    }
+
+    fn estimate_image(&self, _image: &Image) -> usize {
+        self.image_tokens
     }
 
     fn estimate_string(&self, text: &str) -> usize {
@@ -190,6 +228,7 @@ impl TokenEstimator for CharRatioEstimator {
 pub struct TiktokenEstimator {
     bpe: &'static tiktoken_rs::CoreBPE,
     encoding_name: &'static str,
+    image_tokens: usize,
 }
 
 impl std::fmt::Debug for TiktokenEstimator {
@@ -209,12 +248,22 @@ impl TiktokenEstimator {
             Ok(bpe) => Self {
                 bpe,
                 encoding_name: resolve_encoding_name(model),
+                image_tokens: DEFAULT_IMAGE_TOKENS,
             },
             Err(_) => Self {
                 bpe: tiktoken_rs::cl100k_base_singleton(),
                 encoding_name: "cl100k_base",
+                image_tokens: DEFAULT_IMAGE_TOKENS,
             },
         }
+    }
+
+    /// Counts each image as this many tokens in place of
+    /// [`DEFAULT_IMAGE_TOKENS`].
+    #[must_use]
+    pub const fn with_image_tokens(mut self, tokens: usize) -> Self {
+        self.image_tokens = tokens;
+        self
     }
 
     /// Returns the name of the selected encoding.
@@ -226,7 +275,11 @@ impl TiktokenEstimator {
 
 impl TokenEstimator for TiktokenEstimator {
     fn estimate_message(&self, message: &Message) -> usize {
-        self.bpe.encode_ordinary(&message.content).len() + ROLE_OVERHEAD_TOKENS
+        estimate_parts(self, message)
+    }
+
+    fn estimate_image(&self, _image: &Image) -> usize {
+        self.image_tokens
     }
 
     fn estimate_string(&self, text: &str) -> usize {
@@ -420,7 +473,10 @@ impl ContextWindow {
     /// bulk is tool results, those are replaced — largest first — with
     /// [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until the exchange fits, keeping
     /// the call/result pairing the providers require. Only when an exchange
-    /// cannot fit even emptied of tool output does taking stop. Without this,
+    /// cannot fit even emptied of tool output does taking stop. The newest
+    /// exchange is the exception: it is always kept, over budget or not,
+    /// because a request without the question in it is worse than one the
+    /// provider may refuse for size. Without this,
     /// one giant tool result either emptied the history (estimated honestly)
     /// or oversized the request (estimated low) — both of which end the
     /// conversation rather than the one tool round.
@@ -441,11 +497,28 @@ impl ContextWindow {
                 continue;
             }
             let budget = available.saturating_sub(total);
-            let Some(rewritten) = self.rewrite_run_to_fit(run, budget) else {
-                break;
-            };
-            total += self.estimate_run_tokens(&rewritten);
-            result.splice(0..0, rewritten);
+            if let Some(rewritten) = self.rewrite_run_to_fit(run, budget) {
+                total += self.estimate_run_tokens(&rewritten);
+                result.splice(0..0, rewritten);
+                continue;
+            }
+            // The newest exchange is the question being asked. Dropping it
+            // would send the model a conversation with nothing to answer
+            // and hand the caller whatever came back as if it were a reply.
+            // The estimate is only an estimate (a flat figure per image, a
+            // character ratio for text), so the exchange goes out as it is
+            // and the provider, which knows the real size, has the last
+            // word. Everything older has already been left out.
+            if result.is_empty() {
+                tracing::warn!(
+                    estimated_tokens = tokens,
+                    available_tokens = budget,
+                    "the newest exchange exceeds the context budget by estimate; sending it \
+                     anyway rather than an empty conversation"
+                );
+                result.extend(run.iter().cloned());
+            }
+            break;
         }
 
         result
@@ -474,7 +547,7 @@ impl ContextWindow {
             if self.estimate_run_tokens(&messages) <= budget {
                 break;
             }
-            messages[index].content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.to_string();
+            messages[index].content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
         }
 
         (self.estimate_run_tokens(&messages) <= budget).then_some(messages)
@@ -682,7 +755,7 @@ mod tests {
     fn msg(role: MessageRole, content: &str) -> Message {
         Message {
             role,
-            content: content.to_string(),
+            content: content.into(),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -729,6 +802,72 @@ mod tests {
             .collect();
 
         calls.len() == results.len() && calls.iter().all(|id| results.contains(id))
+    }
+
+    #[test]
+    fn the_newest_user_message_is_kept_even_when_it_exceeds_the_budget() {
+        // The default window leaves 4,096 tokens for history. Three images
+        // are 4,800 by estimate, which used to drop the only message there
+        // was and send the model an empty conversation.
+        let window = ContextWindow::new(ContextWindowConfig {
+            max_tokens: 8_192,
+            reserved_for_response: 4_096,
+            ..ContextWindowConfig::default()
+        });
+        let image = || Image::from_bytes("image/png", &[0x89, b'P', b'N', b'G']);
+        let question = Message::user(
+            crate::messages::Content::from("compare these")
+                .image(image())
+                .image(image())
+                .image(image()),
+        );
+        assert!(window.estimate_total_tokens(std::slice::from_ref(&question)) > 4_096);
+
+        assert_eq!(
+            window.fit_messages(std::slice::from_ref(&question)),
+            vec![question.clone()]
+        );
+
+        // With older history, the older exchanges go and the question stays,
+        // system prompt included.
+        let history = vec![
+            Message::system("be brief"),
+            Message::user("an earlier question"),
+            Message::assistant("an earlier answer"),
+            question.clone(),
+        ];
+        let fitted = window.fit_messages(&history);
+        assert_eq!(fitted.last(), Some(&question));
+        assert!(!fitted.iter().any(|m| m.content == "an earlier question"));
+    }
+
+    #[test]
+    fn oversized_text_in_the_newest_message_is_kept_too() {
+        let window = ContextWindow::new(ContextWindowConfig::default());
+        let question = Message::user("x".repeat(100_000));
+        assert_eq!(
+            window.fit_messages(std::slice::from_ref(&question)),
+            vec![question]
+        );
+    }
+
+    #[test]
+    fn an_image_costs_a_flat_estimate_not_the_length_of_its_data() {
+        // A megabyte of image data would be a quarter of a million tokens if
+        // it were counted as text.
+        let big = Image::from_bytes("image/png", &vec![0_u8; 1_000_000]);
+        let text_only = Message::user("describe this");
+        let pictured = Message::user(crate::messages::Content::from("describe this").image(big));
+
+        let estimator = CharRatioEstimator::default();
+        let text_tokens = estimator.estimate_message(&text_only);
+        assert_eq!(
+            estimator.estimate_message(&pictured),
+            text_tokens + DEFAULT_IMAGE_TOKENS
+        );
+
+        let tuned = CharRatioEstimator::default().with_image_tokens(300);
+        assert_eq!(tuned.estimate_message(&pictured), text_tokens + 300);
     }
 
     #[test]
@@ -808,7 +947,7 @@ mod tests {
 
         let fitted = tight_window(120, TruncationStrategy::KeepRecent).fit_messages(&messages);
 
-        assert!(fitted.iter().all(|m| m.content.len() < 4000));
+        assert!(fitted.iter().all(|m| m.content.text_len() < 4000));
         assert!(tool_pairing_is_intact(&fitted));
     }
 
@@ -1077,9 +1216,9 @@ mod tests {
         let context = window.build_context("You are helpful.", &memories, &[]);
 
         assert_eq!(context.len(), 1); // Just system
-        assert!(context[0].content.contains("Relevant Context"));
-        assert!(context[0].content.contains("User likes blue"));
-        assert!(context[0].content.contains("User is from Seattle"));
+        assert!(context[0].text().contains("Relevant Context"));
+        assert!(context[0].text().contains("User likes blue"));
+        assert!(context[0].text().contains("User is from Seattle"));
     }
 
     #[test]
@@ -1147,8 +1286,9 @@ mod tests {
         let messages = vec![msg(MessageRole::User, &"a".repeat(100))];
         let fitted = window.fit_messages(&messages);
 
-        // Even the one message doesn't fit
-        assert!(fitted.is_empty());
+        // It does not fit by estimate, and it is still sent: it is the
+        // question, and a request without it has nothing to answer.
+        assert_eq!(fitted, messages);
     }
 
     #[test]

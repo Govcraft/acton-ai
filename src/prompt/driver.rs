@@ -8,7 +8,7 @@ use super::caller::Line;
 use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
-use super::{check_budget, reserve_budget, CompactionGate, RoundResult, ToolSpec};
+use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -41,6 +41,8 @@ pub(super) struct TurnDriver {
     pub(super) accountant: Option<ActorHandle>,
     pub(super) policy: Option<ToolPolicy>,
     pub(super) audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where audit entries read their timestamps.
+    pub(super) time: crate::clock::TimeSource,
     /// `None` when this runtime does not compact.
     pub(super) compaction: Option<CompactionGate>,
     pub(super) checkpoint: CheckpointSink,
@@ -59,6 +61,8 @@ pub(super) struct TurnDriver {
     pub(super) resumed: bool,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// The agent running the turn and the call that delegated it, if any.
+    pub(super) origin: Origin,
 }
 
 /// What came of a command.
@@ -266,6 +270,7 @@ impl TurnDriver {
                     name.to_string(),
                     dispatch,
                     &request,
+                    &self.origin,
                     self.runtime.sampling_sent(name, request.sampling.as_ref()),
                 )
                 .await;
@@ -343,10 +348,16 @@ impl TurnDriver {
                 executor: Arc::clone(&spec.executor),
                 idempotent: spec.definition.idempotent,
             });
+        // An agent's own limit stands in for the general one: a task is a
+        // whole turn, not one operation.
+        let timeout = match tool.as_ref().and_then(|tool| tool.executor.delegate()) {
+            Some(delegate) => delegate.time_limit(),
+            None => self.tool_timeout,
+        };
         ToolStep {
             call,
             tool,
-            timeout: self.tool_timeout,
+            timeout,
             broadcaster: self.candidates[0].1.clone(),
             span: self.turn.clone(),
             turn_id: self.turn_id.clone(),
@@ -355,10 +366,13 @@ impl TurnDriver {
             line: self.line.clone(),
             policy: self.policy.clone(),
             counts: self.counts.clone(),
+            keeper: None,
             audit: self.audit.clone(),
+            time: self.time.clone(),
             resumed: self.resumed,
             started: Instant::now(),
             recorder: self.recorder.clone(),
+            origin: self.origin.clone(),
         }
     }
 }

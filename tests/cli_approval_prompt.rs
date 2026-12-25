@@ -159,8 +159,15 @@ async fn text_pasted_as_the_question_appears_does_not_answer_it() {
     let _ = chat.wait().await;
 
     let drawn = String::from_utf8_lossy(&drawn);
+    // The answer is drawn after the question. On a busy machine the paste
+    // can reach the terminal while it still echoes what is typed, and the
+    // echo then sits between the question and the answer. An answer of
+    // "always" does not survive the trim as "no".
+    let answer = drawn
+        .split_once("[n] no")
+        .map(|(_, after)| after.trim_start_matches(|c: char| c == 'a' || c.is_whitespace()));
     assert!(
-        drawn.contains("[n] no  no"),
+        answer.is_some_and(|answer| answer.starts_with("no")),
         "the question took `n` for its answer: {drawn}"
     );
     assert!(

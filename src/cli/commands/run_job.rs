@@ -46,6 +46,12 @@ pub struct RunJobArgs {
     #[arg(long)]
     pub max_rounds: Option<usize>,
 
+    /// Image file to send with the job's message (repeatable). JPEG, PNG,
+    /// GIF or WebP. The model has to accept images. A run record keeps the
+    /// images, so the run can be read back exactly.
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
+
     /// Validate the result against a JSON Schema file, replacing the job's
     /// answer mode. Relative flag paths use the current directory. Print
     /// the checked JSON directly or in the value field with --json.
@@ -266,6 +272,8 @@ pub async fn execute<'a>(
     } else {
         return Err(CliError::no_input());
     };
+    // Read before anything is launched: a mistyped path should cost nothing.
+    let user_content = super::message_with_images(&message, &args.images)?;
 
     // Select the provider once for the completion limit, context and prompt.
     let effective_provider = provider_override.or(job.provider.as_deref());
@@ -308,7 +316,11 @@ pub async fn execute<'a>(
     let session = match &args.session {
         None => None,
         Some(name) => match rt.connection().await {
-            Ok(connection) => Some(Session { name, connection }),
+            Ok(connection) => Some(Session {
+                name,
+                connection,
+                clock: &rt,
+            }),
             Err(error) => {
                 // The failure to report is the database's.
                 let _ = rt.shutdown().await;
@@ -320,7 +332,7 @@ pub async fn execute<'a>(
     let system_prompt = rt.system_prompt(&system_prompt);
     let mut prompt = rt
         .ai
-        .prompt(&message)
+        .prompt(user_content.clone())
         .system(&system_prompt)
         .context_sources(rt.context_sources());
     if !sampling.is_empty() {
@@ -424,7 +436,7 @@ pub async fn execute<'a>(
                 structured: structured.as_ref(),
                 job: &args.name,
                 output,
-                message: &message,
+                message: &user_content,
                 system_prompt: &system_prompt,
                 record: record.as_deref(),
                 record_error: record_error.as_deref(),
@@ -481,6 +493,8 @@ async fn run(
 struct Session<'a> {
     name: &'a str,
     connection: libsql::Connection,
+    /// Where the time a session was last used is read from.
+    clock: &'a CliRuntime,
 }
 
 impl Session<'_> {
@@ -488,7 +502,7 @@ impl Session<'_> {
     async fn keep(
         &self,
         system_prompt: &str,
-        message: &str,
+        message: &crate::messages::Content,
         response: &CollectedResponse,
     ) -> Result<(), CliError> {
         use crate::memory::persistence;
@@ -503,7 +517,7 @@ impl Session<'_> {
                     .await?
             };
 
-        let user_msg = crate::messages::Message::user(message);
+        let user_msg = crate::messages::Message::user(message.clone());
         let assistant_msg = crate::messages::Message::assistant(&response.text);
         persistence::save_message(conn, &conversation_id, &user_msg).await?;
         // Compaction summaries are stored where they happened, so the
@@ -512,7 +526,7 @@ impl Session<'_> {
             persistence::save_message(conn, &conversation_id, &record.as_message()).await?;
         }
         persistence::save_message(conn, &conversation_id, &assistant_msg).await?;
-        persistence::touch_session(conn, self.name).await?;
+        persistence::touch_session(conn, self.name, self.clock.ai.now()).await?;
         Ok(())
     }
 }
@@ -525,8 +539,8 @@ struct Finished<'a> {
     structured: Option<&'a Structured>,
     job: &'a str,
     output: &'a OutputWriter,
-    /// The rendered prompt, kept for the session.
-    message: &'a str,
+    /// The rendered prompt and any images sent with it, kept for the session.
+    message: &'a crate::messages::Content,
     system_prompt: &'a str,
     /// Where the run's record was written, when it kept one.
     record: Option<&'a Path>,

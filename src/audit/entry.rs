@@ -129,6 +129,15 @@ pub struct InvocationRecord {
     /// interrupted turn stamps `true` on everything it executes, so the trail
     /// shows which effects came from crash recovery.
     pub resumed: bool,
+    /// The agent whose turn this is, by the name in its config.
+    ///
+    /// Absent when no [`Agent`](crate::agent::Agent) ran the turn.
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent.
+    ///
+    /// Absent for a turn a caller started itself. Following it from entry to
+    /// entry leads from any call back to the request that set it off.
+    pub delegated_by: Option<TurnId>,
 }
 
 /// How an attempted model turn ended.
@@ -211,6 +220,15 @@ pub struct TurnRecord {
     pub usage: Usage,
     /// Metadata naming the instruction layers that steered the turn.
     pub context_sources: Vec<ContextSource>,
+    /// The agent whose turn this is, by the name in its config.
+    ///
+    /// Absent when no [`Agent`](crate::agent::Agent) ran the turn.
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent.
+    ///
+    /// Absent for a turn a caller started itself. Following it from entry to
+    /// entry leads from any call back to the request that set it off.
+    pub delegated_by: Option<TurnId>,
 }
 
 /// An unsealed event accepted by the audit writer.
@@ -313,6 +331,21 @@ pub struct AuditEntry {
     /// bytes their hashes were computed over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail_id: Option<TrailId>,
+    /// The agent whose turn this is, by the name in its config.
+    ///
+    /// Absent when no [`Agent`](crate::agent::Agent) ran the turn.
+    ///
+    /// Serialized only when present, like `delegated_by` below, so every
+    /// entry written without them keeps the bytes its hash was computed
+    /// over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent.
+    ///
+    /// Absent for a turn a caller started itself. Following it from entry to
+    /// entry leads from any call back to the request that set it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<TurnId>,
     /// The hash of the entry before this one, or [`GENESIS_HASH`].
     pub prev_hash: String,
     /// This entry's hash, covering every field above.
@@ -372,6 +405,12 @@ struct HashPreimage<'a> {
     /// must hash to what it hashed to when it was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     trail_id: Option<&'a TrailId>,
+    /// Skipped when absent, as is `delegated_by`: an entry without them
+    /// must hash to what it hashed to before they existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegated_by: Option<&'a TurnId>,
     prev_hash: &'a str,
 }
 
@@ -423,6 +462,8 @@ impl AuditEntry {
             duration_ms,
             response_size_bytes,
             resumed,
+            agent,
+            delegated_by,
         } = record;
 
         let hash = hash_preimage(&HashPreimage {
@@ -449,6 +490,8 @@ impl AuditEntry {
             context_sources: None,
             resumed: resumed.then_some(true),
             trail_id,
+            agent: agent.as_deref(),
+            delegated_by: delegated_by.as_ref(),
             prev_hash,
         });
 
@@ -476,6 +519,8 @@ impl AuditEntry {
             context_sources: Vec::new(),
             resumed,
             trail_id: trail_id.cloned(),
+            agent,
+            delegated_by,
             prev_hash: prev_hash.to_string(),
             hash,
         }
@@ -502,6 +547,8 @@ impl AuditEntry {
             model,
             usage,
             context_sources,
+            agent,
+            delegated_by,
         } = record;
         let kind = AuditEntryKind::Turn;
         let hash = hash_preimage(&HashPreimage {
@@ -533,6 +580,8 @@ impl AuditEntry {
             context_sources: (!context_sources.is_empty()).then_some(context_sources.as_slice()),
             resumed: None,
             trail_id,
+            agent: agent.as_deref(),
+            delegated_by: delegated_by.as_ref(),
             prev_hash,
         });
         Self {
@@ -564,6 +613,8 @@ impl AuditEntry {
             context_sources,
             resumed: false,
             trail_id: trail_id.cloned(),
+            agent,
+            delegated_by,
             prev_hash: prev_hash.to_string(),
             hash,
         }
@@ -607,6 +658,8 @@ impl AuditEntry {
                 .then_some(self.context_sources.as_slice()),
             resumed: self.resumed.then_some(true),
             trail_id: self.trail_id.as_ref(),
+            agent: self.agent.as_deref(),
+            delegated_by: self.delegated_by.as_ref(),
             prev_hash: &self.prev_hash,
         })
     }
@@ -645,6 +698,8 @@ mod tests {
             duration_ms: 5,
             response_size_bytes: Some(4),
             resumed: false,
+            agent: None,
+            delegated_by: None,
         }
     }
 

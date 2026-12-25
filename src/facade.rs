@@ -76,9 +76,9 @@ use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
-use crate::llm::{FailoverEvent, LLMProvider, ProviderConfig};
+use crate::llm::{FailoverEvent, LLMClient, LLMProvider, ProviderConfig};
 use crate::logging::{init_and_store_logging, LoggingConfig};
-use crate::messages::{Message, ToolDefinition};
+use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
 use crate::tools::sandbox::{ProcessSandboxConfig, ProcessSandboxFactory, SandboxFactory};
@@ -253,6 +253,14 @@ pub(crate) struct ActonAIInner {
     /// that drive it, admission itself costs nothing when unused: the prompt
     /// loop reads one relaxed atomic per turn.
     pub(crate) admission: crate::introspection::AdmissionGate,
+    /// Where the runtime reads the current time.
+    ///
+    /// The wall clock unless the builder installed a driven one. Every
+    /// calendar timestamp the runtime writes — audit records, stored rows,
+    /// heartbeat reports — comes from here.
+    pub(crate) time: crate::clock::TimeSource,
+    /// The clock actor: the one entry point for ticks.
+    pub(crate) clock: ActorHandle,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -437,7 +445,7 @@ impl ActonAI {
     ///     .await?;
     /// ```
     #[must_use]
-    pub fn prompt(&self, content: impl Into<String>) -> PromptBuilder {
+    pub fn prompt(&self, content: impl Into<Content>) -> PromptBuilder {
         let mut builder = PromptBuilder::new(self.clone(), content.into());
         if self.inner.auto_builtins && self.inner.builtins.is_some() {
             builder = builder.use_builtins();
@@ -776,7 +784,7 @@ impl ActonAI {
         };
         let provider = self.default_provider_name().to_string();
         let record = crate::audit::TurnRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: self.now().to_rfc3339(),
             correlation_id: crate::types::CorrelationId::new(),
             conversation_id: conversation,
             user: config.user().map(str::to_string),
@@ -794,6 +802,8 @@ impl ActonAI {
                 .to_string(),
             usage: crate::messages::Usage::default(),
             context_sources: Vec::new(),
+            agent: None,
+            delegated_by: None,
         };
 
         audit
@@ -1528,6 +1538,94 @@ impl ActonAI {
             .map(|introspection| introspection.socket_path.as_path())
     }
 
+    // =========================================================================
+    // Time
+    // =========================================================================
+
+    /// Where this runtime reads the current time.
+    ///
+    /// Hand it to anything that writes timestamps on the runtime's behalf —
+    /// [`MemoryStore::spawn_with_time_source`](crate::memory::MemoryStore::spawn_with_time_source),
+    /// for one — so that a replay stamps them with the replayed time too.
+    #[must_use]
+    pub fn time_source(&self) -> &crate::clock::TimeSource {
+        &self.inner.time
+    }
+
+    /// The current time on this runtime's timeline.
+    #[must_use]
+    pub fn now(&self) -> crate::clock::EventTime {
+        self.inner.time.now()
+    }
+
+    /// Records a tick now and broadcasts it to everything that runs on
+    /// rhythm.
+    ///
+    /// The tick is stamped with this runtime's [`now`](Self::now), numbered,
+    /// and — when a [`tick_journal`](ActonAIBuilder::tick_journal) is
+    /// configured — written to disk before it is broadcast.
+    ///
+    /// Admission does not gate ticks. A paused or draining process still
+    /// records that time passed; whatever the tick would have started is what
+    /// admission refuses.
+    ///
+    /// # Errors
+    ///
+    /// A clock error when the journal cannot be written — the tick is then
+    /// neither recorded nor broadcast — or a provider error when the clock
+    /// cannot be reached.
+    pub async fn tick(&self) -> Result<crate::clock::Ticked, ActonAIError> {
+        self.inner
+            .clock
+            .ask(crate::clock::RecordTick {
+                origin: crate::clock::TickOrigin::InProcess,
+            })
+            .await
+            .map_err(|error| {
+                ActonAIError::provider_error(format!("could not reach the clock: {error}"))
+            })?
+            .result
+            .map_err(ActonAIError::clock)
+    }
+
+    /// Replays a tick journal through this runtime's clock, in order.
+    ///
+    /// Each entry moves the runtime's driven time source to the entry's time
+    /// and is broadcast as a [`Ticked`](crate::clock::Ticked) with
+    /// `replayed: true`, so [`on_tick`](ActonAIBuilder::on_tick) callbacks
+    /// and anything else subscribed see the recorded timeline instead of
+    /// today's. Returns the number of entries replayed.
+    ///
+    /// The runtime must have been built with a driven
+    /// [`time_source`](ActonAIBuilder::time_source) starting at or before the
+    /// journal's first entry, and without a
+    /// [`tick_journal`](ActonAIBuilder::tick_journal) of its own.
+    ///
+    /// # Errors
+    ///
+    /// A clock error when the journal cannot be read or fails validation, or
+    /// when the clock refuses an entry. Entries before the refused one have
+    /// already been replayed.
+    pub async fn replay_journal(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, ActonAIError> {
+        let entries = crate::clock::read_journal(path.as_ref()).map_err(ActonAIError::clock)?;
+        let count = entries.len();
+        for entry in entries {
+            self.inner
+                .clock
+                .ask(crate::clock::ReplayEntry { entry })
+                .await
+                .map_err(|error| {
+                    ActonAIError::provider_error(format!("could not reach the clock: {error}"))
+                })?
+                .result
+                .map_err(ActonAIError::clock)?;
+        }
+        Ok(count)
+    }
+
     pub async fn shutdown(self) -> Result<(), ActonAIError> {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
@@ -1624,6 +1722,10 @@ pub struct ActonAIBuilder {
     app_name: Option<String>,
     /// Named provider configurations
     providers: HashMap<String, ProviderConfig>,
+    /// Clients the application supplied, by the provider name they serve.
+    /// Each is handed to its provider actor at launch, which owns it from
+    /// then on.
+    provider_clients: HashMap<String, Arc<dyn LLMClient>>,
     /// The name of the default provider
     default_provider_name: Option<String>,
     builtins: BuiltinToolsConfig,
@@ -1755,6 +1857,16 @@ pub struct ActonAIBuilder {
     checkpoint_file: Option<crate::config::CheckpointFileConfig>,
     /// Whether `SIGTERM` should start a drain.
     drain_on_sigterm: bool,
+    /// The time source set with [`time_source`](Self::time_source). `None`
+    /// is the wall clock.
+    time_source: Option<crate::clock::TimeSource>,
+    /// Where ticks are journaled, set with [`tick_journal`](Self::tick_journal).
+    tick_journal: Option<PathBuf>,
+    /// Callback registered with [`on_tick`](Self::on_tick).
+    tick_callback: Option<Arc<dyn Fn(crate::clock::Ticked) + Send + Sync>>,
+    /// Actors of the crate's own to start before the clock; see
+    /// [`spawn_before_clock`](Self::spawn_before_clock).
+    early_actors: Vec<EarlyActor>,
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -1774,6 +1886,10 @@ enum TelemetrySetup {
     /// globals. Installs nothing and holds no guard.
     Globals,
 }
+
+/// Starts one actor during launch.
+type EarlyActor =
+    Box<dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send>;
 
 impl ActonAIBuilder {
     /// Sets the application name for logging and identification.
@@ -1808,7 +1924,82 @@ impl ActonAIBuilder {
     /// ```
     #[must_use]
     pub fn provider_named(mut self, name: impl Into<String>, config: ProviderConfig) -> Self {
-        self.providers.insert(name.into(), config);
+        let name = name.into();
+        // The latest registration of a name wins whole: a configuration that
+        // replaces a supplied client does not inherit that client.
+        self.provider_clients.remove(&name);
+        self.providers.insert(name, config);
+        self
+    }
+
+    /// Registers a provider that sends its requests through a client of your
+    /// own.
+    ///
+    /// Implement [`LLMClient`] for anything that
+    /// can answer a request (a vendor this crate has no client for, a
+    /// gateway with its own protocol, a recorded transcript, a scripted model
+    /// for tests) and register it here. From then on it is a provider like
+    /// any other: prompts, conversations, tools, structured output, failover,
+    /// the rate limit and its queue, retries, the circuit breaker, budgets,
+    /// usage reports and telemetry all work as they do for the built-in
+    /// clients.
+    ///
+    /// `config` carries the settings around the client. Start from
+    /// [`ProviderConfig::custom`], which names the model that usage reports
+    /// and run records will show. The client's own
+    /// [`provider_name`](crate::llm::LLMClient::provider_name) is the vendor
+    /// label in logs and telemetry.
+    ///
+    /// # How the client is called
+    ///
+    /// The provider actor owns the client. It calls
+    /// [`send_streaming_request`](crate::llm::LLMClient::send_streaming_request)
+    /// (or `send_request`, when the configuration turns streaming off) from a
+    /// task it tracks, never from inside a message handler, so a slow client
+    /// does not hold up the actor. When a request is cancelled or the runtime
+    /// shuts down, the client's future is dropped; write the client so that
+    /// dropping it at any `.await` is safe.
+    ///
+    /// The provider enforces the configuration's
+    /// [`timeout`](ProviderConfig::with_timeout) for the whole request and
+    /// turns a panic in the client into a failed request. The
+    /// configuration's `max_tokens`, `api_key`, `base_url` and provider-level
+    /// `extra_body` are settings of the built-in HTTP clients and are not
+    /// passed to yours.
+    ///
+    /// # Errors at launch
+    ///
+    /// [`launch`](Self::launch) refuses a supplied client whose configuration
+    /// sets a [`fallback_model`](ProviderConfig::with_fallback_model): the
+    /// runtime cannot build a second client for another model. Use
+    /// [`with_failover`](ProviderConfig::with_failover) to a second provider
+    /// instead. It also refuses a [`ProviderType::Custom`](crate::llm::ProviderType::Custom)
+    /// configuration registered without a client.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::prelude::*;
+    /// use std::sync::Arc;
+    ///
+    /// let runtime = ActonAI::builder()
+    ///     .app_name("my-app")
+    ///     .provider_client("mine", ProviderConfig::custom("my-model"), Arc::new(MyClient::new()))
+    ///     .launch()
+    ///     .await?;
+    ///
+    /// let answer = runtime.prompt("Hello").collect().await?;
+    /// ```
+    #[must_use]
+    pub fn provider_client(
+        mut self,
+        name: impl Into<String>,
+        config: ProviderConfig,
+        client: Arc<dyn LLMClient>,
+    ) -> Self {
+        let name = name.into();
+        self.provider_clients.insert(name.clone(), client);
+        self.providers.insert(name, config);
         self
     }
 
@@ -2371,6 +2562,101 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn drain_on_sigterm(mut self) -> Self {
         self.drain_on_sigterm = true;
+        self
+    }
+
+    // =========================================================================
+    // Time
+    // =========================================================================
+
+    /// Sets where the runtime reads the current time.
+    ///
+    /// The default is the wall clock. A
+    /// [`TimeSource::driven`](crate::clock::TimeSource::driven) timeline stands
+    /// still until it is moved — by
+    /// [`replay_journal`](ActonAI::replay_journal), or by a test calling
+    /// [`advance_to`](crate::clock::TimeSource::advance_to) — which is what
+    /// lets a replay or a test decide what "now" is.
+    ///
+    /// Only calendar time is affected: timeouts, backoff, and circuit-breaker
+    /// cooldowns measure durations on a monotonic clock regardless.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::clock::{EventTime, TimeSource};
+    ///
+    /// let time = TimeSource::driven(EventTime::parse_rfc3339("2026-01-01T00:00:00Z")?);
+    /// let ai = ActonAI::builder()
+    ///     .ollama("qwen2.5:7b")
+    ///     .time_source(time.clone())
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn time_source(mut self, time: crate::clock::TimeSource) -> Self {
+        self.time_source = Some(time);
+        self
+    }
+
+    /// Records every tick to an append-only journal at `path`.
+    ///
+    /// The file is created with owner-only permissions if absent. If it
+    /// exists it is read and validated at launch, and the timeline continues
+    /// from its last entry, so one journal holds one timeline across
+    /// restarts. A journal that cannot be read fails the launch.
+    ///
+    /// A runtime that records a journal cannot also
+    /// [replay](ActonAI::replay_journal) one.
+    #[must_use]
+    pub fn tick_journal(mut self, path: impl Into<PathBuf>) -> Self {
+        self.tick_journal = Some(path.into());
+        self
+    }
+
+    /// Runs `callback` for every tick the clock accepts, live or replayed.
+    ///
+    /// Ticks are delivered one at a time, in timeline order. The callback runs
+    /// inside a small subscriber actor's message loop, so it must be cheap and
+    /// must not block — send on a channel and do the work elsewhere.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let (sender, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+    /// let ai = ActonAI::builder()
+    ///     .ollama("qwen2.5:7b")
+    ///     .on_tick(move |tick| { let _ = sender.send(tick); })
+    ///     .launch()
+    ///     .await?;
+    /// while let Some(tick) = ticks.recv().await {
+    ///     // run whatever is due at tick.at
+    /// }
+    /// ```
+    #[must_use]
+    pub fn on_tick(
+        mut self,
+        callback: impl Fn(crate::clock::Ticked) + Send + Sync + 'static,
+    ) -> Self {
+        self.tick_callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Starts an actor during launch, before the clock exists and before the
+    /// introspection socket opens.
+    ///
+    /// An actor that subscribes to [`Ticked`](crate::clock::Ticked) here
+    /// hears every tick the process ever records. One started after
+    /// [`launch`](Self::launch) returns can miss a tick sent in between,
+    /// because the socket is already answering by then.
+    #[must_use]
+    pub(crate) fn spawn_before_clock(
+        mut self,
+        spawn: impl for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()>
+            + Send
+            + 'static,
+    ) -> Self {
+        self.early_actors.push(Box::new(spawn));
         self
     }
 
@@ -3244,6 +3530,7 @@ impl ActonAIBuilder {
         // otherwise surface as an unexplained failure on the day the primary
         // dies, which is the worst possible day to discover it.
         validate_failover(&self.providers)?;
+        validate_supplied_clients(&self.providers, &self.provider_clients)?;
 
         // Telemetry is resolved and installed before anything is spawned, so
         // spans and metrics from the launch itself have somewhere to land.
@@ -3321,7 +3608,14 @@ impl ActonAIBuilder {
             }
             // The provider is told its configured name so the usage reports
             // it broadcasts are keyed by it rather than by vendor.
-            let handle = LLMProvider::spawn(&mut runtime, name.clone(), config).await;
+            // A supplied client moves into its actor here; the builder keeps
+            // nothing, so the actor is the client's only owner on this side.
+            let handle = match self.provider_clients.remove(&name) {
+                Some(client) => {
+                    LLMProvider::spawn_with_client(&mut runtime, name.clone(), config, client).await
+                }
+                None => LLMProvider::spawn(&mut runtime, name.clone(), config).await,
+            };
             providers.insert(name, handle);
         }
 
@@ -3491,8 +3785,13 @@ impl ActonAIBuilder {
         // The one writer of the trail. Spawned before any prompt can run, and
         // only when a trail was configured: with no `[audit]` section and no
         // `.audit(..)` call there is no actor and nothing is written.
+        let time = self.time_source.take().unwrap_or_default();
+
         let audit = match audit_config {
-            Some(ref config) => Some(crate::audit::AuditLog::spawn(&mut runtime, config).await?),
+            Some(ref config) => Some(
+                crate::audit::AuditLog::spawn_with_time_source(&mut runtime, config, time.clone())
+                    .await?,
+            ),
             None => None,
         };
 
@@ -3501,7 +3800,7 @@ impl ActonAIBuilder {
         // are settled under the configured policy ahead of new work — and so
         // a runtime with no `[checkpoint]` section opens nothing at all.
         let checkpoint = match checkpoint_config {
-            Some(config) => Some(launch_checkpoints(&mut runtime, &config).await?),
+            Some(config) => Some(launch_checkpoints(&mut runtime, &config, time.clone()).await?),
             None => None,
         };
 
@@ -3518,6 +3817,23 @@ impl ActonAIBuilder {
             crate::llm::failover::FailoverEventListener::spawn(&mut runtime, callback).await;
         }
 
+        // The listener goes first so its subscription is in place before the
+        // clock can broadcast anything. The clock itself goes before
+        // introspection, which forwards socket ticks to it.
+        if let Some(callback) = self.tick_callback.take() {
+            crate::clock::TickListener::spawn(&mut runtime, callback).await;
+        }
+        for spawn in std::mem::take(&mut self.early_actors) {
+            spawn(&mut runtime).await;
+        }
+        let clock = crate::clock::ClockActor::spawn(
+            &mut runtime,
+            time.clone(),
+            self.tick_journal.as_deref(),
+        )
+        .await
+        .map_err(|error| ActonAIError::configuration("tick_journal", error.to_string()))?;
+
         // Only when telemetry is configured: with no providers installed the
         // actor would subscribe to three broadcasts and record every one of
         // them into a no-op instrument.
@@ -3531,6 +3847,14 @@ impl ActonAIBuilder {
         // the prompt loop reads it unconditionally, and an embedder gets
         // pause/resume/drain with no socket at all.
         let admission = crate::introspection::AdmissionGate::new();
+
+        // Installed before the socket opens and before readiness is
+        // announced. A supervisor that sees either may send SIGTERM at once,
+        // and without a handler the default disposition kills the process
+        // mid-launch instead of draining it.
+        if self.drain_on_sigterm {
+            spawn_sigterm_drain(admission.clone());
+        }
 
         // Last of the actors, deliberately. Everything a status report reads —
         // providers, MCP supervision, the accountant — is up by now, so the
@@ -3549,16 +3873,13 @@ impl ActonAIBuilder {
                         provider_failover: &provider_failover,
                         accountant: accountant.as_ref(),
                         mcp: mcp.as_ref(),
+                        clock: &clock,
                     },
                 )
                 .await?,
             ),
             None => None,
         };
-
-        if self.drain_on_sigterm {
-            spawn_sigterm_drain(admission.clone());
-        }
 
         let context_window = resolve_context_window(
             self.context_window_override.take(),
@@ -3609,6 +3930,8 @@ impl ActonAIBuilder {
                 custom_tools: self.custom_tools,
                 telemetry,
                 admission,
+                time,
+                clock,
                 introspection,
                 tool_policy,
                 audit,
@@ -3911,10 +4234,11 @@ impl ActonAIBuilder {
 async fn launch_checkpoints(
     runtime: &mut ActorRuntime,
     config: &crate::checkpoint::CheckpointConfig,
+    time: crate::clock::TimeSource,
 ) -> Result<CheckpointRuntime, ActonAIError> {
     use crate::checkpoint::ResumePolicy;
 
-    let store = crate::memory::MemoryStore::spawn(runtime).await;
+    let store = crate::memory::MemoryStore::spawn_with_time_source(runtime, time).await;
     store
         .send(crate::memory::InitMemoryStore {
             config: crate::memory::PersistenceConfig::new(&config.db_path),
@@ -4079,6 +4403,44 @@ fn validate_budget_coverage(
     ))
 }
 
+/// Checks that every supplied client can be used as configured, and that
+/// every custom configuration has a client.
+///
+/// Pure: takes the builder's two maps and returns a verdict. Names are
+/// visited in order so the same mistake always reports the same provider.
+fn validate_supplied_clients(
+    providers: &HashMap<String, ProviderConfig>,
+    clients: &HashMap<String, Arc<dyn LLMClient>>,
+) -> Result<(), ActonAIError> {
+    let mut names: Vec<&String> = providers.keys().collect();
+    names.sort();
+    for name in names {
+        let config = &providers[name];
+        let supplied = clients.contains_key(name);
+        if supplied {
+            if let Some(model) = &config.fallback_model {
+                return Err(ActonAIError::configuration(
+                    format!("providers.{name}.fallback_model"),
+                    format!(
+                        "provider '{name}' uses a client you supplied, and the runtime cannot \
+                         build a second one for the fallback model '{model}'; register that \
+                         model as its own provider and name it in with_failover() instead"
+                    ),
+                ));
+            }
+        } else if config.provider_type == crate::llm::ProviderType::Custom {
+            return Err(ActonAIError::configuration(
+                format!("providers.{name}"),
+                format!(
+                    "provider '{name}' has a custom configuration but no client; register it \
+                     with provider_client(name, config, client)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rejects failover and circuit-breaker settings that could not do what they
 /// claim, before a single actor is spawned.
 ///
@@ -4189,6 +4551,7 @@ struct IntrospectionCollaborators<'a> {
     provider_failover: &'a HashMap<String, Vec<String>>,
     accountant: Option<&'a ActorHandle>,
     mcp: Option<&'a crate::mcp::McpTools>,
+    clock: &'a ActorHandle,
 }
 
 /// Spawns the introspection actor and binds its control socket.
@@ -4209,6 +4572,7 @@ async fn start_introspection(
         provider_failover,
         accountant,
         mcp,
+        clock,
     } = collaborators;
 
     let socket_path = crate::introspection::resolve_socket_path(config, app_name);
@@ -4228,6 +4592,7 @@ async fn start_introspection(
                         .collect()
                 })
                 .unwrap_or_default(),
+            clock: Some(clock.clone()),
             app_name: app_name.to_string(),
         };
 
@@ -4262,6 +4627,7 @@ async fn start_introspection(
             provider_failover,
             accountant,
             mcp,
+            clock,
         );
         Ok(IntrospectionRuntime { socket_path })
     }
@@ -4338,7 +4704,9 @@ fn validate_custom_tool_names(
 /// `shutdown()` the owner performed.
 fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
     #[cfg(unix)]
-    tokio::spawn(async move {
+    {
+        // Registered here, not inside the task: the handler has to be in
+        // place when this returns, and a spawned task has not run yet.
         let mut term = match tokio::signal::unix::signal(
             tokio::signal::unix::SignalKind::terminate(),
         ) {
@@ -4349,15 +4717,17 @@ fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
             }
         };
 
-        // One shot: a second SIGTERM means the operator has stopped asking
-        // politely, and the default disposition — terminate — is the right
-        // answer to that. Staying installed would swallow it.
-        if term.recv().await.is_some() {
-            let state = admission.drain();
-            crate::introspection::sd_notify::notify_stopping();
-            tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
-        }
-    });
+        tokio::spawn(async move {
+            // One shot: a second SIGTERM means the operator has stopped asking
+            // politely, and the default disposition — terminate — is the right
+            // answer to that. Staying installed would swallow it.
+            if term.recv().await.is_some() {
+                let state = admission.drain();
+                crate::introspection::sd_notify::notify_stopping();
+                tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
+            }
+        });
+    }
 
     #[cfg(not(unix))]
     let _ = admission;

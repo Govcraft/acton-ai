@@ -42,8 +42,10 @@ use crate::llm::SamplingParams;
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::prompt::Origin;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// The version of the [`RunRecord`] layout. Raised when a field changes
@@ -140,11 +142,14 @@ impl RunRecorder {
         provider: String,
         dispatch: usize,
         request: &LLMRequest,
+        origin: &Origin,
         sampling: Option<SamplingParams>,
     ) {
         self.actor
             .send(RoundStarted {
                 turn_id,
+                agent: origin.agent.clone(),
+                delegated_by: origin.delegated_by().map(ToString::to_string),
                 provider,
                 dispatch,
                 correlation_id: request.correlation_id.to_string(),
@@ -171,6 +176,8 @@ impl RunRecorder {
 #[acton_message]
 struct RoundStarted {
     turn_id: String,
+    agent: Option<String>,
+    delegated_by: Option<String>,
     provider: String,
     dispatch: usize,
     correlation_id: String,
@@ -209,6 +216,10 @@ pub(crate) enum RoundEnd {
 #[acton_message]
 pub(crate) struct ToolCallFinished {
     pub(crate) turn_id: String,
+    /// The agent that ran the turn, when one did.
+    pub(crate) agent: Option<String>,
+    /// The turn that delegated this one, when one did.
+    pub(crate) delegated_by: Option<String>,
     /// The request that asked for the call.
     pub(crate) correlation_id: String,
     pub(crate) call: ToolCall,
@@ -234,8 +245,10 @@ struct Recording {
     started: Instant,
     started_at: String,
     pricing: PricingTable,
-    /// The messages of the request before this one, to tell what is new.
-    context: Vec<Message>,
+    /// The messages of each turn's last request, to tell what is new in its
+    /// next one. A run has more than one turn when an agent was delegated
+    /// part of it.
+    contexts: HashMap<String, Vec<Message>>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
@@ -248,7 +261,7 @@ impl Default for Recording {
             started: Instant::now(),
             started_at: now(),
             pricing: PricingTable::new(),
-            context: Vec::new(),
+            contexts: HashMap::new(),
             tools: Vec::new(),
             sampling: None,
             rounds: Vec::new(),
@@ -259,8 +272,8 @@ impl Default for Recording {
 
 impl Recording {
     fn round_started(&mut self, started: &RoundStarted) {
-        let carried = self
-            .context
+        let context = self.contexts.remove(&started.turn_id).unwrap_or_default();
+        let carried = context
             .iter()
             .zip(&started.messages)
             .take_while(|(before, now)| before == now)
@@ -269,13 +282,10 @@ impl Recording {
         // compaction rewrote shares a prefix with the old one and nothing
         // more, and recording that prefix as "carried" would suggest the rest
         // was still there.
-        let carried = if carried == self.context.len() {
-            carried
-        } else {
-            0
-        };
+        let carried = if carried == context.len() { carried } else { 0 };
         let added = started.messages[carried..].to_vec();
-        self.context.clone_from(&started.messages);
+        self.contexts
+            .insert(started.turn_id.clone(), started.messages.clone());
 
         for tool in &started.tools {
             if !self.tools.iter().any(|known| known.name == tool.name) {
@@ -289,6 +299,8 @@ impl Recording {
         self.rounds.push(RoundRecord {
             index: self.rounds.len(),
             turn_id: started.turn_id.clone(),
+            agent: started.agent.clone(),
+            delegated_by: started.delegated_by.clone(),
             correlation_id: started.correlation_id.clone(),
             provider: started.provider.clone(),
             model: String::new(),
@@ -362,6 +374,8 @@ impl Recording {
                 .unwrap_or_else(|_| chrono::Duration::zero());
         self.tool_calls.push(ToolCallRecord {
             turn_id: finished.turn_id.clone(),
+            agent: finished.agent.clone(),
+            delegated_by: finished.delegated_by.clone(),
             round,
             id: finished.call.id.clone(),
             name: finished.call.name.clone(),
@@ -394,8 +408,17 @@ impl Recording {
             .iter()
             .any(|round| round.cost.is_none() && !round.usage.is_empty());
 
-        let mut messages = self.context.clone();
-        if let Some(last) = self.rounds.last() {
+        // The conversation is the caller's own. What an agent was delegated
+        // is in the rounds, and reads there as its own conversation.
+        let last = self
+            .rounds
+            .iter()
+            .rfind(|round| round.delegated_by.is_none());
+        let mut messages = last
+            .and_then(|round| self.contexts.get(&round.turn_id))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(last) = last {
             if last.error.is_none() && (!last.text.is_empty() || !last.tool_calls.is_empty()) {
                 let mut reply = Message::assistant(&last.text);
                 if !last.tool_calls.is_empty() {
@@ -463,7 +486,8 @@ pub struct RunRecord {
     /// reading a run from top to bottom.
     pub messages: Vec<Message>,
     /// One entry per request sent to a provider, retries and failovers
-    /// included.
+    /// included. Requests an agent made for a task it was delegated are
+    /// here too, each naming the turn that delegated it.
     pub rounds: Vec<RoundRecord>,
     /// One entry per tool call the model made, in the order they finished.
     pub tool_calls: Vec<ToolCallRecord>,
@@ -472,10 +496,14 @@ pub struct RunRecord {
 impl RunRecord {
     /// The reply the run ended on, or an empty string when the last request
     /// failed or the run never sent one.
+    ///
+    /// The run's own reply: what an agent answered to a task it was
+    /// delegated is a tool result, not this.
     #[must_use]
     pub fn final_text(&self) -> &str {
         self.rounds
-            .last()
+            .iter()
+            .rfind(|round| round.delegated_by.is_none())
             .filter(|round| round.error.is_none())
             .map_or("", |round| round.text.as_str())
     }
@@ -484,8 +512,12 @@ impl RunRecord {
     /// before it. `None` when there is no such round.
     #[must_use]
     pub fn request_messages(&self, index: usize) -> Option<Vec<Message>> {
+        let turn = &self.rounds.get(index)?.turn_id;
         let mut context: Vec<Message> = Vec::new();
-        for round in self.rounds.get(..=index)? {
+        // Each turn carries its own messages forward, and the requests of a
+        // delegated turn sit between those of the turn that waits for it.
+        let same_turn = |round: &&RoundRecord| round.turn_id == *turn;
+        for round in self.rounds.get(..=index)?.iter().filter(same_turn) {
             context.truncate(round.messages_carried);
             context.extend(round.messages_added.iter().cloned());
         }
@@ -500,6 +532,14 @@ pub struct RoundRecord {
     pub index: usize,
     /// The turn the request belongs to.
     pub turn_id: String,
+    /// The agent that ran the turn, by the name in its config. Absent when
+    /// no agent did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent. Absent for the run's
+    /// own turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     /// The request's own identity. Tool calls name it to say which round
     /// asked for them.
     pub correlation_id: String,
@@ -568,6 +608,14 @@ pub enum ToolResult {
 pub struct ToolCallRecord {
     /// The turn the call belongs to.
     pub turn_id: String,
+    /// The agent that ran the turn, by the name in its config. Absent when
+    /// no agent did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent. Absent for the run's
+    /// own turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     /// The index of the round that asked for the call.
     pub round: Option<usize>,
     /// The provider's id for the call.
@@ -617,6 +665,8 @@ mod tests {
             let correlation_id = format!("request-{}", self.rounds.len());
             self.round_started(&RoundStarted {
                 turn_id: "turn".to_string(),
+                agent: None,
+                delegated_by: None,
                 provider: provider.to_string(),
                 dispatch: self.rounds.len() + 1,
                 correlation_id: correlation_id.clone(),
@@ -767,6 +817,8 @@ mod tests {
         for arguments_run in [call.arguments.clone(), rewritten.clone()] {
             recording.tool_call_finished(&ToolCallFinished {
                 turn_id: "turn".to_string(),
+                agent: None,
+                delegated_by: None,
                 correlation_id: correlation.clone(),
                 call: call.clone(),
                 arguments_run: Some(arguments_run),

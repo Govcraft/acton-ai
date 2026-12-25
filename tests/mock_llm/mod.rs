@@ -12,7 +12,7 @@
 #![allow(dead_code, unused_imports)]
 
 use acton_ai::prelude::*;
-pub use acton_ai_testkit::{tool_named, MockServer, Round};
+pub use acton_ai_testkit::{tool_named, tool_results, MockServer, Round};
 use serde_json::Value;
 
 /// Launches a runtime whose only provider is `server`.

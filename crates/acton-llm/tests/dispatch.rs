@@ -1,6 +1,8 @@
 #![cfg(feature = "transport")]
 
-use acton_llm::{build_client, LLMError, Message, ProviderConfig, SamplingParams, StopReason};
+use acton_llm::{
+    build_client, ClientRequest, LLMError, Message, ProviderConfig, SamplingParams, StopReason,
+};
 use axum::{routing::post, Json, Router};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -42,12 +44,12 @@ async fn only_compatible_providers_send_configured_top_k_in_both_modes() -> Resu
                 if stream {
                     drop(
                         client
-                            .send_streaming_request(&messages, None, Some(&params), None)
+                            .send_streaming_request(ClientRequest::new(&messages).sampling(&params))
                             .await?,
                     );
                 } else {
                     client
-                        .send_request(&messages, None, Some(&params), None)
+                        .send_request(ClientRequest::new(&messages).sampling(&params))
                         .await?;
                 }
                 let body = rx.recv().await.unwrap();
@@ -96,7 +98,7 @@ async fn endpoint_override_routes_to_the_new_server_and_normalizes_usage() -> Re
         .with_timeout(Duration::from_secs(5));
     let client = build_client(&config)?;
     let reply = client
-        .send_request(&[Message::user("Hello")], None, None, None)
+        .send_request(ClientRequest::new(&[Message::user("Hello")]))
         .await?;
     server.abort();
 
