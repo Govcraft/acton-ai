@@ -32,7 +32,7 @@ for Linux and add `--ak binary_path=/path/to/acton-ai`. A static build works in
 every task image:
 
 ```sh
-sudo apt-get install -y clang musl-tools
+sudo apt-get install -y clang make musl-tools
 rustup target add x86_64-unknown-linux-musl
 cargo build -p acton-ai --release --target x86_64-unknown-linux-musl
 ```
