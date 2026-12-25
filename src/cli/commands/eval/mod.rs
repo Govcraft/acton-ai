@@ -121,6 +121,13 @@ pub struct EvalArgs {
     /// the job's answer mode. No tools execute.
     #[arg(long, value_name = "FILE", conflicts_with = "schema")]
     pub tools: Option<PathBuf>,
+
+    /// Tell the job the facts saved about this project in earlier chats.
+    /// Without this no trial is told any, so scores do not move with what
+    /// has been saved. The facts are read once, before the first trial, and
+    /// every trial's record names them under `settings.memory`.
+    #[arg(long)]
+    pub memory: bool,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -180,6 +187,7 @@ pub async fn execute<'a>(
             max_rounds: args.max_rounds,
             schema: args.schema.as_deref(),
             tools: args.tools.as_deref(),
+            memory: args.memory,
         },
         config_path.into(),
         provider_override,

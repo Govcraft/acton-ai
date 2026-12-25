@@ -103,6 +103,35 @@ acton-ai chat
 
 Without `--session`, `chat` opens the chat of the project it is started in and creates it the first time. The project is the Git checkout the workspace is part of, so a subdirectory finds the same chat, and outside a checkout it is the workspace itself. The session is named after the directory, with a number added when the name is taken. Set `default_session` under `[cli]` to open one named session everywhere instead.
 
+### What a turn took
+
+The interactive chat keeps a record of every turn and says so on the line under it:
+
+```text
+  3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
+```
+
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. A turn that failed, and one you stopped, are recorded too.
+
+`/receipt` shows the rest for the last turn:
+
+```text
+  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s
+    model    claude-sonnet-5-6 from provider claude
+    tools    read_file ×2, grep  allowed without asking
+             bash  allowed by you
+    tokens   14,210 in · 1,932 out
+    cost     $0.04 at the prices in your config · $0.31 of $5 cap
+    record   turn_01maqgm5z0e9nv59tdwh9edd1r.json
+             in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
+```
+
+Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
+
+A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Nothing removes old records, so they add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
+
+`acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+
 ### Run a command yourself
 
 In the interactive chat, start a line with `!` to run a shell command yourself, without going through the model:
@@ -124,6 +153,88 @@ The input box changes its mark and colour while it holds a command, and the stat
 - **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
 
 The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, doesn't run commands.
+
+## Settings
+
+`/settings` in a chat, and `acton-ai settings` in the shell, list the settings a chat runs with: what each is, and whether it came from a flag, the environment, the configuration file or the default. An API key is never shown, only whether one is set and where from.
+
+```text
+› /settings
+
+  Settings                                saved in ~/.config/acton-ai/config.toml
+
+  Model
+  › provider           local                    config file
+    model              gemma                    config file
+    reasoning effort   the model's own          default
+    temperature        0.7                      config file
+  Safety
+    approval           asks before changes      --approval flag
+    sandbox            on                       default
+    spend cap          none                     default
+```
+
+Move with the arrow keys and press Enter to change the marked setting, or do it in one line:
+
+```text
+/settings                       list them
+/settings approval              choose a value for one
+/settings temperature 0.2       change one for this chat
+/settings context 65536 --save  save one to the configuration file
+/settings effort default        go back to the default
+```
+
+Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
+
+**This chat or every chat.** A change is for the chat it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
+
+**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. One case is different: a chat whose configuration gives the provider an effort or a temperature cannot go back to `default` while it runs, because the provider sends that value with every request that names no other. `/settings temperature default` says so, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
+
+**Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
+
+From the shell, the same list and the same checks, always saved:
+
+```bash
+acton-ai settings                       # the list, with each setting's key
+acton-ai settings --json                # the same for a script
+acton-ai settings set temperature 0.2   # NAME is a setting's name or its key
+acton-ai settings set "spend cap" 5
+acton-ai settings unset temperature     # back to the default
+```
+
+`settings set` asks for the same typed word before it loosens safety, and refuses when nobody is at a terminal to type it. A chat that is already open keeps what it started with.
+
+## Project memory
+
+A chat keeps facts about the project it is started in, and every later chat there is told them. A fact is one sentence worth knowing next time, such as "Tests need cargo nextest". The model saves one with the `memory_save` tool, looks one up with `memory_search`, corrects one with `memory_update` and removes one with `memory_forget`. Facts live in the sessions database, next to the chats.
+
+```bash
+acton-ai chat                      # "Remember that we cut releases on Tuesdays."
+acton-ai memory list               # what is saved, and where each fact came from
+acton-ai memory add "Tests need cargo nextest" --tag testing
+acton-ai memory edit k3x9qd "Tests need cargo nextest, not cargo test"
+acton-ai memory forget k3x9qd      # later chats are not told it; its history stays
+acton-ai memory log                # every save, change and forget
+acton-ai memory export -o memory.json
+```
+
+**What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
+
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
+
+**What you control.**
+
+- Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
+- `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that was changed says when and by whom.
+- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
+- With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
+- `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
+
+**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character or a text-direction mark in it is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
+
+**Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
+
+`memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
 
 ## Jobs
 

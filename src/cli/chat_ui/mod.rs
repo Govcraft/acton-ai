@@ -15,8 +15,10 @@ mod live;
 mod markdown;
 mod painter;
 mod question;
+mod receipt;
 pub mod render;
 mod screen;
+mod settings_view;
 pub mod setup;
 mod shell;
 pub mod slash;
@@ -35,6 +37,7 @@ use indicatif::ProgressBar;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::cli::approval::{Answered, Approvals, Question};
+use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -152,6 +155,58 @@ pub struct RunOptions<'a> {
     pub approvals: Option<Approvals>,
     /// What the status row says about the session.
     pub facts: Facts,
+    /// The chat's settings, for `/settings`.
+    pub settings: Option<SettingsDesk>,
+    /// What keeps a record of each turn. `None` records nothing.
+    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
+}
+
+/// How the screen reaches the chat's settings.
+#[derive(Debug, Clone)]
+pub struct SettingsDesk {
+    /// The actor that keeps them. It answers
+    /// [`Look`](crate::cli::settings::keeper::Look) with the sheet and a
+    /// change with what became of it.
+    pub(crate) keeper: ActorHandle,
+    /// Whether commands run in the sandbox, for the status row.
+    pub(crate) sandboxed: bool,
+}
+
+impl SettingsDesk {
+    /// The settings kept by `keeper`.
+    #[must_use]
+    pub(crate) fn new(keeper: ActorHandle, sandboxed: bool) -> Self {
+        Self { keeper, sandboxed }
+    }
+}
+
+/// How tool calls are held back, in the few words the status row has
+/// room for.
+#[must_use]
+pub fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+    let sandbox = if sandboxed {
+        "sandbox on"
+    } else {
+        "sandbox off"
+    };
+    let approval = match approval {
+        crate::config::ApprovalMode::Ask => "asks before changes",
+        crate::config::ApprovalMode::Auto => "changes without asking",
+        crate::config::ApprovalMode::Deny => "refuses changes",
+    };
+    format!("{sandbox} · {approval}")
+}
+
+/// [`safety_summary`] in the few words a narrow window has room for.
+#[must_use]
+pub fn safety_in_short(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+    let sandbox = if sandboxed { "sandbox" } else { "no sandbox" };
+    let approval = match approval {
+        crate::config::ApprovalMode::Ask => "asks",
+        crate::config::ApprovalMode::Auto => "auto",
+        crate::config::ApprovalMode::Deny => "refuses",
+    };
+    format!("{sandbox} · {approval}")
 }
 
 /// What the model is told about the screen its answers appear on.
@@ -216,6 +271,10 @@ pub async fn run(
         render_markdown,
         approvals,
         facts: _,
+        settings,
+        // The line prompt has nowhere to show a receipt, and records
+        // nothing it could not show.
+        records: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -366,6 +425,8 @@ pub async fn run(
     let mut last_user_message: Option<String> = None;
     // Index of the next history message to flush. Reset to 0 on /clear.
     let mut persist_cursor: usize = conv.len();
+    // A change to a setting that waits for the person to type its word.
+    let mut awaiting_word: Option<Pending> = None;
 
     let result = loop {
         // reedline's `read_line` is blocking — move it to a dedicated thread
@@ -412,6 +473,15 @@ pub async fn run(
         };
 
         let trimmed = line.trim();
+        // Whatever is entered next answers a change that waits for its
+        // word: the word confirms it and anything else, an empty line
+        // included, leaves the setting as it was.
+        if let Some(pending) = awaiting_word.take() {
+            if let Some(desk) = &settings {
+                confirm_at_the_prompt(desk, &pending, trimmed).await;
+            }
+            continue;
+        }
         if trimmed.is_empty() {
             continue;
         }
@@ -454,6 +524,19 @@ pub async fn run(
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
+            slash::SlashAction::Settings(arguments) => {
+                awaiting_word = match &settings {
+                    Some(desk) => settings_at_the_prompt(desk, arguments).await,
+                    None => {
+                        println!("(this chat has no settings to show)");
+                        None
+                    }
+                };
+            }
+            slash::SlashAction::Receipt => println!(
+                "A turn's receipt is shown on the chat screen with the input box, which this \
+                 terminal does not have."
+            ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
@@ -480,6 +563,81 @@ pub async fn run(
 
     let _ = token_handle.stop().await;
     result
+}
+
+/// `/settings` at the line prompt, where there is no panel: the list, one
+/// setting, or a change. Returns a change that now waits for its word.
+///
+/// The loop is outside the actors, so it asks the keeper and waits for
+/// the answer.
+async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<Pending> {
+    let print = |lines: Vec<text::Line>| {
+        for line in lines {
+            println!("{}", line.text());
+        }
+    };
+    match settings_view::parse(arguments) {
+        settings_view::Ask::Look { open } => {
+            let Ok(sheet) = desk.keeper.ask(Look).await else {
+                println!("(the settings did not answer)");
+                return None;
+            };
+            match open.as_deref().map(|named| (named, sheet.find(named))) {
+                None => {
+                    print(settings_view::sheet_lines(&sheet, 100));
+                    println!(
+                        "\n  Change one with /settings NAME VALUE. Add --save to keep it for \
+                         every chat."
+                    );
+                }
+                Some((_, Some(entry))) => print(settings_view::about_lines(entry)),
+                Some((named, None)) => print(settings_view::refused_lines(&format!(
+                    "`{named}` is not a setting. The settings are: {}.",
+                    sheet.words().join(", ")
+                ))),
+            }
+            None
+        }
+        settings_view::Ask::Change(change) => match desk.keeper.ask(change).await {
+            Ok(Outcome::Pending(pending)) => {
+                print(settings_view::pending_lines(&pending));
+                println!(
+                    "\n  Type {} and press Enter to confirm. Anything else leaves it as it is.",
+                    pending.word
+                );
+                Some(pending)
+            }
+            Ok(outcome) => {
+                print(settings_view::outcome_lines(&outcome));
+                None
+            }
+            Err(_) => {
+                println!("(the settings did not answer)");
+                None
+            }
+        },
+        // The command never asks for these: they follow a pending change.
+        settings_view::Ask::Confirm(_) | settings_view::Ask::Withdraw(_) => None,
+    }
+}
+
+/// Carries out a change that waited for its word, when `typed` is that
+/// word, and drops it otherwise.
+async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) {
+    let lines = if typed == pending.word {
+        let ticket = pending.ticket.clone();
+        match desk.keeper.ask(Confirm { ticket }).await {
+            Ok(outcome) => settings_view::outcome_lines(&outcome),
+            Err(_) => settings_view::refused_lines("The settings did not answer."),
+        }
+    } else {
+        let ticket = pending.ticket.clone();
+        desk.keeper.send(Withdraw { ticket }).await;
+        settings_view::kept_lines(pending)
+    };
+    for line in lines {
+        println!("{}", line.text());
+    }
 }
 
 /// Where the loop goes after a turn.

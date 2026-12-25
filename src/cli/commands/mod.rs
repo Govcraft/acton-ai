@@ -7,10 +7,12 @@ pub mod eval;
 pub mod heartbeat;
 pub mod init;
 pub mod introspect;
+pub mod memory;
 pub mod run_job;
 pub mod sampling;
 pub mod serve;
 pub mod session;
+pub mod settings;
 
 /// Builds the user's message from its text and the files given with
 /// `--image`.

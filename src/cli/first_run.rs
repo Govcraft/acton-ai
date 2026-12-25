@@ -43,6 +43,13 @@ pub(crate) fn provider_from_environment(config: &mut ActonAIConfig) -> Result<()
     Ok(())
 }
 
+/// As [`provider_from_environment`], without saying anything: for a command
+/// that only reports what a run would use. Returns the variable that
+/// settled it, and leaves the config alone when nothing does.
+pub(crate) fn provider_a_run_would_use(config: &mut ActonAIConfig) -> Option<&'static str> {
+    choose(config, is_set).ok().map(|_| ANTHROPIC_KEY)
+}
+
 /// Whether a run with this config can settle on a provider, without
 /// choosing one or saying anything. For a caller that has something to do
 /// before the launch only when the launch can go ahead.

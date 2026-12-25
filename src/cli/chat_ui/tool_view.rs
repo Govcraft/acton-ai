@@ -206,6 +206,23 @@ fn of_fields(args: &Value, fields: &Fields) -> Option<View> {
     if let Some(answer) = text("formatted") {
         return Some(View::of_note(format!("= {answer}")));
     }
+    // Saved facts looked up: how many.
+    if let (Some(facts), Some(_)) = (list("facts"), number("found")) {
+        return Some(View::of_note(match facts.len() as u64 {
+            0 => "nothing found".to_string(),
+            n => plural(n, "fact"),
+        }));
+    }
+    // A fact saved, corrected or forgotten: which one, and what it says
+    // now, since that is what later chats will be told.
+    if let (Some(done), Some(id), Some(content)) = (text("result"), text("id"), text("content")) {
+        return Some(View {
+            note: format!("{done} [{id}]"),
+            body: one_row(content, Tone::Dim),
+            prose: true,
+            ..View::default()
+        });
+    }
     None
 }
 
@@ -452,6 +469,29 @@ mod tests {
         assert_eq!(note(part), "lines 100–180 of 4.2k");
         let one = json!({ "content": "x", "total_lines": 1, "start_line": 1, "end_line": 1 });
         assert_eq!(note(one), "1 line");
+    }
+
+    #[test]
+    fn a_fact_saved_or_looked_up_says_which_and_how_many() {
+        let (failed, note, body) = shown(
+            json!({ "content": "tests need  nextest" }),
+            json!({
+                "result": "saved", "id": "7z7s0y", "content": "Tests need nextest",
+                "saved": "2026-12-25 21:45:42", "saved_by": "model"
+            }),
+        );
+        assert!(!failed);
+        assert_eq!(note, "saved [7z7s0y]");
+        // The fact as it was stored, which is not always as it was sent.
+        assert_eq!(body, ["Tests need nextest"]);
+
+        let found = json!({
+            "facts": [{ "id": "7z7s0y", "content": "Tests need nextest" }],
+            "found": 1, "saved_in_project": 12
+        });
+        assert_eq!(self::note(found), "1 fact");
+        let none = json!({ "facts": [], "found": 0, "saved_in_project": 12 });
+        assert_eq!(self::note(none), "nothing found");
     }
 
     #[test]

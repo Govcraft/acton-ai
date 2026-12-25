@@ -7,6 +7,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `/settings` in a chat lists the settings it runs with and where each value
+  came from: a flag, the environment, the configuration file or the default.
+  An API key is never shown. A setting is changed from the list or in one
+  line, such as `/settings temperature 0.2`, and every value is checked
+  first. Approval, reasoning effort and temperature change in the running
+  chat; the rest are read when a chat starts and can be saved for the next
+  one with `--save`. Saving keeps the file's comments and layout. Turning
+  approval to `auto`, the sandbox off, or the spend cap up waits for a typed
+  word. `acton-ai settings` lists the same from the shell, and `settings set
+  NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
+- `Conversation::set_sampling` replaces a conversation's sampling settings
+  from its next turn.
+- The interactive chat keeps a record of every turn and shows what the turn
+  took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
+  $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
+  when every provider that answered has a price, and the end of the turn's
+  id, which names its record. Without a price the line shows the tokens and
+  no dollar figure. `/receipt` shows the last turn in full: the model and
+  provider that answered, each tool with who let it run or stopped it, the
+  tokens, the cost against the cap, and where the record is. The row at the
+  bottom shows what has been spent, against the cap when `[budget]` sets one,
+  and shortens its words in a narrow window before it drops a figure.
+  A record is the run record `run-job --record` writes, one file per turn
+  named by the turn's id, in a directory per conversation under `turns`
+  beside the session database, with provider keys replaced and readable by
+  its owner only. Turns that fail and turns you stop are recorded too.
+  `record_chat = false` under `[cli]` keeps none.
+- `Conversation::send_with` sends a message with a `TurnOptions`: where the
+  turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
+  takes. `send` and `send_streaming` are unchanged.
 - In the interactive chat, a line that starts with `!` runs a shell command
   as you: in your shell and the workspace, outside the sandbox and without
   the approval step, which are for the model's calls. Its output shows as it
@@ -285,6 +315,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working
   at its round limit.
+- Chats remember facts about a project. The model saves one sentence worth
+  knowing next time with the new `memory_save` tool, and every later chat in
+  that project is told the saved facts after the system prompt and the
+  `AGENTS.md` files, under a heading that says they are notes and not
+  instructions. `memory_search`, `memory_update` and `memory_forget` look
+  one up, correct it and remove it. The facts take at most a twentieth of
+  the context window, between 200 and 2,000 tokens, and when they don't all
+  fit the newest are kept. Facts live in the sessions database, belong to
+  one project, and each records the session and turn it came from. Saving,
+  correcting and forgetting wait for approval like `write_file`: an
+  interactive chat shows the fact and asks, and a one-shot chat refuses
+  unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
+  and `memory = false` under `[cli]` turn memory off. Memory adds about 500
+  tokens to every request of a chat before anything is saved, about 450 of
+  them the four tool definitions, so a chat whose model has a context
+  window under 8,000 tokens leaves memory out and says so. A fact is plain
+  text of at most 400 characters: one with a control character or a
+  text-direction mark is refused, and `acton-ai memory` replaces any such
+  character in what it prints.
+- `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
+  `forget`, `log` and `export`. `log` lists every save, change and forget
+  with its earlier wording, by the model or by you, so nothing the model
+  does to its memory is lost. `forget ID --erase` also removes a fact's text
+  from that history and overwrites the space it took in the database file.
+- `run-job --memory` and `eval --memory` tell a job the project's facts,
+  read-only. Without the flag a job is told none, so a run does not change
+  with what a chat saved. The run record names the facts it was given, and
+  a hash of their text, under `meta.settings.memory`.
+- Library: `memory::facts` holds the rules and database functions for
+  facts, `MemoryStore` answers `SaveFact`, `UpdateFact`, `ForgetFact`,
+  `EraseFactHistory`, `ListFacts`, `ListFactEvents` and `ListFactProjects`,
+  and `MemoryTools` adds the four tools to a `ConversationBuilder`. A new
+  `MemoryChangeId` (`memchg_`) names a row of the history.
+- The sessions database moves to schema version 7: seven more columns
+  on `memories` and a new `memory_changes` table. Earlier versions read an
+  upgraded database as before.
 
 ### Fixed
 

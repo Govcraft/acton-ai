@@ -140,7 +140,7 @@ function LoadingIcon(props: React.ComponentPropsWithoutRef<'svg'>) {
 function HighlightQuery({ text, query }: { text: string; query: string }) {
   return (
     <Highlighter
-      highlightClassName="group-aria-selected:underline bg-transparent text-purple-600 dark:text-purple-400"
+      highlightClassName="group-aria-selected:underline bg-transparent text-brand-600 dark:text-brand-300"
       searchWords={[query]}
       autoEscape={true}
       textToHighlight={text}
@@ -180,7 +180,7 @@ function SearchResult({
       <div
         id={`${id}-title`}
         aria-hidden="true"
-        className="text-sm text-slate-700 group-aria-selected:text-purple-600 dark:text-slate-300 dark:group-aria-selected:text-purple-400"
+        className="text-sm text-slate-700 group-aria-selected:text-brand-600 dark:text-slate-300 dark:group-aria-selected:text-brand-300"
       >
         <HighlightQuery text={result.title} query={query} />
       </div>

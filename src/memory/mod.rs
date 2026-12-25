@@ -55,6 +55,9 @@ pub mod compaction;
 mod context;
 mod embeddings;
 mod error;
+mod fact_store;
+mod fact_tools;
+pub mod facts;
 pub mod persistence;
 mod store;
 
@@ -106,6 +109,21 @@ pub use store::{
     ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions, LoadConversationHistory,
     OpenProjectSession, ProjectSessionOpened, ResolveSession, SaveSessionTurn, SessionCreated,
     SessionList, SessionResolved, SessionTurnSaved, TouchSession, UpdateSessionMetadata,
+};
+
+// Re-export project fact types and store messages
+pub use fact_store::{
+    EraseFactHistory, FactEventList, FactForgotten, FactHistoryErased, FactList, FactProjectList,
+    FactSaved, FactUpdated, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, SaveFact,
+    UpdateFact,
+};
+pub use fact_tools::{
+    MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL,
+    MEMORY_WRITE_TOOLS,
+};
+pub use facts::{
+    Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin, FactSource,
+    NewFact, PromptFacts, SavedFact,
 };
 
 // Re-export memory graph types
