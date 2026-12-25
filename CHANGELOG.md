@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- In the interactive chat, a line that starts with `!` runs a shell command
+  as you: in your shell and the workspace, outside the sandbox and without
+  the approval step, which are for the model's calls. Its output shows as it
+  arrives, in the command's own colours, and Esc or Ctrl+C stops it with
+  everything it started. The command and its output join the conversation as
+  a note the model reads with your next message, and are saved with the
+  session. No request is made for it. A command entered while the model
+  works runs when the turn ends. A program that takes over the screen, such
+  as `vim`, is stopped with a message. See
+  [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
+- `Conversation::note` adds a user message to the history without sending
+  it, for something the model should know and is not asked about. The model
+  reads it with the next message.
+- `RunningCommand::take_stdout` and `take_stderr` in `acton-sandbox` hand out
+  a command's output to be read while it runs.
 - Three `TurnLifecycle` events say what happens to a turn's history.
   `ContextMeasured` is published on each round of a turn whose provider has
   a context window: the history's size and the room it has, both without the
