@@ -413,24 +413,9 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     screen.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
         let now = actor.model.clock.now();
-        let screen = &mut actor.model.screen;
-        match ctx.message() {
-            TurnLifecycle::ContextCompacting { .. } => screen.summarizing(now),
-            TurnLifecycle::ContextCompacted {
-                tokens_before,
-                tokens_after,
-                messages_elided,
-                ..
-            } => screen.summarized(*messages_elided, *tokens_before, *tokens_after, now),
-            TurnLifecycle::ContextTrimmed { .. } => screen.trimmed(),
-            TurnLifecycle::ContextMeasured {
-                history_tokens,
-                history_room,
-                ..
-            } => screen.context(*history_tokens, *history_room),
-            _ => return,
+        if actor.model.screen.lifecycle(ctx.message(), now) {
+            actor.model.settle();
         }
-        actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let usage = &ctx.message().usage;
