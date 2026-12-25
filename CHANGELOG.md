@@ -334,6 +334,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   It only looked for `main`, so someone who had set `default_session` and
   removed it was told nothing. With several such sessions it names the
   latest and says how to list the rest.
+- The memory tools tell the model two things a live model got wrong. A
+  habit or preference the user states, such as "I always test with cargo
+  nextest here", is worth saving. A correction replaces the whole fact, so
+  it has to keep every part that still holds, and one fact holds one thing.
+  The cost of memory per request is unchanged.
 - The approval question for `memory_forget` and `memory_update` shows what
   the fact says now. It showed only the id the model gave, which does not
   tell a person what they are agreeing to remove or replace.
