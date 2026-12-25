@@ -2337,7 +2337,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tones, [Tone::Strong, Tone::Strong, Tone::Accent]);
+        assert_eq!(tones, [Tone::Title, Tone::Strong, Tone::Accent]);
     }
 
     #[test]

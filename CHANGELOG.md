@@ -448,7 +448,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A question about a file edit shows the lines that go and the lines that
     come, and one about a new file shows the lines it writes, instead of the
     raw arguments. Every other argument is still listed. An edit you
-    approved this way is not drawn a second time under its result.
+    approved this way is not drawn a second time under its result, unless
+    the question could only show part of it. A line longer than 400
+    characters is cut in the middle and says how much is left out.
+  - A shell command's output is shown in the colours the command printed.
+    Only its colours and text styles are carried over, written by the chat
+    itself. Everything else a command can send a terminal (cursor moves,
+    clearing the screen, the window title, links, clipboard writes) is left
+    out whole, where it used to show as stray characters. The question
+    before a command still shows the command's text exactly.
+  - Code blocks are coloured by language as they arrive, when the fence
+    names one: Rust, Python, JavaScript and TypeScript, Go, C and C++, the
+    Java family, Ruby, SQL, shell, JSON, YAML, TOML and diffs. Headings of
+    the first two levels, list marks and table headers take the accent
+    colour. Every colour is one of the terminal's own sixteen, so the theme
+    decides how they look on a light or a dark background, and `NO_COLOR`
+    turns them all off.
+  - The model is told, in an interactive chat on this screen only, that its
+    answers are formatted and that command output keeps its colours. The
+    note is added on each run and is not stored with the session, and a
+    piped or `--json` run is sent the prompt unchanged.
   - The chat says so, once a turn, when the model's context is full and
     older parts of the conversation are left out of what it is sent. It says
     when older messages were replaced by a summary, and the status row reads

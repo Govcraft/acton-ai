@@ -187,6 +187,19 @@ pub async fn execute<'a>(
         "system prompt",
     );
 
+    // Determine message source
+    let message = resolve_message(args)?;
+
+    // A chat on the pinned screen tells the model how its answers are
+    // shown. Like the instruction files, this is said on every run and
+    // never stored with the session: a session resumed in a pipe, or with
+    // colours off, is not told it.
+    let system = if message.is_none() && crate::cli::chat_ui::formats_answers() {
+        with_screen_note(&system)
+    } else {
+        system
+    };
+
     // Build the Conversation. The exit tool is always enabled for the CLI
     // because the interactive REPL below depends on the model being able to
     // terminate the session via the `exit_conversation` tool.
@@ -201,9 +214,6 @@ pub async fn execute<'a>(
         .with_exit_tool()
         .build()
         .await;
-
-    // Determine message source
-    let message = resolve_message(args)?;
 
     match message {
         Some(msg) => {
@@ -377,6 +387,16 @@ fn preview(s: &str, max: usize) -> String {
     }
 }
 
+/// A system prompt followed by what the model should know about the screen.
+fn with_screen_note(system: &str) -> String {
+    let note = crate::cli::chat_ui::SCREEN_NOTE;
+    if system.trim().is_empty() {
+        note.to_string()
+    } else {
+        format!("{system}\n\n{note}")
+    }
+}
+
 /// Resolve the user's message from --message flag or stdin.
 ///
 /// Returns:
@@ -401,4 +421,19 @@ fn resolve_message(args: &ChatArgs) -> Result<Option<String>, CliError> {
 
     // stdin is a TTY and no --message → interactive mode
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_screen_note_follows_the_prompt_the_operator_wrote() {
+        let told = with_screen_note("Be brief.");
+        assert!(told.starts_with("Be brief.\n\nDISPLAY: "), "{told}");
+        assert!(told.contains("formats Markdown"));
+        assert_eq!(with_screen_note("  "), crate::cli::chat_ui::SCREEN_NOTE);
+        // Small windows are tight: the note stays a couple of lines.
+        assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 300);
+    }
 }
