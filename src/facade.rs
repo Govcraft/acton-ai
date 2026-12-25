@@ -216,6 +216,11 @@ pub(crate) struct ActonAIInner {
     /// [`ActonAI::usage`] reports as a configuration error rather than as an
     /// empty snapshot — zeros would read as "spent nothing".
     pub(crate) accountant: Option<ActorHandle>,
+    /// The actor that writes the budget's ledger file, when there is one.
+    ///
+    /// Kept so that shutdown can stop it after the accountant, whose last
+    /// writes it has to take.
+    pub(crate) spend_journal: Option<ActorHandle>,
     /// What each provider's tokens cost, as configured.
     ///
     /// The accountant holds its own copy for the running totals; this one
@@ -1674,6 +1679,18 @@ impl ActonAI {
         // Get the runtime clone for shutdown. The Arc may still be shared,
         // so we clone the ActorRuntime (which is itself cheap to clone).
         let mut runtime = self.inner.runtime.clone();
+
+        // The books close before everything else stops, and in order: the
+        // accountant, then the journal that writes for it. Stopped side by
+        // side with the rest, the journal could be gone before the
+        // accountant had sent it the last request's cost, and the next
+        // process would start with a budget that had forgotten it.
+        if let (Some(accountant), Some(journal)) = (
+            self.inner.accountant.as_ref(),
+            self.inner.spend_journal.as_ref(),
+        ) {
+            crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
+        }
         let stopped = runtime
             .shutdown_all()
             .await
@@ -3787,6 +3804,7 @@ impl ActonAIBuilder {
         // nothing for supervision to repair — and a restart would zero the
         // very totals it exists to keep.
         let pricing = self.pricing.clone();
+        let mut spend_journal = None;
         let accountant = if self.usage_tracking.unwrap_or(true) {
             // A budget that keeps a ledger file reads it back here, before
             // the accountant exists, so the first budget check already
@@ -3798,6 +3816,7 @@ impl ActonAIBuilder {
                     let records = std::mem::take(&mut journal.records);
                     let writer =
                         crate::accounting::SpendJournal::spawn(&mut runtime, journal).await;
+                    spend_journal = Some(writer.clone());
                     let ledger = crate::accounting::DurableLedger::rebuild(
                         &records,
                         &self.pricing,
@@ -3965,6 +3984,7 @@ impl ActonAIBuilder {
                 context_window,
                 compaction,
                 accountant,
+                spend_journal,
                 pricing,
                 budget,
                 mcp,
