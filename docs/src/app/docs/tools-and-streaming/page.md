@@ -147,6 +147,40 @@ let response = runtime
 
 The callback receives `Result<&serde_json::Value, &str>` -- either the successful JSON result or the error message.
 
+## Returning images from a tool
+
+A tool returns JSON, and the model reads it as text. A tool that takes a screenshot, renders a chart or reads a scanned page can return images as well. Build the result with `ToolOutput`:
+
+```rust
+use acton_ai::prelude::*;
+use acton_ai::tools::ToolOutput;
+
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .ollama("llava")
+    .with_tool(screenshot_definition(), |_args| async move {
+        let png: Vec<u8> = take_screenshot().await?;
+        Ok(ToolOutput::text("The page after login:")
+            .image(Image::from_bytes("image/png", &png))
+            .into())
+    })
+    .launch()
+    .await?;
+```
+
+The model sees the text and the image. With Anthropic the image is part of the tool result. The OpenAI format has no place for an image in a tool result, so the tool message carries the text and the image follows in a user message.
+
+MCP tools need no changes. A server that returns an image in its content already uses this shape, and the image now reaches the model as an image. It was previously sent as base64 text.
+
+A few rules apply:
+
+- Inline images must be JPEG, PNG, GIF or WebP. An image of another type is left out and the model is told so in a line of text. The rest of the result is delivered.
+- `response.tool_calls`, tool callbacks, checkpoints, the run record and the audit trail hold the result as the JSON the tool returned, with image data as base64.
+- Each image counts as a flat 1,600 tokens toward the context window, like an image in a prompt. See [Images and limits](/docs/providers-and-configuration#images-and-limits).
+- The model has to accept images. A text-only model answers with the provider's error.
+
+`ToolOutput` produces a JSON array of blocks: `{"type":"text","text":"..."}` and `{"type":"image","data":"<base64>","mimeType":"image/png"}`. A tool that builds this array itself gets the same treatment. A result is read this way only when it is an array whose every element has a `type` and at least one is an image block. Any other result is sent as text, as before.
+
 ## Tool execution rounds and `max_tool_rounds()`
 
 By default, the tool execution loop runs for up to **10 rounds**. Each round is one LLM call that may request tool executions. If the LLM keeps requesting tools beyond this limit, `collect()` returns an error.

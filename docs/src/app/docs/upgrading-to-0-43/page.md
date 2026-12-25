@@ -117,6 +117,10 @@ Three more changes come with it:
 
 To use your client as a provider, see [Custom Model Clients](/docs/custom-model-clients).
 
+## Images in tool results
+
+A tool result that is a list of content blocks with an image in it is now shown to the model as text and images. This is the shape MCP servers return, so a model that was sent a screenshot as base64 text now sees the screenshot. Nothing changes for results that are not in this shape. To return an image from your own tool, see [Returning images from a tool](/docs/tools-and-streaming#returning-images-from-a-tool).
+
 ## Smaller changes
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.

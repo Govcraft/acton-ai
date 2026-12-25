@@ -29,6 +29,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answer and fails that answer. The default is 120.
 - The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
   instruction to the run as a file, so an instruction of any length works.
+- A tool can return images to the model. Build the result with
+  `tools::ToolOutput`. Images in an MCP tool's result reach the model as
+  images; they were sent as base64 text. Both built-in clients and custom
+  clients receive them.
+- `LLMErrorKind::ClientPanicked` and `LLMError::client_panicked` for a model
+  client that panics mid-request. A budget counts the cost of such a request
+  as unknown. It was reported as a 500 API error and counted as free.
 - [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
   model. A local server answers with the rounds you script, including tool
   calls, token usage, rate limits and broken streams, and records every

@@ -561,3 +561,63 @@ async fn a_tool_macro_value_registered_on_the_builder_runs() {
 
     ai.shutdown().await.expect("clean shutdown");
 }
+
+// =============================================================================
+// A tool that returns an image
+// =============================================================================
+
+#[tokio::test]
+async fn an_image_a_tool_returns_is_sent_to_an_openai_compatible_model() {
+    use acton_ai::tools::ToolOutput;
+
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "echo", json!({ "value": "shot" })),
+        Round::text("a login page"),
+    ])
+    .await;
+    let png = Image::from_bytes(
+        "image/png",
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    );
+    let returned = png.clone();
+
+    let ai = ActonAI::builder()
+        .app_name("custom-tool-image")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .with_tool(tool_definition("echo"), move |_args| {
+            let image = returned.clone();
+            async move { Ok(ToolOutput::text("the page").image(image).into()) }
+        })
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+
+    let response = ai
+        .prompt("what is on screen?")
+        .collect()
+        .await
+        .expect("the turn must complete");
+    assert_eq!(response.text, "a login page");
+
+    // The OpenAI format has no place for an image in a tool message, so the
+    // tool message keeps the text and the image follows in a user message.
+    let second = &server.requests()[1];
+    let messages = second["messages"].as_array().expect("messages");
+    let tool = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("the tool result is sent");
+    assert_eq!(messages[tool]["content"], "the page");
+    assert!(tool_named(second, "echo").is_some());
+    let follow_up = &messages[tool + 1];
+    assert_eq!(follow_up["role"], "user");
+    let parts = follow_up["content"].as_array().expect("parts");
+    let image = parts
+        .iter()
+        .find(|part| part["type"] == "image_url")
+        .expect("the image follows the tool result");
+    assert_eq!(image["image_url"]["url"], png.to_url().as_ref());
+}
