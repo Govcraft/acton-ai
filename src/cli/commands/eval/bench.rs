@@ -88,7 +88,7 @@ pub(super) async fn run(
     }
     scores
         .map(|Scores(scores)| scores)
-        .map_err(|error| CliError::configuration(format!("the evaluation did not finish: {error}")))
+        .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))
 }
 
 /// Run these trials and answer with their scores.

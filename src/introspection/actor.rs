@@ -467,6 +467,8 @@ async fn usage_summary(sources: &StatusSources) -> Option<UsageSummary> {
 
     Some(UsageSummary {
         input_tokens: snapshot.totals.input_tokens,
+        cache_read_tokens: snapshot.totals.cache_read_tokens,
+        cache_creation_tokens: snapshot.totals.cache_creation_tokens,
         output_tokens: snapshot.totals.output_tokens,
         requests: snapshot.requests,
         total_cost_usd: snapshot.total_usd(),

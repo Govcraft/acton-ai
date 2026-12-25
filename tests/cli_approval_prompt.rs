@@ -115,11 +115,21 @@ fn person_at_the_pinned_box(terminal: &OwnedFd) -> Vec<u8> {
     let mut drawn = Vec::new();
     let mut chunk = [0_u8; 4096];
     let (mut sent, mut answered, mut left) = (false, false, false);
+    let mut told = 0;
     while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
         if read == 0 {
             break;
         }
         drawn.extend_from_slice(&chunk[..read]);
+        // The chat asks where the cursor is when it starts, to put its box
+        // at the bottom of the window. A terminal answers; this one says
+        // the row under the lines printed so far.
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
         if !sent && contains(&drawn, b"Message the model") {
             let mut typed = b"go\r".to_vec();
             typed.extend(std::iter::repeat_n(b'a', PASTED));

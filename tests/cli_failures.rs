@@ -342,3 +342,216 @@ async fn a_model_that_answers_once_asked_is_a_run_that_worked() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "All done.");
 }
+
+/// A server that refuses every request the way api.openai.com refuses a
+/// wrong key: HTTP 401, a body whose `type` says "invalid request", and the
+/// real cause only in `code`. Answers with how many requests it was sent.
+async fn server_refusing_the_key() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const BODY: &str = r#"{"error":{"message":"Incorrect API key provided: sk-wrong. You can find your API key at https://platform.openai.com/account/api-keys.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#;
+
+    let completions = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&completions);
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { (StatusCode::UNAUTHORIZED, BODY) }
+            }),
+        )
+        .fallback(|| async { (StatusCode::UNAUTHORIZED, BODY) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let address = listener.local_addr().expect("the port that was bound");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1"), completions)
+}
+
+#[tokio::test]
+async fn a_wrong_api_key_is_reported_as_a_credentials_problem() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, completions) = server_refusing_the_key().await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"
+        [providers.hosted]
+        type = "openai-compatible"
+        model = "gpt-test"
+        base_url = "{base_url}"
+        api_key = "sk-wrong"
+        context_window_tokens = 32000
+
+        [jobs.answer]
+        system_prompt = "Answer."
+        message_template = "Go."
+        "#
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+
+    let output = acton(dir.path(), &["--json", "run-job", "answer"]).await;
+
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "provider");
+    assert_eq!(
+        error["message"],
+        "LLM provider error: provider 'hosted': the API key was refused; check the key this \
+         provider is configured with"
+    );
+    // The log line beside it calls the failure what it is, and neither says
+    // "invalid request", which is how the server's own body labels it.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("authentication failed"), "{stderr}");
+    assert!(!stderr.contains("invalid request"), "{stderr}");
+    // The key that was sent is never printed, though the server quotes it.
+    assert!(!stderr.contains("sk-wrong"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("sk-wrong"));
+    // A key the server refused is refused again: asking once is enough.
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+}
+
+/// The lines a failed command wrote for a person, without colour.
+fn stderr_lines(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn deleting_a_session_without_force_says_so_once_and_names_no_config_file() {
+    let server = MockServer::start(vec![Round::text("Kept.")]).await;
+    let dir = project(&server);
+    let made = acton(
+        dir.path(),
+        &[
+            "chat",
+            "--session",
+            "work",
+            "--create",
+            "-m",
+            "Remember this.",
+        ],
+    )
+    .await;
+    assert!(made.status.success(), "{made:?}");
+
+    let output = acton(dir.path(), &["--json", "session", "delete", "work"]).await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "configuration");
+    assert_eq!(
+        error["message"],
+        "refusing to delete session 'work' without --force; pass --force to delete it"
+    );
+    assert_eq!(error.get("hint"), None, "{error}");
+    let stderr = stderr_lines(&output);
+    assert_eq!(
+        stderr,
+        ["error: refusing to delete session 'work' without --force; pass --force to delete it"],
+    );
+
+    // The session is still there, and --force is what removes it.
+    let forced = acton(dir.path(), &["session", "delete", "work", "--force"]).await;
+    assert!(forced.status.success(), "{forced:?}");
+}
+
+#[tokio::test]
+async fn a_request_that_is_wrong_is_not_blamed_on_the_config_file() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+    let cases: [&[&str]; 4] = [
+        &["case", "missing.json", "--expect", r#"{"contains":"x"}"#],
+        &["case", "missing.json"],
+        &["eval", "answer", "--dataset", "missing.jsonl"],
+        &["init", "--provider", "ollama"],
+    ];
+
+    for args in cases {
+        let output = acton(dir.path(), args).await;
+
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error:"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("hint:"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("search paths"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("configuration error"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn a_config_file_that_is_wrong_still_says_where_config_files_are_read_from() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+    std::fs::write(dir.path().join("acton-ai.toml"), "[providers.local\n").expect("written");
+
+    let output = acton(dir.path(), &["run-job", "answer"]).await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("configuration error"), "{stderr}");
+    assert!(
+        stderr.contains("hint: see acton-ai.toml search paths"),
+        "{stderr}"
+    );
+}
+
+/// The binary under another name, as someone who installed a second copy
+/// beside the released one has it.
+fn installed_as(dir: &Path, name: &str) -> std::path::PathBuf {
+    let built = Path::new(env!("CARGO_BIN_EXE_acton-ai"));
+    let installed = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(built, &installed).is_err() {
+        std::fs::copy(built, &installed).expect("the binary is copied");
+    }
+    installed
+}
+
+#[tokio::test]
+async fn a_command_to_run_next_names_the_binary_as_it_was_started() {
+    let bin = tempfile::tempdir().expect("a temp dir");
+    let program = installed_as(bin.path(), "acton-ai-dev");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let run = |args: &'static [&'static str]| {
+        tokio::process::Command::new(&program)
+            .current_dir(dir.path())
+            .args(args)
+            .env_remove("ACTON_SESSION")
+            .env_remove("ACTON_PROVIDER")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".data"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+    };
+
+    // No config and no key: the next step is `init`, in this binary.
+    let lost = run(&["chat", "-m", "hi"]).await.expect("the binary runs");
+    assert_eq!(lost.status.code(), Some(4), "{lost:?}");
+    let stderr = String::from_utf8_lossy(&lost.stderr);
+    assert!(stderr.contains("run `acton-ai-dev init`"), "{stderr}");
+
+    let made = run(&["init", "--provider", "ollama", "--model", "m"])
+        .await
+        .expect("the binary runs");
+    assert!(made.status.success(), "{made:?}");
+    let stdout = String::from_utf8_lossy(&made.stdout);
+    assert!(stdout.contains("Next: acton-ai-dev chat"), "{stdout}");
+    assert!(!stdout.contains("acton-ai chat"), "{stdout}");
+}

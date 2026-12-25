@@ -111,6 +111,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 usage: end.usage,
                 model: end.model.clone(),
                 transient_error: end.transient_error.clone(),
+                failure_reason: end.failure_reason.clone(),
             }));
         }
     });
@@ -288,6 +289,7 @@ mod tests {
                 usage: Usage::default(),
                 model: "degraded".to_owned(),
                 transient_error: None,
+                failure_reason: None,
             })
             .await;
         let Some(RoundEvent::End(result)) = events.recv().await else {

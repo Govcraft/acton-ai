@@ -10,6 +10,7 @@ pub mod banner;
 mod composer;
 mod editor;
 mod live;
+mod markdown;
 mod painter;
 mod question;
 pub mod render;
@@ -19,6 +20,7 @@ pub mod spinner;
 pub mod style;
 mod text;
 pub mod tool_render;
+mod tool_view;
 
 use std::io::Write;
 use std::path::PathBuf;

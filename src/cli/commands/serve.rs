@@ -126,8 +126,9 @@ pub async fn execute<'a>(
         )))
         .await;
     let _ = output.status(&format!(
-        "serve: waiting for ticks on {} (send one with `acton-ai tick`)",
-        socket.display()
+        "serve: waiting for ticks on {} (send one with `{} tick`)",
+        socket.display(),
+        crate::cli::program_name()
     ));
 
     // Resolves when the actor has drained, or when it stopped without saying

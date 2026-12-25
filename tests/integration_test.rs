@@ -259,6 +259,7 @@ fn test_streaming_messages() {
         stop_reason: StopReason::EndTurn,
         model: "mock-model".to_string(),
         transient_error: None,
+        failure_reason: None,
     };
     assert_eq!(end.stop_reason, StopReason::EndTurn);
     assert_eq!(

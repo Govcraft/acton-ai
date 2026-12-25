@@ -14,13 +14,15 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::approval::Answer;
-use crate::messages::ToolCall;
+use crate::conversation::EXIT_CONVERSATION_TOOL;
+use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
 use crate::tools::plan::{Plan, PlanStepStatus};
 
 use super::composer::Composer;
+use super::markdown::{Markdown, Piece};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
-use super::{question, slash, tool_render};
+use super::{question, slash, tool_render, tool_view};
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -54,6 +56,9 @@ const TYPING: Duration = Duration::from_secs(2);
 /// How long the model may send nothing, while it is writing, before the
 /// status row says so.
 const QUIET_MODEL: Duration = Duration::from_secs(10);
+/// The column where the note on a finished tool call ends, on a terminal at
+/// least that wide.
+const NOTE_COLUMN: usize = 96;
 
 /// How long a request may go unanswered before the status row adds that
 /// nothing has arrived yet.
@@ -77,6 +82,9 @@ pub struct Facts {
     pub safety: String,
     /// How many tokens the model can be sent, when that is known.
     pub context_window: Option<u64>,
+    /// The directory the tools work in. A path under it is shown without
+    /// it, as the person would type it.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 /// Something for the actor to do after a change.
@@ -85,8 +93,6 @@ pub(crate) enum Effect {
     /// A finished line for the scrollback. Rows after the first are
     /// indented by `hang` columns.
     Print { line: Line, hang: usize },
-    /// Text that carries its own styling, written as it is.
-    PrintRaw(String),
     /// A message for the model, or a command.
     Submit(String),
     /// A message to add to the history file.
@@ -161,12 +167,17 @@ struct Running {
     id: String,
     name: String,
     detail: String,
+    args: serde_json::Value,
     began: Instant,
+    /// Whether the call is still waiting for the person's OK.
+    waiting: bool,
 }
 
 #[derive(Debug)]
 struct Asking {
     ticket: u64,
+    /// The call the question is about.
+    call: String,
     tool: String,
     asked: Instant,
     /// Whether the person was typing when the question appeared.
@@ -214,9 +225,20 @@ pub(crate) struct Screen {
     /// until the next turn begins.
     muted: bool,
     running: Vec<Running>,
+    /// The plan last shown.
+    plan: Option<Plan>,
+    /// What the model said as it asked to end the conversation, until it
+    /// says something itself.
+    farewell: Option<String>,
     asking: VecDeque<Asking>,
-    /// The last line of the answer, not finished yet.
+    /// The line of the answer that is still arriving, as the model wrote
+    /// it.
     partial: String,
+    /// How many rows of that line are in the scrollback already: a
+    /// paragraph is one long line, and its rows go up as they fill.
+    partial_rows: usize,
+    /// Where the answer's markdown has left off.
+    markdown: Markdown,
     /// How many rows of the current answer are in the scrollback. The first
     /// row carries the bullet.
     answer_rows: usize,
@@ -226,9 +248,6 @@ pub(crate) struct Screen {
     last_block: Option<Block>,
     notice: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
-    /// Whether the answer is shown only once it is complete, so that
-    /// hearing nothing while the model works is what to expect.
-    whole_answers: bool,
     last_key: Option<Instant>,
     /// Whether the keys being handled arrived together, as a paste on a
     /// terminal that does not mark pastes does. Nobody answers a question
@@ -254,14 +273,17 @@ impl Screen {
             turn: None,
             muted: false,
             running: Vec::new(),
+            plan: None,
+            farewell: None,
             asking: VecDeque::new(),
             partial: String::new(),
+            partial_rows: 0,
+            markdown: Markdown::new(true),
             answer_rows: 0,
             blanks: 0,
             last_block: None,
             notice: None,
             quit_armed: None,
-            whole_answers: false,
             last_key: None,
             burst: false,
             spin: 0,
@@ -278,10 +300,11 @@ impl Screen {
         self
     }
 
-    /// For a chat that shows each answer once it is complete.
+    /// For a terminal without colours: the answer's markdown is left as
+    /// written, since its marks are then all that says what was meant.
     #[must_use]
-    pub(crate) fn with_whole_answers(mut self, whole: bool) -> Self {
-        self.whole_answers = whole;
+    pub(crate) fn with_plain_answers(mut self, plain: bool) -> Self {
+        self.markdown = Markdown::new(!plain);
         self
     }
 
@@ -292,6 +315,10 @@ impl Screen {
 
     pub(crate) fn width(&self) -> usize {
         self.width
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        self.height
     }
 
     pub(crate) fn resized(&mut self, width: usize, height: usize) {
@@ -324,13 +351,6 @@ impl Screen {
         }
     }
 
-    /// As [`say`](Self::say), for text that carries its own styling.
-    pub(crate) fn say_raw(&mut self, text: String) {
-        self.flush_partial();
-        self.gap_before(Block::Answer);
-        self.effects.push(Effect::PrintRaw(text));
-    }
-
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
         self.answer_rows = 0;
@@ -349,13 +369,24 @@ impl Screen {
 
     /// The turn is over.
     pub(crate) fn turn_over(&mut self, ended: Ended, now: Instant) {
+        // The model asked to end the conversation and then said nothing
+        // more: its goodbye is its answer.
+        if let Some(farewell) = self.farewell.take() {
+            self.token(&format!("{farewell}\n"), now);
+        }
         self.flush_partial();
+        // Calls start in the order they were made, each once the one
+        // before it is past its question. So the first call still waiting
+        // for an answer never ran, and neither did any after it; the ones
+        // before it had started and were cut short.
+        let mut started = true;
         for tool in std::mem::take(&mut self.running) {
+            started &= !tool.waiting;
             let line = Line::of(Tone::Dim, "  – ")
                 .with(Tone::Dim, tool.name)
                 .with(Tone::Dim, "  ")
                 .with(Tone::Dim, tool.detail)
-                .with(Tone::Dim, "  not run");
+                .with(Tone::Dim, if started { "  stopped" } else { "  not run" });
             self.print(Block::Tool, line, 6);
         }
         if ended == Ended::Stopped {
@@ -413,22 +444,32 @@ impl Screen {
             turn.heard = now;
         }
         self.step(Step::Writing, now);
+        if !text.trim().is_empty() {
+            self.farewell = None;
+        }
         self.partial.push_str(text);
         while let Some(end) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=end).collect();
             self.answer_line(line.trim_end_matches(['\n', '\r']));
         }
+        // A table ends where a line begins that is not one of its rows. It
+        // is laid out now, not when that line is finished.
+        let begun = self.partial.trim_start();
+        if self.markdown.in_table() && !begun.is_empty() && !begun.starts_with('|') {
+            for piece in self.markdown.end_table(self.answer_room()) {
+                self.answer_piece(&piece, 0);
+            }
+        }
         // A paragraph is one long line. Its full rows go to the scrollback
         // as they fill, and only the row being written stays down here.
-        // The painter keeps the last column free and the lead takes two.
-        let room = self.width.saturating_sub(3).max(1);
-        if width(&self.partial) > room {
-            let mut rows = Line::plain(self.partial.as_str()).wrap(room);
-            let last = rows.pop().map(|row| row.text()).unwrap_or_default();
-            for row in rows {
-                self.answer_line(&row.text());
+        if let Some(piece) = self.markdown.preview(&self.partial) {
+            let rows = self.answer_rows_of(&piece);
+            let full = rows.len().saturating_sub(1);
+            if full > self.partial_rows {
+                let first = self.partial_rows;
+                self.partial_rows = full;
+                self.answer_print(&rows[first..full]);
             }
-            self.partial = last;
         }
     }
 
@@ -438,6 +479,19 @@ impl Screen {
             return;
         }
         self.flush_partial();
+        // Leaving is the person's choice, so the model's request to end
+        // the conversation is not shown as work: only its goodbye is kept,
+        // in case the model says nothing after it.
+        if call.name == EXIT_CONVERSATION_TOOL {
+            self.farewell = call
+                .arguments
+                .get("farewell")
+                .and_then(|farewell| farewell.as_str())
+                .map(str::trim)
+                .filter(|farewell| !farewell.is_empty())
+                .map(str::to_string);
+            return;
+        }
         if let Some(turn) = self.turn.as_mut() {
             turn.tools += 1;
             turn.heard = now;
@@ -445,51 +499,90 @@ impl Screen {
         self.running.push(Running {
             id: call.id.clone(),
             name: call.name.clone(),
-            detail: tool_render::args_preview(&call.arguments),
+            detail: self.detail_of(&call.arguments),
+            args: call.arguments.clone(),
             began: now,
+            waiting: false,
         });
         self.step(Step::Tool, now);
     }
 
+    /// The few words that say what a call is about. A path inside the
+    /// workspace loses the workspace, so it reads as the person would type
+    /// it.
+    fn detail_of(&self, arguments: &serde_json::Value) -> String {
+        let detail = tool_render::args_preview(arguments);
+        let is_path = arguments.get("path").and_then(|path| path.as_str()) == Some(&detail);
+        let inside = self
+            .facts
+            .workspace
+            .as_deref()
+            .filter(|_| is_path)
+            .and_then(|workspace| std::path::Path::new(&detail).strip_prefix(workspace).ok())
+            .map(|rest| rest.display().to_string())
+            .filter(|rest| !rest.is_empty());
+        inside.unwrap_or(detail)
+    }
+
     /// A tool finished, or was refused.
-    pub(crate) fn tool_finished(
-        &mut self,
-        id: &str,
-        name: &str,
-        success: bool,
-        summary: &str,
-        now: Instant,
-    ) {
-        if self.muted {
+    ///
+    /// The call gets one line: what ran, and a few words on how it went.
+    /// Under it goes only what is worth reading, such as the diff of an
+    /// edit or the end of a command's output.
+    pub(crate) fn tool_finished(&mut self, result: &LLMStreamToolResult, now: Instant) {
+        if self.muted || result.tool_name == EXIT_CONVERSATION_TOOL {
             return;
         }
         let ran = self
             .running
             .iter()
-            .position(|tool| tool.id == id)
+            .position(|tool| tool.id == result.tool_call_id)
             .map(|at| self.running.remove(at));
-        let (mark, tone) = if success {
-            ("✓", Tone::Good)
-        } else {
+        let args = ran
+            .as_ref()
+            .map_or(&serde_json::Value::Null, |ran| &ran.args);
+        let view = tool_view::view(
+            args,
+            result.success,
+            &result.summary,
+            result.output.as_ref(),
+        );
+        let (mark, tone) = if view.failed {
             ("✗", Tone::Bad)
+        } else {
+            ("✓", Tone::Good)
         };
-        let mut line = Line::plain("  ").with(tone, mark).with(Tone::Plain, " ");
-        line.push(Tone::Strong, name);
+        let mut head = Line::plain("  ").with(tone, mark).with(Tone::Plain, " ");
+        head.push(Tone::Strong, result.tool_name.as_str());
+        let mut note = view.note;
         if let Some(ran) = &ran {
-            line.push(Tone::Plain, format!("  {}", ran.detail));
+            head.push(Tone::Plain, format!("  {}", ran.detail));
             let took = now.saturating_duration_since(ran.began);
             if took >= Duration::from_secs(1) {
-                line.push(Tone::Dim, format!("  {}", elapsed(took.as_secs())));
+                if !note.is_empty() {
+                    note.push_str(" · ");
+                }
+                note.push_str(&elapsed(took.as_secs()));
             }
         }
-        self.print(Block::Tool, line, 6);
-        // One row of it: runs of spaces in a flattened file or table would
-        // push what matters off the end.
-        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !summary.is_empty() {
-            let tone = if success { Tone::Dim } else { Tone::Bad };
-            let room = self.width.saturating_sub(7).max(1);
-            let line = Line::plain("      ").with(tone, truncate(&summary, room));
+        let note = Line::of(if view.failed { Tone::Bad } else { Tone::Dim }, note);
+        let mut body = view.body;
+        // The note ends the call's line, in a column that a wide terminal
+        // does not move out of sight of the name.
+        let room = self.width.saturating_sub(1).min(NOTE_COLUMN);
+        if head.width() + 2 + note.width() <= room {
+            self.print(Block::Tool, spread(head, note, room), 6);
+        } else {
+            self.print(Block::Tool, head, 6);
+            body.insert(0, note);
+        }
+        // Each row under it is cut to the width: a diff or a command's
+        // output that wraps is harder to read than one that is cut.
+        let row_room = self.width.saturating_sub(1).max(8);
+        for row in body {
+            let mut line = Line::plain("      ");
+            line.0.extend(row.0);
+            let line = if view.prose { line } else { line.fit(row_room) };
             self.print(Block::Tool, line, 6);
         }
         if self.running.is_empty() {
@@ -499,9 +592,11 @@ impl Screen {
 
     /// The model published its plan.
     pub(crate) fn plan_updated(&mut self, plan: &Plan) {
-        if self.muted {
+        // A plan sent again as it was is already on the screen.
+        if self.muted || self.plan.as_ref() == Some(plan) {
             return;
         }
+        self.plan = Some(plan.clone());
         self.flush_partial();
         let mut head = Line::plain("  ").with(
             Tone::Strong,
@@ -541,8 +636,16 @@ impl Screen {
         for row in question::describe(invocation).lines() {
             self.print(Block::Tool, Line::plain("      ").with(Tone::Plain, row), 6);
         }
+        if let Some(tool) = self
+            .running
+            .iter_mut()
+            .find(|tool| tool.id == invocation.tool_call_id)
+        {
+            tool.waiting = true;
+        }
         self.asking.push_back(Asking {
             ticket,
+            call: invocation.tool_call_id.clone(),
             tool: invocation.tool_name.replace('\n', " "),
             asked: now,
             typing,
@@ -601,13 +704,17 @@ impl Screen {
             ticket: asking.ticket,
             answer,
         });
-        // The call's own time starts now, not when it began to wait.
-        for tool in self
-            .running
-            .iter_mut()
-            .filter(|tool| tool.name == asking.tool)
-        {
-            tool.began = now;
+        // The call's own time starts now, not when it began to wait. One
+        // that was refused stays as it is until its result says so.
+        if answer != Answer::No {
+            for tool in self
+                .running
+                .iter_mut()
+                .filter(|tool| tool.id == asking.call)
+            {
+                tool.began = now;
+                tool.waiting = false;
+            }
         }
         self.next_question(now, false);
     }
@@ -900,30 +1007,71 @@ impl Screen {
             let partial = std::mem::take(&mut self.partial);
             self.answer_line(&partial);
         }
+        for piece in self.markdown.finish(self.answer_room()) {
+            self.answer_piece(&piece, 0);
+        }
+        self.partial_rows = 0;
         self.blanks = 0;
     }
 
-    fn answer_line(&mut self, text: &str) {
-        if text.trim().is_empty() {
+    /// How wide the answer's text may be: the painter keeps the last column
+    /// free and the answer's lead takes two.
+    fn answer_room(&self) -> usize {
+        self.width.saturating_sub(3).max(1)
+    }
+
+    /// A finished line of the answer.
+    fn answer_line(&mut self, raw: &str) {
+        // Rows of it that went up while it was arriving are not shown twice.
+        let shown = std::mem::take(&mut self.partial_rows);
+        let pieces = self.markdown.line(raw, self.answer_room());
+        let last = pieces.len().saturating_sub(1);
+        for (index, piece) in pieces.iter().enumerate() {
+            self.answer_piece(piece, if index == last { shown } else { 0 });
+        }
+    }
+
+    /// Shows one piece of the answer, leaving out its first `shown` rows.
+    fn answer_piece(&mut self, piece: &Piece, shown: usize) {
+        if *piece == Piece::Blank {
             if self.answer_rows > 0 {
                 self.blanks += 1;
             }
             return;
         }
-        for _ in 0..self.blanks.min(1) {
-            self.effects.push(Effect::Print {
-                line: Line::new(),
-                hang: 0,
-            });
-        }
-        self.blanks = 0;
-        let line = if self.answer_rows == 0 {
-            Line::of(Tone::Accent, "● ").with(Tone::Plain, text)
-        } else {
-            Line::plain("  ").with(Tone::Plain, text)
+        let rows = self.answer_rows_of(piece);
+        self.answer_print(rows.get(shown..).unwrap_or_default());
+    }
+
+    /// A piece of the answer as rows of the screen's width. The first row
+    /// of an answer carries its bullet.
+    fn answer_rows_of(&self, piece: &Piece) -> Vec<Line> {
+        let Piece::Text { line, hang, fitted } = piece else {
+            return Vec::new();
         };
-        self.answer_rows += 1;
-        self.print(Block::Answer, line, 2);
+        let mut row = if self.answer_rows == 0 && self.partial_rows == 0 {
+            Line::of(Tone::Accent, "● ")
+        } else {
+            Line::plain("  ")
+        };
+        row.0.extend(line.0.iter().cloned());
+        if *fitted {
+            return vec![row];
+        }
+        row.wrap_with_indent(self.answer_room() + 2, hang + 2)
+    }
+
+    fn answer_print(&mut self, rows: &[Line]) {
+        for row in rows {
+            if std::mem::take(&mut self.blanks) > 0 {
+                self.effects.push(Effect::Print {
+                    line: Line::new(),
+                    hang: 0,
+                });
+            }
+            self.answer_rows += 1;
+            self.print(Block::Answer, row.clone(), 0);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -937,17 +1085,33 @@ impl Screen {
         let room = self.width.saturating_sub(1).max(10);
         let mut rows: Vec<Line> = Vec::new();
 
-        if !self.partial.trim().is_empty() {
-            let lead = if self.answer_rows == 0 {
-                // The answer's first row is set apart from what is above
-                // it, as it will be once it is in the scrollback.
-                rows.push(Line::new());
-                Line::of(Tone::Accent, "● ")
-            } else {
-                Line::plain("  ")
-            };
-            rows.push(lead.with(Tone::Plain, truncate(&self.partial, room - 2)));
+        // The part of the answer that is not in the scrollback yet: a
+        // table still arriving, and the row being written.
+        let mut arriving: Vec<Line> = self
+            .markdown
+            .open_table(self.answer_room())
+            .into_iter()
+            .map(|row| {
+                let mut line = Line::plain("  ");
+                line.0.extend(row.0);
+                line
+            })
+            .collect();
+        // A long table must not push the box off the screen.
+        let most = self.height.saturating_sub(10).max(3);
+        if arriving.len() > most {
+            arriving.drain(..arriving.len() - most);
         }
+        if let Some(piece) = self.markdown.preview(&self.partial) {
+            arriving.extend(self.answer_rows_of(&piece).pop());
+        }
+        arriving.retain(|row| !row.text().trim().is_empty());
+        if !arriving.is_empty() && (self.answer_rows == 0 || self.blanks > 0) {
+            // Set apart from what is above it, as it will be once it is in
+            // the scrollback.
+            rows.push(Line::new());
+        }
+        rows.extend(arriving.into_iter().map(|row| row.fit(room)));
         let spin = SPINNER[self.spin % SPINNER.len()];
         // A call waiting for a yes is shown by its question, not here.
         let running: Vec<&Running> = self
@@ -1193,7 +1357,7 @@ impl Screen {
             row.push(Tone::Dim, format!(" {step_took}"));
         } else {
             match turn.step {
-                Step::Waiting if step_for >= SLOW_START && !self.whole_answers => {
+                Step::Waiting if step_for >= SLOW_START => {
                     row.push(Tone::Busy, format!("{spin} Waiting for the model"));
                     row.push(Tone::Dim, format!(" {step_took}"));
                     row.push(Tone::Busy, " · nothing received yet");
@@ -1279,6 +1443,7 @@ fn summarize(turn: &Turn, took: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
 
     fn screen() -> Screen {
@@ -1289,6 +1454,7 @@ mod tests {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
                 context_window: Some(10_000),
+                workspace: Some("/work/app".into()),
             },
             Vec::new(),
         )
@@ -1345,12 +1511,147 @@ mod tests {
         }
     }
 
+    fn finished(id: &str, name: &str, output: Option<serde_json::Value>) -> LLMStreamToolResult {
+        LLMStreamToolResult {
+            correlation_id: CorrelationId::new(),
+            turn_id: TurnId::new(),
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            success: true,
+            summary: "2 passed".to_string(),
+            output,
+        }
+    }
+
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
             id: id.to_string(),
             name: name.to_string(),
             arguments: serde_json::json!({ "command": "cargo test" }),
         }
+    }
+
+    #[test]
+    fn a_stopped_turn_tells_a_call_that_ran_from_one_that_never_did() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        for id in ["c1", "call_1", "c3"] {
+            screen.tool_called(&call(id, "bash"), now);
+        }
+        // The second call waits for the person; the third is behind it.
+        screen.asked(7, &invocation("bash"), now);
+        screen.take_effects();
+        screen.turn_over(Ended::Stopped, now + Duration::from_secs(1));
+        let lines = printed(&screen.take_effects());
+        let said: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("  – bash"))
+            .map(|line| line.rsplit("  ").next().unwrap_or_default())
+            .collect();
+        assert_eq!(said, ["stopped", "not run", "not run"]);
+    }
+
+    #[test]
+    fn a_call_the_person_allowed_was_running_when_the_turn_stopped() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.tool_called(&call("call_1", "bash"), start);
+        screen.asked(7, &invocation("bash"), start);
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('y')), pressed);
+        settle(&mut screen, pressed + Duration::from_secs(3));
+        screen.take_effects();
+        screen.turn_over(Ended::Stopped, pressed + Duration::from_secs(4));
+        let lines = printed(&screen.take_effects());
+        assert!(
+            lines.iter().any(|line| line.ends_with("  stopped")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_to_end_the_conversation_is_not_shown_as_a_tool() {
+        let now = Instant::now();
+        let exit = ToolCall {
+            id: "bye".to_string(),
+            name: EXIT_CONVERSATION_TOOL.to_string(),
+            arguments: serde_json::json!({ "farewell": "Goodbye!" }),
+        };
+        // The model says something after the call: that is the answer.
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&exit, now);
+        screen.tool_finished(&finished("bye", EXIT_CONVERSATION_TOOL, None), now);
+        assert!(printed(&screen.take_effects()).is_empty());
+        screen.token("See you soon.\n", now);
+        screen.turn_over(Ended::Completed, now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines.contains(&"● See you soon.".to_string()), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("Goodbye")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("tool call")),
+            "{lines:?}"
+        );
+
+        // It says nothing more: the goodbye it sent with the call is shown.
+        let mut screen = self::screen();
+        screen.turn_began(now);
+        screen.tool_called(&exit, now);
+        screen.turn_over(Ended::Completed, now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines.contains(&"● Goodbye!".to_string()), "{lines:?}");
+    }
+
+    #[test]
+    fn a_plan_sent_again_unchanged_is_not_printed_again() {
+        let plan = |status| {
+            Plan::new(
+                vec![
+                    PlanStep::parse("write the test", status).expect("a step"),
+                    PlanStep::parse("run it", PlanStepStatus::Pending).expect("a step"),
+                ],
+                None,
+            )
+            .expect("a plan")
+        };
+        let mut screen = screen();
+        screen.plan_updated(&plan(PlanStepStatus::InProgress));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  plan 0/2", "    ▸ write the test", "    ○ run it"]
+        );
+        screen.plan_updated(&plan(PlanStepStatus::InProgress));
+        assert!(screen.take_effects().is_empty());
+        screen.plan_updated(&plan(PlanStepStatus::Completed));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  plan 1/2", "    ✓ write the test", "    ○ run it"]
+        );
+    }
+
+    #[test]
+    fn a_path_in_the_workspace_is_shown_as_the_person_would_type_it() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        for (id, path) in [("c1", "/work/app/src/main.rs"), ("c2", "/etc/hosts")] {
+            screen.tool_called(
+                &ToolCall {
+                    id: id.to_string(),
+                    name: "read_file".to_string(),
+                    arguments: serde_json::json!({ "path": path }),
+                },
+                now,
+            );
+        }
+        let rows = shown(&screen, now).join("\n");
+        assert!(rows.contains("read_file  src/main.rs"), "{rows}");
+        assert!(rows.contains("read_file  /etc/hosts"), "{rows}");
     }
 
     #[test]
@@ -1559,18 +1860,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_that_shows_whole_answers_does_not_call_the_wait_silence() {
-        let start = Instant::now();
-        let mut screen = screen().with_whole_answers(true);
-        screen.turn_began(start);
-        let row = status(&screen, start + Duration::from_secs(200));
-        assert!(
-            row.contains("Waiting for the model 3m20s · esc to stop"),
-            "{row}"
-        );
-    }
-
-    #[test]
     fn finished_lines_of_the_answer_go_up_and_the_rest_stays_below() {
         let now = Instant::now();
         let mut screen = screen();
@@ -1622,11 +1911,14 @@ mod tests {
         screen.tool_called(&call("c1", "bash"), now);
         screen.take_effects();
 
-        screen.tool_finished("c1", "bash", true, "2 passed", now + Duration::from_secs(3));
-        assert_eq!(
-            printed(&screen.take_effects()),
-            ["", "  ✓ bash  cargo test  3s", "      2 passed"]
-        );
+        screen.tool_finished(&finished("c1", "bash", None), now + Duration::from_secs(3));
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // The note ends the line, one column short of the terminal's edge.
+        assert!(lines[1].starts_with("  ✓ bash  cargo test "), "{lines:?}");
+        assert!(lines[1].ends_with("  3s"), "{lines:?}");
+        assert_eq!(width(&lines[1]), 59);
+        assert_eq!(lines[2], "      2 passed");
         assert!(!shown(&screen, now)
             .iter()
             .any(|row| row.contains("running")));
@@ -1638,6 +1930,207 @@ mod tests {
             ["", "  1 tool call · 12s · 2.1k tokens in, 310 out"]
         );
         assert!(status(&screen, now).ends_with("24% context · /help"));
+    }
+
+    #[test]
+    fn an_edit_is_one_line_with_its_diff_under_it() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        let edit = ToolCall {
+            id: "c1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: serde_json::json!({ "path": "calc.py", "old_string": "a", "new_string": "b" }),
+        };
+        screen.tool_called(&edit, now);
+        screen.take_effects();
+
+        let diff =
+            "--- calc.py\n+++ calc.py\n@@ -7,2 +7,2 @@\n n = len(xs)\n-return a\n+return b\n";
+        let output = serde_json::json!({ "success": true, "diff": diff, "replacements": 1 });
+        screen.tool_finished(&finished("c1", "edit_file", Some(output)), now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines[0].starts_with("  ✓ edit_file  calc.py "), "{lines:?}");
+        assert!(lines[0].ends_with("  +1 −1"), "{lines:?}");
+        assert_eq!(
+            lines[1..],
+            [
+                "      7   n = len(xs)",
+                "      8 - return a",
+                "      8 + return b"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_that_exits_with_an_error_is_marked_as_failed() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&call("c1", "bash"), now);
+        screen.take_effects();
+        let output = serde_json::json!({ "exit_code": 101, "stdout": "", "stderr": "error: no such file\n" });
+        screen.tool_finished(&finished("c1", "bash", Some(output)), now);
+        let lines = printed(&screen.take_effects());
+        assert!(lines[0].starts_with("  ✗ bash  cargo test "), "{lines:?}");
+        assert!(lines[0].ends_with("  exit 101"), "{lines:?}");
+        assert_eq!(lines[1], "      error: no such file");
+    }
+
+    #[test]
+    fn a_note_with_no_room_on_the_line_goes_under_it() {
+        let now = Instant::now();
+        let mut screen = Screen::new(30, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        let read = ToolCall {
+            id: "c1".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({ "path": "src/cli/chat_ui/screen.rs" }),
+        };
+        screen.tool_called(&read, now);
+        screen.take_effects();
+        let output = serde_json::json!({ "content": "…", "total_lines": 2000, "start_line": 1, "end_line": 2000 });
+        screen.tool_finished(&finished("c1", "read_file", Some(output)), now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  ✓ read_file  src/cli/chat_ui/screen.rs",
+                "      2.0k lines"
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_under_a_tool_line_are_cut_to_the_width_not_wrapped() {
+        let now = Instant::now();
+        let mut screen = Screen::new(30, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        screen.tool_called(&call("c1", "bash"), now);
+        screen.take_effects();
+        let long = "x".repeat(80);
+        let output = serde_json::json!({ "exit_code": 0, "stdout": long });
+        screen.tool_finished(&finished("c1", "bash", Some(output)), now);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(width(&lines[1]), 29);
+        assert!(lines[1].ends_with('…'));
+    }
+
+    #[test]
+    fn the_answer_is_styled_as_it_arrives() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token("## Plan\n\n- fix the **median**\n- run `pytest`\n", now);
+        let effects = screen.take_effects();
+        assert_eq!(
+            printed(&effects),
+            ["● Plan", "", "  • fix the median", "  • run pytest"]
+        );
+        let tones: Vec<Tone> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Print { line, .. } => line.0.last().map(|span| span.tone),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tones, [Tone::Strong, Tone::Strong, Tone::Accent]);
+    }
+
+    #[test]
+    fn bold_text_that_runs_over_a_row_is_bold_on_both_rows() {
+        let now = Instant::now();
+        let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        // The first row goes up before the closing mark has arrived.
+        for part in ["It is **very ", "important to ", "check", "** first.\n"] {
+            screen.token(part, now);
+        }
+        let effects = screen.take_effects();
+        assert_eq!(
+            printed(&effects),
+            ["● It is very important", "  to check first."]
+        );
+        let Effect::Print { line, .. } = &effects[0] else {
+            panic!("a printed row");
+        };
+        let bold: String = line
+            .0
+            .iter()
+            .filter(|span| span.tone == Tone::Strong)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(bold, "very important");
+    }
+
+    #[test]
+    fn a_wrapped_list_item_stays_under_its_own_text() {
+        let now = Instant::now();
+        let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
+        screen.turn_began(now);
+        screen.token("- one two three four five six\n", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["● • one two three four", "    five six"]
+        );
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_lines_and_loses_its_fences() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token("Run:\n```sh\ncargo test\n\ncargo fmt\n```\nDone.\n", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "● Run:",
+                "    sh",
+                "    cargo test",
+                "    ",
+                "    cargo fmt",
+                "  Done."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_seen_while_it_arrives_and_printed_when_it_ends() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.token(
+            "Results:\n| task | runs |\n|---|--:|\n| fix-git | 3 |\n| co",
+            now,
+        );
+        assert_eq!(printed(&screen.take_effects()), ["● Results:"]);
+        let rows = shown(&screen, now);
+        assert_eq!(
+            rows[..3],
+            ["  task    │ runs", "  ────────┼─────", "  fix-git │    3"]
+        );
+
+        // The line after the table ends it, before that line is finished.
+        screen.token("bol | 12 |\nThat", now);
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  task    │ runs",
+                "  ────────┼─────",
+                "  fix-git │    3",
+                "  cobol   │   12",
+            ]
+        );
+        assert_eq!(shown(&screen, now)[0], "  That");
+    }
+
+    #[test]
+    fn without_colours_the_answer_keeps_its_marks() {
+        let now = Instant::now();
+        let mut screen = screen().with_plain_answers(true);
+        screen.turn_began(now);
+        screen.token("**bold** and `code`\n", now);
+        assert_eq!(printed(&screen.take_effects()), ["● **bold** and `code`"]);
     }
 
     #[test]
@@ -1976,6 +2469,7 @@ mod tests {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
                 context_window: None,
+                workspace: None,
             },
             Vec::new(),
         );

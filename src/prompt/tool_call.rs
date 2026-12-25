@@ -1006,7 +1006,7 @@ impl ToolStep {
     /// watching only one of them reaches the same conclusion. Callers settle
     /// `success` and `summary` before calling this, which is what makes that
     /// possible.
-    async fn finish_tool(&self, success: bool, summary: String) {
+    async fn finish_tool(&self, success: bool, summary: String, output: Option<serde_json::Value>) {
         self.broadcaster
             .broadcast(TurnLifecycle::ToolFinished {
                 turn_id: self.turn_id.clone(),
@@ -1024,6 +1024,7 @@ impl ToolStep {
                 tool_name: self.call.name.clone(),
                 success,
                 summary,
+                output,
             })
             .await;
     }
@@ -1104,7 +1105,7 @@ impl ToolStep {
         // see, and `success: false` is exactly what the REPL already renders
         // as a failed call.
         let summary = summarize_error(&reason.to_string(), SUMMARY_LIMIT);
-        self.finish_tool(false, summary).await;
+        self.finish_tool(false, summary, None).await;
 
         self.record(
             &self.call.arguments,
@@ -1185,7 +1186,14 @@ impl ToolStep {
             Ok(value) => (true, summarize_tool_value(value, SUMMARY_LIMIT)),
             Err(e) => (false, summarize_error(&e.to_string(), SUMMARY_LIMIT)),
         };
-        self.finish_tool(success, summary.clone()).await;
+        // The whole result for a screen that shows more than the summary:
+        // what the tool returned, or why it failed.
+        let output = match &result {
+            Ok(value) => value.clone(),
+            Err(e) => serde_json::Value::String(e.to_string()),
+        };
+        self.finish_tool(success, summary.clone(), Some(output))
+            .await;
 
         let tool_outcome = if result.is_ok() {
             metrics::OUTCOME_OK

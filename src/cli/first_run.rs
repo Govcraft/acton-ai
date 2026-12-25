@@ -32,7 +32,8 @@ pub(crate) fn provider_from_environment(config: &mut ActonAIConfig) -> Result<()
     // `--quiet` by way of the log filter.
     if tracing::enabled!(tracing::Level::WARN) {
         eprintln!(
-            "note: no provider configured; using {chosen}. Run `acton-ai init` to choose another."
+            "note: no provider configured; using {chosen}. Run `{} init` to choose another.",
+            crate::cli::program_name()
         );
     }
     Ok(())
@@ -78,7 +79,7 @@ mod tests {
         let error = choose(&mut ActonAIConfig::default(), |_| false).expect_err("no provider");
 
         assert!(error.to_string().contains("no model provider"), "{error}");
-        let hint = error.hint().expect("a next step");
+        let hint = error.hint_for("acton-ai").expect("a next step");
         assert!(hint.contains("acton-ai init"), "{hint}");
         assert!(
             !hint.contains("ollama()"),

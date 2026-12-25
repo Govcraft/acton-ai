@@ -82,8 +82,8 @@ async fn job_uses_the_final_stop_reason_and_sums_usage_across_tool_rounds() {
         actual,
         json!({
             "schemaVersion": 2, "job": "write", "text": "42", "token_count": 1,
-            "stop_reason": "end_turn", "input_tokens": 30, "output_tokens": 10,
-            "reasoning_tokens": 3
+            "stop_reason": "end_turn", "input_tokens": 30, "cache_read_tokens": 5,
+            "cache_creation_tokens": 0, "output_tokens": 10, "reasoning_tokens": 3
         })
     );
 }
@@ -96,7 +96,8 @@ async fn chat_preserves_stream_count_when_the_provider_reports_no_usage() {
         json!({
             "schemaVersion": 2, "session": "main", "role": "assistant",
             "text": "Complete.", "tokenCount": 1, "stop_reason": "end_turn",
-            "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0
+            "input_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+            "output_tokens": 0, "reasoning_tokens": 0
         })
     );
 }

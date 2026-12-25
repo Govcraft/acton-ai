@@ -50,7 +50,7 @@ fn attached(
             } else {
                 format!("cannot read '{}': {error}", path.display())
             };
-            crate::cli::error::CliError::configuration(format!("--image: {reason}"))
+            crate::cli::error::CliError::request(format!("--image: {reason}"))
         })?;
         content.push_image(image);
     }

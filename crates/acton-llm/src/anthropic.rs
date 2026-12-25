@@ -293,6 +293,38 @@ struct ApiErrorDetail {
     message: String,
 }
 
+/// Turns a failed response's status and body into the error to report.
+///
+/// HTTP 401 is a credentials problem whatever the body says, so a gateway
+/// in front of the API that refuses the key in its own words is reported
+/// the same way as Anthropic's `authentication_error`.
+fn classify_error(status: reqwest::StatusCode, body: &str, model: &str) -> LLMError {
+    let status_code = status.as_u16();
+    let unauthorized = status == reqwest::StatusCode::UNAUTHORIZED;
+
+    let Ok(api_error) = serde_json::from_str::<ApiErrorResponse>(body) else {
+        let message = if body.trim().is_empty() {
+            status.canonical_reason().unwrap_or("Unknown error")
+        } else {
+            body
+        };
+        return if unauthorized {
+            LLMError::authentication_failed(message)
+        } else {
+            LLMError::api_error(status_code, message, None)
+        };
+    };
+
+    let detail = api_error.error;
+    match detail.error_type.as_str() {
+        "authentication_error" => LLMError::authentication_failed(&detail.message),
+        _ if unauthorized => LLMError::authentication_failed(&detail.message),
+        "invalid_request_error" => LLMError::invalid_request(&detail.message),
+        "overloaded_error" => LLMError::model_overloaded(model),
+        _ => LLMError::api_error(status_code, detail.message, Some(detail.error_type)),
+    }
+}
+
 /// SSE event types from the streaming API.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -649,31 +681,10 @@ impl AnthropicClient {
             return LLMError::rate_limited(Duration::from_secs(retry_after));
         }
 
-        // Try to parse error body
         let error_body = response.text().await.unwrap_or_default();
-
-        if let Ok(api_error) = serde_json::from_str::<ApiErrorResponse>(&error_body) {
-            match api_error.error.error_type.as_str() {
-                "authentication_error" => LLMError::authentication_failed(&api_error.error.message),
-                "invalid_request_error" => LLMError::invalid_request(&api_error.error.message),
-                "overloaded_error" => LLMError::model_overloaded(&self.config.model),
-                _ => LLMError::api_error(
-                    status_code,
-                    api_error.error.message,
-                    Some(api_error.error.error_type),
-                ),
-            }
-        } else {
-            LLMError::api_error(
-                status_code,
-                if error_body.is_empty() {
-                    status.canonical_reason().unwrap_or("Unknown error")
-                } else {
-                    &error_body
-                },
-                None,
-            )
-        }
+        let error_body =
+            crate::openai::without_key(&error_body, Some(self.config.api_key.as_str()));
+        classify_error(status, &error_body, &self.config.model)
     }
 
     /// Maps a reqwest error to an LLMError.
@@ -1109,6 +1120,7 @@ pub fn extract_tool_calls(response: &MessagesResponse) -> Vec<ToolCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::LLMErrorKind;
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
         let request = MessagesRequest {
@@ -1126,6 +1138,73 @@ mod tests {
             extra_body: ExtraBody::default(),
         };
         serde_json::to_value(&request).unwrap()
+    }
+
+    #[test]
+    fn a_refused_key_is_a_credentials_problem_whatever_the_body_says() {
+        use reqwest::StatusCode;
+        let cases = [
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            ),
+            // A gateway in front of the API, answering in its own words.
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"key not recognised"}}"#,
+            ),
+            (StatusCode::UNAUTHORIZED, "Unauthorized"),
+            (StatusCode::UNAUTHORIZED, ""),
+        ];
+
+        for (status, body) in cases {
+            let error = classify_error(status, body, "claude-test");
+            assert!(
+                matches!(error.kind, LLMErrorKind::AuthenticationFailed { .. }),
+                "{status} {body}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_anthropic_failures_keep_their_own_kind() {
+        use reqwest::StatusCode;
+
+        let invalid = classify_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}"#,
+            "claude-test",
+        );
+        assert!(
+            matches!(invalid.kind, LLMErrorKind::InvalidRequest { .. }),
+            "{invalid}"
+        );
+
+        let overloaded = classify_error(
+            StatusCode::from_u16(529).expect("a valid status"),
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            "claude-test",
+        );
+        assert!(
+            matches!(overloaded.kind, LLMErrorKind::ModelOverloaded { ref model } if model == "claude-test"),
+            "{overloaded}"
+        );
+
+        let forbidden = classify_error(
+            StatusCode::FORBIDDEN,
+            r#"{"type":"error","error":{"type":"permission_error","message":"no access"}}"#,
+            "claude-test",
+        );
+        assert!(
+            matches!(
+                forbidden.kind,
+                LLMErrorKind::ApiError {
+                    status_code: 403,
+                    ..
+                }
+            ),
+            "{forbidden}"
+        );
     }
 
     #[test]

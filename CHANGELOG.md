@@ -239,6 +239,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that is running.
 - `bash` without the sandbox no longer hangs until its time limit when a
   command fills its error output before it closes its standard output.
+- A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
+  401 and an error whose type is `invalid_request_error`, so it was logged
+  as "invalid request ... check request parameters", and the run failed with
+  "the request failed; see provider logs for details". Both built-in clients
+  now treat HTTP 401 as `LLMErrorKind::AuthenticationFailed` whatever the
+  body says, and the run fails with the provider named: `provider 'openai':
+  the API key was refused; check the key this provider is configured with`.
+  The key that was sent is taken out of the server's message before it is
+  logged.
+- `--json` output from `chat` and `run-job`, and `status`, count cached input.
+  They reported only `input_tokens`, which leaves out what the provider's
+  prompt cache served, so a turn that reused a long prompt looked as if it
+  had sent a fraction of it. `cache_read_tokens` and `cache_creation_tokens`
+  are now beside it, and the plain `status` line names them when they are
+  not zero.
+- An error about a flag or a file named on the command line no longer points
+  at the config file. `session delete` without `--force`, `case`, `eval` with
+  a dataset it cannot read, `init`, `audit` and others were reported as
+  `configuration error: ...` with a hint listing where `acton-ai.toml` is
+  looked for. They now say only what is wrong. The exit code, 4, and the
+  `configuration` kind in `--json` are unchanged. `session delete` without
+  `--force` prints one error, not two.
+- In `chat`, the line for a `grep` or `glob` call shows the pattern and then
+  the path. It showed only the path when one was given.
+- A command the CLI tells you to run next names the binary as it was
+  started. A copy installed as `acton-ai-dev` said `Resume with: acton-ai
+  chat --session ...` on leaving a chat, which is a different install with
+  its own sessions. The same goes for `Next:` after `init`, `Run it with:`
+  after `case`, and the hints on errors.
 - A file search no longer holds up a run for minutes. `glob` and `grep` walked
   everything under their directory on one thread with no time limit, so one
   search started in a home directory took over four minutes. Both now walk
@@ -367,17 +396,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `LLMStreamEnd` has a new field, `failure_reason`: what the caller of a turn
+  may be told about a failed round, in the runtime's own words. It is set for
+  a refused API key and `None` otherwise. Code that builds an `LLMStreamEnd`
+  with a struct literal has to add it.
 - The interactive chat keeps its input box at the bottom of the terminal, with
   a status row under it. Output stays ordinary terminal scrollback.
+  - The box is on the last rows of the window from the first moment and
+    stays there, with the conversation ending right above it. What was on
+    the terminal when the chat started is kept: it moves down to meet the
+    box, or up into the scrollback when the window is full. Leaving the
+    chat puts the shell's prompt right under the conversation.
+  - Answers are shown formatted as they stream, without their markdown
+    marks: headings, bold, italics, inline code, links with their address,
+    lists, task boxes, quotes, code blocks and tables. A table is laid out
+    in columns when it ends, or one row at a time when the window is too
+    narrow for it. Text is styled as it arrives and nothing already shown
+    is redrawn. `--render` is no longer needed for this; it only matters at
+    the line prompt. With colours off (`NO_COLOR`, or output that is not a
+    terminal) the answer is shown as the model wrote it.
   - The box takes keys while the model works. Enter during a turn queues the
     message for when the turn ends, and Up takes the last queued one back.
   - The status row says what the turn is doing now (waiting for the model,
     writing, running a named tool, waiting for your answer), for how long,
     and when nothing has arrived from the model for a while. Esc or Ctrl+C
     stops the turn. Ctrl+C on an empty box, twice, leaves.
-  - Each tool call is one line, shown while it runs and printed with its
-    outcome when it ends. A finished turn ends with its tool calls, time and
-    tokens.
+  - Each tool call is one line, shown while it runs and printed when it
+    ends with a few words on how it went: the lines read, the files or
+    matches found, the bytes written, the lines added and removed. An edit
+    shows its diff under the line, with line numbers. A shell command shows
+    the start and the end of its output. A path inside the workspace is
+    shown without the workspace. A finished turn ends with its tool calls,
+    time and tokens.
+  - When a turn is stopped, a tool that had started says `stopped` and one
+    that was still waiting for an answer says `not run`.
+  - A plan the model sends again without changes is not printed again.
+  - The model no longer ends the chat. When it calls `exit_conversation`
+    its goodbye is shown and the chat stays open; Ctrl+D, `/exit` or Ctrl+C
+    twice leaves. A single message (`-m` or piped) is unchanged.
   - An approval question is answered with one key from the same screen. The
     key counts only when the keyboard was quiet before it and stays quiet
     after it, so a message being typed as the question appears does not
@@ -392,6 +448,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A terminal that cannot move its cursor (`TERM=dumb`), and
     `ACTON_AI_CHAT_UI=classic`, keep the line prompt. Piped input, `-m` and
     `--json` are unchanged.
+- **Breaking:** `LLMStreamToolResult` has a new public field, `output`: what
+  the tool returned, as the model receives it, or `None` when the call failed
+  or never ran. Code that builds the struct by naming its fields has to add
+  it. It is not redacted, so it is for the person's own screen and not for a
+  log.
+- `edit_file` returns a unified diff in `diff`: only the lines that changed,
+  three lines around each place, and `@@` headers that say where. It used to
+  compare the files line by line, so one added line marked every line after
+  it as changed.
 - **Breaking:** An empty final answer no longer counts as a finished turn.
   When the model ends its turn with no text and no tool call, it is asked to
   answer, up to twice. If it still says nothing, the turn fails with the new
@@ -400,6 +465,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that records a structured answer is not affected.
 - `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
   exhaustive Rust literals of it.
+- Auto-compaction is on by default for each provider whose context window
+  size is known and is at least 32,000 tokens
+  (`memory::AUTO_COMPACT_MIN_WINDOW`). A history that reaches 80% of the
+  budget has its older part summarized by one extra request to the same
+  provider, which is billed and counts against a budget. It stays off for a
+  smaller window and for a model left on the 8192-token fallback, where it
+  would run every few rounds. `auto_compact = false` under `[context]` or
+  `ActonAIBuilder::without_compaction()` refuses it, and `auto_compact = true`
+  asks for it everywhere. `compact_threshold` and `keep_recent_turns` now
+  apply without `auto_compact`. `ActonAI::compaction_for` reports the policy
+  for a provider.
+- A compaction no longer leaves the user's request to the summary. The
+  request a turn is working on is carried word for word in the summary
+  message, under `memory::KEPT_REQUESTS_NOTICE`, through every later summary,
+  and the user's earlier messages are carried in up to a quarter of the
+  budget. `CompactionRecord.summary` holds that whole text, so a stored
+  session keeps the same words; `CompactionPlan::kept_requests` and
+  `CompactionPlan::briefing` expose the parts.
+- A compaction pass is skipped when it could fold less than a quarter of the
+  budget, and the history is trimmed instead. This stops a summary from being
+  paid for on every round when a long request and the kept exchanges fill
+  most of the window.
 - **Breaking:** The functions in `memory` that take a `libsql::Connection` or
   `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
   dependency to 0.10 with this release.

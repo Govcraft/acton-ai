@@ -28,6 +28,7 @@
 //! let fitted = window.fit_messages(&messages);
 //! ```
 
+use crate::memory::compaction::COMPACTION_NOTICE;
 use crate::memory::Memory;
 use crate::messages::{Image, Message, MessageRole};
 pub use acton_llm::DEFAULT_IMAGE_TOKENS;
@@ -365,7 +366,7 @@ pub const EARLIER_REQUESTS_NOTICE: &str =
 /// A person's messages are short next to tool output, so a quarter holds a
 /// long session's worth of them, and three quarters stay with the work in
 /// progress.
-const EARLIER_REQUESTS_SHARE: usize = 4;
+pub(crate) const EARLIER_REQUESTS_SHARE: usize = 4;
 
 /// The part of the budget a turn left by an earlier trim may hold: one in
 /// this many. See [`ContextWindow::earlier_requests`].
@@ -381,7 +382,7 @@ struct EarlierRequests {
 
 /// The position among `runs` of the message that must be kept: `request` when
 /// it is there, and the newest user message otherwise.
-fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Option<usize> {
+pub(crate) fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Option<usize> {
     request
         .and_then(|request| {
             runs.iter()
@@ -393,12 +394,13 @@ fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Option<usize> 
         })
 }
 
-/// Whether `message` is `request`, as asked or as an earlier trim left it.
+/// Whether `message` is `request`, as asked or as an earlier pass left it.
 ///
 /// A trim that keeps nothing between the user's earlier messages and the
 /// request sends them as one user turn: the notice, those messages, then the
-/// request, and after it any note the loop wrote next. That turn is the
-/// request from then on.
+/// request, and after it any note the loop wrote next. A compaction that
+/// folds the request away carries it word for word in its summary message.
+/// Either turn is the request from then on.
 fn is_request(message: &Message, request: &Message) -> bool {
     if message == request {
         return true;
@@ -406,7 +408,7 @@ fn is_request(message: &Message, request: &Message) -> bool {
     let (text, asked) = (message.text(), request.text());
     message.role == MessageRole::User
         && !asked.is_empty()
-        && text.starts_with(EARLIER_REQUESTS_NOTICE)
+        && (text.starts_with(EARLIER_REQUESTS_NOTICE) || text.contains(COMPACTION_NOTICE))
         && text.contains(asked.as_ref())
 }
 

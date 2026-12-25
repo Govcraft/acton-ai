@@ -65,10 +65,12 @@ pub struct ChatArgs {
     #[arg(long = "skill-dir", short = 's', value_name = "PATH")]
     pub skill_dirs: Vec<PathBuf>,
 
-    /// Render assistant responses as formatted markdown (bold, code blocks,
-    /// lists, headings). Disables token streaming — the full response is
-    /// buffered, then rendered at once. Falls back to plain text when stdout
-    /// is piped or NO_COLOR is set.
+    /// Render assistant responses as formatted markdown at the line prompt
+    /// (`TERM=dumb` or `ACTON_AI_CHAT_UI=classic`). Disables token streaming
+    /// there: the full response is buffered, then rendered at once. Falls
+    /// back to plain text when stdout is piped or NO_COLOR is set. The
+    /// interactive chat with the input box formats answers as they stream
+    /// and does not need this flag.
     #[arg(long)]
     pub render: bool,
 }
@@ -97,7 +99,7 @@ pub async fn execute<'a>(
     // instead of the framework's generic Configuration error at launch.
     for path in &args.skill_dirs {
         if !path.exists() {
-            return Err(CliError::configuration(format!(
+            return Err(CliError::request(format!(
                 "--skill-dir path not found: {}",
                 path.display()
             )));
@@ -253,7 +255,7 @@ pub async fn execute<'a>(
             // there is not one yet. Refusing is better than attaching it to
             // whatever happens to be typed first.
             if !args.images.is_empty() {
-                return Err(CliError::configuration(
+                return Err(CliError::request(
                     "--image needs a message to go with: add --message \"...\" or pipe the \
                      message on stdin",
                 ));
@@ -306,6 +308,7 @@ pub async fn execute<'a>(
                         .ai
                         .context_window()
                         .and_then(|window| u64::try_from(window.config().max_tokens).ok()),
+                    workspace: Some(trust.workspace.clone()),
                 },
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
