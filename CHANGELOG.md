@@ -342,6 +342,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The interactive chat keeps its input box at the bottom of the terminal, with
   a status row under it. Output stays ordinary terminal scrollback.
+  - The box is on the last rows of the window from the first moment and
+    stays there, with the conversation ending right above it. What was on
+    the terminal when the chat started is kept: it moves down to meet the
+    box, or up into the scrollback when the window is full. Leaving the
+    chat puts the shell's prompt right under the conversation.
   - The box takes keys while the model works. Enter during a turn queues the
     message for when the turn ends, and Up takes the last queued one back.
   - The status row says what the turn is doing now (waiting for the model,

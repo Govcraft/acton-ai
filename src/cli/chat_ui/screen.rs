@@ -294,6 +294,10 @@ impl Screen {
         self.width
     }
 
+    pub(crate) fn height(&self) -> usize {
+        self.height
+    }
+
     pub(crate) fn resized(&mut self, width: usize, height: usize) {
         self.width = width.max(20);
         self.height = height.max(4);

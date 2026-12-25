@@ -14,7 +14,7 @@
 //! leave.
 
 use std::collections::HashMap;
-use std::io::Stdout;
+use std::io::{Stdout, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,7 +77,7 @@ impl Default for LiveScreen {
     fn default() -> Self {
         Self {
             screen: Screen::new(80, 24, Facts::default(), Vec::new()),
-            painter: Painter::new(std::io::stdout(), 80, false),
+            painter: Painter::new(std::io::stdout(), (80, 24), 24, false),
             signals: None,
             history: None,
             asked: HashMap::new(),
@@ -147,6 +147,10 @@ async fn answer(answers: Vec<(OutboundEnvelope, Answered)>) {
 #[acton_message]
 struct Input {
     events: Vec<(Event, Instant)>,
+    /// The row the terminal says its cursor is on, counted from 0. Asked
+    /// when the window changed size, because where a terminal puts its
+    /// text in a window of another size is its own choice.
+    cursor_row: Option<u16>,
 }
 
 /// The terminal can no longer be read.
@@ -244,6 +248,30 @@ impl Drop for TerminalMode {
     }
 }
 
+/// How many rows there are from the cursor's row to the last row of the
+/// window, both counted: the room the chat starts with. The input box is
+/// drawn at the end of it, and what is on the terminal already stays where
+/// it is.
+///
+/// A terminal that does not say where its cursor is gets the whole window,
+/// so what is on it moves up into the scrollback to make that true.
+fn rows_below_the_cursor(height: u16) -> usize {
+    let Ok((column, row)) = crossterm::cursor::position() else {
+        return usize::from(height);
+    };
+    // The chat's first line starts a row of its own.
+    let row = if column > 0 {
+        let _ = std::io::stdout().write_all(b"\r\n");
+        row.saturating_add(1)
+    } else {
+        row
+    };
+    // A console whose buffer is longer than its window counts rows from the
+    // top of the buffer. Then the room is not known, and the box starts
+    // under the text and reaches the bottom with it.
+    usize::from(height.saturating_sub(row)).max(1)
+}
+
 /// Runs the chat with the input box pinned at the bottom.
 pub(super) async fn run(
     conv: &Conversation,
@@ -277,7 +305,8 @@ pub(super) async fn run(
         .with_whole_answers(render_markdown);
     screen.model.painter = Painter::new(
         std::io::stdout(),
-        usize::from(width),
+        (usize::from(width), usize::from(height)),
+        rows_below_the_cursor(height),
         crate::cli::output::OutputWriter::use_colors(),
     );
     screen.model.signals = Some(signals);
@@ -327,7 +356,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<Input>(|actor, ctx| {
         let model = &mut actor.model;
         model.screen.input(&ctx.message().events);
-        model.painter.resized(model.screen.width());
+        model.painter.resized(
+            model.screen.width(),
+            model.screen.height(),
+            ctx.message().cursor_row.map(usize::from),
+        );
         if model.screen.is_asking() {
             // The end of a burst can stay unread in the terminal until the
             // next key arrives, and would then come in with the person's
@@ -510,7 +543,17 @@ fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
                     }
                 }
             }
-            handle.send(Input { events }).await;
+            // Nothing is waiting on the terminal's reader here, so the
+            // terminal can be asked a question and its answer read.
+            let resized = events
+                .iter()
+                .any(|(event, _)| matches!(event, Event::Resize(..)));
+            let cursor_row = if resized && !lost {
+                crossterm::cursor::position().ok().map(|(_, row)| row)
+            } else {
+                None
+            };
+            handle.send(Input { events, cursor_row }).await;
             if lost {
                 handle.send(TerminalLost).await;
                 break;
@@ -780,6 +823,7 @@ mod tests {
     fn key(code: KeyCode, at: Instant) -> Input {
         Input {
             events: vec![(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), at)],
+            cursor_row: None,
         }
     }
 

@@ -6,6 +6,18 @@
 //! rows are redrawn: the painter remembers how many of them it drew and
 //! where it left the cursor, climbs back to the first, clears from there
 //! down, and writes them again.
+//!
+//! Those rows sit on the last rows of the window from the first moment,
+//! and the conversation ends right above them. When the chat starts, the
+//! text already on the terminal is moved down to meet them, so the empty
+//! part of the window is above it and not between it and the box.
+//!
+//! To do that the painter counts how many rows there are from the next
+//! line of output to the bottom of the window. It is told once, at the
+//! start, and keeps the count from what it writes. Every move it makes
+//! after the first is relative to the cursor, so a count that a resize has
+//! made wrong costs a blank row or a box that floats for a moment, never a
+//! line of output.
 
 use std::io::Write;
 
@@ -29,8 +41,18 @@ pub(crate) struct Painter<W: Write> {
     out: W,
     colors: bool,
     width: usize,
+    height: usize,
+    /// How many rows there are from the row the next line of output goes
+    /// on to the last row of the window, both counted.
+    below: usize,
     /// What is written on the next [`flush`](Self::flush).
     pending: String,
+    /// Whether the text on the terminal has been moved down to meet the
+    /// rows at the bottom, which is done once.
+    met: bool,
+    /// How many blank rows were left between the output and the rows
+    /// drawn at the bottom.
+    gap: usize,
     /// How wide each of the rows now on the terminal was drawn.
     drawn: Vec<usize>,
     /// Which of those rows the cursor is on, and the column.
@@ -41,12 +63,19 @@ pub(crate) struct Painter<W: Write> {
 }
 
 impl<W: Write> Painter<W> {
-    pub(crate) fn new(out: W, width: usize, colors: bool) -> Self {
+    /// A painter for a window `width` by `height`, whose cursor is at the
+    /// start of a row with `below` rows from there to the last one.
+    pub(crate) fn new(out: W, (width, height): (usize, usize), below: usize, colors: bool) -> Self {
+        let height = height.max(1);
         Self {
             out,
             colors,
             width: width.max(1),
+            height,
+            below: below.clamp(1, height),
             pending: String::new(),
+            met: false,
+            gap: 0,
             drawn: Vec::new(),
             resting: (0, 0),
             last: None,
@@ -55,12 +84,40 @@ impl<W: Write> Painter<W> {
 
     /// The terminal changed size. The rows on it may have been wrapped
     /// again by the terminal, which [`erase`](Self::erase) allows for.
-    pub(crate) fn resized(&mut self, width: usize) {
-        let width = width.max(1);
-        if width != self.width {
-            self.width = width;
-            self.last = None;
+    ///
+    /// Where the text now sits in the window is the terminal's choice: one
+    /// adds or removes rows at the bottom, another at the top. `cursor_row`
+    /// is the row the terminal says its cursor is on, counted from 0, and
+    /// settles it. Without it the count is kept as it was, which is right
+    /// for a terminal that keeps its text at the bottom of the window; on
+    /// another the rows float above the last row until output has moved
+    /// them down.
+    pub(crate) fn resized(&mut self, width: usize, height: usize, cursor_row: Option<usize>) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.width, self.height) {
+            return;
         }
+        self.width = width;
+        self.height = height;
+        self.last = None;
+        self.below = match cursor_row {
+            // The cursor rests in the rows drawn here, a known number of
+            // rows under where the next line of output goes.
+            Some(row) => height.saturating_sub(row.saturating_sub(self.rows_up())),
+            None => self.below,
+        }
+        .clamp(1, height);
+    }
+
+    /// How many rows the cursor is below the row the next line of output
+    /// goes on.
+    fn rows_up(&self) -> usize {
+        // A terminal that was made narrower has wrapped the rows it was
+        // showing, so each may now take more than one.
+        let taken = |drawn: usize| drawn.max(1).div_ceil(self.width);
+        let (row, column) = self.resting;
+        let above: usize = self.drawn.iter().take(row).map(|w| taken(*w)).sum();
+        self.gap + above + column / self.width
     }
 
     /// Adds a line to the scrollback, above the rows at the bottom. Rows
@@ -70,6 +127,9 @@ impl<W: Write> Painter<W> {
         for row in line.wrap_with_indent(self.width.saturating_sub(1).max(1), hang) {
             self.styled(&row);
             self.pending.push_str("\r\n");
+            // On the last row the terminal scrolls, and the next line is
+            // on the last row again.
+            self.below = self.below.saturating_sub(1).max(1);
         }
     }
 
@@ -80,6 +140,7 @@ impl<W: Write> Painter<W> {
             self.pending.push_str(row.trim_end_matches('\r'));
             self.pending.push_str(RESET);
             self.pending.push_str("\r\n");
+            self.below = self.below.saturating_sub(1).max(1);
         }
     }
 
@@ -90,6 +151,25 @@ impl<W: Write> Painter<W> {
             return;
         }
         self.erase();
+        if !std::mem::replace(&mut self.met, true) {
+            // The rows under the cursor are empty. The text above them is
+            // moved down by as many as the rows here do not need, and the
+            // cursor goes with it.
+            let spare = self.below.saturating_sub(frame.rows.len());
+            if spare > 0 {
+                self.pending
+                    .push_str(&format!("\x1b[{spare}T\x1b[{spare}B"));
+                self.below -= spare;
+            }
+        }
+        // Down to where the rows end on the window's last row. They do not
+        // always begin where the output ends: after they have become
+        // fewer, or the window taller, blank rows are left between until
+        // output fills them. With more rows than there is room for, the
+        // terminal scrolls as they are written.
+        self.below = self.below.max(frame.rows.len());
+        self.gap = self.below - frame.rows.len();
+        self.pending.push_str(&"\r\n".repeat(self.gap));
         for (index, row) in frame.rows.iter().enumerate() {
             if index > 0 {
                 self.pending.push_str("\r\n");
@@ -117,23 +197,19 @@ impl<W: Write> Painter<W> {
     }
 
     /// Takes the rows at the bottom off the terminal, leaving the cursor
-    /// where the first of them was.
+    /// where the next line of output goes.
     pub(crate) fn erase(&mut self) {
         if self.drawn.is_empty() {
             return;
         }
-        // A terminal that was made narrower has wrapped the rows it was
-        // showing, so each may now take more than one.
-        let taken = |drawn: usize| drawn.max(1).div_ceil(self.width);
-        let (row, column) = self.resting;
-        let above: usize = self.drawn.iter().take(row).map(|w| taken(*w)).sum();
-        let up = above + column / self.width;
+        let up = self.rows_up();
         self.pending.push_str(HIDE_CURSOR);
         self.pending.push('\r');
         if up > 0 {
             self.pending.push_str(&format!("\x1b[{up}A"));
         }
         self.pending.push_str("\x1b[J");
+        self.gap = 0;
         self.drawn.clear();
         self.resting = (0, 0);
     }
@@ -190,10 +266,27 @@ mod tests {
     }
 
     impl Terminal {
+        /// An empty window.
         fn new(rows: u16, columns: u16) -> Self {
+            Self::with_text(rows, columns, &[])
+        }
+
+        /// A window with lines of another program's output on it and the
+        /// cursor under them, as a chat finds it when it starts.
+        fn with_text(rows: u16, columns: u16, text: &[&str]) -> Self {
+            let mut parser = vt100::Parser::new(rows, columns, 100);
+            for line in text {
+                parser.process(format!("{line}\r\n").as_bytes());
+            }
+            let (at, _) = parser.screen().cursor_position();
             Self {
-                painter: Painter::new(Vec::new(), usize::from(columns), true),
-                parser: vt100::Parser::new(rows, columns, 100),
+                painter: Painter::new(
+                    Vec::new(),
+                    (usize::from(columns), usize::from(rows)),
+                    usize::from(rows - at),
+                    true,
+                ),
+                parser,
             }
         }
 
@@ -203,14 +296,26 @@ mod tests {
             self.parser.process(&written);
         }
 
+        /// Every row of the window, top to bottom.
         fn rows(&self) -> Vec<String> {
-            let text = self.parser.screen().contents();
-            text.lines().map(str::to_string).collect()
+            let (height, width) = self.parser.screen().size();
+            self.parser
+                .screen()
+                .rows(0, width)
+                .take(usize::from(height))
+                .collect()
         }
 
         fn cursor(&self) -> (u16, u16) {
             self.parser.screen().cursor_position()
         }
+    }
+
+    /// `text` after `blank` empty rows.
+    fn under(blank: usize, text: &[&str]) -> Vec<String> {
+        std::iter::repeat_n(String::new(), blank)
+            .chain(text.iter().map(|row| (*row).to_string()))
+            .collect()
     }
 
     fn frame(rows: &[&str], caret: Option<(usize, usize)>) -> Frame {
@@ -228,8 +333,11 @@ mod tests {
             .paint(&frame(&["----", "> hello", "----", "status"], Some((1, 7))));
         terminal.show();
 
-        assert_eq!(terminal.rows(), ["----", "> hello", "----", "status"]);
-        assert_eq!(terminal.cursor(), (1, 7));
+        assert_eq!(
+            terminal.rows(),
+            under(6, &["----", "> hello", "----", "status"])
+        );
+        assert_eq!(terminal.cursor(), (7, 7));
         assert!(!terminal.parser.screen().hide_cursor());
     }
 
@@ -244,8 +352,8 @@ mod tests {
         terminal.painter.paint(&frame(&["> hi"], Some((0, 4))));
         terminal.show();
 
-        assert_eq!(terminal.rows(), ["> hi"]);
-        assert_eq!(terminal.cursor(), (0, 4));
+        assert_eq!(terminal.rows(), under(9, &["> hi"]));
+        assert_eq!(terminal.cursor(), (9, 4));
     }
 
     #[test]
@@ -266,15 +374,18 @@ mod tests {
 
         assert_eq!(
             terminal.rows(),
-            [
-                "first answer line",
-                "second answer line",
-                "----",
-                "> ",
-                "status"
-            ]
+            under(
+                5,
+                &[
+                    "first answer line",
+                    "second answer line",
+                    "----",
+                    "> ",
+                    "status"
+                ]
+            )
         );
-        assert_eq!(terminal.cursor(), (3, 2));
+        assert_eq!(terminal.cursor(), (8, 2));
     }
 
     #[test]
@@ -308,7 +419,7 @@ mod tests {
 
         assert_eq!(
             terminal.rows(),
-            ["● one two three", "  four five six", "> "]
+            under(7, &["● one two three", "  four five six", "> "])
         );
     }
 
@@ -349,8 +460,9 @@ mod tests {
         terminal.painter.close();
         terminal.show();
 
-        assert_eq!(terminal.rows(), ["the answer"]);
-        assert_eq!(terminal.cursor(), (1, 0));
+        // The shell's prompt comes back right under what was said.
+        assert_eq!(terminal.rows(), under(6, &["the answer", "", "", ""]));
+        assert_eq!(terminal.cursor(), (7, 0));
         assert!(!terminal.parser.screen().hide_cursor());
     }
 
@@ -363,15 +475,15 @@ mod tests {
         terminal.show();
 
         let screen = terminal.parser.screen();
-        let mark = screen.cell(0, 0).expect("a cell");
+        let mark = screen.cell(8, 0).expect("a cell");
         assert_eq!(mark.fgcolor(), vt100::Color::Idx(2));
-        let after = screen.cell(0, 2).expect("a cell");
+        let after = screen.cell(8, 2).expect("a cell");
         assert_eq!(after.fgcolor(), vt100::Color::Default);
     }
 
     #[test]
     fn without_colours_nothing_but_text_and_movement_is_written() {
-        let mut painter = Painter::new(Vec::new(), 40, false);
+        let mut painter = Painter::new(Vec::new(), (40, 10), 10, false);
         painter.print(&Line::of(Tone::Bad, "✗ failed"), 0);
         painter.flush();
         let written = String::from_utf8(painter.out).expect("text");
@@ -389,19 +501,252 @@ mod tests {
         ));
         terminal.show();
 
-        // The terminal is made 20 columns wide and wraps the first row.
-        terminal.parser.set_size(10, 20);
+        // The terminal is made 20 columns wide and wraps the first row,
+        // which pushes the top line out of the window.
         let mut narrow = vt100::Parser::new(10, 20, 100);
         narrow.process(
-            b"kept\r\na row thirty columns wide.....\r\n> typed\r\nstatus\x1b[1A\r\x1b[7C",
+            b"\r\n\r\n\r\n\r\n\r\n\r\nkept\r\na row thirty columns wide.....\r\n> typed\r\nstatus\x1b[1A\r\x1b[7C",
         );
         terminal.parser = narrow;
-        terminal.painter.resized(20);
+        let at = usize::from(terminal.cursor().0);
+        terminal.painter.resized(20, 10, Some(at));
         terminal
             .painter
             .paint(&frame(&["> typed", "status"], Some((0, 7))));
         terminal.show();
 
-        assert_eq!(terminal.rows(), ["kept", "> typed", "status"]);
+        assert_eq!(
+            terminal.rows(),
+            under(5, &["kept", "", "", "> typed", "status"])
+        );
+    }
+
+    #[test]
+    fn the_rows_start_at_the_bottom_and_the_text_on_the_terminal_meets_them() {
+        let mut terminal = Terminal::with_text(10, 40, &["$ ls", "calc.py", "$ acton-ai chat"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            under(
+                4,
+                &["$ ls", "calc.py", "$ acton-ai chat", "----", "> ", "status"]
+            )
+        );
+
+        // Output goes on from where the text ended, and the rows stay put.
+        terminal.painter.print(&Line::plain("hello"), 0);
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            under(
+                3,
+                &[
+                    "$ ls",
+                    "calc.py",
+                    "$ acton-ai chat",
+                    "hello",
+                    "----",
+                    "> ",
+                    "status"
+                ]
+            )
+        );
+        assert_eq!(terminal.cursor(), (8, 2));
+    }
+
+    #[test]
+    fn a_full_terminal_scrolls_just_enough_to_make_room() {
+        let text: Vec<String> = (0..9).map(|n| format!("old {n}")).collect();
+        let text: Vec<&str> = text.iter().map(String::as_str).collect();
+        let mut terminal = Terminal::with_text(10, 40, &text);
+        terminal
+            .painter
+            .paint(&frame(&["----", "> ", "status"], Some((1, 2))));
+        terminal.show();
+
+        let rows = terminal.rows();
+        assert_eq!(rows[..7], text[2..]);
+        assert_eq!(rows[7..], ["----", "> ", "status"]);
+        // The two lines that left the window are in the scrollback.
+        terminal.parser.set_scrollback(2);
+        assert_eq!(terminal.rows()[..2], ["old 0", "old 1"]);
+    }
+
+    #[test]
+    fn rows_that_grow_and_shrink_keep_their_last_row_on_the_last_row() {
+        let mut terminal = Terminal::new(10, 40);
+        terminal.painter.print(&Line::plain("said"), 0);
+        for rows in [
+            &["----", "> ", "status"][..],
+            &["queued", "| next", "", "----", "> ", "status"][..],
+            &["> ", "status"][..],
+        ] {
+            terminal.painter.paint(&frame(rows, Some((0, 0))));
+            terminal.show();
+            let shown = terminal.rows();
+            let first = 10 - rows.len();
+            assert_eq!(shown[9], "status");
+            assert_eq!(shown[first], rows[0]);
+            // What was said is still there, with nothing but blank rows
+            // between it and the rows at the bottom.
+            let said = shown.iter().position(|row| row == "said").expect("said");
+            assert!(shown[said + 1..first].iter().all(String::is_empty));
+        }
+    }
+
+    #[test]
+    fn a_taller_window_gets_the_rows_on_its_new_last_rows() {
+        // A terminal that adds the new rows at the bottom.
+        let mut terminal = Terminal::with_text(6, 40, &["one", "two"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            under(1, &["one", "two", "----", "> ", "status"])
+        );
+
+        terminal.parser.set_size(9, 40);
+        let at = usize::from(terminal.cursor().0);
+        terminal.painter.resized(40, 9, Some(at));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["", "one", "two", "", "", "", "----", "> ", "status"]
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_does_not_say_where_its_cursor_is_loses_nothing() {
+        // The same, on a terminal that gives no answer: the rows stay under
+        // the text until output moves them down.
+        let mut terminal = Terminal::with_text(6, 40, &["one", "two"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        terminal.parser.set_size(9, 40);
+        terminal.painter.resized(40, 9, None);
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["", "one", "two", "----", "> ", "status", "", "", ""]
+        );
+
+        for line in ["three", "four", "five", "six"] {
+            terminal.painter.print(&Line::plain(line), 0);
+            terminal.painter.paint(&bottom);
+            terminal.show();
+        }
+        assert_eq!(
+            terminal.rows(),
+            ["one", "two", "three", "four", "five", "six", "----", "> ", "status"]
+        );
+    }
+
+    #[test]
+    fn a_taller_window_that_brings_back_old_lines_keeps_them_all() {
+        // A terminal that keeps the text at the bottom of a taller window
+        // and brings lines back from the scrollback above it.
+        let mut terminal = Terminal::with_text(6, 40, &["one", "two"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        let mut taller = vt100::Parser::new(9, 40, 100);
+        taller.process(
+            b"old a\r\nold b\r\nold c\r\n\r\none\r\ntwo\r\n----\r\n> \r\nstatus\x1b[1A\r\x1b[2C",
+        );
+        terminal.parser = taller;
+        let at = usize::from(terminal.cursor().0);
+        terminal.painter.resized(40, 9, Some(at));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+
+        // The lines that came back stay, and the rows are where they were:
+        // on the last rows.
+        assert_eq!(
+            terminal.rows(),
+            ["old a", "old b", "old c", "", "one", "two", "----", "> ", "status"]
+        );
+    }
+
+    #[test]
+    fn a_shorter_window_keeps_the_conversation_above_the_rows() {
+        // A terminal that moves the top of its text out of a shorter
+        // window, into the scrollback.
+        let mut terminal = Terminal::with_text(9, 40, &["one", "two", "three"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            under(3, &["one", "two", "three", "----", "> ", "status"])
+        );
+
+        let mut shorter = vt100::Parser::new(6, 40, 100);
+        shorter.process(b"one\r\ntwo\r\nthree\r\n----\r\n> \r\nstatus\x1b[1A\r\x1b[2C");
+        terminal.parser = shorter;
+        let at = usize::from(terminal.cursor().0);
+        terminal.painter.resized(40, 6, Some(at));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["one", "two", "three", "----", "> ", "status"]
+        );
+    }
+
+    #[test]
+    fn a_shorter_window_that_cuts_from_the_bottom_loses_no_output() {
+        // A terminal that removes rows from the bottom of a shorter window
+        // and scrolls only as far as keeps the cursor in it.
+        let mut terminal = Terminal::with_text(9, 40, &["one", "two", "three"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        let mut shorter = vt100::Parser::new(6, 40, 100);
+        shorter.process(b"\r\none\r\ntwo\r\nthree\r\n----\r\n> ");
+        terminal.parser = shorter;
+        let at = usize::from(terminal.cursor().0);
+        terminal.painter.resized(40, 6, Some(at));
+        terminal.painter.paint(&bottom);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["one", "two", "three", "----", "> ", "status"]
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_does_not_move_its_text_still_gets_the_rows_at_the_bottom() {
+        // The request to move the text down is ignored: the text stays at
+        // the top, and the rows are drawn on the last rows all the same.
+        let mut terminal = Terminal::with_text(10, 40, &["$ acton-ai chat"]);
+        let bottom = frame(&["----", "> ", "status"], Some((1, 2)));
+        terminal.painter.paint(&bottom);
+        terminal.painter.flush();
+        let written = String::from_utf8(std::mem::take(&mut terminal.painter.out)).expect("text");
+        terminal
+            .parser
+            .process(written.replace("\x1b[6T", "").as_bytes());
+        assert_eq!(
+            terminal.rows(),
+            [
+                "$ acton-ai chat",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "----",
+                "> ",
+                "status"
+            ]
+        );
     }
 }
