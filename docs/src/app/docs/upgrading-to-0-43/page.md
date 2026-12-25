@@ -166,6 +166,19 @@ A session named with `--session`, `ACTON_SESSION` or `default_session` under `[c
 
 The sessions database moves to schema version 6 the first time 0.43 opens it, with one more nullable column, `sessions.project`. Version 0.42 reads an upgraded database as before.
 
+## The chat records each turn
+
+An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold more than the session database does: every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
+
+Nothing removes old records, so they take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. To keep none:
+
+```toml
+[cli]
+record_chat = false
+```
+
+`chat -m`, piped input and the line prompt record nothing, as before.
+
 ## Chats remember facts about a project
 
 A chat can now save facts about the project it is started in, and every later chat there is told them. This is on by default. It changes what `acton-ai chat` sends:
@@ -190,6 +203,8 @@ To turn it off, pass `chat --no-memory` or write `memory = false` under `[cli]`.
 The sessions database moves to schema version 7: seven more columns on `memories` and a new `memory_changes` table. Memories an embedder saved with `StoreMemory` are untouched and belong to no project.
 
 ## Smaller changes
+
+- `CliFileConfig` has a new public field, `record_chat`. Add it to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.

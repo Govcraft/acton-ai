@@ -1,0 +1,114 @@
+name: Full matrix
+
+# Compile + test on every target a release ships for. This takes seven
+# runners, two of them macOS, for 10 to 25 minutes each, so it does not run
+# for a pull request or a push to main: those get the Linux quick check in
+# ci.yml. It runs
+#
+# - from release.yml, for a release candidate tag (v1.2.3-rc.1), a release
+#   tag (v1.2.3) and a rehearsal started by hand, and nothing is published
+#   unless every lane here passed for that same commit;
+# - by hand on any branch (Actions > Full matrix > Run workflow), for a
+#   change that is likely to behave differently on Windows, macOS, musl or
+#   arm64, before it merges.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Tests that panic on purpose print a backtrace, and finding the lines for
+  # it in a build with full debug information has taken a loaded runner more
+  # than five seconds, long enough to fail the test's next wait. Line tables
+  # keep the file and line in every backtrace and leave out the rest, which
+  # also makes the builds and their caches smaller.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  # Static Linux (musl) is the binary a release offers for any distribution.
+  # Its C library and allocator are not the ones the quick check runs on: they
+  # crashed on a database connection closed twice, which glibc let pass.
+  #
+  # The free plan runs at most five macOS jobs at a time across the whole
+  # account. A release runs four: two here and two builds in release.yml.
+  test:
+    name: Test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang musl-tools
+
+      - name: Set up jemalloc for static arm64 Linux
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        # Page size: jemalloc fixes the largest one it supports when it is
+        # built, and takes the build machine's, 4 KB, unless told otherwise.
+        # It stops at startup on a kernel with larger pages.
+        #
+        # Atomics: GCC calls helpers that need a function musl's shared
+        # library does not export, so jemalloc's configure script fails to
+        # link its test and concludes there are none. The flag writes the
+        # operations inline.
+        run: |
+          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
+          echo "CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics" >> "$GITHUB_ENV"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          # Only a run on main saves a cache. A tag and a branch can read
+          # main's caches and no other's, so a release candidate starts from
+          # what the last run on main left, if that was within the week
+          # GitHub keeps an unused cache. To warm the caches before tagging,
+          # run this workflow by hand on main.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run tests (nextest)
+        # --no-fail-fast: a red lane should report every failure it has in
+        # one run, not one per push.
+        run: cargo nextest run --workspace --no-fail-fast --target ${{ matrix.target }}
+
+      - name: Check that the static binary runs on any distribution
+        if: endsWith(matrix.target, '-musl')
+        run: scripts/check-portable-binary.sh "target/${{ matrix.target }}/debug/acton-ai"

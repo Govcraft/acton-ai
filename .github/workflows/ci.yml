@@ -1,18 +1,27 @@
 name: CI
 
+# A pull request and a push to main run two jobs, both on Linux: the quick
+# check and the Harbor adapter's tests. Windows, macOS, static Linux and arm64
+# are tested by full-matrix.yml, which release.yml runs for a release
+# candidate and for a release, and which can be started by hand on any branch
+# (Actions > Full matrix > Run workflow). They used to run here, and with
+# several pull requests open their jobs filled the account's runners, so a
+# quick check waited half an hour for one.
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  # release.yml runs these jobs too, so a release is checked in full.
+  workflow_call:
 
 permissions:
   contents: read
 
 # A newer push to a pull request cancels that pull request's older run, so a
-# string of pushes pays for one run, not one each. A push to main gets a group
+# string of pushes pays for one run, not one each. Any other run gets a group
 # of its own: nothing cancels it and it waits behind nothing, so every commit
-# on main still gets its full run.
+# on main still gets its run.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -34,6 +43,7 @@ jobs:
   quick:
     name: Quick check (lint + test on ubuntu-latest)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +62,12 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          # A PR restores the cache main saved and saves none of its own. The
+          # cache is 2 GB, and a copy for every open PR would push main's out
+          # of the repository's 10 GB allowance, and then every run would
+          # build from nothing.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: rustfmt
         run: cargo fmt --all -- --check
@@ -108,103 +124,3 @@ jobs:
 
       - name: Run the adapter's tests
         run: python -m pytest -q
-
-  # Windows, macOS and static Linux: compile + test on the targets the Linux
-  # quick check cannot stand in for. Runs on every PR and on pushes to main, so
-  # a change that only breaks there is caught before it merges.
-  #
-  # Static Linux (musl) is the binary a release offers for any distribution.
-  # Its C library and allocator are not the ones the quick check runs on: they
-  # crashed on a database connection closed twice, which glibc let pass.
-  #
-  # One macOS lane. The free plan runs at most five macOS jobs
-  # at a time across the whole account, so a second macOS lane on every push to
-  # every open PR would mostly add queueing. Intel macOS still runs on main.
-  portable:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-    steps: &target-steps
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang musl-tools
-
-      - name: Set up jemalloc for static arm64 Linux
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        # Page size: jemalloc fixes the largest one it supports when it is
-        # built, and takes the build machine's, 4 KB, unless told otherwise.
-        # It stops at startup on a kernel with larger pages.
-        #
-        # Atomics: GCC calls helpers that need a function musl's shared
-        # library does not export, so jemalloc's configure script fails to
-        # link its test and concludes there are none. The flag writes the
-        # operations inline.
-        run: |
-          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
-          echo "CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics" >> "$GITHUB_ENV"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-          # A PR restores the cache its lane saved on main and saves none of
-          # its own. Every open PR saving a copy per lane would push main's
-          # caches out of the repository's cache allowance, and then every run
-          # would build from nothing.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-
-      - name: Run tests (nextest)
-        # --no-fail-fast: a red lane should report every failure it has in
-        # one run, not one per push.
-        run: cargo nextest run --workspace --no-fail-fast --target ${{ matrix.target }}
-
-      - name: Check that the static binary runs on any distribution
-        if: endsWith(matrix.target, '-musl')
-        run: scripts/check-portable-binary.sh "target/${{ matrix.target }}/debug/acton-ai"
-
-  # The rest of the cross-platform matrix: with the lanes above, compile + test
-  # on every supported target. Only runs on push to main (expensive).
-  matrix:
-    name: ${{ matrix.target }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-    steps: *target-steps
