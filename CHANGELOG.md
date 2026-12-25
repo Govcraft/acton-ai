@@ -450,6 +450,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   may be told about a failed round, in the runtime's own words. It is set for
   a refused API key and `None` otherwise. Code that builds an `LLMStreamEnd`
   with a struct literal has to add it.
+- A failed request says why. `failure_reason` is now set for every kind of
+  failure a provider can answer with, and a run or a chat turn ends with it
+  where it used to end with "the request failed; see provider logs for
+  details": a model the provider does not know, access refused, an account
+  out of credit, a request larger than the model accepts, a request the
+  provider calls invalid, a rate limit that waiting did not clear, a provider
+  that cannot be reached or does not answer in time, a server error with its
+  HTTP status, an overloaded model, a connection lost mid-answer, a reply
+  that cannot be read, and a provider paused after repeated failures. The
+  words are the runtime's own. The server's reply is read only to tell a
+  request that is too large from one that is otherwise invalid, and goes to
+  the log, never into the reason.
+  - In the chat, a failure longer than one row wraps under its own text.
 - The interactive chat keeps its input box at the bottom of the terminal, with
   a status row under it. Output stays ordinary terminal scrollback.
   - The box is on the last rows of the window from the first moment and
