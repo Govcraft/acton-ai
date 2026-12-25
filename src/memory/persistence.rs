@@ -1327,7 +1327,7 @@ pub struct SessionInfo {
     /// The root directory of the project this session is the chat of.
     ///
     /// `None` for a session that was named by whoever created it, including
-    /// every session written before schema version 5.
+    /// every session written before schema version 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
