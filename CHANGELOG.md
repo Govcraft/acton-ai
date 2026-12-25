@@ -86,7 +86,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workspace; they were previously lost with a throwaway directory. Commands
   no longer see environment variables outside a short list, so provider API
   keys are not in their environment. Add a `[sandbox]` section to set your
-  own limits.
+  own limits. On Windows the sandbox stays off unless a `[sandbox]` section
+  turns it on, because it has not been tested there.
 - **Breaking:** The CLI asks before running `bash`, `write_file`, `edit_file`,
   `web_fetch` and any MCP or custom tool in an interactive chat. `run-job`,
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
