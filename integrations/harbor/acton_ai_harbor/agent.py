@@ -48,8 +48,8 @@ PROVIDERS: dict[str, tuple[str, str | None]] = {
     "ollama": ("ollama", None),
 }
 
-# The context window assumed for a model LiteLLM does not know. acton-ai's own
-# default is 8192, which is spent after a few tool calls: from then on tool
+# The context window assumed for a model LiteLLM does not know, at a vendor's
+# own endpoint. acton-ai's own default is 8192, which is spent after a few tool calls: from then on tool
 # output is dropped and the model works blind, which only shows as a low
 # score. A guess that is too large is refused by the provider and is seen.
 UNKNOWN_MODEL_CONTEXT = 128_000
@@ -114,8 +114,9 @@ class ActonAI(BaseInstalledAgent):
     - ``context_window``: how many tokens the model's context holds. Older
       messages and tool output are dropped to stay under it. Default: the
       model's size in LiteLLM's table, or 128000 for a model it does not
-      list. For ``ollama/...`` the default is acton-ai's own, 8192, because
-      an Ollama server cuts a longer prompt short without an error.
+      list. With ``api_base`` or ``ollama/...`` nothing is set, and acton-ai
+      asks the server what the model is loaded with. A server that does not
+      say leaves the run with 8192, so set this for one.
     - ``system_prompt``: replaces the default system prompt.
     - ``workspace``: the directory the file tools are confined to. Default:
       the task's working directory. Shell commands are not confined.
@@ -318,10 +319,12 @@ class ActonAI(BaseInstalledAgent):
         return kind, model, self._api_key_env or key_env
 
     def _context_window_tokens(self, kind: str) -> int | None:
-        """The context size to configure, or None for acton-ai's default."""
+        """The context size to configure, or None to let acton-ai find it."""
         if self._context_window is not None:
             return self._context_window
-        if kind == "ollama":
+        # acton-ai asks a server of your own what the model is loaded with.
+        # A size written here would win over that answer.
+        if kind == "ollama" or self._api_base:
             return None
         return known_context_window(self.model_name or "") or UNKNOWN_MODEL_CONTEXT
 

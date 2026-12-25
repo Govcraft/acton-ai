@@ -38,7 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Harbor adapter tells the run how much context the model has, from
   LiteLLM's table of models, or `--ak context_window=N`. Every run used
   acton-ai's 8192-token default before, so a longer task lost its tool output
-  whatever the model.
+  whatever the model. With `--ak api_base=...` it sets none, and acton-ai
+  asks that server what the model is loaded with.
 - The context window is sized to the model without any setting. It was 8192
   tokens for every model, so `chat`, `run-job` and `eval` dropped tool output
   after a few rounds whatever the model could hold. Models served by their
@@ -48,7 +49,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configured context is used, not the model's trained size. A model nothing
   is known about keeps 8192 tokens and logs a warning.
   `context_window_tokens`, `[context] max_tokens` and
-  `ActonAIBuilder::context_window` still win over all of it.
+  `ActonAIBuilder::context_window` still win over all of it. When a
+  server takes more than two seconds to answer, as Ollama does while it
+  loads a model, the log says what the launch is waiting for.
 - Each provider has its own context window. `ActonAI::context_window_for`
   and `ActonAI::context_window_source` report its size and where the size
   came from. A request that fails over to a provider with a smaller window is

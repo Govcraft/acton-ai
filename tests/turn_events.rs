@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 // =============================================================================
 // Fixtures
@@ -619,7 +620,12 @@ async fn a_turn_dropped_on_a_non_tokio_thread_still_publishes_its_finish() {
     // Tokio context. The turn must still publish the balancing
     // `TurnFinished`, or the introspection actor counts the turn in-flight
     // forever and `acton-ai drain --wait` wedges.
-    let server = MockServer::start(vec![Round::text("never read")]).await;
+    //
+    // The model's only answer is a call to a tool that never returns, so the
+    // turn cannot end by itself. A model that simply answers would race the
+    // drop: the turn runs on the actors' own threads and can be finished,
+    // and audited as completed, before this thread gets to drop the future.
+    let server = MockServer::start(vec![Round::tool_call("call_1", "hold", json!({}))]).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let audit_path = dir.path().join("audit.jsonl");
     let mut ai = ActonAI::builder()
@@ -635,30 +641,50 @@ async fn a_turn_dropped_on_a_non_tokio_thread_still_publishes_its_finish() {
     let recorder = spawn_recorder(ai.runtime_mut()).await;
 
     // Drive the future by hand so it can be abandoned mid-turn: poll until
-    // the recorder has seen `TurnStarted`, then never poll it again. The
-    // future cannot advance past our last poll, so it is still in flight
-    // when it is dropped. Bounded loop, no sleeps: `recorded` is the
-    // flush-barrier, `yield_now` lets the actors run.
-    let mut fut = Box::pin(ai.prompt("go").collect());
+    // the tool is running, then never poll it again. The turn is parked in
+    // a call that never returns, so it is still in flight when it is
+    // dropped, however the threads are scheduled. The clock only paces the
+    // polls and bounds the wait; what ends the loop is the tool saying it
+    // has started.
+    let held = Arc::new(tokio::sync::Notify::new());
+    let mut fut = Box::pin({
+        let held = Arc::clone(&held);
+        ai.prompt("go")
+            .tool(
+                "hold",
+                "Never returns",
+                json!({"type": "object", "properties": {}}),
+                move |_args| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        held.notify_one();
+                        std::future::pending().await
+                    }
+                },
+            )
+            .collect()
+    });
     let waker = futures::task::noop_waker();
-    let mut started = false;
-    for _ in 0..10_000 {
+    let patience = std::time::Instant::now() + Duration::from_secs(60);
+    let mut parked = false;
+    while !parked && std::time::Instant::now() < patience {
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(
             fut.as_mut().poll(&mut cx).is_pending(),
             "the turn must still be in flight when it is abandoned"
         );
-        if recorded(&ai, &recorder)
+        parked = tokio::time::timeout(Duration::from_millis(5), held.notified())
+            .await
+            .is_ok();
+    }
+    assert!(parked, "the turn must be inside its tool before the drop");
+    assert!(
+        recorded(&ai, &recorder)
             .await
             .iter()
-            .any(|e| matches!(e, Seen::TurnStarted { .. }))
-        {
-            started = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(started, "the turn must announce itself before the drop");
+            .any(|e| matches!(e, Seen::TurnStarted { .. })),
+        "the turn must announce itself before the drop"
+    );
 
     std::thread::spawn(move || {
         assert!(
@@ -694,9 +720,14 @@ async fn a_turn_dropped_on_a_non_tokio_thread_still_publishes_its_finish() {
         .expect("the interrupted turn reaches the audit trail");
     let contents = std::fs::read_to_string(&audit_path).expect("trail exists");
     let entries = acton_ai::audit::parse_entries(&contents).expect("trail parses");
-    assert!(entries
+    let outcomes: Vec<_> = entries
         .iter()
-        .any(|entry| matches!(entry.turn_outcome, Some(TurnAuditOutcome::Interrupted))));
+        .filter_map(|entry| entry.turn_outcome.as_ref())
+        .collect();
+    assert!(
+        matches!(outcomes[..], [TurnAuditOutcome::Interrupted]),
+        "the trail must hold the turn once, as interrupted: {outcomes:?}"
+    );
 
     ai.shutdown().await.expect("clean shutdown");
 }
