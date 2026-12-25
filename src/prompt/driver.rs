@@ -41,6 +41,8 @@ pub(super) struct TurnDriver {
     pub(super) accountant: Option<ActorHandle>,
     pub(super) policy: Option<ToolPolicy>,
     pub(super) audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where audit entries read their timestamps.
+    pub(super) time: crate::clock::TimeSource,
     /// `None` when this runtime does not compact.
     pub(super) compaction: Option<CompactionGate>,
     pub(super) checkpoint: CheckpointSink,
@@ -328,6 +330,7 @@ impl TurnDriver {
             policy: self.policy.clone(),
             counts: self.counts.clone(),
             audit: self.audit.clone(),
+            time: self.time.clone(),
             resumed: self.resumed,
             started: Instant::now(),
             recorder: self.recorder.clone(),

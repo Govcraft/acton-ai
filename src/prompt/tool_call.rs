@@ -554,6 +554,8 @@ pub(super) struct ToolStep {
     pub(super) counts: TurnCounts,
     /// The audit log and its settings, when a trail is configured.
     pub(super) audit: Option<(ActorHandle, AuditConfig)>,
+    /// Where the audit entry's timestamp comes from.
+    pub(super) time: crate::clock::TimeSource,
     /// Whether the call runs inside a turn resumed from a checkpoint.
     ///
     /// Stamped onto the audit entry, so the trail distinguishes a first-run
@@ -967,7 +969,7 @@ impl ToolStep {
         };
 
         let record = crate::audit::InvocationRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: self.time.now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
             conversation_id: self.conversation_id.clone(),
             user: config.user().map(str::to_owned),
@@ -1147,6 +1149,7 @@ mod tests {
             policy: None,
             counts: TurnCounts::new(),
             audit: None,
+            time: crate::clock::TimeSource::system(),
             resumed: false,
             started: Instant::now(),
             recorder: None,

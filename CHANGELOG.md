@@ -25,6 +25,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- `acton_ai::clock` makes time an input. A `TimeSource` is the wall clock or
+  a driven timeline that moves only when told to. A `ClockActor` numbers each
+  tick, stamps it, appends it to an optional JSONL journal and then broadcasts
+  `Ticked`. The builder adds `time_source`, `tick_journal` and `on_tick`. The
+  runtime adds `now`, `time_source`, `tick` and `replay_journal`.
+- `acton-ai serve` stays resident and runs one heartbeat pass per tick,
+  against the tick's time. `acton-ai tick` asks it for one over the
+  introspection socket. A tick carries no timestamp, so a socket client
+  cannot set the process's time. Heartbeat reports name the `tick` that
+  started them.
 
 ### Changed
 
@@ -42,6 +52,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
+- **Breaking:** Persistence functions that read SQLite's `datetime('now')`
+  take the time as an `EventTime` argument: `save_agent_state`,
+  `touch_session`, `create_heartbeat_entry`, `list_due_entries`,
+  `list_entries_for_session`, `update_entry_after_run` and `save_checkpoint`.
+- Audit records, checkpoints, session activity and heartbeat reports take
+  their timestamps from the runtime's `TimeSource`.
+  `MemoryStore::spawn_with_time_source` and `AuditLog::spawn_with_time_source`
+  do the same for a store or log started by hand.
+- `ActonAIErrorKind` adds `Clock`.
 - A CLI run with no provider configured now says to run `acton-ai init`.
 
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside

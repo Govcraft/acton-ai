@@ -865,6 +865,7 @@ impl Identity {
                 audit: runtime
                     .audit()
                     .map(|(handle, config)| (handle.clone(), config.clone())),
+                time: runtime.time_source().clone(),
                 correlation_id: CorrelationId::new(),
                 conversation_id: prompt.conversation_id.clone(),
                 // The caller's id when one was supplied, so an embedder that

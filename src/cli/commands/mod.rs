@@ -8,6 +8,7 @@ pub mod init;
 pub mod introspect;
 pub mod run_job;
 pub mod sampling;
+pub mod serve;
 pub mod session;
 
 /// Use the same object and reserved-field checks for both commands and TOML.

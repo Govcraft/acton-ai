@@ -1675,6 +1675,7 @@ impl PromptBuilder {
             audit: runtime
                 .audit()
                 .map(|(handle, config)| (handle.clone(), config.clone())),
+            time: runtime.time_source().clone(),
             runtime,
             turn,
             turn_id,
@@ -1763,6 +1764,8 @@ fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) 
 #[derive(Debug, Clone)]
 struct TurnAuditContext {
     audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where the entry's timestamp comes from.
+    time: crate::clock::TimeSource,
     correlation_id: CorrelationId,
     conversation_id: Option<crate::types::ConversationId>,
     turn_id: TurnId,
@@ -1781,7 +1784,7 @@ impl TurnAuditContext {
     ) -> Option<TurnRecord> {
         let (_, config) = self.audit.as_ref()?;
         Some(TurnRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: self.time.now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
             conversation_id: self.conversation_id.clone(),
             user: config.user().map(str::to_string),
@@ -2017,6 +2020,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         // errors, or a clean rollout looks like an incident.
         Kind::TurnsNotAdmitted { .. } => "turns_not_admitted",
         Kind::Checkpoint { .. } => "checkpoint",
+        Kind::Clock { .. } => "clock",
     }
 }
 
