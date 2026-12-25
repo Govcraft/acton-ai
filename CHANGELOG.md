@@ -279,7 +279,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   killed with `SIGKILL`.
 - Ctrl+C ends `run-job`, `eval`, `heartbeat`, `serve` and a single-message
   `chat` with exit code 130 and stops the command they were running.
-  Closing the terminal does the same for the interactive chat. Without the
+  Closing the terminal does the same for these and for the interactive chat,
+  with exit code 129, unless acton-ai was started with `nohup`. Without the
   sandbox a command now has a process group of its own, so a host that
   embeds `BashTool` and is ended by a signal has to call the new
   `acton_sandbox::stop_all` before it exits, as the CLI does, to stop a

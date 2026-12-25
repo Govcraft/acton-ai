@@ -152,6 +152,10 @@ pub fn stop_all() {
 
 /// The commands this process is waiting for.
 ///
+/// State shared by the whole process, outside any actor, is an exception
+/// here and not a pattern to copy. The list has to be there when the program
+/// exits, and by then no actor is sure to run again.
+///
 /// Each function holds the lock until it is done. The program may exit as
 /// soon as [`close`] returns, and by then a command must neither be starting
 /// unseen nor be halfway through being stopped on another thread.
