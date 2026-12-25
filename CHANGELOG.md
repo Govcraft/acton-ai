@@ -173,6 +173,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Closing a session, checkpoint, memory or accounting database closed the same
   SQLite connection twice, the second time on memory already freed. The bug
   was in libsql 0.9 and is fixed in 0.10.0, which acton-ai now uses.
+- MCP servers reached by URL and telemetry export work on a system without CA
+  certificates, such as a slim container image. They use Mozilla's
+  certificates there, as the model clients do. Before, no such MCP server
+  connected, and a run with telemetry on crashed at startup, both even over
+  plain HTTP.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a
