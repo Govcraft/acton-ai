@@ -1329,18 +1329,33 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         conversation, or set `context_window_tokens` on the provider to the model's real \
         size so that history is cut to fit";
 
-    Some(match &error.kind {
-        Kind::AuthenticationFailed { .. } => {
-            "the API key was refused; check the key this provider is configured with".to_string()
-        }
-        Kind::InvalidRequest { reason } if says_too_large(reason) => TOO_LARGE.to_string(),
+    const REPLY_TOO_LARGE: &str = "the reply the model was asked for is longer than it can \
+        give; lower `max_tokens` on the provider";
+
+    // What the server said, for a refusal that may be about size. A server's
+    // own failure is not one, whatever its words.
+    let refusal = match &error.kind {
+        Kind::InvalidRequest { reason } => Some(reason.as_str()),
         Kind::ApiError {
             status_code,
             message,
             ..
-        } if *status_code == 413 || (*status_code < 500 && says_too_large(message)) => {
-            TOO_LARGE.to_string()
+        } if *status_code < 500 => Some(message.as_str()),
+        _ => None,
+    };
+    match refusal.map(size_named) {
+        Some(Size::Request) => return Some(TOO_LARGE.to_string()),
+        Some(Size::Reply) => return Some(REPLY_TOO_LARGE.to_string()),
+        Some(Size::Neither) | None => {}
+    }
+
+    Some(match &error.kind {
+        Kind::AuthenticationFailed { .. } => {
+            "the API key was refused; check the key this provider is configured with".to_string()
         }
+        Kind::ApiError {
+            status_code: 413, ..
+        } => TOO_LARGE.to_string(),
         Kind::InvalidRequest { .. } => {
             "the provider did not accept the request as valid for this model".to_string()
         }
@@ -1395,24 +1410,54 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
     })
 }
 
-/// Whether a server's refusal is about the size of the request. Servers
-/// agree on no code for it, so their words are searched for the few ways
-/// they say it.
-fn says_too_large(said: &str) -> bool {
+/// Which size a server's refusal is about, if any.
+#[derive(Debug, PartialEq, Eq)]
+enum Size {
+    /// The conversation does not fit the model's context window.
+    Request,
+    /// The limit set on the reply is more than the model can give.
+    Reply,
+    Neither,
+}
+
+/// Reads a server's refusal for the few ways servers say that something is
+/// too large. They agree on no code for it.
+///
+/// A refusal that names the context window is about the request, also when
+/// it names `max_tokens` on the way: some servers word a conversation that
+/// is too long as "your messages plus `max_tokens` exceed the context
+/// length". One that names only the reply limit is about that limit.
+fn size_named(said: &str) -> Size {
     let said = said.to_ascii_lowercase();
-    [
+    let says = |ways: &[&str]| ways.iter().any(|way| said.contains(way));
+    if says(&[
         "context length",
         "context_length",
         "context window",
         "context size",
         "maximum context",
         "too many tokens",
-        "too long",
-        "too large",
+        "prompt is too long",
+        "input is too long",
         "reduce the length",
-    ]
-    .iter()
-    .any(|way| said.contains(way))
+    ]) {
+        return Size::Request;
+    }
+    let too_much = says(&[
+        "too large",
+        "too long",
+        "too high",
+        "exceed",
+        "at most",
+        "maximum",
+    ]);
+    if says(&["max_tokens", "max_completion_tokens", "max_output_tokens"]) && too_much {
+        return Size::Reply;
+    }
+    if says(&["too large", "too long"]) {
+        return Size::Request;
+    }
+    Size::Neither
 }
 
 /// The model this provider is configured to use, or empty before it has been
@@ -1887,6 +1932,40 @@ mod tests {
         }
         // A failure of this program itself has nothing to act on.
         assert_eq!(failure_reason(&LLMError::shutting_down(), "qwen3"), None);
+    }
+
+    #[test]
+    fn a_reply_limit_that_is_too_large_points_at_max_tokens() {
+        for said in [
+            "max_tokens is too large",
+            "max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens",
+            "max_completion_tokens is too large: 50000. This model supports at most 16384",
+        ] {
+            let told = failure_reason(&LLMError::invalid_request(said), "m").expect("a reason");
+            assert!(told.contains("lower `max_tokens`"), "{said}: {told}");
+            assert!(!told.contains("shorten the conversation"), "{said}: {told}");
+        }
+        // The limit named with nothing said to be wrong with its size.
+        let told = failure_reason(&LLMError::invalid_request("max_tokens must be set"), "m")
+            .expect("a reason");
+        assert!(
+            told.contains("did not accept the request as valid"),
+            "{told}"
+        );
+    }
+
+    #[test]
+    fn a_context_window_that_is_full_wins_over_the_reply_limit_named_with_it() {
+        let said = "This model's maximum context length is 8192 tokens. However, you requested \
+                    9000 tokens (5000 in the messages, 4000 in max_tokens). Please reduce the \
+                    length of the messages or max_tokens.";
+        let told = failure_reason(&LLMError::invalid_request(said), "m").expect("a reason");
+        assert!(told.contains("larger than the model accepts"), "{told}");
+        assert!(!told.contains("lower `max_tokens`"), "{told}");
+        assert_eq!(
+            size_named("max_tokens exceeds the context window"),
+            Size::Request
+        );
     }
 
     #[test]
