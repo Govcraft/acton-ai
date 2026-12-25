@@ -22,6 +22,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads it with the next message.
 - `RunningCommand::take_stdout` and `take_stderr` in `acton-sandbox` hand out
   a command's output to be read while it runs.
+- A provider of `type = "ollama"` now speaks Ollama's own API through the
+  new `acton_llm::OllamaClient`, and has the model loaded with a context
+  window an agent can work in. Ollama gives a model 4096 tokens on a machine
+  with less than 24 GiB of video memory, which the built-in tools and the
+  system prompt nearly fill. The runtime now asks for 16,384, steps down to
+  8192 when that does not fit in memory, and keeps a size of 8192 or more
+  that the server already gives the model. `context_window_tokens` on the
+  provider is the size the model is loaded with, and the launch fails with
+  the server's own words when the model cannot have it. Every request names
+  the same size, so the model is not loaded again between a turn and a
+  summary. See
+  [Ollama](docs/src/app/docs/providers-and-configuration/page.md#ollama).
+- `LLMClient::settle_window` lets a client choose the context window its
+  server takes on each request. It answers with a
+  `acton_llm::WindowSettlement`: the model's limits, the size to name on
+  each request and anything the person running the model should be told.
+  The default reports `model_limits` and settles nothing.
+  `ClientRequest::context_window` carries the settled size to the client.
+- `DescribeModel` has a `wanted` field, the window the user set, and
+  `ModelDescription` has `notices` and `refusal`. A provider actor keeps the
+  window its client settled and names it on every request.
 - Three `TurnLifecycle` events say what happens to a turn's history.
   `ContextMeasured` is published on each round of a turn whose provider has
   a context window: the history's size and the room it has, both without the
@@ -77,9 +98,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A runtime warns at launch when a provider's context window leaves under
   8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`). The
   warning gives the size, says where it came from and names what to raise:
-  the server's own setting when the server reported the size, such as
-  `OLLAMA_CONTEXT_LENGTH`, and `context_window_tokens` when the size was
-  assumed. `ActonAI::small_window_notice` returns the same text, and
+  how the server comes to load the model with more when the server reported
+  the size, such as `--ctx-size` for llama.cpp, and `context_window_tokens`
+  when the size was assumed. `ActonAI::small_window_notice` returns the same text, and
   `memory::small_window_notice` builds it.
 - `LLMRequest` and `acton_llm::ClientRequest` have a `max_tokens` field, the
   most a reply may take when that is less than the provider's own limit. The
@@ -475,6 +496,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** `ProviderType::ollama()` returns the new
+  `ProviderType::Ollama` variant, and `ProviderConfig::ollama` and
+  `ActonAIBuilder::ollama_at` build the client for Ollama's own API. Its
+  default address is `http://localhost:11434`, without `/v1`. An address
+  written with a trailing `/v1` names the same server, so existing
+  configurations keep working against Ollama. A `type = "ollama"` provider
+  pointed at a server that is not Ollama, such as llama.cpp or LM Studio, no
+  longer launches: the error names `type = "openai-compatible"` with the
+  server's `/v1` address, which is the configuration for it. Use the same
+  configuration to keep reaching Ollama through its OpenAI-compatible
+  endpoint.
+- Launching with an Ollama provider now loads the model, where it used to
+  only read its size, and may load it a second time with a larger window.
+  The model then takes more memory than at the server's default: about 5.1
+  GiB where it took 3.3 for `qwen3:4b`.
 - The interactive chat starts with the name in block letters two rows high,
   "ACTON" in the violet of the website's logo, with an empty row above and
   below them in a window of at least 16 rows. The facts under it are the

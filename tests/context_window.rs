@@ -717,7 +717,7 @@ async fn a_file_too_large_for_a_small_window_is_read_in_part_and_the_model_is_to
         .small_window_notice("local")
         .expect("6,144 tokens for a prompt is worth a warning");
     assert!(notice.contains("8192 tokens"), "{notice}");
-    assert!(notice.contains("OLLAMA_CONTEXT_LENGTH"), "{notice}");
+    assert!(notice.contains("--ctx-size"), "{notice}");
 
     let file: String = (1..=1_500)
         .map(|n| format!("{n:>5}: let value_{n} = compute({n});\n"))

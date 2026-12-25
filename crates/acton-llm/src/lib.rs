@@ -30,6 +30,8 @@ mod anthropic;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "transport")]
+mod ollama;
+#[cfg(feature = "transport")]
 mod openai;
 #[cfg(feature = "transport")]
 mod sse;
@@ -42,7 +44,11 @@ pub use anthropic::AnthropicClient;
 #[cfg(feature = "client")]
 pub use async_trait::async_trait;
 #[cfg(feature = "client")]
-pub use client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+pub use client::{
+    ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent, WindowSettlement,
+};
+#[cfg(feature = "transport")]
+pub use ollama::{OllamaClient, OLLAMA_DEFAULT_WINDOW, OLLAMA_WORKABLE_WINDOW};
 #[cfg(feature = "transport")]
 pub use openai::OpenAIClient;
 #[cfg(feature = "transport")]
@@ -70,6 +76,9 @@ pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMEr
         }
         ProviderType::OpenAI { base_url } => {
             OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
+        }
+        ProviderType::Ollama { base_url } => {
+            OllamaClient::new(base_url, config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
         }
         ProviderType::Custom => Err(LLMError::invalid_config(
             "provider_type",
@@ -116,7 +125,7 @@ mod tests {
         for (config, protocol) in [
             (ProviderConfig::anthropic("key"), "anthropic"),
             (ProviderConfig::openai("key"), "openai"),
-            (ProviderConfig::ollama("model"), "openai"),
+            (ProviderConfig::ollama("model"), "ollama"),
             (custom, "openai"),
         ] {
             assert_eq!(build_client(&config)?.provider_name(), protocol);

@@ -80,7 +80,7 @@ async fn extra_body_keeps_provider_defaults_local_during_failover() {
         extra_body = {{ lora = [{{ id = 0, scale = 1 }}], priority = 1 }}
 
         [providers.backup]
-        type = "ollama"
+        type = "openai-compatible"
         base_url = "{}"
         model = "base"
         extra_body = {{ keep_alive = "1m", priority = 2 }}

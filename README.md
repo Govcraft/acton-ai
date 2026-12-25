@@ -69,7 +69,7 @@ Download the [CLI for your platform](https://github.com/Govcraft/acton-ai/releas
 [providers.local]
 type = "ollama"
 model = "qwen3:4b-instruct"
-base_url = "http://127.0.0.1:11434/v1"
+base_url = "http://127.0.0.1:11434"
 
 [jobs.summarize]
 system_prompt = "Summarize the warehouse update in one sentence."

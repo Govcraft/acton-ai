@@ -3,21 +3,41 @@
 use acton_llm::ModelLimits;
 use acton_reactive::prelude::*;
 
-/// Asks a provider actor what the server says its model can take.
+/// Asks a provider actor to settle how much its model takes.
 ///
 /// The provider owns the client, so it is the one that can ask the server.
 /// The question goes out on the provider's task tracker rather than in the
 /// handler, so a slow server delays this answer and nothing else in the
 /// provider's mailbox.
 ///
-/// A runtime asks once, when it starts, and only for a provider whose
-/// window it was not told and could not look up.
+/// For most servers this only reads what the server says. A server that
+/// takes the window on each request, as Ollama's own API does, is asked for
+/// one here: the model is loaded with it, and the provider names the window
+/// that was settled on every request it sends from then on.
+///
+/// A runtime asks once, when it starts.
 ///
 /// ```rust,ignore
-/// let described = provider.ask(DescribeModel).await?;
+/// let described = provider.ask(DescribeModel::default()).await?;
 /// ```
 #[acton_message]
-pub struct DescribeModel;
+#[derive(Default, PartialEq, Eq)]
+pub struct DescribeModel {
+    /// The context window the user set for this provider, when they set one.
+    ///
+    /// A server that takes the window on each request is asked for exactly
+    /// this, and the answer carries a [`refusal`](ModelDescription::refusal)
+    /// when the model cannot have it.
+    pub wanted: Option<usize>,
+}
+
+impl DescribeModel {
+    /// Asks with the window the user set.
+    #[must_use]
+    pub const fn wanting(tokens: Option<usize>) -> Self {
+        Self { wanted: tokens }
+    }
+}
 
 impl Request for DescribeModel {
     type Response = ModelDescription;
@@ -25,10 +45,18 @@ impl Request for DescribeModel {
 
 /// A provider's answer to [`DescribeModel`].
 #[acton_message]
-#[derive(PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ModelDescription {
     /// What the server says about the provider's model, when it says.
     pub limits: Option<ModelLimits>,
     /// The same for the provider's fallback model, when it has one.
     pub fallback_limits: Option<ModelLimits>,
+    /// What the person running the model should know about the window that
+    /// was settled: that a smaller one was loaded because the larger did not
+    /// fit, for one.
+    pub notices: Vec<String>,
+    /// Why the model cannot have the window that was
+    /// [`wanted`](DescribeModel::wanted), or why its server cannot be used
+    /// as configured. A runtime does not start with one.
+    pub refusal: Option<String>,
 }

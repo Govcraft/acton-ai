@@ -119,6 +119,25 @@ Three more changes come with it:
 
 To use your client as a provider, see [Custom Model Clients](/docs/custom-model-clients).
 
+## Ollama providers speak Ollama's own API
+
+A provider of `type = "ollama"`, `ProviderConfig::ollama` and `ActonAIBuilder::ollama_at` used to reach Ollama through its OpenAI-compatible endpoint at `/v1`. They now use Ollama's own API, which is the only one that can set the context window. See [Ollama](/docs/providers-and-configuration#ollama) for the whole behaviour.
+
+What changes for you:
+
+- **The model is loaded with a larger window.** With nothing set, a model the server would give fewer than 8192 tokens is loaded with 16,384, or 8192 when that does not fit in memory. It takes more memory: `qwen3:4b` goes from 3.3 GiB at 4096 tokens to 5.1 GiB at 16,384. To keep the old size, set `context_window_tokens = 4096` on the provider.
+- **`context_window_tokens` is now the size the model is loaded with.** If the model cannot be loaded with it, the launch fails and says why. Before, a size larger than the server's made Ollama cut prompts without an error.
+- **The launch loads the model.** The first launch waits for the model to load, once or twice. Later launches find it loaded.
+- **Your address keeps working.** `base_url = "http://localhost:11434/v1"` names the same server as `http://localhost:11434`. New configurations leave `/v1` off.
+- **A server that is not Ollama needs another type.** If `type = "ollama"` points at llama.cpp, LM Studio or vLLM, the launch now fails. Change the provider to `type = "openai-compatible"` and keep the `/v1` address. In code, use `ProviderConfig::openai_compatible(url, model)`.
+- **To stay on Ollama's OpenAI-compatible endpoint,** use `type = "openai-compatible"` with `base_url = "http://localhost:11434/v1"`. The window is then the server's to set, with `OLLAMA_CONTEXT_LENGTH`.
+- **In code,** `ProviderType::ollama()` returns the new `ProviderType::Ollama { base_url }` variant where it returned `ProviderType::OpenAI`. `ProviderConfig::ollama(model).base_url` is `http://localhost:11434`.
+- **Tool choice.** Ollama's own API has no field that forces a tool call. Naming one tool offers the model only that tool.
+
+A custom `LLMClient` needs no change. To have yours choose a window its server takes on each request, implement `settle_window` and read `ClientRequest::context_window`.
+
+`DescribeModel` is now a struct. Write `DescribeModel::default()` where you wrote `DescribeModel`, and add `..Default::default()` if you build a `ModelDescription`.
+
 ## Images in tool results
 
 A tool result that is a list of content blocks with an image in it is now shown to the model as text and images. This is the shape MCP servers return, so a model that was sent a screenshot as base64 text now sees the screenshot. Nothing changes for results that are not in this shape. To return an image from your own tool, see [Returning images from a tool](/docs/tools-and-streaming#returning-images-from-a-tool).
