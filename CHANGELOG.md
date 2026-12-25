@@ -205,6 +205,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PromptBuilder::max_repeated_rounds`, `ActonAIBuilder::max_repeated_rounds`
   or `max_repeated_rounds` under `[defaults]`; 0 turns the check off.
   `TurnLifecycle::RoundsRepeating` is published each time the model is told.
+- `update_plan` says so when a call changes nothing. A model that sends the
+  plan the turn already holds gets `status: "unchanged"` and a `message` that
+  names the step to do next, the one in progress or else the first pending
+  one, instead of `"recorded"` again. A plan with a new step, status or note
+  is recorded as before. `Plan::next_open()` returns that step.
 - The CLI exits with the new code 9, `no_progress`, when a run is stopped for
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working

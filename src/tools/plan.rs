@@ -624,6 +624,17 @@ impl Plan {
             .find(|step| step.status() == PlanStepStatus::InProgress)
     }
 
+    /// The step to work on next: the one in progress, or failing that the
+    /// first one still pending. `None` once every step is finished.
+    #[must_use]
+    pub fn next_open(&self) -> Option<&PlanStep> {
+        self.in_progress().or_else(|| {
+            self.steps
+                .iter()
+                .find(|step| step.status() == PlanStepStatus::Pending)
+        })
+    }
+
     /// How many steps are finished.
     #[must_use]
     pub fn completed_count(&self) -> usize {
@@ -819,6 +830,47 @@ mod tests {
 
         assert!(plan.is_complete());
         assert!(plan.in_progress().is_none());
+    }
+
+    #[test]
+    fn the_next_open_step_is_the_one_in_progress_or_else_the_first_pending() {
+        let working = Plan::parse(
+            &[
+                raw("one", PlanStepStatus::Pending),
+                raw("two", PlanStepStatus::InProgress),
+            ],
+            None,
+        )
+        .expect("valid");
+        assert_eq!(
+            working.next_open().map(|step| step.title().as_str()),
+            Some("two"),
+            "the step in progress comes before an earlier pending one"
+        );
+
+        let idle = Plan::parse(
+            &[
+                raw("one", PlanStepStatus::Completed),
+                raw("two", PlanStepStatus::Pending),
+                raw("three", PlanStepStatus::Pending),
+            ],
+            None,
+        )
+        .expect("valid");
+        assert_eq!(
+            idle.next_open().map(|step| step.title().as_str()),
+            Some("two")
+        );
+
+        let done = Plan::parse(
+            &[
+                raw("one", PlanStepStatus::Completed),
+                raw("two", PlanStepStatus::Completed),
+            ],
+            None,
+        )
+        .expect("valid");
+        assert!(done.next_open().is_none());
     }
 
     #[test]

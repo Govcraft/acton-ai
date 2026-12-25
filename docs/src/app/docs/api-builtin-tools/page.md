@@ -566,7 +566,9 @@ single-step plan, and update the plan right after completing each step.
 }
 ```
 
-**Returns:** `{ status: "recorded", plan, completed, total }`
+**Returns:** `{ status: "recorded", plan, completed, total }`, or
+`{ status: "unchanged", plan, completed, total, message }` when the plan is the
+one the turn already holds
 
 **Behavior:**
 - The model sends the **whole** plan every time, not a diff.
@@ -581,6 +583,14 @@ single-step plan, and update the plan right after completing each step.
 - The prompt round loop owns the turn's current plan: it carries across every
   round of the tool loop, and the turn's final plan is returned on
   `CollectedResponse::plan`.
+- A plan sent again with the same steps, statuses and note changes nothing.
+  The result says so with `status: "unchanged"`, and its `message` names the
+  step to do next: the one in progress, or else the first pending one
+  (`Plan::next_open()`). When every step is completed, it asks for the answer
+  instead. A model that has lost its place between planning and doing gets
+  something to act on. The comparison is made by the round loop, which marks
+  the repeat in the call's arguments as `_unchanged: true`, so a run record
+  shows that key on such a call. The plan is still broadcast.
 - Every accepted plan is broadcast on the broker as a `PlanUpdated` message
   (defined in `acton_ai::messages`, alongside the other stream and lifecycle
   events) carrying the turn ID, the round's correlation ID, the tool call ID,
