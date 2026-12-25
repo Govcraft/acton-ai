@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels that pull request's older run, so a
+# string of pushes pays for one run, not one each. A push to main gets a group
+# of its own: nothing cancels it and it waits behind nothing, so every commit
+# on main still gets its full run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -67,27 +75,26 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
-  # Full cross-platform matrix: compile + test on every supported target.
-  # Only runs on push to main (expensive).
-  matrix:
+  # Windows and macOS: compile + test on the two operating systems the Linux
+  # quick check cannot stand in for. Runs on every PR and on pushes to main, so
+  # a change that only breaks there is caught before it merges.
+  #
+  # One lane per operating system. The free plan runs at most five macOS jobs
+  # at a time across the whole account, so a second macOS lane on every push to
+  # every open PR would mostly add queueing. Intel macOS still runs on main.
+  windows-macos:
     name: ${{ matrix.target }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
           - target: aarch64-apple-darwin
             runner: macos-15
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-    steps:
+    steps: &target-steps
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -107,6 +114,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          # A PR restores the cache its lane saved on main and saves none of
+          # its own. Every open PR saving a copy per lane would push main's
+          # caches out of the repository's cache allowance, and then every run
+          # would build from nothing.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -117,3 +129,22 @@ jobs:
         # --no-fail-fast: a red lane should report every failure it has in
         # one run, not one per push.
         run: cargo nextest run --workspace --no-fail-fast --target ${{ matrix.target }}
+
+  # The rest of the cross-platform matrix: with the lanes above, compile + test
+  # on every supported target. Only runs on push to main (expensive).
+  matrix:
+    name: ${{ matrix.target }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    steps: *target-steps
