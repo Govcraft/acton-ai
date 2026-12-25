@@ -106,6 +106,7 @@ devices/agent/run.sh native
 | Restrict tools and record approvals | [Tool policies and audit logs](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/tools.md) |
 | Set spending limits and configure failover | [Providers and budgets](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md) |
 | Inspect a running agent or drain requests | [Runtime operations](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/operations.md) |
+| Test an agent without a live model | [Testing guide](https://govcraft.github.io/acton-ai/docs/testing) |
 | Coordinate agents with different tools | [Multi-agent example](https://github.com/Govcraft/acton-ai/blob/main/examples/multi_agent.rs) |
 | Use individual libraries or embed a controller | [Standalone crates and device recovery](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/devices.md) |
 

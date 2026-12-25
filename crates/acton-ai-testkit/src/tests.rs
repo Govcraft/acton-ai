@@ -1,0 +1,232 @@
+//! Pins the wire format, which has to keep matching what real clients parse.
+
+use super::*;
+
+/// Pins the SSE shape this harness renders.
+///
+/// Every suite that uses the mock is really asserting against the parser in
+/// `crates/acton-llm/src/openai.rs`. This test is the thing that notices when
+/// the two drift.
+#[test]
+fn scripted_rounds_render_the_wire_shape_the_client_parses() {
+    let body = Round::text("hello")
+        .with_tool_call("call_1", "echo", json!({"value": "hi"}))
+        .with_cached_usage(100, 5, 40)
+        .to_sse();
+
+    let chunks: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("every chunk must be valid JSON"))
+        .collect();
+
+    // Tool-call arguments ride as a JSON-encoded *string*, not an object.
+    let tool_call = &chunks[1]["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(
+        tool_call["function"]["arguments"],
+        json!(r#"{"value":"hi"}"#)
+    );
+
+    // A round with tool calls must finish as `tool_calls`, or the client
+    // never flushes the accumulated call.
+    let finish = &chunks[2];
+    assert_eq!(finish["choices"][0]["finish_reason"], json!("tool_calls"));
+
+    // The usage chunk comes *after* the finish chunk and carries an EMPTY
+    // `choices` array — the case the parser has to tolerate.
+    let usage = chunks.last().expect("a usage chunk must be present");
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(usage["usage"]["prompt_tokens"], json!(100));
+    assert_eq!(usage["usage"]["completion_tokens"], json!(5));
+    assert_eq!(
+        usage["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(40)
+    );
+
+    // `Round::with_usage` is the same path with no cache split.
+    let plain = Round::text("hi")
+        .with_usage(7, 8)
+        .with_reasoning("plan", 3)
+        .to_sse();
+    assert!(plain.contains(r#""reasoning_content":"plan""#), "{plain}");
+    assert!(
+        plain.contains(r#""completion_tokens_details":{"reasoning_tokens":3}"#),
+        "{plain}"
+    );
+    assert!(plain.contains(r#""prompt_tokens":7"#), "{plain}");
+    let repeated = Round::text("hi")
+        .with_usage(7, 8)
+        .with_usage_finish_reason("stop")
+        .to_sse();
+    assert_eq!(repeated.matches(r#""finish_reason":"stop""#).count(), 2);
+    let truncated = Round::text("partial").with_finish_reason("length").to_sse();
+    assert!(
+        truncated.contains(r#""finish_reason":"length""#),
+        "{truncated}"
+    );
+    assert!(
+        plain.ends_with("data: [DONE]\n\n"),
+        "the stream must terminate"
+    );
+}
+
+/// Pins the shape of a stream that dies mid-flight.
+///
+/// The whole point of [`Round::mid_stream_error`] is what it does NOT send:
+/// no finish chunk, no `[DONE]` sentinel — the in-band error event is the
+/// last thing on the wire, exactly as a hosted provider's dropped stream
+/// looks after the 200 headers have already gone out.
+#[test]
+fn a_mid_stream_error_round_dies_without_finishing() {
+    let body = Round::mid_stream_error("partial ", "connection reset").to_sse();
+
+    assert!(body.contains(r#""content":"partial ""#), "{body}");
+    assert!(
+        body.contains(r#""message":"connection reset""#),
+        "the error event must carry the scripted message: {body}"
+    );
+    assert!(
+        !body.contains("[DONE]") && !body.contains("finish_reason"),
+        "a dying stream must never look finished: {body}"
+    );
+}
+
+#[test]
+fn request_helpers_read_a_captured_body() {
+    let request = json!({
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "echo", "parameters": {"type": "object"}}},
+        ],
+    });
+    assert!(tool_named(&request, "echo").is_some());
+    assert!(tool_named(&request, "missing").is_none());
+    assert_eq!(tool_results(&request), ["42"]);
+    assert!(tool_named(&json!({}), "echo").is_none());
+    assert!(tool_results(&json!({})).is_empty());
+}
+
+/// Pins the failure shapes the harness serves, and that the client turns each
+/// into the error the failover machinery keys off.
+///
+/// A 500 must be terminal and a 429 must carry its `retry-after`; if either
+/// drifts, the circuit-breaker and degradation suites would still pass while
+/// testing something else entirely.
+#[tokio::test]
+async fn scripted_failures_come_back_as_the_statuses_they_claim() {
+    let server = MockServer::start(vec![
+        Round::server_error(),
+        Round::rate_limited(7),
+        Round::text("recovered"),
+    ])
+    .await;
+    let url = format!("{}/chat/completions", server.base_url());
+    let client = reqwest::Client::new();
+    let body = json!({"model": "mock-model", "messages": []});
+
+    let first = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("the mock must answer");
+    assert_eq!(first.status().as_u16(), 500);
+    assert!(
+        first.headers().get(header::RETRY_AFTER).is_none(),
+        "a 500 must not look retriable"
+    );
+
+    let second = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("the mock must answer");
+    assert_eq!(second.status().as_u16(), 429);
+    assert_eq!(
+        second
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("7"),
+        "without this header the client has no rate limit to honour"
+    );
+
+    // A failure round consumes its slot, so the script advances past it.
+    let third = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("the mock must answer");
+    assert_eq!(third.status().as_u16(), 200);
+
+    assert_eq!(
+        server.models_requested(),
+        vec![
+            "mock-model".to_string(),
+            "mock-model".to_string(),
+            "mock-model".to_string()
+        ],
+        "every request, including the refused ones, is logged with its model"
+    );
+}
+
+/// A request that does not ask for a stream has to see the same round.
+#[tokio::test]
+async fn a_whole_response_carries_everything_the_round_scripted() {
+    let server = MockServer::start(vec![
+        Round::text("hi")
+            .with_reasoning("plan", 3)
+            .with_cached_usage(100, 5, 40),
+        Round::text("no usage"),
+        Round::mid_stream_error("partial", "connection reset"),
+    ])
+    .await;
+    let post = || async {
+        reqwest::Client::new()
+            .post(format!("{}/chat/completions", server.base_url()))
+            .json(&json!({"model": "mock-model", "messages": []}))
+            .send()
+            .await
+            .expect("the mock must answer")
+    };
+
+    let full: Value = post().await.json().await.expect("JSON");
+    let message = &full["choices"][0]["message"];
+    assert_eq!(message["content"], "hi");
+    assert_eq!(message["reasoning_content"], "plan");
+    let usage = &full["usage"];
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 40);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 3);
+
+    let silent: Value = post().await.json().await.expect("JSON");
+    assert_eq!(silent["usage"], Value::Null);
+    assert_eq!(server.remaining_rounds(), 1);
+
+    let broken = post().await;
+    assert_eq!(broken.status().as_u16(), 500);
+    let broken: Value = broken.json().await.expect("JSON");
+    assert_eq!(broken["error"]["message"], "connection reset");
+}
+
+#[tokio::test]
+async fn a_request_past_the_script_is_an_error_not_a_hang() {
+    let server = MockServer::start(vec![]).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/chat/completions", server.base_url()))
+        .json(&json!({"model": "mock-model", "messages": []}))
+        .send()
+        .await
+        .expect("the mock must answer");
+
+    assert_eq!(response.status().as_u16(), 500);
+    let body = response.text().await.expect("a body");
+    assert!(body.contains("no scripted round #0"), "{body}");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.remaining_rounds(), 0);
+}
