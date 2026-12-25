@@ -31,6 +31,73 @@ pub(crate) enum Tone {
     Emph,
     /// Text that stands for an address.
     Link,
+    /// A heading of the answer. The first two levels take the product's
+    /// colour, so a long answer can be skimmed by its headings.
+    Title,
+    /// A word of a programming language's own, in a code block.
+    Keyword,
+    /// Text a program holds as data: a string in a code block.
+    Quoted,
+    /// A number or a named constant in a code block.
+    Number,
+    /// A note for the reader in a code block.
+    Comment,
+    /// The name of a type, of a function being called or of a setting.
+    Name,
+    /// Text a command printed, in the colours the command gave it.
+    Shown(Paint),
+}
+
+/// One of a terminal's colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Color {
+    /// A colour of the terminal's own palette. The first sixteen follow the
+    /// person's theme.
+    Indexed(u8),
+    /// A colour given as red, green and blue.
+    Rgb(u8, u8, u8),
+}
+
+/// How a command asked for a run of its text to look. This is all a command
+/// can ask of the chat's terminal: colours and a few ways to stress text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Paint {
+    pub ink: Option<Color>,
+    pub ground: Option<Color>,
+    pub bold: bool,
+    pub faint: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub struck: bool,
+}
+
+impl Paint {
+    /// The parameters of the one escape sequence that turns this on. Empty
+    /// when the text is to look like any other.
+    pub(crate) fn codes(self) -> String {
+        let mut codes: Vec<String> = [
+            (self.bold, "1"),
+            (self.faint, "2"),
+            (self.italic, "3"),
+            (self.underline, "4"),
+            (self.inverse, "7"),
+            (self.struck, "9"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, code)| (*code).to_string())
+        .collect();
+        let colour = |colour: Color, dark: u16, bright: u16, other: u16| match colour {
+            Color::Indexed(n @ 0..=7) => (dark + u16::from(n)).to_string(),
+            Color::Indexed(n @ 8..=15) => (bright + u16::from(n) - 8).to_string(),
+            Color::Indexed(n) => format!("{other};5;{n}"),
+            Color::Rgb(r, g, b) => format!("{other};2;{r};{g};{b}"),
+        };
+        codes.extend(self.ink.map(|ink| colour(ink, 30, 90, 38)));
+        codes.extend(self.ground.map(|ground| colour(ground, 40, 100, 48)));
+        codes.join(";")
+    }
 }
 
 /// A run of text in one tone.

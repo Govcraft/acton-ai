@@ -13,6 +13,7 @@
 
 use serde_json::Value;
 
+use super::ansi::Shown;
 use super::text::{count, truncate, Line, Tone};
 
 /// The most rows of a diff shown under an edit.
@@ -232,20 +233,24 @@ fn one_row(text: &str, tone: Tone) -> Vec<Line> {
 /// The start and the end of what a command printed: the end is where a
 /// test run or a build says how it went.
 fn excerpt(printed: &str) -> Vec<Line> {
-    let rows: Vec<&str> = printed
+    // Every line is read, also those left out below: a colour the command
+    // turned on in one of them still holds in the lines that are shown.
+    let mut shown = Shown::default();
+    let mut rows: Vec<Line> = printed
         .lines()
-        .map(str::trim_end)
-        .filter(|row| !row.trim().is_empty())
+        .map(|row| shown.line(row.trim_end(), Tone::Dim))
+        .filter(|row| !row.text().trim().is_empty())
         .collect();
-    let dim = |row: &&str| Line::dim(*row);
     if rows.len() <= OUTPUT_ROWS {
-        return rows.iter().map(dim).collect();
+        return rows;
     }
     let tail = OUTPUT_ROWS - 2;
-    let mut shown: Vec<Line> = rows.iter().take(1).map(dim).collect();
-    shown.push(Line::dim(more_lines(rows.len() - 1 - tail)));
-    shown.extend(rows[rows.len() - tail..].iter().map(dim));
-    shown
+    let left_out = rows.len() - 1 - tail;
+    let end = rows.split_off(rows.len() - tail);
+    rows.truncate(1);
+    rows.push(Line::dim(more_lines(left_out)));
+    rows.extend(end);
+    rows
 }
 
 fn lines(n: u64) -> String {
@@ -503,6 +508,36 @@ mod tests {
         assert!(failed);
         assert_eq!(note, "exit 2");
         assert_eq!(body, ["ERROR: file not found: tests/"]);
+    }
+
+    #[test]
+    fn a_command_keeps_its_colours_and_nothing_else_it_sent_the_terminal() {
+        let (_, _, body) = shown(
+            json!({}),
+            json!({
+                "exit_code": 0,
+                "stdout": "\u{1b}[31mRed\u{1b}[0m \u{1b}[2J\u{1b}]0;title\u{7}and plain\n",
+                "stderr": ""
+            }),
+        );
+        assert_eq!(body, ["Red and plain"]);
+    }
+
+    #[test]
+    fn a_colour_set_in_a_line_left_out_still_holds_below_it() {
+        let mut printed = String::from("first\n\u{1b}[32m");
+        for n in 0..40 {
+            printed.push_str(&format!("row {n}\n"));
+        }
+        let view = view(
+            &json!({}),
+            true,
+            "",
+            Some(&json!({ "exit_code": 0, "stdout": printed })),
+        );
+        let last = view.body.last().expect("a row");
+        assert_eq!(last.text(), "row 39");
+        assert!(matches!(last.0[0].tone, Tone::Shown(_)), "{last:?}");
     }
 
     #[test]

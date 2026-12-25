@@ -15,9 +15,11 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cli::approval::Answer;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
+use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
 use crate::tools::plan::{Plan, PlanStepStatus};
+use crate::types::TurnId;
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
@@ -277,6 +279,8 @@ pub(crate) struct Screen {
     context: Option<(u64, u64)>,
     /// Whether this turn has already said that old messages were left out.
     said_trimmed: bool,
+    /// The turn the chat itself is running, once it has started.
+    own_turn: Option<TurnId>,
     effects: Vec<Effect>,
 }
 
@@ -311,6 +315,7 @@ impl Screen {
             context_used: 0,
             context: None,
             said_trimmed: false,
+            own_turn: None,
             effects: Vec::new(),
         }
     }
@@ -374,6 +379,49 @@ impl Screen {
         }
     }
 
+    /// Something happened to a turn. Returns whether the screen changed.
+    ///
+    /// Only the chat's own turn counts. A turn the model delegates to
+    /// another agent publishes the same events about its own history, and
+    /// its context is not this conversation's.
+    pub(crate) fn lifecycle(&mut self, event: &TurnLifecycle, now: Instant) -> bool {
+        if let TurnLifecycle::TurnStarted { turn_id } = event {
+            // The chat's turn is the first to start after its message was
+            // sent; any other starts inside it.
+            if self.turn.is_some() && self.own_turn.is_none() {
+                self.own_turn = Some(turn_id.clone());
+            }
+            return false;
+        }
+        let (TurnLifecycle::ContextCompacting { turn_id }
+        | TurnLifecycle::ContextCompacted { turn_id, .. }
+        | TurnLifecycle::ContextTrimmed { turn_id, .. }
+        | TurnLifecycle::ContextMeasured { turn_id, .. }) = event
+        else {
+            return false;
+        };
+        if self.own_turn.as_ref() != Some(turn_id) {
+            return false;
+        }
+        match event {
+            TurnLifecycle::ContextCompacting { .. } => self.summarizing(now),
+            TurnLifecycle::ContextCompacted {
+                tokens_before,
+                tokens_after,
+                messages_elided,
+                ..
+            } => self.summarized(*messages_elided, *tokens_before, *tokens_after, now),
+            TurnLifecycle::ContextTrimmed { .. } => self.trimmed(),
+            TurnLifecycle::ContextMeasured {
+                history_tokens,
+                history_room,
+                ..
+            } => self.context(*history_tokens, *history_room),
+            _ => {}
+        }
+        true
+    }
+
     /// How large the conversation is and how much room the model has for
     /// it, after its instructions, its tools and its reply are taken out.
     pub(crate) fn context(&mut self, used: u64, room: u64) {
@@ -383,6 +431,7 @@ impl Screen {
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
         self.said_trimmed = false;
+        self.own_turn = None;
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -725,7 +774,8 @@ impl Screen {
         head.push(Tone::Strong, invocation.tool_name.replace('\n', " "));
         head.push(Tone::Dim, "  needs your OK");
         self.print(Block::Tool, head, 6);
-        for row in question::rows(invocation) {
+        let shown = question::rows(invocation);
+        for row in shown.rows {
             let mut line = Line::plain("      ");
             line.0.extend(row.0);
             self.print(Block::Tool, line, 8);
@@ -736,7 +786,7 @@ impl Screen {
             .find(|tool| tool.id == invocation.tool_call_id)
         {
             tool.waiting = true;
-            tool.seen = question::shows_an_edit(invocation);
+            tool.seen = shown.whole_edit;
         }
         self.asking.push_back(Asking {
             ticket,
@@ -1754,6 +1804,47 @@ mod tests {
     }
 
     #[test]
+    fn only_the_chats_own_turn_moves_its_context_figure() {
+        let now = Instant::now();
+        let (own, other) = (TurnId::new(), TurnId::new());
+        let measured = |turn_id: &TurnId, history_tokens| TurnLifecycle::ContextMeasured {
+            turn_id: turn_id.clone(),
+            history_tokens,
+            history_room: 1_000,
+        };
+        let mut screen = screen();
+        screen.turn_began(now);
+        // The chat's turn starts first; a turn it delegates starts inside.
+        for turn_id in [&own, &other] {
+            screen.lifecycle(
+                &TurnLifecycle::TurnStarted {
+                    turn_id: turn_id.clone(),
+                },
+                now,
+            );
+        }
+        assert!(screen.lifecycle(&measured(&own, 250), now));
+        assert!(!screen.lifecycle(&measured(&other, 990), now));
+        assert!(!screen.lifecycle(
+            &TurnLifecycle::ContextTrimmed {
+                turn_id: other,
+                tokens_before: 2,
+                tokens_available: 1,
+                messages_before: 2,
+                messages_after: 1,
+            },
+            now
+        ));
+        screen.turn_over(Ended::Completed, now);
+        let lines = printed(&screen.take_effects());
+        assert!(
+            !lines.iter().any(|line| line.contains("context is full")),
+            "{lines:?}"
+        );
+        assert!(status(&screen, now).ends_with("25% context · /help"));
+    }
+
+    #[test]
     fn a_summary_is_named_while_it_runs_and_reported_when_it_is_done() {
         let now = Instant::now();
         let mut screen = screen();
@@ -2246,7 +2337,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tones, [Tone::Strong, Tone::Strong, Tone::Accent]);
+        assert_eq!(tones, [Tone::Title, Tone::Strong, Tone::Accent]);
     }
 
     #[test]

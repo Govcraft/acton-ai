@@ -69,26 +69,49 @@ const CHANGE_TAIL_ROWS: usize = 20;
 /// line is still shown.
 const COMPARE_FOR: Duration = Duration::from_millis(200);
 
-/// What the pinned chat shows before a question: the call's arguments, with
-/// the change a file edit or a file write would make drawn as a diff.
+/// The longest row of a change shown before a question. A minified file is
+/// one line, and must not fill the scrollback.
+const ROW_MAX_CHARS: usize = 400;
+
+/// How much of a cut row is taken from its end.
+const ROW_TAIL_CHARS: usize = 100;
+
+/// What the pinned chat shows before a question.
+pub(super) struct Shown {
+    /// The call's arguments, with the change a file edit or a file write
+    /// would make drawn as a diff.
+    pub rows: Vec<Line>,
+    /// Whether the rows hold every line of an edit, whole. The person has
+    /// then read the change, and its result need not draw it again.
+    pub whole_edit: bool,
+}
+
+/// The call's arguments, with the change a file edit or a file write would
+/// make drawn as a diff.
 ///
-/// The rule of [`describe`] holds here too. Every argument is shown, the
-/// two texts of an edit line by line, and a change too long to show whole
-/// keeps its start and its end and says how many rows are missing.
+/// The rule of [`describe`] holds here too. Every argument is shown and the
+/// two texts of an edit line by line. A change with too many rows keeps its
+/// start and its end and says how many rows are missing, and so does a row
+/// that is too long.
 #[must_use]
-pub(super) fn rows(invocation: &ToolInvocation) -> Vec<Line> {
+pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     let plain = |text: String| -> Vec<Line> { text.lines().map(Line::plain).collect() };
+    let as_written = |invocation: &ToolInvocation| Shown {
+        rows: plain(describe(invocation)),
+        whole_edit: false,
+    };
     let serde_json::Value::Object(fields) = &invocation.arguments else {
-        return plain(describe(invocation));
+        return as_written(invocation);
     };
     let text = |name: &str| fields.get(name).and_then(serde_json::Value::as_str);
-    let (change, drawn): (Vec<Line>, &[&str]) = match (text("old_string"), text("new_string")) {
-        (Some(old), Some(new)) => (compared(old, new), &["old_string", "new_string"]),
-        _ => match text("content") {
-            Some(content) => (compared("", content), &["content"]),
-            None => return plain(describe(invocation)),
-        },
-    };
+    let (change, drawn, edit): (Change, &[&str], bool) =
+        match (text("old_string"), text("new_string")) {
+            (Some(old), Some(new)) => (compared(old, new), &["old_string", "new_string"], true),
+            _ => match text("content") {
+                Some(content) => (compared("", content), &["content"], false),
+                None => return as_written(invocation),
+            },
+        };
     let mut rest = fields.clone();
     for name in drawn {
         rest.remove(*name);
@@ -101,30 +124,26 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Vec<Line> {
             ..invocation.clone()
         }))
     };
-    rows.extend(shortened(change));
-    rows
+    let whole_edit = edit && change.whole && change.rows.len() <= CHANGE_ROWS;
+    rows.extend(shortened(change.rows));
+    Shown { rows, whole_edit }
 }
 
-/// Whether [`rows`] draws this call as a change to a file, so the person
-/// has seen the lines that go and come before the call runs.
-#[must_use]
-pub(super) fn shows_an_edit(invocation: &ToolInvocation) -> bool {
-    let text = |name: &str| {
-        invocation
-            .arguments
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-    };
-    text("old_string").is_some() && text("new_string").is_some()
+/// The rows of a change, and whether each is there in full.
+struct Change {
+    rows: Vec<Line>,
+    whole: bool,
 }
 
 /// Two texts line by line: what goes, what comes, and what stays between.
-fn compared(old: &str, new: &str) -> Vec<Line> {
+fn compared(old: &str, new: &str) -> Change {
     let (old, new) = (sanitize_block(old), sanitize_block(new));
     let diff = similar::TextDiff::configure()
         .timeout(COMPARE_FOR)
         .diff_lines(&old, &new);
-    diff.iter_all_changes()
+    let mut whole = true;
+    let rows = diff
+        .iter_all_changes()
         .map(|change| {
             let (mark, tone) = match change.tag() {
                 similar::ChangeTag::Delete => ("- ", Tone::Bad),
@@ -133,9 +152,35 @@ fn compared(old: &str, new: &str) -> Vec<Line> {
             };
             let text = change.value();
             let text = text.strip_suffix('\n').unwrap_or(text);
-            Line::of(tone, format!("{mark}{text}"))
+            let mut line = Line::of(tone, mark);
+            match cut_row(text) {
+                None => line.push(tone, text),
+                Some((head, hidden, total, tail)) => {
+                    whole = false;
+                    line.push(tone, head);
+                    line.push(
+                        Tone::Busy,
+                        format!(" [... {hidden} of {total} characters not shown ...] "),
+                    );
+                    line.push(tone, tail);
+                }
+            }
+            line
         })
-        .collect()
+        .collect();
+    Change { rows, whole }
+}
+
+/// A row too long to show: its start, how many characters are left out of
+/// how many, and its end.
+fn cut_row(text: &str) -> Option<(String, usize, usize, String)> {
+    let total = text.chars().count();
+    if total <= ROW_MAX_CHARS {
+        return None;
+    }
+    let head = text.chars().take(ROW_MAX_CHARS - ROW_TAIL_CHARS).collect();
+    let tail = text.chars().skip(total - ROW_TAIL_CHARS).collect();
+    Some((head, total - ROW_MAX_CHARS, total, tail))
 }
 
 /// The rows of a change, or its start and its end around a row that says
@@ -377,7 +422,7 @@ mod tests {
 
     #[test]
     fn an_edit_is_asked_about_as_the_lines_that_go_and_come() {
-        let rows = rows(&call(
+        let Shown { rows, whole_edit } = rows(&call(
             "edit_file",
             json!({
                 "path": "src/calc.py",
@@ -398,24 +443,63 @@ mod tests {
         );
         assert_eq!(rows[2].0[0].tone, Tone::Bad);
         assert_eq!(rows[3].0[0].tone, Tone::Good);
+        assert!(whole_edit);
+    }
+
+    #[test]
+    fn a_row_too_long_to_read_keeps_its_ends_and_says_what_is_missing() {
+        let minified = format!("start{}end", "x".repeat(5_000));
+        let shown = rows(&call(
+            "write_file",
+            json!({ "path": "app.min.js", "content": minified }),
+        ));
+        let row = &texts(&shown.rows)[1];
+        assert!(row.starts_with("+ start"), "{row}");
+        assert!(row.ends_with("end"), "{row}");
+        assert!(
+            row.contains("[... 4608 of 5008 characters not shown ...]"),
+            "{row}"
+        );
+        assert!(row.chars().count() < 500, "{}", row.chars().count());
+    }
+
+    #[test]
+    fn an_edit_shown_in_part_does_not_count_as_read() {
+        let long: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        let many_rows = rows(&call(
+            "edit_file",
+            json!({ "path": "a", "old_string": long, "new_string": "x" }),
+        ));
+        assert!(!many_rows.whole_edit);
+        let long_row = rows(&call(
+            "edit_file",
+            json!({ "path": "a", "old_string": "y".repeat(3_000), "new_string": "x" }),
+        ));
+        assert!(!long_row.whole_edit);
+        // A new file is not an edit: its result has no diff to leave out.
+        let written = rows(&call("write_file", json!({ "path": "a", "content": "x" })));
+        assert!(!written.whole_edit);
     }
 
     #[test]
     fn a_file_write_is_asked_about_as_the_lines_it_writes() {
-        let rows = rows(&call(
+        let shown = rows(&call(
             "write_file",
             json!({ "path": "notes.txt", "content": "one\ntwo\n" }),
         ));
-        assert_eq!(texts(&rows), ["path: notes.txt", "+ one", "+ two"]);
+        assert_eq!(texts(&shown.rows), ["path: notes.txt", "+ one", "+ two"]);
     }
 
     #[test]
     fn a_long_change_keeps_its_start_and_end_and_says_what_is_missing() {
         let content: String = (1..=200).map(|n| format!("line {n}\n")).collect();
-        let rows = texts(&rows(&call(
-            "write_file",
-            json!({ "path": "big.txt", "content": content }),
-        )));
+        let rows = texts(
+            &rows(&call(
+                "write_file",
+                json!({ "path": "big.txt", "content": content }),
+            ))
+            .rows,
+        );
         assert_eq!(rows.len(), 1 + CHANGE_ROWS + 1);
         assert_eq!(rows[1], "+ line 1");
         assert_eq!(rows[61], "[... 120 of 200 lines not shown ...]");
@@ -424,10 +508,13 @@ mod tests {
 
     #[test]
     fn a_change_cannot_draw_over_the_question() {
-        let rows = texts(&rows(&call(
-            "edit_file",
-            json!({ "path": "a", "old_string": "x\u{1b}[2Ay", "new_string": "z\rw" }),
-        )));
+        let rows = texts(
+            &rows(&call(
+                "edit_file",
+                json!({ "path": "a", "old_string": "x\u{1b}[2Ay", "new_string": "z\rw" }),
+            ))
+            .rows,
+        );
         assert!(
             rows.iter().all(|row| !row.contains(['\u{1b}', '\r'])),
             "{rows:?}"
@@ -436,8 +523,9 @@ mod tests {
 
     #[test]
     fn any_other_call_is_asked_about_by_its_arguments() {
-        let rows = rows(&call("bash", json!({ "command": "ls", "cwd": "/tmp" })));
-        assert_eq!(texts(&rows), ["command: ls", "cwd: /tmp"]);
+        let shown = rows(&call("bash", json!({ "command": "ls", "cwd": "/tmp" })));
+        assert_eq!(texts(&shown.rows), ["command: ls", "cwd: /tmp"]);
+        assert!(!shown.whole_edit);
     }
 
     /// More than crossterm reads at once, typed before the question: none of

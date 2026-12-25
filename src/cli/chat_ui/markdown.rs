@@ -17,6 +17,7 @@
 //! line: headings, lists, quotes, rules, fenced code, tables, and bold,
 //! italic, code and links inside a line. Anything else is shown as written.
 
+use super::highlight::Code;
 use super::text::{width, Line, Tone};
 
 /// How far past a `[` its `]` may be for the two to be a link's text.
@@ -59,6 +60,8 @@ pub(crate) struct Markdown {
     styled: bool,
     /// The fence that opened the code block the answer is inside, if any.
     fence: Option<Fence>,
+    /// What colours that block's code, when its language is known.
+    code: Option<Code>,
     /// The rows of a table that has not ended yet.
     table: Vec<String>,
 }
@@ -89,9 +92,14 @@ impl Markdown {
         if let Some(fence) = self.fence {
             if closes(raw, fence) {
                 self.fence = None;
+                self.code = None;
                 return Vec::new();
             }
-            return vec![Piece::text(Line::plain(format!("  {raw}")), 2)];
+            let code = match &mut self.code {
+                Some(code) => code.line(raw),
+                None => Line::plain(raw),
+            };
+            return vec![Piece::text(indented(code), 2)];
         }
         if is_table_row(raw) {
             self.table.push(raw.to_string());
@@ -102,6 +110,7 @@ impl Markdown {
             Block::Blank => pieces.push(Piece::Blank),
             Block::Fence { fence, label } => {
                 self.fence = Some(fence);
+                self.code = Code::of(label);
                 if !label.is_empty() {
                     pieces.push(Piece::text(Line::dim(format!("  {label}")), 2));
                 }
@@ -115,6 +124,7 @@ impl Markdown {
     /// shown, and a code block left open is not carried into what follows.
     pub(crate) fn finish(&mut self, room: usize) -> Vec<Piece> {
         self.fence = None;
+        self.code = None;
         self.end_table(room)
     }
 
@@ -127,7 +137,13 @@ impl Markdown {
         if let Some(fence) = self.fence {
             // It may be the fence that ends the block.
             let unsettled = raw.trim().chars().all(|c| c == fence.mark);
-            return (!unsettled).then(|| Piece::text(Line::plain(format!("  {raw}")), 2));
+            return (!unsettled).then(|| {
+                let code = match &self.code {
+                    Some(code) => code.preview(raw),
+                    None => Line::plain(raw),
+                };
+                Piece::text(indented(code), 2)
+            });
         }
         if !self.table.is_empty() || !settled(raw) {
             return None;
@@ -170,7 +186,10 @@ enum Block<'a> {
         label: &'a str,
     },
     Rule,
-    Heading(&'a str),
+    Heading {
+        level: usize,
+        text: &'a str,
+    },
     Quote(&'a str),
     Item {
         indent: usize,
@@ -196,7 +215,10 @@ impl<'a> Block<'a> {
         let hashes = body.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&hashes) {
             if let Some(text) = body[hashes..].strip_prefix(' ') {
-                return Self::Heading(text.trim().trim_end_matches('#').trim_end());
+                return Self::Heading {
+                    level: hashes,
+                    text: text.trim().trim_end_matches('#').trim_end(),
+                };
             }
         }
         if let Some(text) = body.strip_prefix('>') {
@@ -237,9 +259,16 @@ impl<'a> Block<'a> {
         Some(match self {
             Self::Blank | Self::Fence { .. } => return None,
             Self::Rule => Piece::text(Line::dim(RULE), 0),
-            Self::Heading(text) => {
+            // The first two levels carry the product's colour, and the
+            // levels under them are bold alone.
+            Self::Heading { level, text } => {
+                let tone = if *level <= 2 {
+                    Tone::Title
+                } else {
+                    Tone::Strong
+                };
                 let mut line = Line::new();
-                inline(text, Tone::Strong, whole, &mut line);
+                inline(text, tone, whole, &mut line);
                 Piece::text(line, 0)
             }
             Self::Quote(text) => {
@@ -248,7 +277,7 @@ impl<'a> Block<'a> {
                 Piece::text(line, 2)
             }
             Self::Item { indent, mark, text } => {
-                let mut line = Line::plain(" ".repeat(*indent)).with(Tone::Dim, mark.as_str());
+                let mut line = Line::plain(" ".repeat(*indent)).with(Tone::Accent, mark.as_str());
                 inline(text, Tone::Plain, whole, &mut line);
                 Piece::text(line, indent + width(mark))
             }
@@ -303,6 +332,15 @@ fn settled(raw: &str) -> bool {
     }
 }
 
+/// A line of a code block, set in from the text around it.
+fn indented(code: Line) -> Line {
+    let mut line = Line::plain("  ");
+    for span in code.0 {
+        line.push(span.tone, span.text);
+    }
+    line
+}
+
 fn opens(body: &str) -> Option<(Fence, &str)> {
     let mark = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let length = body.chars().take_while(|c| *c == mark).count();
@@ -350,7 +388,10 @@ struct Style {
 
 impl Style {
     fn tone(self, base: Tone) -> Tone {
-        if self.bold.is_some() {
+        if base == Tone::Title {
+            // A heading is bold already, and keeps its colour throughout.
+            Tone::Title
+        } else if self.bold.is_some() {
             Tone::Strong
         } else if self.italic.is_some() {
             Tone::Emph
@@ -533,7 +574,7 @@ fn table(rows: &[String], room: usize) -> Vec<Piece> {
     };
     let head: Vec<Line> = cells[0]
         .iter()
-        .map(|cell| styled(cell, Tone::Strong))
+        .map(|cell| styled(cell, Tone::Title))
         .collect();
     let body: Vec<Vec<Line>> = cells[2..]
         .iter()
@@ -559,7 +600,7 @@ fn table(rows: &[String], room: usize) -> Vec<Piece> {
     if widths.iter().sum::<usize>() + 3 * columns.saturating_sub(1) > room {
         let names: Vec<Line> = cells[0]
             .iter()
-            .map(|cell| styled(cell, Tone::Dim))
+            .map(|cell| styled(cell, Tone::Name))
             .collect();
         return stacked(&names, body);
     }
@@ -768,13 +809,17 @@ mod tests {
     #[test]
     fn headings_lists_quotes_and_rules() {
         assert_eq!(
-            spans(&one("## What changed")),
-            [(Tone::Strong, "What changed")]
+            spans(&one("## What **changed**")),
+            [(Tone::Title, "What changed")]
+        );
+        assert_eq!(
+            spans(&one("### A detail with `code`")),
+            [(Tone::Strong, "A detail with "), (Tone::Accent, "code")]
         );
         assert_eq!(
             spans(&one("- the **first** thing")),
             [
-                (Tone::Dim, "• "),
+                (Tone::Accent, "• "),
                 (Tone::Plain, "the "),
                 (Tone::Strong, "first"),
                 (Tone::Plain, " thing"),
@@ -811,6 +856,50 @@ mod tests {
                 "Done.",
             ]
         );
+    }
+
+    #[test]
+    fn code_in_a_known_language_is_coloured_as_it_arrives() {
+        let mut markdown = Markdown::new(true);
+        assert!(markdown.line("```rust", 80).len() == 1);
+        // `le` may yet be `let` or `length`, and waits.
+        let arriving = markdown.preview("le").expect("a row");
+        assert_eq!(spans(&arriving), [(Tone::Plain, "  ")]);
+        let arriving = markdown.preview("let x = \"a").expect("a row");
+        assert_eq!(
+            spans(&arriving),
+            [
+                (Tone::Plain, "  "),
+                (Tone::Keyword, "let"),
+                (Tone::Plain, " x = "),
+                (Tone::Quoted, "\"a"),
+            ]
+        );
+        let done = markdown.line("let x = \"a\"; // note", 80);
+        assert_eq!(
+            spans(&done[0]),
+            [
+                (Tone::Plain, "  "),
+                (Tone::Keyword, "let"),
+                (Tone::Plain, " x = "),
+                (Tone::Quoted, "\"a\""),
+                (Tone::Plain, "; "),
+                (Tone::Comment, "// note"),
+            ]
+        );
+        markdown.line("```", 80);
+        // The block is over, and so is its language.
+        assert_eq!(spans(&one("let it be")), [(Tone::Plain, "let it be")]);
+        let after = markdown.line("let it be", 80);
+        assert_eq!(spans(&after[0]), [(Tone::Plain, "let it be")]);
+    }
+
+    #[test]
+    fn a_code_block_in_no_known_language_is_shown_as_written() {
+        let mut markdown = Markdown::new(true);
+        markdown.line("```", 80);
+        let row = markdown.line("let x = 1", 80);
+        assert_eq!(spans(&row[0]), [(Tone::Plain, "  let x = 1")]);
     }
 
     #[test]

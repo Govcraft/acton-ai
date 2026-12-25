@@ -225,25 +225,44 @@ impl<W: Write> Painter<W> {
 
     fn styled(&mut self, line: &Line) {
         for span in &line.0 {
-            let code = match span.tone {
-                _ if !self.colors => "",
-                Tone::Plain => "",
-                Tone::Dim => "\x1b[2m",
-                Tone::Strong => "\x1b[1m",
-                Tone::Accent => "\x1b[36m",
-                Tone::Good => "\x1b[32m",
-                Tone::Bad => "\x1b[31m",
-                Tone::Busy => "\x1b[33m",
-                Tone::Emph => "\x1b[3m",
-                Tone::Link => "\x1b[4m",
+            let codes = if self.colors {
+                codes_of(span.tone)
+            } else {
+                String::new()
             };
-            self.pending.push_str(code);
-            self.pending.push_str(&span.text);
-            if !code.is_empty() {
-                self.pending.push_str(RESET);
+            if codes.is_empty() {
+                self.pending.push_str(&span.text);
+                continue;
             }
+            self.pending.push_str("\x1b[");
+            self.pending.push_str(&codes);
+            self.pending.push('m');
+            self.pending.push_str(&span.text);
+            self.pending.push_str(RESET);
         }
     }
+}
+
+/// The parameters of the escape sequence that gives a tone its look. Every
+/// colour is one of the terminal's own sixteen, which the person's theme
+/// has already made readable on their background. Only a command's own
+/// output can ask for another.
+fn codes_of(tone: Tone) -> String {
+    let fixed = match tone {
+        Tone::Plain => "",
+        Tone::Dim | Tone::Comment => "2",
+        Tone::Strong => "1",
+        Tone::Accent | Tone::Name => "36",
+        Tone::Good | Tone::Quoted => "32",
+        Tone::Bad => "31",
+        Tone::Busy | Tone::Number => "33",
+        Tone::Emph => "3",
+        Tone::Link => "4",
+        Tone::Title => "1;36",
+        Tone::Keyword => "35",
+        Tone::Shown(paint) => return paint.codes(),
+    };
+    fixed.to_string()
 }
 
 #[cfg(test)]

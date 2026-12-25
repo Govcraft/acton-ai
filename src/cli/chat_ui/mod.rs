@@ -6,9 +6,11 @@
 //! loop for programmatic use; the CLI drives this richer path via the public
 //! [`Conversation::send_streaming`] API.
 
+mod ansi;
 pub mod banner;
 mod composer;
 mod editor;
+mod highlight;
 mod live;
 mod markdown;
 mod painter;
@@ -147,6 +149,31 @@ pub struct RunOptions<'a> {
     pub approvals: Option<Approvals>,
     /// What the status row says about the session.
     pub facts: Facts,
+}
+
+/// What the model is told about the screen its answers appear on.
+///
+/// A model that takes its reader for a bare terminal avoids tables and
+/// code fences, and says it cannot show colour. It is told only when it is
+/// true: see [`formats_answers`].
+pub const SCREEN_NOTE: &str = "\
+DISPLAY: Your answers appear in a terminal that formats Markdown: headings, lists, tables, and \
+code blocks, which are colored by language when the fence names one. The output of a shell \
+command is shown in the colors the command prints.";
+
+/// Whether an interactive chat in this terminal formats what the model
+/// writes: the pinned screen, with colours on.
+#[must_use]
+pub fn formats_answers() -> bool {
+    live::usable() && crate::cli::output::OutputWriter::use_colors()
+}
+
+/// Empties the window for an interactive chat to draw on. What was on the
+/// screen moves into the terminal's scrollback. Call it before the launch
+/// prints anything, so that what the launch says stays on the screen.
+/// Does nothing unless the chat is going to show the pinned input box.
+pub fn start_on_an_empty_window() {
+    live::start_on_an_empty_window();
 }
 
 /// Run the interactive chat REPL.
