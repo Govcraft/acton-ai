@@ -310,6 +310,13 @@ The pass rate is the mean of the cases' pass rates. Its standard error takes
 each case as one observation, so more trials of the same few cases do not
 make it look more certain than it is.
 
+The tokens line counts input as the run record does. `in` is uncached input.
+When the provider's prompt cache served or stored input, `cache read` and
+`cache write` counts follow it. `results.json` keeps the same counts for
+each trial and in `summary`, as `input_tokens`, `cache_read_tokens` and
+`cache_creation_tokens`. A cost under $0.0001 is shown to six places, so a
+small cost is never shown as `$0.0000`.
+
 `--out DIR` writes `results.json` and one [run record](#record-a-run) per
 trial under `DIR/records/`. With `--json` the same results object is printed
 on stdout.

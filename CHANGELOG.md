@@ -162,9 +162,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActonAIErrorKind::ToolRoundsExceeded`, with
   `ActonAIError::tool_rounds_exceeded` and `is_tool_rounds_exceeded`, for a
   turn that used all its tool rounds.
+- `acton_inference_accounting::pricing::Usd`, also at
+  `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
+  dollars. Amounts from $0.0001 up show four places and smaller ones show
+  six, so only zero is shown as `$0.0000`.
 
 ### Fixed
 
+- `eval` keeps cached input. Each trial and the summary in `results.json`
+  now carry `cache_read_tokens` and `cache_creation_tokens` beside
+  `input_tokens`, which counts uncached input only, and the tokens line
+  names them when there were any. A provider that cached most of the prompt
+  made a run look far smaller than it was.
+- A cost or budget under $0.0001 is shown to six places. `eval`, `status`,
+  the budget errors and budget warnings printed it as `$0.0000`, which reads
+  as free.
+- The multi-agent example fetches population figures from the World Bank.
+  The restcountries.com v3.1 API it used has been retired and answers every
+  request with an error. Its token counts, and the one in the multi-agent
+  guide, now include cached input.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a
