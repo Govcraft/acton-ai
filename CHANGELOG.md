@@ -31,6 +31,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- The [crash recovery example](examples/crash_recovery.rs) kills an agent
+  mid-task, restarts it and checks the result: no finished tool call ran
+  twice, the audit trail verifies, and the spending cap counts what was spent
+  before the kill and refuses. It runs without a model.
+- A budget can keep its spending in a file, so the cap survives a restart:
+  `Budget::usd(5.00).ledger("spend.db")`, or `ledger = "spend.db"` under
+  `[budget]`. Each request is posted to a double-entry ledger built on
+  [beankeeper](https://crates.io/crates/beankeeper) and written to the file
+  before the next request is checked against it on restart. The cap covers
+  everything in the file and does not reset on its own. Without `ledger`,
+  nothing changes. See `acton_inference_accounting::SpendLedger` for the
+  ledger alone.
 
 ### Changed
 
@@ -55,6 +67,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).
 - **Breaking:** `mcp::launch::spawn_mcp_supervisor` returns a
   `SupervisorHandle`, and `spawn_mcp_server` takes one.
+- **Breaking:** The minimum Rust version of `acton-ai` and
+  `acton-inference-accounting` is 1.91, up from 1.89.
+- **Breaking:** `BudgetDecision` has a new variant, `LedgerUnavailable`, and
+  `BudgetFileConfig` a new field, `ledger`.
+
+### Fixed
+
+- The audit trail starts on exFAT and FAT32, which have no hard links
+  ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
+  identity is still never written partially and never replaces another. On a
+  filesystem that can neither hard-link nor rename without replacing, such as
+  FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
+  caller holding the trail lock for the second promise. The runtime does.
 
 ## 0.42.0 - 2026-12-21
 
