@@ -419,11 +419,19 @@ mod tests {
                 ..Usage::default()
             },
             cost_microusd: Some(41_300),
-            record: Ok(PathBuf::from(
-                "/home/dana/.local/share/acton-ai/turns/conv_01abc/turn_01maqgm5z0e9nv59tdwh9edd1r.json",
-            )),
+            record: Ok(turns().join("turn_01maqgm5z0e9nv59tdwh9edd1r.json")),
             answers: Vec::new(),
         }
+    }
+
+    /// A home directory, written as the system the tests run on writes one.
+    fn home() -> PathBuf {
+        PathBuf::from("home").join("dana")
+    }
+
+    /// Where a conversation's records are, under that home.
+    fn turns() -> PathBuf {
+        home().join("data").join("turns").join("conv_01abc")
     }
 
     fn text(lines: &[Line]) -> Vec<String> {
@@ -499,8 +507,12 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
         };
+        let within = PathBuf::from("~")
+            .join("data")
+            .join("turns")
+            .join("conv_01abc");
         assert_eq!(
-            text(&receipt.lines_from(Some(spend), Some(PathBuf::from("/home/dana")))),
+            text(&receipt.lines_from(Some(spend), Some(home()))),
             [
                 "  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s",
                 "    model    sonnet from provider claude",
@@ -511,8 +523,15 @@ mod tests {
                 "    tokens   14,210 in · 1,932 out",
                 "    cost     $0.04 at the prices in your config · $0.31 of $5 cap",
                 "    record   turn_01maqgm5z0e9nv59tdwh9edd1r.json",
-                "             in ~/.local/share/acton-ai/turns/conv_01abc",
+                &format!("             in {}", within.display()),
             ]
+        );
+
+        // A record somewhere else is shown where it is.
+        let elsewhere = receipt.lines_from(None, Some(PathBuf::from("other").join("home")));
+        assert_eq!(
+            elsewhere.last().map(Line::text),
+            Some(format!("             in {}", turns().display()))
         );
     }
 
