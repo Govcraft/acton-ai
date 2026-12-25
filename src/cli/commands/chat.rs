@@ -295,6 +295,18 @@ pub async fn execute<'a>(
                 persist: Some(persist),
                 render_markdown: args.render,
                 approvals: rt.approvals().cloned(),
+                facts: crate::cli::chat_ui::Facts {
+                    model: rt
+                        .ai
+                        .provider_model(&provider_name)
+                        .unwrap_or(&provider_name)
+                        .to_string(),
+                    safety: safety_summary(rt.ai.sandbox_config().is_some(), trust.approval),
+                    context_window: rt
+                        .ai
+                        .context_window()
+                        .and_then(|window| u64::try_from(window.config().max_tokens).ok()),
+                },
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
 
@@ -313,6 +325,24 @@ pub async fn execute<'a>(
                     output,
                 );
             }
+            // Warnings logged while the chat owned the terminal were kept
+            // out of it. Say where they went.
+            let logged = crate::cli::runtime::diverted_log_lines();
+            if logged > 0 && !output.is_quiet() {
+                if let Some(path) = crate::cli::runtime::diverted_log_path() {
+                    eprintln!(
+                        "{}{logged} log {} written to {}{}",
+                        theme.dim_open,
+                        if logged == 1 {
+                            "line was"
+                        } else {
+                            "lines were"
+                        },
+                        path.display(),
+                        theme.dim_close,
+                    );
+                }
+            }
             run_result?;
         }
     }
@@ -322,6 +352,22 @@ pub async fn execute<'a>(
 }
 
 /// Truncate `s` to `max` chars for log previews, appending `…` when cut.
+/// How tool calls are held back, in the few words the status row has
+/// room for.
+fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+    let sandbox = if sandboxed {
+        "sandbox on"
+    } else {
+        "sandbox off"
+    };
+    let approval = match approval {
+        crate::config::ApprovalMode::Ask => "asks before changes",
+        crate::config::ApprovalMode::Auto => "changes without asking",
+        crate::config::ApprovalMode::Deny => "refuses changes",
+    };
+    format!("{sandbox} · {approval}")
+}
+
 fn preview(s: &str, max: usize) -> String {
     let compact = s.replace('\n', " ");
     if compact.chars().count() <= max {

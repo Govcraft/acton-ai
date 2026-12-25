@@ -451,6 +451,95 @@ pub(crate) fn resolve_db_path(
     "acton-ai.db".to_string()
 }
 
+/// Where log lines go once the chat screen owns the terminal. Set once, by
+/// [`divert_logs`]; `None` inside means there is nowhere to write them.
+static DIVERTED: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+
+/// How many writes have gone to the diverted log.
+static DIVERTED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The file log lines are diverted to.
+#[must_use]
+pub fn diverted_log_path() -> Option<PathBuf> {
+    Some(
+        dirs::data_dir()?
+            .join("acton-ai")
+            .join("logs")
+            .join("chat.log"),
+    )
+}
+
+/// Sends log lines to a file from now on, for the rest of the process.
+///
+/// The interactive chat keeps a few rows at the bottom of the terminal up to
+/// date, and a warning written to stderr lands in the middle of them. The
+/// lines are kept, in [`diverted_log_path`], and the chat says on its way
+/// out if there were any.
+pub fn divert_logs() {
+    DIVERTED.get_or_init(|| {
+        let path = diverted_log_path()?;
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+}
+
+/// How many log lines were diverted, when any were.
+#[must_use]
+pub fn diverted_log_lines() -> u64 {
+    DIVERTED_WRITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A log line without the colour codes it was formatted with for a
+/// terminal, which a file has no use for.
+fn without_colors(line: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(line.len());
+    let mut bytes = line.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == 0x1b && bytes.peek() == Some(&b'[') {
+            // Up to and including the letter that ends the sequence.
+            for code in bytes.by_ref() {
+                if code.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(byte);
+        }
+    }
+    plain
+}
+
+/// Writes a log line to stderr, or to the diverted log once there is one.
+#[derive(Default)]
+struct LogSink;
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        match DIVERTED.get() {
+            None => std::io::stderr().write(line),
+            Some(Some(file)) => {
+                DIVERTED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (&mut &*file).write_all(&without_colors(line))?;
+                Ok(line.len())
+            }
+            // Nowhere to keep it, and the terminal is not ours to write on.
+            Some(None) => Ok(line.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match DIVERTED.get() {
+            None => std::io::stderr().flush(),
+            Some(Some(file)) => (&mut &*file).flush(),
+            Some(None) => Ok(()),
+        }
+    }
+}
+
 /// Initialize tracing with the given verbosity.
 ///
 /// Composes two layers into a single subscriber:
@@ -480,7 +569,7 @@ pub fn init_tracing(verbosity: u8, quiet: bool) {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into());
 
     let stderr_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(LogSink::default)
         .with_ansi(use_ansi);
 
     let journald_cfg = crate::logging::LoggingConfig::default();

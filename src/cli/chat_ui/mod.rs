@@ -7,12 +7,17 @@
 //! [`Conversation::send_streaming`] API.
 
 pub mod banner;
+mod composer;
 mod editor;
+mod live;
+mod painter;
 mod question;
 pub mod render;
+mod screen;
 pub mod slash;
 pub mod spinner;
 pub mod style;
+mod text;
 pub mod tool_render;
 
 use std::io::Write;
@@ -33,6 +38,7 @@ use crate::messages::{
 };
 use crate::types::ConversationId;
 
+pub use self::screen::Facts;
 use self::style::Theme;
 
 /// Resolve the on-disk reedline history file for the given session, creating
@@ -137,6 +143,8 @@ pub struct RunOptions<'a> {
     /// The run's approvals, when calls can wait for an answer. The screen
     /// staffs them: it is where the person is.
     pub approvals: Option<Approvals>,
+    /// What the status row says about the session.
+    pub facts: Facts,
 }
 
 /// Run the interactive chat REPL.
@@ -154,11 +162,17 @@ pub async fn run(
     ai: &ActonAI,
     options: RunOptions<'_>,
 ) -> Result<(), ActonAIError> {
+    // A terminal gets the input box pinned at its bottom. Anything else,
+    // and a terminal that cannot move its cursor, gets the line prompt.
+    if live::usable() {
+        return live::run(conv, ai, options).await;
+    }
     let RunOptions {
         history_path,
         persist,
         render_markdown,
         approvals,
+        facts: _,
     } = options;
 
     let theme = Theme::resolve();

@@ -340,6 +340,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The interactive chat keeps its input box at the bottom of the terminal, with
+  a status row under it. Output stays ordinary terminal scrollback.
+  - The box takes keys while the model works. Enter during a turn queues the
+    message for when the turn ends, and Up takes the last queued one back.
+  - The status row says what the turn is doing now (waiting for the model,
+    writing, running a named tool, waiting for your answer), for how long,
+    and when nothing has arrived from the model for a while. Esc or Ctrl+C
+    stops the turn. Ctrl+C on an empty box, twice, leaves.
+  - Each tool call is one line, shown while it runs and printed with its
+    outcome when it ends. A finished turn ends with its tool calls, time and
+    tokens.
+  - An approval question is answered with one key from the same screen. The
+    key counts only when the keyboard was quiet before it and stays quiet
+    after it, so a message being typed as the question appears does not
+    answer it. "Always" waits a second before it counts. Enter after the
+    key confirms it at once.
+  - When a turn fails, messages still queued are not sent into the same
+    failure. They wait until a turn works or you press Enter on the empty
+    box.
+  - Log lines no longer print into the chat. They go to
+    `<data dir>/acton-ai/logs/chat.log`, and the chat says on its way out
+    when there were any.
+  - A terminal that cannot move its cursor (`TERM=dumb`), and
+    `ACTON_AI_CHAT_UI=classic`, keep the line prompt. Piped input, `-m` and
+    `--json` are unchanged.
 - **Breaking:** An empty final answer no longer counts as a finished turn.
   When the model ends its turn with no text and no tool call, it is asked to
   answer, up to twice. If it still says nothing, the turn fails with the new
