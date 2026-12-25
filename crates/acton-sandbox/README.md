@@ -30,6 +30,6 @@ Call `run_if_sandbox_child` before starting the application runtime. The dispatc
 ## Isolation limits
 
 - On Unix, the child applies CPU, address-space and file-size limits. On macOS the data-size limit is best effort. Windows has no resource limits in this crate.
-- The parent enforces a timeout while waiting for a response. On Unix it signals the process group on timeout. On other platforms descendant processes may survive.
+- The parent enforces a timeout while waiting for a response. An operation that times out, fails or whose future is dropped is stopped with everything it started: its process group on Unix, on Linux also descendants in groups of their own, and its job object on Windows. A daemon that left both its group and its parent survives, and on other platforms so do descendants. A successful operation keeps what it left running in the background.
 - Linux builds enable the `sandbox-hardening` feature by default. It applies Landlock filesystem rules and a seccomp filter. The default policy tolerates installation failures. Use `HardeningMode::Enforce` to make installation failures fatal on a Linux build with this feature. Other builds skip these controls.
 - An application must validate inputs and authorize the selected operation and working directory. The sandbox does not restrict network access. A working directory alone provides no filesystem isolation.

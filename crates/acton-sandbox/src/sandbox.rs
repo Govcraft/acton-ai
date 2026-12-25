@@ -2,9 +2,9 @@
 //! a re-execed child process.
 //!
 //! The parent owns the timeout and the lifecycle of the child; the child is
-//! a single-shot [`super::runner`] invocation. On timeout the parent kills
-//! the whole child process group so bash-spawned grandchildren are reaped
-//! along with the supervisor.
+//! a single-shot [`super::runner`] invocation. An operation that times out,
+//! fails or is no longer waited for ends together with everything it
+//! started, as [`RunningCommand`] describes.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use super::command::RunningCommand;
 use super::config::{HardeningMode, ProcessSandboxConfig};
 use super::protocol::{read_response, write_request, Request};
 use super::runner::env_vars;
@@ -31,8 +32,10 @@ pub type Execution = std::pin::Pin<
 /// The sandbox re-execs the current binary with `ACTON_AI_SANDBOX_RUNNER=1`
 /// plus the configured resource/hardening env vars, writes a length-prefixed
 /// JSON [`Request`] to the child's stdin, and reads a length-prefixed JSON
-/// response from its stdout. The parent enforces the wall-clock timeout and
-/// kills the child's process group if it elapses.
+/// response from its stdout. The parent enforces the wall-clock timeout.
+/// When it elapses, the operation fails or its future is dropped, the child
+/// and everything it started are stopped. A successful operation keeps what
+/// it left running in the background.
 pub struct ProcessSandbox {
     /// Path to the binary to re-exec. Typically the current executable, but
     /// may be overridden in tests.
@@ -74,15 +77,6 @@ impl ProcessSandbox {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // If the execute future is dropped mid-flight — a caller-side
-            // `timeout`, an aborted turn — the child would otherwise outlive
-            // the call as an orphan until its own rlimits bite: `destroy()`
-            // never runs on a dropped future, and `process_group(0)` below
-            // deliberately detaches it from the parent's signals. Killing on
-            // drop bounds the child's life by the future's. Grandchildren in
-            // the group can still leak on this path, exactly as on the
-            // non-unix timeout path.
-            .kill_on_drop(true)
             .env_clear();
 
         for key in &self.config.env_allowlist {
@@ -108,9 +102,6 @@ impl ProcessSandbox {
             env_vars::READ_WRITE_PATHS,
             &self.config.read_write_paths,
         );
-
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         cmd
     }
@@ -154,8 +145,7 @@ impl ProcessSandbox {
         let wall_clock = self.config.timeout;
 
         // Allocate a per-invocation tempdir and point the child at it via
-        // TMPDIR. Keeping the TempDir alive until after `wait_with_output`
-        // ensures it outlives every child-spawned process.
+        // TMPDIR. The operation's future owns it, so it outlives the child.
         let tmp = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => {
@@ -180,65 +170,29 @@ impl ProcessSandbox {
         }
 
         Box::pin(async move {
-            let mut child = cmd
-                .spawn()
-                .map_err(|err| SandboxError::new(format!("spawn failed: {err}")))?;
-
-            #[cfg(unix)]
-            let child_pid = child.id();
-            #[cfg(not(unix))]
-            let _ = &child;
-
-            // Write the request frame to the child's stdin, then drop the
-            // handle so the child sees EOF. We do this before waiting so
-            // the child has something to read; spawning has already
-            // connected the pipes.
-            if let Some(mut stdin) = child.stdin.take() {
-                let mut buf = Vec::new();
-                if let Err(err) = write_request(&mut buf, &request) {
-                    let _ = child.kill().await;
-                    return Err(SandboxError::new(format!("failed to frame request: {err}")));
+            // Dropped on every way out but a successful result: the time
+            // limit, a failure, and a caller that stopped waiting. Each of
+            // them stops the child and everything it started.
+            let run = async {
+                let mut command = RunningCommand::spawn(&mut cmd)
+                    .map_err(|err| SandboxError::new(format!("spawn failed: {err}")))?;
+                send_request(&mut command, &request).await?;
+                let (stdout, stderr) = command.read_output().await.map_err(wait_failed)?;
+                if stdout.is_empty() {
+                    let status = command.finish_and_stop().await.map_err(wait_failed)?;
+                    return Err(no_response(status, &stderr));
                 }
-                if let Err(err) = stdin.write_all(&buf).await {
-                    let _ = child.kill().await;
-                    return Err(SandboxError::new(format!(
-                        "failed to write request to child stdin: {err}"
-                    )));
-                }
-                if let Err(err) = stdin.shutdown().await {
-                    let _ = child.kill().await;
-                    return Err(SandboxError::new(format!(
-                        "failed to close child stdin: {err}"
-                    )));
-                }
-            } else {
-                let _ = child.kill().await;
-                return Err(SandboxError::new("child stdin was not piped"));
-            }
-
-            let output = match timeout(wall_clock, child.wait_with_output()).await {
-                Ok(Ok(output)) => output,
-                Ok(Err(err)) => {
-                    return Err(SandboxError::new(format!(
-                        "waiting for sandbox child failed: {err}"
-                    )));
-                }
-                Err(_) => {
-                    kill_child_group(
-                        #[cfg(unix)]
-                        child_pid,
-                    );
-                    // Hold tmp across this path too; drop happens at fn end.
-                    let _ = tmp;
-                    return Err(SandboxError::new(format!(
-                        "sandbox execution exceeded timeout of {}ms",
-                        duration_to_millis(wall_clock)
-                    )));
-                }
+                let value = parse_response(&stdout, &stderr)?;
+                command.finish().await.map_err(wait_failed)?;
+                Ok(value)
             };
-
-            // Explicitly keep `tmp` alive until after the output is parsed.
-            let result = parse_child_output(&output);
+            let result = timeout(wall_clock, run).await.unwrap_or_else(|_| {
+                Err(SandboxError::new(format!(
+                    "sandbox execution exceeded timeout of {}ms",
+                    duration_to_millis(wall_clock)
+                )))
+            });
+            // The child's directory has to outlive the child.
             drop(tmp);
             result
         })
@@ -256,18 +210,37 @@ impl ProcessSandbox {
     }
 }
 
-fn parse_child_output(output: &std::process::Output) -> Result<Value, SandboxError> {
-    if output.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let status = output.status;
-        return Err(SandboxError::new(format!(
-            "sandbox child produced no response (status: {status}, stderr: {stderr})"
-        )));
-    }
+/// Writes the request to the child and closes its standard input.
+async fn send_request(command: &mut RunningCommand, request: &Request) -> Result<(), SandboxError> {
+    let mut stdin = command
+        .take_stdin()
+        .ok_or_else(|| SandboxError::new("child stdin was not piped"))?;
+    let mut frame = Vec::new();
+    write_request(&mut frame, request)
+        .map_err(|err| SandboxError::new(format!("failed to frame request: {err}")))?;
+    stdin.write_all(&frame).await.map_err(|err| {
+        SandboxError::new(format!("failed to write request to child stdin: {err}"))
+    })?;
+    stdin
+        .shutdown()
+        .await
+        .map_err(|err| SandboxError::new(format!("failed to close child stdin: {err}")))
+}
 
-    let mut cursor = std::io::Cursor::new(&output.stdout);
-    let response = read_response(&mut cursor).map_err(|err| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+fn wait_failed(err: std::io::Error) -> SandboxError {
+    SandboxError::new(format!("waiting for sandbox child failed: {err}"))
+}
+
+fn no_response(status: std::process::ExitStatus, stderr: &[u8]) -> SandboxError {
+    let stderr = String::from_utf8_lossy(stderr);
+    SandboxError::new(format!(
+        "sandbox child produced no response (status: {status}, stderr: {stderr})"
+    ))
+}
+
+fn parse_response(mut stdout: &[u8], stderr: &[u8]) -> Result<Value, SandboxError> {
+    let response = read_response(&mut stdout).map_err(|err| {
+        let stderr = String::from_utf8_lossy(stderr);
         SandboxError::new(format!(
             "failed to parse sandbox response: {err} (stderr: {stderr})"
         ))
@@ -324,32 +297,6 @@ fn set_optional_u64_env(cmd: &mut Command, key: &str, value: Option<u64>) {
             cmd.env(key, "");
         }
     }
-}
-
-#[cfg(unix)]
-fn kill_child_group(pid: Option<u32>) {
-    use nix::sys::signal::{killpg, Signal};
-    use nix::unistd::Pid;
-
-    let Some(pid) = pid else { return };
-    let Ok(pid_i32) = i32::try_from(pid) else {
-        return;
-    };
-    let group = Pid::from_raw(pid_i32);
-    if let Err(err) = killpg(group, Signal::SIGKILL) {
-        tracing::warn!(
-            target: "acton_sandbox",
-            "killpg({pid_i32}, SIGKILL) failed: {err}"
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_child_group() {
-    tracing::warn!(
-        target: "acton_sandbox",
-        "timeout kill on non-unix uses Child::start_kill; grandchildren may leak"
-    );
 }
 
 #[cfg(test)]

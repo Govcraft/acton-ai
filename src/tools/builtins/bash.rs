@@ -3,18 +3,21 @@
 //! Executes shell commands with timeout and output capture.
 
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use acton_sandbox::RunningCommand;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
 /// Bash command execution tool executor.
 ///
-/// Executes shell commands and captures output.
+/// Executes shell commands and captures output. A command that runs into its
+/// time limit, or whose execution is dropped, is stopped together with
+/// everything it started. One that finishes keeps what it left running in
+/// the background.
 #[derive(Debug, Clone)]
 pub struct BashTool {
     /// Default timeout in seconds
@@ -28,6 +31,8 @@ pub struct BashTool {
     root: Option<PathBuf>,
     /// Environment variables a command does not inherit.
     withheld_env: Vec<String>,
+    /// Whether commands stay in the host process's group.
+    in_callers_group: bool,
 }
 
 impl Default for BashTool {
@@ -37,6 +42,7 @@ impl Default for BashTool {
             max_timeout: 600,
             root: None,
             withheld_env: Vec::new(),
+            in_callers_group: false,
         }
     }
 }
@@ -90,14 +96,21 @@ impl BashTool {
         self
     }
 
+    /// Leaves commands in the host process's group, for the sandbox's child:
+    /// it is stopped as a group, and its command has to be part of that.
+    #[must_use]
+    pub(crate) fn in_callers_group(mut self) -> Self {
+        self.in_callers_group = true;
+        self
+    }
+
     /// Creates a new bash tool with custom timeout settings.
     #[must_use]
     pub fn with_timeouts(default_timeout: u64, max_timeout: u64) -> Self {
         Self {
             default_timeout,
             max_timeout,
-            root: None,
-            withheld_env: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -160,6 +173,7 @@ impl ToolExecutorTrait for BashTool {
         let max_timeout = self.max_timeout;
         let root = self.root.clone();
         let withheld_env = self.withheld_env.clone();
+        let in_callers_group = self.in_callers_group;
         let validator = super::scoped_validator(self.root.as_ref());
 
         Box::pin(async move {
@@ -227,29 +241,21 @@ impl ToolExecutorTrait for BashTool {
                 cmd.env_remove(name);
             }
 
-            // Spawn the process
-            let mut child = cmd.spawn().map_err(|e| {
+            let spawn = if in_callers_group {
+                RunningCommand::spawn_in_callers_group
+            } else {
+                RunningCommand::spawn
+            };
+            let mut running = spawn(&mut cmd).map_err(|e| {
                 ToolError::execution_failed("bash", format!("failed to spawn process: {e}"))
             })?;
 
-            // Wait for completion with timeout
-            let timeout_duration = Duration::from_secs(timeout_secs);
-            let result = timeout(timeout_duration, async {
-                // Read stdout and stderr
-                let mut stdout_buf = Vec::new();
-                let mut stderr_buf = Vec::new();
-
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_end(&mut stdout_buf).await;
-                }
-
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = stderr.read_to_end(&mut stderr_buf).await;
-                }
-
-                let status = child.wait().await?;
-
-                Ok::<_, std::io::Error>((status, stdout_buf, stderr_buf))
+            // The time limit drops the wait, as does a caller that stops
+            // waiting. Either one stops the command and all it started.
+            let result = timeout(Duration::from_secs(timeout_secs), async move {
+                let (stdout, stderr) = running.read_output().await?;
+                let status = running.finish().await?;
+                Ok::<_, std::io::Error>((status, stdout, stderr))
             })
             .await;
 
@@ -275,14 +281,10 @@ impl ToolExecutorTrait for BashTool {
                     "bash",
                     format!("process error: {e}"),
                 )),
-                Err(_) => {
-                    // Timeout - try to kill the process
-                    let _ = child.kill().await;
-                    Err(ToolError::timeout(
-                        "bash",
-                        Duration::from_secs(timeout_secs),
-                    ))
-                }
+                Err(_) => Err(ToolError::timeout(
+                    "bash",
+                    Duration::from_secs(timeout_secs),
+                )),
             }
         })
     }

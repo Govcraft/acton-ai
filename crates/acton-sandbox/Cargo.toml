@@ -12,17 +12,20 @@ readme = "README.md"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["io-util", "process", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "process", "time"] }
 tracing = "0.1.44"
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.32.0", features = ["signal"] }
+nix = { version = "0.32.0", features = ["process", "signal"] }
 rlimit = "0.12.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4.8", optional = true }
 libc = { version = "0.2.191", optional = true }
 seccompiler = { version = "0.5.0", optional = true }
+
+[target."cfg(windows)".dependencies]
+win32job = "2.1.0"
 
 [features]
 default = ["sandbox-hardening"]

@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod command;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod hardening;
@@ -35,6 +36,7 @@ pub mod hardening {
     }
 }
 
+pub use command::RunningCommand;
 pub use config::{HardeningMode, ProcessSandboxConfig};
 
 pub use protocol::{Request, Response};

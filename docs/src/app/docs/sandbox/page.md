@@ -12,7 +12,7 @@ Sandboxed tool calls flow through three steps:
 
 1. **Re-exec.** The parent process spawns a copy of the current binary (`std::env::current_exe()`) with the environment variable `ACTON_AI_SANDBOX_RUNNER=1` and a minimal allowlisted environment.
 2. **Protocol.** The child sees the env-var at the top of `main()` and hands control to the sandbox runner. A length-prefixed JSON request is piped in on stdin: `{ tool_name, args, deadline_ms }`. The response is a length-prefixed JSON envelope on stdout: `{ Ok: value } | { Err: message }`.
-3. **Enforcement.** Before touching the request, the child applies `setrlimit` ceilings for address space, CPU time, and file size. On Linux, if the `sandbox-hardening` feature is built in, it also installs a `landlock` ruleset (filesystem access filter) and a `seccompiler` filter (syscall allowlist) before dispatching the tool. The parent enforces a wall-clock deadline via `tokio::time::timeout` and kills the child's entire process group on overrun, so shell grandchildren cannot survive the deadline.
+3. **Enforcement.** Before touching the request, the child applies `setrlimit` ceilings for address space, CPU time, and file size. On Linux, if the `sandbox-hardening` feature is built in, it also installs a `landlock` ruleset (filesystem access filter) and a `seccompiler` filter (syscall allowlist) before dispatching the tool. The parent enforces a wall-clock deadline via `tokio::time::timeout` and stops the child and everything it started on overrun, so shell grandchildren cannot survive the deadline. The same happens when the call fails or is no longer waited for, for example because the turn was stopped. A command that succeeds keeps what it left running in the background.
 
 The abstraction -- `Sandbox` and `SandboxFactory` -- is unchanged from the previous implementation. The prompt loop's sandboxed-builtin path calls `factory.create() -> sandbox.execute() -> sandbox.destroy()` as before; only the implementation swapped.
 
@@ -36,7 +36,7 @@ On macOS and Windows the hardening layer is compiled out. The child still applie
 
 - **Accidental deletion or modification of host files outside the working tree.** The default landlock ruleset gives the child read access to `/usr`, `/lib`, `/bin`, `/etc`, and read-write on `$TMPDIR`. Writes outside those roots are rejected by the kernel.
 - **Runaway resource use.** Address space, CPU time, wall-clock time, and output file size all have ceilings; exceeding any of them kills the child.
-- **Process escape via backgrounded shell children.** The child is launched in its own process group; timeout kills the group, not just the direct child.
+- **Process escape via backgrounded shell children.** The child is launched in its own process group; a timeout or a stopped turn kills the group, not just the direct child, and on Linux also descendants that moved to groups of their own. On Windows a job object does this. A daemon that left both its group and its parent is not reached.
 - **Most ambient syscall abuse.** The seccomp filter denies `ptrace`, `keyctl`, `mount`, `reboot`, `kexec_load`, and similar capabilities.
 
 ## What the sandbox does **not** protect against
