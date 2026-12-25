@@ -16,8 +16,9 @@ Testing AI agent systems effectively requires a layered approach:
 | **Tool execution** | Individual tool behavior, input validation | Unit tests with mock inputs |
 | **Error handling** | Error classification, retry logic, error propagation | Unit tests with constructed errors |
 | **Delegation** | Task tracking, state transitions, cleanup | Unit tests with `DelegationTracker` |
-| **Conversation flow** | History management, system prompts | Integration tests with a running LLM |
-| **End-to-end** | Full prompt-to-response pipeline | Integration tests with Ollama or a mock server |
+| **Conversation flow** | History management, system prompts | Integration tests with a scripted model |
+| **End-to-end** | Full prompt-to-response pipeline, tool calls, provider failures | Integration tests with a scripted model |
+| **Model behavior** | Whether a real model handles your prompts | A few ignored tests against a live model |
 
 ---
 
@@ -515,15 +516,142 @@ fn rejects_empty_env_allowlist() {
 
 ---
 
-## Integration testing with a running LLM
+## Testing a whole agent without a model
 
-For end-to-end tests that verify actual LLM interaction, use a local Ollama instance:
+The `acton-ai-testkit` crate runs a local server that speaks the OpenAI chat completions format and answers with rounds you script. Your agent, its tools, the HTTP client and the prompt loop all run for real. Only the model is scripted, so the test gives the same result every time and needs no API key or network.
+
+Add it as a development dependency, with Tokio for the test runtime and `serde_json` for the `json!` macro:
+
+```bash
+cargo add --dev acton-ai-testkit
+cargo add --dev tokio --features macros,rt-multi-thread
+cargo add serde_json
+```
+
+Build your agent in a function that takes the provider. Production passes a real one and tests pass the scripted one, so the tests cover the same tools and settings that you ship.
+
+```rust
+use acton_ai::prelude::*;
+use acton_ai_testkit::{tool_named, tool_results, MockServer, Round};
+use serde_json::json;
+
+/// The agent under test. Production passes a real provider; tests pass the
+/// scripted one.
+async fn weather_agent(provider: ProviderConfig) -> Result<ActonAI, ActonAIError> {
+    let weather = ToolDefinition::new(
+        "weather",
+        "Gets the current weather for a city",
+        json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }),
+    );
+    ActonAI::builder()
+        .app_name("weather")
+        .provider(provider)
+        .with_tool(weather, |args| async move {
+            Ok(json!({"city": args["city"], "sky": "sunny"}))
+        })
+        .launch()
+        .await
+}
+
+fn scripted(server: &MockServer) -> ProviderConfig {
+    ProviderConfig::openai_compatible(server.base_url(), "test-model")
+}
+```
+
+### Script a tool call and check the answer
+
+The server answers one request with each `Round`, in order. This script has the model ask for the `weather` tool, then answer once it has the result.
+
+```rust
+#[tokio::test]
+async fn the_agent_looks_up_the_weather_before_it_answers() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "weather", json!({"city": "Paris"})),
+        Round::text("It is sunny in Paris."),
+    ])
+    .await;
+    let agent = weather_agent(scripted(&server)).await.unwrap();
+
+    let answer = agent.prompt("Weather in Paris?").collect().await.unwrap();
+
+    assert_eq!(answer.text, "It is sunny in Paris.");
+    assert_eq!(answer.tool_calls[0].name, "weather");
+
+    // The model was offered the tool, then told what it returned.
+    let requests = server.requests();
+    assert!(tool_named(&requests[0], "weather").is_some());
+    assert!(tool_results(&requests[1])[0].contains("sunny"));
+
+    // The agent used the whole script and asked for nothing more.
+    assert_eq!(server.request_count(), 2);
+    agent.shutdown().await.unwrap();
+}
+```
+
+`server.requests()` returns every request body as JSON. `tool_named` finds a tool the agent offered, and `tool_results` lists what the tools returned to the model. If the agent asks for more rounds than you scripted, the server answers with HTTP 500 and the turn fails instead of hanging.
+
+### Check what a conversation sends
+
+```rust
+#[tokio::test]
+async fn a_conversation_sends_its_history() {
+    let server = MockServer::start(vec![Round::text("8"), Round::text("16")]).await;
+    let agent = weather_agent(scripted(&server)).await.unwrap();
+    let chat = agent.conversation().system("Be concise.").build().await;
+
+    chat.send("What is 5 + 3?").await.unwrap();
+    chat.send("Now double it.").await.unwrap();
+
+    let second = &server.requests()[1];
+    let roles: Vec<_> = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    agent.shutdown().await.unwrap();
+}
+```
+
+### Script a failure
+
+```rust
+#[tokio::test]
+async fn a_provider_outage_reaches_the_caller() {
+    let server = MockServer::start(vec![Round::server_error()]).await;
+    let agent = weather_agent(scripted(&server)).await.unwrap();
+
+    let outcome = agent.prompt("Weather in Paris?").collect().await;
+
+    assert!(outcome.is_err());
+    agent.shutdown().await.unwrap();
+}
+```
+
+`Round::rate_limited(seconds)` answers with HTTP 429 and a `retry-after` header, and `Round::mid_stream_error(text, message)` breaks a stream after some text. `Round::with_usage(prompt_tokens, completion_tokens)` reports token counts, which makes [budgets and pricing](/docs/providers-and-configuration) testable. The [crate documentation](https://docs.rs/acton-ai-testkit) lists every round.
+
+{% callout type="note" title="What a scripted model cannot tell you" %}
+The script decides what the model says, so these tests prove what your agent does with a given reply. They cannot show whether a real model would choose the right tool or give a good answer. Use an evaluation against a live model for that.
+{% /callout %}
+
+### Test a job or the CLI
+
+The server is an ordinary HTTP endpoint, so it also works with a config file. `server.provider_toml("local", "test-model")` returns a `[providers.local]` block that points at the server. Write it to an `acton-ai.toml` in a temporary directory and run `acton-ai run-job` there.
+
+---
+
+## Checking against a live model
+
+A few tests against a real model catch what a script cannot, such as a prompt the model misreads. Mark them `#[ignore]` so they run only when asked. This one needs [Ollama](https://ollama.com) on port 11434 with the `qwen2.5:7b` model pulled.
 
 ```rust
 use acton_ai::prelude::*;
 
-/// Integration test requiring Ollama running locally.
-/// Run with: cargo nextest run --run-ignored only
 #[tokio::test]
 #[ignore = "requires running Ollama instance"]
 async fn basic_prompt_returns_response() {
@@ -540,76 +668,13 @@ async fn basic_prompt_returns_response() {
         .await
         .expect("Prompt failed");
 
-    assert!(!response.text.is_empty());
     assert!(response.text.contains("4"));
-    assert!(response.token_count > 0);
-
-    runtime.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires running Ollama instance"]
-async fn conversation_maintains_context() {
-    let runtime = ActonAI::builder()
-        .app_name("conv-test")
-        .ollama("qwen2.5:7b")
-        .launch()
-        .await
-        .unwrap();
-
-    let conv = runtime.conversation()
-        .system("You are a math tutor. Be concise.")
-        .build()
-        .await;
-
-    let r1 = conv.send("What is 5 + 3?").await.unwrap();
-    assert!(!r1.text.is_empty());
-
-    // Verify history is maintained
-    assert_eq!(conv.len(), 2); // user + assistant
-
-    let r2 = conv.send("Now multiply that by 2").await.unwrap();
-    assert!(!r2.text.is_empty());
-    assert_eq!(conv.len(), 4); // 2 user + 2 assistant
-
-    runtime.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires running Ollama instance"]
-async fn tool_execution_works() {
-    let runtime = ActonAI::builder()
-        .app_name("tool-test")
-        .ollama("qwen2.5:7b")
-        .with_builtin_tools(&["calculate"])
-        .launch()
-        .await
-        .unwrap();
-
-    let response = runtime
-        .prompt("Use the calculate tool to compute 42 * 17")
-        .use_builtins()
-        .collect()
-        .await
-        .unwrap();
-
-    // The LLM should have called the calculate tool
-    assert!(!response.tool_calls.is_empty());
-    assert!(response.tool_calls.iter().any(|tc| tc.name == "calculate"));
 
     runtime.shutdown().await.unwrap();
 }
 ```
 
-{% callout type="note" title="Running integration tests" %}
-Integration tests that require Ollama are marked with `#[ignore]`. Run them explicitly with:
-
-```bash
-cargo nextest run --run-ignored only
-```
-
-Make sure Ollama is running locally on port 11434 with the `qwen2.5:7b` model pulled.
-{% /callout %}
+Run the ignored tests with `cargo nextest run --run-ignored only` or `cargo test -- --ignored`.
 
 ---
 
@@ -669,9 +734,11 @@ fn chat_config_input_mapper() {
 | `ProcessSandboxConfig` | No | No | Builder methods and `validate()` |
 | `StubSandbox` execution | Yes | No | `#[tokio::test]` with stub |
 | Tool definitions | No | No | `get_tool_definition()` and schema checks |
-| Prompt execution | Yes | Yes | `#[ignore]` with running Ollama |
-| Conversation flow | Yes | Yes | `#[ignore]` with running Ollama |
-| Tool invocation | Yes | Yes | `#[ignore]` with running Ollama |
+| Prompt execution | Yes | No | `acton-ai-testkit` scripted model |
+| Conversation flow | Yes | No | `acton-ai-testkit` scripted model |
+| Tool invocation | Yes | No | `acton-ai-testkit` scripted model |
+| Provider failures | Yes | No | `Round::server_error()` and `Round::rate_limited()` |
+| Real model behavior | Yes | Yes | `#[ignore]` with running Ollama |
 
 ---
 

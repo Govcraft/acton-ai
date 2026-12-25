@@ -150,6 +150,7 @@ All unit tests live alongside the code they test, inside `#[cfg(test)] mod tests
 
 - `tokio-test` is available as a dev dependency for async test utilities.
 - `tempfile` is available for tests that need temporary directories or files.
+- `acton-ai-testkit` scripts the model for tests that run the whole stack. `tests/mock_llm` adds a helper that launches a runtime against it.
 - `StubEmbeddingProvider` and `StubSandbox` / `StubSandboxFactory` are available in test builds for mocking external dependencies.
 
 ### Running tests

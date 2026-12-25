@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
+  model. A local server answers with the rounds you script, including tool
+  calls, token usage, rate limits and broken streams, and records every
+  request the agent sent. See the
+  [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
 - `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
   Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
 - The CLI adds the project's `AGENTS.md` files to the system prompt of every

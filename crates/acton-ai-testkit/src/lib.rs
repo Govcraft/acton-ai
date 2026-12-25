@@ -1,0 +1,547 @@
+#![doc = include_str!("../README.md")]
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+// =============================================================================
+// Scripted responses
+// =============================================================================
+
+/// One tool call for the model to make.
+#[derive(Clone, Debug)]
+struct ScriptedToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+impl ScriptedToolCall {
+    fn new(id: &str, name: &str, arguments: Value) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+}
+
+/// Token counts a round should report in its final usage chunk.
+#[derive(Clone, Copy, Debug)]
+struct ScriptedUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+}
+
+/// An HTTP failure a round should answer with instead of a stream.
+#[derive(Clone, Copy, Debug)]
+struct ScriptedFailure {
+    status: u16,
+    /// Seconds for the `retry-after` header, which is what turns a 429 into a
+    /// rate limit the client can honour rather than a bare error.
+    retry_after_secs: Option<u64>,
+}
+
+/// One complete scripted response: some text, some tool calls, then a finish.
+///
+/// Or an HTTP failure, since a provider that is down is exactly as scriptable
+/// as one that answers.
+#[derive(Clone, Debug, Default)]
+pub struct Round {
+    text: Option<String>,
+    reasoning: Option<(String, u64)>,
+    tool_calls: Vec<ScriptedToolCall>,
+    usage: Option<ScriptedUsage>,
+    finish_reason: Option<String>,
+    usage_finish_reason: Option<String>,
+    failure: Option<ScriptedFailure>,
+    /// An in-band `data: {"error": …}` event that kills the stream after
+    /// any scripted text, standing in for a provider whose 200 response
+    /// dies mid-flight.
+    mid_stream_error: Option<String>,
+}
+
+impl Round {
+    /// A plain prose answer that ends the turn.
+    pub fn text(text: &str) -> Self {
+        Self {
+            text: Some(text.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// A round whose only content is one tool call.
+    ///
+    /// `arguments` are sent as given and never checked against the tool's
+    /// schema, so a test can also script a call that is wrong.
+    pub fn tool_call(id: &str, name: &str, arguments: Value) -> Self {
+        Self {
+            tool_calls: vec![ScriptedToolCall::new(id, name, arguments)],
+            ..Self::default()
+        }
+    }
+
+    /// A round the server refuses with HTTP 500.
+    ///
+    /// The response carries no `retry-after`, so `acton-ai` treats it as a
+    /// failure rather than something to wait out. Both the circuit breaker
+    /// and the failover chain react to it.
+    pub fn server_error() -> Self {
+        Self {
+            failure: Some(ScriptedFailure {
+                status: 500,
+                retry_after_secs: None,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// A round that starts streaming, emits its text, then dies with an
+    /// in-band `data: {"error": …}` event instead of finishing.
+    ///
+    /// This is what a hosted provider's mid-stream failure actually looks
+    /// like on the wire: the HTTP status was already 200 when the stream
+    /// broke, so the only place the error can go is into the stream itself.
+    ///
+    /// A request that did not ask for a stream gets the same error object
+    /// with HTTP 500.
+    pub fn mid_stream_error(text: &str, message: &str) -> Self {
+        Self {
+            text: Some(text.to_string()),
+            mid_stream_error: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// A round the server refuses with HTTP 429 and a `retry-after`.
+    ///
+    /// This is the provider saying "come back later", which is what model
+    /// degradation reacts to — distinct from the outright failure above.
+    pub fn rate_limited(retry_after_secs: u64) -> Self {
+        Self {
+            failure: Some(ScriptedFailure {
+                status: 429,
+                retry_after_secs: Some(retry_after_secs),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Sends private reasoning before the answer. With usage enabled, the
+    /// given count is the portion of completion tokens spent on reasoning.
+    #[must_use]
+    pub fn with_reasoning(mut self, text: &str, tokens: u64) -> Self {
+        self.reasoning = Some((text.to_string(), tokens));
+        self
+    }
+
+    /// Makes this round report token usage in a final `stream_options` chunk.
+    ///
+    /// Without this the round sends no usage at all, standing in for an
+    /// OpenAI-compatible server that ignores `stream_options`.
+    #[must_use]
+    pub fn with_usage(mut self, prompt_tokens: u64, completion_tokens: u64) -> Self {
+        self.usage = Some(ScriptedUsage {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens: 0,
+        });
+        self
+    }
+
+    /// Override the finish chunk, for example when output is cut off at a token limit.
+    #[must_use]
+    pub fn with_finish_reason(mut self, reason: &str) -> Self {
+        self.finish_reason = Some(reason.to_string());
+        self
+    }
+
+    /// Some compatible servers repeat the finish choice on the usage chunk.
+    #[must_use]
+    pub fn with_usage_finish_reason(mut self, reason: &str) -> Self {
+        self.usage_finish_reason = Some(reason.to_string());
+        self
+    }
+
+    /// Same as [`Self::with_usage`], but also reports a cached-prompt split.
+    ///
+    /// `prompt_tokens` is inclusive of `cached_tokens`, matching the real
+    /// wire semantics — the client is responsible for splitting them.
+    #[must_use]
+    pub fn with_cached_usage(
+        mut self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+    ) -> Self {
+        self.usage = Some(ScriptedUsage {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+        });
+        self
+    }
+
+    /// Adds another tool call to the same round, as a model emitting
+    /// parallel calls would.
+    #[must_use]
+    pub fn with_tool_call(mut self, id: &str, name: &str, arguments: Value) -> Self {
+        self.tool_calls
+            .push(ScriptedToolCall::new(id, name, arguments));
+        self
+    }
+
+    fn finish_reason(&self) -> &str {
+        let default = if self.tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        self.finish_reason.as_deref().unwrap_or(default)
+    }
+
+    fn usage_json(&self, usage: ScriptedUsage) -> Value {
+        json!({
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
+            "completion_tokens_details": self.reasoning.as_ref().map(
+                |(_, tokens)| json!({"reasoning_tokens": tokens})
+            ),
+        })
+    }
+
+    /// Renders the round as a server-sent event stream.
+    ///
+    /// Tool-call arguments travel as a JSON-encoded string. Clients emit the
+    /// accumulated calls once they see a `finish_reason`, so every round that
+    /// is not cut off ends with a finish chunk.
+    fn to_sse(&self) -> String {
+        let mut body = String::new();
+        let mut push = |chunk: Value| {
+            body.push_str("data: ");
+            body.push_str(&chunk.to_string());
+            body.push_str("\n\n");
+        };
+
+        if let Some((text, _)) = &self.reasoning {
+            push(json!({
+                "id": "chatcmpl-mock",
+                "choices": [{"index": 0, "delta": {"reasoning_content": text}}],
+            }));
+        }
+
+        if let Some(ref text) = self.text {
+            push(json!({
+                "id": "chatcmpl-mock",
+                "choices": [{"index": 0, "delta": {"content": text}}],
+            }));
+        }
+
+        for (index, call) in self.tool_calls.iter().enumerate() {
+            push(json!({
+                "id": "chatcmpl-mock",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": index,
+                        "id": call.id,
+                        "function": {
+                            "name": call.name,
+                            // The client accumulates `arguments` as a string
+                            // and parses it once the round finishes.
+                            "arguments": call.arguments.to_string(),
+                        },
+                    }]},
+                }],
+            }));
+        }
+
+        // A stream that dies mid-flight never reaches a finish chunk or
+        // the `[DONE]` sentinel — the error event is the last thing sent.
+        if let Some(ref message) = self.mid_stream_error {
+            push(error_json(message));
+            return body;
+        }
+
+        let finish_reason = self.finish_reason();
+        push(json!({
+            "id": "chatcmpl-mock",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        }));
+
+        // Usage arrives after the finish chunk, usually with no choices.
+        if let Some(usage) = self.usage {
+            let choices = match &self.usage_finish_reason {
+                Some(reason) => json!([{"index": 0, "delta": {}, "finish_reason": reason}]),
+                None => json!([]),
+            };
+            push(json!({
+                "id": "chatcmpl-mock",
+                "choices": choices,
+                "usage": self.usage_json(usage),
+            }));
+        }
+
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    /// The round as one body, for a request that did not ask for a stream.
+    fn to_completion(&self) -> Value {
+        let tool_calls: Vec<Value> = self
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments.to_string()},
+                })
+            })
+            .collect();
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "mock-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": self.text,
+                    "reasoning_content": self.reasoning.as_ref().map(|(text, _)| text),
+                    "tool_calls": if tool_calls.is_empty() { Value::Null } else { json!(tool_calls) },
+                },
+                "finish_reason": self.finish_reason(),
+            }],
+            "usage": self.usage.map(|usage| self.usage_json(usage)),
+        })
+    }
+}
+
+fn error_json(message: &str) -> Value {
+    json!({"error": {"message": message, "type": "internal_server_error"}})
+}
+
+// =============================================================================
+// Mock server
+// =============================================================================
+
+#[derive(Clone, Debug)]
+struct MockState {
+    /// Rounds to serve, in order.
+    script: Arc<[Round]>,
+    /// Every request body the server received, in order. The next round to
+    /// serve is the length of this log.
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MockState {
+    fn received(&self) -> MutexGuard<'_, Vec<Value>> {
+        self.received
+            .lock()
+            .expect("request log must not be poisoned")
+    }
+}
+
+/// A running scripted OpenAI-compatible server.
+///
+/// It listens on a free local port and stops accepting connections when
+/// dropped, so keep it alive for as long as the agent under test runs.
+#[derive(Debug)]
+pub struct MockServer {
+    base_url: String,
+    state: MockState,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockServer {
+    /// Starts a server that answers one request with each round, in order.
+    ///
+    /// A request past the end of the script gets HTTP 500 with a message that
+    /// names the missing round, so a runaway agent fails instead of hanging.
+    /// It is still recorded in [`requests`](Self::requests).
+    ///
+    /// Rounds go out in the order requests arrive. If several agents run at
+    /// once, give each its own server to keep the test repeatable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no local port can be bound, or outside a Tokio runtime.
+    pub async fn start(script: Vec<Round>) -> Self {
+        let state = MockState {
+            script: script.into(),
+            received: Arc::default(),
+        };
+
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binding an ephemeral port must succeed");
+        let addr = listener
+            .local_addr()
+            .expect("a bound listener must have an address");
+
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            state,
+            task,
+        }
+    }
+
+    /// The `/v1` base URL this server is listening on.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Every request body received so far, in order.
+    ///
+    /// These are the bytes that went out on the wire, parsed as JSON: the
+    /// messages, the tools on offer and the sampling settings.
+    #[must_use]
+    pub fn requests(&self) -> Vec<Value> {
+        self.state.received().clone()
+    }
+
+    /// How many requests the server has received, refused ones included.
+    #[must_use]
+    pub fn request_count(&self) -> usize {
+        self.state.received().len()
+    }
+
+    /// How many scripted rounds nobody has asked for yet.
+    ///
+    /// Assert that this is zero to catch an agent that stopped early.
+    #[must_use]
+    pub fn remaining_rounds(&self) -> usize {
+        self.state.script.len().saturating_sub(self.request_count())
+    }
+
+    /// The model named by each request, in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a request did not name a model.
+    #[must_use]
+    pub fn models_requested(&self) -> Vec<String> {
+        self.state
+            .received()
+            .iter()
+            .map(|body| {
+                body["model"]
+                    .as_str()
+                    .expect("every request must name a model")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Renders a `[providers.<name>]` block of `acton-ai.toml` that points at
+    /// this server, for testing a config file or the `acton-ai` CLI.
+    #[must_use]
+    pub fn provider_toml(&self, name: &str, model: &str) -> String {
+        format!(
+            "[providers.{name}]\ntype = \"openai\"\nmodel = \"{model}\"\nbase_url = \"{}\"\n",
+            self.base_url
+        )
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
+    let streams = body["stream"] == Value::Bool(true);
+    let index = {
+        let mut received = state.received();
+        received.push(body);
+        received.len() - 1
+    };
+    let Some(round) = state.script.get(index) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("mock server has no scripted round #{index}"),
+        )
+            .into_response();
+    };
+
+    if let Some(failure) = round.failure {
+        let status = StatusCode::from_u16(failure.status)
+            .expect("a scripted failure must use a real status code");
+        let mut response = (status, format!("scripted failure #{index}")).into_response();
+        if let Some(secs) = failure.retry_after_secs {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        }
+        return response;
+    }
+
+    if streams {
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            round.to_sse(),
+        )
+            .into_response();
+    }
+
+    match &round.mid_stream_error {
+        Some(message) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_json(message))).into_response()
+        }
+        None => Json(round.to_completion()).into_response(),
+    }
+}
+
+// =============================================================================
+// Reading requests
+// =============================================================================
+
+/// Finds the definition of a named tool in a recorded request body.
+///
+/// `None` means the agent did not offer that tool to the model.
+#[must_use]
+pub fn tool_named<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
+    request
+        .get("tools")?
+        .as_array()?
+        .iter()
+        .find(|tool| tool["function"]["name"] == name)
+}
+
+/// What each tool call returned to the model, in the order of the messages in
+/// a recorded request body.
+///
+/// A request carries the whole conversation, so results from earlier rounds
+/// are included.
+#[must_use]
+pub fn tool_results(request: &Value) -> Vec<&str> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

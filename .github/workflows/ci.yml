@@ -46,7 +46,7 @@ jobs:
 
       - name: Check each library without workspace feature unification
         run: |
-          for crate in acton-ai-core acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit; do
+          for crate in acton-ai-core acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit acton-ai-testkit; do
             cargo check -p "$crate" --all-targets
           done
           cargo check -p acton-llm --no-default-features
