@@ -16,6 +16,7 @@ acton-ai-core = { version = "0.1.0", path = "../../crates/acton-ai-core" }
 acton-core = { version = "12.0.0", default-features = false, features = ["secure-link"] }
 
 [dev-dependencies]
+acton-ai-testkit = { path = "../../crates/acton-ai-testkit" }
 acton-ai = { path = "../..", default-features = false, features = ["tls-ring"] }
 acton-reactive = { version = "12.0.0", features = ["portable", "distributed", "ordered"] }
 anyhow = "1.0.105"

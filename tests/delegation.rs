@@ -9,7 +9,6 @@ mod mock_llm;
 
 use acton_ai::audit::{AuditEntry, AuditEntryKind};
 use acton_ai::prelude::*;
-use acton_ai::record::RunRecorder;
 use mock_llm::{provider_toml, runtime_pointed_at, tool_named, MockServer, Round};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -823,7 +822,7 @@ async fn a_run_record_holds_the_delegated_work_and_links_it_to_the_caller() {
     let ai = runtime(&server).await;
     let researcher = agent(&ai, "researcher", &["echo"], vec![]).await;
 
-    let recorder = RunRecorder::new();
+    let recorder = ai.record_run().await;
     let response = ai
         .prompt("go")
         .with_delegate(delegate("researcher", &researcher))
@@ -831,7 +830,7 @@ async fn a_run_record_holds_the_delegated_work_and_links_it_to_the_caller() {
         .collect()
         .await
         .expect("an answer");
-    let record = recorder.snapshot();
+    let record = recorder.snapshot().await.expect("the recorder is running");
 
     let lead = response.turn_id.to_string();
     let whose: Vec<_> = record

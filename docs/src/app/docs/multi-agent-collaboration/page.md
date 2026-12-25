@@ -297,7 +297,7 @@ The audit trail and the run record say whose work each entry was.
 - **Run record:** a `RunRecorder` on the caller's prompt also captures the agent's requests and tool calls, each carrying the same two fields. `RunRecord::final_text` and `messages` stay the caller's own.
 
 ```rust
-let recorder = RunRecorder::new();
+let recorder = ai.record_run().await;
 let response = ai
     .prompt("...")
     .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher))
@@ -305,7 +305,7 @@ let response = ai
     .collect()
     .await?;
 
-for round in &recorder.snapshot().rounds {
+for round in &recorder.finish().await?.rounds {
     let who = round.agent.as_deref().unwrap_or("caller");
     println!("{who}: {} tokens", round.usage.input_tokens + round.usage.output_tokens);
 }

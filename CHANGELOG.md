@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
+  model. A local server answers with the rounds you script, including tool
+  calls, token usage, rate limits and broken streams, and records every
+  request the agent sent. See the
+  [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
 - `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
   Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
 - The CLI adds the project's `AGENTS.md` files to the system prompt of every
@@ -21,7 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of each run as JSON: every request and reply, every tool call and whether
   it was approved, tokens, cost, timing, and the configuration in force. The
   record is written when the run fails too.
-- `PromptBuilder::record` writes the same record for a library caller. See
+- `ActonAI::record_run` and `PromptBuilder::record` write the same record
+  for a library caller. The recorder is an actor that owns the record. See
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.

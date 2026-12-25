@@ -11,7 +11,7 @@
 //!
 //! Each task an agent is given runs as a turn of its own, from a clean
 //! context. The runtime's tool policy, approval hook, budget and audit trail
-//! cover those turns exactly as they cover the lead's. A [`RunRecorder`] on
+//! cover those turns exactly as they cover the lead's. A `RunRecorder` on
 //! the lead's prompt captures the specialists' work too, and the summary at
 //! the end is printed from it.
 //!
@@ -36,7 +36,7 @@
 //! ```
 
 use acton_ai::prelude::*;
-use acton_ai::record::{RunRecord, RunRecorder, ToolResult};
+use acton_ai::record::{RunRecord, ToolResult};
 use colored::Colorize;
 use std::io::Write;
 use std::time::Duration;
@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
     // The lead is offered the two agents as tools and decides how to use
     // them. A task that takes longer than its limit is stopped, and the lead
     // is told.
-    let recorder = RunRecorder::new();
+    let recorder = runtime.record_run().await;
     let answer = runtime
         .prompt(question)
         .system(
@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
     println!("\n");
 
     println!("{}", "=========================".dimmed());
-    summarize(&recorder.snapshot());
+    summarize(&recorder.finish().await?);
     println!(
         "\n{} {} delegated tasks",
         "Lead:".green().bold(),

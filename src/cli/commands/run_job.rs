@@ -318,7 +318,8 @@ pub async fn execute<'a>(
         &config_dir,
         &args.name,
         &rt,
-    );
+    )
+    .await;
     if let Some(recording) = &recording {
         // The run takes its turn's id, so the record, the audit trail and
         // the lifecycle events all name the run the same way.
@@ -332,67 +333,72 @@ pub async fn execute<'a>(
 
     // Written before anything is reported, and whether or not the run
     // worked: a failed run is the one whose record gets read.
-    let recorded = recording.as_ref().map(|recording| {
-        let (status, error, stop_reason, answer) = match &ran {
-            Ok((response, structured)) => (
-                RunStatus::Completed,
-                None,
-                Some(response.stop_reason),
-                serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
-            ),
-            Err(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
-        };
-        recording.write(&RunMeta {
-            id: recording.id.to_string(),
-            acton_ai_version: env!("CARGO_PKG_VERSION"),
-            command: "run-job",
-            job: &args.name,
-            status,
-            error,
-            stop_reason,
-            answer,
-            provider: ProviderMeta::of(&rt, effective_provider),
-            settings: Settings::of(&rt, &trust, max_tool_rounds),
-            input: Input {
-                params: args
-                    .params
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str()))
-                    .collect(),
-                stdin: stdin_input.as_deref(),
-            },
-            config: ConfigMeta::of(&rt, config_file.as_deref()),
-            platform: Platform::current(),
-        })
-    });
+    let recorded = match recording {
+        None => None,
+        Some(recording) => {
+            let (status, error, stop_reason, answer) = match &ran {
+                Ok((response, structured)) => (
+                    RunStatus::Completed,
+                    None,
+                    Some(response.stop_reason),
+                    serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
+                ),
+                Err(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
+            };
+            let meta = RunMeta {
+                id: recording.id.to_string(),
+                acton_ai_version: env!("CARGO_PKG_VERSION"),
+                command: "run-job",
+                job: &args.name,
+                status,
+                error,
+                stop_reason,
+                answer,
+                provider: ProviderMeta::of(&rt, effective_provider),
+                settings: Settings::of(&rt, &trust, max_tool_rounds),
+                input: Input {
+                    params: args
+                        .params
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect(),
+                    stdin: stdin_input.as_deref(),
+                },
+                config: ConfigMeta::of(&rt, config_file.as_deref()),
+                platform: Platform::current(),
+            };
+            Some(recording.finish(&meta).await)
+        }
+    };
 
-    let result = match (ran, recorded, &recording) {
-        (Err(error), written, recording) => {
+    let result = match (ran, recorded) {
+        (Err(error), written) => {
             // The run's own failure is the one to exit with. Say where its
             // record went, or that there is none.
-            match (written, recording) {
-                (Some(Ok(())), Some(recording)) => {
-                    let _ = output.status(&format!("record: {}", recording.path().display()));
+            match written {
+                Some(Ok(path)) => {
+                    let _ = output.status(&format!("record: {}", path.display()));
                 }
-                (Some(Err(unwritten)), _) => {
+                Some(Err(unwritten)) => {
                     let _ = output.error(&unwritten.to_string());
                 }
-                _ => {}
+                None => {}
             }
             Err(error)
         }
-        (Ok(_), Some(Err(unwritten)), _) => Err(unwritten),
-        (Ok((response, structured)), _, recording) => {
-            report(
-                &rt,
-                &response,
-                structured.as_ref(),
+        (Ok(_), Some(Err(unwritten))) => Err(unwritten),
+        (Ok((response, structured)), written) => {
+            let record = written.and_then(Result::ok);
+            report(Finished {
+                rt: &rt,
+                response: &response,
+                structured: structured.as_ref(),
                 args,
                 output,
-                &message,
-                &system_prompt,
-                recording.as_ref().map(Recording::path),
-            )
+                message: &message,
+                system_prompt: &system_prompt,
+                record: record.as_deref(),
+            })
             .await
         }
     };
@@ -437,18 +443,32 @@ async fn run(
     Ok((response, Some(structured)))
 }
 
+/// A job that ran to an answer, and where that answer goes.
+struct Finished<'a> {
+    rt: &'a CliRuntime,
+    response: &'a CollectedResponse,
+    structured: Option<&'a Structured>,
+    args: &'a RunJobArgs,
+    output: &'a OutputWriter,
+    /// The rendered prompt, kept for the session.
+    message: &'a str,
+    system_prompt: &'a str,
+    /// Where the run's record was written, when it kept one.
+    record: Option<&'a Path>,
+}
+
 /// Prints the answer and stores the exchange in the session, if any.
-#[allow(clippy::too_many_arguments)]
-async fn report(
-    rt: &CliRuntime,
-    response: &CollectedResponse,
-    structured: Option<&Structured>,
-    args: &RunJobArgs,
-    output: &OutputWriter,
-    message: &str,
-    system_prompt: &str,
-    record: Option<&Path>,
-) -> Result<(), CliError> {
+async fn report(finished: Finished<'_>) -> Result<(), CliError> {
+    let Finished {
+        rt,
+        response,
+        structured,
+        args,
+        output,
+        message,
+        system_prompt,
+        record,
+    } = finished;
     match output.mode() {
         OutputMode::Json => {
             output.write_json(&JobResponse {

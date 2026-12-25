@@ -1258,9 +1258,10 @@ impl PromptBuilder {
     /// Writes everything this turn does into `recorder`.
     ///
     /// Every request and its answer, every tool call and the decision made
-    /// about it, with timing and cost. The same recorder can follow several
-    /// prompts; take the result with
-    /// [`RunRecorder::snapshot`](crate::record::RunRecorder::snapshot). See
+    /// about it, with timing and cost. Start the recorder with
+    /// [`ActonAI::record_run`](crate::ActonAI::record_run); the same one can
+    /// follow several prompts. Take the result with
+    /// [`RunRecorder::finish`](crate::record::RunRecorder::finish). See
     /// [`crate::record`] for what the record contains.
     #[must_use]
     pub fn record(mut self, recorder: &crate::record::RunRecorder) -> Self {

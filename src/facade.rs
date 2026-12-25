@@ -207,6 +207,12 @@ pub(crate) struct ActonAIInner {
     /// [`ActonAI::usage`] reports as a configuration error rather than as an
     /// empty snapshot — zeros would read as "spent nothing".
     pub(crate) accountant: Option<ActorHandle>,
+    /// What each provider's tokens cost, as configured.
+    ///
+    /// The accountant holds its own copy for the running totals; this one
+    /// prices a [`RunRecord`](crate::record::RunRecord), which is costed
+    /// whether or not usage tracking is on.
+    pub(crate) pricing: PricingTable,
     /// The caps in force, when a budget was configured.
     ///
     /// Kept beside the accountant handle so the prompt loop can skip the
@@ -580,6 +586,11 @@ impl ActonAI {
     #[must_use]
     pub fn is_budget_enforced(&self) -> bool {
         self.inner.budget.is_some()
+    }
+
+    /// What each provider's tokens cost, as configured.
+    pub(crate) fn pricing(&self) -> &PricingTable {
+        &self.inner.pricing
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -3406,6 +3417,7 @@ impl ActonAIBuilder {
         // accountant is a plain top-level actor: no IO, no connection, so
         // nothing for supervision to repair — and a restart would zero the
         // very totals it exists to keep.
+        let pricing = self.pricing.clone();
         let accountant = if self.usage_tracking.unwrap_or(true) {
             let handle = crate::accounting::CostAccountant::spawn(
                 &mut runtime,
@@ -3534,6 +3546,7 @@ impl ActonAIBuilder {
                 context_window,
                 compaction,
                 accountant,
+                pricing,
                 budget,
                 mcp,
                 custom_tools: self.custom_tools,
