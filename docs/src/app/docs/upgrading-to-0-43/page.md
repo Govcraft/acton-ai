@@ -127,5 +127,7 @@ A tool result that is a list of content blocks with an image in it is now shown 
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.
 - `TokenEstimator` has a new method, `estimate_image`, with a default. Custom estimators compile unchanged and count each image as 1,600 tokens.
 - When history is trimmed to fit the context window, the newest exchange is now always kept, even when its own estimate is over budget. It was previously dropped, which sent the model an empty conversation.
+- Trimming also always keeps the newest user message, and the default strategy is now `keep-system-and-recent`. Set `strategy = "keep-recent"` under `[context]` to let the system prompt be dropped as before.
+- The context estimate now counts the name and arguments of tool calls, so a turn that writes files is trimmed sooner. A custom `TokenEstimator` that implements `estimate_message` itself should count them too.
 - A supplied or built-in client's request with an image that cannot be sent is refused before dispatch and no longer counts as a provider failure.
 - `acton-llm` has a new `client` feature that provides the trait without the HTTP clients. The `transport` feature includes it.

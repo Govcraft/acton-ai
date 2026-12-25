@@ -173,6 +173,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A long run no longer loses its own task. Once tool calls filled the context
+  window, trimming dropped the user's request and the system prompt as the
+  oldest messages, and the model carried on without either. The newest user
+  message is now always kept, and the default strategy is
+  `keep-system-and-recent`, which keeps the system prompt too.
+- The context estimate counts the name and arguments of tool calls. A model
+  that wrote files sent twice its context budget without any trimming, since
+  only the text of each message was counted.
 - `eval` keeps cached input. Each trial and the summary in `results.json`
   now carry `cache_read_tokens` and `cache_creation_tokens` beside
   `input_tokens`, which counts uncached input only, and the tokens line
