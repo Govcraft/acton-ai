@@ -177,6 +177,34 @@ The record keeps the messages and tool results exactly as they were sent,
 without redaction. Handle the file as you would the conversation itself.
 Credentials in the configuration are replaced with `[redacted]`.
 
+## Run in an eval harness
+
+`run-job --trajectory FILE`, or `ACTON_TRAJECTORY`, writes the run as an
+[ATIF](https://harborframework.com/docs/agents/trajectory-format) trajectory,
+the format [Harbor](https://harborframework.com) and the tools around it read.
+It works with or without `--record`, and it is written when the run fails
+too, unless the run never reached a model.
+
+```bash
+printf '%s' "$TASK" |
+  acton-ai --approval auto run-job solve --trajectory logs/trajectory.json
+```
+
+Each request is one agent step with its tool calls, their results, and its
+tokens and cost. What ATIF has no field for is kept under `extra`: the
+provider, the stop reason, timing, who decided each tool call, and the
+settings the run used. A library caller gets the same thing from
+`RunRecord::to_atif()`.
+
+To run acton-ai on Harbor's benchmarks, use the adapter in
+[`integrations/harbor`](../../integrations/harbor/README.md):
+
+```bash
+harbor run -d terminal-bench@2.0 \
+    --agent-import-path acton_ai_harbor:ActonAI \
+    -m anthropic/claude-opus-5-6
+```
+
 ## Let the model propose an action
 
 The job's `proposal_tools` field points to a

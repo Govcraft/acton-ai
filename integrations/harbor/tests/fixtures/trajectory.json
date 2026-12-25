@@ -1,0 +1,497 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "turn_01manp0kmce1wbphr2qa8y0fc8",
+  "agent": {
+    "name": "acton-ai",
+    "version": "0.42.0",
+    "model_name": "scripted",
+    "tool_definitions": [
+      {
+        "function": {
+          "description": "Find files matching a glob pattern (e.g., **/*.rs). Returns up to 1000 matching paths.",
+          "name": "glob",
+          "parameters": {
+            "properties": {
+              "path": {
+                "description": "Base directory to search in (default: current working directory)",
+                "type": "string"
+              },
+              "pattern": {
+                "description": "Glob pattern to match (e.g., '**/*.rs', 'src/**/*.ts')",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Make targeted string replacements in a file. The old_string must be found exactly once unless replace_all is true.",
+          "name": "edit_file",
+          "parameters": {
+            "properties": {
+              "new_string": {
+                "description": "Replacement string",
+                "type": "string"
+              },
+              "old_string": {
+                "description": "Exact string to find and replace",
+                "type": "string"
+              },
+              "path": {
+                "description": "Absolute path to the file to edit",
+                "type": "string"
+              },
+              "replace_all": {
+                "description": "Replace all occurrences (default: false, which requires exactly one match)",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "old_string",
+              "new_string"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Use to execute a shell command and capture its output. Use for system operations, git commands, build tools, and anything else that requires a shell.",
+          "name": "bash",
+          "parameters": {
+            "properties": {
+              "command": {
+                "description": "The shell command to execute",
+                "type": "string"
+              },
+              "cwd": {
+                "description": "Absolute path to working directory. Only specify if you need a different directory than the current one.",
+                "type": "string"
+              },
+              "timeout": {
+                "description": "Timeout in SECONDS, not milliseconds (default: 120; values above 600 are clamped to 600)",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Read file contents with optional line offset and limit. Returns content with line numbers.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "description": "Maximum number of lines to read (default: 2000)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "Line number to start from (1-indexed, default: 1)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "path": {
+                "description": "Absolute path to the file to read",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Evaluate mathematical expressions. Supports arithmetic (+, -, *, /, ^, %), comparison, and built-in functions (sin, cos, tan, log, abs, min, max, floor, ceil, round, etc.).",
+          "name": "calculate",
+          "parameters": {
+            "properties": {
+              "expression": {
+                "description": "Mathematical expression to evaluate (e.g., '2 + 2', 'abs(-5)', 'sin(pi()/2)')",
+                "type": "string"
+              },
+              "variables": {
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "description": "Optional variable bindings (e.g., {\"x\": 5, \"y\": 10})",
+                "type": "object"
+              }
+            },
+            "required": [
+              "expression"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Write content to a file, creating parent directories if needed. Overwrites existing files.",
+          "name": "write_file",
+          "parameters": {
+            "properties": {
+              "content": {
+                "description": "Content to write to the file",
+                "type": "string"
+              },
+              "path": {
+                "description": "Absolute path to the file to write",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "List directory contents with metadata (type, size, modified time).",
+          "name": "list_directory",
+          "parameters": {
+            "properties": {
+              "path": {
+                "description": "Directory path to list",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Fetch content from a URL. Supports GET and POST methods with custom headers.",
+          "name": "web_fetch",
+          "parameters": {
+            "properties": {
+              "body": {
+                "description": "Optional request body (for POST requests)",
+                "type": "string"
+              },
+              "headers": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Optional HTTP headers",
+                "type": "object"
+              },
+              "method": {
+                "description": "HTTP method (default: GET)",
+                "enum": [
+                  "GET",
+                  "POST"
+                ],
+                "type": "string"
+              },
+              "timeout": {
+                "description": "Timeout in seconds (default: 30, max: 120)",
+                "maximum": 120,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "url": {
+                "description": "URL to fetch (must be http or https)",
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search file contents using regex patterns. Returns matching lines with optional context.",
+          "name": "grep",
+          "parameters": {
+            "properties": {
+              "context_lines": {
+                "description": "Number of context lines before and after each match",
+                "maximum": 10,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "glob": {
+                "description": "File pattern to filter files (e.g., '*.rs', '*.{ts,tsx}')",
+                "type": "string"
+              },
+              "ignore_case": {
+                "description": "Case insensitive search (default: false)",
+                "type": "boolean"
+              },
+              "path": {
+                "description": "File or directory to search in (default: current directory)",
+                "type": "string"
+              },
+              "pattern": {
+                "description": "Regex pattern to search for",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Report the conversation's context-window budget: total tokens, an estimate of tokens used by the current history, tokens remaining, and percent used. Takes no arguments.",
+          "name": "get_context_remaining",
+          "parameters": {
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Maintain a structured plan for the current task and show your progress through it. Use it only for genuinely multi-step work: skip planning entirely for trivial tasks, and never send a single-step plan \u2014 it will be rejected. Send the WHOLE plan on every call, not a diff. Keep at most one step 'in_progress' at a time, and call update_plan again immediately after completing a step, marking it 'completed' and the next step 'in_progress'. Steps are short, distinct phrases.",
+          "name": "update_plan",
+          "parameters": {
+            "properties": {
+              "note": {
+                "description": "Optional one-line note about the plan or why it changed",
+                "type": "string"
+              },
+              "steps": {
+                "description": "The complete ordered list of steps, resent in full on every call. At least two steps: a plan too small to split is a plan not worth sending.",
+                "items": {
+                  "properties": {
+                    "status": {
+                      "description": "Where this step stands; at most one step may be 'in_progress'",
+                      "enum": [
+                        "pending",
+                        "in_progress",
+                        "completed"
+                      ],
+                      "type": "string"
+                    },
+                    "title": {
+                      "description": "What this step does, in a few words",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "minItems": 2,
+                "type": "array"
+              }
+            },
+            "required": [
+              "steps"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "Do the work."
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "Go."
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-12-25T04:05:45.231Z",
+      "source": "agent",
+      "model_name": "scripted",
+      "message": "",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1",
+          "function_name": "bash",
+          "arguments": {
+            "command": "echo out > /work/out/escaped.txt; echo in > inside.txt; cargo --version; echo rc=$?"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "call_1",
+            "content": "{\"exit_code\":0,\"stderr\":\"bash: line 1: /work/out/escaped.txt: Permission denied\\n\",\"stdout\":\"cargo 1.97.0 (c980f4866 2026-06-30)\\nrc=0\\n\",\"success\":true,\"truncated\":false}",
+            "extra": {
+              "decided_by": "no_policy",
+              "decision": "approved",
+              "duration_ms": 83,
+              "is_error": false,
+              "started_at": "2026-12-25T04:05:45.236Z"
+            }
+          }
+        ]
+      },
+      "metrics": {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cached_tokens": 0
+      },
+      "extra": {
+        "correlation_id": "corr_01manp0kmeenbax5st2104sf77",
+        "dispatch": 1,
+        "duration_ms": 4,
+        "provider": "local",
+        "stop_reason": "tool_use",
+        "turn_id": "turn_01manp0kmce1wbphr2qa8y0fc8"
+      }
+    },
+    {
+      "step_id": 4,
+      "timestamp": "2026-12-25T04:05:45.321Z",
+      "source": "agent",
+      "model_name": "scripted",
+      "message": "done",
+      "metrics": {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cached_tokens": 0
+      },
+      "extra": {
+        "correlation_id": "corr_01manp0kq9ex8va6qk4vref1vn",
+        "dispatch": 2,
+        "duration_ms": 4,
+        "provider": "local",
+        "stop_reason": "end_turn",
+        "turn_id": "turn_01manp0kmce1wbphr2qa8y0fc8"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 200,
+    "total_completion_tokens": 40,
+    "total_cached_tokens": 0,
+    "total_steps": 4
+  },
+  "extra": {
+    "acton_ai": {
+      "duration_ms": 98,
+      "finished_at": "2026-12-25T04:05:45.326Z",
+      "meta": {
+        "acton_ai_version": "0.42.0",
+        "answer": {
+          "text": "done"
+        },
+        "command": "run-job",
+        "config": {
+          "effective": {
+            "audit": null,
+            "budget": null,
+            "checkpoint": null,
+            "cli": null,
+            "context": null,
+            "default_provider": null,
+            "defaults": null,
+            "introspection": null,
+            "jobs": {
+              "work": {
+                "max_tool_rounds": null,
+                "message_template": "Go.",
+                "provider": null,
+                "system_prompt": "Do the work.",
+                "tools": null
+              }
+            },
+            "mcp_servers": {},
+            "persistence": null,
+            "providers": {
+              "local": {
+                "api_key": null,
+                "api_key_env": null,
+                "api_key_file": null,
+                "base_url": "http://127.0.0.1:18081/v1",
+                "max_tokens": null,
+                "model": "scripted",
+                "rate_limit": null,
+                "timeout_secs": null,
+                "type": "openai-compatible"
+              }
+            },
+            "sandbox": null,
+            "skills": null,
+            "telemetry": null,
+            "tool_policy": null
+          },
+          "file": "/work/acton-ai.toml"
+        },
+        "error": null,
+        "id": "turn_01manp0kmce1wbphr2qa8y0fc8",
+        "input": {
+          "params": {},
+          "stdin": null
+        },
+        "job": "work",
+        "platform": {
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "provider": {
+          "base_url": "http://127.0.0.1:18081/v1",
+          "model": "scripted",
+          "name": "local",
+          "type": "openai-compatible"
+        },
+        "settings": {
+          "approval": "auto",
+          "instruction_files": [],
+          "max_tool_rounds": 10,
+          "sandbox": true,
+          "workspace": "/work"
+        },
+        "status": "completed",
+        "stop_reason": "end_turn"
+      },
+      "run_record_schema_version": 1,
+      "started_at": "2026-12-25T04:05:45.228Z"
+    }
+  }
+}

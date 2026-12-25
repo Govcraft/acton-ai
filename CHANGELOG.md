@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActonAI::record_run` and `PromptBuilder::record` write the same record
   for a library caller. The recorder is an actor that owns the record. See
   the new `acton_ai::record` module.
+- `run-job --trajectory FILE` writes the run as an ATIF 1.8 trajectory, the
+  format Harbor reads, and `RunRecord::to_atif` does the same for a library
+  caller.
+- [`integrations/harbor`](integrations/harbor) runs acton-ai as an agent in
+  Harbor: `harbor run --agent-import-path acton_ai_harbor:ActonAI`.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
 
