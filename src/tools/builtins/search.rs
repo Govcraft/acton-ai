@@ -45,6 +45,16 @@ impl Limits {
     pub(super) fn reached(&self) -> bool {
         self.abandoned.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
+
+    /// The same limits with half of the time that is left, for a first step
+    /// that must leave time for the next one.
+    pub(super) fn first_half(&self) -> Self {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        Self {
+            deadline: self.deadline - left / 2,
+            abandoned: Arc::clone(&self.abandoned),
+        }
+    }
 }
 
 /// Tells the search to stop when the call that wanted it is dropped.
@@ -445,5 +455,21 @@ mod tests {
         .await
         .unwrap();
         assert!(abandoned, "it stopped because the call was dropped");
+    }
+
+    #[test]
+    fn a_first_step_leaves_time_for_the_next_one() {
+        let limits = Limits::new(TIME_LIMIT);
+        let first = limits.first_half();
+        assert!(limits.deadline - first.deadline > TIME_LIMIT / 3);
+        assert!(!first.reached());
+
+        limits.abandoned.store(true, Ordering::Relaxed);
+        assert!(first.reached(), "it stops when the call is dropped too");
+    }
+
+    #[test]
+    fn half_of_no_time_is_no_time() {
+        assert!(Limits::new(Duration::ZERO).first_half().reached());
     }
 }

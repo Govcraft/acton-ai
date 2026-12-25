@@ -219,7 +219,9 @@ impl GrepTool {
                 ignored: include_ignored,
             };
             let files;
-            (files, omitted) = walk(&scope, limits, |entry| {
+            // On a slow disk finding the files can take all the time there
+            // is, and a list of files nobody read answers nothing.
+            (files, omitted) = walk(&scope, &limits.first_half(), |entry| {
                 !entry.file_type().is_some_and(|kind| kind.is_dir())
                     && filter.is_none_or(|filter| filter.covers(search_path, entry.path()))
             });
