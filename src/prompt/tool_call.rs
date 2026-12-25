@@ -131,7 +131,7 @@ pub(super) async fn delegate(
 }
 
 pub(super) fn start_delegated<T: Default + Send + std::fmt::Debug + 'static>(
-    supervisor: &mut ManagedActor<Started, T>,
+    supervisor: &mut ManagedActor<Started, T, Supervising>,
     number: u64,
     message: &Delegate,
 ) {
@@ -145,7 +145,7 @@ pub(super) fn start_delegated<T: Default + Send + std::fmt::Debug + 'static>(
 
 /// Starts a call as a child of `turn`, to be reported on as `number`.
 pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
-    turn: &mut ManagedActor<Started, T>,
+    turn: &mut ManagedActor<Started, T, Supervising>,
     number: u64,
     step: ToolStep,
     log: tracing::Span,
@@ -163,7 +163,7 @@ pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
 }
 
 fn start_child<T: Default + Send + std::fmt::Debug + 'static>(
-    turn: &mut ManagedActor<Started, T>,
+    turn: &mut ManagedActor<Started, T, Supervising>,
     assignment: Assignment,
 ) -> Result<Ern, String> {
     let config = ActorConfig::for_supervised_child(
@@ -1044,7 +1044,7 @@ mod tests {
 
     async fn asker(runtime: &mut ActorRuntime) -> (ActorHandle, mpsc::UnboundedReceiver<Heard>) {
         let (heard, receiver) = mpsc::unbounded_channel();
-        let mut asker = runtime.new_actor::<Asker>();
+        let mut asker = runtime.new_supervisor::<Asker>(SupervisionStrategy::OneForOne);
         asker.mutate_on_sync::<Ask>(|actor, ctx| {
             let step = ctx.message().step.take().expect("a step");
             let call = start(actor, 7, step, tracing::Span::none()).expect("a call");
@@ -1069,7 +1069,7 @@ mod tests {
         asker.mutate_on_sync::<ChildTerminated>(move |_actor, _ctx| {
             let _ = heard.send(Heard::Stopped);
         });
-        (asker.start().await, receiver)
+        (asker.start().await.into(), receiver)
     }
 
     async fn hear(receiver: &mut mpsc::UnboundedReceiver<Heard>) -> Heard {

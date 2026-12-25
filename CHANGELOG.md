@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** Run on acton-reactive 12. Code that uses it alongside
+  Acton AI must move to 12 as well. See its
+  [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).
+- **Breaking:** `mcp::launch::spawn_mcp_supervisor` returns a
+  `SupervisorHandle`, and `spawn_mcp_server` takes one.
+
 ## 0.42.0 - 2026-12-21
 
 ### Added

@@ -159,13 +159,15 @@ pub fn specs_from_config(
 /// # Errors
 ///
 /// [`McpError::invalid_config`] if the supervisor's identifier cannot be built.
-pub async fn spawn_mcp_supervisor(runtime: &mut ActorRuntime) -> Result<ActorHandle, McpError> {
+pub async fn spawn_mcp_supervisor(
+    runtime: &mut ActorRuntime,
+) -> Result<SupervisorHandle, McpError> {
     let config = ActorConfig::new_with_name(MCP_SUPERVISOR_NAME)
         .map_err(|e| McpError::invalid_config(MCP_SUPERVISOR_NAME, e.to_string()))?
         .with_supervision_strategy(SupervisionStrategy::OneForOne);
 
     Ok(runtime
-        .new_actor_with_config::<McpSupervisorState>(config)
+        .new_supervisor_with_config::<McpSupervisorState>(config)
         .start()
         .await)
 }
@@ -181,7 +183,7 @@ pub async fn spawn_mcp_supervisor(runtime: &mut ActorRuntime) -> Result<ActorHan
 /// [`McpError::connect_failed`] if registration fails.
 pub async fn spawn_mcp_server(
     runtime: &ActorRuntime,
-    supervisor: &ActorHandle,
+    supervisor: &SupervisorHandle,
     spec: &McpServerSpec,
 ) -> Result<SupervisedChild, McpError> {
     // `for_supervised_child`, not `new_with_name`: the parent link lives in the
@@ -211,7 +213,7 @@ pub async fn spawn_mcp_server(
     );
 
     supervisor
-        .supervise_with::<McpServerState>(runtime, config, blueprint)
+        .supervise_with::<McpServerState, _>(runtime, config, blueprint)
         .await
         .map_err(|e| McpError::connect_failed(&spec.name, format!("supervision failed: {e}")))
 }
@@ -278,7 +280,7 @@ pub async fn launch_mcp_servers(
 
 async fn register_servers(
     runtime: &ActorRuntime,
-    supervisor: &ActorHandle,
+    supervisor: &SupervisorHandle,
     specs: &[McpServerSpec],
     tools: &mut McpTools,
 ) -> Result<(), McpError> {

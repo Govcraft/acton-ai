@@ -9,7 +9,7 @@ on the board.
 ## Run it from the Acton AI repository
 
 Use Rust, Cargo, cargo-nextest and Python 3. Cargo downloads
-[Acton Reactive 11.1](https://govcraft.github.io/acton-reactive/)
+[Acton Reactive 12](https://govcraft.github.io/acton-reactive/)
 from crates.io on the first run.
 
 ```sh

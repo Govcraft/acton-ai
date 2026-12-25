@@ -151,8 +151,8 @@ serde_ignored = "0.1.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
 # Actor framework, and its bridge to Tokio's I/O and timers
-acton-reactive = "11.1.0"
-acton-tokio = "11.1.0"
+acton-reactive = "12.0.0"
+acton-tokio = "12.0.0"
 acton-ai-core = { version = "0.1.0", path = "crates/acton-ai-core" }
 
 [dev-dependencies]
@@ -196,5 +196,5 @@ required-features = ["otel"]
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
-acton-reactive = { version = "11.1.0", features = ["ipc"] }
+acton-reactive = { version = "12.0.0", features = ["ipc"] }
 nix = { version = "0.32", features = ["user"] }
