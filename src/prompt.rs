@@ -70,6 +70,7 @@ mod driver;
 mod machine;
 mod origin;
 pub mod portable;
+mod progress;
 mod tool_call;
 mod turn;
 pub(crate) use background::BackgroundTurn;
@@ -89,6 +90,28 @@ pub(crate) use turn::{quiesce, start_turns};
 /// supplies `max_tool_rounds`. Per-prompt calls to
 /// [`PromptBuilder::max_tool_rounds`] still win over this value.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
+
+/// Framework fallback for how many rounds in a row a turn may repeat itself
+/// before it is stopped.
+///
+/// A round repeats when it makes calls the turn made a few rounds ago and
+/// every result comes back the same. The model is told from the second
+/// repeat in a row, in the result of the call. With this value a call made
+/// seven times running, with the same result every time, ends the turn with
+/// [`ActonAIErrorKind::NoProgress`](crate::error::ActonAIErrorKind::NoProgress).
+///
+/// Used when neither a `[defaults]` TOML block nor a builder override
+/// supplies `max_repeated_rounds`. Per-prompt calls to
+/// [`PromptBuilder::max_repeated_rounds`] still win over this value.
+pub const DEFAULT_MAX_REPEATED_ROUNDS: usize = 6;
+
+/// How many times a turn that ended in an empty reply is asked to answer
+/// before it fails with
+/// [`ActonAIErrorKind::EmptyAnswer`](crate::error::ActonAIErrorKind::EmptyAnswer).
+const MAX_EMPTY_ANSWERS: u32 = 2;
+
+/// What the model is told when it ends its turn with an empty reply.
+const EMPTY_ANSWER_NUDGE: &str = "Your last reply was empty. If the task is finished, reply     with a short summary of what you did and what the result is. If it is not finished,     carry on with it.";
 
 /// Nudge appended when an extraction round ends in prose instead of a
 /// recorded answer. Sent once per extraction, immediately before the round
@@ -131,6 +154,19 @@ fn tool_call_correction(reason: &str) -> Option<String> {
     // The provider's diagnostic, minus the transport framing this side
     // wrapped around it on the way up.
     let detail = reason.rsplit("mid-stream: ").next().unwrap_or(reason);
+    let detail = detail
+        .strip_prefix("failed to parse API response: ")
+        .unwrap_or(detail);
+
+    // serde's words for text that ends too soon. "Send valid JSON" would only
+    // get the same long call again, cut off in the same place.
+    if detail.contains("EOF while parsing") {
+        return Some(format!(
+            "Your previous response was cut off in the middle of a tool call, so \
+             the call did not run: {detail}. The reply probably reached its \
+             length limit. Do the work in smaller steps, with a shorter call."
+        ));
+    }
 
     if detail.contains("not in request.tools") {
         // Groq's message quotes the offending name: "attempted to call tool
@@ -475,6 +511,8 @@ pub struct PromptBuilder {
     max_tool_rounds: usize,
     /// How long one tool call may run. Zero and `None` both mean no limit.
     tool_timeout: Option<Duration>,
+    /// How many rounds in a row may repeat earlier ones. Zero is no limit.
+    max_repeated_rounds: usize,
     /// Name of the provider to use (None = default provider)
     provider_name: Option<String>,
     /// Optional sampling parameters for this prompt
@@ -521,6 +559,7 @@ impl PromptBuilder {
         let user_content = user_content.into();
         let max_tool_rounds = runtime.default_max_tool_rounds();
         let tool_timeout = runtime.default_tool_timeout();
+        let max_repeated_rounds = runtime.default_max_repeated_rounds();
         Self {
             runtime,
             user_content,
@@ -530,6 +569,7 @@ impl PromptBuilder {
             tools: Vec::new(),
             max_tool_rounds,
             tool_timeout,
+            max_repeated_rounds,
             provider_name: None,
             sampling: None,
             structured: None,
@@ -998,6 +1038,46 @@ impl PromptBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.max_tool_rounds = max;
+        self
+    }
+
+    /// Sets how many rounds in a row may repeat themselves before the turn
+    /// is stopped.
+    ///
+    /// A model that is stuck makes a call it has already made, gets the
+    /// result it has already had, and makes the call again until its rounds
+    /// run out. A round counts as a repeat when its calls and their
+    /// arguments match a round from the last few, and every result is the
+    /// same as it was then. Any round with a new call or a new result sets
+    /// the count back to zero, so reading a file again after it changed,
+    /// running the tests again after an edit, and checking on a build whose
+    /// output moves are never repeats.
+    ///
+    /// From the second repeat in a row the model is told, in the result of
+    /// the call, that nothing is changing and how many repeats are left. At
+    /// `max` repeats the turn fails with
+    /// [`ActonAIErrorKind::NoProgress`](crate::error::ActonAIErrorKind::NoProgress).
+    ///
+    /// Zero turns the check off, which leaves
+    /// [`max_tool_rounds`](Self::max_tool_rounds) as the only bound. Turn it
+    /// off, or raise it, for a tool that is meant to be called over and over
+    /// with the same arguments and answers the same way each time, such as
+    /// one that presses a key. The default is
+    /// [`DEFAULT_MAX_REPEATED_ROUNDS`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// runtime
+    ///     .prompt("Wait for the deploy and report its status")
+    ///     .use_builtins()
+    ///     .max_repeated_rounds(20)
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn max_repeated_rounds(mut self, max: usize) -> Self {
+        self.max_repeated_rounds = max;
         self
     }
 
@@ -1555,6 +1635,7 @@ impl PromptBuilder {
             tools,
             max_tool_rounds,
             tool_timeout,
+            max_repeated_rounds,
             provider_name,
             sampling,
             structured,
@@ -1590,14 +1671,6 @@ impl PromptBuilder {
             .unwrap_or_else(|| runtime.default_provider_name().to_string());
         let accountant = runtime.budget_accountant().cloned();
         let policy = runtime.tool_policy().cloned();
-        // Summaries go to the provider the turn itself uses, under the same
-        // budget.
-        let compaction = CompactionGate::resolve(
-            &runtime,
-            provider_handle.clone(),
-            billed_provider.clone(),
-            accountant.clone(),
-        );
 
         // Images attached before the history was set would otherwise be
         // lost with the placeholder content the history replaces. They
@@ -1661,6 +1734,22 @@ impl PromptBuilder {
         if let Some(ref spec) = structured {
             tool_definitions.extend(spec.definitions());
         }
+
+        // The window of the provider this turn is sent to, less what the
+        // tool definitions take: they ride on every request and count
+        // against the model's window like the messages do.
+        let window = runtime
+            .context_window_for(&billed_provider)
+            .map(|window| with_tool_overhead(window, &tool_definitions));
+        // Summaries go to the provider the turn itself uses, under the same
+        // budget, and are sized by the same window.
+        let compaction = CompactionGate::resolve(
+            &runtime,
+            window.clone(),
+            provider_handle.clone(),
+            billed_provider.clone(),
+            accountant.clone(),
+        );
 
         // Checkpoint state, resolved once. `checkpoint_inputs` is what decides
         // whether a stored record describes *this* turn; the fingerprint
@@ -1778,6 +1867,7 @@ impl PromptBuilder {
             TurnConfig {
                 providers: candidates.iter().map(|(name, _)| name.clone()).collect(),
                 max_rounds: max_tool_rounds,
+                max_repeated_rounds,
                 structured,
                 has_caller_tools,
                 idempotent_tools: names_where(&tools, |tool| tool.idempotent),
@@ -1788,7 +1878,16 @@ impl PromptBuilder {
                 } else {
                     names_where(&tools, |tool| tool.parallel)
                 },
-                window: runtime.context_window().cloned(),
+                window,
+                failover_windows: candidates
+                    .iter()
+                    .skip(1)
+                    .map(|(name, _)| {
+                        runtime
+                            .context_window_for(name)
+                            .map(|window| with_tool_overhead(window, &tool_definitions))
+                    })
+                    .collect(),
                 compacts: compaction.is_some(),
                 checkpointed: checkpoint.is_enabled(),
             },
@@ -2022,6 +2121,25 @@ fn content_bytes(content: &Content) -> u64 {
     u64::try_from(content.text_len().saturating_add(images)).unwrap_or(u64::MAX)
 }
 
+/// A provider's window with room set aside for the turn's tool definitions.
+///
+/// The definitions are estimated as the JSON they are sent as, which is
+/// close to how the providers count them.
+fn with_tool_overhead(
+    window: &crate::memory::ContextWindow,
+    tools: &[ToolDefinition],
+) -> crate::memory::ContextWindow {
+    let overhead = tools
+        .iter()
+        .map(|tool| {
+            window.estimate_string_tokens(&tool.name)
+                + window.estimate_string_tokens(&tool.description)
+                + window.estimate_string_tokens(&tool.input_schema.to_string())
+        })
+        .sum();
+    window.clone().with_overhead(overhead)
+}
+
 /// The auto-compaction step of the prompt loop.
 ///
 /// Resolved once per turn and only when the runtime has both a context window
@@ -2061,6 +2179,7 @@ impl CompactionGate {
     /// Builds the gate, or `None` when this runtime does not compact.
     fn resolve(
         runtime: &ActonAI,
+        window: Option<crate::memory::ContextWindow>,
         provider: ActorHandle,
         provider_name: String,
         accountant: Option<ActorHandle>,
@@ -2069,7 +2188,7 @@ impl CompactionGate {
         // No window means no budget to measure against, so a policy alone is
         // inert rather than an error: `without_context_window` is an explicit
         // choice to ship the whole history.
-        let window = runtime.context_window()?.clone();
+        let window = window?;
         Some(Self {
             window,
             config,
@@ -2223,6 +2342,10 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
     match &error.kind {
         Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
+        // A team watching a fleet wants these apart from the round limit:
+        // one says the work was long, these say the model was lost.
+        Kind::NoProgress { .. } => "no_progress",
+        Kind::EmptyAnswer { .. } => "empty_answer",
         Kind::Configuration { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",
@@ -2563,6 +2686,16 @@ mod tests {
         let reason = "streaming error: provider reported an error mid-stream: \
                       Failed to parse tool call arguments as JSON";
         assert!(tool_call_correction(reason).is_some());
+    }
+
+    #[test]
+    fn a_call_that_was_cut_off_asks_for_a_shorter_one() {
+        let reason = "failed to parse API response: tool call `bash` supplied unparseable \
+                      arguments: EOF while parsing a string at line 1 column 9750";
+        let correction = tool_call_correction(reason).expect("a cut-off call must correct");
+        assert!(correction.contains("shorter call"), "{correction}");
+        assert!(correction.contains("`bash`"), "{correction}");
+        assert!(!correction.contains("API response"), "{correction}");
     }
 
     #[test]

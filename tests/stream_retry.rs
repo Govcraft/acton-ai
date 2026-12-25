@@ -109,3 +109,36 @@ async fn a_hallucinated_tool_rejection_feeds_the_correction_into_the_retry() {
         "the correction must name the hallucinated tool: {last}"
     );
 }
+
+/// A reply that reaches its token limit inside a tool call leaves arguments
+/// that do not parse. One such reply used to end the whole run.
+#[tokio::test]
+async fn a_tool_call_cut_off_by_the_token_limit_gets_another_round() {
+    let server = MockServer::start(vec![
+        Round::cut_off_tool_call("call_1", "bash", "{\"command\":\"echo one; echo tw"),
+        Round::text("did it in smaller steps"),
+    ])
+    .await;
+    let runtime = runtime_pointed_at(&server, "cut-off-tool-call-test").await;
+
+    let response = runtime
+        .prompt("Do a lot of work.")
+        .collect()
+        .await
+        .expect("one cut-off call must not end the turn");
+    assert_eq!(response.text, "did it in smaller steps");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1]["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .expect("the retry must carry messages");
+    let note = last["content"].as_str().expect("the note is text");
+    assert!(note.contains("cut off"), "{note}");
+    assert!(
+        response.tool_calls.is_empty(),
+        "a fragment of a command must never run: {:?}",
+        response.tool_calls
+    );
+}

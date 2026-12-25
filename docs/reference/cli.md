@@ -551,8 +551,9 @@ the agent failed from one that never got a fair try.
 | 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
 | 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures could account for it. |
 | 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
-| 7 | `no_answer` | The model finished without the structured answer the job asked for. |
+| 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
+| 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
 
 With `--json`, a failed run prints one JSON object on stdout in place of the
 response. The same message still goes to stderr.
@@ -563,3 +564,38 @@ response. The same message still goes to stderr.
 
 `hint` is added when there is a next step to suggest. A response has
 `stop_reason` and no `error`, so check for `error` first.
+
+### A run that repeats itself
+
+A model that is stuck makes a call it has already made, gets the result it
+has already had, and makes the call again. Left alone it does that until the
+round limit. acton-ai stops it sooner, in `chat`, `run-job` and `eval`.
+
+A round counts as a repeat when its tool calls and their arguments match a
+round from the last six, and every result is the same as it was then. Any
+round with a new call or a new result sets the count back to zero. Checking
+on a build whose output moves, running the tests again after an edit, and
+reading a file again after it changed are therefore never repeats.
+
+| Repeats in a row | What happens |
+|---|---|
+| 1 | Nothing. |
+| 2 to 5 | The model is told, at the end of the call's result, that nothing is changing, what to do instead, and how many repeats are left. |
+| 6 | The run stops with exit code 9, `no_progress`. |
+
+So a call made seven times running with the same result ends the run. Change
+the limit under `[defaults]`:
+
+```toml
+[defaults]
+max_repeated_rounds = 6   # 0 turns the check off
+```
+
+Raise it, or turn it off, for a tool that is meant to be called over and over
+with the same arguments and that answers the same way each time, such as one
+that presses a key. A model waiting on something slow should wait in one
+longer call, and the note it is given says so.
+
+In `eval` results, a trial stopped this way has `error.kind` set to
+`no_progress`. In the interactive chat the turn ends with the message and the
+chat goes on.

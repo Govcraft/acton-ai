@@ -29,11 +29,19 @@ pub mod exit_code {
     /// The run was stopped at a limit it was given: its tool rounds or a
     /// spending cap.
     pub const LIMIT_REACHED: i32 = 6;
-    /// The model finished without the structured answer the job asked for.
+    /// The model finished without an answer: an empty reply, or not the
+    /// structured answer the job asked for.
     pub const NO_ANSWER: i32 = 7;
     /// An evaluation ran to the end and its answers did not meet the bar it
     /// was given: a pass rate, or a comparison with a baseline.
     pub const EVAL_FAILED: i32 = 8;
+    /// The run was stopped because it was making no progress: the model
+    /// kept repeating the same tool calls and getting the same results.
+    ///
+    /// Apart from [`LIMIT_REACHED`] on purpose. A run at its round limit was
+    /// working and may need more rounds. A run stopped here was not, and
+    /// more rounds would not have helped.
+    pub const NO_PROGRESS: i32 = 9;
 }
 
 /// What kind of failure a [`CliError`] is, as a script needs to know it.
@@ -53,10 +61,13 @@ pub enum FailureClass {
     Provider,
     /// The run was stopped at a limit it was given.
     LimitReached,
-    /// The model finished without the structured answer asked for.
+    /// The model finished without an answer: an empty reply, or not the
+    /// structured answer asked for.
     NoAnswer,
     /// An evaluation ran and its answers did not meet the bar.
     EvalFailed,
+    /// The run was stopped because the model kept repeating itself.
+    NoProgress,
 }
 
 impl FailureClass {
@@ -71,6 +82,7 @@ impl FailureClass {
             Self::LimitReached => exit_code::LIMIT_REACHED,
             Self::NoAnswer => exit_code::NO_ANSWER,
             Self::EvalFailed => exit_code::EVAL_FAILED,
+            Self::NoProgress => exit_code::NO_PROGRESS,
         }
     }
 
@@ -85,6 +97,7 @@ impl FailureClass {
             Self::LimitReached => "limit_reached",
             Self::NoAnswer => "no_answer",
             Self::EvalFailed => "eval_failed",
+            Self::NoProgress => "no_progress",
         }
     }
 }
@@ -211,7 +224,8 @@ impl CliError {
                 Kind::BudgetExceeded { .. } | Kind::ToolRoundsExceeded { .. } => {
                     FailureClass::LimitReached
                 }
-                Kind::Extraction { .. } => FailureClass::NoAnswer,
+                Kind::NoProgress { .. } => FailureClass::NoProgress,
+                Kind::Extraction { .. } | Kind::EmptyAnswer { .. } => FailureClass::NoAnswer,
                 _ => FailureClass::Runtime,
             },
             CliErrorKind::Io(_) | CliErrorKind::Persistence(_) => FailureClass::Runtime,
@@ -374,6 +388,13 @@ impl CliError {
             CliErrorKind::Configuration(_) => {
                 Some("see acton-ai.toml search paths: ./acton-ai.toml then ~/.config/acton-ai/config.toml".to_string())
             }
+            CliErrorKind::Framework(error) if error.is_no_progress() => Some(
+                "the model was stuck, so sending the same request again is likely to end the \
+                 same way: say what to try instead, or use a stronger model. \
+                 `max_repeated_rounds` under [defaults] in acton-ai.toml sets the limit, and 0 \
+                 turns the check off"
+                    .to_string(),
+            ),
             _ => None,
         }
     }

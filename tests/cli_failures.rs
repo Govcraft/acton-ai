@@ -189,3 +189,156 @@ async fn without_a_session_the_same_database_is_never_opened() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
+
+/// The same sum, asked for `times` over. Every result is the same.
+fn the_same_call(times: usize) -> Vec<Round> {
+    (0..times)
+        .map(|n| {
+            Round::tool_call(
+                &format!("call_{n}"),
+                "calculate",
+                json!({ "expression": "1 + 1" }),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_run_that_keeps_repeating_itself_exits_9_long_before_its_round_limit() {
+    let server = MockServer::start(the_same_call(40)).await;
+    let dir = project(&server);
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "run-job",
+            "work",
+            "--max-rounds",
+            "100",
+            "--record",
+            "run.json",
+        ],
+    )
+    .await;
+
+    // Its own code: a script can tell a run that was lost from one that
+    // was working when it reached a limit.
+    assert_eq!(output.status.code(), Some(9), "{output:?}");
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "no_progress");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("6 rounds in a row")),
+        "{error}"
+    );
+    assert!(
+        error["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("max_repeated_rounds")),
+        "{error}"
+    );
+    // The first call and six repeats, of the hundred rounds allowed.
+    assert_eq!(server.request_count(), 7);
+
+    // The record says the same, and shows what the model was told.
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("run.json")).expect("the record is written"),
+    )
+    .expect("the record is JSON");
+    assert_eq!(record["meta"]["status"], "failed");
+    assert!(
+        record["meta"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no progress")),
+        "{}",
+        record["meta"]
+    );
+    assert_eq!(record["rounds"].as_array().map(Vec::len), Some(7));
+    assert!(
+        record.to_string().contains("Note from the harness"),
+        "the note to the model is in the requests the record keeps"
+    );
+}
+
+#[tokio::test]
+async fn the_repeat_limit_is_read_from_the_config_and_holds_in_chat() {
+    let server = MockServer::start(the_same_call(40)).await;
+    let dir = project(&server);
+    let config = dir.path().join("acton-ai.toml");
+    let mut text = std::fs::read_to_string(&config).expect("the config is readable");
+    text.push_str("\n[defaults]\nmax_tool_rounds = 100\nmax_repeated_rounds = 3\n");
+    std::fs::write(&config, text).expect("the config is written");
+
+    let output = acton(dir.path(), &["--json", "chat", "-m", "Add them up."]).await;
+
+    assert_eq!(output.status.code(), Some(9), "{output:?}");
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "no_progress");
+    assert_eq!(server.request_count(), 4);
+}
+
+#[tokio::test]
+async fn an_eval_trial_that_repeats_itself_is_an_error_of_its_own_kind() {
+    let server = MockServer::start(the_same_call(40)).await;
+    let dir = project(&server);
+    std::fs::write(
+        dir.path().join("cases.jsonl"),
+        json!({ "id": "sum", "input": "Add them up.", "expect": { "contains": "2" } }).to_string(),
+    )
+    .expect("the dataset is written");
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "work",
+            "--dataset",
+            "cases.jsonl",
+            "--max-rounds",
+            "100",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let results: Value = serde_json::from_str(stdout.trim()).expect("the results are JSON");
+    let trial = &results["cases"][0]["trials"][0];
+    assert_eq!(trial["passed"], false);
+    assert_eq!(trial["error"]["kind"], "no_progress", "{trial}");
+    assert_eq!(server.request_count(), 7);
+}
+
+#[tokio::test]
+async fn an_empty_answer_exits_7_instead_of_passing_for_a_run_that_worked() {
+    let server = MockServer::start(vec![Round::text(""); 3]).await;
+    let dir = project(&server);
+
+    let output = acton(dir.path(), &["--json", "run-job", "answer"]).await;
+
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "no_answer");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("empty reply")),
+        "{error}"
+    );
+    // Asked twice to answer before the run was given up on.
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn a_model_that_answers_once_asked_is_a_run_that_worked() {
+    let server = MockServer::start(vec![Round::text(""), Round::text("All done.")]).await;
+    let dir = project(&server);
+
+    let output = acton(dir.path(), &["run-job", "answer"]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "All done.");
+}

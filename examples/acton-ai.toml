@@ -8,6 +8,9 @@ default_provider = "ollama"
 # the built-in fallback (10 rounds).
 # [defaults]
 # max_tool_rounds = 20
+# Stop a turn that makes the same tool calls and gets the same results this
+# many rounds in a row. The model is told first. 0 turns the check off.
+# max_repeated_rounds = 6
 # Stop a tool that runs longer than this. Unlimited unless set.
 # tool_timeout_secs = 300
 
@@ -180,11 +183,12 @@ timeout_secs = 300
 # never silent. A summarization that fails leaves the turn to proceed with its
 # full history.
 #
-# Off unless `auto_compact = true`, because the fallback `max_tokens` below is
-# far smaller than the native window of most providers — compacting by default
-# would summarize history that was never in danger, and every summary is a
-# paid request. Set a realistic budget (per-provider `context_window_tokens`
-# is the best place) before switching it on.
+# Off unless `auto_compact = true`, because every summary is a paid request.
+#
+# You do not have to set `max_tokens`. Left out, each provider's window is the
+# model's own: known for models served by their vendor, and asked of the
+# server for the rest (Ollama, llama.cpp, LM Studio, vLLM, OpenRouter). Set
+# `context_window_tokens` on a provider, or `max_tokens` here, to use less.
 # ---------------------------------------------------------------------------
 # [context]
 # max_tokens = 8192

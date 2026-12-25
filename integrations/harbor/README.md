@@ -128,6 +128,10 @@ that failed as failed and still scores what it left behind. A run that failed
 because its provider did (exit status 5) is reported as an API error, which
 Harbor retries and does not count as a score.
 
+A run in which the model keeps making the same tool call and getting the same
+result is stopped with exit status 9, well before the task's time limit.
+Harbor still scores what the run left behind.
+
 Both files are written while the run goes. A run that Harbor stops at the
 task's time limit leaves them as they stood, with `meta.status` still
 `running`, and Harbor still gets its token counts.

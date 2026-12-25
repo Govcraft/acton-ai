@@ -123,6 +123,15 @@ To use your client as a provider, see [Custom Model Clients](/docs/custom-model-
 
 A tool result that is a list of content blocks with an image in it is now shown to the model as text and images. This is the shape MCP servers return, so a model that was sent a screenshot as base64 text now sees the screenshot. Nothing changes for results that are not in this shape. To return an image from your own tool, see [Returning images from a tool](/docs/tools-and-streaming#returning-images-from-a-tool).
 
+## Empty answers and turns that repeat themselves
+
+Two endings that used to pass for a finished or a long turn are now reported for what they are.
+
+- **An empty answer is a failure.** When the model ends its turn with no text and no tool call, it is asked to answer, up to twice. If it still says nothing, `collect()` returns an error for which `is_empty_answer()` is true, and the CLI exits with code 7. Before, `collect()` returned a response with an empty `text` and the CLI exited 0. If your code treats an empty `response.text` as "nothing to say", handle the error instead.
+- **A turn that repeats itself is stopped.** When a turn makes the same tool calls and gets the same results six rounds in a row, after the model has been told that nothing is changing, `collect()` returns an error for which `is_no_progress()` is true, and the CLI exits with the new code 9. Such a turn used to run to `max_tool_rounds`. Set the limit with `max_repeated_rounds` on the prompt, the runtime builder or under `[defaults]`; 0 turns the check off. See [When a turn repeats itself](/docs/tools-and-streaming#when-a-turn-repeats-itself).
+
+`ActonAIDefaults` has a new public field, `max_repeated_rounds`. Add it to any literal that lists every field.
+
 ## Smaller changes
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
@@ -130,6 +139,10 @@ A tool result that is a list of content blocks with an image in it is now shown 
 - `TokenEstimator` has a new method, `estimate_image`, with a default. Custom estimators compile unchanged and count each image as 1,600 tokens.
 - When history is trimmed to fit the context window, the newest exchange is now always kept, even when its own estimate is over budget. It was previously dropped, which sent the model an empty conversation.
 - Trimming also always keeps the newest user message, and the default strategy is now `keep-system-and-recent`. Set `strategy = "keep-recent"` under `[context]` to let the system prompt be dropped as before.
+- Trimming keeps your earlier messages ahead of the model's turns, in up to a quarter of the budget, under a line that begins `[earlier messages dropped]`. A trimmed history can therefore open with a user message the conversation did not contain word for word.
 - The context estimate now counts the name and arguments of tool calls, so a turn that writes files is trimmed sooner. A custom `TokenEstimator` that implements `estimate_message` itself should count them too.
+- The context window is now sized to the model when you set none. It was 8192 tokens for every model. Requests carry more history, so a long session costs more per request than it did. Set `context_window_tokens` on a provider to cap it. Each provider has its own window: read it with `ActonAI::context_window_for`. `ActonAI::context_window` still returns the default provider's.
+- `LLMClient` has a new method, `model_limits`, with a default that reports nothing. Implement it on a custom client to tell the runtime how much your model takes.
+- Launching a runtime may now make one short request to a provider's server to learn the model's size. It happens only for a model the built-in table does not list and no setting sizes. A server that does not answer costs at most three seconds, once.
 - A supplied or built-in client's request with an image that cannot be sent is refused before dispatch and no longer counts as a provider failure.
 - `acton-llm` has a new `client` feature that provides the trait without the HTTP clients. The `transport` feature includes it.

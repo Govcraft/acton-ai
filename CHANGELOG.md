@@ -39,6 +39,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   LiteLLM's table of models, or `--ak context_window=N`. Every run used
   acton-ai's 8192-token default before, so a longer task lost its tool output
   whatever the model.
+- The context window is sized to the model without any setting. It was 8192
+  tokens for every model, so `chat`, `run-job` and `eval` dropped tool output
+  after a few rounds whatever the model could hold. Models served by their
+  own vendor are sized from a built-in table. Any other model is sized by
+  asking its server once at launch: Ollama, llama.cpp, LM Studio, vLLM,
+  OpenRouter and Anthropic's Models API all report it. A local server's
+  configured context is used, not the model's trained size. A model nothing
+  is known about keeps 8192 tokens and logs a warning.
+  `context_window_tokens`, `[context] max_tokens` and
+  `ActonAIBuilder::context_window` still win over all of it.
+- Each provider has its own context window. `ActonAI::context_window_for`
+  and `ActonAI::context_window_source` report its size and where the size
+  came from. A request that fails over to a provider with a smaller window is
+  trimmed to fit that one.
+- `LLMClient::model_limits` lets a custom client report how much its model
+  takes, and `acton_llm::catalog_limits` looks a hosted model up in the
+  built-in table.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom
@@ -175,9 +192,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
   dollars. Amounts from $0.0001 up show four places and smaller ones show
   six, so only zero is shown as `$0.0000`.
+- A turn that repeats itself is stopped before it uses up its rounds. A round
+  counts as a repeat when it makes tool calls the turn made a few rounds ago
+  and every result is the same as it was then. On the second repeat in a row
+  the model is told, in the result of the call, that nothing is changing, and
+  on the sixth the turn ends with the new `ActonAIErrorKind::NoProgress`. A
+  round with a new call or a new result sets the count back to zero, so
+  checking on a build whose output moves, running the tests again after an
+  edit and reading a file again after it changed are never repeats. In live
+  benchmark runs a model made one refused edit 51 times, and wrote one file
+  about 90 times, until the run reached a limit. Set the limit with
+  `PromptBuilder::max_repeated_rounds`, `ActonAIBuilder::max_repeated_rounds`
+  or `max_repeated_rounds` under `[defaults]`; 0 turns the check off.
+  `TurnLifecycle::RoundsRepeating` is published each time the model is told.
+- The CLI exits with the new code 9, `no_progress`, when a run is stopped for
+  repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
+  so a script can tell a run that was lost from one that was still working
+  at its round limit.
 
 ### Fixed
 
+- A file search no longer holds up a run for minutes. `glob` and `grep` walked
+  everything under their directory on one thread with no time limit, so one
+  search started in a home directory took over four minutes. Both now walk
+  with several threads. They leave out what
+  `.gitignore` excludes, following each nested repository's own rules, and
+  directories tagged as caches, such as Cargo's `target`. They stop after 20
+  seconds and return what they found. The result says when files were left out
+  or time ran out, and the model can set `include_ignored` to search ignored
+  files.
+- Ctrl+C stops a running `glob` or `grep`. The prompt came back before, but
+  the search carried on reading the disk behind it.
+- `grep` honours braces in its `glob` argument. The tool offered
+  `*.{ts,tsx}` as an example, and that pattern matched nothing. A pattern with
+  a slash, such as `src/**/*.rs`, now matches the path below the search
+  directory, and an invalid pattern is an error.
+- `**` in a `glob` pattern no longer goes through links to directories. Name
+  the link in the pattern, as in `link/**/*.rs`, to search behind it.
+- A tool call that is cut off, as when a reply reaches its token limit, no
+  longer ends the run. The model is told what happened and gets another round.
+- A note acton-ai adds during a run, such as the one about a rejected tool
+  call, no longer takes the place of the user's request when the history is
+  trimmed.
 - Several commands started at the same moment no longer fail with
   "database is locked". Every connection to the session database now waits
   its turn for up to 30 seconds, the schema is set up in one transaction, and
@@ -204,9 +260,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest messages, and the model carried on without either. The newest user
   message is now always kept, and the default strategy is
   `keep-system-and-recent`, which keeps the system prompt too.
+- A session no longer loses what it was first asked once you go on with a
+  short message such as "continue". Trimming kept only the newest user
+  message, so the request it referred to was dropped as the oldest. Your
+  earlier messages are now kept ahead of the model's turns and tool output,
+  in up to a quarter of the budget, under a line that tells the model the
+  replies between them were dropped.
 - The context estimate counts the name and arguments of tool calls. A model
   that wrote files sent twice its context budget without any trimming, since
   only the text of each message was counted.
+- The context estimate counts the tool definitions sent with every request.
+  They came out of the model's window and not out of the budget, so a run
+  with many tools could send more than the window held.
 - `eval` keeps cached input. Each trial and the summary in `results.json`
   now carry `cache_read_tokens` and `cache_creation_tokens` beside
   `input_tokens`, which counts uncached input only, and the tokens line
@@ -296,6 +361,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A terminal that cannot move its cursor (`TERM=dumb`), and
     `ACTON_AI_CHAT_UI=classic`, keep the line prompt. Piped input, `-m` and
     `--json` are unchanged.
+- **Breaking:** An empty final answer no longer counts as a finished turn.
+  When the model ends its turn with no text and no tool call, it is asked to
+  answer, up to twice. If it still says nothing, the turn fails with the new
+  `ActonAIErrorKind::EmptyAnswer`, and the CLI exits with code 7,
+  `no_answer`. Such a run used to exit 0 with an empty line on stdout. A turn
+  that records a structured answer is not affected.
+- `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
+  exhaustive Rust literals of it.
 - **Breaking:** The functions in `memory` that take a `libsql::Connection` or
   `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
   dependency to 0.10 with this release.

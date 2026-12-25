@@ -1427,6 +1427,7 @@ impl NamedProviderConfig {
 /// ```toml
 /// [defaults]
 /// max_tool_rounds = 20
+/// max_repeated_rounds = 6
 /// usage_tracking = true
 /// tool_timeout_secs = 300
 /// ```
@@ -1442,6 +1443,18 @@ pub struct ActonAIDefaults {
     /// is used.
     #[serde(default)]
     pub max_tool_rounds: Option<usize>,
+
+    /// How many rounds in a row a turn may repeat itself, with the same
+    /// calls and the same results, before it is stopped. **Zero turns the
+    /// check off.**
+    ///
+    /// When unset, the framework fallback
+    /// ([`DEFAULT_MAX_REPEATED_ROUNDS`](crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS))
+    /// is used. See
+    /// [`PromptBuilder::max_repeated_rounds`](crate::prompt::PromptBuilder::max_repeated_rounds)
+    /// for what counts as a repeat.
+    #[serde(default)]
+    pub max_repeated_rounds: Option<usize>,
 
     /// Whether to tally token usage. **On when unset.**
     ///
@@ -1469,6 +1482,13 @@ impl ActonAIDefaults {
     #[must_use]
     pub fn with_max_tool_rounds(mut self, max: usize) -> Self {
         self.max_tool_rounds = Some(max);
+        self
+    }
+
+    /// Sets the default `max_repeated_rounds`.
+    #[must_use]
+    pub fn with_max_repeated_rounds(mut self, max: usize) -> Self {
+        self.max_repeated_rounds = Some(max);
         self
     }
 

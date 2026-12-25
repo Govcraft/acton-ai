@@ -118,7 +118,6 @@ chrono = "0.4.43"
 
 # Built-in tools
 glob = "0.3"
-walkdir = "2"
 regex = "1"
 url = "2.5.9"
 
@@ -161,6 +160,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 acton-reactive = "12.0.0"
 acton-tokio = "12.0.0"
 acton-ai-core = { version = "0.1.0", path = "crates/acton-ai-core" }
+ignore = "0.4.35"
+globset = "0.4.22"
 
 [dev-dependencies]
 acton-ai-testkit = { version = "0.1.0", path = "crates/acton-ai-testkit" }

@@ -183,11 +183,12 @@ pub mod prelude {
     };
     pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
-        async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest, ExtraBody,
-        FailoverEvent, InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError,
-        LLMErrorKind, LLMEventStream, LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig,
-        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
-        RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest,
+        DescribeModel, ExtraBody, FailoverEvent, InitLLMProvider, JsonSchemaFormat, LLMClient,
+        LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider, LLMStreamEvent,
+        ModelDescription, ModelLimits, OpenAIClient, ProviderConfig, ProviderHealth, ProviderType,
+        RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams,
+        DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,
@@ -196,14 +197,15 @@ pub mod prelude {
     pub use crate::memory::{
         AgentStateSnapshot, CheckpointList, CheckpointLoaded, CheckpointSaved, CompactionConfig,
         CompactionOutcome, CompactionRecord, CompactionThreshold, ContextStats, ContextWindow,
-        ContextWindowConfig, ContextWindowData, ContextWindowResponse, CreateSession,
-        DeleteCheckpoint, DeleteSession, Embedding, EmbeddingError, EmbeddingProvider,
-        GetContextWindow, InitMemoryStore, KeepRecentTurns, ListCheckpoints, ListSessions,
-        LoadCheckpoint, LoadMemories, MemoriesLoaded, Memory, MemorySearchResults, MemoryStore,
-        MemoryStoreMetrics, MemoryStoreMetricsSnapshot, MemoryStored, OperationCompleted,
-        PersistenceConfig, PersistenceError, ResolveSession, SaveCheckpoint, ScoredMemory,
-        SearchMemories, SessionCreated, SessionInfo, SessionList, SessionResolved, StoreMemory,
-        StubEmbeddingProvider, TouchSession, TruncationStrategy, UpdateSessionMetadata,
+        ContextWindowConfig, ContextWindowData, ContextWindowResponse, ContextWindowSource,
+        CreateSession, DeleteCheckpoint, DeleteSession, Embedding, EmbeddingError,
+        EmbeddingProvider, GetContextWindow, InitMemoryStore, KeepRecentTurns, ListCheckpoints,
+        ListSessions, LoadCheckpoint, LoadMemories, MemoriesLoaded, Memory, MemorySearchResults,
+        MemoryStore, MemoryStoreMetrics, MemoryStoreMetricsSnapshot, MemoryStored,
+        OperationCompleted, PersistenceConfig, PersistenceError, ResolveSession, SaveCheckpoint,
+        ScoredMemory, SearchMemories, SessionCreated, SessionInfo, SessionList, SessionResolved,
+        StoreMemory, StubEmbeddingProvider, TouchSession, TruncationStrategy,
+        UpdateSessionMetadata,
     };
     pub use crate::messages::*;
     pub use crate::tools::builtins::{BuiltinExecutor, BuiltinTools, UpdatePlanTool};

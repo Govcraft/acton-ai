@@ -201,15 +201,29 @@ Every turn of a `Conversation` sends the **entire accumulated history** to the L
 
 By default, acton-ai truncates the history to fit a configurable token budget using the `KeepSystemAndRecent` strategy: the system prompt and the newest user message are kept, and older exchanges are dropped until everything fits. It checks at the start of a turn and before every round inside one, so a long run of tool calls loses its oldest rounds and never the request it is answering. `KeepRecent` keeps the newest user message too, but drops the system prompt once the history outgrows the budget.
 
-The estimate counts text, images, and the name and arguments of each tool call. It does not count the tool definitions sent with every request, so leave room for them when you set the budget.
+In a session the newest user message is often a short one such as "continue", and the request it refers to is much older. So what you said earlier is kept ahead of the model's own turns and tool output: your first message, then your others from the newest back, in up to a quarter of the budget. When the turns around them are dropped, they are sent under a line that begins `[earlier messages dropped]` (`memory::EARLIER_REQUESTS_NOTICE`), which tells the model that the replies between them are gone. This costs no extra request. For a summary of everything that was dropped, turn on [auto-compaction](#auto-compaction).
+
+The estimate counts text, images, and the name and arguments of each tool call. The tool definitions sent with every request are counted too, and come out of the budget before any message does.
 
 ### Default budget
 
-The runtime resolves the budget at `launch()` time with this precedence:
+Each provider gets its own budget, sized to its model. The runtime works it out at `launch()` time, and the first of these that applies wins:
 
-1. Per-provider `context_window_tokens` for the default provider (if set).
-2. Global `[context] max_tokens` in `acton-ai.toml`.
-3. Built-in default of 8192 tokens (with 1024 reserved for the response).
+1. A window passed to `ActonAIBuilder::context_window`.
+2. `context_window_tokens` on the provider.
+3. `[context] max_tokens` in `acton-ai.toml`.
+4. The model's real window, which the runtime finds for you:
+   - For a model served by its own vendor (Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, Cerebras), a table built into the crate. No request is made.
+   - For any other model, the provider's server is asked once at launch. A llama.cpp server, Ollama, LM Studio, vLLM and OpenRouter all say how much the loaded model takes, and so does Anthropic's Models API for a model newer than the table.
+5. 8192 tokens, when nothing above is known. The runtime logs a warning that names the provider, because this is almost certainly smaller than the model's real window.
+
+A setting of yours always wins over what the runtime finds. Set `context_window_tokens` when you want less than the model can hold, for example to cap cost per request, or when your server does not report a size.
+
+Out of the window, room is held back for the reply: the provider's `max_tokens`, and never more than half the window. `[context] reserved_for_response` overrides it. Some models take less input than their window less the reply, and for those the smaller figure is the budget.
+
+A local server reports the context it was started with, which is often smaller than the model's trained size. That is the number that matters: Ollama cuts a longer prompt short without an error. To give a model more room, raise it on the server (`OLLAMA_CONTEXT_LENGTH` or `num_ctx` for Ollama, `--ctx-size` for llama.cpp) and the runtime picks it up at the next launch. If an Ollama model is not loaded yet, the runtime loads it to read its size, so the first launch can wait as long as the model takes to load.
+
+To see what was chosen, read the `context window resolved` log line at launch, or call `ActonAI::context_window_for(provider)` and `ActonAI::context_window_source(provider)`.
 
 The default token estimator is `tiktoken-rs`: `o200k_base` for GPT-4o / o-series models, `cl100k_base` for GPT-4 / GPT-3.5, and `cl100k_base` as a fallback for Anthropic and Ollama models (accurate ±10% — sufficient for budgeting).
 
@@ -219,15 +233,15 @@ The default token estimator is `tiktoken-rs`: `o200k_base` for GPT-4o / o-series
 [providers.ollama]
 type = "ollama"
 model = "qwen2.5:7b"
-context_window_tokens = 32000    # native limit for this model
+# No size here: the runtime asks Ollama what the model is loaded with.
 
 [providers.claude]
 type = "anthropic"
 model = "claude-sonnet-4-20250514"
-context_window_tokens = 200000   # Claude's native limit
+context_window_tokens = 100000   # optional: use less than the model's 200,000
 
 [context]
-max_tokens = 8192                # fallback when provider doesn't set it
+# max_tokens = 8192              # one size for every provider that sets none
 reserved_for_response = 1024
 strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
 ```
@@ -304,7 +318,7 @@ The summarization is a paid request like any other round: it goes to the same pr
 
 ### Enabling it
 
-Off by default: an unconfigured runtime behaves exactly as before. The fallback `max_tokens` of 8192 is far below the native window of most providers, so compacting by default would summarize history that was never in danger — and every summary costs tokens. Set a realistic budget first — per-provider `context_window_tokens` is the best place — then switch it on.
+Off by default: every summary is a paid request, and it replaces history the model would otherwise see word for word, so it is yours to switch on. It measures against the budget described under [Default budget](#default-budget), which is the model's real window unless you set a smaller one.
 
 ```toml
 [providers.claude]
