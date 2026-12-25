@@ -237,9 +237,121 @@ To run acton-ai on Harbor's benchmarks, use the adapter in
 
 ```bash
 harbor run -d terminal-bench@2.0 \
-    --agent-import-path acton_ai_harbor:ActonAI \
+    --agent acton_ai_harbor:ActonAI \
     -m anthropic/claude-opus-5-6
 ```
+
+## Evaluate a job
+
+`eval JOB --dataset FILE` runs a job once for every case in a dataset, checks
+each answer, and exits with code 8 when the pass rate misses the bar. Each
+trial is the run `run-job` would have made for that input: the same config,
+provider, tools, approvals, system prompt and answer mode.
+
+```bash
+acton-ai eval support --dataset cases.jsonl --trials 3 --concurrency 4 --out eval/
+```
+
+```
+eval support: 2 cases x 3 trials on local (qwen3:4b)
+
+  PASS  refund  3/3
+  FAIL  cancel  1/3  the answer does not contain "cancelled" (+1 more)
+
+4 of 6 trials passed, pass rate 66.7% (standard error 33.3 points)
+tokens 1840 in, 392 out, cost $0.0031, trial time 1.2s median, 2.9s p95
+results: eval/results.json
+```
+
+The dataset is a JSON Lines file with one case per line.
+
+```json
+{"id": "refund", "input": "Where is my refund?", "expect": {"contains": "5 days"}}
+{"id": "cancel", "params": {"plan": "pro"}, "expect": {"regex": "cancell?ed", "tools_called": "lookup_account"}}
+{"id": "triage", "input": "The app crashes on login", "expect": {"json": {"severity": "high"}}}
+```
+
+`input` is what `run-job` reads from stdin and `params` are its `--param`
+values. A case needs `input` unless the job has a `message_template`. `id`
+names the case in the results and defaults to its line number. `meta` holds
+anything else you want to keep with a case. Any other field is an error, so a
+misspelled check stops the run before a model is called.
+
+Every check under `expect` has to hold.
+
+| Check | Passes when |
+|---|---|
+| `contains` | The answer contains the text. Case matters. Takes one string or a list. |
+| `not_contains` | The answer does not contain the text. One string or a list. |
+| `equals` | The whole answer is the text, ignoring space around it. |
+| `regex` | The pattern is found somewhere in the answer. |
+| `json` | The answer is JSON that agrees with this value. An object names only the fields that matter, a list is compared whole, and `1` agrees with `1.0`. |
+| `tools_called` | The run called each named tool and it was allowed to run. |
+| `tools_not_called` | The model never asked for any of the named tools. |
+
+`--grader COMMAND` runs a shell command on each answer after the case's own
+checks, for what those can't judge. It reads the answer on stdin and finds the
+case as JSON in `ACTON_EVAL_CASE`, its id in `ACTON_EVAL_CASE_ID`, the trial
+number in `ACTON_EVAL_TRIAL` and, with `--out`, the trial's run record in
+`ACTON_EVAL_RECORD`. Exit code 0 passes the answer. Anything else fails it,
+and the first line the command printed is the reason.
+
+`--trials N` runs every case N times, which tells a case that fails now and
+then from one that always does. `--concurrency N` runs N trials at once. A
+trial whose run fails, a provider error for instance, counts as a failed
+trial and the evaluation goes on.
+
+The pass rate is the mean of the cases' pass rates. Its standard error takes
+each case as one observation, so more trials of the same few cases do not
+make it look more certain than it is.
+
+`--out DIR` writes `results.json` and one [run record](#record-a-run) per
+trial under `DIR/records/`. With `--json` the same results object is printed
+on stdout.
+
+```bash
+jq '.summary, .verdict' eval/results.json
+jq -r '.cases[] | select(.pass_rate < 1) | .trials[] | select(.passed | not) | .record' eval/results.json
+```
+
+### Hold a run to an earlier one
+
+`--baseline FILE` compares this run with an earlier `results.json`, case by
+case over the cases both ran.
+
+```bash
+acton-ai eval support --dataset cases.jsonl --trials 3 --out eval/main/
+acton-ai --set providers.local.model=qwen3:8b \
+    eval support --dataset cases.jsonl --trials 3 --out eval/candidate/ \
+    --baseline eval/main/results.json --max-drop 0.05
+```
+
+```
+baseline eval/main/results.json: 83.3% then, 66.7% now over 2 shared cases, change -16.7 points (95% interval -49.3 points to +16.0 points)
+  regressed: cancel 66.7% then, 33.3% now
+```
+
+The change is the mean of the per-case differences, and the 95% interval
+comes from those differences. While the interval holds zero, the run is not
+shown to be better or worse. The report also lists cases only one of the runs
+has, and says when the dataset file itself has changed.
+
+What fails the command:
+
+- With neither `--fail-under` nor `--baseline`, any failed trial.
+- With `--fail-under RATE`, a pass rate under that fraction.
+- With `--baseline`, a pass rate that fell by more than `--max-drop`, which
+  defaults to 0. `--max-drop 0.05` allows five points.
+
+A failed evaluation exits with code 8 after the results are printed and
+written, so a CI step needs no parsing:
+
+```yaml
+- run: acton-ai eval support --dataset cases.jsonl --trials 3 --baseline eval/main/results.json --max-drop 0.05
+```
+
+A dataset or baseline that can't be read, or a case the job can't turn into
+a message, exits with code 4 before any model is called.
 
 ## Let the model propose an action
 
@@ -369,6 +481,7 @@ the agent failed from one that never got a fair try.
 | 5 | `provider` | The model provider could not be reached or failed. Running it again may work. |
 | 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
 | 7 | `no_answer` | The model finished without the structured answer the job asked for. |
+| 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 
 With `--json`, a failed run prints one JSON object on stdout in place of the
 response. The same message still goes to stderr.

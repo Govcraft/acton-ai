@@ -391,6 +391,13 @@ impl CliRuntime {
         self.ai.shutdown().await?;
         Ok(())
     }
+
+    /// Shuts the runtime down through a shared reference, for a command
+    /// whose tasks each held the runtime and have all finished.
+    pub async fn shutdown_shared(&self) -> Result<(), CliError> {
+        self.ai.clone().shutdown().await?;
+        Ok(())
+    }
 }
 
 /// Finds the `AGENTS.md` files that apply to the workspace.

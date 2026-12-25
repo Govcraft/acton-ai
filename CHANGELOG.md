@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `acton-ai eval JOB --dataset cases.jsonl` runs a job over a dataset and
+  scores the answers. Each case names its input and the checks its answer has
+  to meet: `contains`, `not_contains`, `equals`, `regex`, `json`,
+  `tools_called` and `tools_not_called`, plus an optional `--grader` command.
+  `--trials` repeats each case, `--concurrency` runs trials side by side, and
+  `--out` keeps `results.json` with one run record per trial. `--baseline`
+  compares the run with an earlier one case by case and reports the change
+  with a 95% interval. The command exits with the new code 8, `eval_failed`,
+  when the pass rate is under `--fail-under` or fell more than `--max-drop`
+  from the baseline. See
+  [Evaluate a job](docs/reference/cli.md#evaluate-a-job).
 - [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
   model. A local server answers with the rounds you script, including tool
   calls, token usage, rate limits and broken streams, and records every

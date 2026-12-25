@@ -100,6 +100,24 @@ jq '{job: .meta.job, seed: .meta.config.effective.providers.local.seed, ms: .dur
 
 The record keeps messages and tool results as they were sent, without redaction. Credentials in the configuration are replaced with `[redacted]`. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#record-a-run) lists every field.
 
+## Evaluate a job
+
+`eval` runs a job once for every case in a JSON Lines file and checks each answer. Every trial is the run `run-job` would have made for that input.
+
+```json
+{"id": "refund", "input": "Where is my refund?", "expect": {"contains": "5 days"}}
+{"id": "triage", "input": "The app crashes on login", "expect": {"json": {"severity": "high"}}}
+```
+
+```sh
+acton-ai --config jobs.toml eval support --dataset cases.jsonl --trials 3 --out eval/main/
+acton-ai --config jobs.toml --set providers.local.model=qwen3:8b \
+    eval support --dataset cases.jsonl --trials 3 \
+    --baseline eval/main/results.json --max-drop 0.05
+```
+
+The first command exits with code 8 if any trial fails. The second compares its pass rate with the first run, case by case, and exits with code 8 only if it fell by more than five points. `--out` keeps `results.json` and a run record for every trial. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) lists the checks, the grader command and how the numbers are worked out.
+
 ## Return one proposed action
 
 When another program owns the decision to change data, let the model propose a single operation. Save a JSON array of native tool definitions as `outline-tools.json` beside `jobs.toml`.

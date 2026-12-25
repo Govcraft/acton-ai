@@ -31,6 +31,9 @@ pub mod exit_code {
     pub const LIMIT_REACHED: i32 = 6;
     /// The model finished without the structured answer the job asked for.
     pub const NO_ANSWER: i32 = 7;
+    /// An evaluation ran to the end and its answers did not meet the bar it
+    /// was given: a pass rate, or a comparison with a baseline.
+    pub const EVAL_FAILED: i32 = 8;
 }
 
 /// What kind of failure a [`CliError`] is, as a script needs to know it.
@@ -52,6 +55,8 @@ pub enum FailureClass {
     LimitReached,
     /// The model finished without the structured answer asked for.
     NoAnswer,
+    /// An evaluation ran and its answers did not meet the bar.
+    EvalFailed,
 }
 
 impl FailureClass {
@@ -65,6 +70,7 @@ impl FailureClass {
             Self::Provider => exit_code::PROVIDER,
             Self::LimitReached => exit_code::LIMIT_REACHED,
             Self::NoAnswer => exit_code::NO_ANSWER,
+            Self::EvalFailed => exit_code::EVAL_FAILED,
         }
     }
 
@@ -78,6 +84,7 @@ impl FailureClass {
             Self::Provider => "provider",
             Self::LimitReached => "limit_reached",
             Self::NoAnswer => "no_answer",
+            Self::EvalFailed => "eval_failed",
         }
     }
 }
@@ -135,6 +142,11 @@ pub enum CliErrorKind {
     /// The answer stands and is on stdout. The command still fails, with the
     /// failure inside, because part of what was asked for did not happen.
     AfterAnswer(Box<CliError>),
+    /// An evaluation ran to the end and did not meet the bar it was given.
+    EvalFailed {
+        /// Each bar that was missed, as a sentence.
+        reasons: Vec<String>,
+    },
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -175,6 +187,7 @@ impl CliError {
         match &self.kind {
             CliErrorKind::AfterAnswer(failure) => failure.class(),
             CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
+            CliErrorKind::EvalFailed { .. } => FailureClass::EvalFailed,
             CliErrorKind::Configuration(_)
             | CliErrorKind::SessionNotFound { .. }
             | CliErrorKind::SessionAlreadyExists { .. }
@@ -273,6 +286,14 @@ impl CliError {
     pub fn no_input() -> Self {
         Self {
             kind: CliErrorKind::NoInput,
+        }
+    }
+
+    /// Creates the error for an evaluation that missed its bar.
+    #[must_use]
+    pub fn eval_failed(reasons: Vec<String>) -> Self {
+        Self {
+            kind: CliErrorKind::EvalFailed { reasons },
         }
     }
 
@@ -383,6 +404,9 @@ impl fmt::Display for CliError {
             CliErrorKind::Framework(err) => write!(f, "{err}"),
             CliErrorKind::NoInput => {
                 write!(f, "no input provided; use --message or pipe via stdin")
+            }
+            CliErrorKind::EvalFailed { reasons } => {
+                write!(f, "the evaluation did not pass: {}", reasons.join("; "))
             }
             CliErrorKind::NoProvider { .. } => write!(
                 f,

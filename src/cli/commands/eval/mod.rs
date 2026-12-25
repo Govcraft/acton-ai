@@ -1,0 +1,334 @@
+//! The `eval` command -- run a job over a dataset and score the answers.
+//!
+//! Each case in the dataset is given to the job the way `run-job` would
+//! give it, as many times as `--trials` says. Every answer is checked
+//! against its case, the rates are added up, and the command fails when
+//! they miss the bar: a pass rate, or a comparison with an earlier run.
+//!
+//! The parts:
+//!
+//! - [`dataset`] reads the cases.
+//! - [`trial`] makes one run and checks its answer with [`checks`].
+//! - [`bench`] is the actor that runs trials side by side.
+//! - [`results`] adds the trials up and compares them with a baseline.
+//! - [`report`] prints what was found.
+
+mod bench;
+mod checks;
+mod dataset;
+mod report;
+mod results;
+mod trial;
+
+use super::run_job::{JobPlan, JobSetup};
+use super::sampling::SamplingArgs;
+use crate::cli::error::CliError;
+use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::run_record::{write_whole, ProviderMeta};
+use crate::cli::ConfigSource;
+use results::{Bar, Baseline, Comparison, DatasetInfo, Results, Summary, Verdict};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use trial::Work;
+
+/// The file under `--out` that holds the results.
+const RESULTS_FILE: &str = "results.json";
+
+/// Options for the eval command.
+#[derive(Debug, clap::Args)]
+pub struct EvalArgs {
+    /// Name of the job to evaluate (defined in config).
+    pub name: String,
+
+    /// The cases to run: a JSON Lines file with one case per line, each
+    /// with `input`, `params` or both, and the `expect` checks its answer
+    /// has to meet.
+    #[arg(long, value_name = "FILE")]
+    pub dataset: PathBuf,
+
+    /// How many times each case runs. More trials tell a case that fails
+    /// now and then from one that always does.
+    #[arg(long, default_value_t = 1, value_parser = at_least_one)]
+    pub trials: usize,
+
+    /// How many trials run at once.
+    #[arg(long, default_value_t = 1, value_parser = at_least_one)]
+    pub concurrency: usize,
+
+    /// Directory to write results.json and one run record per trial into.
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+
+    /// A results.json from an earlier run to compare this one with, case by
+    /// case.
+    #[arg(long, value_name = "FILE")]
+    pub baseline: Option<PathBuf>,
+
+    /// How far the pass rate may fall from the baseline before the command
+    /// fails, as a fraction: 0.05 allows five points.
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        requires = "baseline",
+        default_value_t = 0.0,
+        value_parser = a_rate
+    )]
+    pub max_drop: f64,
+
+    /// The lowest pass rate that passes, as a fraction. Without this and
+    /// without --baseline, every trial has to pass.
+    #[arg(long, value_name = "RATE", value_parser = a_rate)]
+    pub fail_under: Option<f64>,
+
+    /// A shell command that judges each answer after the case's own checks.
+    /// It reads the answer on stdin and the case as JSON in ACTON_EVAL_CASE,
+    /// and passes the answer by exiting 0.
+    #[arg(long, value_name = "COMMAND")]
+    pub grader: Option<String>,
+
+    /// Sampling settings that override the job and its provider.
+    #[command(flatten)]
+    pub sampling: SamplingArgs,
+
+    /// JSON object of extra model request fields. Each top-level key
+    /// overrides the corresponding job or provider default.
+    #[arg(long, value_name = "JSON", value_parser = super::parse_extra_body)]
+    pub extra_body: Option<crate::llm::ExtraBody>,
+
+    /// Maximum tool execution rounds for each trial.
+    #[arg(long)]
+    pub max_rounds: Option<usize>,
+
+    /// Validate each answer against a JSON Schema file, replacing the job's
+    /// answer mode.
+    #[arg(long, value_name = "FILE")]
+    pub schema: Option<PathBuf>,
+
+    /// Return one validated choice from a JSON array of tools, replacing
+    /// the job's answer mode. No tools execute.
+    #[arg(long, value_name = "FILE", conflicts_with = "schema")]
+    pub tools: Option<PathBuf>,
+}
+
+fn at_least_one(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(number) if number >= 1 => Ok(number),
+        _ => Err("must be a whole number, 1 or more".to_string()),
+    }
+}
+
+fn a_rate(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(rate) if (0.0..=1.0).contains(&rate) => Ok(rate),
+        _ => Err("must be a fraction from 0 to 1, such as 0.9".to_string()),
+    }
+}
+
+/// Execute the eval command.
+pub async fn execute<'a>(
+    args: &EvalArgs,
+    output: &OutputWriter,
+    config_path: impl Into<ConfigSource<'a>>,
+    provider_override: Option<&str>,
+    trust: &crate::cli::trust::TrustArgs,
+) -> Result<(), CliError> {
+    // Everything that can be wrong before a model is called is found
+    // first: a trial costs money and a typo should not.
+    let (cases, dataset) = read_dataset(&args.dataset)?;
+    let baseline = args
+        .baseline
+        .as_deref()
+        .map(|path| read_baseline(path, &cases))
+        .transpose()?;
+    if let Some(out) = &args.out {
+        let records = out.join(trial::RECORDS_DIR);
+        std::fs::create_dir_all(&records).map_err(|error| {
+            CliError::configuration(format!("could not create '{}': {error}", records.display()))
+        })?;
+    }
+
+    let plan = JobPlan::prepare(
+        &JobSetup {
+            name: &args.name,
+            sampling: &args.sampling,
+            extra_body: args.extra_body.as_ref(),
+            max_rounds: args.max_rounds,
+            schema: args.schema.as_deref(),
+            tools: args.tools.as_deref(),
+        },
+        config_path.into(),
+        provider_override,
+        trust,
+    )
+    .await?;
+    let unusable = cases.iter().find_map(|case| {
+        plan.message(case.input.as_deref(), &case.params)
+            .err()
+            .map(|_| &case.id)
+    });
+    if let Some(id) = unusable {
+        let problem = CliError::configuration(format!(
+            "case '{id}' has no input, and the job '{}' has no message_template to make \
+             one from its params",
+            args.name
+        ));
+        let _ = plan.rt.shutdown().await;
+        return Err(problem);
+    }
+
+    let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.provider.as_deref()))
+        .unwrap_or_default();
+    let sampling = sampling_asked_for(&plan);
+    let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
+    let trials = bench::schedule(cases.len(), args.trials);
+    let work = Arc::new(Work {
+        plan,
+        cases,
+        out: args.out.clone(),
+        grader: args.grader.clone(),
+        progress: (!output.is_quiet())
+            .then(|| OutputWriter::new(output.mode()).with_quiet(output.is_quiet())),
+    });
+
+    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let clock = Instant::now();
+    let scored = bench::run(
+        work.plan.rt.ai.runtime(),
+        Arc::clone(&work) as Arc<dyn bench::Trials>,
+        trials,
+        args.concurrency,
+    )
+    .await;
+    let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The trials are over either way, so the runtime comes down before
+    // anything is reported.
+    let stopped = work.plan.rt.shutdown_shared().await;
+    let scored = scored?;
+
+    let cases = results::by_case(&ids, scored);
+    let summary = Summary::of(&cases);
+    let comparison = match (&args.baseline, &baseline) {
+        (Some(path), Some(baseline)) => {
+            Comparison::between(&path.display().to_string(), baseline, &dataset, &cases)
+        }
+        _ => None,
+    };
+    let bar = Bar {
+        // With nothing else to hold the run to, every trial has to pass.
+        fail_under: args
+            .fail_under
+            .or_else(|| baseline.is_none().then_some(1.0)),
+        max_drop: args.max_drop,
+    };
+    let verdict = Verdict::of(&summary, comparison.as_ref(), bar);
+    let results = Results {
+        schema_version: results::RESULTS_SCHEMA_VERSION,
+        acton_ai_version: env!("CARGO_PKG_VERSION"),
+        job: args.name.clone(),
+        started_at,
+        duration_ms,
+        dataset,
+        trials_per_case: args.trials,
+        concurrency: args.concurrency,
+        provider,
+        sampling,
+        grader: args.grader.clone(),
+        summary,
+        comparison,
+        verdict,
+        cases,
+    };
+
+    // Written before anything is printed: the file is what a later run
+    // compares itself with.
+    let results_file = args.out.as_ref().map(|out| out.join(RESULTS_FILE));
+    let written = results_file
+        .as_deref()
+        .map(|path| write_whole(path, "results", &results, work.plan.rt.secrets()))
+        .transpose();
+
+    match output.mode() {
+        OutputMode::Json => output.write_json(&results)?,
+        OutputMode::Plain => {
+            let file = results_file
+                .as_ref()
+                .filter(|_| written.is_ok())
+                .map(|path| path.display().to_string());
+            output.write_line(report::render(&results, file.as_deref()).trim_end())?;
+        }
+    }
+
+    // The results are out. Whatever failed after this point fails the
+    // command without taking them back.
+    let failure = if results.verdict.passed {
+        written.err().or(stopped.err())
+    } else {
+        Some(CliError::eval_failed(results.verdict.reasons.clone()))
+    };
+    failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
+}
+
+/// Reads the dataset and says which file it was.
+fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        CliError::configuration(format!(
+            "could not read the dataset '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        CliError::configuration(format!(
+            "dataset '{}' is not UTF-8 text: {error}",
+            path.display()
+        ))
+    })?;
+    let cases = dataset::parse(text).map_err(|problem| {
+        CliError::configuration(format!("dataset '{}': {problem}", path.display()))
+    })?;
+    let info = DatasetInfo {
+        path: path.display().to_string(),
+        blake3: blake3::hash(&bytes).to_hex().to_string(),
+        cases: cases.len(),
+    };
+    Ok((cases, info))
+}
+
+/// Reads an earlier run's results and checks they can be compared with
+/// this dataset.
+fn read_baseline(path: &Path, cases: &[dataset::Case]) -> Result<Baseline, CliError> {
+    let unusable = |problem: &dyn std::fmt::Display| {
+        CliError::configuration(format!("baseline '{}': {problem}", path.display()))
+    };
+    let text = std::fs::read_to_string(path).map_err(|error| unusable(&error))?;
+    let baseline: Baseline = serde_json::from_str(&text)
+        .map_err(|error| unusable(&format!("it is not an eval results file: {error}")))?;
+    if baseline.schema_version != results::RESULTS_SCHEMA_VERSION {
+        return Err(unusable(&format!(
+            "its schemaVersion is {}, and this version reads {}",
+            baseline.schema_version,
+            results::RESULTS_SCHEMA_VERSION
+        )));
+    }
+    let shares_a_case = baseline
+        .cases
+        .iter()
+        .any(|before| cases.iter().any(|case| case.id == before.id));
+    if !shares_a_case {
+        return Err(unusable(
+            &"it has no case with an id that is in this dataset, so there is nothing to compare",
+        ));
+    }
+    Ok(baseline)
+}
+
+/// The sampling settings the job and the command line asked for, with any
+/// credentials in the provider's own request fields taken out.
+fn sampling_asked_for(plan: &JobPlan) -> serde_json::Value {
+    let mut sampling = plan.sampling().clone();
+    if sampling.is_empty() {
+        return serde_json::Value::Null;
+    }
+    sampling.extra_body = super::config::scrub_extra_body(&sampling.extra_body);
+    serde_json::to_value(sampling).unwrap_or_default()
+}
