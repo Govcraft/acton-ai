@@ -116,6 +116,24 @@ impl Recording {
         }
     }
 
+    /// Starts the record of one turn of an interactive chat, in a file of
+    /// its own under `directory`. The turn takes the record's id, and the
+    /// file takes the turn's: an id sorts by when it was made, so the files
+    /// of a conversation list in the order its turns ran.
+    pub(super) async fn of_chat_turn(directory: &Path, rt: &CliRuntime) -> Self {
+        let id = TurnId::new();
+        let files = Files {
+            record: Some(directory.join(format!("{id}.json"))),
+            trajectory: None,
+            secrets: rt.secrets().to_vec(),
+        };
+        Self {
+            recorder: rt.ai.record_run().await,
+            id,
+            keeper: keeper(&mut rt.ai.runtime().clone(), files).await,
+        }
+    }
+
     /// Has the files written while the run goes, not only when it ends.
     ///
     /// From here on, each request, reply and tool call is followed by the
@@ -509,6 +527,9 @@ pub(super) struct RunMeta<'a> {
     pub(super) acton_ai_version: &'static str,
     pub(super) command: &'static str,
     pub(super) job: &'a str,
+    /// The chat session the run was a turn of, when it was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) session: Option<&'a str>,
     pub(super) status: RunStatus,
     /// The message the command failed with.
     pub(super) error: Option<String>,
@@ -543,6 +564,8 @@ pub(super) enum RunStatus {
     Running,
     Completed,
     Failed,
+    /// The person stopped it. Only a turn of an interactive chat ends so.
+    Stopped,
 }
 
 /// The provider the run was addressed to. Each round names the one that
@@ -589,6 +612,83 @@ pub(super) struct ConfigMeta {
 pub(super) struct Platform {
     os: &'static str,
     arch: &'static str,
+}
+
+/// Keeps a record of each turn of an interactive chat.
+///
+/// A turn of a chat is a run like any other: the same record, in a file of
+/// its own, written by the same keeper as it goes. What differs is what the
+/// CLI knows about it, which is the session it belongs to.
+pub(super) struct ChatRecords<'a> {
+    pub(super) rt: &'a CliRuntime,
+    pub(super) trust: &'a Trust,
+    /// Where the turns' files go: one directory per conversation.
+    pub(super) directory: PathBuf,
+    pub(super) session: &'a str,
+    pub(super) config_file: Option<&'a Path>,
+}
+
+/// How a turn of a chat ended.
+pub(super) enum ChatTurnEnd<'a> {
+    Answered(&'a crate::stream::CollectedResponse),
+    Failed(&'a crate::error::ActonAIError),
+    Stopped,
+}
+
+impl ChatRecords<'_> {
+    /// Starts the record of the turn that `message` opens. The file is
+    /// written as the turn goes, so a chat that is killed leaves it.
+    pub(super) async fn begin(&self, message: &str) -> Recording {
+        let recording = Recording::of_chat_turn(&self.directory, self.rt).await;
+        recording
+            .keep_as_it_goes(&self.meta(&recording.id, message, None))
+            .await;
+        recording
+    }
+
+    /// What the record says of the turn, at whatever point it is written.
+    pub(super) fn meta<'a>(
+        &'a self,
+        id: &TurnId,
+        message: &'a str,
+        end: Option<&ChatTurnEnd<'_>>,
+    ) -> RunMeta<'a> {
+        let (status, error, stop_reason, answer) = match end {
+            None => (RunStatus::Running, None, None, None),
+            Some(ChatTurnEnd::Answered(response)) => (
+                RunStatus::Completed,
+                None,
+                Some(response.stop_reason),
+                Some(serde_json::json!({ "text": response.text })),
+            ),
+            Some(ChatTurnEnd::Failed(error)) => {
+                (RunStatus::Failed, Some(error.to_string()), None, None)
+            }
+            Some(ChatTurnEnd::Stopped) => (RunStatus::Stopped, None, None, None),
+        };
+        RunMeta {
+            id: id.to_string(),
+            acton_ai_version: env!("CARGO_PKG_VERSION"),
+            command: "chat",
+            job: "chat",
+            session: Some(self.session),
+            status,
+            error,
+            stop_reason,
+            answer,
+            provider: ProviderMeta::of(self.rt, None),
+            settings: Settings::of(self.rt, self.trust, self.rt.ai.default_max_tool_rounds()),
+            // The message is the turn's input, as a job's piped text is its
+            // run's: `case` reads it from here.
+            input: Input {
+                params: BTreeMap::new(),
+                stdin: Some(message),
+            },
+            eval: None,
+            config: ConfigMeta::of(self.rt, self.config_file),
+            platform: Platform::current(),
+        }
+    }
 }
 
 impl ProviderMeta {

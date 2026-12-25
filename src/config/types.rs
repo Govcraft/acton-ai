@@ -1889,6 +1889,15 @@ pub struct CliFileConfig {
     /// `--record` flag overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<PathBuf>,
+
+    /// Whether an interactive `chat` keeps a record of each turn, as
+    /// `run-job --record` does of a run: one file per turn, in a directory
+    /// per conversation beside the session database. The line under a turn
+    /// names its record, and `/receipt` says where it is.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_chat: Option<bool>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

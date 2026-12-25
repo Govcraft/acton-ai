@@ -147,7 +147,22 @@ A session named with `--session`, `ACTON_SESSION` or `default_session` under `[c
 
 The sessions database moves to schema version 6 the first time 0.43 opens it, with one more nullable column, `sessions.project`. Version 0.42 reads an upgraded database as before.
 
+## The chat records each turn
+
+An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold what the session database already holds, the messages and tool results of the conversation, plus the settings each request was sent with. Provider API keys are replaced with `[redacted]`, and the files are readable by their owner only.
+
+Each turn's file holds the conversation as the model was sent it, so a long chat's records take more room than its session does. To keep none:
+
+```toml
+[cli]
+record_chat = false
+```
+
+`chat -m`, piped input and the line prompt record nothing, as before.
+
 ## Smaller changes
+
+- `CliFileConfig` has a new public field, `record_chat`. Add it to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.

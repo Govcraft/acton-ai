@@ -380,6 +380,17 @@ impl CliRuntime {
     ///
     /// Each call opens a fresh connection — callers should hold the
     /// connection for the duration of their transaction, then drop it.
+    /// Where the records of a conversation's chat turns are kept: a
+    /// directory of its own beside the session database.
+    #[must_use]
+    pub(crate) fn turns_directory(&self, conversation: &crate::types::ConversationId) -> PathBuf {
+        let beside = std::path::Path::new(&self.db_path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        beside.join("turns").join(conversation.to_string())
+    }
+
     pub async fn connection(&self) -> Result<Connection, CliError> {
         let config = PersistenceConfig::new(&self.db_path);
         let (_db, conn) = persistence::connect(&config).await?;

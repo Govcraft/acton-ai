@@ -15,6 +15,7 @@ mod live;
 mod markdown;
 mod painter;
 mod question;
+mod receipt;
 pub mod render;
 mod screen;
 pub mod slash;
@@ -149,6 +150,8 @@ pub struct RunOptions<'a> {
     pub approvals: Option<Approvals>,
     /// What the status row says about the session.
     pub facts: Facts,
+    /// What keeps a record of each turn. `None` records nothing.
+    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
 }
 
 /// What the model is told about the screen its answers appear on.
@@ -202,6 +205,9 @@ pub async fn run(
         render_markdown,
         approvals,
         facts: _,
+        // The line prompt has nowhere to show a receipt, and records
+        // nothing it could not show.
+        records: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -428,6 +434,10 @@ pub async fn run(
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
+            slash::SlashAction::Receipt => println!(
+                "A turn's receipt is shown on the chat screen with the input box, which this \
+                 terminal does not have."
+            ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {

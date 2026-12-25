@@ -37,8 +37,9 @@ use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
+use crate::record::RunRecorder;
 use crate::stream::CollectedResponse;
-use crate::types::ConversationId;
+use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -238,6 +239,53 @@ fn exit_tool_definition() -> ToolDefinition {
     }
 }
 
+/// How one message of a [`Conversation`] is sent.
+///
+/// Empty by default, which is a plain [`Conversation::send`]. Pass it to
+/// [`Conversation::send_with`].
+#[derive(Clone, Debug, Default)]
+pub struct TurnOptions {
+    token_target: Option<ActorHandle>,
+    recorder: Option<RunRecorder>,
+    turn_id: Option<TurnId>,
+}
+
+impl TurnOptions {
+    /// Options that change nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sends the answer's tokens to `handle` as they arrive, as
+    /// [`Conversation::send_streaming`] does. The actor needs a handler for
+    /// [`StreamToken`].
+    #[must_use]
+    pub fn stream_to(mut self, handle: &ActorHandle) -> Self {
+        self.token_target = Some(handle.clone());
+        self
+    }
+
+    /// Writes everything the turn does into `recorder`: each request, each
+    /// tool call and the decision about it, with timing and cost. A recorder
+    /// given to one turn holds that turn alone; one given to several holds
+    /// them all.
+    #[must_use]
+    pub fn record(mut self, recorder: &RunRecorder) -> Self {
+        self.recorder = Some(recorder.clone());
+        self
+    }
+
+    /// Has the turn take this id, so the caller knows it before the turn
+    /// starts and whether or not it ends well. The audit trail, the
+    /// lifecycle events and the record all name the turn by it.
+    #[must_use]
+    pub fn turn_id(mut self, id: TurnId) -> Self {
+        self.turn_id = Some(id);
+        self
+    }
+}
+
 /// A streamed token message sent from the conversation to a user-provided actor.
 ///
 /// Register a handler for this message type on your actor to receive
@@ -399,7 +447,7 @@ impl Conversation {
         &self,
         content: impl Into<Content>,
     ) -> Result<CollectedResponse, ActonAIError> {
-        self.deliver(content.into(), None).await
+        self.deliver(content.into(), TurnOptions::default()).await
     }
 
     /// Sends a message with streaming tokens delivered to a user-provided actor.
@@ -425,14 +473,45 @@ impl Conversation {
         content: impl Into<Content>,
         token_handle: &ActorHandle,
     ) -> Result<CollectedResponse, ActonAIError> {
-        self.deliver(content.into(), Some(token_handle.clone()))
+        self.deliver(content.into(), TurnOptions::new().stream_to(token_handle))
             .await
+    }
+
+    /// Sends a message with everything about its turn chosen by the caller:
+    /// where its tokens go, what keeps a record of it, and the id it takes.
+    ///
+    /// [`send`](Self::send) and [`send_streaming`](Self::send_streaming) are
+    /// this with the options they imply. Reach for it to record one turn of
+    /// a conversation, or to know a turn's id before it starts:
+    ///
+    /// ```rust,ignore
+    /// let recorder = runtime.record_run().await;
+    /// let turn = TurnId::new();
+    /// let answer = conv
+    ///     .send_with(
+    ///         "Fix the failing test.",
+    ///         TurnOptions::new().record(&recorder).turn_id(turn.clone()),
+    ///     )
+    ///     .await;
+    /// // The record is there whether the turn worked or not.
+    /// let record = recorder.finish().await?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails, or if a tool panics.
+    pub async fn send_with(
+        &self,
+        content: impl Into<Content>,
+        options: TurnOptions,
+    ) -> Result<CollectedResponse, ActonAIError> {
+        self.deliver(content.into(), options).await
     }
 
     async fn deliver(
         &self,
         content: Content,
-        token_target: Option<ActorHandle>,
+        options: TurnOptions,
     ) -> Result<CollectedResponse, ActonAIError> {
         // Checked before the message joins the history. An image that
         // cannot be sent would otherwise stay there and fail every later
@@ -447,7 +526,9 @@ impl Conversation {
         self.handle
             .send(Operation::Send(SendTurn {
                 content,
-                token_target,
+                token_target: options.token_target,
+                recorder: options.recorder,
+                turn_id: options.turn_id,
                 caller,
             }))
             .await;

@@ -99,6 +99,35 @@ acton-ai chat
 
 Without `--session`, `chat` opens the chat of the project it is started in and creates it the first time. The project is the Git checkout the workspace is part of, so a subdirectory finds the same chat, and outside a checkout it is the workspace itself. The session is named after the directory, with a number added when the name is taken. Set `default_session` under `[cli]` to open one named session everywhere instead.
 
+### What a turn took
+
+The interactive chat keeps a record of every turn and says so on the line under it:
+
+```text
+  3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
+```
+
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. A turn that failed, and one you stopped, are recorded too.
+
+`/receipt` shows the rest for the last turn:
+
+```text
+  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s
+    model    claude-sonnet-5-6 from provider claude
+    tools    read_file ×2, grep  allowed without asking
+             bash  allowed by you
+    tokens   14,210 in · 1,932 out
+    cost     $0.04 at the prices in your config · $0.31 of $5 cap
+    record   turn_01maqgm5z0e9nv59tdwh9edd1r.json
+             in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
+```
+
+Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
+
+A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. Provider API keys are replaced with `[redacted]` and the files are readable by their owner only. A record holds the conversation as the model was sent it, so a long chat's records add up: each turn's file is as large as the conversation was at that point. Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
+
+`acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+
 ## Jobs
 
 In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.

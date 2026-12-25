@@ -453,6 +453,9 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         if let Some(path) = &cli.record {
             lines.push(format!("  record:                {}", path.display()));
         }
+        if let Some(on) = cli.record_chat {
+            lines.push(format!("  record_chat:           {on}"));
+        }
         if !lines.is_empty() {
             output.write_line("")?;
             output.write_line("CLI defaults:")?;

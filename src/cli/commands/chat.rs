@@ -111,7 +111,7 @@ pub async fn execute<'a>(
     }
 
     let source = config_path.into();
-    let (mut config, _, _) = CliRuntime::load_config(source)?;
+    let (mut config, _, config_file) = CliRuntime::load_config(source)?;
     let defaults = config.cli.take().unwrap_or_default();
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
 
@@ -334,8 +334,20 @@ pub async fn execute<'a>(
                         .unwrap_or(&provider_name)
                         .to_string(),
                     safety: safety_summary(rt.ai.sandbox_config().is_some(), trust.approval),
+                    safety_short: safety_in_short(rt.ai.sandbox_config().is_some(), trust.approval),
                     workspace: Some(trust.workspace.clone()),
                 },
+                // Each turn is recorded as a run is, unless that is turned
+                // off: the record is what a receipt is read from.
+                records: defaults.record_chat.unwrap_or(true).then(|| {
+                    crate::cli::run_record::ChatRecords {
+                        rt: &rt,
+                        trust: &trust,
+                        directory: rt.turns_directory(&conversation_id),
+                        session: &session_name,
+                        config_file: config_file.as_deref(),
+                    }
+                }),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
 
@@ -393,6 +405,17 @@ fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) -> Str
         crate::config::ApprovalMode::Ask => "asks before changes",
         crate::config::ApprovalMode::Auto => "changes without asking",
         crate::config::ApprovalMode::Deny => "refuses changes",
+    };
+    format!("{sandbox} · {approval}")
+}
+
+/// [`safety_summary`] in the few words a narrow window has room for.
+fn safety_in_short(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+    let sandbox = if sandboxed { "sandbox" } else { "no sandbox" };
+    let approval = match approval {
+        crate::config::ApprovalMode::Ask => "asks",
+        crate::config::ApprovalMode::Auto => "auto",
+        crate::config::ApprovalMode::Deny => "refuses",
     };
     format!("{sandbox} · {approval}")
 }

@@ -424,6 +424,7 @@ impl JobPlan {
             acton_ai_version: env!("CARGO_PKG_VERSION"),
             command: ran.command,
             job: &self.name,
+            session: None,
             status,
             error,
             stop_reason,
