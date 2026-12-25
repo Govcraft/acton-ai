@@ -213,7 +213,6 @@ impl LLMClientResponse {
 
     /// The same reply as a stream that is already complete: reasoning,
     /// the answer, each tool call, then the end.
-    #[must_use]
     pub fn into_stream(self) -> LLMEventStream {
         let mut events = vec![LLMStreamEvent::Start { id: String::new() }];
         if let Some(text) = self.reasoning {
