@@ -65,6 +65,11 @@ pub struct Trust {
     /// was approved in writing, so no gate is installed, and a call to
     /// anything else gets the loop's own "not found" answer.
     pub only_preapproved: bool,
+    /// Whether the approval mode can change while the run is going, as it
+    /// can in a chat with a person at the keyboard. Such a run keeps its
+    /// approvals even while the mode is `auto`, so that `ask` has somewhere
+    /// to take effect.
+    pub adjustable: bool,
 }
 
 impl Trust {
@@ -118,7 +123,15 @@ impl Trust {
             agents_md: cli.and_then(|cli| cli.agents_md).unwrap_or(true),
             preapproved: Vec::new(),
             only_preapproved: false,
+            adjustable: false,
         })
+    }
+
+    /// Lets the approval mode be changed during the run.
+    #[must_use]
+    pub fn adjustable(mut self) -> Self {
+        self.adjustable = true;
+        self
     }
 
     /// Approves these tool names for this run.
@@ -149,10 +162,13 @@ impl Trust {
     /// prompt loop keeps its no-policy fast path: the mode is `auto`, the
     /// config carries an allowlist and every call that reaches the hook has
     /// therefore already been approved in writing, or the run offers only
-    /// tools its definition approved.
+    /// tools its definition approved. A run whose mode can change keeps its
+    /// approvals in `auto` too, where they approve every call until the
+    /// mode is changed.
     #[must_use]
     pub fn approvals(&self, config_has_allowlist: bool) -> Option<Approvals> {
-        if self.approval == ApprovalMode::Auto || config_has_allowlist || self.only_preapproved {
+        let never_asks = self.approval == ApprovalMode::Auto && !self.adjustable;
+        if never_asks || config_has_allowlist || self.only_preapproved {
             return None;
         }
         Some(Approvals::new(ApprovalRules {
@@ -270,6 +286,7 @@ mod tests {
             agents_md: true,
             preapproved: Vec::new(),
             only_preapproved: false,
+            adjustable: false,
         }
     }
 
@@ -336,6 +353,14 @@ mod tests {
             .with_only(["bash"])
             .approvals(false)
             .is_none());
+    }
+
+    #[test]
+    fn a_run_whose_mode_can_change_keeps_its_approvals_while_it_is_auto() {
+        let chat = trust(ApprovalMode::Auto).adjustable();
+        assert!(chat.approvals(false).is_some());
+        // A written allowlist still decides everything by itself.
+        assert!(chat.approvals(true).is_none());
     }
 
     /// The profile has to be one the sandbox accepts on the platform it is

@@ -155,6 +155,29 @@ impl<'a> ConfigSource<'a> {
         Ok((config, resolved))
     }
 
+    /// Where the values of this invocation came from: the file that was
+    /// read, as it is on disk, and the keys `--set` and `--unset` named.
+    /// What [`load`](Self::load) returns says what the settings are; this
+    /// says which of them the file holds and which the command line gave.
+    pub(super) fn origins(self) -> Result<Origins, CliError> {
+        let file = self.resolve();
+        let in_file = read_table(file.as_deref().filter(|path| path.exists()))?;
+        let mut overridden = Vec::new();
+        for assignment in &self.overrides.set {
+            if let Some((key, _)) = split_assignment(assignment) {
+                overridden.push(key_parts(key)?);
+            }
+        }
+        for key in &self.overrides.unset {
+            overridden.push(key_parts(key)?);
+        }
+        Ok(Origins {
+            file,
+            in_file,
+            overridden,
+        })
+    }
+
     /// Session recovery must still work if an unrelated provider or job has
     /// an invalid setting. Only read and validate the persistence table.
     pub(super) fn session_db(self) -> Result<String, CliError> {
@@ -174,6 +197,41 @@ impl<'a> ConfigSource<'a> {
         let mut config = self.overrides.apply(table)?;
         resolve_persistence(&mut config, resolved.as_deref());
         Ok(resolve_db_path(self.explicit, &config))
+    }
+}
+
+/// Where an invocation's settings came from. See [`ConfigSource::origins`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Origins {
+    /// The configuration file that was read, when there was one.
+    pub(super) file: Option<PathBuf>,
+    /// That file as written, before any override.
+    pub(super) in_file: Table,
+    /// The keys `--set` or `--unset` changed for this invocation.
+    pub(super) overridden: Vec<Vec<String>>,
+}
+
+impl Origins {
+    /// Whether the file itself gives `key` a value.
+    pub(super) fn file_has(&self, key: &[String]) -> bool {
+        let Some((field, parents)) = key.split_last() else {
+            return false;
+        };
+        let mut table = &self.in_file;
+        for parent in parents {
+            match table.get(parent).and_then(Value::as_table) {
+                Some(inner) => table = inner,
+                None => return false,
+            }
+        }
+        table.contains_key(field)
+    }
+
+    /// Whether `--set` or `--unset` named `key`, or a table it is in.
+    pub(super) fn overrode(&self, key: &[String]) -> bool {
+        self.overridden
+            .iter()
+            .any(|changed| key.starts_with(changed))
     }
 }
 

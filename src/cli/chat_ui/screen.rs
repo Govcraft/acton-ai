@@ -23,10 +23,13 @@ use crate::types::TurnId;
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
+use super::receipt::{tokens_in_short, Brief, Spend};
 use super::shell::{self, Ending, Shared};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{Did, Kept, Viewer};
-use super::{question, slash, tool_render, tool_view};
+use super::{question, settings_view, slash, tool_render, tool_view};
+
+mod settings;
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -65,6 +68,10 @@ const QUIET_MODEL: Duration = Duration::from_secs(10);
 /// one more comes.
 const KEPT_OUTPUTS: usize = 20;
 
+/// How much text the kept outputs may hold between them. One command can
+/// print a megabyte, and twenty of those are not worth their memory.
+const KEPT_BYTES: usize = 4 * 1024 * 1024;
+
 /// How long the row that answers a key with nothing to do stays up.
 const NOTICE: Duration = Duration::from_secs(4);
 /// The column where the note on a finished tool call ends, on a terminal at
@@ -94,6 +101,9 @@ pub struct Facts {
     /// How tool calls are held back, such as `sandbox on · asks before
     /// changes`.
     pub safety: String,
+    /// The same in a word or two, such as `sandbox · asks`, for a window
+    /// too narrow for both it and what has been spent.
+    pub safety_short: String,
     /// The directory the tools work in. A path under it is shown without
     /// it, as the person would type it.
     pub workspace: Option<std::path::PathBuf>,
@@ -115,6 +125,8 @@ pub(crate) enum Effect {
     Quit,
     /// The person's answer to an approval question.
     Answer { ticket: u64, answer: Answer },
+    /// Something for the settings keeper.
+    Settings(settings_view::Ask),
 }
 
 /// How a turn came to its end.
@@ -309,6 +321,18 @@ pub(crate) struct Screen {
     said_trimmed: bool,
     /// The turn the chat itself is running, once it has started.
     own_turn: Option<TurnId>,
+    /// `/settings`: the panel, a change waiting for its word, and whether
+    /// the keeper has yet to answer.
+    settings: settings::Settings,
+    /// What the person answered when asked about a call of this turn, by
+    /// the call's id.
+    answered: Vec<(String, Answer)>,
+    /// What the turn's record adds to the line under it.
+    brief: Option<Brief>,
+    /// Why the turn failed, shown above the line on what it took.
+    failure: Vec<Line>,
+    /// What the session has spent, when every request could be priced.
+    spend: Option<Spend>,
     /// What the chat showed only part of, oldest first, for the person to
     /// open whole.
     kept: Vec<Kept>,
@@ -350,6 +374,11 @@ impl Screen {
             context: None,
             said_trimmed: false,
             own_turn: None,
+            settings: settings::Settings::default(),
+            answered: Vec::new(),
+            brief: None,
+            failure: Vec::new(),
+            spend: None,
             kept: Vec::new(),
             viewer: None,
             effects: Vec::new(),
@@ -398,7 +427,9 @@ impl Screen {
     /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
-        if self.held {
+        // A message typed before `/settings` was answered waits until the
+        // person is done there: it is not sent under a panel.
+        if self.held || self.settings.holds_the_box() {
             return;
         }
         if let Some(next) = self.queued.pop_front() {
@@ -465,10 +496,37 @@ impl Screen {
         self.context = Some((used, room));
     }
 
+    /// What the session has spent so far, or `None` when that is not
+    /// known: a provider without a price has answered.
+    pub(crate) fn spent(&mut self, spend: Option<Spend>) {
+        self.spend = spend;
+    }
+
+    /// What the record of the turn that is ending adds to the line under
+    /// it. Told before [`turn_over`](Self::turn_over).
+    pub(crate) fn recorded(&mut self, brief: Brief) {
+        self.brief = Some(brief);
+    }
+
+    /// Why the turn that is ending failed. Told before
+    /// [`turn_over`](Self::turn_over), which shows it.
+    pub(crate) fn failed_because(&mut self, lines: Vec<Line>) {
+        self.failure = lines;
+    }
+
+    /// What the person answered when asked about a call of the turn that
+    /// just ended, by the call's id.
+    pub(crate) fn take_answered(&mut self) -> Vec<(String, Answer)> {
+        std::mem::take(&mut self.answered)
+    }
+
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
         self.said_trimmed = false;
         self.own_turn = None;
+        self.answered.clear();
+        self.brief = None;
+        self.failure.clear();
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -511,16 +569,43 @@ impl Screen {
         // A turn that worked, or one the person stopped, lets the queue go
         // on. One that failed holds it.
         self.held = ended == Ended::Failed;
+        let failure = std::mem::take(&mut self.failure);
+        let explained = !failure.is_empty();
+        for line in failure {
+            self.print(Block::Note, line, 2);
+        }
+        let brief = self.brief.take();
         let Some(turn) = self.turn.take() else {
             return;
         };
         let took = elapsed(now.saturating_duration_since(turn.began).as_secs());
-        let summary = match ended {
-            Ended::Completed => Some(summarize(&turn, &took)),
-            Ended::Stopped => Some(format!("stopped after {took}")),
-            Ended::Failed => None,
+        let approved = self
+            .answered
+            .iter()
+            .filter(|(_, answer)| *answer != Answer::No)
+            .count();
+        let summary = match (ended, &brief) {
+            // A turn that failed is explained by the lines above. What it
+            // took is said as well once there is a record to point to.
+            (Ended::Failed, None) => None,
+            (Ended::Stopped, _) => {
+                let mut parts = vec![format!("stopped after {took}")];
+                parts.extend(brief.unwrap_or_default().parts(None));
+                Some(parts.join(" · "))
+            }
+            (Ended::Completed | Ended::Failed, _) => {
+                Some(summarize(&turn, &took, approved, brief.as_ref()))
+            }
         };
         if let Some(summary) = summary {
+            // Set apart from the reason the turn failed, which is a note
+            // like it and would otherwise run into it.
+            if explained {
+                self.effects.push(Effect::Print {
+                    line: Line::new(),
+                    hang: 0,
+                });
+            }
             self.print(Block::Note, Line::of(Tone::Dim, format!("  {summary}")), 2);
         }
     }
@@ -602,7 +687,9 @@ impl Screen {
     /// Whether what is in the input box is a command for the person's own
     /// shell.
     fn writing_command(&self) -> bool {
-        self.composer.text().starts_with(shell::MARK)
+        // While a change to a setting waits for its word, what is typed is
+        // an answer to that and nothing else, whatever it starts with.
+        !self.settings.holds_the_box() && self.composer.text().starts_with(shell::MARK)
     }
 
     // ---------------------------------------------------------------------
@@ -821,14 +908,7 @@ impl Screen {
             }
         }
         if let Some(rows) = view.whole {
-            if self.kept.len() == KEPT_OUTPUTS {
-                self.kept.remove(0);
-                // The view holds its output by where it is in the list.
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.moved_up();
-                }
-            }
-            self.kept.push(Kept {
+            self.keep(Kept {
                 title: head.clone(),
                 rows,
             });
@@ -985,6 +1065,7 @@ impl Screen {
             ticket: asking.ticket,
             answer,
         });
+        self.answered.push((asking.call.clone(), answer));
         // The call's own time starts now, not when it began to wait. One
         // that was refused stays as it is until its result says so.
         if answer != Answer::No {
@@ -1037,7 +1118,7 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        if self.asking.is_empty() && self.viewer.is_none() {
+        if self.asking.is_empty() && self.viewer.is_none() && !self.settings.panel_is_open() {
             self.composer.insert_str(text);
         }
     }
@@ -1052,6 +1133,17 @@ impl Screen {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        // A key that opens an output, or is pressed over one, is still a
+        // key pressed right behind an answer: the answer is taken back, as
+        // it is by any other key, and the question waits for them to stop.
+        if self.viewer.is_some() || (control && key.code == KeyCode::Char('o')) {
+            if let Some(asking) = self.asking.front_mut() {
+                if asking.chosen.take().is_some() {
+                    asking.typing = true;
+                    asking.asked = at;
+                }
+            }
+        }
         // While an output covers the window every key is for it: none is
         // typed into the box, and none answers a question.
         if let Some(viewer) = &mut self.viewer {
@@ -1102,6 +1194,10 @@ impl Screen {
             if let Some(answer) = answer {
                 asking.chosen = Some((answer, 0));
             }
+            return;
+        }
+
+        if self.settings_key(key) {
             return;
         }
 
@@ -1158,6 +1254,23 @@ impl Screen {
             KeyCode::Char('n') if control => self.composer.down(),
             KeyCode::Char(c) if !control && !alt => self.composer.insert(c),
             _ => {}
+        }
+    }
+
+    /// Keeps an output for the person to open, and lets the oldest go
+    /// while there are more than [`KEPT_OUTPUTS`] or they hold more than
+    /// [`KEPT_BYTES`] between them. The newest is kept whatever its size.
+    fn keep(&mut self, kept: Kept) {
+        self.kept.push(kept);
+        while self.kept.len() > 1
+            && (self.kept.len() > KEPT_OUTPUTS
+                || self.kept.iter().map(Kept::bytes).sum::<usize>() > KEPT_BYTES)
+        {
+            self.kept.remove(0);
+            // The view holds its output by where it is in the list.
+            if let Some(viewer) = &mut self.viewer {
+                viewer.moved_up();
+            }
         }
     }
 
@@ -1285,7 +1398,7 @@ impl Screen {
         // it with no gap.
         let (mark, block, said) = match shell::command_in(&text) {
             Some(command) => (Line::of(Tone::Busy, "! "), Block::Shell, command),
-            None => (Line::of(Tone::Accent, "› "), Block::User, text.trim()),
+            None => (Line::of(Tone::Brand, "› "), Block::User, text.trim()),
         };
         if block == Block::Shell && self.last_block == Some(Block::Shell) {
             // Set apart from the command before it.
@@ -1413,7 +1526,7 @@ impl Screen {
             return Vec::new();
         };
         let mut row = if self.answer_rows == 0 && self.partial_rows == 0 {
-            Line::of(Tone::Accent, "● ")
+            Line::of(Tone::Brand, "● ")
         } else {
             Line::plain("  ")
         };
@@ -1575,6 +1688,11 @@ impl Screen {
             ));
         }
 
+        // The settings panel takes what the terminal has left above the
+        // box, the rule and the status row.
+        let spare = self.height.saturating_sub(rows.len() + 5);
+        rows.extend(self.settings.panel_rows(room, spare));
+
         // The box takes the colour of the mark while it holds a command.
         let rule = if self.writing_command() {
             Line::of(Tone::Busy, "─".repeat(room))
@@ -1610,13 +1728,16 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: self.asking.is_empty().then_some(caret),
+            caret: (self.asking.is_empty() && !self.settings.panel_is_open()).then_some(caret),
         }
     }
 
     /// The input box's rows and where the cursor is among them.
     fn input_rows(&self, room: usize) -> (Vec<Line>, (usize, usize)) {
         let inner = room.saturating_sub(2).max(1);
+        if let Some(row) = self.settings.box_row(self.composer.is_empty(), inner) {
+            return (vec![row], (0, 2));
+        }
         if self.composer.is_empty() {
             let hint = if !self.asking.is_empty() {
                 "Answer the question above with y, a or n"
@@ -1625,7 +1746,7 @@ impl Screen {
             } else {
                 "Message the model, / for commands, ! to run a command yourself"
             };
-            let row = Line::of(Tone::Accent, "› ").with(Tone::Dim, truncate(hint, inner));
+            let row = Line::of(Tone::Brand, "› ").with(Tone::Dim, truncate(hint, inner));
             return (vec![row], (0, 2));
         }
         let (mut lines, cursor_line, mut cursor_offset) = self.composer.lines_and_cursor();
@@ -1686,7 +1807,7 @@ impl Screen {
                 let lead = if index == 0 && command {
                     Line::of(Tone::Busy, "! ")
                 } else if index == 0 {
-                    Line::of(Tone::Accent, "› ")
+                    Line::of(Tone::Brand, "› ")
                 } else if index == first {
                     Line::dim("↑ ")
                 } else {
@@ -1702,12 +1823,15 @@ impl Screen {
         if let Some(command) = &self.command {
             return self.command_status(command, room, now);
         }
+        if let Some(row) = self.settings.status_row(room) {
+            return row;
+        }
         let Some(turn) = &self.turn else {
             // Before a command runs is when to say who will read it.
             if self.writing_command() {
                 return command_mode_status(room);
             }
-            return spread(self.idle_status(), self.idle_gauge(), room);
+            return self.idle_row(room);
         };
         // What is happening and how to stop it come first. The turn's own
         // time and the reminders about keys go when there is no room.
@@ -1750,25 +1874,70 @@ impl Screen {
         }
     }
 
-    fn idle_status(&self) -> Line {
-        let mut parts = vec![self.facts.model.as_str(), self.facts.safety.as_str()];
+    /// The row when nothing is running: what is answering and how it is
+    /// held back on the left, what has been spent and how full the context
+    /// is on the right.
+    ///
+    /// A narrow window keeps the figures and shortens the words: first the
+    /// pointer to `/help` goes, then the safety summary takes its short
+    /// form, then it goes too.
+    fn idle_row(&self, room: usize) -> Line {
+        let facts = &self.facts;
+        let lefts = [
+            self.idle_status(&facts.safety),
+            self.idle_status(&facts.safety_short),
+            self.idle_status(""),
+        ];
+        let rights = [self.idle_gauge(true), self.idle_gauge(false)];
+        let fits = |left: &Line, right: &Line| left.width() + 2 + right.width() <= room;
+        for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)] {
+            if fits(&lefts[left], &rights[right]) {
+                return spread(lefts[left].clone(), rights[right].clone(), room);
+            }
+        }
+        let [full, ..] = lefts;
+        full
+    }
+
+    fn idle_status(&self, safety: &str) -> Line {
+        let mut parts = vec![self.facts.model.as_str(), safety];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
 
-    fn idle_gauge(&self) -> Line {
-        let mut gauge = Line::new();
+    fn idle_gauge(&self, with_help: bool) -> Line {
+        let mut parts: Vec<(Tone, String)> = Vec::new();
+        if let Some(spend) = self.spend {
+            // At the cap the next request is refused, which is worth more
+            // than a dim figure.
+            let tone = match spend.cap_microusd {
+                Some(cap) if spend.spent_microusd >= cap => Tone::Busy,
+                _ => Tone::Dim,
+            };
+            parts.push((tone, spend.said()));
+        }
         match (self.context, self.context_used) {
             (Some((0, _)), _) | (None, 0) => {}
             // More conversation than the model has room for: the next
             // request leaves the oldest of it out.
-            (Some((used, room)), _) if used >= room => gauge.push(Tone::Busy, "context full · "),
-            (Some((used, room)), _) => {
-                gauge.push(Tone::Dim, format!("{}% context · ", used * 100 / room));
+            (Some((used, room)), _) if used >= room => {
+                parts.push((Tone::Busy, "context full".to_string()));
             }
-            (None, used) => gauge.push(Tone::Dim, format!("{} tokens · ", count(used))),
+            (Some((used, room)), _) => {
+                parts.push((Tone::Dim, format!("{}% context", used * 100 / room)));
+            }
+            (None, used) => parts.push((Tone::Dim, format!("{} tokens", count(used)))),
         }
-        gauge.push(Tone::Dim, "/help");
+        if with_help {
+            parts.push((Tone::Dim, "/help".to_string()));
+        }
+        let mut gauge = Line::new();
+        for (index, (tone, part)) in parts.into_iter().enumerate() {
+            if index > 0 {
+                gauge.push(Tone::Dim, " · ");
+            }
+            gauge.push(tone, part);
+        }
         gauge
     }
 
@@ -1877,21 +2046,28 @@ fn spread(left: Line, right: Line, room: usize) -> Line {
     row
 }
 
-/// One line on what a finished turn took.
-fn summarize(turn: &Turn, took: &str) -> String {
+/// One line on what a finished turn took: its tool calls and how many of
+/// them the person allowed, its time, then its cost and its record when it
+/// was recorded. Without a cost, the tokens are said in its place.
+fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) -> String {
     let mut parts = Vec::new();
-    match turn.tools {
-        0 => {}
-        1 => parts.push("1 tool call".to_string()),
-        n => parts.push(format!("{n} tool calls")),
+    let tools = match turn.tools {
+        0 => None,
+        1 => Some("1 tool call".to_string()),
+        n => Some(format!("{n} tool calls")),
+    };
+    if let Some(mut tools) = tools {
+        if approved > 0 {
+            tools.push_str(&format!(", {approved} you approved"));
+        }
+        parts.push(tools);
     }
     parts.push(took.to_string());
-    if turn.tokens_in + turn.tokens_out > 0 {
-        parts.push(format!(
-            "{} tokens in, {} out",
-            count(turn.tokens_in),
-            count(turn.tokens_out)
-        ));
+    let tokens = (turn.tokens_in + turn.tokens_out > 0)
+        .then(|| tokens_in_short(turn.tokens_in, turn.tokens_out));
+    match brief {
+        Some(brief) => parts.extend(brief.parts(tokens)),
+        None => parts.extend(tokens),
     }
     parts.join(" · ")
 }
@@ -1915,20 +2091,21 @@ mod tests {
     use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
 
-    fn screen() -> Screen {
+    pub(super) fn screen() -> Screen {
         Screen::new(
             60,
             24,
             Facts {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
+                safety_short: "sandbox".to_string(),
                 workspace: Some("/work/app".into()),
             },
             Vec::new(),
         )
     }
 
-    fn press(code: KeyCode) -> KeyEvent {
+    pub(super) fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
@@ -1936,7 +2113,7 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn type_text(screen: &mut Screen, text: &str, at: Instant) {
+    pub(super) fn type_text(screen: &mut Screen, text: &str, at: Instant) {
         for c in text.chars() {
             screen.key(press(KeyCode::Char(c)), at);
         }
@@ -1949,7 +2126,7 @@ mod tests {
         }
     }
 
-    fn printed(effects: &[Effect]) -> Vec<String> {
+    pub(super) fn printed(effects: &[Effect]) -> Vec<String> {
         effects
             .iter()
             .filter_map(|effect| match effect {
@@ -1959,11 +2136,11 @@ mod tests {
             .collect()
     }
 
-    fn shown(screen: &Screen, now: Instant) -> Vec<String> {
+    pub(super) fn shown(screen: &Screen, now: Instant) -> Vec<String> {
         screen.frame(now).rows.iter().map(Line::text).collect()
     }
 
-    fn status(screen: &Screen, now: Instant) -> String {
+    pub(super) fn status(screen: &Screen, now: Instant) -> String {
         shown(screen, now).pop().unwrap_or_default()
     }
 
@@ -3049,6 +3226,226 @@ mod tests {
         assert_eq!(shown(&screen, now).len(), 5, "only the box and its status");
     }
 
+    fn brief(cost_microusd: Option<u64>) -> Brief {
+        Brief {
+            cost_microusd,
+            recorded: Some("9edd1r".to_string()),
+        }
+    }
+
+    #[test]
+    fn the_line_under_a_recorded_turn_says_what_it_cost_and_names_its_record() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(1));
+        settle(&mut screen, start + Duration::from_millis(1500));
+        screen.tool_called(&call("call_1", "bash"), start + Duration::from_secs(2));
+        screen.tool_finished(
+            &finished("call_1", "bash", None),
+            start + Duration::from_secs(3),
+        );
+        screen.round_ended(14_210, 1_932);
+        screen.take_effects();
+
+        screen.recorded(brief(Some(41_300)));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(38));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "",
+                "  1 tool call, 1 you approved · 38s · $0.04 · recorded …9edd1r"
+            ]
+        );
+        assert_eq!(
+            screen.take_answered(),
+            [("call_1".to_string(), Answer::Yes)]
+        );
+        assert!(screen.take_answered().is_empty());
+    }
+
+    #[test]
+    fn a_turn_without_a_price_shows_its_tokens_and_no_dollars() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.round_ended(14_210, 1_932);
+        screen.recorded(brief(None));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(52));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  52s · 14k tokens in, 1.9k out · recorded …9edd1r"]
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_not_counted_as_an_approval() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.key(press(KeyCode::Char('n')), start + Duration::from_secs(1));
+        settle(&mut screen, start + Duration::from_millis(1500));
+        screen.tool_called(&call("call_1", "bash"), start + Duration::from_secs(2));
+        screen.take_effects();
+
+        screen.recorded(brief(Some(41_300)));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(5));
+        let lines = printed(&screen.take_effects());
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("  1 tool call · 5s · $0.04 · recorded …9edd1r")
+        );
+        assert_eq!(screen.take_answered(), [("call_1".to_string(), Answer::No)]);
+    }
+
+    #[test]
+    fn what_was_answered_in_one_turn_is_not_carried_into_the_next() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(1));
+        settle(&mut screen, start + Duration::from_millis(1500));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(2));
+
+        screen.turn_began(start + Duration::from_secs(3));
+        assert!(screen.take_answered().is_empty());
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_and_then_what_it_took() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.round_ended(900, 0);
+        screen.failed_because(vec![Line::plain("  ✗ the provider refused the request")]);
+        screen.recorded(brief(Some(2_700)));
+        screen.turn_over(Ended::Failed, start + Duration::from_secs(4));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  ✗ the provider refused the request",
+                "",
+                "  4s · $0.0027 · recorded …9edd1r"
+            ]
+        );
+
+        // A turn that was not recorded says why it failed and no more.
+        screen.turn_began(start);
+        screen.failed_because(vec![Line::plain("  ✗ the provider refused the request")]);
+        screen.turn_over(Ended::Failed, start + Duration::from_secs(4));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  ✗ the provider refused the request"]
+        );
+    }
+
+    #[test]
+    fn a_stopped_turn_still_names_its_record() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.recorded(brief(Some(12_000)));
+        screen.turn_over(Ended::Stopped, start + Duration::from_secs(1));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  stopped after 1s · $0.01 · recorded …9edd1r"]
+        );
+    }
+
+    fn wide(width: usize) -> Screen {
+        Screen::new(
+            width,
+            24,
+            Facts {
+                model: "claude-sonnet-5-6".to_string(),
+                safety: "sandbox on · asks before changes".to_string(),
+                safety_short: "sandbox · asks".to_string(),
+                workspace: None,
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn the_status_row_shows_what_was_spent_against_the_cap() {
+        let now = Instant::now();
+        let mut screen = wide(100);
+        screen.context(4_100, 10_000);
+        assert!(status(&screen, now).ends_with("41% context · /help"));
+
+        screen.spent(Some(Spend {
+            spent_microusd: 310_000,
+            cap_microusd: Some(5_000_000),
+        }));
+        let row = status(&screen, now);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · sandbox on · asks before changes "),
+            "{row}"
+        );
+        assert!(row.ends_with("$0.31 of $5 · 41% context · /help"), "{row}");
+
+        // No cap: what the chat has cost so far.
+        screen.spent(Some(Spend {
+            spent_microusd: 310_000,
+            cap_microusd: None,
+        }));
+        assert!(status(&screen, now).ends_with("$0.31 · 41% context · /help"));
+
+        // Not known, so not shown.
+        screen.spent(None);
+        assert!(!status(&screen, now).contains('$'));
+    }
+
+    #[test]
+    fn a_narrow_status_row_keeps_the_figures_and_shortens_the_words() {
+        let now = Instant::now();
+        let spend = Some(Spend {
+            spent_microusd: 310_000,
+            cap_microusd: Some(5_000_000),
+        });
+        let row_at = |width: usize| {
+            let mut screen = wide(width);
+            screen.context(4_100, 10_000);
+            screen.spent(spend);
+            status(&screen, now)
+        };
+
+        // Wide enough for everything but the pointer to /help.
+        let row = row_at(86);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · sandbox on · asks before changes "),
+            "{row}"
+        );
+        assert!(row.ends_with("$0.31 of $5 · 41% context"), "{row}");
+
+        let row = row_at(80);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · sandbox · asks "),
+            "{row}"
+        );
+        assert!(row.ends_with("$0.31 of $5 · 41% context · /help"), "{row}");
+
+        let row = row_at(64);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · sandbox · asks "),
+            "{row}"
+        );
+        assert!(row.ends_with("$0.31 of $5 · 41% context"), "{row}");
+
+        let row = row_at(48);
+        assert!(row.starts_with("  claude-sonnet-5-6 "), "{row}");
+        assert!(!row.contains("sandbox"), "{row}");
+        assert!(row.ends_with("$0.31 of $5 · 41% context"), "{row}");
+
+        // Every row fits the window it is drawn in.
+        for columns in 30..=120 {
+            assert!(width(&row_at(columns)) < columns, "{columns}");
+        }
+    }
+
     #[test]
     fn a_question_is_answered_by_a_key_pressed_after_it_appeared() {
         let start = Instant::now();
@@ -3366,6 +3763,7 @@ mod tests {
             Facts {
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
+                safety_short: "sandbox".to_string(),
                 workspace: None,
             },
             Vec::new(),
@@ -3685,5 +4083,62 @@ mod tests {
             open.last().map(|row| row.rsplit("of ").next()),
             after.last().map(|row| row.rsplit("of ").next())
         );
+    }
+    #[test]
+    fn opening_an_output_right_behind_an_answer_takes_the_answer_back() {
+        let start = Instant::now();
+        let mut screen = after_a_command(30, start);
+        screen.turn_began(start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('y')), pressed);
+        // Within the pause in which any other key would cancel the "y".
+        screen.key(control('o'), pressed + Duration::from_millis(120));
+        assert!(screen.cover().is_some());
+        settle(&mut screen, pressed + Duration::from_secs(1));
+        screen.key(press(KeyCode::Esc), pressed + Duration::from_secs(3));
+        settle(&mut screen, pressed + Duration::from_secs(4));
+        assert!(
+            screen.take_effects().is_empty(),
+            "neither the y nor the esc that closed the view answered"
+        );
+        assert!(screen.is_asking());
+
+        // They read the output, come back, and answer.
+        screen.key(press(KeyCode::Char('y')), pressed + Duration::from_secs(8));
+        settle(&mut screen, pressed + Duration::from_secs(9));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Yes
+        }));
+    }
+
+    #[test]
+    fn the_kept_outputs_have_a_size_between_them_and_the_newest_always_stays() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        // Each a little over a third of what may be kept.
+        let line = "x".repeat(1_000);
+        let big: String = (0..KEPT_BYTES / 3 / 1_000 + 20)
+            .map(|_| format!("{line}\n"))
+            .collect();
+        let run = |screen: &mut Screen, id: &str, printed: &str| {
+            screen.tool_called(&call(id, "bash"), now);
+            let output = serde_json::json!({ "exit_code": 0, "stdout": printed, "stderr": "" });
+            screen.tool_finished(&finished(id, "bash", Some(output)), now);
+        };
+        run(&mut screen, "c1", &big);
+        run(&mut screen, "c2", &big);
+        assert_eq!(screen.kept.len(), 2);
+        run(&mut screen, "c3", &big);
+        assert_eq!(screen.kept.len(), 2, "the oldest went to make room");
+        // One output larger than the whole allowance is still kept: it is
+        // the one the person is most likely to open.
+        run(&mut screen, "c4", &big.repeat(4));
+        assert_eq!(screen.kept.len(), 1);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
     }
 }

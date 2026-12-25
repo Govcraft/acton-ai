@@ -7,6 +7,7 @@ pub mod approval;
 mod chat_session;
 pub mod chat_ui;
 pub mod commands;
+mod config_file;
 pub mod error;
 mod first_run;
 pub mod output;
@@ -16,6 +17,7 @@ mod project_memory;
 mod redact;
 mod run_record;
 pub mod runtime;
+pub(crate) mod settings;
 pub mod stopping;
 pub mod trust;
 
@@ -220,6 +222,19 @@ pub enum Commands {
                             show only the variable name and whether it's set.")]
     Config(commands::config::ConfigArgs),
 
+    /// List the settings, or save a change to one.
+    #[command(
+        long_about = "List the settings a chat runs with: what each is and where the \
+                            value came from (a flag, the environment, the configuration \
+                            file or the default). An API key is never shown, only whether \
+                            one is set and where from.\n\n\
+                            `settings set NAME VALUE` checks a value and saves it to the \
+                            configuration file, keeping the file's comments. Inside a \
+                            chat, `/settings` lists the same settings and can also change \
+                            some of them for that chat alone."
+    )]
+    Settings(commands::settings::SettingsArgs),
+
     /// Ask a running acton-ai process what it is doing.
     #[command(
         long_about = "Connect to a running process over its introspection socket \
@@ -320,6 +335,9 @@ pub async fn run(cli: Cli) -> i32 {
             commands::memory::execute(args, &output, source, &cli.trust).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
+        Commands::Settings(args) => {
+            commands::settings::execute(args, &output, source, provider, &cli.trust)
+        }
         Commands::Status(args) => {
             commands::introspect::execute_status(args, &output, config_path).await
         }

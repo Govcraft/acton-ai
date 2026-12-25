@@ -29,6 +29,17 @@ pub(crate) struct Kept {
     pub rows: Vec<Line>,
 }
 
+impl Kept {
+    /// How much text it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|row| row.0.iter())
+            .map(|span| span.text.len())
+            .sum()
+    }
+}
+
 /// What a key in the view asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Did {
