@@ -24,7 +24,7 @@
 //! [providers.ollama]
 //! type = "ollama"
 //! model = "qwen2.5:7b"
-//! base_url = "http://localhost:11434/v1"
+//! base_url = "http://localhost:11434"
 //! ```
 //!
 //! Optional sandbox tuning:

@@ -181,7 +181,7 @@ fn render(provider: InitProvider, model: &str) -> String {
         .map(|variable| format!("api_key_env = \"{variable}\"\n"))
         .unwrap_or_default();
     let ollama_lines = if provider == InitProvider::Ollama {
-        "base_url = \"http://localhost:11434/v1\"\ntimeout_secs = 300\n"
+        "base_url = \"http://localhost:11434\"\ntimeout_secs = 300\n"
     } else {
         ""
     };

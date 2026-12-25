@@ -114,9 +114,13 @@ class ActonAI(BaseInstalledAgent):
     - ``context_window``: how many tokens the model's context holds. Older
       messages and tool output are dropped to stay under it. Default: the
       model's size in LiteLLM's table, or 128000 for a model it does not
-      list. With ``api_base`` or ``ollama/...`` nothing is set, and acton-ai
-      asks the server what the model is loaded with. A server that does not
-      say leaves the run with 8192, so set this for one.
+      list. With ``api_base`` nothing is set, and acton-ai asks the server
+      what the model is loaded with. A server that does not say leaves the
+      run with 8192, so set this for one. With ``ollama/...`` nothing is set
+      either, and acton-ai has Ollama load the model with 16384 tokens, or
+      fewer if that does not fit in memory. A size set here is the size
+      Ollama loads the model with, and the run fails at its start if the
+      model cannot have it.
     - ``system_prompt``: replaces the default system prompt.
     - ``workspace``: the directory the file tools are confined to. Default:
       the task's working directory. Shell commands are not confined.
@@ -322,8 +326,9 @@ class ActonAI(BaseInstalledAgent):
         """The context size to configure, or None to let acton-ai find it."""
         if self._context_window is not None:
             return self._context_window
-        # acton-ai asks a server of your own what the model is loaded with.
-        # A size written here would win over that answer.
+        # acton-ai asks a server of your own what the model is loaded with,
+        # and has Ollama load its model with a size that fits the machine.
+        # A size written here would win over both.
         if kind == "ollama" or self._api_base:
             return None
         return known_context_window(self.model_name or "") or UNKNOWN_MODEL_CONTEXT

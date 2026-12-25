@@ -12,7 +12,7 @@ default_provider = "ollama"
 [providers.ollama]
 type = "ollama"
 model = "qwen3:4b-instruct"
-base_url = "http://127.0.0.1:11434/v1"
+base_url = "http://127.0.0.1:11434"
 timeout_secs = 300
 top_k = 40
 

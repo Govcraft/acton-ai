@@ -1,0 +1,412 @@
+//! An Ollama provider's context window, from launch to the requests on the
+//! wire.
+//!
+//! Ollama takes the window on each request, and loads the model again when a
+//! request names another size. So the window is settled once, when the
+//! runtime starts, and these tests read it back out of every request the
+//! server received: a turn, a tool round and a summary alike.
+//!
+//! The server here is a pretend Ollama that remembers what it was asked to
+//! load, which is the only way a real one says whether a window fits.
+//!
+//! Nothing sleeps. A launch returns once the window is settled, and a prompt
+//! blocks on the collector, so every request it drove has been served by
+//! the time `collect()` returns.
+
+use acton_ai::memory::{
+    CompactionConfig, ContextWindow, ContextWindowConfig, ContextWindowSource, KeepRecentTurns,
+    TruncationStrategy, COMPACTION_PROMPT,
+};
+use acton_ai::prelude::*;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+
+const MODEL: &str = "qwen3:4b";
+
+/// What the pretend server knows and remembers.
+struct Machine {
+    /// The window a load that names none gets.
+    default_window: usize,
+    /// The largest window the model can be loaded with.
+    fits_memory: usize,
+    /// The window the model is loaded with now.
+    loaded: Option<usize>,
+    /// Every load that was asked for: the window named, if one was.
+    loads: Vec<Option<usize>>,
+    /// The body of every chat request.
+    chats: Vec<Value>,
+    /// What each chat request in turn is answered with.
+    script: VecDeque<Value>,
+}
+
+type Shared = Arc<Mutex<Machine>>;
+
+/// A reply of plain text.
+fn says(text: &str) -> Value {
+    json!({"role": "assistant", "content": text})
+}
+
+/// A reply that calls the `dump` tool.
+fn calls_dump(id: &str, which: u64) -> Value {
+    json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": id, "function": {"index": 0, "name": "dump", "arguments": {"which": which}}},
+    ]})
+}
+
+async fn show(Json(body): Json<Value>) -> Response {
+    assert_eq!(body["model"], MODEL);
+    Json(json!({
+        "parameters": "stop \"<|im_end|>\"",
+        "model_info": {"qwen3.context_length": 262_144},
+        "capabilities": ["completion", "tools", "thinking"],
+    }))
+    .into_response()
+}
+
+async fn ps(State(machine): State<Shared>) -> Response {
+    let machine = machine.lock().unwrap();
+    let models: Vec<Value> = machine
+        .loaded
+        .iter()
+        .map(|window| {
+            json!({"name": MODEL, "model": MODEL, "size": 3_000_000_000_u64, "size_vram": 0,
+                   "context_length": window})
+        })
+        .collect();
+    Json(json!({ "models": models })).into_response()
+}
+
+async fn generate(State(machine): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut machine = machine.lock().unwrap();
+    let named = body["options"]["num_ctx"].as_u64().map(|n| n as usize);
+    machine.loads.push(named);
+    let window = named.unwrap_or(machine.default_window);
+    if window > machine.fits_memory {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "llama-server process has terminated: insufficient memory"})),
+        )
+            .into_response();
+    }
+    machine.loaded = Some(window);
+    Json(json!({"model": MODEL, "response": "", "done": true, "done_reason": "load"}))
+        .into_response()
+}
+
+async fn chat(State(machine): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut machine = machine.lock().unwrap();
+    machine.chats.push(body);
+    let message = machine
+        .script
+        .pop_front()
+        .expect("a reply for every request");
+    let reply = json!({"model": MODEL, "message": message, "done": false});
+    let done = json!({"model": MODEL, "message": {"role": "assistant", "content": ""},
+        "done": true, "done_reason": "stop", "prompt_eval_count": 20, "eval_count": 5});
+    format!("{reply}\n{done}\n").into_response()
+}
+
+/// Serves a pretend Ollama that answers chats from `script`.
+async fn ollama(default_window: usize, fits_memory: usize, script: Vec<Value>) -> (String, Shared) {
+    let machine = Arc::new(Mutex::new(Machine {
+        default_window,
+        fits_memory,
+        loaded: None,
+        loads: Vec::new(),
+        chats: Vec::new(),
+        script: script.into(),
+    }));
+    let router = Router::new()
+        .route(
+            "/api/version",
+            get(|| async { Json(json!({"version": "0.40.26"})) }),
+        )
+        .route("/api/show", post(show))
+        .route("/api/ps", get(ps))
+        .route("/api/generate", post(generate))
+        .route("/api/chat", post(chat))
+        .with_state(machine.clone());
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, router).await });
+    (root, machine)
+}
+
+/// A runtime whose one provider is written in a configuration file.
+async fn launch(provider: &str, context: &str) -> Result<ActonAI, ActonAIError> {
+    let config = acton_ai::config::from_str(&format!(
+        "default_provider = \"local\"\n\n{context}\n\n[providers.local]\n{provider}\n"
+    ))
+    .unwrap();
+    ActonAI::builder()
+        .app_name("ollama-window")
+        .apply_config(config)
+        .unwrap()
+        .launch()
+        .await
+}
+
+/// The window each chat request named.
+fn windows_named(machine: &Shared) -> Vec<Value> {
+    machine
+        .lock()
+        .unwrap()
+        .chats
+        .iter()
+        .map(|chat| chat["options"]["num_ctx"].clone())
+        .collect()
+}
+
+fn loads(machine: &Shared) -> Vec<Option<usize>> {
+    machine.lock().unwrap().loads.clone()
+}
+
+#[tokio::test]
+async fn an_ollama_provider_is_given_a_window_to_work_in_and_every_request_names_it() {
+    // A machine as most are: the server gives a model 4096 tokens.
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("one"), says("two")]).await;
+    // The address in the form every earlier release wanted it.
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}/v1\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 16_384);
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::Server)
+    );
+    assert_eq!(ai.small_window_notice("local"), None);
+    assert_eq!(loads(&machine), [None, Some(16_384)]);
+
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    assert_eq!(ai.prompt("second").collect().await.unwrap().text, "two");
+    ai.shutdown().await.unwrap();
+
+    assert_eq!(windows_named(&machine), [json!(16_384), json!(16_384)]);
+    assert_eq!(
+        loads(&machine),
+        [None, Some(16_384)],
+        "nothing is loaded again after the launch"
+    );
+}
+
+#[tokio::test]
+async fn a_summary_is_asked_for_with_the_same_window_as_the_turn_it_serves() {
+    // Two tool results of 8000 characters outgrow a 4000-token window, so
+    // the third round is preceded by a request for a summary.
+    let script = vec![
+        calls_dump("call-0", 0),
+        calls_dump("call-1", 1),
+        says("SUMMARY: two blobs of filler were read."),
+        says("done"),
+    ];
+    let (root, machine) = ollama(4_096, usize::MAX, script).await;
+    let ai = ActonAI::builder()
+        .app_name("ollama-window-summary")
+        .provider(ProviderConfig::ollama(MODEL).with_base_url(&root))
+        .context_window(ContextWindow::new(ContextWindowConfig {
+            max_tokens: 4_000,
+            truncation_strategy: TruncationStrategy::KeepRecent,
+            reserved_for_response: 0,
+            tokens_per_char: 0.25,
+        }))
+        .compaction(
+            CompactionConfig::default().with_keep_recent_turns(KeepRecentTurns::new(1).unwrap()),
+        )
+        .launch()
+        .await
+        .expect("launch");
+    // A window handed over in code is the one the model is loaded with.
+    assert_eq!(loads(&machine), [Some(4_000)]);
+
+    let response = ai
+        .prompt("dump everything")
+        .system("You are terse.")
+        .tool(
+            "dump",
+            "Returns a large blob of text",
+            json!({
+                "type": "object",
+                "properties": {"which": {"type": "integer"}},
+                "required": ["which"],
+            }),
+            |args: Value| async move {
+                let which = args["which"].as_i64().unwrap_or_default();
+                Ok(json!({ "blob": format!("{which}:{}", "z".repeat(8_000)) }))
+            },
+        )
+        .max_tool_rounds(12)
+        .collect()
+        .await
+        .expect("the loop finishes");
+    ai.shutdown().await.unwrap();
+    assert_eq!(response.text, "done");
+
+    let chats = machine.lock().unwrap().chats.clone();
+    assert_eq!(chats.len(), 4, "two tool rounds, a summary and the answer");
+    let summaries: Vec<bool> = chats
+        .iter()
+        .map(|chat| {
+            chat["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|system| system.starts_with(COMPACTION_PROMPT))
+        })
+        .collect();
+    assert_eq!(summaries, [false, false, true, false]);
+    assert_eq!(windows_named(&machine), vec![json!(4_000); 4]);
+    assert_eq!(loads(&machine), [Some(4_000)]);
+
+    // The tool rounds went out and came back in Ollama's own shapes.
+    assert_eq!(chats[0]["tools"][0]["function"]["name"], "dump");
+    let answered = &chats[1]["messages"];
+    let result = answered
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the tool's result");
+    assert_eq!(result["tool_call_id"], "call-0");
+    assert_eq!(result["tool_name"], "dump");
+}
+
+#[tokio::test]
+async fn a_window_set_for_the_provider_or_for_every_provider_is_the_one_loaded() {
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("ok")]).await;
+    let ai = launch(
+        &format!(
+            "type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\"\n\
+             context_window_tokens = 12000"
+        ),
+        "[context]\nmax_tokens = 24000",
+    )
+    .await
+    .expect("launch");
+    // The provider's own setting wins over the one for every provider.
+    assert_eq!(loads(&machine), [Some(12_000)]);
+    assert_eq!(
+        ai.context_window_for("local").unwrap().config().max_tokens,
+        12_000
+    );
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::ProviderSetting)
+    );
+    ai.prompt("hi").collect().await.unwrap();
+    ai.shutdown().await.unwrap();
+    assert_eq!(windows_named(&machine), [json!(12_000)]);
+
+    let (root, machine) = ollama(4_096, usize::MAX, vec![]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "[context]\nmax_tokens = 24000",
+    )
+    .await
+    .expect("launch");
+    ai.shutdown().await.unwrap();
+    assert_eq!(loads(&machine), [Some(24_000)]);
+}
+
+#[tokio::test]
+async fn a_window_the_user_set_that_does_not_fit_stops_the_launch() {
+    let (root, machine) = ollama(4_096, 16_384, vec![]).await;
+    let error = launch(
+        &format!(
+            "type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\"\n\
+             context_window_tokens = 65536"
+        ),
+        "",
+    )
+    .await
+    .expect_err("a model that cannot have the window it was given");
+
+    let said = error.to_string();
+    assert!(said.contains("providers.local"), "{said}");
+    assert!(said.contains("65536"), "{said}");
+    assert!(
+        said.contains("insufficient memory"),
+        "the server's words: {said}"
+    );
+    assert!(said.contains("context_window_tokens"), "{said}");
+    assert_eq!(
+        loads(&machine),
+        [Some(65_536)],
+        "a number the user chose is not made smaller for them"
+    );
+}
+
+#[tokio::test]
+async fn a_window_that_does_not_fit_when_none_was_set_is_made_smaller_and_the_launch_goes_on() {
+    let (root, machine) = ollama(4_096, 10_000, vec![says("ok")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+
+    assert_eq!(loads(&machine), [None, Some(16_384), Some(8_192)]);
+    assert_eq!(
+        ai.context_window_for("local").unwrap().config().max_tokens,
+        8_192
+    );
+    ai.prompt("hi").collect().await.unwrap();
+    ai.shutdown().await.unwrap();
+    assert_eq!(windows_named(&machine), [json!(8_192)]);
+}
+
+#[tokio::test]
+async fn an_ollama_provider_pointed_at_another_server_stops_the_launch_and_says_what_to_set() {
+    // llama.cpp, LM Studio and vLLM serve `/v1` and none of Ollama's API.
+    let router = Router::new().route(
+        "/v1/models",
+        get(|| async { Json(json!({"object": "list", "data": [{"id": MODEL}]})) }),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, router).await });
+
+    let error = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}/v1\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect_err("not an Ollama server");
+
+    let said = error.to_string();
+    assert!(said.contains("providers.local"), "{said}");
+    assert!(said.contains("type = \"openai-compatible\""), "{said}");
+    assert!(
+        said.contains(&format!("base_url = \"{root}/v1\"")),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_that_manages_no_window_asks_the_server_for_none() {
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("ok")]).await;
+    let ai = ActonAI::builder()
+        .app_name("ollama-window-off")
+        .provider(ProviderConfig::ollama(MODEL).with_base_url(&root))
+        .without_context_window()
+        .launch()
+        .await
+        .expect("launch");
+    ai.prompt("hi").collect().await.unwrap();
+    ai.shutdown().await.unwrap();
+
+    assert!(loads(&machine).is_empty());
+    assert_eq!(windows_named(&machine), [Value::Null]);
+}

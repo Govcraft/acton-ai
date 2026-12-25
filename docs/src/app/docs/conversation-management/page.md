@@ -214,7 +214,8 @@ Each provider gets its own budget, sized to its model. The runtime works it out 
 3. `[context] max_tokens` in `acton-ai.toml`.
 4. The model's real window, which the runtime finds for you:
    - For a model served by its own vendor (Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, Cerebras), a table built into the crate. No request is made.
-   - For any other model, the provider's server is asked once at launch. A llama.cpp server, Ollama, LM Studio, vLLM and OpenRouter all say how much the loaded model takes, and so does Anthropic's Models API for a model newer than the table.
+   - An [Ollama provider](/docs/providers-and-configuration#ollama) has the model loaded with 16,384 tokens, or keeps a size of 8192 or more that the server already gives it.
+   - For any other model, the provider's server is asked once at launch. A llama.cpp server, LM Studio, vLLM and OpenRouter all say how much the loaded model takes, and so does Anthropic's Models API for a model newer than the table.
 5. 8192 tokens, when nothing above is known. The runtime logs a warning that names the provider, because this is almost certainly smaller than the model's real window.
 
 A setting of yours always wins over what the runtime finds. Set `context_window_tokens` when you want less than the model can hold, for example to cap cost per request, or when your server does not report a size.
@@ -223,7 +224,7 @@ Out of the window, room is held back for the reply: the provider's `max_tokens` 
 
 That reserve is the least a reply gets, when the history has filled the rest. Each request asks for a reply as long as its own prompt leaves room for, up to the provider's `max_tokens`. Early in a session, a model with an 8192-token window can still write a 4096-token reply, such as a whole file in one `write_file` call. A reply that does reach its limit in the middle of a tool call is not run: the model is told it was cut off and to do the work in smaller steps.
 
-A local server reports the context it was started with, which is often smaller than the model's trained size. That is the number that matters: Ollama cuts a longer prompt short without an error. To give a model more room, raise it on the server (`OLLAMA_CONTEXT_LENGTH` or `num_ctx` for Ollama, `--ctx-size` for llama.cpp) and the runtime picks it up at the next launch. If an Ollama model is not loaded yet, the runtime loads it to read its size, so the first launch can wait as long as the model takes to load.
+A local server reports the context it loaded the model with, which is often smaller than the model's trained size. That is the number that matters: a server cuts a longer prompt short without an error. An [Ollama provider](/docs/providers-and-configuration#ollama) is different, because Ollama takes the window on each request: the runtime has the model loaded with 16,384 tokens where the server would give fewer than 8192, or with `context_window_tokens` when you set it. For llama.cpp, start the server with a larger `--ctx-size` and the runtime picks it up at the next launch.
 
 To see what was chosen, read the `context window resolved` log line at launch, or call `ActonAI::context_window_for(provider)` and `ActonAI::context_window_source(provider)`.
 
@@ -231,13 +232,13 @@ To see what was chosen, read the `context window resolved` log line at launch, o
 
 The built-in tools and the default system prompt take about 2,400 tokens of every request. A window that leaves under 8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`) still runs, on a history a few steps long. The runtime logs a warning at launch that gives the size, says where it came from and names what to raise. `ActonAI::small_window_notice(provider)` returns the same text, for an application that keeps its log off the screen.
 
-Ollama is where most people meet this. It loads a model with 4096 tokens on a machine with less than 24 GiB of video memory, whatever the model was trained for, and that is less than the tool list, the system prompt and a reply need together. Start it with a larger window:
+Ollama used to be where most people met this: it loads a model with 4096 tokens on a machine with less than 24 GiB of video memory, whatever the model was trained for. A provider of `type = "ollama"` now asks for 16,384 itself. You still see the warning when the machine has no memory for more than the server's default, when the model was trained for a small window, or when you reach Ollama through its OpenAI-compatible endpoint, where the window is the server's to set:
 
 ```sh
 OLLAMA_CONTEXT_LENGTH=16384 ollama serve
 ```
 
-A larger window takes more memory. Measured with `qwen3:4b` (Q4_K_M) on Ollama 0.40: 3.3 GiB at 4096 tokens, 4.0 at 8192, 5.1 at 16,384, 7.4 at 32,768 and 12.2 at 65,536. Setting `context_window_tokens` higher than the server loaded the model with does not help: acton-ai then sends prompts that Ollama cuts short without saying so.
+A larger window takes more memory. Measured with `qwen3:4b` (Q4_K_M) on Ollama 0.40: 3.3 GiB at 4096 tokens, 4.0 at 8192, 5.1 at 16,384, 7.4 at 32,768 and 12.2 at 65,536. On a server that only reports its size, setting `context_window_tokens` higher than the model is loaded with does not help: acton-ai then sends prompts that the server cuts short without saying so.
 
 When the newest tool result is larger than the room left, the model gets its start and its end, with a line in between that says how many characters were left out and how to ask for a smaller piece. Older results that no longer fit are replaced whole by a line that says they were dropped.
 
@@ -267,7 +268,8 @@ A smaller window drops the oldest tool output sooner. A budget lets the run use 
 [providers.ollama]
 type = "ollama"
 model = "qwen2.5:7b"
-# No size here: the runtime asks Ollama what the model is loaded with.
+# No size here: the runtime has Ollama load the model with 16,384 tokens,
+# or keeps a larger size the server already gives it.
 
 [providers.claude]
 type = "anthropic"

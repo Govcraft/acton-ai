@@ -3137,6 +3137,11 @@ impl ActonAIBuilder {
     ///
     /// Ollama runs locally and doesn't require an API key.
     ///
+    /// The runtime speaks Ollama's own API, and loads the model with a
+    /// context window an agent can work in: up to 16,384 tokens where the
+    /// server would give 4,096. See
+    /// [`ProviderConfig::ollama`](crate::llm::ProviderConfig::ollama).
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -3156,12 +3161,17 @@ impl ActonAIBuilder {
     /// Use this when Ollama is running on a non-default address.
     /// Registers as "default" provider.
     ///
+    /// The address is the server's, with no path. One that ends in `/v1`,
+    /// as earlier releases wanted it, names the same server. For a server
+    /// that is not Ollama, use
+    /// [`ProviderConfig::openai_compatible`](crate::llm::ProviderConfig::openai_compatible).
+    ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let runtime = ActonAI::builder()
     ///     .app_name("my-app")
-    ///     .ollama_at("http://192.168.1.100:11434/v1", "llama3.2")
+    ///     .ollama_at("http://192.168.1.100:11434", "llama3.2")
     ///     .launch()
     ///     .await?;
     /// ```
@@ -3169,7 +3179,7 @@ impl ActonAIBuilder {
     pub fn ollama_at(self, base_url: impl Into<String>, model: impl Into<String>) -> Self {
         self.provider_named(
             DEFAULT_PROVIDER_NAME,
-            ProviderConfig::openai_compatible(base_url, model),
+            ProviderConfig::ollama(model).with_base_url(base_url),
         )
     }
 
@@ -4074,7 +4084,7 @@ impl ActonAIBuilder {
             window_seeds,
             &providers,
         )
-        .await;
+        .await?;
         let context_window = context_windows
             .get(&default_provider_name)
             .map(|(window, _)| window.clone());
@@ -4958,6 +4968,10 @@ struct WindowSeed {
     /// The same for the fallback model: `None` with no fallback model,
     /// `Some(None)` with one the table does not know.
     fallback_catalog: Option<Option<ModelLimits>>,
+    /// Whether the provider's server takes the window on each request, as
+    /// Ollama's own API does. Such a provider is always asked: it is how
+    /// the model comes to be loaded with the window the runtime trims to.
+    sized_per_request: bool,
 }
 
 impl WindowSeed {
@@ -4970,6 +4984,10 @@ impl WindowSeed {
                 .fallback_model
                 .as_deref()
                 .map(|model| config.catalog_limits(model)),
+            sized_per_request: matches!(
+                config.provider_type,
+                acton_llm::ProviderType::Ollama { .. }
+            ),
         }
     }
 
@@ -5028,6 +5046,31 @@ impl WindowSettings<'_> {
                 .context_config
                 .is_some_and(|context| context.max_tokens.is_some())
     }
+
+    /// The size the user set for `provider`'s window, by whichever setting
+    /// wins. `None` when they set none, and when windows are off.
+    fn wanted(&self, provider: &str) -> Option<usize> {
+        if self.disabled && self.override_window.is_none() {
+            return None;
+        }
+        self.override_window
+            .as_ref()
+            .map(|window| window.config().max_tokens)
+            .or_else(|| self.per_provider_tokens.get(provider).copied())
+            .or_else(|| self.context_config.and_then(|context| context.max_tokens))
+    }
+
+    /// Whether `provider` is asked about its model before the runtime
+    /// starts.
+    fn asks(&self, provider: &str, seed: &WindowSeed) -> bool {
+        if seed.sized_per_request {
+            // With windows off nothing is trimmed, so there is nothing for
+            // the server's window to agree with.
+            self.override_window.is_some() || !self.disabled
+        } else {
+            !self.settles(provider) && seed.needs_asking()
+        }
+    }
 }
 
 /// Resolves every provider's [`ContextWindow`] at [`ActonAIBuilder::launch`]
@@ -5038,26 +5081,52 @@ impl WindowSettings<'_> {
 /// once. This is the one place launch waits on a model server: without the
 /// answer the first request cannot be sized. A server that does not answer
 /// in time is one that does not say.
+///
+/// A provider whose server takes the window on each request is asked
+/// whatever is set, with the window the user set if they set one: asking is
+/// what loads the model with it.
+///
+/// # Errors
+///
+/// Returns [`ActonAIError::configuration`] naming the provider when its
+/// model cannot have the window the user set, or when its server is not the
+/// kind the provider is configured for. Starting anyway would send prompts
+/// the server cuts without saying so.
 async fn resolve_context_windows(
     settings: WindowSettings<'_>,
     seeds: HashMap<String, WindowSeed>,
     providers: &HashMap<String, ActorHandle>,
-) -> HashMap<String, (ContextWindow, ContextWindowSource)> {
+) -> Result<HashMap<String, (ContextWindow, ContextWindowSource)>, ActonAIError> {
     let asked = seeds
         .iter()
-        .filter(|(name, seed)| !settings.settles(name) && seed.needs_asking())
-        .filter_map(|(name, _)| Some((name.clone(), providers.get(name)?.clone())))
-        .map(|(name, provider)| {
-            let model = seeds.get(&name).map(|seed| seed.model.clone());
+        .filter(|(name, seed)| settings.asks(name, seed))
+        .filter_map(|(name, seed)| Some((name.clone(), seed, providers.get(name)?.clone())))
+        .map(|(name, seed, provider)| {
+            let wanted = settings.wanted(&name);
             async move {
-                let described = describe_model(&provider, &name, model.as_deref()).await;
+                let described = describe_model(&provider, &name, seed, wanted).await;
                 (name, described)
             }
         });
     let described: HashMap<String, Option<ModelDescription>> =
         futures::future::join_all(asked).await.into_iter().collect();
 
-    seeds
+    for (name, described) in &described {
+        let Some(described) = described else {
+            continue;
+        };
+        if let Some(refusal) = &described.refusal {
+            return Err(ActonAIError::configuration(
+                format!("providers.{name}"),
+                refusal.clone(),
+            ));
+        }
+        for notice in &described.notices {
+            tracing::warn!(provider = %name, "{notice}");
+        }
+    }
+
+    Ok(seeds
         .into_iter()
         .filter_map(|(name, seed)| {
             let discovered = seed.limits(described.get(&name).and_then(Option::as_ref));
@@ -5088,7 +5157,7 @@ async fn resolve_context_windows(
             );
             Some((name, (window, source)))
         })
-        .collect()
+        .collect())
 }
 
 /// How long a provider may take to describe its model before the wait is
@@ -5103,20 +5172,33 @@ const SLOW_DESCRIPTION: Duration = Duration::from_secs(2);
 async fn describe_model(
     provider: &ActorHandle,
     name: &str,
-    model: Option<&str>,
+    seed: &WindowSeed,
+    wanted: Option<usize>,
 ) -> Option<ModelDescription> {
-    let ask = provider.ask_with_timeout(DescribeModel, acton_llm::limits::MODEL_LIMITS_TIMEOUT);
+    let ask = provider.ask_with_timeout(
+        DescribeModel::wanting(wanted),
+        acton_llm::limits::MODEL_LIMITS_TIMEOUT,
+    );
     tokio::pin!(ask);
     if let Ok(answer) = tokio::time::timeout(SLOW_DESCRIPTION, &mut ask).await {
         return answer.ok();
     }
-    tracing::warn!(
-        provider = %name,
-        model = model.unwrap_or_default(),
-        "waiting for the provider's server to say how much context the model has; a local \
-         server may be loading the model first, which can take a minute. Set \
-         `context_window_tokens` on the provider to skip this",
-    );
+    if seed.sized_per_request {
+        tracing::warn!(
+            provider = %name,
+            model = %seed.model,
+            "waiting for the provider's server to load the model with its context window, \
+             which can take a minute the first time",
+        );
+    } else {
+        tracing::warn!(
+            provider = %name,
+            model = %seed.model,
+            "waiting for the provider's server to say how much context the model has; a local \
+             server may be loading the model first, which can take a minute. Set \
+             `context_window_tokens` on the provider to skip this",
+        );
+    }
     ask.await.ok()
 }
 
@@ -5507,7 +5589,12 @@ mod tests {
 
         let config = builder.providers.get(DEFAULT_PROVIDER_NAME).unwrap();
         assert_eq!(config.model, "llama3.2");
-        assert_eq!(config.base_url, "http://custom:11434/v1");
+        // The address names the server, in whichever form it was written.
+        assert_eq!(config.base_url, "http://custom:11434");
+        assert_eq!(
+            config.provider_type,
+            crate::llm::ProviderType::ollama_at("http://custom:11434")
+        );
     }
 
     #[test]

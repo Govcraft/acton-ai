@@ -103,7 +103,7 @@ If Ollama runs on a different host or port:
 ```rust
 let runtime = ActonAI::builder()
     .app_name("my-app")
-    .ollama_at("http://192.168.1.100:11434/v1", "qwen2.5:7b")
+    .ollama_at("http://192.168.1.100:11434", "qwen2.5:7b")
     .launch()
     .await?;
 ```
@@ -178,7 +178,7 @@ default_provider = "ollama"
 [providers.ollama]
 type = "ollama"
 model = "qwen2.5:7b"
-base_url = "http://localhost:11434/v1"
+base_url = "http://localhost:11434"
 timeout_secs = 300
 
 # Optional. Ollama and OpenAI-compatible providers have no client-side cap by default.
@@ -217,7 +217,7 @@ Each `[providers.<name>]` section supports these fields:
 | `api_key_env` | no | Name of the environment variable holding the API key. Recommended over `api_key`. |
 | `api_key_file` | no | Path to a file containing the API key. |
 | `api_key` | no | Direct API key value. Discouraged -- use `api_key_env` instead. |
-| `base_url` | no | Overrides the endpoint. Ollama defaults to `http://localhost:11434/v1` and OpenAI-compatible providers default to `http://localhost:8080/v1`. |
+| `base_url` | no | Overrides the endpoint. Ollama defaults to `http://localhost:11434` and OpenAI-compatible providers default to `http://localhost:8080/v1`. |
 | `timeout_secs` | no | Request timeout in seconds. Defaults to 120 for cloud providers, 300 for local. |
 | `max_tokens` | no | Maximum tokens to generate per response. Defaults to 4096. |
 | `top_k` | no | Sample from the most likely k tokens. OpenAI omits this field. |
