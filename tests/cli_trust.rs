@@ -211,6 +211,24 @@ async fn an_approved_shell_command_leaves_its_files_in_the_project() {
     );
 }
 
+/// The sandbox's child is this same binary, so the memory it takes for itself
+/// counts against the limit too. A build whose allocator reserves a gigabyte
+/// of addresses at startup has nothing left to run the command with.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_command_runs_under_the_documented_memory_limit() {
+    let server = MockServer::start(shell_then_done("echo ok > made.txt")).await;
+    let dir = project(&server, "[sandbox.limits]\nmax_memory_mb = 256");
+
+    run_job(dir.path(), &["--approval", "auto"]).await;
+
+    assert!(
+        dir.path().join("made.txt").exists(),
+        "{}",
+        tool_result(&server)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn naming_the_tool_in_the_job_or_the_policy_is_approval_in_writing() {

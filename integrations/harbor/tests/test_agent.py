@@ -248,9 +248,20 @@ async def test_a_release_is_downloaded_for_the_machine_it_runs_on(tmp_path):
     assert download.user == "root"
     assert "version=0.43.0" in download.command
     assert "releases/download/v${version}/${name}.tar.gz" in download.command
-    assert "unknown-linux-gnu" in download.command
+    assert "unknown-linux-musl" in download.command, "the build that starts in any image"
     # And the install is checked for the flag the trajectory depends on.
     assert "--trajectory" in container.commands[-1].command
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_a_release_without_a_static_build_says_so(tmp_path, monkeypatch, shell):
+    monkeypatch.setattr("acton_ai_harbor.agent.RELEASES", f"file://{tmp_path}/none")
+
+    ran = in_a_shell(agent(tmp_path, version="0.42.0")._download_command(), shell)
+
+    assert ran.returncode == 1
+    assert "could not download acton-ai-0.42.0-" in ran.stderr
+    assert "binary_path" in ran.stderr
 
 
 async def test_a_local_build_is_uploaded_instead_of_downloaded(tmp_path):

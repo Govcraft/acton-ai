@@ -19,6 +19,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The static builds run on any Linux distribution. The -gnu builds
+          # need the C library of the runner they are built on, or a newer
+          # one, and stay for the packages and scripts that name them.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            archive_ext: tar.gz
+            binary_ext: ""
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            archive_ext: tar.gz
+            binary_ext: ""
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             archive_ext: tar.gz
@@ -53,10 +64,28 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang musl-tools
+
+      - name: Set up jemalloc for static arm64 Linux
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        # Page size: jemalloc fixes the largest one it supports when it is
+        # built, and takes the build machine's, 4 KB, unless told otherwise.
+        # It stops at startup on a kernel with larger pages.
+        #
+        # Atomics: GCC calls helpers that need a function musl's shared
+        # library does not export, so jemalloc's configure script fails to
+        # link its test and concludes there are none. The flag writes the
+        # operations inline.
+        run: |
+          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
+          echo "CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics" >> "$GITHUB_ENV"
 
       - name: Build release binary
         run: cargo build -p acton-ai --release --target ${{ matrix.target }}
+
+      - name: Check that the static binary runs on any distribution
+        if: endsWith(matrix.target, '-musl')
+        run: scripts/check-portable-binary.sh "target/${{ matrix.target }}/release/acton-ai"
 
       - name: Determine version from tag
         id: version

@@ -162,6 +162,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActonAIErrorKind::ToolRoundsExceeded`, with
   `ActonAIError::tool_rounds_exceeded` and `is_tool_rounds_exceeded`, for a
   turn that used all its tool rounds.
+- Releases include static Linux binaries for x86-64 and arm64, in the archives
+  named `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`. They run
+  on any distribution, Alpine and empty container images included. The
+  `-gnu` binaries are still built, and need glibc 2.39 or newer. The Harbor
+  adapter installs the static ones.
 
 ### Fixed
 
@@ -183,6 +188,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
+- Closing a session, checkpoint, memory or accounting database closed the same
+  SQLite connection twice, the second time on memory already freed. The bug
+  was in libsql 0.9 and is fixed in 0.10.0, which acton-ai now uses.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a
@@ -234,6 +242,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** The functions in `memory` that take a `libsql::Connection` or
+  `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
+  dependency to 0.10 with this release.
 - **Breaking:** The CLI confines its file and shell tools to the workspace,
   which is the current directory unless `--workspace` names another. They
   could previously also reach the system temp directory.
