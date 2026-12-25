@@ -136,6 +136,54 @@ pub const COMPACTION_PROMPT: &str =
      and any open questions or next steps. Do not comment on this task or on the \
      transcript's format; reply with the briefing alone.";
 
+/// Added to [`COMPACTION_PROMPT`] when the conversation was compacted before
+/// and the earlier briefing stays as it is.
+///
+/// A model asked to summarize a transcript that opens with a summary tends
+/// to write about what is new and let the old summary go. Asking it nicely
+/// to carry everything over works on a large model and not on a small one,
+/// so it is not asked to: the earlier briefing is kept word for word by the
+/// code, and the model writes only what the transcript adds.
+pub const COMPACTION_CONTINUES_PROMPT: &str =
+    "This conversation was compacted before. The earlier briefing is given first,      between the lines that mark it. It stays in the conversation exactly as it is,      and your briefing will be placed after it. So write a briefing of the transcript      alone: what it adds to the earlier briefing, and what it changes. Do not repeat      the earlier briefing.";
+
+/// Added to [`COMPACTION_PROMPT`] when the earlier briefing has outgrown its
+/// share of the window and one briefing has to take its place.
+///
+/// The answer is checked, since this is an instruction a small model drops:
+/// see [`CompactionPlan::earlier_briefing_after`].
+pub const COMPACTION_REPLACES_PROMPT: &str =
+    "This conversation was compacted before. The earlier briefing is given first,      between the lines that mark it. It has grown too long to keep, so your briefing      replaces both it and the transcript, and the earlier briefing will be deleted.      Carry over every name, number, path, list entry and result it holds, unless the      transcript shows that one is out of date. Then add what the transcript adds.";
+
+/// Stands between two briefings inside one summary message: the one a later
+/// pass wrote follows the one an earlier pass wrote.
+pub const BRIEFING_CONTINUES: &str =
+    "[later in the conversation] What follows was summarized after the part above.      Where the two differ, this is right.";
+
+/// Opens the earlier briefing in a summarization request.
+const EARLIER_BRIEFING_OPENS: &str = "===== earlier briefing =====";
+
+/// Closes the earlier briefing in a summarization request.
+const EARLIER_BRIEFING_CLOSES: &str = "===== end of earlier briefing =====";
+
+/// Opens the transcript in a summarization request that also carries an
+/// earlier briefing.
+const TRANSCRIPT_OPENS: &str = "===== transcript since the earlier briefing =====";
+
+/// The briefings of earlier passes may take one part in this many of the
+/// budget before a pass is asked to replace them with one.
+const BRIEFING_SHARE: usize = 3;
+
+/// Past one part in this many of the budget, the briefings of earlier passes
+/// give way to the one asked to replace them, whatever it holds. Without an
+/// end to it, a model that never carries anything over would fill the window
+/// with briefings and be paid for one more every round.
+const BRIEFING_LIMIT_SHARE: usize = 2;
+
+/// A briefing that replaces an earlier one has to hold at least one part in
+/// this many of the earlier one's names and figures. See [`carries`].
+const CARRIED_SHARE: usize = 2;
+
 /// Default fraction of the available budget at which compaction triggers.
 const DEFAULT_THRESHOLD: f64 = 0.8;
 
@@ -417,9 +465,62 @@ pub struct CompactionPlan {
     system: Option<Message>,
     elided: Vec<Message>,
     kept_requests: Vec<String>,
+    earlier: Option<EarlierBriefing>,
     preserved: Vec<Message>,
     messages_before: usize,
     tokens_before: usize,
+}
+
+/// The briefing earlier passes left in the span a plan elides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EarlierBriefing {
+    /// Every earlier briefing, oldest first, as the summary message held
+    /// them.
+    text: String,
+    /// How much of the window it takes.
+    size: BriefingSize,
+}
+
+/// How much of the window the earlier briefing takes, which decides what a
+/// pass does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BriefingSize {
+    /// Within [`BRIEFING_SHARE`]: it stays, and the new briefing follows it.
+    Within,
+    /// Past its share: the new briefing is asked to take its place, and does
+    /// when it [`carries`] it.
+    Outgrown,
+    /// Past [`BRIEFING_LIMIT_SHARE`]: the new briefing takes its place.
+    PastKeeping,
+}
+
+/// What a compaction pass did with the briefing of the passes before it.
+///
+/// See [`CompactionPlan::earlier_briefing_after`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierBriefingFate {
+    /// The conversation had not been compacted before.
+    None,
+    /// It stays word for word, and the new briefing follows it.
+    Kept,
+    /// The new briefing was asked to take its place, and holds its names and
+    /// figures.
+    Rewritten,
+    /// The new briefing was asked to take its place and left too much of it
+    /// out, so it stays word for word and the new one follows it.
+    KeptBesideALossyRewrite,
+    /// It had grown too large to keep, and the new briefing took its place
+    /// without holding its names and figures. Some of what it held is gone.
+    LostToALossyRewrite,
+}
+
+impl EarlierBriefingFate {
+    /// Whether the earlier briefing is still in the conversation word for
+    /// word.
+    #[must_use]
+    pub fn is_kept(self) -> bool {
+        matches!(self, Self::Kept | Self::KeptBesideALossyRewrite)
+    }
 }
 
 impl CompactionPlan {
@@ -461,15 +562,58 @@ impl CompactionPlan {
         &self.kept_requests
     }
 
-    /// The text that takes the elided span's place: the provider's `summary`,
-    /// then [`kept_requests`](Self::kept_requests) under
-    /// [`KEPT_REQUESTS_NOTICE`].
+    /// The briefing that earlier passes wrote and this plan's span holds,
+    /// word for word, or `None` on a conversation's first pass.
+    #[must_use]
+    pub fn earlier_briefing(&self) -> Option<&str> {
+        self.earlier.as_ref().map(|earlier| earlier.text.as_str())
+    }
+
+    /// What becomes of the earlier briefing when `summary` is the provider's
+    /// answer to this plan.
+    ///
+    /// While the earlier briefing takes no more than a third of the budget
+    /// it stays word for word and `summary` is added after it: nothing an
+    /// earlier pass wrote down can be lost to a later one, whatever the
+    /// model does. Past a third the model is asked for one briefing in place
+    /// of both, and that one is taken only when it [`carries`] the earlier
+    /// one's names and figures. One that does not is added after the earlier
+    /// briefing all the same, until the earlier briefing takes half the
+    /// budget. From there the new briefing takes its place.
+    #[must_use]
+    pub fn earlier_briefing_after(&self, summary: &str) -> EarlierBriefingFate {
+        let Some(earlier) = &self.earlier else {
+            return EarlierBriefingFate::None;
+        };
+        match earlier.size {
+            BriefingSize::Within => EarlierBriefingFate::Kept,
+            _ if carries(&earlier.text, summary) => EarlierBriefingFate::Rewritten,
+            BriefingSize::Outgrown => EarlierBriefingFate::KeptBesideALossyRewrite,
+            BriefingSize::PastKeeping => EarlierBriefingFate::LostToALossyRewrite,
+        }
+    }
+
+    /// The text that takes the elided span's place: the earlier briefing
+    /// where [`earlier_briefing_after`](Self::earlier_briefing_after) keeps
+    /// it, the provider's `summary`, then
+    /// [`kept_requests`](Self::kept_requests) under [`KEPT_REQUESTS_NOTICE`].
     ///
     /// This is what a [`CompactionRecord`] carries as its summary, so a stored
     /// session and the wire hold the same words.
     #[must_use]
     pub fn briefing(&self, summary: &str) -> String {
         let summary = summary.trim();
+        let continued;
+        let summary = match self.earlier_briefing() {
+            Some(earlier)
+                if self.earlier_briefing_after(summary).is_kept() && !summary.is_empty() =>
+            {
+                continued = format!("{earlier}\n\n{BRIEFING_CONTINUES}\n\n{summary}");
+                continued.as_str()
+            }
+            Some(earlier) if summary.is_empty() => earlier,
+            _ => summary,
+        };
         if self.kept_requests.is_empty() {
             return summary.to_string();
         }
@@ -667,8 +811,27 @@ pub(crate) fn plan_turn_compaction(
     }
 
     let kept_requests = kept_requests(window, &runs, split_at, request);
+    let earlier = earlier_briefing(&elided).map(|text| {
+        let tokens = window.estimate_string_tokens(&text);
+        let size = if tokens > available / BRIEFING_LIMIT_SHARE {
+            BriefingSize::PastKeeping
+        } else if tokens > available / BRIEFING_SHARE {
+            BriefingSize::Outgrown
+        } else {
+            BriefingSize::Within
+        };
+        EarlierBriefing { text, size }
+    });
+    // An earlier briefing that stays is not folded either.
     let kept_tokens: usize = kept_requests
         .iter()
+        .map(String::as_str)
+        .chain(
+            earlier
+                .as_ref()
+                .filter(|earlier| earlier.size == BriefingSize::Within)
+                .map(|earlier| earlier.text.as_str()),
+        )
         .map(|text| window.estimate_string_tokens(text))
         .sum();
     let foldable = window
@@ -682,6 +845,7 @@ pub(crate) fn plan_turn_compaction(
         system,
         elided,
         kept_requests,
+        earlier,
         preserved: flatten(&runs[split_at..]),
         messages_before: messages.len(),
         tokens_before,
@@ -783,6 +947,72 @@ fn own_words(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The briefings that earlier passes left in `elided`, oldest first, joined
+/// as one summary message holds them. `None` when there is none.
+///
+/// A briefing is what a summary message holds between [`COMPACTION_NOTICE`]
+/// and [`KEPT_REQUESTS_NOTICE`]. The user's words around it are carried on
+/// by [`kept_requests`].
+fn earlier_briefing(elided: &[Message]) -> Option<String> {
+    let briefings: Vec<String> = elided
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .flat_map(|message| briefings_in(&message.content.to_transcript()))
+        .collect();
+    (!briefings.is_empty()).then(|| briefings.join(&format!("\n\n{BRIEFING_CONTINUES}\n\n")))
+}
+
+/// The briefings inside one message's text, in order.
+fn briefings_in(text: &str) -> Vec<String> {
+    text.split(COMPACTION_NOTICE)
+        .skip(1)
+        .map(|summarized| {
+            summarized
+                .split_once(KEPT_REQUESTS_NOTICE)
+                .map_or(summarized, |(briefing, _)| briefing)
+                .trim()
+        })
+        .filter(|briefing| !briefing.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `replacement` still holds the names and figures of `earlier`.
+///
+/// A check in code on a briefing that is about to take another's place,
+/// because the instruction to carry everything over is one a small model
+/// drops: it writes up what is new and the earlier findings are gone. What
+/// is checked is what a paraphrase cannot change and a careless rewrite
+/// leaves out: the words of `earlier` that hold a digit, a capital letter,
+/// or a `_`, `/` or `.` inside them, such as a file, an identifier, a
+/// station or a measurement. At least one part in [`CARRIED_SHARE`] of them
+/// must be in `replacement`, whatever its case. A briefing with fewer than
+/// eight such words has too few to judge by, and passes.
+#[must_use]
+pub fn carries(earlier: &str, replacement: &str) -> bool {
+    let replacement = replacement.to_lowercase();
+    let mut marks: Vec<String> = earlier
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | '-')))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| word.chars().count() >= 2)
+        .filter(|word| {
+            word.chars()
+                .any(|c| c.is_ascii_digit() || c.is_uppercase() || matches!(c, '_' | '/' | '.'))
+        })
+        .map(str::to_lowercase)
+        .collect();
+    marks.sort_unstable();
+    marks.dedup();
+    if marks.len() < 8 {
+        return true;
+    }
+    let carried = marks
+        .iter()
+        .filter(|mark| replacement.contains(mark.as_str()))
+        .count();
+    carried * CARRIED_SHARE >= marks.len()
+}
+
 /// Drops a candidate that another one already holds as whole paragraphs.
 ///
 /// A stored session keeps each user message and, beside it, every summary
@@ -856,11 +1086,30 @@ fn flatten(runs: &[&[Message]]) -> Vec<Message> {
 /// transcript as the user turn — which is the minimal shape that satisfies
 /// every wire invariant: it opens on a user turn, alternates trivially, and
 /// carries no tool traffic.
+///
+/// When the span holds a briefing from an earlier pass, that briefing is
+/// handed over in a marked part of its own, whole, ahead of the transcript
+/// of what happened since, and the instruction says what becomes of it: see
+/// [`COMPACTION_CONTINUES_PROMPT`] and [`COMPACTION_REPLACES_PROMPT`].
 #[must_use]
 pub fn summarization_messages(plan: &CompactionPlan) -> Vec<Message> {
+    let Some(earlier) = &plan.earlier else {
+        return vec![
+            Message::system(COMPACTION_PROMPT),
+            Message::user(transcript(plan.elided())),
+        ];
+    };
+    let what_becomes_of_it = match earlier.size {
+        BriefingSize::Within => COMPACTION_CONTINUES_PROMPT,
+        BriefingSize::Outgrown | BriefingSize::PastKeeping => COMPACTION_REPLACES_PROMPT,
+    };
     vec![
-        Message::system(COMPACTION_PROMPT),
-        Message::user(transcript(plan.elided())),
+        Message::system(format!("{COMPACTION_PROMPT}\n\n{what_becomes_of_it}")),
+        Message::user(format!(
+            "{EARLIER_BRIEFING_OPENS}\n{}\n{EARLIER_BRIEFING_CLOSES}\n\n{TRANSCRIPT_OPENS}\n{}",
+            earlier.text,
+            transcript(plan.elided()),
+        )),
     ]
 }
 
@@ -874,16 +1123,32 @@ pub fn summarization_messages(plan: &CompactionPlan) -> Vec<Message> {
 pub fn transcript(messages: &[Message]) -> String {
     messages
         .iter()
-        .map(transcript_entry)
+        .filter_map(transcript_entry)
         .collect::<Vec<_>>()
         .join("\n\n")
 }
 
 /// Renders one message as a transcript entry.
-fn transcript_entry(message: &Message) -> String {
+///
+/// A summary message from an earlier pass gives only the user's words it
+/// carries, and nothing when it carries none. Its briefing is handed to the
+/// provider whole, apart from the transcript, where the cap on an entry
+/// cannot cut it.
+fn transcript_entry(message: &Message) -> Option<String> {
     // An image is named, not sent: the summary is of what was said.
-    let content = capped(&message.content.to_transcript(), TRANSCRIPT_MESSAGE_CAP);
-    match message.role {
+    let text = message.content.to_transcript();
+    let own;
+    let text = if message.role == MessageRole::User && text.contains(COMPACTION_NOTICE) {
+        own = own_words(&text).join("\n\n");
+        if own.is_empty() {
+            return None;
+        }
+        own.as_str()
+    } else {
+        text.as_ref()
+    };
+    let content = capped(text, TRANSCRIPT_MESSAGE_CAP);
+    Some(match message.role {
         MessageRole::System => format!("system: {content}"),
         MessageRole::User => format!("user: {content}"),
         MessageRole::Assistant => match message.tool_calls.as_deref() {
@@ -905,7 +1170,7 @@ fn transcript_entry(message: &Message) -> String {
                 .map(|id| format!(" [{id}]"))
                 .unwrap_or_default(),
         ),
-    }
+    })
 }
 
 /// Truncates text to `max` characters, marking the cut with an ellipsis.
@@ -1837,6 +2102,269 @@ mod tests {
             Some(&request)
         )
         .is_none());
+    }
+
+    // -- a summary after a summary -----------------------------------------
+
+    /// What the first pass of a job found: ten stations with a reading each,
+    /// in a briefing longer than a transcript entry may be.
+    fn first_findings() -> String {
+        let stations: Vec<String> = (0..10)
+            .map(|n| {
+                format!(
+                    "Station ST-{n:02} at /logs/st{n:02}.log peaked at {}.{n}5 on day {}. {}",
+                    40 + n,
+                    100 + n,
+                    "It ran without a gap all month. ".repeat(20).trim_end(),
+                )
+            })
+            .collect();
+        stations.join("\n")
+    }
+
+    /// A history a first pass left: the system turn, its summary with the
+    /// request under it, and `rounds` tool rounds since.
+    fn after_a_summary(briefing: &str, rounds: usize, chars: usize) -> Vec<Message> {
+        let mut history = vec![
+            Message::system("You are helpful."),
+            summary_message(&format!(
+                "{briefing}\n\n{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}"
+            )),
+        ];
+        history.extend((0..rounds).flat_map(|index| tool_round(index, chars)));
+        history
+    }
+
+    fn second_pass(window: &ContextWindow, history: &[Message]) -> CompactionPlan {
+        plan_turn_compaction(
+            window,
+            &CompactionConfig::default(),
+            history,
+            Some(&Message::user(REQUEST)),
+        )
+        .expect("over threshold")
+    }
+
+    #[test]
+    fn a_later_summary_is_added_after_the_earlier_one_which_stays_word_for_word() {
+        let window = window(8_000);
+        let first = first_findings();
+        assert!(first.chars().count() > TRANSCRIPT_MESSAGE_CAP);
+        let mut history = after_a_summary(&first, 11, 2_000);
+        let mut held = first.clone();
+
+        // A model that writes up only what is new, three times over.
+        for pass in 2..5 {
+            let plan = second_pass(&window, &history);
+            assert_eq!(plan.earlier_briefing(), Some(held.as_str()), "pass {pass}");
+
+            let only_the_new = format!("Pass {pass} read nine more logs, ST-{pass}0 onwards.");
+            assert_eq!(
+                plan.earlier_briefing_after(&only_the_new),
+                EarlierBriefingFate::Kept
+            );
+            held = format!("{held}\n\n{BRIEFING_CONTINUES}\n\n{only_the_new}");
+            assert_eq!(
+                plan.briefing(&only_the_new),
+                format!("{held}\n\n{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}"),
+                "pass {pass}"
+            );
+
+            let (compacted, _) = finish_compaction(&window, &plan, &only_the_new).expect("smaller");
+            let turns = user_turns(&compacted);
+            assert_eq!(turns.len(), 1, "pass {pass}");
+            assert_eq!(turns[0].matches(COMPACTION_NOTICE).count(), 1);
+            assert_eq!(turns[0].matches(&first).count(), 1, "pass {pass}");
+            assert_eq!(turns[0].matches(REQUEST).count(), 1, "pass {pass}");
+
+            history = compacted;
+            history.extend((0..9).flat_map(|index| tool_round(100 * pass + index, 2_000)));
+        }
+    }
+
+    #[test]
+    fn the_earlier_briefing_is_handed_over_whole_and_apart_from_the_transcript() {
+        let first = first_findings();
+        let history = after_a_summary(&first, 11, 2_000);
+        let plan = second_pass(&window(8_000), &history);
+        let request = summarization_messages(&plan);
+
+        assert_eq!(request.len(), 2);
+        assert_eq!(request[0].role, MessageRole::System);
+        assert_eq!(
+            request[0].text(),
+            format!("{COMPACTION_PROMPT}\n\n{COMPACTION_CONTINUES_PROMPT}")
+        );
+
+        // Whole, though it is longer than a transcript entry may be, and
+        // once: its message's entry in the transcript holds only what the
+        // user said.
+        let asked = request[1].text().into_owned();
+        let (briefing, transcript) = asked
+            .split_once(TRANSCRIPT_OPENS)
+            .expect("the transcript is marked");
+        assert_eq!(
+            briefing.trim(),
+            format!("{EARLIER_BRIEFING_OPENS}\n{first}\n{EARLIER_BRIEFING_CLOSES}")
+        );
+        assert!(!transcript.contains("Station ST-"));
+        assert!(!transcript.contains(COMPACTION_NOTICE));
+        assert!(!transcript.contains(KEPT_REQUESTS_NOTICE));
+        assert!(transcript
+            .trim_start()
+            .starts_with(&format!("user: {REQUEST}")));
+        assert!(transcript.contains("tool result [call_0]: round 0"));
+    }
+
+    #[test]
+    fn a_summary_message_with_nothing_of_the_users_has_no_transcript_entry() {
+        let messages = [
+            summary_message("Ten stations were read."),
+            Message::assistant("On it."),
+        ];
+        assert_eq!(transcript(&messages), "assistant: On it.");
+    }
+
+    #[test]
+    fn a_first_pass_is_asked_as_it_always_was() {
+        let plan = second_pass(&window(1_500), &tool_loop(12, 400));
+        assert_eq!(plan.earlier_briefing(), None);
+        assert_eq!(
+            plan.earlier_briefing_after("anything"),
+            EarlierBriefingFate::None
+        );
+        let request = summarization_messages(&plan);
+        assert_eq!(request[0].text(), COMPACTION_PROMPT);
+        assert!(!request[1].text().contains(EARLIER_BRIEFING_OPENS));
+    }
+
+    /// The first 4,800 characters of the findings: past a third of a
+    /// 3,000-token window, and short of half of it.
+    fn outgrown_findings() -> String {
+        first_findings().chars().take(4_800).collect()
+    }
+
+    #[test]
+    fn a_briefing_past_its_share_is_replaced_only_by_one_that_carries_it() {
+        let window = window(3_000);
+        let earlier = outgrown_findings();
+        let history = after_a_summary(&earlier, 8, 1_000);
+        let plan = second_pass(&window, &history);
+
+        // The model is told that its answer replaces the earlier briefing.
+        assert_eq!(
+            summarization_messages(&plan)[0].text(),
+            format!("{COMPACTION_PROMPT}\n\n{COMPACTION_REPLACES_PROMPT}")
+        );
+        assert!(summarization_messages(&plan)[1].text().contains(&earlier));
+
+        // One that did carry it over takes its place.
+        let faithful = "Peaks so far: ST-00 40.05 (day 100), ST-01 41.15 (day 101), ST-02 \
+                        42.25 (day 102), ST-03 43.35 (day 103), ST-04 44.45 (day 104), ST-05 \
+                        45.55 (day 105), ST-06 46.65 (day 106), from /logs/st00.log to \
+                        /logs/st06.log. Five more logs were read since: ST-20 to ST-24.";
+        assert_eq!(
+            plan.earlier_briefing_after(faithful),
+            EarlierBriefingFate::Rewritten
+        );
+        assert_eq!(
+            plan.briefing(faithful),
+            format!("{faithful}\n\n{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}")
+        );
+
+        // One that wrote up only what is new does not, and nothing is lost.
+        let lossy = "Five more logs were read: ST-20 to ST-24, each under 30.";
+        assert_eq!(
+            plan.earlier_briefing_after(lossy),
+            EarlierBriefingFate::KeptBesideALossyRewrite
+        );
+        assert_eq!(
+            plan.briefing(lossy),
+            format!(
+                "{earlier}\n\n{BRIEFING_CONTINUES}\n\n{lossy}\n\n{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_briefing_past_half_the_window_gives_way_to_its_replacement() {
+        // Without an end to it a model that never carries anything over
+        // would fill the window with briefings.
+        let window = window(3_000);
+        let earlier: String = first_findings().chars().take(6_800).collect();
+        let history = after_a_summary(&earlier, 8, 1_000);
+        let plan = second_pass(&window, &history);
+
+        let lossy = "Five more logs were read: ST-20 to ST-24, each under 30.";
+        assert_eq!(
+            plan.earlier_briefing_after(lossy),
+            EarlierBriefingFate::LostToALossyRewrite
+        );
+        assert_eq!(
+            plan.briefing(lossy),
+            format!("{lossy}\n\n{KEPT_REQUESTS_NOTICE}\n\n{REQUEST}")
+        );
+        assert!(finish_compaction(&window, &plan, lossy).is_some());
+    }
+
+    #[test]
+    fn briefings_kept_side_by_side_stop_growing_at_half_the_window() {
+        // The worst model for this: it is asked for one briefing in place of
+        // the earlier ones every time, and never carries them over.
+        let window = window(3_000);
+        let mut history = after_a_summary(&outgrown_findings(), 8, 1_000);
+        let mut fates = Vec::new();
+        for pass in 0..8 {
+            let plan = second_pass(&window, &history);
+            let lossy = format!("Pass {pass}: {}", "more logs were read. ".repeat(40));
+            fates.push(plan.earlier_briefing_after(&lossy));
+
+            let (compacted, _) = finish_compaction(&window, &plan, &lossy).expect("smaller");
+            // Half the window, one more briefing, and the notices and the
+            // request around them.
+            let briefings = window.estimate_string_tokens(&user_turns(&compacted)[0]);
+            assert!(
+                briefings <= 1_500 + window.estimate_string_tokens(&lossy) + 250,
+                "pass {pass} left {briefings} tokens of briefings"
+            );
+            history = compacted;
+            history.extend((0..8).flat_map(|index| tool_round(100 * pass + index, 1_000)));
+        }
+        assert!(fates.contains(&EarlierBriefingFate::KeptBesideALossyRewrite));
+        assert!(fates.contains(&EarlierBriefingFate::LostToALossyRewrite));
+    }
+
+    #[test]
+    fn a_replacement_is_judged_by_the_names_and_figures_it_holds() {
+        let earlier = "Read KSEA.log, KPDX.log and KBOI.log. KSEA peaked at 41.5 on day 112, \
+                       KPDX at 39.25 on day 97, KBOI at 44.0 on day 130. Output goes to \
+                       /tmp/out/peaks.csv as station,peak,day.";
+
+        // Reworded and reordered, with every particular still there.
+        assert!(carries(
+            earlier,
+            "three logs read so far (ksea.log, kpdx.log, kboi.log); peaks: kboi 44.0 on day \
+             130, ksea 41.5 on day 112, kpdx 39.25 on day 97; the csv at /tmp/out/peaks.csv \
+             has the columns station, peak and day"
+        ));
+        // One of them dropped as out of date is still most of them.
+        assert!(carries(
+            earlier,
+            "KSEA.log and KPDX.log were read: KSEA 41.5 on day 112, KPDX 39.25 on day 97. \
+             Output: /tmp/out/peaks.csv. KBOI.log was the wrong file."
+        ));
+        // What a model writes when it sums up only what it just saw.
+        assert!(!carries(
+            earlier,
+            "Three more logs were read: KGEG, KYKM and KALW. All peaks were written to the \
+             output file."
+        ));
+        assert!(!carries(earlier, ""));
+        // Too few particulars to judge by.
+        assert!(carries(
+            "The user said hello and asked for Rust tips.",
+            "They talked."
+        ));
     }
 
     #[test]

@@ -279,6 +279,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by a line of `---`, so the next summary can keep the first and drop the
   oldest of the rest. They read back as one message before, and were dropped
   together once they outgrew their share.
+- A later summary no longer loses what an earlier one held. In a trial with
+  a small local model, a job that read 45 logs through four summaries wrote
+  5 rows: each summary took the place of the one before it, and the model
+  wrote up only what was new. An earlier summary now stays in the
+  conversation word for word, and the new one is added after it under
+  `memory::BRIEFING_CONTINUES`. The model is shown the earlier summary whole,
+  in a part of its own, where the 6,000-character limit on a transcript
+  entry no longer cuts it. Once the summaries take more than a third of the
+  budget the model is asked for one in their place, and the answer is taken
+  only when it holds at least half of their names and figures
+  (`memory::carries`). One that does not is added after them instead, until
+  they reach half the budget. `CompactionPlan::earlier_briefing_after` says
+  which of these a pass did.
 - A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
   401 and an error whose type is `invalid_request_error`, so it was logged
   as "invalid request ... check request parameters", and the run failed with
