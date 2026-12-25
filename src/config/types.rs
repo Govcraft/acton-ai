@@ -1891,6 +1891,15 @@ pub struct CliFileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<PathBuf>,
 
+    /// Whether an interactive `chat` keeps a record of each turn, as
+    /// `run-job --record` does of a run: one file per turn, in a directory
+    /// per conversation beside the session database. The line under a turn
+    /// names its record, and `/receipt` says where it is.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_chat: Option<bool>,
+
     /// Whether `chat` keeps facts about a project from one chat to the
     /// next: tells the model the facts saved for the project it is started
     /// in, and gives it the tools to save, correct and forget them.
