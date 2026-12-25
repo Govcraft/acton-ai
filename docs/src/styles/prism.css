@@ -27,7 +27,7 @@ pre[class*='language-'] {
 .token.class,
 .token.string,
 .token.property {
-  color: var(--color-purple-300);
+  color: var(--color-brand-300);
 }
 
 .token.punctuation,

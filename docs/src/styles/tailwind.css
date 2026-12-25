@@ -34,11 +34,42 @@
   --text-9xl: 8rem;
   --text-9xl--line-height: 1;
 
-  --font-sans: var(--font-inter);
-  --font-display: var(--font-lexend);
-  --font-display--font-feature-settings: 'ss01';
+  --font-sans: var(--font-plex-sans);
+  --font-display: var(--font-plex-sans);
+  --font-mono: var(--font-plex-mono);
 
   --container-8xl: 88rem;
+
+  /*
+   * The Acton AI brand (brand/tokens.json at the repository root).
+   * brand-400 is the brand violet, for shapes. White text sits on brand-500
+   * or deeper. Violet text is brand-500 or brand-600 on a light ground and
+   * brand-300 on a dark one.
+   */
+  --color-brand-50: #f0ecff;
+  --color-brand-100: #e4dcff;
+  --color-brand-200: #cfc2ff;
+  --color-brand-300: #b3a0ff;
+  --color-brand-400: #875fff;
+  --color-brand-500: #6d45e8;
+  --color-brand-600: #5b34d6;
+  --color-brand-700: #4a28b5;
+  --color-brand-800: #3a2090;
+  --color-brand-900: #2e2559;
+  --color-brand-950: #1d1738;
+
+  /* The brand's neutral grounds, lines and text, in place of blue slate. */
+  --color-slate-50: #fafafb;
+  --color-slate-100: #f1f1f4;
+  --color-slate-200: #e4e4ea;
+  --color-slate-300: #d2d2dc;
+  --color-slate-400: #a3a0b2;
+  --color-slate-500: #6c6a7b;
+  --color-slate-600: #5d5b6b;
+  --color-slate-700: #3a3846;
+  --color-slate-800: #24222c;
+  --color-slate-900: #141318;
+  --color-slate-950: #0f0e13;
 }
 
 @layer base {
