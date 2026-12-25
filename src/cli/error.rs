@@ -118,6 +118,15 @@ pub struct CliError {
 pub enum CliErrorKind {
     /// Configuration error (bad config file, missing provider, etc.).
     Configuration(String),
+    /// What was asked for cannot be done as asked, and no config file has
+    /// a say in it: a flag that is missing or wrong, a file named on the
+    /// command line that cannot be used.
+    ///
+    /// Fails like [`Configuration`](Self::Configuration), since running it
+    /// again unchanged ends the same way, but is reported in its own words
+    /// alone: pointing at `acton-ai.toml` would send the reader to a file
+    /// that has nothing to do with it.
+    Request(String),
     /// Session not found by name.
     SessionNotFound {
         name: String,
@@ -208,6 +217,7 @@ impl CliError {
             CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
             CliErrorKind::EvalFailed { .. } => FailureClass::EvalFailed,
             CliErrorKind::Configuration(_)
+            | CliErrorKind::Request(_)
             | CliErrorKind::SessionNotFound { .. }
             | CliErrorKind::SessionAlreadyExists { .. }
             | CliErrorKind::JobNotFound { .. }
@@ -255,6 +265,19 @@ impl CliError {
     pub fn configuration(msg: impl Into<String>) -> Self {
         Self {
             kind: CliErrorKind::Configuration(msg.into()),
+        }
+    }
+
+    /// Creates the error for a request that cannot be done as asked, for a
+    /// reason no config file changes.
+    ///
+    /// The message is printed as it is, with no hint about config files.
+    /// Use [`configuration`](Self::configuration) when the config file is
+    /// where the fix goes.
+    #[must_use]
+    pub fn request(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::Request(msg.into()),
         }
     }
 
@@ -343,8 +366,15 @@ impl CliError {
     /// the user everything useful.
     #[must_use]
     pub fn hint(&self) -> Option<String> {
+        self.hint_for(&crate::cli::program_name())
+    }
+
+    /// [`hint`](Self::hint) with the name to give the program in a command
+    /// the reader is told to run.
+    #[must_use]
+    pub(crate) fn hint_for(&self, program: &str) -> Option<String> {
         match &self.kind {
-            CliErrorKind::AfterAnswer(failure) => failure.hint(),
+            CliErrorKind::AfterAnswer(failure) => failure.hint_for(program),
             CliErrorKind::SessionNotFound {
                 available,
                 suggestion,
@@ -362,29 +392,27 @@ impl CliError {
                 } else {
                     parts.push("pass --create to create a new session".to_string());
                 }
-                parts.push("run `acton-ai session list` for details".to_string());
+                parts.push(format!("run `{program} session list` for details"));
                 Some(parts.join("  "))
             }
             CliErrorKind::SessionAlreadyExists { .. } => Some(
                 "pass a different --session name or drop --create to resume".to_string(),
             ),
-            CliErrorKind::NoInput => Some(
-                "pipe input (`echo hi | acton-ai chat`) or pass `-m \"...\"`".to_string(),
-            ),
+            CliErrorKind::NoInput => Some(format!(
+                "pipe input (`echo hi | {program} chat`) or pass `-m \"...\"`"
+            )),
             CliErrorKind::ProviderUnavailable { .. } => Some(
                 "check the provider config in acton-ai.toml; run with `-vv` for details"
                     .to_string(),
             ),
-            CliErrorKind::NoProvider { openai_key: true } => Some(
-                "OPENAI_API_KEY is set: run `acton-ai init --provider openai --model <model-id>` \
+            CliErrorKind::NoProvider { openai_key: true } => Some(format!(
+                "OPENAI_API_KEY is set: run `{program} init --provider openai --model <model-id>` \
                  to write acton-ai.toml"
-                    .to_string(),
-            ),
-            CliErrorKind::NoProvider { openai_key: false } => Some(
-                "set ANTHROPIC_API_KEY and run again, or run `acton-ai init` to write \
+            )),
+            CliErrorKind::NoProvider { openai_key: false } => Some(format!(
+                "set ANTHROPIC_API_KEY and run again, or run `{program} init` to write \
                  acton-ai.toml for another provider"
-                    .to_string(),
-            ),
+            )),
             CliErrorKind::Configuration(_) => {
                 Some("see acton-ai.toml search paths: ./acton-ai.toml then ~/.config/acton-ai/config.toml".to_string())
             }
@@ -417,6 +445,7 @@ impl fmt::Display for CliError {
         match &self.kind {
             CliErrorKind::AfterAnswer(failure) => write!(f, "{failure}"),
             CliErrorKind::Configuration(msg) => write!(f, "configuration error: {msg}"),
+            CliErrorKind::Request(msg) => write!(f, "{msg}"),
             CliErrorKind::SessionNotFound { name, .. } => {
                 write!(f, "session '{name}' not found")
             }
@@ -566,6 +595,46 @@ mod tests {
         assert_eq!(json["error"]["exit_code"], 4);
         assert_eq!(json["error"]["message"], error.to_string());
         assert!(json["error"]["hint"].is_string());
+    }
+
+    #[test]
+    fn a_wrong_request_fails_like_a_wrong_config_without_pointing_at_the_config_file() {
+        let request = CliError::request("refusing to delete session 'work' without --force");
+        let config = CliError::configuration("unknown job tool 'nope'");
+
+        assert_eq!(request.class(), FailureClass::Configuration);
+        assert_eq!(request.exit_code(), config.exit_code());
+        assert_eq!(
+            request.to_string(),
+            "refusing to delete session 'work' without --force"
+        );
+        assert_eq!(request.hint(), None);
+        assert_eq!(request.to_json()["error"].get("hint"), None);
+        assert!(config
+            .hint()
+            .is_some_and(|hint| hint.contains("acton-ai.toml")));
+    }
+
+    #[test]
+    fn a_command_to_run_next_names_the_program_as_it_was_started() {
+        let cases = [
+            (CliError::no_input(), "acton-ai-dev chat"),
+            (CliError::no_provider(true), "`acton-ai-dev init --provider"),
+            (CliError::no_provider(false), "`acton-ai-dev init`"),
+            (
+                CliError::session_not_found("work", Vec::new()),
+                "`acton-ai-dev session list`",
+            ),
+            (
+                CliError::after_answer(CliError::no_input()),
+                "acton-ai-dev chat",
+            ),
+        ];
+
+        for (error, command) in cases {
+            let hint = error.hint_for("acton-ai-dev").expect("a next step");
+            assert!(hint.contains(command), "{hint}");
+        }
     }
 
     #[test]

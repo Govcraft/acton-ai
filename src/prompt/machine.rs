@@ -667,7 +667,7 @@ impl TurnMachine {
         self.usage += result.usage;
 
         if result.stop_reason == StopReason::Error {
-            return self.round_failed(walk, result.transient_error);
+            return self.round_failed(walk, result.transient_error, result.failure_reason);
         }
         if walk.candidate > 0 {
             tracing::info!(
@@ -680,7 +680,12 @@ impl TurnMachine {
     }
 
     /// Retries a failed round when another request could succeed.
-    fn round_failed(&mut self, mut walk: Walk, transient_error: Option<String>) -> Step {
+    fn round_failed(
+        &mut self,
+        mut walk: Walk,
+        transient_error: Option<String>,
+        failure_reason: Option<String>,
+    ) -> Step {
         let provider = self.provider(walk.candidate);
 
         if let Some(reason) = transient_error {
@@ -719,14 +724,22 @@ impl TurnMachine {
             }
         }
 
-        let why = if self.config.providers.len() > 1 {
-            Unserved::Unavailable("the round failed; see provider logs for details".to_string())
-        } else {
+        let why = match (self.config.providers.len() > 1, failure_reason) {
+            // In a chain the reason is listed beside the provider's name.
+            (true, Some(reason)) => Unserved::Unavailable(reason),
+            (true, None) => {
+                Unserved::Unavailable("the round failed; see provider logs for details".to_string())
+            }
             // A provider's failure, named as one: a caller deciding whether
             // to run again has to tell it from a failure of the turn itself.
-            Unserved::Rejected(ActonAIError::provider_error(
+            // Alone, the provider is named with what it reported, since a
+            // key that was refused is fixed in that provider's settings.
+            (false, Some(reason)) => Unserved::Rejected(ActonAIError::provider_error(format!(
+                "provider '{provider}': {reason}"
+            ))),
+            (false, None) => Unserved::Rejected(ActonAIError::provider_error(
                 "the request failed; see provider logs for details",
-            ))
+            )),
         };
         self.unserved(walk, why)
     }
@@ -1140,6 +1153,7 @@ mod tests {
                 tool_calls,
                 model: "model".to_string(),
                 transient_error: None,
+                failure_reason: None,
             },
         }
     }
@@ -1154,6 +1168,46 @@ mod tests {
             result.transient_error = transient_error.map(str::to_string);
         }
         event
+    }
+
+    /// A round the provider failed for a reason it can tell the caller.
+    fn failed_because(reason: &str) -> Event {
+        let mut event = failed(None);
+        if let Event::RoundEnded { result, .. } = &mut event {
+            result.failure_reason = Some(reason.to_string());
+        }
+        event
+    }
+
+    #[test]
+    fn a_failure_the_provider_can_name_reaches_the_caller_with_the_providers_name() {
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        let error = failure(machine.step(failed_because("the API key was refused")));
+
+        assert_eq!(
+            error,
+            format!(
+                "LLM provider error: provider '{}': the API key was refused",
+                machine.provider(0)
+            )
+        );
+        // A refused key is refused again: the request is not sent twice.
+        assert_eq!(machine.dispatches(), 1);
+    }
+
+    #[test]
+    fn a_failure_with_no_reason_still_points_at_the_logs() {
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        let error = failure(machine.step(failed(None)));
+
+        assert_eq!(
+            error,
+            "LLM provider error: the request failed; see provider logs for details"
+        );
     }
 
     /// The call at `position` returned `result`.
@@ -1591,6 +1645,26 @@ mod tests {
 
         let error = failure(machine.step(failed(None)));
         assert!(error.contains("`primary`: circuit open"), "{error}");
+        assert!(error.contains("`backup`: the round failed"), "{error}");
+    }
+
+    #[test]
+    fn a_chain_lists_what_each_provider_reported() {
+        let mut machine = start(TurnConfig {
+            providers: vec!["primary".to_string(), "backup".to_string()],
+            ..config()
+        });
+        admit(&mut machine);
+
+        let step = machine.step(failed_because("the API key was refused"));
+        assert!(matches!(command(step), Command::Admit { candidate: 1 }));
+        admit(&mut machine);
+
+        let error = failure(machine.step(failed(None)));
+        assert!(
+            error.contains("`primary`: the API key was refused"),
+            "{error}"
+        );
         assert!(error.contains("`backup`: the round failed"), "{error}");
     }
 

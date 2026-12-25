@@ -56,4 +56,4 @@ Expect a choice such as `{"name":"drop_passage","arguments":{"passage":3}}`. Bef
 
 Without `--json`, schema and proposal jobs write just the checked JSON value or choice. A recorded job stores that JSON as the assistant message. Text jobs print the answer directly.
 
-Version 2 puts `schemaVersion`, `stop_reason`, `input_tokens`, `output_tokens` and `reasoning_tokens` at the top level. The final model round supplies the stop reason. Counts accumulate across rounds, including repairs. Input excludes cached tokens. Reasoning is already part of output. Zero can mean the provider did not report a count. Never use the stream event count for billing.
+Version 2 puts `schemaVersion`, `stop_reason`, `input_tokens`, `output_tokens` and `reasoning_tokens` at the top level. The final model round supplies the stop reason. Counts accumulate across rounds, including repairs. Input excludes cached tokens, which `cache_read_tokens` and `cache_creation_tokens` count beside it. Reasoning is already part of output. Zero can mean the provider did not report a count. Never use the stream event count for billing.

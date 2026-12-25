@@ -345,7 +345,64 @@ struct OpenAIErrorResponse {
 struct OpenAIErrorDetail {
     #[serde(rename = "type")]
     error_type: Option<String>,
+    /// A narrower name for the failure. OpenAI sends a string such as
+    /// `invalid_api_key`; llama.cpp sends the HTTP status as a number.
+    #[serde(default)]
+    code: Option<serde_json::Value>,
     message: String,
+}
+
+/// An error body with the key that was sent taken out of it.
+///
+/// A server that refuses a key may quote it back, and the error it becomes
+/// is logged and shown. Servers that mask the key themselves are left as
+/// they are: only the key exactly as it was sent is recognised.
+pub(crate) fn without_key<'a>(body: &'a str, key: Option<&str>) -> std::borrow::Cow<'a, str> {
+    match key {
+        Some(key) if !key.is_empty() && body.contains(key) => {
+            std::borrow::Cow::Owned(body.replace(key, "[redacted]"))
+        }
+        _ => std::borrow::Cow::Borrowed(body),
+    }
+}
+
+/// Turns a failed response's status and body into the error to report.
+///
+/// A key the server refuses is reported as a credentials problem whatever
+/// the body calls it: OpenAI answers a wrong key with HTTP 401 and
+/// `"type": "invalid_request_error"`, naming the real cause only in
+/// `"code": "invalid_api_key"`.
+fn classify_error(status: reqwest::StatusCode, body: &str) -> LLMError {
+    let status_code = status.as_u16();
+    let unauthorized = status == reqwest::StatusCode::UNAUTHORIZED;
+
+    let Ok(api_error) = serde_json::from_str::<OpenAIErrorResponse>(body) else {
+        let message = if body.trim().is_empty() {
+            status.canonical_reason().unwrap_or("Unknown error")
+        } else {
+            body
+        };
+        return if unauthorized {
+            LLMError::authentication_failed(message)
+        } else {
+            LLMError::api_error(status_code, message, None)
+        };
+    };
+
+    let detail = api_error.error;
+    let error_type = detail.error_type.as_deref().unwrap_or("unknown");
+    let code = detail.code.as_ref().and_then(serde_json::Value::as_str);
+    let key_refused = unauthorized
+        || matches!(error_type, "authentication_error" | "invalid_api_key")
+        || code == Some("invalid_api_key");
+
+    if key_refused {
+        LLMError::authentication_failed(&detail.message)
+    } else if error_type == "invalid_request_error" {
+        LLMError::invalid_request(&detail.message)
+    } else {
+        LLMError::api_error(status_code, detail.message, detail.error_type)
+    }
 }
 
 /// Sends the images a round's tools returned as one user message.
@@ -804,34 +861,8 @@ impl OpenAIClient {
             return LLMError::rate_limited(Duration::from_secs(retry_after));
         }
 
-        // Try to parse error body
         let error_body = response.text().await.unwrap_or_default();
-
-        if let Ok(api_error) = serde_json::from_str::<OpenAIErrorResponse>(&error_body) {
-            let error_type = api_error.error.error_type.as_deref().unwrap_or("unknown");
-
-            match error_type {
-                "authentication_error" | "invalid_api_key" => {
-                    LLMError::authentication_failed(&api_error.error.message)
-                }
-                "invalid_request_error" => LLMError::invalid_request(&api_error.error.message),
-                _ => LLMError::api_error(
-                    status_code,
-                    api_error.error.message,
-                    api_error.error.error_type,
-                ),
-            }
-        } else {
-            LLMError::api_error(
-                status_code,
-                if error_body.is_empty() {
-                    status.canonical_reason().unwrap_or("Unknown error")
-                } else {
-                    &error_body
-                },
-                None,
-            )
-        }
+        classify_error(status, &without_key(&error_body, self.api_key.as_deref()))
     }
 
     /// Parses SSE events from a text chunk.
@@ -1196,6 +1227,125 @@ impl LLMClient for OpenAIClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::LLMErrorKind;
+
+    #[test]
+    fn a_wrong_openai_key_is_a_credentials_problem_not_an_invalid_request() {
+        // What api.openai.com answers a wrong key with: the type says
+        // "invalid request", and only the status and the code say why.
+        let body = r#"{"error":{"message":"Incorrect API key provided: sk-wrong. You can find your API key at https://platform.openai.com/account/api-keys.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#;
+
+        let error = classify_error(reqwest::StatusCode::UNAUTHORIZED, body);
+
+        assert!(
+            matches!(error.kind, LLMErrorKind::AuthenticationFailed { ref reason } if reason.starts_with("Incorrect API key")),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("invalid request"), "{error}");
+    }
+
+    #[test]
+    fn a_key_the_server_quotes_back_is_not_repeated() {
+        let body = r#"{"error":{"message":"Invalid key sk-live-123 (sk-live-123)","type":"authentication_error"}}"#;
+
+        let scrubbed = without_key(body, Some("sk-live-123"));
+        let error = classify_error(reqwest::StatusCode::UNAUTHORIZED, &scrubbed);
+
+        assert!(!error.to_string().contains("sk-live-123"), "{error}");
+        assert!(error.to_string().contains("[redacted]"), "{error}");
+        // Nothing to take out: the body is passed through untouched.
+        assert!(matches!(
+            without_key(body, Some("another")),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            without_key(body, Some("")),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            without_key(body, None),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn a_refused_key_is_recognised_by_status_code_or_type_alone() {
+        use reqwest::StatusCode;
+        let cases = [
+            // llama.cpp started with --api-key: a numeric code.
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"code":401,"message":"Invalid API Key","type":"authentication_error"}}"#,
+            ),
+            // A gateway that answers in its own words, or in none.
+            (StatusCode::UNAUTHORIZED, "<html>401 Unauthorized</html>"),
+            (StatusCode::UNAUTHORIZED, ""),
+            // The code names the key whatever the status is.
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"bad key","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"message":"bad key","type":"authentication_error"}}"#,
+            ),
+        ];
+
+        for (status, body) in cases {
+            let error = classify_error(status, body);
+            assert!(
+                matches!(error.kind, LLMErrorKind::AuthenticationFailed { .. }),
+                "{status} {body}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_failures_keep_their_own_kind() {
+        use reqwest::StatusCode;
+
+        let invalid = classify_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"max_tokens is too large","type":"invalid_request_error","param":"max_tokens","code":null}}"#,
+        );
+        assert!(
+            matches!(invalid.kind, LLMErrorKind::InvalidRequest { .. }),
+            "{invalid}"
+        );
+
+        let missing = classify_error(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"The model `nope` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#,
+        );
+        assert!(
+            matches!(missing.kind, LLMErrorKind::InvalidRequest { .. }),
+            "{missing}"
+        );
+
+        let server = classify_error(StatusCode::INTERNAL_SERVER_ERROR, "");
+        assert!(
+            matches!(
+                server.kind,
+                LLMErrorKind::ApiError { status_code: 500, ref message, .. } if message == "Internal Server Error"
+            ),
+            "{server}"
+        );
+
+        let forbidden = classify_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"message":"Country, region, or territory not supported","type":"request_forbidden","code":"unsupported_country_region_territory"}}"#,
+        );
+        assert!(
+            matches!(
+                forbidden.kind,
+                LLMErrorKind::ApiError {
+                    status_code: 403,
+                    ..
+                }
+            ),
+            "{forbidden}"
+        );
+    }
 
     #[test]
     fn parse_sse_in_band_error_surfaces_the_provider_message() {

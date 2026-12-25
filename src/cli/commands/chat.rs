@@ -97,7 +97,7 @@ pub async fn execute<'a>(
     // instead of the framework's generic Configuration error at launch.
     for path in &args.skill_dirs {
         if !path.exists() {
-            return Err(CliError::configuration(format!(
+            return Err(CliError::request(format!(
                 "--skill-dir path not found: {}",
                 path.display()
             )));
@@ -253,7 +253,7 @@ pub async fn execute<'a>(
             // there is not one yet. Refusing is better than attaching it to
             // whatever happens to be typed first.
             if !args.images.is_empty() {
-                return Err(CliError::configuration(
+                return Err(CliError::request(
                     "--image needs a message to go with: add --message \"...\" or pipe the \
                      message on stdin",
                 ));

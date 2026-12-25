@@ -131,14 +131,14 @@ fn resolve_trail_path(file: Option<&PathBuf>, config_path: Option<&PathBuf>) -> 
 /// Reads the trail, turning both "no file" and "not a trail" into advice.
 fn read_trail(path: &Path) -> Result<Vec<AuditEntry>, CliError> {
     let contents = std::fs::read_to_string(path).map_err(|error| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "could not read the audit trail at {}: {error}",
             path.display()
         ))
     })?;
 
     parse_entries(&contents).map_err(|error| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "the audit trail at {} is not readable as a trail: {error}",
             path.display()
         ))
@@ -199,7 +199,7 @@ mod tests {
         let error = read_trail(Path::new("/nonexistent/audit.jsonl"))
             .expect_err("a missing trail must be reported");
 
-        assert!(matches!(error.kind, CliErrorKind::Configuration(_)));
+        assert!(matches!(error.kind, CliErrorKind::Request(_)));
     }
 
     #[test]
@@ -213,6 +213,6 @@ mod tests {
         // Deliberately not `AuditChainBroken`: "I cannot read this" and "this
         // has been altered" are different findings and only one of them is an
         // incident.
-        assert!(matches!(error.kind, CliErrorKind::Configuration(_)));
+        assert!(matches!(error.kind, CliErrorKind::Request(_)));
     }
 }

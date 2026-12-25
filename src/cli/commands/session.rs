@@ -197,11 +197,8 @@ async fn execute_delete(
     })?;
 
     if !force {
-        output.error(&format!(
-            "refusing to delete session '{name}' without --force"
-        ))?;
-        return Err(CliError::configuration(format!(
-            "use --force to delete session '{name}'"
+        return Err(CliError::request(format!(
+            "refusing to delete session '{name}' without --force; pass --force to delete it"
         )));
     }
 

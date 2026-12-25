@@ -424,6 +424,16 @@ pub struct LLMStreamEnd {
     /// without re-running requests that are doomed to fail identically.
     #[serde(default)]
     pub transient_error: Option<String>,
+    /// Why the round failed, in words for whoever ran the turn.
+    ///
+    /// `Some` only alongside [`StopReason::Error`], and only for a failure
+    /// the provider can name without repeating what the server sent back:
+    /// so far, credentials the server refused. It says nothing about
+    /// whether another request could succeed; that is
+    /// [`transient_error`](Self::transient_error). What the server itself
+    /// said stays in the provider's log.
+    #[serde(default)]
+    pub failure_reason: Option<String>,
 }
 
 /// Broadcast whenever a provider finishes a request, successful or not.
