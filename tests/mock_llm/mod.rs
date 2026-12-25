@@ -28,6 +28,46 @@ pub async fn runtime_pointed_at(server: &MockServer, app_name: &str) -> ActonAI 
         .expect("launching the runtime must succeed")
 }
 
+/// A local address that refuses every connection for as long as this is held.
+///
+/// Stands in for a server that is down. The port is bound and never listened
+/// on: a connection to it is refused, and nothing else can be given the port
+/// while this value lives.
+///
+/// Binding a port and letting it go again does not do the same job. Tests run
+/// side by side, and the system hands a port that was just freed to the next
+/// server that asks for one. The test that expected a refusal then talks to
+/// another test's scripted server and uses up its script, and both fail.
+pub struct RefusedAddress {
+    /// Held, never read: dropping it frees the port.
+    _socket: tokio::net::TcpSocket,
+    address: std::net::SocketAddr,
+}
+
+impl RefusedAddress {
+    /// Takes a free local port and keeps it closed to connections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no port can be bound. Call it inside a Tokio runtime.
+    pub fn hold() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("a free port");
+        let address = socket.local_addr().expect("the port that was bound");
+        Self {
+            _socket: socket,
+            address,
+        }
+    }
+
+    /// The address, as `127.0.0.1:port`.
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+}
+
 /// Renders a `[providers.<name>]` TOML block pointing at `server`.
 pub fn provider_toml(name: &str, server: &MockServer, model: &str) -> String {
     server.provider_toml(name, model)
