@@ -9,7 +9,7 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
-use crate::cli::trust::{TerminalPrompter, Trust, TrustArgs};
+use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::persistence;
@@ -104,17 +104,10 @@ pub async fn execute<'a>(
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
 
     // Somebody is at the terminal for the whole run only in the REPL, so
-    // only there can a tool call wait for an answer. The spinner slot is
-    // shared so a question can clear the spinner off its line first.
+    // only there can a tool call wait for an answer. The chat screen staffs
+    // the approval desk once it is up.
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
-    let spinner_slot = crate::cli::chat_ui::SpinnerSlot::default();
-    let mut trust = Trust::resolve(trust, Some(&defaults), interactive)?;
-    if interactive {
-        let slot = spinner_slot.clone();
-        trust = trust.with_prompter(std::sync::Arc::new(TerminalPrompter::new(move || {
-            crate::cli::chat_ui::clear_spinner(&slot);
-        })));
-    }
+    let trust = Trust::resolve(trust, Some(&defaults), interactive)?;
     let rt = CliRuntime::from_config(
         config,
         source.explicit,
@@ -285,7 +278,7 @@ pub async fn execute<'a>(
                 history_path,
                 persist: Some(persist),
                 render_markdown: args.render,
-                spinner_slot,
+                approvals: rt.approvals().cloned(),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
 

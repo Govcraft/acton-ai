@@ -774,7 +774,8 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             decided_by,
             crate::record::ToolResult::Error(reason.to_string()),
-        );
+        )
+        .await;
 
         (
             ToolOutcome::Refused(crate::policy::denial_feedback(reason)),
@@ -869,7 +870,8 @@ impl ToolStep {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
-        );
+        )
+        .await;
         self.record(
             arguments.as_ref().unwrap_or(&self.call.arguments),
             audit_outcome,
@@ -910,7 +912,8 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             Decider::Settlement,
             crate::record::ToolResult::Error(feedback.to_string()),
-        );
+        )
+        .await;
         self.record(
             &self.call.arguments,
             AuditOutcome::Uncertain {
@@ -926,7 +929,7 @@ impl ToolStep {
     ///
     /// Unredacted, unlike the trail: the record holds the conversation
     /// itself, and the same arguments and result are in its messages.
-    fn note(
+    async fn note(
         &self,
         arguments_run: Option<&serde_json::Value>,
         decision: crate::record::ToolDecision,
@@ -936,16 +939,18 @@ impl ToolStep {
         let Some(recorder) = &self.recorder else {
             return;
         };
-        recorder.tool_call(crate::record::ToolCallEnd {
-            turn_id: &self.turn_id.to_string(),
-            correlation_id: &self.correlation_id.to_string(),
-            call: &self.call,
-            arguments_run,
-            decision,
-            decided_by: decided_by.to_string(),
-            elapsed: self.started.elapsed(),
-            result,
-        });
+        recorder
+            .tool_call_finished(crate::record::ToolCallFinished {
+                turn_id: self.turn_id.to_string(),
+                correlation_id: self.correlation_id.to_string(),
+                call: self.call.clone(),
+                arguments_run: arguments_run.cloned(),
+                decision,
+                decided_by: decided_by.to_string(),
+                elapsed: self.started.elapsed(),
+                result,
+            })
+            .await;
     }
 
     /// Appends one entry to the trail, if a trail is configured.

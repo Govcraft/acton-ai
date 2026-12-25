@@ -169,7 +169,9 @@ The file is written when the run fails too, with `meta.status` set to
 
 The file is a [`RunRecord`](https://docs.rs/acton-ai/latest/acton_ai/record/struct.RunRecord.html),
 so Rust code can read it back with `serde_json`. A library caller records a
-prompt the same way with `.record(&recorder)`.
+prompt the same way: start a recorder with `ai.record_run().await`, pass it to
+each prompt with `.record(&recorder)`, and take the record with
+`recorder.finish().await`.
 
 The record keeps the messages and tool results exactly as they were sent,
 without redaction. Handle the file as you would the conversation itself.

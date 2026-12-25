@@ -48,6 +48,8 @@ pub struct CliRuntime {
     /// The configuration the runtime was launched from, credentials
     /// removed. What a run record stores as the run's exact settings.
     effective: config::ActonAIConfig,
+    /// The run's approvals, when any call can be refused or asked about.
+    approvals: Option<crate::cli::approval::Approvals>,
 }
 
 impl CliRuntime {
@@ -209,7 +211,7 @@ impl CliRuntime {
         // writes in a sandbox that starts there, and approval before anything
         // that can change something. See `cli::trust`.
         let sandboxed_by_default = config.sandbox.is_none();
-        let gate = trust.gate(
+        let approvals = trust.approvals(
             config
                 .tool_policy
                 .as_ref()
@@ -220,10 +222,11 @@ impl CliRuntime {
         if sandboxed_by_default {
             builder = builder.with_process_sandbox_config(crate::cli::trust::default_sandbox());
         }
-        if let Some(gate) = gate {
+        if let Some(approvals) = &approvals {
+            let approvals = approvals.clone();
             builder = builder.on_tool_approval(move |invocation| {
-                let gate = std::sync::Arc::clone(&gate);
-                async move { gate.decide(invocation).await }
+                let approvals = approvals.clone();
+                async move { approvals.decide(invocation).await }
             });
         }
         tracing::info!(
@@ -257,6 +260,11 @@ impl CliRuntime {
         builder = customize(builder);
 
         let ai = builder.launch().await?;
+
+        // The hook above reaches a desk that needs the runtime to live on.
+        if let Some(approvals) = &approvals {
+            approvals.open(&mut ai.runtime().clone()).await;
+        }
 
         // Skill and MCP tool names are only known after discovery. An
         // unavailable name must never silently widen the job's tool set.
@@ -299,7 +307,16 @@ impl CliRuntime {
             db_path,
             instructions: discover_instructions(trust),
             effective,
+            approvals,
         })
+    }
+
+    /// The run's approvals, for whoever can put a question to a person.
+    ///
+    /// `None` when the run never refuses or asks.
+    #[must_use]
+    pub const fn approvals(&self) -> Option<&crate::cli::approval::Approvals> {
+        self.approvals.as_ref()
     }
 
     /// The configuration this runtime was launched from, with every
@@ -307,18 +324,6 @@ impl CliRuntime {
     #[must_use]
     pub fn effective_config(&self) -> &config::ActonAIConfig {
         &self.effective
-    }
-
-    /// The configured price of each provider, for costing a run record.
-    #[must_use]
-    pub fn pricing(&self) -> crate::accounting::PricingTable {
-        let mut table = crate::accounting::PricingTable::new();
-        for (name, provider) in &self.effective.providers {
-            if let Some(pricing) = &provider.pricing {
-                table.insert(name.clone(), pricing.to_model_pricing());
-            }
-        }
-        table
     }
 
     /// Adds the workspace's `AGENTS.md` instructions to a system prompt.

@@ -3,7 +3,7 @@
 //! the settings in force — for a run that worked and for one that did not.
 mod mock_llm;
 
-use acton_ai::record::{RunRecord, RunRecorder, ToolDecision, ToolResult};
+use acton_ai::record::{RunRecord, ToolDecision, ToolResult};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -310,7 +310,7 @@ fn files_in(dir: &Path) -> Vec<String> {
 async fn a_library_prompt_records_without_the_cli() {
     let server = MockServer::start(vec![Round::text("hello").with_usage(10, 2)]).await;
     let ai = mock_llm::runtime_pointed_at(&server, "record-library").await;
-    let recorder = RunRecorder::new();
+    let recorder = ai.record_run().await;
 
     let response = ai
         .prompt("hi")
@@ -320,7 +320,12 @@ async fn a_library_prompt_records_without_the_cli() {
         .await
         .expect("the turn completes");
 
-    let record = recorder.snapshot();
+    // Readable while the recorder is still running, and the same record
+    // once it is finished.
+    let live = recorder.snapshot().await.expect("the recorder answers");
+    assert_eq!(live.rounds.len(), 1);
+    let record = recorder.finish().await.expect("the recorder answers");
+    assert_eq!(record.rounds, live.rounds);
     assert_eq!(record.rounds.len(), 1);
     assert_eq!(record.rounds[0].turn_id, response.turn_id.to_string());
     assert_eq!(record.final_text(), "hello");

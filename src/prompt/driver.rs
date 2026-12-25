@@ -247,9 +247,16 @@ impl TurnDriver {
             tool_choice,
         };
 
-        let recorded = self.recorder.as_ref().map(|recorder| {
-            recorder.round_started(&self.turn_id.to_string(), name, dispatch, &request)
-        });
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .round_started(
+                    self.turn_id.to_string(),
+                    name.to_string(),
+                    dispatch,
+                    &request,
+                )
+                .await;
+        }
 
         let started = std::time::Instant::now();
         let result = run_stream_round(
@@ -281,22 +288,27 @@ impl TurnDriver {
         };
         metrics::record_request_duration(name, model, outcome, elapsed);
         span.finish(&usage, stop_reason, outcome, model);
-        if let (Some(recorder), Some(index)) = (&self.recorder, recorded) {
+        if let Some(recorder) = &self.recorder {
             let end = match &result {
                 Ok(round) => crate::record::RoundEnd::Answered {
-                    model,
-                    text: &round.text,
-                    tool_calls: &round.tool_calls,
+                    text: round.text.clone(),
+                    tool_calls: round.tool_calls.clone(),
                     stop_reason: round.stop_reason,
-                    usage: &round.usage,
-                    error: round.transient_error.as_deref(),
+                    usage: round.usage,
+                    error: round.transient_error.clone(),
                 },
                 Err(error) => crate::record::RoundEnd::Failed {
-                    model,
                     error: error.to_string(),
                 },
             };
-            recorder.round_finished(index, started.elapsed(), end);
+            recorder
+                .round_finished(crate::record::RoundFinished {
+                    correlation_id: correlation_id.to_string(),
+                    elapsed: started.elapsed(),
+                    model: model.to_string(),
+                    end,
+                })
+                .await;
         }
 
         match result {

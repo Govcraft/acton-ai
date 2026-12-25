@@ -12,6 +12,7 @@ directly. Each has its own version and works without the Acton actor runtime.
 | [acton-mcp](../../crates/acton-mcp) | MCP client connections, credentials and SEP-3415 events over stdio or Streamable HTTP |
 | [acton-sandbox](../../crates/acton-sandbox) | Subprocess protocol, timeouts, Unix resource limits and optional Linux hardening |
 | [acton-audit](../../crates/acton-audit) | Redaction, trail identity, exclusive writer claims and hash chain verification |
+| [acton-ai-testkit](../../crates/acton-ai-testkit) | A scripted model server for testing agents without a live model |
 
 For example, `cargo add acton-llm` gives a worker a model client. The worker
 receives tool calls as data and decides what to do next. A separate consumer
