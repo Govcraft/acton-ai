@@ -179,8 +179,34 @@ pub fn default_sandbox() -> ProcessSandboxConfig {
         .with_cpu_limit_secs(None)
         .with_fsize_limit(None)
         .with_hardening(HardeningMode::BestEffort)
-        .with_read_exec_paths([PathBuf::from("/")])
+        .with_read_exec_paths(readable_roots())
         .with_env_allowlist(DEFAULT_SANDBOX_ENV.iter().copied())
+}
+
+/// Whether the CLI turns [`default_sandbox`] on when the config has no
+/// `[sandbox]` section.
+///
+/// It does on Unix. On Windows it does not: the child-process sandbox has
+/// never been run there by this project's tests, and its scrubbed
+/// environment leaves out variables Windows programs expect. Switching an
+/// unproven layer on for every command would break more than it protects,
+/// so there the approval step is the control until a `[sandbox]` section
+/// asks for more.
+pub const SANDBOX_BY_DEFAULT: bool = cfg!(unix);
+
+/// The paths the default sandbox may read and run programs from: the whole
+/// filesystem, named the way the platform names it.
+///
+/// Only Linux reads this list, where Landlock confines the child to it. `/`
+/// is the root there and on macOS. Windows has one root per drive and calls
+/// `/` a relative path, which the sandbox refuses as a configuration error,
+/// so nothing is named there.
+fn readable_roots() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        Vec::new()
+    } else {
+        vec![PathBuf::from("/")]
+    }
 }
 
 /// Environment the default sandbox forwards: where things are, never what
@@ -306,6 +332,21 @@ mod tests {
             .with_only(["bash"])
             .approvals(false)
             .is_none());
+    }
+
+    /// The profile has to be one the sandbox accepts on the platform it is
+    /// built for. `/` is not an absolute path on Windows, and naming it there
+    /// once made every CLI run fail before it started.
+    #[test]
+    fn the_default_sandbox_names_only_paths_this_platform_calls_absolute() {
+        let sandbox = default_sandbox();
+
+        assert!(sandbox
+            .read_exec_paths
+            .iter()
+            .all(|path| path.is_absolute()));
+        assert_eq!(sandbox.read_exec_paths.is_empty(), cfg!(windows));
+        assert_eq!(SANDBOX_BY_DEFAULT, cfg!(unix));
     }
 
     #[test]
