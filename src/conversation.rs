@@ -383,8 +383,9 @@ impl Conversation {
     /// // Conversation remembers context
     /// let response = conv.send("What about Germany?").await?;
     /// println!("{}", response.text);  // "Berlin"
+    /// ```
     ///
-    /// To send an image with the message, pass a [`Content`](crate::messages::Content):
+    /// To send an image with the message, pass a [`Content`]:
     ///
     /// ```rust,ignore
     /// let photo = Image::from_file("receipt.jpg")?;

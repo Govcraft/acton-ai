@@ -535,12 +535,12 @@ impl PromptBuilder {
     ///
     /// When the builder was given a history (through
     /// [`messages`](Self::messages) or
-    /// [`ActonAI::continue_with`](crate::ActonAI::continue_with)), the image
+    /// [`ActonAI::continue_with`](crate::facade::ActonAI::continue_with)), the image
     /// joins the history's last user message, which is the one this turn
     /// answers.
     ///
     /// For full control over where images sit between pieces of text, build a
-    /// [`Content`] and pass it to [`ActonAI::prompt`](crate::ActonAI::prompt).
+    /// [`Content`] and pass it to [`ActonAI::prompt`](crate::facade::ActonAI::prompt).
     ///
     /// # Example
     ///

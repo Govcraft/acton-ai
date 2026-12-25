@@ -25,6 +25,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- Messages can carry images. `PromptBuilder::image` attaches one to a prompt,
+  and `ActonAI::prompt` and `Conversation::send` accept a `Content` of text
+  and images in any order. Build an `Image` from a file, bytes, base64 or a
+  URL. The Anthropic and OpenAI-compatible clients send them.
+- `chat --image PATH` and `run-job --image PATH` send image files with the
+  message. Both can be repeated.
+- `ActonAIBuilder::provider_client` registers your own `LLMClient` as a
+  provider, with `ProviderConfig::custom` for its settings. Rate limits,
+  retries, the circuit breaker, failover, cancellation, usage and the run
+  record apply to it as they do to the built-in clients.
+  `LLMProvider::spawn_with_client` does the same for one provider actor. See
+  the new Custom Model Clients guide and `examples/custom_client.rs`.
+- Sessions, checkpoints and run records keep a message's images. A turn's
+  checkpoint fingerprint covers them.
+- The context window counts each image as 1,600 tokens. Set another figure
+  with `with_image_tokens` on `CharRatioEstimator` or `TiktokenEstimator`.
+- `acton-llm` has a `client` feature that provides `LLMClient` without the
+  HTTP clients, and re-exports `async_trait`.
 
 ### Changed
 
@@ -44,6 +62,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or pass `--approval auto`.
 - A CLI run with no provider configured now says to run `acton-ai init`.
 
+- **Breaking:** `Message::content` is a `Content`, an ordered list of text and
+  image parts, in place of a `String`. Constructors still take text. Read
+  text with `Message::text()`. A text-only message serializes as the same
+  JSON as before, so stored histories, checkpoints and records read back
+  unchanged.
+- **Breaking:** `LLMClient::send_request` and `send_streaming_request` take
+  one `ClientRequest` in place of four arguments, and
+  `send_streaming_request` has a default. `LLMClientResponse` is built with
+  `LLMClientResponse::new`. `LLMStreamEvent`, `LLMClientResponse` and
+  `ProviderType` are non-exhaustive.
+- **Breaking:** `InitLLMProvider` has a `client` field. Pass `None` to build
+  the client the configuration describes.
+- The sessions database moves to schema version 4, which adds one nullable
+  column to `messages`. Existing rows are not changed.
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its
   [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).

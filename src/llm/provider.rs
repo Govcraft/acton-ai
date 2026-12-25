@@ -304,7 +304,7 @@ impl LLMProvider {
     ///
     /// `config.fallback_model` is ignored here, with an error in the log: a
     /// second client for another model is something only the application can
-    /// build. [`ActonAIBuilder::provider_client`](crate::ActonAIBuilder::provider_client)
+    /// build. [`ActonAIBuilder::provider_client`](crate::facade::ActonAIBuilder::provider_client)
     /// refuses that combination at launch.
     pub async fn spawn_with_client(
         runtime: &mut ActorRuntime,

@@ -1,0 +1,105 @@
+---
+title: Upgrading to 0.43
+---
+
+Acton AI 0.43.0 lets a message carry images and lets you plug in your own model client. If you only use the CLI, or call `prompt()` and `conversation()` with text and read `response.text`, your code should compile unchanged. Review the sections below if you read `Message::content`, implement or call `LLMClient`, or build `LLMClientResponse` yourself.
+
+This page covers the message and client changes. The [changelog](https://github.com/Govcraft/acton-ai/blob/main/CHANGELOG.md) lists everything else in the release.
+
+## Update Rust dependencies
+
+Run the command for each crate your project uses directly, and update them together.
+
+```bash
+cargo add acton-ai@0.43.0
+cargo add acton-llm@0.5.0
+cargo add acton-inference-accounting@0.5.0
+```
+
+## Read message text through `text()`
+
+`Message::content` was a `String`. It is now a `Content`: an ordered list of text and image parts. Building messages has not changed, because every constructor takes anything that converts into `Content`, including `&str` and `String`.
+
+Reading has changed. Use these in place of string methods on the field.
+
+| Before | After |
+|---|---|
+| `message.content.as_str()` | `message.text()` gives a `Cow<str>`, or `message.content.as_text()` gives `Option<&str>` |
+| `message.content.contains("x")` | `message.text().contains("x")` |
+| `message.content.len()` | `message.content.text_len()` |
+| `message.content.is_empty()` | unchanged |
+| `message.content == "x"` | unchanged |
+| `println!("{}", message.content)` | unchanged, and prints the text |
+| `let s: String = message.content` | `message.text().into_owned()` |
+| `Message { content: "x".to_string(), .. }` | `Message { content: "x".into(), .. }` |
+
+`text()` joins pieces of text that an image separates with a newline. `as_text()` returns `None` when the message has an image. For a short description that mentions the images, such as a log line, use `message.content.to_transcript()`.
+
+### Stored data keeps working
+
+A text-only message serializes as the same JSON string as before, so saved histories, checkpoints and run records written by 0.42 read back unchanged, and text-only output from 0.43 is readable by 0.42. A message with images serializes its content as an array of parts.
+
+The sessions database moves to schema version 4 the first time 0.43 opens it. The upgrade adds one nullable column and touches no existing row. Version 0.42 can still read the text of every message from an upgraded database, but it does not see images.
+
+## Send images
+
+```rust
+use acton_ai::prelude::*;
+
+let response = runtime
+    .prompt("What does this chart show?")
+    .image(Image::from_file("chart.png")?)
+    .collect()
+    .await?;
+```
+
+See [Sending images](/docs/providers-and-configuration#sending-images) for conversations, the CLI flag, formats and how images count toward context limits.
+
+## Update `LLMClient` implementations and callers
+
+Skip this section if you use the built-in clients through `ActonAI`.
+
+Both trait methods now take one `ClientRequest` in place of four arguments.
+
+```rust
+// Before
+client.send_request(&messages, Some(&tools), Some(&sampling), None).await?;
+
+// After
+client
+    .send_request(ClientRequest::new(&messages).tools(&tools).sampling(&sampling))
+    .await?;
+```
+
+In an implementation, read the same values from the request's fields: `request.messages`, `request.tools`, `request.sampling` and `request.tool_choice`.
+
+```rust
+#[async_trait]
+impl LLMClient for MyClient {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        // ...
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "my-vendor"
+    }
+}
+```
+
+Three more changes come with it:
+
+- `send_streaming_request` now has a default that calls `send_request`. An implementation that cannot stream can delete its own.
+- `LLMClientResponse` can no longer be built with a struct literal. Use `LLMClientResponse::new(text, stop_reason)` with `with_tool_calls`, `with_usage` and `with_reasoning`. Reading its fields is unchanged.
+- A `match` on `LLMStreamEvent` or `ProviderType` needs a wildcard arm, so that later additions do not break your build.
+
+To use your client as a provider, see [Custom Model Clients](/docs/custom-model-clients).
+
+## Smaller changes
+
+- `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
+- `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.
+- `TokenEstimator` has a new method, `estimate_image`, with a default. Custom estimators compile unchanged and count each image as 1,600 tokens.
+- `acton-llm` has a new `client` feature that provides the trait without the HTTP clients. The `transport` feature includes it.
