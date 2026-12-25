@@ -76,6 +76,7 @@ impl Request for ReplayEntry {
 /// counting ticks, does the same thing whether ticks were late, missed, or
 /// replayed a week later in a few milliseconds.
 #[acton_message]
+#[derive(PartialEq, Eq)]
 pub struct Ticked {
     /// Position on the timeline, from 1.
     pub seq: u64,
