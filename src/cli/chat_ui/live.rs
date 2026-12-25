@@ -30,13 +30,16 @@ use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::{
-    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
-    TurnLifecycle,
+    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
+    PlanUpdated, TurnLifecycle,
 };
 
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
+use super::shell::{
+    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, RunCommand, StopCommand,
+};
 use super::text::{Line, Tone};
 use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
 
@@ -329,6 +332,8 @@ pub(super) async fn run(
 
     let mut runtime = ai.runtime().clone();
     let mut screen = runtime.new_actor::<LiveScreen>();
+    // Where the person's own commands start: where the model's do.
+    let workspace = facts.workspace.clone();
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
         .with_plain_answers(!crate::cli::output::OutputWriter::use_colors());
@@ -355,6 +360,7 @@ pub(super) async fn run(
     crate::cli::runtime::divert_logs();
     let mode = TerminalMode::enter()?;
     let screen = screen.start().await;
+    let shell = shell::start(&mut runtime, &screen, workspace).await;
     if let Some(approvals) = &approvals {
         approvals.staff(&screen).await;
     }
@@ -365,6 +371,7 @@ pub(super) async fn run(
     let chat = Chat {
         conv,
         screen: &screen,
+        shell: &shell,
         persist,
     };
     let result = chat.run(&mut heard).await;
@@ -373,6 +380,8 @@ pub(super) async fn run(
         ticking.cancel();
     }
     drop(open);
+    // A command of the person's that is still running stops with its shell.
+    let _ = shell.stop().await;
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
@@ -476,6 +485,30 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     screen.mutate_on_sync::<PlanUpdated>(|actor, ctx| {
         actor.model.screen.plan_updated(&ctx.message().plan);
+        actor.model.settle();
+    });
+
+    // A command of the person's own, as the shell reports it.
+    screen.mutate_on_sync::<CommandBegan>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        actor
+            .model
+            .screen
+            .command_began(&ctx.message().command, now);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<CommandPrinted>(|actor, ctx| {
+        let CommandPrinted { lines, partial } = ctx.message().clone();
+        actor.model.screen.command_printed(lines, partial);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<CommandEnded>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        let ended = ctx.message();
+        actor
+            .model
+            .screen
+            .command_ended(&ended.ending, ended.shared, now);
         actor.model.settle();
     });
 
@@ -600,6 +633,8 @@ enum Next {
 struct Chat<'a> {
     conv: &'a Conversation,
     screen: &'a ActorHandle,
+    /// Runs the commands the person enters with `!`.
+    shell: &'a ActorHandle,
     persist: Option<PersistCtx<'a>>,
 }
 
@@ -618,6 +653,16 @@ impl Chat<'_> {
                     Some(Signal::Quit) | None => return Ok(()),
                 }
             };
+            // What reaches this point was entered in the input box, by keys
+            // or by a paste. Nothing the model or a tool wrote, and nothing
+            // read back from a stored session, is ever looked at for a
+            // command to run.
+            if let Some(command) = shell::command_in(&text) {
+                if matches!(self.command(command, heard, &mut saved).await?, Next::Leave) {
+                    return Ok(());
+                }
+                continue;
+            }
             let next = match slash::parse(text.trim()) {
                 slash::SlashAction::NotSlash => {
                     last_message = Some(text.clone());
@@ -669,6 +714,77 @@ impl Chat<'_> {
 
     async fn say(&self, lines: Vec<Line>) {
         self.screen.send(Say { lines }).await;
+    }
+
+    /// Runs a command of the person's own and puts it in the conversation.
+    ///
+    /// The shell actor runs it and tells the screen what it prints. This
+    /// waits for its end, passing on a request to stop it. The command and
+    /// what it printed then join the conversation as something the person
+    /// said, and are saved with the session like any message. No request is
+    /// made: the model reads the note with the next message.
+    async fn command(
+        &self,
+        command: &str,
+        heard: &mut mpsc::Receiver<Signal>,
+        saved: &mut usize,
+    ) -> Result<Next, ActonAIError> {
+        if command.is_empty() {
+            self.say(vec![Line::dim(
+                "  Type the command after the !, as in !git status.",
+            )])
+            .await;
+            return Ok(Next::Go);
+        }
+        let id = CommandId::new();
+        let (caller, mut outcome) = mpsc::channel(1);
+        self.shell
+            .send(RunCommand {
+                id: id.clone(),
+                command: command.to_string(),
+                room: room_for_output(),
+                caller,
+            })
+            .await;
+
+        let mut leaving = false;
+        let finished = loop {
+            tokio::select! {
+                finished = outcome.recv() => break finished,
+                signal = heard.recv(), if !leaving => match signal {
+                    Some(Signal::Interrupt) => {
+                        self.shell.send(StopCommand { id: id.clone() }).await;
+                    }
+                    Some(Signal::Quit) | None => {
+                        leaving = true;
+                        self.shell.send(StopCommand { id: id.clone() }).await;
+                    }
+                    // The screen holds messages back while a command runs.
+                    Some(Signal::Submit(_)) => {}
+                },
+            }
+        };
+        // The shell lets go of the line without a word only when it stops.
+        let Some(finished) = finished else {
+            return Ok(Next::Leave);
+        };
+
+        // A command that never ran left nothing to tell the model about.
+        if !matches!(finished.ending, Ending::Failed(_)) {
+            self.conv.note(finished.note).await;
+            self.conv.sync().await?;
+            flush_new_messages(self.conv, &self.persist, saved, &[]).await?;
+        }
+        if finished.ending == Ending::Exited(Some(0))
+            && shell::changes_only_its_own_shell(&finished.command)
+        {
+            self.say(vec![Line::dim(
+                "  Each command starts in the chat's working directory, so this does not carry \
+                 over to the next one. Put what follows on the same line, as in !cd docs && ls.",
+            )])
+            .await;
+        }
+        Ok(if leaving { Next::Leave } else { Next::Go })
     }
 
     /// Runs one turn and saves what it added to the conversation.
@@ -736,6 +852,17 @@ impl Chat<'_> {
     }
 }
 
+/// The room a command's output has on the screen, in columns and rows: the
+/// window, less the two columns its lines are set in by and the one the
+/// screen keeps free. The command lays its output out to fit.
+fn room_for_output() -> (u16, u16) {
+    let (columns, rows) = match crossterm::terminal::size() {
+        Ok((columns, rows)) if columns > 0 && rows > 0 => (columns, rows),
+        _ => (80, 24),
+    };
+    (columns.saturating_sub(3).max(20), rows)
+}
+
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
 fn failure_lines(failure: ActonAIError) -> Vec<Line> {
@@ -757,6 +884,25 @@ fn failure_lines(failure: ActonAIError) -> Vec<Line> {
 fn help() -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
     for (name, what) in slash::COMMANDS {
+        lines.push(
+            Line::plain("    ")
+                .with(Tone::Accent, format!("{name:<20}"))
+                .with(Tone::Plain, what),
+        );
+    }
+    lines.push(Line::new());
+    lines.push(Line::of(Tone::Strong, "  Your own commands"));
+    for (name, what) in [
+        (
+            "!command",
+            "run it yourself in the chat's working directory: no sandbox, no approval",
+        ),
+        (
+            "",
+            "the model reads the command and its output with your next message",
+        ),
+        ("Esc, Ctrl+C", "stop it and everything it started"),
+    ] {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{name:<20}"))
@@ -797,8 +943,15 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            let text = message.content.to_transcript().replace('\n', " ");
-            Line::dim(format!("  {index:>3} {:<9} ", message.role.to_string()))
+            let text = message.content.to_transcript();
+            // A command the person ran is listed as that, without the
+            // words its note opens with for the model.
+            let (who, text) = match text.strip_prefix(shell::NOTE_OPENING) {
+                Some(ran) if message.role == MessageRole::User => ("command".to_string(), ran),
+                _ => (message.role.to_string(), &text[..]),
+            };
+            let text = text.trim_start().replace('\n', " ");
+            Line::dim(format!("  {index:>3} {who:<9} "))
                 .with(Tone::Plain, super::text::truncate(&text, 400))
         })
         .collect()

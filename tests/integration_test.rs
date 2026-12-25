@@ -178,6 +178,7 @@ fn test_llm_request_creation() {
         tools: None,
         sampling: None,
         tool_choice: None,
+        max_tokens: None,
     };
 
     assert_eq!(request.correlation_id, corr_id);

@@ -1483,6 +1483,7 @@ fn client_request<'a>(
     client_request.tools = tools;
     client_request.sampling = sampling;
     client_request.tool_choice = request.tool_choice.as_ref();
+    client_request.max_tokens = request.max_tokens;
     client_request
 }
 
@@ -2250,6 +2251,7 @@ mod tests {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         };
 
         let tokens = estimate_tokens(&request);
@@ -2376,6 +2378,7 @@ mod tests {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         };
         let correlation_id = request.correlation_id.clone();
 

@@ -793,6 +793,7 @@ impl OpenAIClient {
         request: ClientRequest<'_>,
         stream: bool,
     ) -> Result<ChatCompletionRequest, LLMError> {
+        let max_tokens = request.reply_limit(self.max_tokens);
         let ClientRequest {
             messages,
             tools,
@@ -805,7 +806,7 @@ impl OpenAIClient {
             response_format: sampling.and_then(|s| s.response_format.clone()),
             reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
-            max_tokens: Some(self.max_tokens),
+            max_tokens: Some(max_tokens),
             messages: self.convert_messages(messages),
             tools: tools.map(|t| self.convert_tools(t)),
             tool_choice: tool_choice.map(Self::convert_tool_choice),
@@ -1368,6 +1369,26 @@ mod tests {
             .expect("an id-less chunk must parse");
         assert!(chunk.id.is_empty());
         assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn a_requests_own_reply_limit_goes_on_the_wire_when_it_is_the_smaller() {
+        let client = create_test_client();
+        let configured = client.max_tokens;
+        let wire = |request: ClientRequest<'_>| {
+            let body = client.chat_request(request, false).unwrap();
+            serde_json::to_value(&body).unwrap()["max_tokens"].clone()
+        };
+
+        assert_eq!(wire(ClientRequest::new(&[])), configured);
+        assert_eq!(
+            wire(ClientRequest::new(&[]).max_tokens(configured - 1)),
+            configured - 1
+        );
+        assert_eq!(
+            wire(ClientRequest::new(&[]).max_tokens(configured + 1)),
+            configured
+        );
     }
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
