@@ -28,7 +28,17 @@ use std::time::Duration;
 /// an image. Text-only messages leave it `NULL`, so a database written by an
 /// older version reads back unchanged and an older reader still finds every
 /// message's text in `content`.
-pub const SCHEMA_VERSION: u32 = 4;
+///
+/// Version 5 added the nullable `messages.elided_prefix` column. It is set
+/// on a row that holds a compaction summary, to the number of earlier
+/// messages the summary took the place of, so a session read back holds the
+/// summary and not also everything it covers. Every other row leaves it
+/// `NULL`, and so does a summary saved by an older version.
+pub const SCHEMA_VERSION: u32 = 5;
+
+/// The column a compaction summary keeps the count of messages it replaced
+/// in.
+const MESSAGE_ELIDED_COLUMN: &str = "elided_prefix";
 
 /// The column a message with images keeps its ordered parts in.
 const MESSAGE_PARTS_COLUMN: &str = "content_parts";
@@ -61,7 +71,8 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_calls TEXT,
     tool_call_id TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    content_parts TEXT
+    content_parts TEXT,
+    elided_prefix INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
@@ -346,6 +357,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     // a database already at the current version is not touched.
     ensure_session_metadata_column(&setup).await?;
     ensure_message_parts_column(&setup).await?;
+    ensure_message_elided_column(&setup).await?;
 
     // Set schema version
     setup
@@ -401,6 +413,30 @@ async fn ensure_message_parts_column(conn: &Connection) -> Result<(), Persistenc
 
     tracing::info!(
         column = MESSAGE_PARTS_COLUMN,
+        "upgraded the messages table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// Adds `messages.elided_prefix` to a database created before schema
+/// version 5.
+///
+/// A no-op when the column is already there.
+async fn ensure_message_elided_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "messages").await?;
+    if has_column(&columns, MESSAGE_ELIDED_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE messages ADD COLUMN {MESSAGE_ELIDED_COLUMN} INTEGER"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = MESSAGE_ELIDED_COLUMN,
         "upgraded the messages table to schema version {SCHEMA_VERSION}"
     );
     Ok(())
@@ -483,6 +519,46 @@ pub async fn save_message(
     conversation_id: &ConversationId,
     message: &Message,
 ) -> Result<MessageId, PersistenceError> {
+    insert_message(conn, conversation_id, message, None).await
+}
+
+/// Saves the summary a compaction left, after the messages it was made
+/// from, with the number of them it took the place of.
+///
+/// Save a turn in the order it happened: the user's message, then each of
+/// the turn's [`CompactionRecord`](crate::memory::CompactionRecord)s with
+/// this, then the answer. [`load_conversation_history`] then returns what
+/// the conversation held, with each summary standing in for what it covers.
+/// The earlier rows stay in the table, and
+/// [`load_conversation_messages`] still returns all of them.
+///
+/// Pass records as a [`Conversation`](crate::conversation::Conversation)
+/// handed them back: it counts what each summary replaced in its own
+/// history, which is the history being saved.
+///
+/// # Errors
+///
+/// Returns an error if the insert fails or serialization fails.
+pub async fn save_compaction(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+    record: &crate::memory::CompactionRecord,
+) -> Result<MessageId, PersistenceError> {
+    insert_message(
+        conn,
+        conversation_id,
+        &record.as_message(),
+        Some(record.elided_prefix_len),
+    )
+    .await
+}
+
+async fn insert_message(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+    message: &Message,
+    elided_prefix: Option<usize>,
+) -> Result<MessageId, PersistenceError> {
     let msg_id = MessageId::new();
 
     let tool_calls = message
@@ -504,8 +580,8 @@ pub async fn save_message(
         .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
 
     conn.execute(
-        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, content_parts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, content_parts, elided_prefix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         libsql::params![
             msg_id.to_string(),
             conversation_id.to_string(),
@@ -514,6 +590,7 @@ pub async fn save_message(
             tool_calls,
             message.tool_call_id.clone(),
             content_parts,
+            elided_prefix.map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
         ],
     )
     .await
@@ -523,6 +600,10 @@ pub async fn save_message(
 }
 
 /// Loads all messages for a conversation.
+///
+/// This is the record of everything that was said, including what a later
+/// compaction summarized. To continue the conversation, load what it held
+/// with [`load_conversation_history`].
 ///
 /// # Arguments
 ///
@@ -544,9 +625,51 @@ pub async fn load_conversation_messages(
     conn: &Connection,
     conversation_id: &ConversationId,
 ) -> Result<Vec<Message>, PersistenceError> {
+    Ok(load_message_rows(conn, conversation_id)
+        .await?
+        .into_iter()
+        .map(|(message, _)| message)
+        .collect())
+}
+
+/// Loads a conversation as it stood when it was last saved, to continue it.
+///
+/// A summary saved with [`save_compaction`] takes the place of the messages
+/// it covers, as it did in the conversation that was running. Without this
+/// a resumed session starts from everything ever said, crosses the
+/// compaction threshold on its first turn and pays for the summary again.
+/// A conversation that was never compacted loads as
+/// [`load_conversation_messages`] loads it.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or deserialization fails.
+pub async fn load_conversation_history(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Vec<Message>, PersistenceError> {
+    let rows = load_message_rows(conn, conversation_id).await?;
+    Ok(rows
+        .into_iter()
+        .fold(Vec::new(), |mut history, (message, elided)| match elided {
+            Some(elided) => crate::memory::adopt_summary(&history, message, elided),
+            None => {
+                history.push(message);
+                history
+            }
+        }))
+}
+
+/// Every message of a conversation in insertion order, each with the count
+/// a compaction summary was saved with.
+async fn load_message_rows(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Vec<(Message, Option<usize>)>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT role, content, tool_calls, tool_call_id, content_parts FROM messages
+            "SELECT role, content, tool_calls, tool_call_id, content_parts, elided_prefix
+             FROM messages
              WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
             [conversation_id.to_string()],
         )
@@ -588,12 +711,19 @@ pub async fn load_conversation_messages(
             None => Content::from(content),
         };
 
-        messages.push(Message {
-            role,
-            content,
-            tool_calls,
-            tool_call_id,
-        });
+        let elided: Option<i64> = row
+            .get(5)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+
+        messages.push((
+            Message {
+                role,
+                content,
+                tool_calls,
+                tool_call_id,
+            },
+            elided.map(|count| usize::try_from(count).unwrap_or(0)),
+        ));
     }
 
     Ok(messages)
