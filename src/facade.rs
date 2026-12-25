@@ -1735,6 +1735,10 @@ impl ActonAI {
         ) {
             crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
         }
+        // A turn that has just answered is still stopping, and the turn
+        // supervisor tidies up after it with a message to itself. That
+        // message must not find the supervisor's mailbox closed.
+        crate::prompt::quiesce(&self.inner.turns).await;
         let stopped = runtime
             .shutdown_all()
             .await

@@ -1264,7 +1264,7 @@ impl std::fmt::Debug for ConversationBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::actor::fit_history_for_request;
+    use super::actor::{fit_history_for_request, outgrew_window};
     use super::*;
 
     #[test]
@@ -1389,5 +1389,25 @@ mod tests {
             "new",
             "newest message must survive",
         );
+    }
+
+    /// A cancelled turn leaves a question with no answer. Fitting leaves it
+    /// out of the request, and that is not the window overflowing.
+    #[test]
+    fn a_repaired_history_under_budget_did_not_outgrow_the_window() {
+        use crate::memory::ContextWindow;
+
+        let cw = ContextWindow::default();
+        let history = vec![
+            Message::user("first question, cancelled before the answer"),
+            Message::user("second question"),
+        ];
+        let tokens = cw.estimate_total_tokens(&history);
+
+        let out = fit_history_for_request(&Some(cw.clone()), history);
+
+        assert_eq!(out.len(), 1, "the unanswered question is left out");
+        assert!(!outgrew_window(&cw, tokens));
+        assert!(outgrew_window(&cw, cw.available_tokens() + 1));
     }
 }

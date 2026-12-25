@@ -183,6 +183,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActonAIErrorKind::ToolRoundsExceeded`, with
   `ActonAIError::tool_rounds_exceeded` and `is_tool_rounds_exceeded`, for a
   turn that used all its tool rounds.
+- Releases include static Linux binaries for x86-64 and arm64, in the archives
+  named `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`. They run
+  on any distribution, Alpine and empty container images included. The
+  `-gnu` binaries are still built, and need glibc 2.39 or newer. The Harbor
+  adapter installs the static ones.
 - `acton_inference_accounting::pricing::Usd`, also at
   `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
   dollars. Amounts from $0.0001 up show four places and smaller ones show
@@ -190,6 +195,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Several commands started at the same moment no longer fail with
+  "database is locked". Every connection to the session database now waits
+  its turn for up to 30 seconds, the schema is set up in one transaction, and
+  a database that is already set up is opened without writing to it. A
+  database another process kept busy for longer is reported as busy, and no
+  longer as possibly corrupted.
+- A run that went well no longer ends with `Message delivery failed` on
+  stderr. The turn supervisor could send itself a message after its mailbox
+  had closed.
+- In the interactive chat, text pasted with line breaks is one message. It
+  was sent line by line, each line as its own message. Alt+Enter and Ctrl+J
+  start a new line, and Tab completes a slash command.
+- In the interactive chat, a turn that fails at the provider is reported and
+  the session stays open; `/retry` sends the message again. It used to end
+  the session.
+- The "truncated conversation history" warning is only logged when the
+  history has outgrown the context window. It also fired when a cancelled
+  turn's unanswered question was left out of a request.
+- Closing a session, checkpoint, memory or accounting database closed the same
+  SQLite connection twice, the second time on memory already freed. The bug
+  was in libsql 0.9 and is fixed in 0.10.0, which acton-ai now uses.
 - A long run no longer loses its own task. Once tool calls filled the context
   window, trimming dropped the user's request and the system prompt as the
   oldest messages, and the model carried on without either. The newest user
@@ -219,6 +245,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The restcountries.com v3.1 API it used has been retired and answers every
   request with an error. Its token counts, and the one in the multi-agent
   guide, now include cached input.
+- MCP servers reached by URL and telemetry export work on a system without CA
+  certificates, such as a slim container image. They use Mozilla's
+  certificates there, as the model clients do. Before, no such MCP server
+  connected, and a run with telemetry on crashed at startup, both even over
+  plain HTTP.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a
@@ -270,6 +301,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** The functions in `memory` that take a `libsql::Connection` or
+  `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
+  dependency to 0.10 with this release.
 - **Breaking:** The CLI confines its file and shell tools to the workspace,
   which is the current directory unless `--workspace` names another. They
   could previously also reach the system temp directory.

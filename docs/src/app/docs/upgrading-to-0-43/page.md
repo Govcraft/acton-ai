@@ -16,6 +16,8 @@ cargo add acton-llm@0.5.0
 cargo add acton-inference-accounting@0.5.0
 ```
 
+If you open databases yourself and pass them to the functions in `acton_ai::memory`, move your own `libsql` dependency to 0.10 as well. Database files need no change.
+
 ## Read message text through `text()`
 
 `Message::content` was a `String`. It is now a `Content`: an ordered list of text and image parts. Building messages has not changed, because every constructor takes anything that converts into `Content`, including `&str` and `String`.

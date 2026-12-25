@@ -81,6 +81,37 @@ impl Drop for TelemetryGuard {
     }
 }
 
+/// An HTTP client for a system without CA certificates, or `None` where the
+/// exporters can make their own.
+///
+/// The client the exporters make reads the system's certificates and panics
+/// where there are none, as in a slim container image, even when the
+/// collector is reached over plain HTTP. This one uses Mozilla's, which the
+/// model clients always use.
+fn client_without_system_roots() -> Option<reqwest_otlp::blocking::Client> {
+    // The blocking client owns a runtime, and may not be made or dropped on a
+    // thread that is running another one.
+    std::thread::spawn(|| {
+        use reqwest_otlp::blocking::Client;
+        if Client::builder().build().is_ok() {
+            return None;
+        }
+        // The exporters' own default. A client passed in sets its own timeout.
+        let builder =
+            Client::builder().timeout(opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        let builder = builder.tls_certs_merge(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|der| reqwest_otlp::Certificate::from_der(der).ok()),
+        );
+        builder.build().ok()
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
 /// Builds OTLP exporters from `config` and installs the providers.
 ///
 /// # Errors
@@ -97,35 +128,41 @@ pub(crate) fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard,
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    let span_exporter = opentelemetry_otlp::SpanExporter::builder()
+    let client = client_without_system_roots();
+
+    let mut span_exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_endpoint(format!(
             "{}/v1/traces",
             config.otlp_endpoint.trim_end_matches('/')
         ))
-        .with_headers(headers.clone())
-        .build()
-        .map_err(|e| {
-            ActonAIError::configuration(
-                "telemetry.otlp_endpoint",
-                format!("could not build the OTLP span exporter: {e}"),
-            )
-        })?;
+        .with_headers(headers.clone());
+    if let Some(client) = &client {
+        span_exporter = span_exporter.with_http_client(client.clone());
+    }
+    let span_exporter = span_exporter.build().map_err(|e| {
+        ActonAIError::configuration(
+            "telemetry.otlp_endpoint",
+            format!("could not build the OTLP span exporter: {e}"),
+        )
+    })?;
 
-    let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
+    let mut metric_exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
         .with_endpoint(format!(
             "{}/v1/metrics",
             config.otlp_endpoint.trim_end_matches('/')
         ))
-        .with_headers(headers)
-        .build()
-        .map_err(|e| {
-            ActonAIError::configuration(
-                "telemetry.otlp_endpoint",
-                format!("could not build the OTLP metric exporter: {e}"),
-            )
-        })?;
+        .with_headers(headers);
+    if let Some(client) = client {
+        metric_exporter = metric_exporter.with_http_client(client);
+    }
+    let metric_exporter = metric_exporter.build().map_err(|e| {
+        ActonAIError::configuration(
+            "telemetry.otlp_endpoint",
+            format!("could not build the OTLP metric exporter: {e}"),
+        )
+    })?;
 
     Ok(install_with_exporters(
         config,

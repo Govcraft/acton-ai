@@ -27,7 +27,7 @@ use crate::cli::trust::Trust;
 use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
-use crate::memory::persistence::{initialize_schema, open_database};
+use crate::memory::persistence;
 use crate::memory::PersistenceConfig;
 use crate::tools::builtins::BuiltinTools;
 use libsql::Connection;
@@ -382,11 +382,7 @@ impl CliRuntime {
     /// connection for the duration of their transaction, then drop it.
     pub async fn connection(&self) -> Result<Connection, CliError> {
         let config = PersistenceConfig::new(&self.db_path);
-        let db = open_database(&config).await?;
-        let conn = db
-            .connect()
-            .map_err(|e| CliError::configuration(format!("failed to connect to database: {e}")))?;
-        initialize_schema(&conn).await?;
+        let (_db, conn) = persistence::connect(&config).await?;
         Ok(conn)
     }
 

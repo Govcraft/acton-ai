@@ -49,7 +49,7 @@ derive = ["dep:acton-ai-macros"]
 # deliberately: `BatchSpanProcessor` and `PeriodicReader` both export from a
 # dedicated `std::thread` via `futures_executor::block_on`, where an async
 # client would have no reactor to drive its IO. No tonic, no gRPC stack.
-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:reqwest-otlp", "dep:webpki-root-certs"]
 # Enables the live introspection server: an operator can ask a running process
 # for its status and pause/resume/drain turn admission over a Unix socket
 # (`acton-ai status`, `acton-ai pause`, ...). Part of the default set for the
@@ -74,7 +74,7 @@ ipc = []
 #
 # Model and tool requests use ring. The MCP transport uses rmcp’s own
 # reqwest TLS defaults unless the application supplies a FIPS provider.
-tls-ring = ["reqwest/rustls-tls", "acton-llm/tls-ring", "acton-mcp/tls"]
+tls-ring = ["reqwest/rustls-tls", "reqwest-otlp?/rustls", "acton-llm/tls-ring", "acton-mcp/tls"]
 # Routes every TLS connection through aws-lc-rs in FIPS mode.
 #
 # Off by default and deliberately not in CI: aws-lc-fips-sys builds the AWS-LC
@@ -92,7 +92,7 @@ tls-ring = ["reqwest/rustls-tls", "acton-llm/tls-ring", "acton-mcp/tls"]
 # picks it up rather than reaching for ring. Release builds only: a debug
 # build fails AWS-LC's integrity self-test, which hashes the loaded module and
 # is defeated by the relocations a debug build carries.
-fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest/rustls-tls-webpki-roots-no-provider"]
+fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest-otlp?/rustls-no-provider", "reqwest/rustls-tls-webpki-roots-no-provider"]
 
 [dependencies]
 # Serialization
@@ -112,7 +112,7 @@ async-trait = "0.1.89"
 
 # Configuration
 toml = "0.8"
-libsql = { version = "0.9", default-features = false, features = ["core"] }
+libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
 chrono = "0.4.43"
 
@@ -139,6 +139,11 @@ acton-ai-macros = { version = "0.32.0", path = "macros", optional = true }
 opentelemetry = { version = "0.32", optional = true }
 opentelemetry_sdk = { version = "0.32", optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "internal-logs"], optional = true }
+# The exporter's HTTP client, built here only on a system without CA
+# certificates; see src/telemetry/init.rs. Keep it at the version
+# opentelemetry-http uses.
+reqwest-otlp = { package = "reqwest", version = "0.13", default-features = false, features = ["blocking"], optional = true }
+webpki-root-certs = { version = "1.0.12", optional = true }
 blake3 = "1.8.6"
 sync_wrapper = "1.0.2"
 acton-mcp = { version = "0.1.1", path = "crates/acton-mcp", default-features = false }
@@ -193,6 +198,10 @@ required-features = ["derive"]
 [[test]]
 name = "telemetry"
 required-features = ["otel"]
+
+[target.'cfg(target_env = "musl")'.dependencies]
+# The CLI's allocator in the static Linux build; see src/main.rs.
+tikv-jemallocator = { version = "0.6", default-features = false }
 
 [target."cfg(unix)".dependencies]
 # Redeclaring acton-reactive here layers the `ipc` feature onto the

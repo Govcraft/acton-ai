@@ -7,6 +7,7 @@
 //! [`Conversation::send_streaming`] API.
 
 pub mod banner;
+mod editor;
 mod question;
 pub mod render;
 pub mod slash;
@@ -15,12 +16,12 @@ pub mod style;
 pub mod tool_render;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 use indicatif::ProgressBar;
 use libsql::Connection;
-use reedline::{DefaultPrompt, DefaultPromptSegment, FileBackedHistory, Reedline, Signal};
+use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::cli::approval::{Answered, Approvals, Question};
 use crate::conversation::{Conversation, StreamToken};
@@ -33,9 +34,6 @@ use crate::messages::{
 use crate::types::ConversationId;
 
 use self::style::Theme;
-
-/// Number of lines kept in the persistent reedline history file.
-const HISTORY_SIZE: usize = 1000;
 
 /// Resolve the on-disk reedline history file for the given session, creating
 /// parent directories if necessary. Returns `None` when the platform has no
@@ -106,7 +104,11 @@ struct TurnOver {
 
 /// The screen is quiet.
 #[acton_message]
-struct Settled;
+struct Settled {
+    /// Whether the turn's answer is on screen, which leaves the cursor at
+    /// the end of its last line.
+    answer_shown: bool,
+}
 
 impl Request for TurnOver {
     type Response = Settled;
@@ -189,8 +191,9 @@ pub async fn run(
         // Empty responses (errors, tools-only turns, canceled) may not emit
         // a `StreamToken`, so the spinner can still be up.
         actor.model.clear_spinner();
+        let answer_shown = actor.model.label_printed;
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Settled).await })
+        Reply::pending(async move { reply.send(Settled { answer_shown }).await })
     });
 
     let label_for_actor = theme.assistant_label.clone();
@@ -297,7 +300,7 @@ pub async fn run(
         approvals.staff(&token_handle).await;
     }
 
-    let mut editor = build_editor(history_path.as_deref());
+    let mut editor = editor::build(history_path.as_deref());
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -366,17 +369,10 @@ pub async fn run(
         match slash::parse(trimmed) {
             slash::SlashAction::NotSlash => {
                 last_user_message = Some(trimmed.to_string());
-                let outcome = send_turn(&turn_ctx, trimmed).await?;
-                if let TurnOutcome::Completed(ref records) = outcome {
-                    persist_compactions(records, &persist).await?;
-                }
-                flush_new_messages(conv, &persist, &mut persist_cursor).await?;
-                if matches!(outcome, TurnOutcome::Canceled) {
-                    // Stream aborted by Ctrl+C — loop back to the prompt.
-                    continue;
-                }
-                if conv.should_exit() {
-                    break Ok(());
+                match take_turn(&turn_ctx, trimmed, &persist, &mut persist_cursor).await {
+                    Ok(Next::Prompt) => {}
+                    Ok(Next::Exit) => break Ok(()),
+                    Err(error) => break Err(error),
                 }
             }
             slash::SlashAction::Help => println!("{}", slash::HELP_TEXT),
@@ -392,16 +388,10 @@ pub async fn run(
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
-                    let outcome = send_turn(&turn_ctx, &prev).await?;
-                    if let TurnOutcome::Completed(ref records) = outcome {
-                        persist_compactions(records, &persist).await?;
-                    }
-                    flush_new_messages(conv, &persist, &mut persist_cursor).await?;
-                    if matches!(outcome, TurnOutcome::Canceled) {
-                        continue;
-                    }
-                    if conv.should_exit() {
-                        break Ok(());
+                    match take_turn(&turn_ctx, &prev, &persist, &mut persist_cursor).await {
+                        Ok(Next::Prompt) => {}
+                        Ok(Next::Exit) => break Ok(()),
+                        Err(error) => break Err(error),
                     }
                 }
                 None => println!(
@@ -421,6 +411,58 @@ pub async fn run(
 
     let _ = token_handle.stop().await;
     result
+}
+
+/// Where the loop goes after a turn.
+enum Next {
+    /// Back to the prompt for the next message.
+    Prompt,
+    /// The model ended the conversation.
+    Exit,
+}
+
+/// Runs one turn and saves what it added to the conversation.
+///
+/// A turn the model or its provider failed is reported and the chat goes on:
+/// the person is still at the terminal, and a server that was down may be
+/// back for the next message. Only a failure to save ends the chat, because
+/// carrying on would lose what is said from here.
+async fn take_turn(
+    ctx: &TurnContext<'_>,
+    content: &str,
+    persist: &Option<PersistCtx<'_>>,
+    cursor: &mut usize,
+) -> Result<Next, ActonAIError> {
+    let outcome = match send_turn(ctx, content).await {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            // The message, and any tool calls that finished before the
+            // failure, are part of the session.
+            flush_new_messages(ctx.conv, persist, cursor).await?;
+            report_failed_turn(failure, ctx.theme);
+            return Ok(Next::Prompt);
+        }
+    };
+    if let TurnOutcome::Completed(ref records) = outcome {
+        persist_compactions(records, persist).await?;
+    }
+    flush_new_messages(ctx.conv, persist, cursor).await?;
+    if matches!(outcome, TurnOutcome::Completed(_)) && ctx.conv.should_exit() {
+        return Ok(Next::Exit);
+    }
+    Ok(Next::Prompt)
+}
+
+/// Says why a turn failed, in the words the same failure gets when it ends
+/// a one-shot run, and how to send the message again.
+fn report_failed_turn(failure: ActonAIError, theme: &Theme) {
+    let failure = crate::cli::error::CliError::from(failure);
+    let writer = crate::cli::output::OutputWriter::new(crate::cli::output::OutputMode::Plain);
+    let _ = writer.error_with_hint(&failure.to_string(), failure.hint().as_deref());
+    eprintln!(
+        "{}(still in the chat; /retry sends your message again){}",
+        theme.dim_open, theme.dim_close
+    );
 }
 
 /// Outcome of a single chat turn, distinguishing normal completion from a
@@ -480,12 +522,21 @@ async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, 
     // already sent it is drawn, and the spinner is down. A screen that has
     // stopped has nothing left to draw either.
     let canceled = matches!(outcome, TurnSelectResult::Canceled);
-    let _ = ctx.token_handle.ask(TurnOver { canceled }).await;
+    let settled = ctx.token_handle.ask(TurnOver { canceled }).await;
 
     match outcome {
         TurnSelectResult::Done(res) => {
-            let res = *res;
-            let response = res?;
+            let response = match *res {
+                Ok(response) => response,
+                Err(failure) => {
+                    // An answer cut short leaves the cursor at its end. The
+                    // report of the failure starts on a line of its own.
+                    if settled.is_ok_and(|settled| settled.answer_shown) {
+                        println!();
+                    }
+                    return Err(failure);
+                }
+            };
             if ctx.render_markdown {
                 // Render header + markdown as one block. Same bold-magenta
                 // label as streaming mode keeps the UX recognisable.
@@ -565,24 +616,6 @@ async fn flush_new_messages(
         .map_err(|e| ActonAIError::prompt_failed(format!("failed to touch session: {e}")))?;
     *cursor = history.len();
     Ok(())
-}
-
-fn build_editor(history_path: Option<&Path>) -> Reedline {
-    let editor = Reedline::create();
-    let Some(path) = history_path else {
-        return editor;
-    };
-    match FileBackedHistory::with_file(HISTORY_SIZE, path.to_path_buf()) {
-        Ok(history) => editor.with_history(Box::new(history)),
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to open reedline history file — continuing without persistence",
-            );
-            editor
-        }
-    }
 }
 
 fn print_history(messages: &[Message], theme: &Theme) {

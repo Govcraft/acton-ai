@@ -35,6 +35,14 @@ pub enum PersistenceErrorKind {
         /// Error message from database
         message: String,
     },
+    /// Another process kept the database busy for longer than this one
+    /// was prepared to wait. Nothing is wrong with the file.
+    Busy {
+        /// What this process was doing when it gave up.
+        operation: String,
+        /// How long it waited, in seconds.
+        waited_secs: u64,
+    },
     /// Query execution failed
     QueryFailed {
         /// The operation that failed
@@ -136,6 +144,21 @@ impl PersistenceError {
         })
     }
 
+    /// Creates the error for a database another process kept busy.
+    #[must_use]
+    pub fn busy(operation: impl Into<String>, waited_secs: u64) -> Self {
+        Self::new(PersistenceErrorKind::Busy {
+            operation: operation.into(),
+            waited_secs,
+        })
+    }
+
+    /// Returns true if another process kept the database busy.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(*self.kind, PersistenceErrorKind::Busy { .. })
+    }
+
     /// Creates a query failed error.
     #[must_use]
     pub fn query_failed(operation: impl Into<String>, message: impl Into<String>) -> Self {
@@ -234,6 +257,7 @@ impl PersistenceError {
             *self.kind,
             PersistenceErrorKind::ConnectionError { .. }
                 | PersistenceErrorKind::TransactionFailed { .. }
+                | PersistenceErrorKind::Busy { .. }
         )
     }
 
@@ -275,6 +299,16 @@ impl fmt::Display for PersistenceError {
                     f,
                     "failed to initialize database schema: {}; database may be corrupted",
                     message
+                )
+            }
+            PersistenceErrorKind::Busy {
+                operation,
+                waited_secs,
+            } => {
+                write!(
+                    f,
+                    "could not {operation}: another process kept the database busy for \
+                     {waited_secs}s; the database is intact, run the command again"
                 )
             }
             PersistenceErrorKind::QueryFailed { operation, message } => {

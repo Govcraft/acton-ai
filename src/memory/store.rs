@@ -992,12 +992,7 @@ fn configure_init_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
 async fn initialize_database(
     config: &PersistenceConfig,
 ) -> Result<(Database, Connection), PersistenceError> {
-    let db = persistence::open_database(config).await?;
-    let conn = db
-        .connect()
-        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
-    persistence::initialize_schema(&conn).await?;
-    Ok((db, conn))
+    persistence::connect(config).await
 }
 
 // -----------------------------------------------------------------------------

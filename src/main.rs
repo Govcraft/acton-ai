@@ -11,6 +11,17 @@
 use acton_ai::cli::Cli;
 use clap::Parser;
 
+/// The static Linux build brings its own allocator. musl's has one lock for
+/// the whole process, and it made an evaluation with long inputs, eight
+/// trials at a time, take 24 seconds instead of 6.
+///
+/// An allocator that reserves a large range of addresses up front, as
+/// mimalloc does, cannot be used: this binary is also the sandbox's child,
+/// where the reservation counts against `max_memory_mb`.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() {
     // Sandbox runner mode: re-execed child from ProcessSandbox. Never returns
     // when the runner env var is set. Must run before any actor/tokio runtime
