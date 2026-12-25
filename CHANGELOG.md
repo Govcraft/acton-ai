@@ -12,6 +12,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls, token usage, rate limits and broken streams, and records every
   request the agent sent. See the
   [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
+- The [crash recovery example](examples/crash_recovery.rs) kills an agent
+  mid-task, restarts it and checks the result: no finished tool call ran
+  twice, the audit trail verifies and the spending cap refuses. It runs
+  without a model, and it reports one limit: a budget is counted per process,
+  so a restart does not count what was spent before it.
 - `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
   Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
 - The CLI adds the project's `AGENTS.md` files to the system prompt of every
@@ -39,6 +44,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The audit trail starts on exFAT and FAT32, which have no hard links
+  ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
+  identity is still never written partially and never replaces another. On a
+  filesystem that can neither hard-link nor rename without replacing, such as
+  FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
+  caller holding the trail lock for the second promise. The runtime does.
 - Tools reach the model in the same order on every run. Built-in, MCP and
   skill tools were kept in unordered maps, so two runs with the same seed
   sent different prompts and a provider's prompt cache could not hit. They
