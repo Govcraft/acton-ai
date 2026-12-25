@@ -111,7 +111,9 @@ pub const DEFAULT_MAX_REPEATED_ROUNDS: usize = 6;
 const MAX_EMPTY_ANSWERS: u32 = 2;
 
 /// What the model is told when it ends its turn with an empty reply.
-const EMPTY_ANSWER_NUDGE: &str = "Your last reply was empty. If the task is finished, reply     with a short summary of what you did and what the result is. If it is not finished,     carry on with it.";
+const EMPTY_ANSWER_NUDGE: &str = "Your last reply was empty. If the task is finished, reply \
+    with a short summary of what you did and what the result is. If it is not finished, \
+    carry on with it.";
 
 /// Nudge appended when an extraction round ends in prose instead of a
 /// recorded answer. Sent once per extraction, immediately before the round
@@ -2696,6 +2698,16 @@ mod tests {
         assert!(correction.contains("shorter call"), "{correction}");
         assert!(correction.contains("`bash`"), "{correction}");
         assert!(!correction.contains("API response"), "{correction}");
+    }
+
+    #[test]
+    fn what_the_model_is_told_has_no_runs_of_spaces() {
+        // A line continuation lost in a string leaves the next line's
+        // indentation in the text the model reads.
+        assert!(!EMPTY_ANSWER_NUDGE.contains("  "), "{EMPTY_ANSWER_NUDGE:?}");
+        assert!(!STRUCTURED_OUTPUT_NUDGE.contains("  "));
+        let note = progress::repeat_note(2, 4);
+        assert!(!note.contains("  "), "{note:?}");
     }
 
     #[test]
