@@ -5007,12 +5007,12 @@ async fn resolve_context_windows(
         .iter()
         .filter(|(name, seed)| !settings.settles(name) && seed.needs_asking())
         .filter_map(|(name, _)| Some((name.clone(), providers.get(name)?.clone())))
-        .map(|(name, provider)| async move {
-            let described = provider
-                .ask_with_timeout(DescribeModel, acton_llm::limits::MODEL_LIMITS_TIMEOUT)
-                .await
-                .ok();
-            (name, described)
+        .map(|(name, provider)| {
+            let model = seeds.get(&name).map(|seed| seed.model.clone());
+            async move {
+                let described = describe_model(&provider, &name, model.as_deref()).await;
+                (name, described)
+            }
         });
     let described: HashMap<String, Option<ModelDescription>> =
         futures::future::join_all(asked).await.into_iter().collect();
@@ -5054,6 +5054,35 @@ async fn resolve_context_windows(
             Some((name, (window, source)))
         })
         .collect()
+}
+
+/// How long a provider may take to describe its model before the wait is
+/// announced.
+const SLOW_DESCRIPTION: Duration = Duration::from_secs(2);
+
+/// Asks a provider what its model takes, and says so when the answer is slow.
+///
+/// A local server can take a minute: Ollama loads the model before it can
+/// say what the model is loaded with. A launch that sits silent that long
+/// looks hung, so the wait is logged where the user will see it.
+async fn describe_model(
+    provider: &ActorHandle,
+    name: &str,
+    model: Option<&str>,
+) -> Option<ModelDescription> {
+    let ask = provider.ask_with_timeout(DescribeModel, acton_llm::limits::MODEL_LIMITS_TIMEOUT);
+    tokio::pin!(ask);
+    if let Ok(answer) = tokio::time::timeout(SLOW_DESCRIPTION, &mut ask).await {
+        return answer.ok();
+    }
+    tracing::warn!(
+        provider = %name,
+        model = model.unwrap_or_default(),
+        "waiting for the provider's server to say how much context the model has; a local \
+         server may be loading the model first, which can take a minute. Set \
+         `context_window_tokens` on the provider to skip this",
+    );
+    ask.await.ok()
 }
 
 /// Resolves one provider's [`ContextWindow`].

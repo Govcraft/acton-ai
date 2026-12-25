@@ -31,7 +31,7 @@ def model_sizes(monkeypatch):
     sizes = {"anthropic/claude-opus-5-6": 200_000, "openai/gpt-4o-mini": 100_000}
 
     def get_model_info(model):
-        if model == "listed/without-a-size":
+        if model == "openai/listed-without-a-size":
             return {"max_input_tokens": None}
         if model not in sizes:
             raise Exception("This model isn't mapped yet.")
@@ -91,7 +91,6 @@ def test_any_openai_compatible_endpoint_works_with_a_base_url(tmp_path):
         "model": "some/model",
         "api_key_env": "TOGETHER_API_KEY",
         "base_url": "https://example.test/v1",
-        "context_window_tokens": 128_000,
     }
 
 
@@ -355,10 +354,12 @@ def test_a_reply_limit_reaches_the_provider_settings(tmp_path):
     ("model", "options", "expected"),
     [
         ("openai/gpt-4o-mini", {}, 100_000),
-        # Not known to LiteLLM: large enough to work in, never acton-ai's 8192.
-        ("local/my-model", {"api_base": "http://127.0.0.1:8080/v1"}, 128_000),
-        ("listed/without-a-size", {"api_base": "https://example.test/v1"}, 128_000),
-        # An Ollama server cuts a longer prompt short without an error.
+        # Listed without a size: large enough to work in, never acton-ai's 8192.
+        ("openai/listed-without-a-size", {}, 128_000),
+        # A server of your own is asked by acton-ai what the model is loaded
+        # with. A size written here would win over its answer.
+        ("local/my-model", {"api_base": "http://127.0.0.1:8080/v1"}, None),
+        ("openai/gpt-4o-mini", {"api_base": "https://example.test/v1"}, None),
         ("ollama/my-model", {}, None),
         # The option wins everywhere.
         ("ollama/my-model", {"context_window": "32768"}, 32_768),
