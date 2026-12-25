@@ -252,10 +252,11 @@ Makes targeted string replacements in a file.
 - `old_string` and `new_string` must be different. If they are the same, the error says that nothing would change and whether the file already has that text, with its line.
 - An edit that cannot be made is answered with what the file holds, so the model has something to act on instead of sending the call again. When `old_string` is not in the file, the error is one of these, in this order:
   - the lines that have the same text with different whitespace (indentation, tabs, line endings), quoted with their numbers;
+  - word that `old_string` spells a line break or a tab as two characters, a backslash and the letter `n` or `t`, when the text is in the file once those are read as the real characters, with the lines quoted;
   - word that `new_string` is already in the file, and at which line, so the edit looks already made (only for a `new_string` of 12 characters or more that is not itself part of `old_string`, as it is in an edit that removes text);
-  - the closest lines the file has, quoted with their numbers;
+  - the closest text the file has, quoted with its line numbers;
   - word that nothing in the file is close.
-  At most six lines are quoted, each cut at 160 characters.
+  At most six lines are quoted, with at most 160 characters of each. A line can be a whole paragraph: text is looked for inside a long line too, and the part quoted is the part that is close, kept around the place where it first differs from `old_string`, with `...` where the line was cut. The closest text is looked for in the first 50,000 lines or 4 MB of the file; past that, the error says the file was too large to search in full instead of saying nothing is close.
 - With `replace_all`, a match that is part of a longer word is replaced like any other: replacing `long` also changes `longtable`. When some matches were whole words and others were not, the result carries a `warning` that names up to five of the longer words with their lines. The edit is still made. A call whose every match is part of a longer word, such as renaming a prefix, gets no warning.
 - Returns a simple diff-style output showing what changed.
 - Marked as requiring sandbox (`sandboxed: true`).

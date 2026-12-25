@@ -222,8 +222,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is recorded as before. `Plan::next_open()` returns that step.
 - `edit_file` answers an edit it cannot make with what the file holds. When
   `old_string` is not in the file, the error quotes the lines that differ
-  from it only in whitespace, or says that `new_string` is already there, or
-  quotes the closest lines, each with line numbers. When `old_string` and
+  from it only in whitespace, or says that it spells a line break as a
+  backslash and a letter, or says that `new_string` is already there, or
+  quotes the closest text, each with line numbers. Inside a long line, such
+  as a paragraph kept on one line, it quotes the part that is close. When
+  `old_string` and
   `new_string` are the same, it says that nothing would change and whether
   the file already has that text. When `old_string` is found more than once,
   it names the lines. A `replace_all` that changed whole words in some places

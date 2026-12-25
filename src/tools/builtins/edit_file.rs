@@ -411,6 +411,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_close_to_part_of_a_long_line_is_answered_with_that_part() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("essay.tex");
+        let filler = "Nothing of note happens in this sentence at all. ".repeat(20);
+        fs::write(
+            &path,
+            format!("{filler}The committee met on a Tuesday in the old hall. {filler}\n"),
+        )
+        .unwrap();
+
+        let error = EditFileTool::new()
+            .execute(json!({
+                "path": path.to_str().unwrap(),
+                "old_string": "The committee met on a Thursday in the old hall.",
+                "new_string": "The committee met in the old hall."
+            }))
+            .await
+            .expect_err("the file says Tuesday");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("The closest text is at line 1:"),
+            "{message}"
+        );
+        assert!(
+            message.contains("The committee met on a Tuesday in the old hall."),
+            "{message}"
+        );
+        assert!(
+            !message.contains("nothing in the file is close"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_break_sent_as_a_backslash_and_a_letter_is_answered_with_that() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.txt");
+        fs::write(&path, "first\nsecond\nthird\n").unwrap();
+
+        let error = EditFileTool::new()
+            .execute(json!({
+                "path": path.to_str().unwrap(),
+                "old_string": "first\\nsecond",
+                "new_string": "first\\n2nd"
+            }))
+            .await
+            .expect_err("the file has a line break, not a backslash and an n");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("a backslash followed by the letter n where the file has none"),
+            "{message}"
+        );
+        assert!(message.contains("the text is at lines 1 to 2"), "{message}");
+    }
+
+    #[tokio::test]
     async fn text_found_twice_is_answered_with_the_lines() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.txt");
