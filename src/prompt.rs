@@ -2062,6 +2062,14 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
                     .join(", ")
             ),
         )),
+        BudgetDecision::LedgerUnavailable { ledger, reason } => Err(ActonAIError::configuration(
+            "budget.ledger",
+            format!(
+                "the spend ledger at {ledger} could not be written ({reason}), so spending can \
+                 no longer be carried across a restart; no further requests are sent until the \
+                 file is writable and the process is restarted"
+            ),
+        )),
     }
 }
 

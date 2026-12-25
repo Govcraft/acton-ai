@@ -3194,6 +3194,7 @@ impl ActonAIBuilder {
         // is a cap that would not have held, and discovering that after the
         // first request is discovering it too late.
         let budget = self.resolve_budget()?;
+        let budget_ledger = self.resolve_budget_ledger();
         if let Some(ref budget) = budget {
             if !self.usage_tracking.unwrap_or(true) {
                 return Err(ActonAIError::configuration(
@@ -3417,10 +3418,31 @@ impl ActonAIBuilder {
         // very totals it exists to keep.
         let pricing = self.pricing.clone();
         let accountant = if self.usage_tracking.unwrap_or(true) {
-            let handle = crate::accounting::CostAccountant::spawn(
+            // A budget that keeps a ledger file reads it back here, before
+            // the accountant exists, so the first budget check already
+            // counts what earlier processes spent. A file that cannot be
+            // opened or read fails the launch.
+            let ledger = match budget_ledger {
+                Some(path) => {
+                    let mut journal = crate::accounting::SpendJournal::open(&path).await?;
+                    let records = std::mem::take(&mut journal.records);
+                    let writer =
+                        crate::accounting::SpendJournal::spawn(&mut runtime, journal).await;
+                    let ledger = crate::accounting::DurableLedger::rebuild(
+                        &records,
+                        &self.pricing,
+                        writer,
+                        path,
+                    )?;
+                    Some(ledger)
+                }
+                None => None,
+            };
+            let handle = crate::accounting::CostAccountant::spawn_with_ledger(
                 &mut runtime,
                 self.pricing,
                 budget.clone(),
+                ledger,
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -3692,6 +3714,18 @@ impl ActonAIBuilder {
             .as_ref()
             .map(crate::config::BudgetFileConfig::to_budget)
             .transpose()
+    }
+
+    /// Resolves where the budget keeps its ledger, from the same source the
+    /// budget itself came from.
+    fn resolve_budget_ledger(&self) -> Option<std::path::PathBuf> {
+        match self.budget {
+            Some(ref budget) => budget.ledger_path().map(std::path::Path::to_path_buf),
+            None => self
+                .budget_file
+                .as_ref()
+                .and_then(|file| file.ledger.clone()),
+        }
     }
 
     /// Resolves the effective tool policy: builder first, then
@@ -5546,6 +5580,7 @@ mod tests {
     async fn a_builder_budget_replaces_the_toml_section_wholesale() {
         let config = crate::config::ActonAIConfig {
             budget: Some(crate::config::BudgetFileConfig {
+                ledger: None,
                 total_usd: Some(99.0),
                 warn_at_percent: Some(10),
                 allow_unpriced: Some(true),
@@ -5585,6 +5620,7 @@ mod tests {
     async fn the_toml_budget_applies_when_the_builder_sets_none() {
         let config = crate::config::ActonAIConfig {
             budget: Some(crate::config::BudgetFileConfig {
+                ledger: None,
                 total_usd: Some(7.0),
                 warn_at_percent: None,
                 allow_unpriced: None,

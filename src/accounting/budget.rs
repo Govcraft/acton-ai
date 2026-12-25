@@ -38,6 +38,7 @@ pub use acton_inference_accounting::{
     DEFAULT_WARN_AT_PERCENT,
 };
 use acton_reactive::prelude::*;
+use std::path::{Path, PathBuf};
 
 /// A spending ceiling, in dollars, as a caller writes it.
 ///
@@ -62,7 +63,11 @@ use acton_reactive::prelude::*;
 /// # let _ = (simple, detailed, per_provider);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Budget(SpendingBudget);
+pub struct Budget {
+    caps: SpendingBudget,
+    /// The file spending is kept in, when it should survive a restart.
+    ledger: Option<PathBuf>,
+}
 
 impl Budget {
     /// A process-wide cap of `dollars`, across every provider.
@@ -75,7 +80,10 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn usd(dollars: f64) -> Self {
-        Self(SpendingBudget::usd(dollars))
+        Self {
+            caps: SpendingBudget::usd(dollars),
+            ledger: None,
+        }
     }
 
     /// A cap on one provider, with no process-wide ceiling.
@@ -94,7 +102,10 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn for_provider(name: impl Into<String>, dollars: f64) -> Self {
-        Self(SpendingBudget::for_provider(name, dollars))
+        Self {
+            caps: SpendingBudget::for_provider(name, dollars),
+            ledger: None,
+        }
     }
 
     /// Sets (or replaces) the process-wide cap.
@@ -107,7 +118,10 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn total_usd(self, dollars: f64) -> Self {
-        Self(self.0.total_usd(dollars))
+        Self {
+            caps: self.caps.total_usd(dollars),
+            ledger: self.ledger,
+        }
     }
 
     /// Adds a cap on one configured provider. Repeatable; the last value for
@@ -130,7 +144,10 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn provider(self, name: impl Into<String>, dollars: f64) -> Self {
-        Self(self.0.provider(name, dollars))
+        Self {
+            caps: self.caps.provider(name, dollars),
+            ledger: self.ledger,
+        }
     }
 
     /// Warns once per scope when spending crosses this percentage of a cap.
@@ -146,7 +163,10 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn warn_at_percent(self, percent: u8) -> Self {
-        Self(self.0.warn_at_percent(percent))
+        Self {
+            caps: self.caps.warn_at_percent(percent),
+            ledger: self.ledger,
+        }
     }
 
     /// Counts usage that cannot be priced as `$0` instead of refusing it.
@@ -165,7 +185,43 @@ impl Budget {
     /// ```
     #[must_use]
     pub fn allow_unpriced(self) -> Self {
-        Self(self.0.allow_unpriced())
+        Self {
+            caps: self.caps.allow_unpriced(),
+            ledger: self.ledger,
+        }
+    }
+
+    /// Keeps spending in a file at `path`, so the cap survives a restart.
+    ///
+    /// Without this, spending is counted in memory and a new process starts
+    /// from zero. With it, every request is written to the file as it is
+    /// recorded, and a process that starts later counts what is already
+    /// there. The file is created when it does not exist.
+    ///
+    /// The cap then covers everything in the file. It does not reset on its
+    /// own: to start a new period, point at a new file. One process should
+    /// use a file at a time; two at once each count only their own spending
+    /// on top of what the file held when they started.
+    ///
+    /// If the file cannot be opened the launch fails. If a write to it
+    /// fails later, no further requests are sent.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::Budget;
+    ///
+    /// let budget = Budget::usd(5.00).ledger("spend.db");
+    /// assert_eq!(budget.ledger_path().unwrap().to_str(), Some("spend.db"));
+    /// ```
+    #[must_use]
+    pub fn ledger(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ledger = Some(path.into());
+        self
+    }
+
+    /// The file spending is kept in, if [`ledger`](Self::ledger) was called.
+    #[must_use]
+    pub fn ledger_path(&self) -> Option<&Path> {
+        self.ledger.as_deref()
     }
 
     /// Validates the caps and converts dollars into integer micro-USD.
@@ -186,7 +242,7 @@ impl Budget {
     /// assert!(Budget::usd(5.00).warn_at_percent(120).to_config().is_err());
     /// ```
     pub fn to_config(&self) -> Result<BudgetConfig, ActonAIError> {
-        self.0
+        self.caps
             .to_config()
             .map_err(|error| ActonAIError::configuration(error.field, error.reason))
     }

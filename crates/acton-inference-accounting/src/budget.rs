@@ -404,6 +404,27 @@ impl Spend {
         spend
     }
 
+    /// Builds a snapshot from amounts that are already priced, such as the
+    /// balances of a [`SpendLedger`](crate::SpendLedger).
+    ///
+    /// Amounts for the same provider are added together.
+    #[must_use]
+    pub fn from_priced(
+        priced: impl IntoIterator<Item = (String, u64)>,
+        unpriced: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut spend = Self::default();
+        for (name, microusd) in priced {
+            let slot = spend.by_provider.entry(name).or_default();
+            *slot = slot.saturating_add(microusd);
+            spend.total_microusd = spend.total_microusd.saturating_add(microusd);
+        }
+        spend.unpriced = unpriced.into_iter().collect();
+        spend.unpriced.sort();
+        spend.unpriced.dedup();
+        spend
+    }
+
     /// Sum of the priced usage across providers in micro-USD.
     #[must_use]
     pub fn total_microusd(&self) -> u64 {
@@ -450,6 +471,15 @@ pub enum BudgetDecision {
     Unpriced {
         /// The providers whose usage could not be priced, sorted.
         providers: Vec<String>,
+    },
+    /// The budget keeps a ledger file and a write to it failed, so spend
+    /// would be forgotten by the next process. [`decide`] never returns
+    /// this; whoever owns the file does.
+    LedgerUnavailable {
+        /// Where the ledger file is.
+        ledger: String,
+        /// What went wrong.
+        reason: String,
     },
 }
 

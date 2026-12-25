@@ -1,0 +1,369 @@
+//! The spend journal: the file a budget's ledger is kept in.
+//!
+//! # Why an actor
+//!
+//! The file has one writer. The [`CostAccountant`](super::CostAccountant)
+//! decides what was spent and tells this actor; this actor owns the database
+//! connection and does the writing. The accountant never waits for it. A
+//! write that fails comes back to the accountant as a [`SpendNotStored`]
+//! message, which is how the accountant learns the file can no longer be
+//! trusted.
+//!
+//! Writes are handled one at a time with `mutate_on`, so rows reach the file
+//! in the order the accountant posted them.
+//!
+//! # What the file holds
+//!
+//! One row per model request: its key, provider, model, tokens, and what it
+//! cost at the rates in force when it was recorded. Rows are only ever
+//! added. The key is unique, so a request written twice is stored once.
+
+use crate::accounting::ledger::SpendRecord;
+use crate::error::ActonAIError;
+use acton_reactive::prelude::*;
+use libsql::{Connection, Database};
+use std::path::{Path, PathBuf};
+
+/// The layout this build writes. Stored in the file as `user_version`.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Asks the journal to store one record.
+#[acton_message]
+pub(crate) struct AppendSpend {
+    /// The record to store.
+    pub(crate) record: SpendRecord,
+}
+
+/// Tells the accountant a record could not be written.
+#[acton_message]
+pub(crate) struct SpendNotStored {
+    /// The key of the record that was lost.
+    pub(crate) key: String,
+    /// What the database said.
+    pub(crate) reason: String,
+}
+
+/// An open journal and everything it held when it was opened.
+pub(crate) struct OpenJournal {
+    database: Database,
+    connection: Connection,
+    path: PathBuf,
+    /// Every stored record, oldest first.
+    pub(crate) records: Vec<SpendRecord>,
+}
+
+#[cfg(test)]
+impl OpenJournal {
+    /// Removes the table, so every later write fails.
+    pub(crate) async fn break_for_test(&self) {
+        self.connection
+            .execute("DROP TABLE spend", ())
+            .await
+            .expect("the table can be dropped");
+    }
+}
+
+/// State owned by the journal actor.
+#[acton_actor]
+pub(crate) struct SpendJournal {
+    /// Kept so the connection outlives nothing it depends on.
+    database: Option<Database>,
+    connection: Option<Connection>,
+    path: PathBuf,
+}
+
+impl SpendJournal {
+    /// Opens the file at `path`, creating it when absent, and reads back
+    /// every record.
+    ///
+    /// Run during launch, before any actor exists, so a file that cannot be
+    /// opened or read fails the launch instead of a later request.
+    pub(crate) async fn open(path: &Path) -> Result<OpenJournal, ActonAIError> {
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            ActonAIError::configuration(
+                "budget.ledger",
+                format!("the spend ledger at {} {what}: {error}", path.display()),
+            )
+        };
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| failed("has no directory and one could not be made", &error))?;
+        }
+
+        let database = libsql::Builder::new_local(path)
+            .build()
+            .await
+            .map_err(|error| failed("could not be opened", &error))?;
+        let connection = database
+            .connect()
+            .map_err(|error| failed("could not be opened", &error))?;
+
+        let version = read_version(&connection)
+            .await
+            .map_err(|error| failed("could not be read", &error))?;
+        if version > SCHEMA_VERSION {
+            return Err(failed(
+                "cannot be used",
+                &format!(
+                    "it was written by a newer version (layout {version}, this build reads \
+                     {SCHEMA_VERSION})"
+                ),
+            ));
+        }
+
+        initialize(&connection)
+            .await
+            .map_err(|error| failed("could not be prepared", &error))?;
+        let records = read_all(&connection)
+            .await
+            .map_err(|error| failed("could not be read", &error))?;
+
+        Ok(OpenJournal {
+            database,
+            connection,
+            path: path.to_path_buf(),
+            records,
+        })
+    }
+
+    /// Starts the actor that writes to an open journal.
+    pub(crate) async fn spawn(runtime: &mut ActorRuntime, journal: OpenJournal) -> ActorHandle {
+        let mut builder = runtime.new_actor_with_name::<SpendJournal>("spend_journal".to_string());
+        builder.model.database = Some(journal.database);
+        builder.model.connection = Some(journal.connection);
+        builder.model.path = journal.path;
+
+        // One write at a time, in arrival order. The reply goes to whoever
+        // sent the record, and only when the write failed: a stored row
+        // needs no answer.
+        builder.mutate_on::<AppendSpend>(|actor, envelope| {
+            let reply = envelope.reply_envelope();
+            let record = envelope.message().record.clone();
+            let connection = actor.model.connection.clone();
+            let path = actor.model.path.clone();
+            Reply::pending(async move {
+                let outcome = match connection {
+                    Some(connection) => append(&connection, &record)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    None => Err("the journal has no open connection".to_owned()),
+                };
+                if let Err(reason) = outcome {
+                    tracing::error!(
+                        ledger = %path.display(),
+                        key = %record.key,
+                        %reason,
+                        "a spend record could not be written"
+                    );
+                    reply
+                        .send(SpendNotStored {
+                            key: record.key,
+                            reason,
+                        })
+                        .await;
+                }
+            })
+        });
+
+        builder.start().await
+    }
+}
+
+/// Reads the layout version the file declares. A new file declares `0`.
+async fn read_version(connection: &Connection) -> Result<i64, libsql::Error> {
+    let mut rows = connection.query("PRAGMA user_version", ()).await?;
+    match rows.next().await? {
+        Some(row) => row.get::<i64>(0),
+        None => Ok(0),
+    }
+}
+
+/// Creates the table and asks the database to flush every commit to disk.
+async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
+    // A commit that returns has reached the disk. This is what lets a
+    // process that is killed right after a request still find it on restart.
+    let mut rows = connection.query("PRAGMA synchronous = FULL", ()).await?;
+    while rows.next().await?.is_some() {}
+
+    connection
+        .execute(
+            "CREATE TABLE IF NOT EXISTS spend (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                usage TEXT NOT NULL,
+                cost_microusd INTEGER,
+                posted_at_ms INTEGER NOT NULL
+            )",
+            (),
+        )
+        .await?;
+    connection
+        .execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
+        .await?;
+    Ok(())
+}
+
+/// Reads every record, oldest first.
+async fn read_all(connection: &Connection) -> Result<Vec<SpendRecord>, String> {
+    let mut rows = connection
+        .query(
+            "SELECT key, provider, model, usage, cost_microusd, posted_at_ms
+             FROM spend ORDER BY seq",
+            (),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().await.map_err(|error| error.to_string())? {
+        let read = |error: libsql::Error| error.to_string();
+        let key = row.get::<String>(0).map_err(read)?;
+        let usage = row.get::<String>(3).map_err(read)?;
+        let cost = row.get::<Option<i64>>(4).map_err(read)?;
+        records.push(SpendRecord {
+            provider: row.get::<String>(1).map_err(read)?,
+            model: row.get::<String>(2).map_err(read)?,
+            usage: serde_json::from_str(&usage)
+                .map_err(|error| format!("record '{key}' has unreadable token counts: {error}"))?,
+            cost_microusd: cost
+                .map(|cost| {
+                    u64::try_from(cost)
+                        .map_err(|_| format!("record '{key}' has a negative cost ({cost})"))
+                })
+                .transpose()?,
+            posted_at_ms: row.get::<i64>(5).map_err(read)?,
+            key,
+        });
+    }
+    Ok(records)
+}
+
+/// Stores one record. A key that is already stored is left as it is.
+async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), String> {
+    let usage = serde_json::to_string(&record.usage).map_err(|error| error.to_string())?;
+    let cost = record
+        .cost_microusd
+        .map(|cost| {
+            i64::try_from(cost).map_err(|_| format!("a cost of {cost} micro-USD does not fit"))
+        })
+        .transpose()?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO spend
+                (key, provider, model, usage, cost_microusd, posted_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            libsql::params![
+                record.key.as_str(),
+                record.provider.as_str(),
+                record.model.as_str(),
+                usage,
+                cost,
+                record.posted_at_ms
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::Usage;
+
+    fn record(key: &str, cost: Option<u64>) -> SpendRecord {
+        SpendRecord {
+            key: key.to_owned(),
+            provider: "claude".to_owned(),
+            model: "m".to_owned(),
+            usage: Usage {
+                input_tokens: 12,
+                output_tokens: 3,
+                ..Usage::default()
+            },
+            cost_microusd: cost,
+            posted_at_ms: 1_798_156_800_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_file_is_created_empty_in_a_directory_that_did_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("spend.db");
+
+        let journal = SpendJournal::open(&path).await.unwrap();
+
+        assert!(journal.records.is_empty());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn records_come_back_in_the_order_they_were_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let stored = [
+            record("b", Some(7)),
+            record("a", None),
+            record("c", Some(0)),
+        ];
+
+        let journal = SpendJournal::open(&path).await.unwrap();
+        for record in &stored {
+            append(&journal.connection, record).await.unwrap();
+        }
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records, stored);
+    }
+
+    #[tokio::test]
+    async fn a_key_stored_twice_keeps_the_first_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+
+        let journal = SpendJournal::open(&path).await.unwrap();
+        append(&journal.connection, &record("a", Some(7)))
+            .await
+            .unwrap();
+        append(&journal.connection, &record("a", Some(900)))
+            .await
+            .unwrap();
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records, [record("a", Some(7))]);
+    }
+
+    #[tokio::test]
+    async fn a_file_from_a_newer_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let journal = SpendJournal::open(&path).await.unwrap();
+        journal
+            .connection
+            .execute("PRAGMA user_version = 99", ())
+            .await
+            .unwrap();
+        drop(journal);
+
+        let error = SpendJournal::open(&path).await.err().unwrap().to_string();
+
+        assert!(error.contains("newer version"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_a_database_fails_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        std::fs::write(&path, "this is not a database, it is a sentence").unwrap();
+
+        let error = SpendJournal::open(&path).await.err().unwrap().to_string();
+
+        assert!(error.contains("spend ledger"), "{error}");
+    }
+}

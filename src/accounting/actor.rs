@@ -26,11 +26,14 @@
 use crate::accounting::budget::{
     self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetStatus, CheckBudget, Spend,
 };
+use crate::accounting::journal::{AppendSpend, SpendNotStored};
+use crate::accounting::ledger::{SpendLedger, SpendRecord};
 use crate::accounting::pricing::{CostBreakdown, PricingTable};
 use crate::messages::{Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Asks the accountant for a snapshot of everything tallied so far.
@@ -132,6 +135,66 @@ struct ModelTally {
     requests: u64,
 }
 
+/// A budget's ledger file, as the accountant holds it.
+///
+/// The accountant owns the in-memory ledger and makes every decision from
+/// it. The journal actor owns the file. Records travel one way, accountant
+/// to journal; only a failed write travels back.
+#[derive(Debug, Clone)]
+pub(crate) struct DurableLedger {
+    /// Everything spent against this file, by any process that used it.
+    book: SpendLedger,
+    /// The actor that writes records to the file.
+    journal: ActorHandle,
+    /// Where the file is, for messages.
+    path: PathBuf,
+    /// Why the ledger can no longer be trusted, once a write has failed.
+    failure: Option<String>,
+}
+
+impl DurableLedger {
+    /// Rebuilds the ledger from the records a journal held when it was
+    /// opened.
+    ///
+    /// A stored record keeps the cost it was given. One stored without a
+    /// cost is priced now if its provider has rates today, so that adding
+    /// the missing rates is enough to make the cap usable again.
+    pub(crate) fn rebuild(
+        records: &[SpendRecord],
+        pricing: &PricingTable,
+        journal: ActorHandle,
+        path: PathBuf,
+    ) -> Result<Self, crate::error::ActonAIError> {
+        let priced = records.iter().map(|record| {
+            let mut record = record.clone();
+            if record.cost_microusd.is_none() {
+                record.cost_microusd = pricing
+                    .cost_for(&record.provider, &record.usage)
+                    .map(|cost| cost.total_microusd);
+            }
+            record
+        });
+        let mut book = SpendLedger::new();
+        for record in priced {
+            book.post(&record).map_err(|error| {
+                crate::error::ActonAIError::configuration(
+                    "budget.ledger",
+                    format!(
+                        "the spend ledger at {} could not be read: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+        }
+        Ok(Self {
+            book,
+            journal,
+            path,
+            failure: None,
+        })
+    }
+}
+
 /// State owned by the cost accountant.
 #[acton_actor]
 pub struct CostAccountant {
@@ -148,6 +211,10 @@ pub struct CostAccountant {
     /// entirely: [`CheckBudget`] is never asked, and the fold does no extra
     /// work.
     budget: Option<BudgetConfig>,
+    /// The budget's ledger file, when it keeps one. With a ledger, spend is
+    /// read from it and so includes what earlier processes spent. Without
+    /// one, spend is priced from this process's tallies.
+    ledger: Option<DurableLedger>,
 }
 
 impl CostAccountant {
@@ -163,6 +230,16 @@ impl CostAccountant {
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
     ) -> ActorHandle {
+        Self::spawn_with_ledger(runtime, pricing, budget, None).await
+    }
+
+    /// Spawns the accountant with a budget that keeps a ledger file.
+    pub(crate) async fn spawn_with_ledger(
+        runtime: &mut ActorRuntime,
+        pricing: PricingTable,
+        budget: Option<BudgetConfig>,
+        ledger: Option<DurableLedger>,
+    ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
 
@@ -171,6 +248,7 @@ impl CostAccountant {
         // anything at all.
         builder.model.pricing = pricing;
         builder.model.budget = budget;
+        builder.model.ledger = ledger;
 
         configure_handlers(&mut builder);
 
@@ -197,24 +275,85 @@ impl CostAccountant {
     ///
     /// The before/after pricing pass only happens when a budget exists, so
     /// the unbudgeted fold stays exactly as cheap as it was.
-    fn record_and_detect(&mut self, report: &UsageReport) -> Vec<BudgetEvent> {
+    ///
+    /// With a ledger, the report is also posted to it, and the record to
+    /// store is returned for the journal.
+    fn record_and_detect(
+        &mut self,
+        report: &UsageReport,
+        now_ms: i64,
+    ) -> (Vec<BudgetEvent>, Option<SpendRecord>) {
         let Some(budget) = self.budget.clone() else {
             self.record(report);
-            return Vec::new();
+            return (Vec::new(), None);
         };
 
         let before = self.spend();
+        let cost_before = self.provider_cost(&report.provider);
         self.record(report);
+        let stored = self.post_to_ledger(report, cost_before, now_ms);
         let after = self.spend();
 
-        budget::crossings(&budget, &before, &after)
+        (budget::crossings(&budget, &before, &after), stored)
+    }
+
+    /// What this process's tally for one provider costs at today's rates, or
+    /// `None` when the provider has no rates.
+    fn provider_cost(&self, provider: &str) -> Option<u64> {
+        let usage = self
+            .by_provider
+            .get(provider)
+            .map(|tally| tally.usage)
+            .unwrap_or_default();
+        self.pricing
+            .cost_for(provider, &usage)
+            .map(|cost| cost.total_microusd)
+    }
+
+    /// Posts a report that has just been folded in to the ledger.
+    ///
+    /// The cost recorded is how much the report raised the provider's
+    /// priced tally. Adding those up gives exactly the figure `usage()`
+    /// shows, with no rounding lost between requests.
+    fn post_to_ledger(
+        &mut self,
+        report: &UsageReport,
+        cost_before: Option<u64>,
+        now_ms: i64,
+    ) -> Option<SpendRecord> {
+        let cost_after = self.provider_cost(&report.provider);
+        let ledger = self.ledger.as_mut()?;
+        let record = SpendRecord {
+            key: report.correlation_id.to_string(),
+            provider: report.provider.clone(),
+            model: report.model.clone(),
+            usage: report.usage,
+            cost_microusd: cost_after.map(|after| after.saturating_sub(cost_before.unwrap_or(0))),
+            posted_at_ms: now_ms,
+        };
+        match ledger.book.post(&record) {
+            Ok(true) => Some(record),
+            // Already counted: the same request reported twice.
+            Ok(false) => None,
+            Err(error) => {
+                tracing::error!(ledger = %ledger.path.display(), %error, "spend not recorded");
+                ledger.failure = Some(error.to_string());
+                None
+            }
+        }
     }
 
     /// Prices the tallies into spend per scope.
     ///
     /// Uses the same snapshot-time pricing [`Self::snapshot`] does, so a cap
     /// is compared against exactly the figure `usage()` reports.
+    ///
+    /// With a ledger the figure comes from it instead, so it includes what
+    /// earlier processes spent and keeps the cost each request was given.
     fn spend(&self) -> Spend {
+        if let Some(ledger) = &self.ledger {
+            return ledger.book.spend();
+        }
         Spend::from_usage(
             &self.pricing,
             self.by_provider
@@ -224,7 +363,18 @@ impl CostAccountant {
     }
 
     /// Decides whether one more request to `provider` may go out.
+    ///
+    /// Once a write to the ledger file has failed, every request is refused:
+    /// spend the file does not hold would be forgotten by the next process.
     fn check(&self, provider: &str) -> BudgetDecision {
+        if let Some(ledger) = &self.ledger {
+            if let Some(reason) = &ledger.failure {
+                return BudgetDecision::LedgerUnavailable {
+                    ledger: ledger.path.display().to_string(),
+                    reason: reason.clone(),
+                };
+            }
+        }
         self.budget
             .as_ref()
             .map_or(BudgetDecision::Allowed, |budget| {
@@ -292,8 +442,19 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // asynchronous thing it can produce is a broadcast, which is a *send* —
     // asking anything from `mutate_on` would deadlock the message loop.
     builder.mutate_on::<UsageReport>(|actor, envelope| {
-        let events = actor.model.record_and_detect(envelope.message());
-        if events.is_empty() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (events, record) = actor.model.record_and_detect(envelope.message(), now_ms);
+        // Addressed so that a failed write comes back to this actor as a
+        // message. The accountant never waits for the journal.
+        let to_journal = record
+            .zip(actor.model.ledger.as_ref())
+            .map(|(record, ledger)| {
+                (
+                    envelope.new_envelope(&ledger.journal.reply_address()),
+                    record,
+                )
+            });
+        if events.is_empty() && to_journal.is_none() {
             return Reply::ready();
         }
 
@@ -301,11 +462,26 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         // `Fn`, so it cannot hold a borrow of the model across the await.
         let broker = actor.broker().clone();
         Reply::pending(async move {
+            if let Some((journal, record)) = to_journal {
+                journal.send(AppendSpend { record }).await;
+            }
             for event in events {
                 tracing::warn!(%event, "budget event");
                 broker.broadcast(event).await;
             }
         })
+    });
+
+    // The journal could not write a record. From here on the file is behind
+    // what was really spent, so the accountant stops allowing requests.
+    builder.mutate_on::<SpendNotStored>(|actor, envelope| {
+        let lost = envelope.message();
+        if let Some(ledger) = actor.model.ledger.as_mut() {
+            ledger.failure.get_or_insert_with(|| {
+                format!("record '{}' was not written: {}", lost.key, lost.reason)
+            });
+        }
+        Reply::ready()
     });
 
     // Reads answer through the reply envelope from `act_on`, so several
@@ -685,11 +861,15 @@ mod tests {
         let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(4.00));
 
         // $2.70 of $4.00 is 67% — under the default 80% warning.
-        let quiet = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let quiet = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert!(quiet.is_empty(), "events = {quiet:?}");
 
         // $3.30 total is 82%: the warning fires, the cap does not.
-        let warned = accountant.record_and_detect(&report("claude", "sonnet", 200_000, 0));
+        let warned = accountant
+            .record_and_detect(&report("claude", "sonnet", 200_000, 0), 0)
+            .0;
         assert_eq!(warned.len(), 1, "events = {warned:?}");
         assert!(matches!(
             warned[0],
@@ -700,12 +880,16 @@ mod tests {
         ));
 
         // Past the cap: exceeded fires, the warning does not fire twice.
-        let exceeded = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let exceeded = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert_eq!(exceeded.len(), 1, "events = {exceeded:?}");
         assert!(matches!(exceeded[0], BudgetEvent::Exceeded { .. }));
 
         // And nothing fires again however much more is spent.
-        let quiet_again = accountant.record_and_detect(&report("claude", "sonnet", 900_000, 0));
+        let quiet_again = accountant
+            .record_and_detect(&report("claude", "sonnet", 900_000, 0), 0)
+            .0;
         assert!(quiet_again.is_empty(), "events = {quiet_again:?}");
     }
 
@@ -716,7 +900,9 @@ mod tests {
             ..CostAccountant::default()
         };
 
-        let events = accountant.record_and_detect(&report("claude", "sonnet", 1_000_000, 0));
+        let events = accountant
+            .record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0)
+            .0;
 
         assert!(events.is_empty());
         assert_eq!(accountant.snapshot().totals.input_tokens, 1_000_000);
@@ -770,5 +956,262 @@ mod tests {
 
         assert_eq!(first.totals, second.totals);
         assert_eq!(second.requests, 1);
+    }
+
+    // -------------------------------------------------------------------
+    // A budget that keeps a ledger file
+    // -------------------------------------------------------------------
+
+    use crate::accounting::journal::SpendJournal;
+    use std::path::Path;
+
+    fn stored(key: &str, provider: &str, input: u64, cost: Option<u64>) -> SpendRecord {
+        SpendRecord {
+            key: key.to_owned(),
+            provider: provider.to_owned(),
+            model: "sonnet".to_owned(),
+            usage: Usage {
+                input_tokens: input,
+                ..Usage::default()
+            },
+            cost_microusd: cost,
+            posted_at_ms: 1_798_156_800_000,
+        }
+    }
+
+    /// Opens the file at `path` and builds the ledger from what it holds,
+    /// with a running journal behind it.
+    async fn ledger_at(
+        runtime: &mut ActorRuntime,
+        path: &Path,
+        pricing: &PricingTable,
+        broken: bool,
+    ) -> DurableLedger {
+        let mut journal = SpendJournal::open(path).await.expect("the file opens");
+        if broken {
+            journal.break_for_test().await;
+        }
+        let records = std::mem::take(&mut journal.records);
+        let writer = SpendJournal::spawn(runtime, journal).await;
+        DurableLedger::rebuild(&records, pricing, writer, path.to_path_buf())
+            .expect("the records replay")
+    }
+
+    /// An accountant model with a ledger, for calling the fold directly.
+    async fn with_ledger(
+        runtime: &mut ActorRuntime,
+        path: &Path,
+        pricing: PricingTable,
+        cap: f64,
+    ) -> CostAccountant {
+        let ledger = ledger_at(runtime, path, &pricing, false).await;
+        CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(pricing, crate::accounting::Budget::usd(cap))
+        }
+    }
+
+    /// Asks the accountant until it gives the wanted kind of answer. The
+    /// journal answers on its own schedule, so the test waits for the effect
+    /// itself and fails if it never comes.
+    async fn decision_when(
+        accountant: &ActorHandle,
+        wanted: impl Fn(&BudgetDecision) -> bool,
+    ) -> BudgetDecision {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let decision = accountant
+                    .ask(CheckBudget::for_provider("claude"))
+                    .await
+                    .expect("the accountant answers");
+                if wanted(&decision) {
+                    return decision;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accountant never gave the expected answer")
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_ledger_counts_what_the_file_already_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+
+        let mut first = with_ledger(&mut app, &path, claude_pricing(), 5.0).await;
+        let (_, record) = first.record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0);
+        let record = record.expect("a priced report is handed to the journal");
+        assert_eq!(record.cost_microusd, Some(3_000_000));
+        assert_eq!(first.check("claude"), BudgetDecision::Allowed);
+
+        // A second process: nothing tallied, the same records in the file.
+        let journal = ActorHandle::clone(&first.ledger.as_ref().unwrap().journal);
+        let ledger =
+            DurableLedger::rebuild(&[record], &claude_pricing(), journal, path.clone()).unwrap();
+        let mut second = CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(claude_pricing(), crate::accounting::Budget::usd(5.0))
+        };
+        assert_eq!(second.spend().total_microusd(), 3_000_000);
+        assert_eq!(second.snapshot().requests, 0);
+
+        let (events, _) = second.record_and_detect(&report("claude", "sonnet", 1_000_000, 0), 0);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, BudgetEvent::Exceeded { .. })),
+            "the second process crosses the cap with its first request: {events:?}"
+        );
+        assert_eq!(
+            second.check("claude"),
+            BudgetDecision::Denied {
+                scope: crate::accounting::BudgetScope::Total,
+                limit_microusd: 5_000_000,
+                spent_microusd: 6_000_000,
+            }
+        );
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_the_ledger_holds_equals_what_usage_reports() {
+        // At $0.50 per MTok one token costs half a micro-dollar. Priced one
+        // request at a time, three one-token requests would each round down
+        // to nothing.
+        let mut pricing = PricingTable::new();
+        pricing.insert("claude", ModelPricing::from_dollars_per_mtok(0.5, 0.0));
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant =
+            with_ledger(&mut app, &dir.path().join("spend.db"), pricing, 5.0).await;
+
+        let costs: Vec<Option<u64>> = (0..3)
+            .map(|_| {
+                let (_, record) =
+                    accountant.record_and_detect(&report("claude", "sonnet", 1, 0), 0);
+                record.expect("handed to the journal").cost_microusd
+            })
+            .collect();
+
+        assert_eq!(costs, [Some(0), Some(1), Some(0)]);
+        let snapshot = accountant.snapshot();
+        assert_eq!(snapshot.cost.unwrap().total_microusd, 1);
+        assert_eq!(snapshot.budget.unwrap().total.unwrap().spent_microusd, 1);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_same_request_reported_twice_is_counted_once_in_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = with_ledger(
+            &mut app,
+            &dir.path().join("spend.db"),
+            claude_pricing(),
+            50.0,
+        )
+        .await;
+        let once = report("claude", "sonnet", 1_000_000, 0);
+
+        let (_, first) = accountant.record_and_detect(&once, 0);
+        let (_, second) = accountant.record_and_detect(&once, 0);
+
+        assert!(first.is_some());
+        assert!(second.is_none(), "nothing more goes to the journal");
+        assert_eq!(accountant.spend().total_microusd(), 3_000_000);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_stored_without_a_cost_is_priced_once_rates_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let journal = ledger_at(&mut app, &path, &PricingTable::new(), false)
+            .await
+            .journal;
+        let records = [
+            stored("a", "claude", 1_000_000, None),
+            stored("b", "claude", 1_000_000, Some(1)),
+        ];
+
+        let unpriced = DurableLedger::rebuild(
+            &records,
+            &PricingTable::new(),
+            journal.clone(),
+            path.clone(),
+        )
+        .unwrap();
+        assert_eq!(unpriced.book.spend().unpriced(), ["claude".to_owned()]);
+
+        let priced = DurableLedger::rebuild(&records, &claude_pricing(), journal, path).unwrap();
+        assert!(priced.book.spend().unpriced().is_empty());
+        // The record that had a cost keeps it; only the other is priced now.
+        assert_eq!(priced.book.spend().total_microusd(), 3_000_001);
+
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_report_sent_to_the_accountant_is_in_the_file_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
+        let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let sent = report("claude", "sonnet", 1_000_000, 10);
+        accountant.send(sent.clone()).await;
+        decision_when(&accountant, |decision| *decision == BudgetDecision::Allowed).await;
+        app.shutdown_all().await.unwrap();
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records.len(), 1);
+        let record = &reopened.records[0];
+        assert_eq!(record.key, sent.correlation_id.to_string());
+        assert_eq!(record.usage, sent.usage);
+        assert_eq!(record.cost_microusd, Some(3_000_150));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_stops_every_later_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), true).await;
+        let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        accountant.send(report("claude", "sonnet", 1_000, 0)).await;
+        let decision = decision_when(&accountant, |decision| {
+            matches!(decision, BudgetDecision::LedgerUnavailable { .. })
+        })
+        .await;
+
+        let BudgetDecision::LedgerUnavailable { ledger, reason } = decision else {
+            unreachable!("matched above");
+        };
+        assert_eq!(ledger, path.display().to_string());
+        assert!(reason.contains("was not written"), "{reason}");
+
+        app.shutdown_all().await.unwrap();
     }
 }
