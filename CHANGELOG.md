@@ -49,7 +49,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configured context is used, not the model's trained size. A model nothing
   is known about keeps 8192 tokens and logs a warning.
   `context_window_tokens`, `[context] max_tokens` and
-  `ActonAIBuilder::context_window` still win over all of it.
+  `ActonAIBuilder::context_window` still win over all of it. When a
+  server takes more than two seconds to answer, as Ollama does while it
+  loads a model, the log says what the launch is waiting for.
 - Each provider has its own context window. `ActonAI::context_window_for`
   and `ActonAI::context_window_source` report its size and where the size
   came from. A request that fails over to a provider with a smaller window is

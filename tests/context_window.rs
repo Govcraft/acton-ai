@@ -17,14 +17,16 @@
 //!
 //! # Determinism
 //!
-//! Nothing sleeps and nothing touches the network. The client answers at
-//! once, and `collect()` returns only when every round has been served.
+//! Nothing waits on real time and nothing touches the network. The client
+//! answers at once, and `collect()` returns only when every round has been
+//! served. The one slow server runs on a paused clock.
 
 use acton_ai::memory::{ContextWindow, ContextWindowConfig, TruncationStrategy};
 use acton_ai::prelude::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const SYSTEM: &str = "SYSTEM-MARKER: you are a coding agent.";
 const TASK: &str = "TASK-MARKER: fix the failing test in src/lib.rs.";
@@ -160,6 +162,58 @@ async fn a_runtime_told_nothing_asks_the_provider_what_its_model_takes() {
         Some(50_000)
     );
     assert_eq!(client.asked_for_limits.load(Ordering::SeqCst), 1);
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A server that takes its time to say what its model holds, as Ollama does
+/// while it loads one.
+#[derive(Debug)]
+struct SlowToSay(Duration);
+
+#[async_trait]
+impl LLMClient for SlowToSay {
+    async fn send_request(
+        &self,
+        _request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        Ok(LLMClientResponse::new("done", StopReason::EndTurn))
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        tokio::time::sleep(self.0).await;
+        Some(ModelLimits::new(32_768))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "slow"
+    }
+}
+
+// The clock is the test's: the half minute passes as soon as nothing else
+// can run, so this waits for the answer and not for the time.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_slow_to_say_is_waited_for() {
+    // Long past the point where the wait is announced. The launch says it
+    // is waiting and goes on waiting: the answer must not be lost to the
+    // announcement.
+    let ai = ActonAI::builder()
+        .app_name("window-slow-server")
+        .provider_client(
+            "mine",
+            ProviderConfig::custom("slow-model"),
+            Arc::new(SlowToSay(Duration::from_secs(30))),
+        )
+        .launch()
+        .await
+        .expect("a runtime with a supplied client must launch");
+
+    let window = ai.context_window_for("mine").expect("a window");
+    assert_eq!(window.config().max_tokens, 32_768);
+    assert_eq!(
+        ai.context_window_source("mine"),
+        Some(ContextWindowSource::Server)
+    );
 
     ai.shutdown().await.expect("clean shutdown");
 }
