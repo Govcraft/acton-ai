@@ -211,11 +211,14 @@ async fn a_server_that_says_nothing_gives_no_answer() {
     let root = serve(router).await;
     assert_eq!(limits_at(&root, "m").await, None);
 
-    // And a server that is not there at all.
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gone = format!("http://{}", socket.local_addr().unwrap());
-    drop(socket);
+    // And a server that is not there at all. The port is bound, never
+    // listened on, and held to the end of the test: a port that was freed
+    // could be given to another test's server, which would answer.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let gone = format!("http://{}", closed.local_addr().unwrap());
     assert_eq!(limits_at(&gone, "m").await, None);
+    drop(closed);
 }
 
 #[tokio::test]

@@ -272,6 +272,25 @@ pub enum Commands {
     Drain(commands::introspect::DrainArgs),
 }
 
+/// Starts a command's future on the heap, from a frame of its own.
+///
+/// A future is built on the stack of whoever calls for it before it is
+/// moved anywhere, and an unoptimized build gives every one of them its own
+/// space in the caller's frame for as long as the caller runs. A function
+/// that starts one command or another, as [`run`] does, would hold room for
+/// them all at once, several hundred kilobytes of the main thread's stack,
+/// under everything the chosen command goes on to do. Built here, a
+/// future's room on the stack is given back before the command is polled.
+#[inline(never)]
+pub(crate) fn on_heap<'a, F>(
+    start: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + 'a>>
+where
+    F: std::future::Future + 'a,
+{
+    Box::pin(start())
+}
+
 /// Run the CLI with the parsed arguments.
 ///
 /// Returns the process exit code.
@@ -296,46 +315,46 @@ pub async fn run(cli: Cli) -> i32 {
             )),
         Commands::Init(args) => commands::init::execute(args, &output, provider),
         Commands::Heartbeat(args) => {
-            commands::heartbeat::execute(args, &output, source, provider, &cli.trust).await
+            on_heap(|| commands::heartbeat::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Audit(args) => commands::audit::execute(args, &output, config_path),
         Commands::Chat(args) => {
-            commands::chat::execute(args, &output, source, provider, &cli.trust).await
+            on_heap(|| commands::chat::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::RunJob(args) => {
-            commands::run_job::execute(args, &output, source, provider, &cli.trust).await
+            on_heap(|| commands::run_job::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Eval(args) => {
-            commands::eval::execute(args, &output, source, provider, &cli.trust).await
+            on_heap(|| commands::eval::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Case(args) => commands::eval::case::execute(args, &output, source),
         Commands::Session(args) => {
-            commands::session::execute(args, &output, source, provider).await
+            on_heap(|| commands::session::execute(args, &output, source, provider)).await
         }
         Commands::Memory(args) => {
-            commands::memory::execute(args, &output, source, &cli.trust).await
+            on_heap(|| commands::memory::execute(args, &output, source, &cli.trust)).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {
             commands::settings::execute(args, &output, source, provider, &cli.trust)
         }
         Commands::Status(args) => {
-            commands::introspect::execute_status(args, &output, config_path).await
+            on_heap(|| commands::introspect::execute_status(args, &output, config_path)).await
         }
         Commands::Pause(args) => {
-            commands::introspect::execute_pause(args, &output, config_path).await
+            on_heap(|| commands::introspect::execute_pause(args, &output, config_path)).await
         }
         Commands::Resume(args) => {
-            commands::introspect::execute_resume(args, &output, config_path).await
+            on_heap(|| commands::introspect::execute_resume(args, &output, config_path)).await
         }
         Commands::Drain(args) => {
-            commands::introspect::execute_drain(args, &output, config_path).await
+            on_heap(|| commands::introspect::execute_drain(args, &output, config_path)).await
         }
         Commands::Serve(args) => {
-            commands::serve::execute(args, &output, source, provider, &cli.trust).await
+            on_heap(|| commands::serve::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Tick(args) => {
-            commands::introspect::execute_tick(args, &output, config_path).await
+            on_heap(|| commands::introspect::execute_tick(args, &output, config_path)).await
         }
     };
 

@@ -45,7 +45,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a note the model reads with your next message, and are saved with the
   session. No request is made for it. A command entered while the model
   works runs when the turn ends. A program that takes over the screen, such
-  as `vim`, is stopped with a message. See
+  as `vim`, is stopped with a message. A command that prints without end is
+  read no faster than the screen shows it, so stopping it is immediate. The
+  model is given the start and the end of the output, at most a sixteenth of
+  its context window. See
   [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
