@@ -16,6 +16,7 @@ mod project_memory;
 mod redact;
 mod run_record;
 pub mod runtime;
+mod setup;
 pub mod stopping;
 pub mod trust;
 

@@ -376,10 +376,6 @@ impl CliRuntime {
         &self.secrets
     }
 
-    /// Opens a database connection and ensures the schema is initialized.
-    ///
-    /// Each call opens a fresh connection — callers should hold the
-    /// connection for the duration of their transaction, then drop it.
     /// Where the records of a conversation's chat turns are kept: a
     /// directory of its own beside the session database.
     #[must_use]
@@ -391,6 +387,10 @@ impl CliRuntime {
         beside.join("turns").join(conversation.to_string())
     }
 
+    /// Opens a database connection and ensures the schema is initialized.
+    ///
+    /// Each call opens a fresh connection — callers should hold the
+    /// connection for the duration of their transaction, then drop it.
     pub async fn connection(&self) -> Result<Connection, CliError> {
         let config = PersistenceConfig::new(&self.db_path);
         let (_db, conn) = persistence::connect(&config).await?;

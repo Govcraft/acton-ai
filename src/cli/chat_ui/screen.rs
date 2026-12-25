@@ -327,6 +327,10 @@ pub(crate) struct Screen {
     kept: Vec<Kept>,
     /// The view of one of them that covers the window, while it is open.
     viewer: Option<Viewer>,
+    /// The short form of the setup the chat's last turn was made with.
+    setup: Option<String>,
+    /// What is said under the line on what the turn took.
+    notes: Vec<Line>,
     effects: Vec<Effect>,
 }
 
@@ -369,6 +373,8 @@ impl Screen {
             spend: None,
             kept: Vec::new(),
             viewer: None,
+            setup: None,
+            notes: Vec::new(),
             effects: Vec::new(),
         }
     }
@@ -488,6 +494,20 @@ impl Screen {
         self.spend = spend;
     }
 
+    /// The setup the chat's turns are made with, in its short form, once
+    /// one is known: after the first turn, or from the last turn of a chat
+    /// that is taken up again.
+    pub(crate) fn set_up(&mut self, setup: Option<String>) {
+        self.setup = setup;
+    }
+
+    /// What to say under the line on what the turn that is ending took,
+    /// such as that its setup changed. Told before
+    /// [`turn_over`](Self::turn_over), which shows it.
+    pub(crate) fn noted(&mut self, lines: Vec<Line>) {
+        self.notes = lines;
+    }
+
     /// What the record of the turn that is ending adds to the line under
     /// it. Told before [`turn_over`](Self::turn_over).
     pub(crate) fn recorded(&mut self, brief: Brief) {
@@ -513,6 +533,7 @@ impl Screen {
         self.answered.clear();
         self.brief = None;
         self.failure.clear();
+        self.notes.clear();
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -561,6 +582,7 @@ impl Screen {
             self.print(Block::Note, line, 2);
         }
         let brief = self.brief.take();
+        let notes = std::mem::take(&mut self.notes);
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -593,6 +615,9 @@ impl Screen {
                 });
             }
             self.print(Block::Note, Line::of(Tone::Dim, format!("  {summary}")), 2);
+        }
+        for line in notes {
+            self.print(Block::Note, line, 2);
         }
     }
 
@@ -1828,17 +1853,18 @@ impl Screen {
     ///
     /// A narrow window keeps the figures and shortens the words: first the
     /// pointer to `/help` goes, then the safety summary takes its short
-    /// form, then it goes too.
+    /// form, then it goes too, and the setup after it.
     fn idle_row(&self, room: usize) -> Line {
         let facts = &self.facts;
         let lefts = [
-            self.idle_status(&facts.safety),
-            self.idle_status(&facts.safety_short),
-            self.idle_status(""),
+            self.idle_status(&facts.safety, true),
+            self.idle_status(&facts.safety_short, true),
+            self.idle_status("", true),
+            self.idle_status("", false),
         ];
         let rights = [self.idle_gauge(true), self.idle_gauge(false)];
         let fits = |left: &Line, right: &Line| left.width() + 2 + right.width() <= room;
-        for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)] {
+        for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1), (3, 1)] {
             if fits(&lefts[left], &rights[right]) {
                 return spread(lefts[left].clone(), rights[right].clone(), room);
             }
@@ -1847,8 +1873,14 @@ impl Screen {
         full
     }
 
-    fn idle_status(&self, safety: &str) -> Line {
-        let mut parts = vec![self.facts.model.as_str(), safety];
+    fn idle_status(&self, safety: &str, with_setup: bool) -> Line {
+        let setup = self
+            .setup
+            .as_ref()
+            .filter(|_| with_setup)
+            .map(|setup| format!("setup {setup}"))
+            .unwrap_or_default();
+        let mut parts = vec![self.facts.model.as_str(), setup.as_str(), safety];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
@@ -3288,6 +3320,75 @@ mod tests {
             printed(&screen.take_effects()),
             ["  ✗ the provider refused the request"]
         );
+    }
+
+    #[test]
+    fn what_is_said_of_a_turns_setup_comes_under_what_it_took() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.recorded(brief(Some(12_000)));
+        screen.noted(vec![Line::dim(
+            "  setup changed since the last turn: model · was …rtbpvd, now …9xk2aa",
+        )]);
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  1s · $0.01 · recorded …9edd1r",
+                "  setup changed since the last turn: model · was …rtbpvd, now …9xk2aa"
+            ]
+        );
+
+        // It is said of that turn and not of the next.
+        screen.turn_began(start);
+        screen.recorded(brief(Some(12_000)));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  1s · $0.01 · recorded …9edd1r"]
+        );
+    }
+
+    #[test]
+    fn the_status_row_names_the_setup_once_a_turn_has_one() {
+        let now = Instant::now();
+        let mut screen = wide(100);
+        assert!(!status(&screen, now).contains("setup"));
+        screen.set_up(Some("rtbpvd".to_string()));
+        let row = status(&screen, now);
+        assert!(
+            row.starts_with(
+                "  claude-sonnet-5-6 · setup rtbpvd · sandbox on · asks before changes "
+            ),
+            "{row}"
+        );
+
+        // In a narrow window it goes after the safety words and before
+        // any figure.
+        let row_at = |columns: usize| {
+            let mut screen = wide(columns);
+            screen.context(4_100, 10_000);
+            screen.spent(Some(Spend {
+                spent_microusd: 310_000,
+                cap_microusd: Some(5_000_000),
+            }));
+            screen.set_up(Some("rtbpvd".to_string()));
+            status(&screen, now)
+        };
+        let row = row_at(62);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · setup rtbpvd "),
+            "{row}"
+        );
+        assert!(!row.contains("sandbox"), "{row}");
+        let row = row_at(48);
+        assert!(row.starts_with("  claude-sonnet-5-6 "), "{row}");
+        assert!(!row.contains("setup"), "{row}");
+        assert!(row.ends_with("$0.31 of $5 · 41% context"), "{row}");
+        for columns in 30..=120 {
+            assert!(width(&row_at(columns)) < columns, "{columns}");
+        }
     }
 
     #[test]

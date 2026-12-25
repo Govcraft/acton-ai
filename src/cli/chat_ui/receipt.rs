@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::approval::Answer;
+use crate::cli::setup::Setup;
 use crate::messages::Usage;
 use crate::record::{RunRecord, ToolDecision};
 use crate::types::TurnId;
@@ -91,6 +92,9 @@ pub(crate) struct Receipt {
     record: Result<PathBuf, String>,
     /// What the person answered when asked about a call, by the call's id.
     answers: Vec<(String, Answer)>,
+    /// The id of the setup each provider answered with, by the provider's
+    /// name: the one first asked, then any that took over.
+    setups: Vec<(String, String)>,
 }
 
 impl Receipt {
@@ -124,7 +128,18 @@ impl Receipt {
             cost_microusd: record.cost.map(|cost| cost.total_microusd),
             record: written,
             answers: Vec::new(),
+            setups: Vec::new(),
         }
+    }
+
+    /// Adds what the turn was made with.
+    #[must_use]
+    pub(crate) fn set_up(mut self, setups: &[Setup]) -> Self {
+        self.setups = setups
+            .iter()
+            .map(|setup| (setup.provider.clone(), setup.id.to_string()))
+            .collect();
+        self
     }
 
     /// A turn nothing could be recorded of, and why.
@@ -139,6 +154,7 @@ impl Receipt {
             cost_microusd: None,
             record: Err(why),
             answers: Vec::new(),
+            setups: Vec::new(),
         }
     }
 
@@ -198,6 +214,15 @@ impl Receipt {
                 if index == 0 { "model" } else { "" },
                 Line::plain(model.clone()).with(Tone::Dim, format!(" from provider {provider}")),
             ));
+        }
+        for (index, (provider, id)) in self.setups.iter().enumerate() {
+            let mut said = Line::plain(id.clone());
+            // The first is the turn's own. Another is a provider's that
+            // took over, and is told apart by its name.
+            if index > 0 {
+                said.push(Tone::Dim, format!(" for provider {provider}"));
+            }
+            lines.push(row(if index == 0 { "setup" } else { "" }, said));
         }
         for (index, (who, tools)) in self.decisions().into_iter().enumerate() {
             lines.push(row(
@@ -421,6 +446,10 @@ mod tests {
             cost_microusd: Some(41_300),
             record: Ok(turns().join("turn_01maqgm5z0e9nv59tdwh9edd1r.json")),
             answers: Vec::new(),
+            setups: vec![(
+                "claude".to_string(),
+                "setup_4yctm7dkwra53rjf4j5rtbpvdw".to_string(),
+            )],
         }
     }
 
@@ -516,6 +545,7 @@ mod tests {
             [
                 "  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s",
                 "    model    sonnet from provider claude",
+                "    setup    setup_4yctm7dkwra53rjf4j5rtbpvdw",
                 "    tools    read_file ×2, grep  allowed without asking",
                 "             bash  allowed by you",
                 "             bash  refused by you",
@@ -524,6 +554,22 @@ mod tests {
                 "    cost     $0.04 at the prices in your config · $0.31 of $5 cap",
                 "    record   turn_01maqgm5z0e9nv59tdwh9edd1r.json",
                 &format!("             in {}", within.display()),
+            ]
+        );
+
+        // A provider that took over has a setup of its own, told apart
+        // by the provider's name.
+        let mut failed_over = receipt.clone();
+        failed_over.setups.push((
+            "backup".to_string(),
+            "setup_5h3q0c2n8x9j7m4k6t1v0w2y3z".to_string(),
+        ));
+        let lines = text(&failed_over.lines_from(None, Some(home())));
+        assert_eq!(
+            lines[2..4],
+            [
+                "    setup    setup_4yctm7dkwra53rjf4j5rtbpvdw",
+                "             setup_5h3q0c2n8x9j7m4k6t1v0w2y3z for provider backup",
             ]
         );
 

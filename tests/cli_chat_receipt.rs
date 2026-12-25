@@ -24,11 +24,17 @@ const KEY: &str = "sk-test-0123456789abcdef";
 
 fn project(server: &MockServer, cli: &str) -> TempDir {
     let dir = tempfile::tempdir().expect("a temp dir");
+    configure(dir.path(), server, "scripted", cli);
+    dir
+}
+
+/// Writes the project's config, for the model it is to ask.
+fn configure(dir: &Path, server: &MockServer, model: &str, cli: &str) {
     let config = format!(
         r#"
         [providers.local]
         type = "openai-compatible"
-        model = "scripted"
+        model = "{model}"
         base_url = "{}"
         api_key = "{KEY}"
 
@@ -44,8 +50,7 @@ fn project(server: &MockServer, cli: &str) -> TempDir {
         "#,
         server.base_url()
     );
-    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
-    dir
+    std::fs::write(dir.join("acton-ai.toml"), config).expect("config is written");
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -106,6 +111,41 @@ fn person(terminal: &OwnedFd) -> Vec<u8> {
     drawn
 }
 
+/// Plays a person who sends one message, waits for the line under the
+/// turn, and leaves. Returns everything the chat drew.
+fn person_with_one_message(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut left) = (false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"go\r");
+            sent = true;
+        }
+        // The box is ready for the next message once the status row names
+        // the setup the turn was made with.
+        if !left && contains(&drawn, b"recorded ") && contains(&drawn, b"setup ") {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
 fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
     let end = || Stdio::from(terminal.try_clone().expect("the terminal can be shared"));
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
@@ -139,6 +179,20 @@ async fn played(cli: &str) -> (String, TempDir) {
     ])
     .await;
     let dir = project(&server, cli);
+    (on_a_terminal(dir.path(), person).await.left, dir)
+}
+
+/// What a terminal showed of a chat.
+struct Shown {
+    /// What was left on it when the chat ended, scrollback included.
+    left: String,
+    /// Everything that was ever drawn, the rows at the bottom too, with
+    /// the terminal's instructions still in it.
+    ever: String,
+}
+
+/// Runs the chat in `dir` on a pseudo-terminal with `person` at it.
+async fn on_a_terminal(dir: &Path, person: fn(&OwnedFd) -> Vec<u8>) -> Shown {
     let size = nix::pty::Winsize {
         ws_row: 40,
         ws_col: 100,
@@ -154,7 +208,7 @@ async fn played(cli: &str) -> (String, TempDir) {
         .expect("the terminal can be kept from other processes");
     }
 
-    let mut chat = chat_on(&pty.slave, dir.path());
+    let mut chat = chat_on(&pty.slave, dir);
     drop(pty.slave);
     let master = pty.master;
     let played = tokio::task::spawn_blocking(move || person(&master));
@@ -170,7 +224,10 @@ async fn played(cli: &str) -> (String, TempDir) {
     // What a terminal of that size would show, scrollback included.
     let mut terminal = vt100::Parser::new(40, 100, 1_000);
     terminal.process(&drawn);
-    (terminal.screen().contents(), dir)
+    Shown {
+        left: terminal.screen().contents(),
+        ever: String::from_utf8_lossy(&drawn).into_owned(),
+    }
 }
 
 /// The records of the chat's turns, oldest first.
@@ -237,6 +294,19 @@ async fn a_turn_of_the_chat_is_recorded_and_says_what_it_took() {
     assert_eq!(record["tool_calls"][0]["decision"], json!("approved"));
     assert_eq!(record["cost"]["total_microusd"], json!(89_400));
 
+    // The record names what the turn was made with, and the chat shows
+    // that id: whole in the receipt, its end in the row at the bottom.
+    let setup = record["meta"]["setup"]["id"]
+        .as_str()
+        .expect("the record names its setup");
+    assert!(setup.starts_with("setup_"), "{setup}");
+    assert_eq!(record["meta"]["setup"]["provider"], json!("local"));
+    assert_eq!(record["meta"]["setup"]["parts"]["model"], json!("scripted"));
+    assert!(shown.contains(&format!("setup    {setup}")), "{shown}");
+    assert!(!shown.contains("setup changed"), "{shown}");
+    let setup_as_stored = serde_json::to_string(&record["meta"]["setup"]).expect("JSON");
+    assert!(!setup_as_stored.contains(KEY), "{setup_as_stored}");
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -261,4 +331,67 @@ async fn a_chat_told_not_to_record_writes_nothing_and_says_so() {
     assert!(!line.contains("recorded"), "{line}");
     assert!(shown.contains("Turns are not recorded"), "{shown}");
     assert!(records(dir.path()).is_empty());
+}
+
+/// The setup a record says its turn was made with.
+fn setup_of(record: &Path) -> String {
+    let written = std::fs::read_to_string(record).expect("the record reads");
+    let record: serde_json::Value = serde_json::from_str(&written).expect("the record is JSON");
+    record["meta"]["setup"]["id"]
+        .as_str()
+        .expect("the record names its setup")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_chat_taken_up_again_with_another_model_says_its_setup_changed() {
+    let server = MockServer::start(vec![
+        Round::text("first answer").with_usage(100, 10),
+        Round::text("second answer").with_usage(200, 10),
+        Round::text("third answer").with_usage(300, 10),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    let first = on_a_terminal(dir.path(), person_with_one_message)
+        .await
+        .left;
+    assert!(first.contains("first answer"), "{first}");
+    assert!(!first.contains("setup changed"), "{first}");
+
+    // The same chat, the same way: nothing is said.
+    let second = on_a_terminal(dir.path(), person_with_one_message)
+        .await
+        .left;
+    assert!(second.contains("second answer"), "{second}");
+    assert!(!second.contains("setup changed"), "{second}");
+
+    // The same chat, asked of another model.
+    configure(dir.path(), &server, "another-model", "");
+    let Shown { left: third, ever } = on_a_terminal(dir.path(), person_with_one_message).await;
+    assert!(third.contains("third answer"), "{third}");
+
+    let files = records(dir.path());
+    assert_eq!(files.len(), 3, "{files:?}");
+    let (was, same, now) = (
+        setup_of(&files[0]),
+        setup_of(&files[1]),
+        setup_of(&files[2]),
+    );
+    assert_eq!(was, same);
+    assert_ne!(was, now);
+    let tail = |id: &str| id[id.len() - 6..].to_string();
+    assert!(
+        third.contains(&format!(
+            "setup changed since the last turn: model · was …{}, now …{}",
+            tail(&was),
+            tail(&now)
+        )),
+        "{third}"
+    );
+    // The row at the bottom names the setup the chat is now made with.
+    assert!(
+        ever.contains(&format!("another-model · setup {}", tail(&now))),
+        "{ever:?}"
+    );
 }
