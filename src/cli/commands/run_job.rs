@@ -6,6 +6,7 @@
 use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::project_memory::ProjectMemory;
 use crate::cli::run_record::{
     ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
     Written,
@@ -80,6 +81,13 @@ pub struct RunJobArgs {
     /// reached a model.
     #[arg(long, value_name = "FILE", env = "ACTON_TRAJECTORY")]
     pub trajectory: Option<PathBuf>,
+
+    /// Tell the job the facts saved about this project in earlier chats.
+    /// Without this a job is told none, so it runs the same whatever has
+    /// been saved. The job can read the facts and cannot change them. A
+    /// run record names the facts under `settings.memory`.
+    #[arg(long)]
+    pub memory: bool,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -238,6 +246,8 @@ pub(crate) struct JobSetup<'a> {
     pub(crate) schema: Option<&'a Path>,
     /// A proposal tools file that replaces the job's answer mode.
     pub(crate) tools: Option<&'a Path>,
+    /// Whether the job is told the facts saved about its project.
+    pub(crate) memory: bool,
 }
 
 /// A job that is set up and ready to be given input.
@@ -267,6 +277,8 @@ pub(crate) struct JobPlan {
     tools: Option<Vec<String>>,
     answer: Option<AnswerSpec>,
     max_rounds: Option<usize>,
+    /// The project's facts as this job is told them, when it asked to be.
+    memory: Option<ProjectMemory>,
 }
 
 impl JobPlan {
@@ -343,6 +355,32 @@ impl JobPlan {
         )
         .await?;
 
+        // A job is told what earlier chats saved only when the run asks for
+        // it, and is told once: every trial of an eval gets the same facts.
+        // The store is needed for that one question and stopped after it.
+        let memory = if setup.memory {
+            use acton_reactive::prelude::ActorHandleInterface as _;
+
+            let store = rt.open_store().await?;
+            let window = rt
+                .ai
+                .context_window_for(provider.as_deref().unwrap_or(rt.ai.default_provider_name()));
+            let loaded = ProjectMemory::load(
+                &store,
+                &crate::cli::project::Project::containing(&trust.workspace),
+                window,
+            )
+            .await;
+            let stopped = store.stop().await;
+            let loaded = loaded?;
+            stopped.map_err(|error| {
+                CliError::request(format!("the session store did not stop: {error}"))
+            })?;
+            Some(loaded)
+        } else {
+            None
+        };
+
         Ok(Self {
             rt,
             name: setup.name.to_string(),
@@ -356,6 +394,7 @@ impl JobPlan {
             tools: tools.map(|names| names.into_iter().map(str::to_string).collect()),
             answer,
             max_rounds: setup.max_rounds.or(job.max_tool_rounds),
+            memory,
         })
     }
 
@@ -380,9 +419,14 @@ impl JobPlan {
     }
 
     /// The system prompt the model is sent: the job's, with what the CLI
-    /// adds to every prompt.
+    /// adds to every prompt, and the project's facts when the run asked for
+    /// them.
     pub(crate) fn system_prompt_sent(&self) -> String {
-        self.rt.system_prompt(&self.system_prompt)
+        let instructed = self.rt.system_prompt(&self.system_prompt);
+        match &self.memory {
+            Some(memory) => memory.after(&instructed),
+            None => instructed,
+        }
     }
 
     /// One request for one message, set up as the job asks.
@@ -424,12 +468,20 @@ impl JobPlan {
             acton_ai_version: env!("CARGO_PKG_VERSION"),
             command: ran.command,
             job: &self.name,
+            session: None,
             status,
             error,
             stop_reason,
             answer,
             provider: ProviderMeta::of(&self.rt, self.provider.as_deref()),
-            settings: Settings::of(&self.rt, &self.trust, ran.max_tool_rounds),
+            settings: Settings::of(
+                &self.rt,
+                &self.trust,
+                ran.max_tool_rounds,
+                // A job is only told the facts. It has no tool to change
+                // them.
+                self.memory.as_ref().map(|memory| memory.used(false)),
+            ),
             input: ran.input,
             eval: ran.eval,
             config: ConfigMeta::of(&self.rt, self.config_file.as_deref()),
@@ -465,6 +517,7 @@ pub async fn execute<'a>(
             max_rounds: args.max_rounds,
             schema: args.schema.as_deref(),
             tools: args.tools.as_deref(),
+            memory: args.memory,
         },
         config_path.into(),
         provider_override,

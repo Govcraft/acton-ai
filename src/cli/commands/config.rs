@@ -450,8 +450,14 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         if let Some(on) = cli.agents_md {
             lines.push(format!("  agents_md:             {on}"));
         }
+        if let Some(on) = cli.memory {
+            lines.push(format!("  memory:                {on}"));
+        }
         if let Some(path) = &cli.record {
             lines.push(format!("  record:                {}", path.display()));
+        }
+        if let Some(on) = cli.record_chat {
+            lines.push(format!("  record_chat:           {on}"));
         }
         if !lines.is_empty() {
             output.write_line("")?;

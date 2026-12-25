@@ -58,6 +58,10 @@ timeout_secs = 300
 # approval = "ask"
 # # Add the project's AGENTS.md files to the system prompt. Default: true.
 # agents_md = true
+# # Let chats keep facts about a project and tell them to later chats there.
+# # Default: true. `chat --no-memory` turns it off for one chat. See and edit
+# # what is saved with `acton-ai memory list`.
+# memory = true
 # # Keep a complete record of every run-job run: requests, tool calls, cost,
 # # timing and the configuration in force. A directory gets one JSON file per
 # # run. Relative to this file. --record overrides it.

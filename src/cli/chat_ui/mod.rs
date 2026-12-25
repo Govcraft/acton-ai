@@ -15,6 +15,7 @@ mod live;
 mod markdown;
 mod painter;
 mod question;
+mod receipt;
 pub mod render;
 mod screen;
 mod shell;
@@ -24,6 +25,7 @@ pub mod style;
 mod text;
 pub mod tool_render;
 mod tool_view;
+mod viewer;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -150,6 +152,8 @@ pub struct RunOptions<'a> {
     pub approvals: Option<Approvals>,
     /// What the status row says about the session.
     pub facts: Facts,
+    /// What keeps a record of each turn. `None` records nothing.
+    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
 }
 
 /// What the model is told about the screen its answers appear on.
@@ -163,7 +167,7 @@ pub const SCREEN_NOTE: &str = "\
 DISPLAY: Your answers appear in a terminal that formats Markdown: headings, lists, tables, and \
 code blocks, colored by language when the fence names one. A shell command's output is shown in \
 its own colors, but when it has more than 5 lines the person sees only its first and last \
-lines: put what they must see in your answer. If asked for colored text, write ANSI color codes \
+lines until they press Ctrl+O: put what they must see in your answer. If asked for colored text, write ANSI color codes \
 in a code block; never put them in ordinary code.";
 
 /// Whether an interactive chat in this terminal formats what the model
@@ -207,6 +211,9 @@ pub async fn run(
         render_markdown,
         approvals,
         facts: _,
+        // The line prompt has nowhere to show a receipt, and records
+        // nothing it could not show.
+        records: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -445,6 +452,10 @@ pub async fn run(
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
+            slash::SlashAction::Receipt => println!(
+                "A turn's receipt is shown on the chat screen with the input box, which this \
+                 terminal does not have."
+            ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {

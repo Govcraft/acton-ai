@@ -99,6 +99,35 @@ acton-ai chat
 
 Without `--session`, `chat` opens the chat of the project it is started in and creates it the first time. The project is the Git checkout the workspace is part of, so a subdirectory finds the same chat, and outside a checkout it is the workspace itself. The session is named after the directory, with a number added when the name is taken. Set `default_session` under `[cli]` to open one named session everywhere instead.
 
+### What a turn took
+
+The interactive chat keeps a record of every turn and says so on the line under it:
+
+```text
+  3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
+```
+
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. A turn that failed, and one you stopped, are recorded too.
+
+`/receipt` shows the rest for the last turn:
+
+```text
+  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s
+    model    claude-sonnet-5-6 from provider claude
+    tools    read_file ×2, grep  allowed without asking
+             bash  allowed by you
+    tokens   14,210 in · 1,932 out
+    cost     $0.04 at the prices in your config · $0.31 of $5 cap
+    record   turn_01maqgm5z0e9nv59tdwh9edd1r.json
+             in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
+```
+
+Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
+
+A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Nothing removes old records, so they add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
+
+`acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+
 ### Run a command yourself
 
 In the interactive chat, start a line with `!` to run a shell command yourself, without going through the model:
@@ -111,7 +140,7 @@ In the interactive chat, start a line with `!` to run a shell command yourself, 
 The input box changes its mark and colour while it holds a command, and the status row says who will read the output.
 
 - **It runs as you.** The command runs in your shell (`$SHELL`, or `cmd.exe` on Windows), in the workspace, with your environment. The sandbox and the approval step are for the model's calls and don't apply. Only what you enter in the input box runs this way. Text from the model, a tool or a stored session never does.
-- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given up to about 10,000 characters of the output, from its start and its end, without colour codes. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`.
+- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`.
 - **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
 - **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
 - **While the model is working**, Enter queues the command like a message, and it runs when the turn ends. Press Esc first to run it now.
@@ -120,6 +149,38 @@ The input box changes its mark and colour while it holds a command, and the stat
 - **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
 
 The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, doesn't run commands.
+
+## Project memory
+
+A chat keeps facts about the project it is started in, and every later chat there is told them. A fact is one sentence worth knowing next time, such as "Tests need cargo nextest". The model saves one with the `memory_save` tool, looks one up with `memory_search`, corrects one with `memory_update` and removes one with `memory_forget`. Facts live in the sessions database, next to the chats.
+
+```bash
+acton-ai chat                      # "Remember that we cut releases on Tuesdays."
+acton-ai memory list               # what is saved, and where each fact came from
+acton-ai memory add "Tests need cargo nextest" --tag testing
+acton-ai memory edit k3x9qd "Tests need cargo nextest, not cargo test"
+acton-ai memory forget k3x9qd      # later chats are not told it; its history stays
+acton-ai memory log                # every save, change and forget
+acton-ai memory export -o memory.json
+```
+
+**What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
+
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
+
+**What you control.**
+
+- Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
+- `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that was changed says when and by whom.
+- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
+- With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
+- `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
+
+**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character or a text-direction mark in it is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
+
+**Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
+
+`memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
 
 ## Jobs
 

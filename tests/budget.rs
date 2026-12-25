@@ -567,13 +567,10 @@ async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
 #[tokio::test]
 async fn a_refused_connection_costs_nothing_and_holds_nothing() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    // A port that was open a moment ago and has nothing listening now.
-    let closed = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a port");
-        listener.local_addr().expect("an address")
-    };
+    // Held for the whole test, so no other test's server can be given the
+    // port and answer in place of the refusal.
+    let down = mock_llm::RefusedAddress::hold();
+    let closed = down.address();
     // Room for one request and not for two, so a hold that was kept or
     // charged would refuse the next attempt.
     let toml = format!(
@@ -597,6 +594,22 @@ async fn a_refused_connection_costs_nothing_and_holds_nothing() {
 
     assert_eq!(spent(&ai).await, 0);
     ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_held_address_refuses_connections_and_cannot_be_given_away() {
+    let down = mock_llm::RefusedAddress::hold();
+
+    let error = tokio::net::TcpStream::connect(down.address())
+        .await
+        .expect_err("nothing listens on a held address");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    let taken = tokio::net::TcpListener::bind(down.address()).await;
+    assert!(
+        taken.is_err(),
+        "the port must stay out of reach of a server"
+    );
 }
 
 #[tokio::test]

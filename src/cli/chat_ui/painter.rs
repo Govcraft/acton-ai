@@ -35,6 +35,17 @@ const SHOW_CURSOR: &str = "\x1b[?25h";
 const BEGIN_UPDATE: &str = "\x1b[?2026h";
 const END_UPDATE: &str = "\x1b[?2026l";
 
+/// Goes to the terminal's other screen, the one a pager draws on, and
+/// back. The terminal keeps the first screen and its cursor as they were.
+///
+/// On the way in the terminal is also asked to send the mouse wheel as the
+/// arrow keys while the other screen is up, so that the wheel scrolls what
+/// is shown there. Most terminals do that without being asked. It is not
+/// asked to stop on the way out: where it is the terminal's own habit,
+/// stopping it would take it from every pager run after the chat.
+const OTHER_SCREEN: &str = "\x1b[?1049h\x1b[?1007h\x1b[?25l";
+const FIRST_SCREEN: &str = "\x1b[?1049l";
+
 /// Writes the scrollback and the rows below it.
 #[derive(Debug)]
 pub(crate) struct Painter<W: Write> {
@@ -60,6 +71,9 @@ pub(crate) struct Painter<W: Write> {
     /// The rows as last drawn, to leave the terminal alone when nothing
     /// changed.
     last: Option<Frame>,
+    /// The rows now covering the window on the terminal's other screen,
+    /// when something is.
+    cover: Option<Vec<Line>>,
 }
 
 impl<W: Write> Painter<W> {
@@ -79,6 +93,7 @@ impl<W: Write> Painter<W> {
             drawn: Vec::new(),
             resting: (0, 0),
             last: None,
+            cover: None,
         }
     }
 
@@ -93,6 +108,9 @@ impl<W: Write> Painter<W> {
     /// another the rows float above the last row until output has moved
     /// them down.
     pub(crate) fn resized(&mut self, width: usize, height: usize, cursor_row: Option<usize>) {
+        // While the window is covered, the cursor asked about is the other
+        // screen's, and says nothing of where the chat's text sits.
+        let cursor_row = cursor_row.filter(|_| self.cover.is_none());
         let (width, height) = (width.max(1), height.max(1));
         if (width, height) == (self.width, self.height) {
             return;
@@ -136,6 +154,11 @@ impl<W: Write> Painter<W> {
     /// Draws the rows at the bottom, unless they are on the terminal
     /// already.
     pub(crate) fn paint(&mut self, frame: &Frame) {
+        // Under a cover nobody sees the rows, and they are drawn once when
+        // it comes off.
+        if self.cover.is_some() {
+            return;
+        }
         if !self.drawn.is_empty() && self.last.as_ref() == Some(frame) {
             return;
         }
@@ -203,9 +226,50 @@ impl<W: Write> Painter<W> {
         self.resting = (0, 0);
     }
 
+    /// Covers the whole window with `rows`, on the terminal's other screen.
+    /// The chat's lines and the rows at the bottom stay as they are under
+    /// it. What is printed while the window is covered is written when it
+    /// is [uncovered](Self::uncover).
+    pub(crate) fn cover(&mut self, rows: &[Line]) {
+        if self.cover.as_deref() == Some(rows) {
+            return;
+        }
+        let mut text = String::new();
+        if self.cover.is_none() {
+            // The rows at the bottom come off first. A window resized
+            // while it is covered comes back with its text moved, and rows
+            // left on it could not be found again to be taken off.
+            self.erase();
+            self.flush();
+            text.push_str(OTHER_SCREEN);
+        }
+        text.push_str("\x1b[H");
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                text.push_str("\r\n");
+            }
+            styled_into(&mut text, row, self.colors);
+            text.push_str("\x1b[K");
+        }
+        text.push_str("\x1b[J");
+        self.cover = Some(rows.to_vec());
+        // As in `flush`: a terminal that has gone away cannot be told.
+        let _ = write!(self.out, "{BEGIN_UPDATE}{text}{END_UPDATE}");
+        let _ = self.out.flush();
+    }
+
+    /// Gives the window back to the chat, as it was when it was covered.
+    pub(crate) fn uncover(&mut self) {
+        if self.cover.take().is_some() {
+            let _ = write!(self.out, "{FIRST_SCREEN}");
+            let _ = self.out.flush();
+        }
+    }
+
     /// Leaves the terminal as another program expects to find it: the rows
     /// at the bottom gone and the cursor showing.
     pub(crate) fn close(&mut self) {
+        self.uncover();
         self.erase();
         self.pending.push_str(SHOW_CURSOR);
         self.last = None;
@@ -213,7 +277,10 @@ impl<W: Write> Painter<W> {
 
     /// Sends what has been drawn since the last flush, as one change.
     pub(crate) fn flush(&mut self) {
-        if self.pending.is_empty() {
+        // What is pending is for the chat's own screen. Every move in it
+        // is counted from where that screen's cursor was left, so it is
+        // as right later as it is now.
+        if self.pending.is_empty() || self.cover.is_some() {
             return;
         }
         let pending = std::mem::take(&mut self.pending);
@@ -224,22 +291,27 @@ impl<W: Write> Painter<W> {
     }
 
     fn styled(&mut self, line: &Line) {
-        for span in &line.0 {
-            let codes = if self.colors {
-                codes_of(span.tone)
-            } else {
-                String::new()
-            };
-            if codes.is_empty() {
-                self.pending.push_str(&span.text);
-                continue;
-            }
-            self.pending.push_str("\x1b[");
-            self.pending.push_str(&codes);
-            self.pending.push('m');
-            self.pending.push_str(&span.text);
-            self.pending.push_str(RESET);
+        styled_into(&mut self.pending, line, self.colors);
+    }
+}
+
+/// Adds `line` to `out` as the terminal is to be sent it.
+fn styled_into(out: &mut String, line: &Line, colors: bool) {
+    for span in &line.0 {
+        let codes = if colors {
+            codes_of(span.tone)
+        } else {
+            String::new()
+        };
+        if codes.is_empty() {
+            out.push_str(&span.text);
+            continue;
         }
+        out.push_str("\x1b[");
+        out.push_str(&codes);
+        out.push('m');
+        out.push_str(&span.text);
+        out.push_str(RESET);
     }
 }
 
@@ -758,5 +830,92 @@ mod tests {
                 "status"
             ]
         );
+    }
+    fn lines(rows: &[&str]) -> Vec<Line> {
+        rows.iter().map(|row| Line::plain(*row)).collect()
+    }
+
+    #[test]
+    fn a_cover_takes_the_whole_window_and_gives_it_back_as_it_was() {
+        let mut terminal = Terminal::with_text(8, 30, &["$ acton-ai chat"]);
+        terminal.painter.print(&Line::plain("an answer"), 0);
+        let rows = frame(&["----", "> ", "----"], Some((1, 2)));
+        terminal.painter.paint(&rows);
+        terminal.show();
+        let before = terminal.rows();
+        let cursor = terminal.cursor();
+
+        terminal
+            .painter
+            .cover(&lines(&["title", "output 1", "output 2", "keys"]));
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["title", "output 1", "output 2", "keys", "", "", "", ""]
+        );
+        // Scrolled: every row is written again, and shorter rows leave
+        // nothing of the longer ones behind.
+        terminal
+            .painter
+            .cover(&lines(&["title", "out 2", "", "keys"]));
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            ["title", "out 2", "", "keys", "", "", "", ""]
+        );
+
+        terminal.painter.uncover();
+        terminal.painter.paint(&rows);
+        terminal.show();
+        assert_eq!(terminal.rows(), before);
+        assert_eq!(terminal.cursor(), cursor);
+    }
+
+    #[test]
+    fn what_is_printed_under_a_cover_is_there_when_it_comes_off() {
+        let mut terminal = Terminal::new(8, 30);
+        terminal.painter.print(&Line::plain("first"), 0);
+        let rows = frame(&["----", "> ", "----"], Some((1, 2)));
+        terminal.painter.paint(&rows);
+        terminal.show();
+
+        terminal.painter.cover(&lines(&["title", "output", "keys"]));
+        terminal.show();
+        // The turn goes on under the cover.
+        terminal.painter.print(&Line::plain("second"), 0);
+        terminal.painter.paint(&rows);
+        terminal.painter.print(&Line::plain("third"), 0);
+        terminal.painter.paint(&rows);
+        terminal.show();
+        assert_eq!(terminal.rows()[..3], ["title", "output", "keys"]);
+
+        terminal.painter.uncover();
+        terminal.painter.paint(&rows);
+        terminal.show();
+        assert_eq!(
+            terminal.rows(),
+            under(2, &["first", "second", "third", "----", "> ", "----"])
+        );
+    }
+
+    #[test]
+    fn closing_under_a_cover_leaves_the_first_screen_without_the_rows() {
+        let mut terminal = Terminal::new(6, 30);
+        terminal.painter.print(&Line::plain("an answer"), 0);
+        terminal
+            .painter
+            .paint(&frame(&["----", "> ", "----"], Some((1, 2))));
+        terminal.show();
+        terminal.painter.cover(&lines(&["title", "output", "keys"]));
+        terminal.show();
+        terminal.painter.close();
+        terminal.show();
+        let rows = terminal.rows();
+        assert!(rows.iter().any(|row| row == "an answer"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row == "----" || row == "title"),
+            "{rows:?}"
+        );
+        assert!(!terminal.parser.screen().alternate_screen());
     }
 }

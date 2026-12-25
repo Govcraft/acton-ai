@@ -7,18 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- An application that draws its own screen can take what a launch has to
-  say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
-  hands it a `LaunchEvent::Waiting` when a provider's server has been waited
-  on for two seconds, usually because it is loading the model, and a
-  `LaunchEvent::Notice` for each thing to know about the context window that
-  was settled. Each carries a plain sentence. `ActonAI::launch_notices`
-  returns the notices again later. With a reporter set, the log keeps the
-  same words at debug level; without one nothing changes.
-  `ActonAIBuilder::model_wait` sets how long a launch waits for a server to
-  describe its model, 75 seconds by default. `acton_ai::llm` now exports
-  `OllamaClient` and `WindowSettlement`, which a client of your own needs to
-  settle a window.
+- The interactive chat keeps a record of every turn and shows what the turn
+  took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
+  $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
+  when every provider that answered has a price, and the end of the turn's
+  id, which names its record. Without a price the line shows the tokens and
+  no dollar figure. `/receipt` shows the last turn in full: the model and
+  provider that answered, each tool with who let it run or stopped it, the
+  tokens, the cost against the cap, and where the record is. The row at the
+  bottom shows what has been spent, against the cap when `[budget]` sets one,
+  and shortens its words in a narrow window before it drops a figure.
+  A record is the run record `run-job --record` writes, one file per turn
+  named by the turn's id, in a directory per conversation under `turns`
+  beside the session database, with provider keys replaced and readable by
+  its owner only. Turns that fail and turns you stop are recorded too.
+  `record_chat = false` under `[cli]` keeps none.
+- `Conversation::send_with` sends a message with a `TurnOptions`: where the
+  turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
+  takes. `send` and `send_streaming` are unchanged.
+
 - In the interactive chat, a line that starts with `!` runs a shell command
   as you: in your shell and the workspace, outside the sandbox and without
   the approval step, which are for the model's calls. Its output shows as it
@@ -27,7 +34,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a note the model reads with your next message, and are saved with the
   session. No request is made for it. A command entered while the model
   works runs when the turn ends. A program that takes over the screen, such
-  as `vim`, is stopped with a message. See
+  as `vim`, is stopped with a message. A command that prints without end is
+  read no faster than the screen shows it, so stopping it is immediate. The
+  model is given the start and the end of the output, at most a sixteenth of
+  its context window. See
   [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
@@ -297,17 +307,57 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working
   at its round limit.
+- Chats remember facts about a project. The model saves one sentence worth
+  knowing next time with the new `memory_save` tool, and every later chat in
+  that project is told the saved facts after the system prompt and the
+  `AGENTS.md` files, under a heading that says they are notes and not
+  instructions. `memory_search`, `memory_update` and `memory_forget` look
+  one up, correct it and remove it. The facts take at most a twentieth of
+  the context window, between 200 and 2,000 tokens, and when they don't all
+  fit the newest are kept. Facts live in the sessions database, belong to
+  one project, and each records the session and turn it came from. Saving,
+  correcting and forgetting wait for approval like `write_file`: an
+  interactive chat shows the fact and asks, and a one-shot chat refuses
+  unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
+  and `memory = false` under `[cli]` turn memory off. Memory adds about 500
+  tokens to every request of a chat before anything is saved, about 450 of
+  them the four tool definitions, so a chat whose model has a context
+  window under 8,000 tokens leaves memory out and says so. A fact is plain
+  text of at most 400 characters: one with a control character or a
+  text-direction mark is refused, and `acton-ai memory` replaces any such
+  character in what it prints.
+- `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
+  `forget`, `log` and `export`. `log` lists every save, change and forget
+  with its earlier wording, by the model or by you, so nothing the model
+  does to its memory is lost. `forget ID --erase` also removes a fact's text
+  from that history and overwrites the space it took in the database file.
+- `run-job --memory` and `eval --memory` tell a job the project's facts,
+  read-only. Without the flag a job is told none, so a run does not change
+  with what a chat saved. The run record names the facts it was given, and
+  a hash of their text, under `meta.settings.memory`.
+- Library: `memory::facts` holds the rules and database functions for
+  facts, `MemoryStore` answers `SaveFact`, `UpdateFact`, `ForgetFact`,
+  `EraseFactHistory`, `ListFacts`, `ListFactEvents` and `ListFactProjects`,
+  and `MemoryTools` adds the four tools to a `ConversationBuilder`. A new
+  `MemoryChangeId` (`memchg_`) names a row of the history.
+- The sessions database moves to schema version 7: seven more columns
+  on `memories` and a new `memory_changes` table. Earlier versions read an
+  upgraded database as before.
+- An application that draws its own screen can take what a launch has to
+  say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
+  hands it a `LaunchEvent::Waiting` when a provider's server has been waited
+  on for two seconds, usually because it is loading the model, and a
+  `LaunchEvent::Notice` for each thing to know about the context window that
+  was settled. Each carries a plain sentence. `ActonAI::launch_notices`
+  returns the notices again later. With a reporter set, the log keeps the
+  same words at debug level; without one nothing changes.
+  `ActonAIBuilder::model_wait` sets how long a launch waits for a server to
+  describe its model, 75 seconds by default. `acton_ai::llm` now exports
+  `OllamaClient` and `WindowSettlement`, which a client of your own needs to
+  settle a window.
 
 ### Fixed
 
-- An Ollama model is no longer loaded with another context window than the
-  one the history is trimmed to when its server answers after the launch
-  stopped waiting. The launch waits 75 seconds for the server to settle a
-  window and then starts with 8192 tokens. The server's late answer used to
-  be named on every request all the same, so a model could be loaded with
-  16,384 tokens while the history was cut to 8192. The provider is now told
-  the size the session starts with (`llm::HoldWindow`), every request names
-  it, and the launch says which size is in use.
 - Stopping a shell command stops everything it started. A turn stopped with
   Esc or Ctrl+C, a command out of time and a dropped `execute` future ended
   only the process they had started, with and without the sandbox. The
@@ -517,6 +567,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A run record's `sampling` shows the settings set on the provider as well as
   those set on the prompt. It was empty when the seed and temperature came
   from the provider's config.
+- An Ollama model is no longer loaded with another context window than the
+  one the history is trimmed to when its server answers after the launch
+  stopped waiting. The launch waits 75 seconds for the server to settle a
+  window and then starts with 8192 tokens. The server's late answer used to
+  be named on every request all the same, so a model could be loaded with
+  16,384 tokens while the history was cut to 8192. The provider is now told
+  the size the session starts with (`llm::HoldWindow`), every request names
+  it, and the launch says which size is in use.
 
 ### Changed
 
@@ -609,6 +667,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - Ctrl+O opens the whole output of a command over the window, and Esc,
+    `q` or Ctrl+O again gives the window back as it was. Under a command's
+    line the chat still shows only the first and last rows of a long
+    output, and the row that stands for the rest now names the key:
+    `… 21 more lines · ctrl+o shows all`. The view scrolls with the arrows,
+    the mouse wheel, Space and `b`, `g` and `G`; the left and right arrows
+    turn to the outputs of earlier commands, the last twenty of which are
+    kept; `p` prints the output in full into the chat, where the terminal
+    can search and copy it. A long diff and a long text result open the
+    same way. The view is drawn on the terminal's other screen, so the
+    chat's own lines, the terminal's scrolling and selecting text are not
+    touched, and a turn that is running goes on underneath. A question
+    that needs an answer closes the view.
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and

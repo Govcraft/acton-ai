@@ -24,11 +24,13 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
-use crate::cli::approval::{Answered, Question};
+use crate::cli::approval::{Answer, Answered, Question};
 use crate::cli::error::CliError;
-use crate::conversation::{Conversation, StreamToken};
+use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
+use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::memory::ContextWindow;
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
     PlanUpdated, TurnLifecycle,
@@ -36,9 +38,11 @@ use crate::messages::{
 
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
+use super::receipt::{Brief, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::shell::{
-    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, RunCommand, StopCommand,
+    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, OutputShown, RunCommand,
+    StopCommand,
 };
 use super::text::{Line, Tone};
 use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
@@ -46,6 +50,15 @@ use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
 const SIGNALS: usize = 32;
+
+/// How long a stopped turn is given to wind down before its record is
+/// taken. Stopping is nearly always immediate; this bounds the rest.
+const STOPPED_TURN_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the last write of a turn's record may take before the chat
+/// goes on without it. The turn is already drawn by then; what waits is
+/// the next message.
+const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
 
 /// What the screen asks of the loop.
 #[derive(Debug)]
@@ -116,8 +129,16 @@ impl LiveScreen {
                 }
             }
         }
-        self.painter.paint(&self.screen.frame(self.clock.now()));
-        self.painter.flush();
+        match self.screen.cover() {
+            // An output is open over the whole window. Lines printed
+            // meanwhile wait in the painter for the window to come back.
+            Some(rows) => self.painter.cover(&rows),
+            None => {
+                self.painter.uncover();
+                self.painter.paint(&self.screen.frame(self.clock.now()));
+                self.painter.flush();
+            }
+        }
         answers
     }
 
@@ -177,11 +198,28 @@ struct TurnBegan;
 #[acton_message]
 struct TurnOver {
     ended: Ended,
+    /// Why the turn failed, when it did.
+    failure: Vec<Line>,
+    /// What the turn's record adds to the line under it, when the turn was
+    /// recorded.
+    brief: Option<Brief>,
+    /// What has been spent, now that the turn has been paid for.
+    spend: Option<Spend>,
 }
 
 /// The screen has drawn the turn.
 #[acton_message]
-struct Settled;
+struct Settled {
+    /// What the person answered when the turn's calls were put to them, by
+    /// the call's id.
+    answers: Vec<(String, Answer)>,
+}
+
+/// What has been spent so far.
+#[acton_message]
+struct Spent {
+    spend: Option<Spend>,
+}
 
 impl Request for TurnOver {
     type Response = Settled;
@@ -316,6 +354,7 @@ pub(super) async fn run(
         render_markdown: _,
         approvals,
         facts,
+        records,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -370,9 +409,12 @@ pub(super) async fn run(
 
     let chat = Chat {
         conv,
+        ai,
         screen: &screen,
         shell: &shell,
+        note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
         persist,
+        records,
     };
     let result = chat.run(&mut heard).await;
 
@@ -429,13 +471,28 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.settle();
     });
     screen.mutate_on::<TurnOver>(|actor, ctx| {
-        actor
-            .model
-            .screen
-            .turn_over(ctx.message().ended, actor.model.clock.now());
+        let TurnOver {
+            ended,
+            failure,
+            brief,
+            spend,
+        } = ctx.message().clone();
+        let now = actor.model.clock.now();
+        let screen = &mut actor.model.screen;
+        screen.failed_because(failure);
+        if let Some(brief) = brief {
+            screen.recorded(brief);
+        }
+        screen.spent(spend);
+        screen.turn_over(ended, now);
+        let answers = screen.take_answered();
         actor.model.settle();
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Settled).await })
+        Reply::pending(async move { reply.send(Settled { answers }).await })
+    });
+    screen.mutate_on_sync::<Spent>(|actor, ctx| {
+        actor.model.screen.spent(ctx.message().spend);
+        actor.model.settle();
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
         actor.model.screen.say(ctx.message().lines.clone());
@@ -497,10 +554,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .command_began(&ctx.message().command, now);
         actor.model.settle();
     });
-    screen.mutate_on_sync::<CommandPrinted>(|actor, ctx| {
-        let CommandPrinted { lines, partial } = ctx.message().clone();
+    screen.mutate_on::<CommandPrinted>(|actor, ctx| {
+        let CommandPrinted { id, lines, partial } = ctx.message().clone();
         actor.model.screen.command_printed(lines, partial);
         actor.model.settle();
+        // The shell sends no more of the output until it hears that this
+        // is shown. A command that prints without end is then read no
+        // faster than the terminal takes it, and a key is never far behind
+        // its output in this mailbox.
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(OutputShown { id }).await })
     });
     screen.mutate_on_sync::<CommandEnded>(|actor, ctx| {
         let now = actor.model.clock.now();
@@ -632,17 +695,38 @@ enum Next {
 /// conversation.
 struct Chat<'a> {
     conv: &'a Conversation,
+    ai: &'a ActonAI,
     screen: &'a ActorHandle,
     /// Runs the commands the person enters with `!`.
     shell: &'a ActorHandle,
+    /// How many bytes of one command's output the model is given.
+    note_room: usize,
     persist: Option<PersistCtx<'a>>,
+    /// What keeps a record of each turn, when turns are recorded.
+    records: Option<ChatRecords<'a>>,
+}
+
+/// What the loop carries from one message to the next.
+struct Carried {
+    /// Index of the next history message to save. Back to 0 on /clear.
+    saved: usize,
+    /// What the last turn took, for `/receipt`.
+    receipt: Option<Receipt>,
 }
 
 impl Chat<'_> {
     async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Result<(), ActonAIError> {
         let mut last_message: Option<String> = None;
-        // Index of the next history message to save. Back to 0 on /clear.
-        let mut saved = self.conv.len();
+        let mut carried = Carried {
+            saved: self.conv.len(),
+            receipt: None,
+        };
+        // A cap that outlives the process can be partly spent already.
+        self.screen
+            .send(Spent {
+                spend: self.spend().await,
+            })
+            .await;
         loop {
             self.screen.send(Ready).await;
             let text = loop {
@@ -658,7 +742,10 @@ impl Chat<'_> {
             // read back from a stored session, is ever looked at for a
             // command to run.
             if let Some(command) = shell::command_in(&text) {
-                if matches!(self.command(command, heard, &mut saved).await?, Next::Leave) {
+                if matches!(
+                    self.command(command, heard, &mut carried.saved).await?,
+                    Next::Leave
+                ) {
                     return Ok(());
                 }
                 continue;
@@ -666,10 +753,10 @@ impl Chat<'_> {
             let next = match slash::parse(text.trim()) {
                 slash::SlashAction::NotSlash => {
                     last_message = Some(text.clone());
-                    self.turn(&text, heard, &mut saved).await?
+                    self.turn(&text, heard, &mut carried).await?
                 }
                 slash::SlashAction::Retry => match last_message.clone() {
-                    Some(previous) => self.turn(&previous, heard, &mut saved).await?,
+                    Some(previous) => self.turn(&previous, heard, &mut carried).await?,
                     None => {
                         self.say(vec![Line::dim("  There is no message to send again.")])
                             .await;
@@ -685,7 +772,7 @@ impl Chat<'_> {
                     last_message = None;
                     // The database keeps the earlier messages; deleting
                     // them would be a surprise. New ones start afresh.
-                    saved = 0;
+                    carried.saved = 0;
                     self.say(vec![Line::dim(
                         "  The model starts from an empty conversation. Earlier messages stay saved.",
                     )])
@@ -694,6 +781,19 @@ impl Chat<'_> {
                 }
                 slash::SlashAction::History => {
                     self.say(history_lines(&self.conv.history())).await;
+                    Next::Go
+                }
+                slash::SlashAction::Receipt => {
+                    let lines = match &carried.receipt {
+                        Some(receipt) => receipt.lines(self.spend().await),
+                        None if self.records.is_some() => {
+                            vec![Line::dim("  No turn has finished yet.")]
+                        }
+                        None => vec![Line::dim(
+                            "  Turns are not recorded: record_chat is off under [cli] in your config.",
+                        )],
+                    };
+                    self.say(lines).await;
                     Next::Go
                 }
                 slash::SlashAction::Exit => Next::Leave,
@@ -743,6 +843,7 @@ impl Chat<'_> {
                 id: id.clone(),
                 command: command.to_string(),
                 room: room_for_output(),
+                note_room: self.note_room,
                 caller,
             })
             .await;
@@ -796,13 +897,24 @@ impl Chat<'_> {
         &self,
         content: &str,
         heard: &mut mpsc::Receiver<Signal>,
-        saved: &mut usize,
+        carried: &mut Carried,
     ) -> Result<Next, ActonAIError> {
         self.screen.send(TurnBegan).await;
 
+        let recording = match &self.records {
+            Some(records) => Some(records.begin(content).await),
+            None => None,
+        };
+        let mut options = TurnOptions::new().stream_to(self.screen);
+        if let Some(recording) = &recording {
+            options = options
+                .record(&recording.recorder)
+                .turn_id(recording.id.clone());
+        }
+
         let mut leaving = false;
         let outcome = {
-            let work = self.conv.send_streaming(content, self.screen);
+            let work = self.conv.send_with(content, options);
             tokio::pin!(work);
             loop {
                 tokio::select! {
@@ -820,14 +932,68 @@ impl Chat<'_> {
             }
         };
 
-        let ended = match &outcome {
-            Some(Ok(_)) => Ended::Completed,
-            Some(Err(_)) => Ended::Failed,
-            None => Ended::Stopped,
+        let (ended, end) = match &outcome {
+            Some(Ok(response)) => (Ended::Completed, ChatTurnEnd::Answered(response)),
+            Some(Err(failure)) => (Ended::Failed, ChatTurnEnd::Failed(failure)),
+            None => (Ended::Stopped, ChatTurnEnd::Stopped),
+        };
+        let (receipt, taken) = match (&self.records, recording) {
+            (Some(records), Some(recording)) => {
+                if matches!(end, ChatTurnEnd::Stopped) {
+                    // A stopped turn is still winding down. Its record is
+                    // taken once the conversation says it is over, so that
+                    // nothing it did is missing from it. A tool that takes
+                    // its time to stop does not hold the screen: the record
+                    // is then taken as it stands.
+                    let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
+                }
+                let turn = recording.id.clone();
+                let meta = records.meta(&turn, content, Some(&end));
+                // The record is read here and written below, once the turn
+                // has been drawn: the screen does not wait on the disk.
+                match recording.take(&meta).await {
+                    Ok(taken) => (
+                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
+                        Some(taken),
+                    ),
+                    Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
+                }
+            }
+            _ => (None, None),
+        };
+        let failure = match &outcome {
+            Some(Err(failure)) => failure_lines(failure),
+            _ => Vec::new(),
         };
         // Wait for the screen before saving: what the turn sent it is
         // drawn, in order, ahead of anything said about the turn below.
-        let _ = self.screen.ask(TurnOver { ended }).await;
+        let settled = self
+            .screen
+            .ask(TurnOver {
+                ended,
+                failure,
+                brief: receipt.as_ref().map(Receipt::brief),
+                spend: self.spend().await,
+            })
+            .await;
+        if let Some(mut receipt) = receipt {
+            // The file has been written as the turn went. This is its last
+            // write, with how the turn ended.
+            if let Some(taken) = taken {
+                if let Err(error) = taken.keep(LAST_WRITE_WAIT).await {
+                    receipt = receipt.not_kept(error.to_string());
+                }
+            }
+            if let Some(why) = receipt.not_recorded() {
+                self.say(vec![Line::dim(format!(
+                    "  This turn's record was not kept: {why}"
+                ))])
+                .await;
+            }
+            let answers = settled.map(|settled| settled.answers).unwrap_or_default();
+            carried.receipt = Some(receipt.answered(answers));
+        }
+        let saved = &mut carried.saved;
 
         match outcome {
             Some(Ok(response)) => {
@@ -840,15 +1006,34 @@ impl Chat<'_> {
                         .await;
                 }
             }
-            Some(Err(failure)) => {
+            Some(Err(_)) => {
                 // The message, and any tool calls that finished before the
                 // failure, are part of the session.
                 flush_new_messages(self.conv, &self.persist, saved, &[]).await?;
-                self.say(failure_lines(failure)).await;
             }
             None => flush_new_messages(self.conv, &self.persist, saved, &[]).await?,
         }
         Ok(if leaving { Next::Leave } else { Next::Go })
+    }
+
+    /// What has been spent, for the status row.
+    ///
+    /// Against a cap, it is what the cap counts. Without one, it is what
+    /// this chat's requests cost, once there are any. `None` when that is
+    /// not known: a provider that answered has no price.
+    async fn spend(&self) -> Option<Spend> {
+        let usage = self.ai.usage().await.ok()?;
+        if let Some(total) = usage.budget.as_ref().and_then(|budget| budget.total) {
+            return Some(Spend {
+                spent_microusd: total.spent_microusd,
+                cap_microusd: Some(total.limit_microusd),
+            });
+        }
+        let cost = usage.cost.filter(|_| usage.requests > 0)?;
+        Some(Spend {
+            spent_microusd: cost.total_microusd,
+            cap_microusd: None,
+        })
     }
 }
 
@@ -865,8 +1050,8 @@ fn room_for_output() -> (u16, u16) {
 
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
-fn failure_lines(failure: ActonAIError) -> Vec<Line> {
-    let failure = CliError::from(failure);
+fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
+    let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
         .with(Tone::Strong, failure.to_string())];
@@ -1009,6 +1194,16 @@ mod tests {
         (screen.start().await, heard, clock)
     }
 
+    /// The end of a turn that was not recorded.
+    fn over(ended: Ended) -> TurnOver {
+        TurnOver {
+            ended,
+            failure: Vec::new(),
+            brief: None,
+            spend: None,
+        }
+    }
+
     fn key(code: KeyCode, at: Instant) -> Input {
         Input {
             events: vec![(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), at)],
@@ -1048,9 +1243,7 @@ mod tests {
         type_text(&screen, "second").await;
         screen.send(key(KeyCode::Enter, Instant::now())).await;
         screen
-            .ask(TurnOver {
-                ended: Ended::Completed,
-            })
+            .ask(over(Ended::Completed))
             .await
             .expect("the screen answers");
         assert!(
@@ -1111,9 +1304,7 @@ mod tests {
     async fn shown(desk: &ActorHandle, screen: &ActorHandle) {
         desk.ask(Passed).await.expect("the desk answers");
         screen
-            .ask(TurnOver {
-                ended: Ended::Completed,
-            })
+            .ask(over(Ended::Completed))
             .await
             .expect("the screen answers");
     }
@@ -1201,6 +1392,53 @@ mod tests {
         // The call is over, which ends the task watching for it to be
         // abandoned.
         drop(hold);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_turn_hands_back_what_the_person_answered_in_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
+        let (desk, mut answered) = desk(&mut runtime, &screen).await;
+
+        let (question, hold) = question(7);
+        desk.send(Ask { question }).await;
+        shown(&desk, &screen).await;
+        clock.advance(Duration::from_secs(2));
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+        assert_eq!(
+            answered.recv().await.expect("an answer").answer,
+            Answer::Yes
+        );
+        drop(hold);
+
+        // The receipt is told which calls the person allowed: the record
+        // of the turn cannot tell them from a call that needed no answer.
+        let settled = screen
+            .ask(TurnOver {
+                ended: Ended::Completed,
+                failure: Vec::new(),
+                brief: Some(Brief {
+                    cost_microusd: Some(41_300),
+                    recorded: Some("9edd1r".to_string()),
+                }),
+                spend: Some(Spend {
+                    spent_microusd: 310_000,
+                    cap_microusd: Some(5_000_000),
+                }),
+            })
+            .await
+            .expect("the screen answers");
+        assert_eq!(settled.answers, [("call_1".to_string(), Answer::Yes)]);
+
+        // The next turn starts with none.
+        screen.send(TurnBegan).await;
+        let settled = screen
+            .ask(over(Ended::Completed))
+            .await
+            .expect("the screen answers");
+        assert!(settled.answers.is_empty());
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

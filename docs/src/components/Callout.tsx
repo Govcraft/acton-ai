@@ -5,15 +5,15 @@ import { Icon } from '@/components/Icon'
 const styles = {
   note: {
     container:
-      'bg-purple-50 dark:bg-slate-800/60 dark:ring-1 dark:ring-slate-300/10',
-    title: 'text-purple-900 dark:text-purple-400',
-    body: 'text-purple-800 [--tw-prose-background:var(--color-purple-50)] prose-a:text-purple-900 prose-code:text-purple-900 dark:text-slate-300 dark:prose-code:text-slate-300',
+      'bg-brand-50 dark:bg-slate-800/60 dark:ring-1 dark:ring-slate-300/10',
+    title: 'text-brand-900 dark:text-brand-300',
+    body: 'text-brand-800 [--tw-prose-background:var(--color-brand-50)] prose-a:text-brand-900 prose-code:text-brand-900 dark:text-slate-300 dark:prose-code:text-slate-300',
   },
   warning: {
     container:
       'bg-amber-50 dark:bg-slate-800/60 dark:ring-1 dark:ring-slate-300/10',
     title: 'text-amber-900 dark:text-amber-500',
-    body: 'text-amber-800 [--tw-prose-underline:var(--color-amber-400)] [--tw-prose-background:var(--color-amber-50)] prose-a:text-amber-900 prose-code:text-amber-900 dark:text-slate-300 dark:[--tw-prose-underline:var(--color-purple-700)] dark:prose-code:text-slate-300',
+    body: 'text-amber-800 [--tw-prose-underline:var(--color-amber-400)] [--tw-prose-background:var(--color-amber-50)] prose-a:text-amber-900 prose-code:text-amber-900 dark:text-slate-300 dark:[--tw-prose-underline:var(--color-brand-700)] dark:prose-code:text-slate-300',
   },
 }
 
@@ -36,7 +36,9 @@ export function Callout({
   let IconComponent = icons[type]
 
   return (
-    <div className={clsx('my-8 flex rounded-3xl p-6', styles[type].container)}>
+    <div
+      className={clsx('my-8 flex rounded-[3px] p-6', styles[type].container)}
+    >
       <IconComponent className="h-8 w-8 flex-none" />
       <div className="ml-4 flex-auto">
         <p

@@ -116,6 +116,16 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
                 .to_string(),
         );
     };
+    // A turn of a chat answers a conversation, and a case holds one
+    // message. Run alone, the message would be a different test.
+    if meta["command"].as_str() == Some("chat") {
+        return Err(
+            "it is the record of a turn of an interactive chat. A case holds one input, \
+             and this turn also depended on the conversation before it, so a case made \
+             from it would not test the same thing"
+                .to_string(),
+        );
+    }
     let run = meta["id"].as_str().unwrap_or_default();
     let id = match shape.id {
         Some(id) => id.to_string(),
@@ -475,6 +485,18 @@ mod tests {
             Some("token=abcd1234efgh please")
         );
         assert_eq!(made.removed, 0);
+    }
+
+    #[test]
+    fn a_turn_of_a_chat_is_not_made_into_a_case() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        let refused = from_record(&record, &CLEANED).map(|_| ());
+        assert!(
+            matches!(&refused, Err(why) if why.contains("a turn of an interactive chat")),
+            "{refused:?}"
+        );
     }
 
     #[test]

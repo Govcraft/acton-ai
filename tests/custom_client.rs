@@ -486,6 +486,43 @@ async fn shutting_down_drops_a_request_the_client_is_still_working_on() {
 // =============================================================================
 
 #[tokio::test]
+async fn one_turn_of_a_conversation_is_recorded_under_the_id_its_caller_chose() {
+    let client = ScriptedClient::new([answer("first"), answer("second")]);
+    let ai = runtime("custom-client-conversation-record", config(), client).await;
+    let conversation = ai.conversation().build().await;
+    conversation
+        .send("not recorded")
+        .await
+        .expect("the first turn completes");
+
+    let recorder = ai.record_run().await;
+    let turn = TurnId::new();
+    let response = conversation
+        .send_with(
+            "recorded",
+            TurnOptions::new().record(&recorder).turn_id(turn.clone()),
+        )
+        .await
+        .expect("the second turn completes");
+    assert_eq!(response.text, "second");
+
+    // The record holds the one turn it was given, under the id the caller
+    // chose, with the conversation that led up to it as it was sent.
+    let record = recorder.finish().await.expect("the recorder answers");
+    assert_eq!(record.rounds.len(), 1);
+    assert_eq!(record.rounds[0].turn_id, turn.to_string());
+    assert_eq!(record.final_text(), "second");
+    let sent: Vec<String> = record
+        .messages
+        .iter()
+        .map(|message| message.content.to_transcript().into_owned())
+        .collect();
+    assert!(sent.contains(&"not recorded".to_string()), "{sent:?}");
+    assert!(sent.contains(&"recorded".to_string()), "{sent:?}");
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_run_record_keeps_the_image_that_was_sent() {
     let client = ScriptedClient::new([answer("a chart")]);
     let ai = runtime("custom-client-record", config(), client).await;

@@ -30,13 +30,14 @@ pub async fn run(cli: Cli) -> i32 {
             listen(*signal, ended.clone());
         }
         drop(ended);
+        let mut command = super::on_heap(|| super::run(cli));
         tokio::select! {
-            code = super::run(cli) => code,
+            code = &mut command => code,
             Some(code) = end.recv() => code,
         }
     }
     #[cfg(not(unix))]
-    super::run(cli).await
+    super::on_heap(|| super::run(cli)).await
 }
 
 /// Stops the commands that are still running, before the program exits.
