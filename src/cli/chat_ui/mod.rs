@@ -15,6 +15,7 @@ mod live;
 mod markdown;
 mod painter;
 mod question;
+mod receipt;
 pub mod render;
 mod screen;
 mod settings_view;
@@ -155,6 +156,8 @@ pub struct RunOptions<'a> {
     pub facts: Facts,
     /// The chat's settings, for `/settings`.
     pub settings: Option<SettingsDesk>,
+    /// What keeps a record of each turn. `None` records nothing.
+    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
 }
 
 /// How the screen reaches the chat's settings.
@@ -189,6 +192,18 @@ pub fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) ->
         crate::config::ApprovalMode::Ask => "asks before changes",
         crate::config::ApprovalMode::Auto => "changes without asking",
         crate::config::ApprovalMode::Deny => "refuses changes",
+    };
+    format!("{sandbox} · {approval}")
+}
+
+/// [`safety_summary`] in the few words a narrow window has room for.
+#[must_use]
+pub fn safety_in_short(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+    let sandbox = if sandboxed { "sandbox" } else { "no sandbox" };
+    let approval = match approval {
+        crate::config::ApprovalMode::Ask => "asks",
+        crate::config::ApprovalMode::Auto => "auto",
+        crate::config::ApprovalMode::Deny => "refuses",
     };
     format!("{sandbox} · {approval}")
 }
@@ -249,6 +264,9 @@ pub async fn run(
         approvals,
         facts: _,
         settings,
+        // The line prompt has nowhere to show a receipt, and records
+        // nothing it could not show.
+        records: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -507,6 +525,10 @@ pub async fn run(
                     }
                 };
             }
+            slash::SlashAction::Receipt => println!(
+                "A turn's receipt is shown on the chat screen with the input box, which this \
+                 terminal does not have."
+            ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {

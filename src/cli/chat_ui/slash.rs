@@ -21,6 +21,8 @@ pub enum SlashAction<'a> {
     /// `/settings`, `/config` or `/options` — show or change settings.
     /// Carries what follows the command.
     Settings(&'a str),
+    /// `/receipt` — what the last turn took.
+    Receipt,
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -44,6 +46,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/history" => SlashAction::History,
         "/retry" => SlashAction::Retry,
         "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
+        "/receipt" => SlashAction::Receipt,
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -58,6 +61,7 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--save]\n  \
      \x20                 change one for this chat, or for every chat\n  \
+     /receipt          show what the last turn took and where its record is\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -69,12 +73,13 @@ pub const HELP_TEXT: &str = "Commands:\n  \
 /// The commands Tab offers, with what each does. One name per command: the
 /// aliases still work when typed, and offering them too would only make the
 /// list longer.
-pub const COMMANDS: [(&str, &str); 6] = [
+pub const COMMANDS: [(&str, &str); 7] = [
     ("/help", "show the commands and keys"),
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
     ("/settings", "show the settings and change one"),
+    ("/receipt", "show what the last turn took"),
     ("/exit", "end the session"),
 ];
 

@@ -119,8 +119,9 @@ impl Screen {
     }
 
     /// The status row's account of how tool calls are held back changed.
-    pub(crate) fn safety_changed(&mut self, safety: String) {
+    pub(crate) fn safety_changed(&mut self, safety: String, short: String) {
         self.facts.safety = safety;
+        self.facts.safety_short = short;
     }
 
     /// `/settings` was entered and the keeper is about to be asked.

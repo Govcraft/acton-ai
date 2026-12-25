@@ -45,6 +45,10 @@ pub(super) struct SendTurn {
     /// is shared, so cloning this message does not copy it.
     pub(super) content: Content,
     pub(super) token_target: Option<ActorHandle>,
+    /// What keeps a record of this turn, when anything does.
+    pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// The id the caller chose for the turn, when it chose one.
+    pub(super) turn_id: Option<TurnId>,
     /// Where the answer goes. Closed once the caller stops waiting.
     pub(super) caller: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,
 }
@@ -176,6 +180,8 @@ impl Dialogue {
         let SendTurn {
             content,
             token_target,
+            recorder,
+            turn_id,
             caller,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
@@ -184,9 +190,12 @@ impl Dialogue {
         }
         self.change_history(|history| history.push(Message::user(content)));
 
-        let turn_id = TurnId::new();
+        let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
-        let turn = turn.turn_id(turn_id.clone());
+        let mut turn = turn.turn_id(turn_id.clone());
+        if let Some(recorder) = &recorder {
+            turn = turn.record(recorder);
+        }
         let (hung_up, reported_as) = (caller.clone(), turn_id.clone());
         let turn = BackgroundTurn::start(actor, async move {
             let result = tokio::select! {

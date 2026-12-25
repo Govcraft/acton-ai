@@ -122,7 +122,7 @@ pub async fn execute<'a>(
     }
 
     let source = config_path.into();
-    let (mut config, _, _) = CliRuntime::load_config(source)?;
+    let (mut config, _, config_file) = CliRuntime::load_config(source)?;
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
 
     // Somebody is at the terminal for the whole run only in the REPL, so
@@ -474,8 +474,25 @@ pub async fn execute<'a>(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
                     ),
+                    safety_short: crate::cli::chat_ui::safety_in_short(
+                        rt.ai.sandbox_config().is_some(),
+                        trust.approval,
+                    ),
                     workspace: Some(trust.workspace.clone()),
                 },
+                // Each turn is recorded as a run is, unless that is turned
+                // off: the record is what a receipt is read from.
+                records: defaults.record_chat.unwrap_or(true).then(|| {
+                    crate::cli::run_record::ChatRecords {
+                        rt: &rt,
+                        trust: &trust,
+                        directory: rt.turns_directory(&conversation_id),
+                        session: &session_name,
+                        config_file: config_file.as_deref(),
+                        // A chat has the tools to change what is saved.
+                        memory: memory.as_ref().map(|memory| memory.used(true)),
+                    }
+                }),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
             // The keeper was started for this chat and ends with it.
