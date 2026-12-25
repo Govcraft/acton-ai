@@ -182,6 +182,8 @@ mod tests {
                 duration_ms: 3,
                 response_size_bytes: Some(4),
                 resumed: false,
+                agent: None,
+                delegated_by: None,
             },
             sequence,
             prev_hash,

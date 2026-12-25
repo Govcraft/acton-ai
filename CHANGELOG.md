@@ -49,6 +49,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   commands the tool runs.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- One agent can call another as a tool. A `Delegate` offers an `Agent` to a
+  model, which calls it with a task; the agent runs the task as a turn of its
+  own and its answer is the tool's result. Give one to an agent with
+  `AgentConfig::with_delegate`, or to a prompt or conversation with
+  `with_delegate`. The tool policy, the approval hook, the budget and the
+  audit trail cover the agent's work. A per-turn cap counts the caller and
+  every agent below it together, agents working side by side included. Each
+  delegate has a time limit and a depth limit.
+- Audit entries and run records name the agent whose turn they belong to and
+  the turn that delegated it, in `agent` and `delegated_by`. Both are left
+  out when empty, so existing trails still verify.
+- `AddDelegate` gives a running agent another agent to call, for agents that
+  call each other.
 - New public items in the CLI's Rust API: `cli::approval`, `cli::trust`,
   `config::ApprovalMode`, `CliFileConfig::{approval, agents_md, record}`,
   `SandboxFileConfig::enabled` with `is_enabled`,
@@ -114,6 +127,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
   `run-job` and `heartbeat` take the run's trust settings as a new argument.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- **Breaking:** `ToolInvocation`, which the approval hook receives, has two new
+  fields, `agent` and `delegated_by`. Code that builds one by hand must set
+  them; a hook that only reads it is unaffected.
+- **Breaking:** `AgentConfig` has a new field, `delegates`. Build a config
+  with `AgentConfig::new` rather than a struct literal.
+- **Breaking:** `AuditEntry`, `InvocationRecord` and `TurnRecord` in
+  `acton_ai::audit` each have two new fields, `agent` and `delegated_by`.
+  Code that builds one by hand must set them, to `None` for a turn no agent
+  ran.
+- **Behavior change:** An agent now runs an `IncomingTask`. It used to mark
+  the task accepted and do nothing. Each task is a model turn, which costs
+  what a prompt costs, uses the agent's tools, and ends in a `TaskCompleted`
+  or `TaskFailed` broadcast. An agent that is stopping refuses the task with
+  `TaskFailed`, and a task with the id of one still running is ignored.
+- `examples/multi_agent.rs` now delegates between agents. It used to chain
+  three prompts.
 - The approval question shows every argument of the call by name. A value
   too long to show keeps its start and its end and says how much is missing.
 - **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for

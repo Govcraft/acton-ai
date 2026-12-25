@@ -1016,6 +1016,22 @@ impl ConversationBuilder {
         Ok(self)
     }
 
+    /// Offers an agent to the model as a tool on every turn of this
+    /// conversation.
+    ///
+    /// The model calls it with a task, the agent runs the task as a turn of
+    /// its own, and its final answer is the tool's result. See
+    /// [`Delegate`](crate::agent::Delegate).
+    ///
+    /// # Errors
+    ///
+    /// The same name-collision rules as [`with_tool`](Self::with_tool).
+    pub fn with_delegate(mut self, delegate: crate::agent::Delegate) -> Result<Self, ActonAIError> {
+        self.ensure_tool_name_free(delegate.name())?;
+        self.tools.push(SharedToolSpec::from_delegate(delegate));
+        Ok(self)
+    }
+
     /// Registers a tool backed by a
     /// [`ToolExecutorTrait`](crate::tools::ToolExecutorTrait) executor on
     /// this conversation.
