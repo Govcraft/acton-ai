@@ -86,9 +86,9 @@ export function HeroBackground(props: React.ComponentPropsWithoutRef<'svg'>) {
           cy="574.062"
           r="10.438"
           transform="rotate(-180 484.301 574.062)"
-          fill="#8B5CF6"
+          fill="#875FFF"
           fillOpacity=".42"
-          stroke="#8B5CF6"
+          stroke="#875FFF"
         />
         <circle
           cx="384.1"
@@ -140,9 +140,9 @@ export function HeroBackground(props: React.ComponentPropsWithoutRef<'svg'>) {
           cy="484.3"
           r="10.438"
           transform="rotate(-180 83.5 484.3)"
-          fill="#8B5CF6"
+          fill="#875FFF"
           fillOpacity=".42"
-          stroke="#8B5CF6"
+          stroke="#875FFF"
         />
         <circle
           cx="484.301"

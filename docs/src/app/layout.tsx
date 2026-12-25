@@ -1,6 +1,5 @@
 import { type Metadata } from 'next'
-import { Inter } from 'next/font/google'
-import localFont from 'next/font/local'
+import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google'
 import clsx from 'clsx'
 
 import { Providers } from '@/app/providers'
@@ -8,17 +7,20 @@ import { Layout } from '@/components/Layout'
 
 import '@/styles/tailwind.css'
 
-const inter = Inter({
+// The brand's faces (brand/README.md): IBM Plex Sans for text, IBM Plex Mono
+// for code. Both are under the SIL Open Font License.
+const plexSans = IBM_Plex_Sans({
   subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
   display: 'swap',
-  variable: '--font-inter',
+  variable: '--font-plex-sans',
 })
 
-// Use local version of Lexend so that we can use OpenType features
-const lexend = localFont({
-  src: '../fonts/lexend.woff2',
+const plexMono = IBM_Plex_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
   display: 'swap',
-  variable: '--font-lexend',
+  variable: '--font-plex-mono',
 })
 
 export const metadata: Metadata = {
@@ -38,7 +40,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={clsx('h-full antialiased', inter.variable, lexend.variable)}
+      className={clsx('h-full antialiased', plexSans.variable, plexMono.variable)}
       suppressHydrationWarning
     >
       <body className="flex min-h-full bg-white dark:bg-slate-900">

@@ -50,7 +50,7 @@ export function Icon({
 
 const gradients = {
   blue: [
-    { stopColor: '#8B5CF6' },
+    { stopColor: '#875FFF' },
     { stopColor: '#A78BFA', offset: '.527' },
     { stopColor: '#C4B5FD', offset: 1 },
   ],
