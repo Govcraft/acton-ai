@@ -50,6 +50,9 @@ pub struct CliRuntime {
     effective: config::ActonAIConfig,
     /// The run's approvals, when any call can be refused or asked about.
     approvals: Option<crate::cli::approval::Approvals>,
+    /// The API keys the providers are called with, so that a file the run
+    /// writes can be checked for them.
+    secrets: Vec<String>,
 }
 
 impl CliRuntime {
@@ -145,6 +148,14 @@ impl CliRuntime {
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.
         let effective = crate::cli::commands::config::scrub_secrets(config.clone());
+        let mut secrets: Vec<String> = config
+            .providers
+            .values()
+            .map(config::NamedProviderConfig::resolve_api_key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        secrets.sort();
+        secrets.dedup();
 
         let mut builder = ActonAI::builder().app_name("acton-ai");
 
@@ -258,6 +269,7 @@ impl CliRuntime {
             instructions: discover_instructions(trust),
             effective,
             approvals,
+            secrets,
         })
     }
 
@@ -298,6 +310,15 @@ impl CliRuntime {
             .as_ref()
             .map(crate::instructions::AgentInstructions::context_sources)
             .unwrap_or_default()
+    }
+
+    /// The API keys this run's providers are called with.
+    ///
+    /// For keeping them out of what the run writes down. Tool output is
+    /// recorded as the model received it, and a command can print a key.
+    #[must_use]
+    pub(crate) fn secrets(&self) -> &[String] {
+        &self.secrets
     }
 
     /// Opens a database connection and ensures the schema is initialized.

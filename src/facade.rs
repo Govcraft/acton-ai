@@ -187,6 +187,9 @@ pub(crate) struct ActonAIInner {
     /// absolute, symlink-free path at launch, so the boundary cannot move
     /// when the process changes directory.
     pub(crate) workspace: Option<PathBuf>,
+    /// The environment variables that hold this runtime's provider API
+    /// keys. Shell commands the model writes do not inherit them.
+    pub(crate) withheld_env: Vec<String>,
     /// Default `max_tool_rounds` seeded into every new `PromptBuilder`.
     ///
     /// Resolved at launch from the cascade:
@@ -1162,7 +1165,10 @@ impl ActonAI {
     pub fn builtin_executor(&self, name: &str) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let executor = builtins.get_executor(name)?;
+        let executor = match self.shell_without_keys(name, None) {
+            Some(shell) => Arc::new(shell),
+            None => builtins.get_executor(name)?,
+        };
         let sandbox = if config.sandboxed {
             self.sandboxed_execution()
         } else {
@@ -1200,7 +1206,10 @@ impl ActonAI {
     ) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let executor = match crate::tools::builtins::scoped_executor(name, root) {
+        let executor = match self
+            .shell_without_keys(name, Some(root))
+            .or_else(|| crate::tools::builtins::scoped_executor(name, root))
+        {
             Some(scoped) => Arc::new(scoped),
             None => builtins.get_executor(name)?,
         };
@@ -1213,6 +1222,31 @@ impl ActonAI {
             crate::tools::builtins::BuiltinExecutor::new(name, executor, sandbox)
                 .in_root(root.to_path_buf()),
         )
+    }
+
+    /// The shell builtin with this runtime's provider keys kept out of its
+    /// commands' environment, when `name` is the shell and there are any.
+    ///
+    /// A command the model writes inherits the process environment, and the
+    /// key the model is called with is usually in it. The model has no use
+    /// for that key, and one `env` would put it in the conversation, the
+    /// run record and anything a prompt injection sends it to. The sandbox
+    /// already starts commands with a short list of variables; this is the
+    /// same care for a runtime that runs without one.
+    fn shell_without_keys(
+        &self,
+        name: &str,
+        root: Option<&std::path::Path>,
+    ) -> Option<crate::tools::BoxedToolExecutor> {
+        if name != "bash" || self.inner.withheld_env.is_empty() {
+            return None;
+        }
+        let shell = crate::tools::builtins::BashTool::new()
+            .without_env(self.inner.withheld_env.iter().cloned());
+        Some(Box::new(match root {
+            Some(root) => shell.with_root(root.to_path_buf()),
+            None => shell,
+        }))
     }
 
     /// Returns the MCP tools discovered at launch, if any server is configured.
@@ -3302,6 +3336,12 @@ impl ActonAIBuilder {
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
+        let withheld_env = variables_holding(
+            self.providers
+                .values()
+                .map(|provider| provider.api_key.as_str()),
+            std::env::vars_os(),
+        );
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             if !config.sampling.is_empty() {
@@ -3568,6 +3608,7 @@ impl ActonAIBuilder {
                 sandbox_factory,
                 sandbox_config,
                 workspace,
+                withheld_env,
                 default_max_tool_rounds,
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
@@ -3977,6 +4018,27 @@ async fn list_checkpoints_with_status(
     listed.result.map_err(|e| {
         ActonAIError::checkpoint_without_id(format!("could not list checkpoints: {e}"))
     })
+}
+
+/// The names of the environment variables whose value is one of `keys`.
+///
+/// Found by value, not by name, so it holds for a key read from a variable
+/// with any name, and for the same key exported under two names. An empty
+/// key, as a local provider has, matches nothing.
+fn variables_holding<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
+    let keys: Vec<&str> = keys.filter(|key| !key.is_empty()).collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = variables
+        .filter(|(_, value)| value.to_str().is_some_and(|value| keys.contains(&value)))
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect();
+    names.sort();
+    names
 }
 
 fn validate_budget_coverage(
@@ -4441,6 +4503,26 @@ fn resolve_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_variables_that_hold_a_provider_key_are_found_by_value() {
+        let os = |text: &str| std::ffi::OsString::from(text);
+        let variables = vec![
+            (os("PATH"), os("/usr/bin")),
+            (os("MY_GATEWAY_KEY"), os("sk-live-1")),
+            (os("ANTHROPIC_API_KEY"), os("sk-live-1")),
+            (os("OTHER_KEY"), os("sk-live-2")),
+            (os("EMPTY"), os("")),
+        ];
+
+        // A local provider's empty key matches nothing, least of all every
+        // empty variable.
+        let found = variables_holding(["sk-live-1", ""].into_iter(), variables.clone().into_iter());
+        assert_eq!(found, ["ANTHROPIC_API_KEY", "MY_GATEWAY_KEY"]);
+
+        let none = variables_holding([""].into_iter(), variables.into_iter());
+        assert!(none.is_empty(), "{none:?}");
+    }
     use crate::llm::CircuitBreakerConfig;
 
     /// Builds a provider map from `(name, config)` pairs.
