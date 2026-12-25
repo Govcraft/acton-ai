@@ -186,9 +186,16 @@ prompt the same way: start a recorder with `ai.record_run().await`, pass it to
 each prompt with `.record(&recorder)`, and take the record with
 `recorder.finish().await`.
 
-The record keeps the messages and tool results exactly as they were sent,
-without redaction. Handle the file as you would the conversation itself. On
-Linux and macOS only your account can read it.
+The record keeps the messages and tool results as they were sent, with one
+exception: the API keys the run's own providers are called with are replaced
+with `[redacted]` wherever they appear, in the record and in a trajectory. A
+shell command doesn't inherit those keys either. Nothing else is redacted, so
+handle the file as you would the conversation itself. On Linux and macOS only
+your account can read it.
+
+The file is written while the run goes, after every request, reply and tool
+call, and once more when the run ends. A run that is killed leaves the file
+as it stood, with `meta.status` still `running`.
 
 Credentials in the configuration are replaced with `[redacted]`: API keys,
 MCP server environment values, telemetry headers, the user and password in a
@@ -202,7 +209,9 @@ server's `args`, can't be recognised. Pass those through `env`.
 [ATIF](https://harborframework.com/docs/agents/trajectory-format) trajectory,
 the format [Harbor](https://harborframework.com) and the tools around it read.
 It works with or without `--record`, and it is written when the run fails
-too, unless the run never reached a model.
+too, unless the run never reached a model. Like the record, it is written
+while the run goes, so a run the harness stops at its time limit still leaves
+its steps and token counts.
 
 ```bash
 printf '%s' "$TASK" |

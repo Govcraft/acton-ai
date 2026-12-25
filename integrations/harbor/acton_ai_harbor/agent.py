@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Any, ClassVar, override
 
 from harbor.agents.capabilities import AgentCapabilities
-from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
+from harbor.agents.installed.base import (
+    BaseInstalledAgent,
+    NonZeroAgentExitCodeError,
+    UnknownApiError,
+    with_prompt_template,
+)
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
@@ -42,6 +47,37 @@ PROVIDERS: dict[str, tuple[str, str | None]] = {
     "ollama": ("ollama", None),
 }
 
+# The exit code acton-ai gives a run its provider failed.
+PROVIDER_FAILED = 5
+
+# The prices a run's cost is worked out from, as options and as the names
+# they have in an acton-ai config. Dollars per million tokens.
+PRICES: dict[str, str] = {
+    "input_price": "input_per_mtok",
+    "output_price": "output_per_mtok",
+    "cache_read_price": "cache_read_per_mtok",
+    "cache_write_price": "cache_creation_per_mtok",
+}
+
+
+def toml_string(text: str) -> str:
+    """Writes `text` as a TOML basic string.
+
+    Not `json.dumps`: JSON writes a character outside the basic plane, an
+    emoji for one, as a pair of surrogate escapes, which TOML refuses, and
+    leaves DEL as it is, which TOML also refuses.
+    """
+    short = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+    written = []
+    for char in text:
+        if char in short:
+            written.append(short[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            written.append(f"\\u{ord(char):04X}")
+        else:
+            written.append(char)
+    return '"' + "".join(written) + '"'
+
 
 class ActonAI(BaseInstalledAgent):
     """Installs acton-ai in the task container and runs the task as one job.
@@ -60,6 +96,9 @@ class ActonAI(BaseInstalledAgent):
     - ``system_prompt``: replaces the default system prompt.
     - ``workspace``: the directory the file tools are confined to. Default:
       the task's working directory. Shell commands are not confined.
+    - ``input_price`` and ``output_price``: what the model costs, in dollars
+      per million tokens. With both, the run's cost is reported to Harbor.
+      ``cache_read_price`` and ``cache_write_price`` are optional beside them.
 
     The release to install is Harbor's own agent version option; without
     one, the latest release is used.
@@ -82,6 +121,10 @@ class ActonAI(BaseInstalledAgent):
         max_tool_rounds: int | str = 100,
         system_prompt: str | None = None,
         workspace: str | None = None,
+        input_price: float | str | None = None,
+        output_price: float | str | None = None,
+        cache_read_price: float | str | None = None,
+        cache_write_price: float | str | None = None,
         **kwargs: Any,
     ):
         super().__init__(logs_dir, *args, **kwargs)
@@ -95,6 +138,34 @@ class ActonAI(BaseInstalledAgent):
             raise ValueError("max_tool_rounds must be at least 1")
         self._system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self._workspace = workspace
+        self._prices = self._read_prices(
+            input_price=input_price,
+            output_price=output_price,
+            cache_read_price=cache_read_price,
+            cache_write_price=cache_write_price,
+        )
+
+    @staticmethod
+    def _read_prices(**given: float | str | None) -> dict[str, float]:
+        """The prices that were given, by their names in an acton-ai config."""
+        prices: dict[str, float] = {}
+        for option, value in given.items():
+            if value is None or value == "":
+                continue
+            try:
+                price = float(value)
+            except ValueError:
+                raise ValueError(f"{option} must be a number, not '{value}'") from None
+            # Also refuses NaN, which compares false to everything.
+            if not 0 <= price < float("inf"):
+                raise ValueError(f"{option} must be zero or more, not '{value}'")
+            prices[PRICES[option]] = price
+        if prices and not {"input_per_mtok", "output_per_mtok"} <= prices.keys():
+            raise ValueError(
+                "a cost needs both input_price and output_price, "
+                "in dollars per million tokens"
+            )
+        return prices
 
     @staticmethod
     @override
@@ -122,15 +193,29 @@ class ActonAI(BaseInstalledAgent):
         else:
             await self.ensure_system_dependencies(environment, ("curl", "tar"))
             await self.exec_as_root(environment, command=self._download_command())
-        # The trajectory is what Harbor reads. Fail here, with a reason, when
-        # the installed release is too old to write one.
-        await self.exec_as_agent(
-            environment,
-            command=(
-                f"{self.BINARY} run-job --help | grep -q -- --trajectory || "
-                "{ echo 'this acton-ai cannot write a trajectory; install a newer "
-                "release, or pass a newer build with --ak binary_path=...' >&2; exit 1; }"
-            ),
+        await self.exec_as_agent(environment, command=self._probe_command())
+
+    def _probe_command(self) -> str:
+        """Checks that the installed program starts and can do what is asked.
+
+        A release binary is linked against the C library of the machine it
+        was built on. In an image with an older one it does not start at
+        all, and the loader's message is the only thing that says why, so it
+        is shown, with what to do about it. Only a program that starts is
+        then asked whether it can write a trajectory, which is what Harbor
+        reads.
+        """
+        return (
+            f"started=$({self.BINARY} --version 2>&1) || {{ "
+            'echo "acton-ai does not start in this image: $started" >&2; '
+            "echo \"The release binaries need glibc 2.39 or newer, as in Ubuntu 24.04 "
+            "and Debian 13. This image has: $(ldd --version 2>&1 | head -n 1)\" >&2; "
+            "echo 'Use a newer base image, or pass a build made for this image "
+            "with --ak binary_path=...' >&2; "
+            "exit 1; }; "
+            f"{self.BINARY} run-job --help | grep -q -- --trajectory || "
+            '{ echo "$started cannot write a trajectory; install a newer '
+            "release, or pass a newer build with --ak binary_path=...\" >&2; exit 1; }"
         )
 
     def _download_command(self) -> str:
@@ -199,13 +284,16 @@ class ActonAI(BaseInstalledAgent):
             'default_provider = "harbor"',
             "",
             "[providers.harbor]",
-            f"type = {json.dumps(kind)}",
-            f"model = {json.dumps(model)}",
+            f"type = {toml_string(kind)}",
+            f"model = {toml_string(model)}",
         ]
         if key_env:
-            lines.append(f"api_key_env = {json.dumps(key_env)}")
+            lines.append(f"api_key_env = {toml_string(key_env)}")
         if self._api_base:
-            lines.append(f"base_url = {json.dumps(self._api_base)}")
+            lines.append(f"base_url = {toml_string(self._api_base)}")
+        if self._prices:
+            lines += ["", "[providers.harbor.pricing]"]
+            lines += [f"{name} = {price!r}" for name, price in self._prices.items()]
         lines += [
             "",
             "# The task container is the sandbox.",
@@ -213,7 +301,7 @@ class ActonAI(BaseInstalledAgent):
             "enabled = false",
             "",
             "[jobs.harbor]",
-            f"system_prompt = {json.dumps(self._system_prompt)}",
+            f"system_prompt = {toml_string(self._system_prompt)}",
             'message_template = "{{input}}"',
             f"max_tool_rounds = {self._max_tool_rounds}",
             "",
@@ -246,6 +334,7 @@ class ActonAI(BaseInstalledAgent):
         # stdin, so nothing in it is ever read as shell.
         env = {**self._model_env(), "ACTON_HARBOR_INSTRUCTION": instruction}
         record, trajectory = logs / "run.json", logs / "trajectory.json"
+        output = logs / "acton-ai.txt"
         await self.exec_as_agent(
             environment,
             command=(
@@ -255,13 +344,32 @@ class ActonAI(BaseInstalledAgent):
                 "run-job harbor "
                 f"--record {record} "
                 f"--trajectory {trajectory} "
-                f"2>&1 | tee {logs / 'acton-ai.txt'}; "
+                # Kept before anything else runs: it is the run's own status
+                # that this command ends with, so Harbor sees a run that
+                # failed as one that failed.
+                f"> {output} 2>&1; status=$?; "
+                f"cat {output}; "
                 # acton-ai writes both files for their owner only. Harbor
                 # collects them as whoever runs it outside the container.
-                f"chmod a+r {record} {trajectory} 2>/dev/null || true"
+                f"chmod a+r {record} {trajectory} 2>/dev/null; "
+                'exit "$status"'
             ),
             env=env,
         )
+
+    @override
+    def _classify_exec_error(self, command: str, result: Any) -> NonZeroAgentExitCodeError:
+        """Says what kind of failure a failed command was.
+
+        Harbor reads the command's output for the provider errors it knows.
+        acton-ai also says, by its exit code, when a run failed because its
+        provider did, whatever the provider's words for it were. Harbor then
+        treats the trial as one to try again, not as a score for the model.
+        """
+        error = super()._classify_exec_error(command, result)
+        if type(error) is NonZeroAgentExitCodeError and result.return_code == PROVIDER_FAILED:
+            return UnknownApiError(str(error))
+        return error
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
