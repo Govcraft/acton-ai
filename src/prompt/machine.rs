@@ -854,7 +854,7 @@ impl TurnMachine {
         let mut answers = Vec::new();
         for PendingToolCall { call, state } in round.ledger.calls {
             if let PendingCallState::Completed { result } = state {
-                answers.push(Message::tool(&call.id, result));
+                answers.push(crate::tools::output::tool_message(&call.id, &result));
             }
             calls.push(call);
         }
