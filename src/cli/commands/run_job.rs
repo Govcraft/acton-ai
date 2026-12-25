@@ -61,8 +61,9 @@ pub struct RunJobArgs {
 
     /// Write a complete record of the run as JSON: every request and
     /// answer, every tool call and whether it was allowed, timing, cost and
-    /// the configuration in force. Written when the run fails too. A
-    /// directory (or a path ending in `/`) receives one file per run.
+    /// the configuration in force. A run that starts and then fails leaves
+    /// a record too. A directory (or a path ending in `/`) receives one
+    /// file per run.
     /// Overrides `[cli] record`.
     #[arg(long, value_name = "PATH", env = "ACTON_RECORD")]
     pub record: Option<PathBuf>,
@@ -91,6 +92,9 @@ struct JobResponse<'a> {
     /// Why the record that was asked for could not be written.
     #[serde(skip_serializing_if = "Option::is_none")]
     record_error: Option<&'a str>,
+    /// Why the exchange could not be kept in the session that was named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -298,6 +302,21 @@ pub async fn execute<'a>(
     )
     .await?;
 
+    // A session's database is opened before the model is called, so one
+    // that will not open fails the run before anything is paid for, and
+    // before there is an answer on stdout for the failure to follow.
+    let session = match &args.session {
+        None => None,
+        Some(name) => match rt.connection().await {
+            Ok(connection) => Some(Session { name, connection }),
+            Err(error) => {
+                // The failure to report is the database's.
+                let _ = rt.shutdown().await;
+                return Err(error);
+            }
+        },
+    };
+
     let system_prompt = rt.system_prompt(&system_prompt);
     let mut prompt = rt
         .ai
@@ -400,10 +419,10 @@ pub async fn execute<'a>(
             };
             let record_error = unwritten.as_ref().map(ToString::to_string);
             let reported = report(Finished {
-                rt: &rt,
+                session: session.as_ref(),
                 response: &response,
                 structured: structured.as_ref(),
-                args,
+                job: &args.name,
                 output,
                 message: &message,
                 system_prompt: &system_prompt,
@@ -458,12 +477,53 @@ async fn run(
     Ok((response, Some(structured)))
 }
 
+/// The session a run's exchange is kept in, open since before the run.
+struct Session<'a> {
+    name: &'a str,
+    connection: libsql::Connection,
+}
+
+impl Session<'_> {
+    /// Stores the prompt, any compaction summaries and the answer.
+    async fn keep(
+        &self,
+        system_prompt: &str,
+        message: &str,
+        response: &CollectedResponse,
+    ) -> Result<(), CliError> {
+        use crate::memory::persistence;
+
+        let conn = &self.connection;
+        let conversation_id =
+            if let Some(info) = persistence::resolve_session(conn, self.name).await? {
+                info.conversation_id
+            } else {
+                let agent_id = crate::types::AgentId::new();
+                persistence::create_session(conn, self.name, &agent_id, Some(system_prompt), None)
+                    .await?
+            };
+
+        let user_msg = crate::messages::Message::user(message);
+        let assistant_msg = crate::messages::Message::assistant(&response.text);
+        persistence::save_message(conn, &conversation_id, &user_msg).await?;
+        // Compaction summaries are stored where they happened, so the
+        // session records that — and what — the model was told it forgot.
+        for record in &response.compactions {
+            persistence::save_message(conn, &conversation_id, &record.as_message()).await?;
+        }
+        persistence::save_message(conn, &conversation_id, &assistant_msg).await?;
+        persistence::touch_session(conn, self.name).await?;
+        Ok(())
+    }
+}
+
 /// A job that ran to an answer, and where that answer goes.
 struct Finished<'a> {
-    rt: &'a CliRuntime,
+    /// The session the exchange is kept in, when the run named one.
+    session: Option<&'a Session<'a>>,
     response: &'a CollectedResponse,
     structured: Option<&'a Structured>,
-    args: &'a RunJobArgs,
+    job: &'a str,
     output: &'a OutputWriter,
     /// The rendered prompt, kept for the session.
     message: &'a str,
@@ -474,28 +534,39 @@ struct Finished<'a> {
     record_error: Option<&'a str>,
 }
 
-/// Prints the answer and stores the exchange in the session, if any.
+/// Stores the exchange in the session, if any, and prints the answer.
+///
+/// The session comes first so the one object on stdout can say when the
+/// exchange was not kept. The answer is printed either way: it was paid
+/// for. A failure to keep it then fails the command after the answer.
 async fn report(finished: Finished<'_>) -> Result<(), CliError> {
     let Finished {
-        rt,
+        session,
         response,
         structured,
-        args,
+        job,
         output,
         message,
         system_prompt,
         record,
         record_error,
     } = finished;
+    let unkept = match session {
+        Some(session) => session.keep(system_prompt, message, response).await.err(),
+        None => None,
+    };
+    let session_error = unkept.as_ref().map(ToString::to_string);
+
     match output.mode() {
         OutputMode::Json => {
             output.write_json(&JobResponse {
                 metadata: ResponseMetadata::from(response),
-                job: &args.name,
+                job,
                 answer: Answer::of(response, structured),
                 token_count: response.token_count,
                 record,
                 record_error,
+                session_error: session_error.as_deref(),
             })?;
         }
         OutputMode::Plain => {
@@ -506,38 +577,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         }
     }
 
-    if let Some(ref session_name) = args.session {
-        let conn = rt.connection().await?;
-        let session = crate::memory::persistence::resolve_session(&conn, session_name).await?;
-
-        let conversation_id = if let Some(info) = session {
-            info.conversation_id
-        } else {
-            let agent_id = crate::types::AgentId::new();
-            crate::memory::persistence::create_session(
-                &conn,
-                session_name,
-                &agent_id,
-                Some(system_prompt),
-                None,
-            )
-            .await?
-        };
-
-        let user_msg = crate::messages::Message::user(message);
-        let assistant_msg = crate::messages::Message::assistant(&response.text);
-        crate::memory::persistence::save_message(&conn, &conversation_id, &user_msg).await?;
-        // Compaction summaries are stored where they happened, so the
-        // session records that — and what — the model was told it forgot.
-        for record in &response.compactions {
-            crate::memory::persistence::save_message(&conn, &conversation_id, &record.as_message())
-                .await?;
-        }
-        crate::memory::persistence::save_message(&conn, &conversation_id, &assistant_msg).await?;
-        crate::memory::persistence::touch_session(&conn, session_name).await?;
-    }
-
-    Ok(())
+    unkept.map_or(Ok(()), |error| Err(CliError::after_answer(error)))
 }
 
 #[cfg(test)]

@@ -169,7 +169,10 @@ A run that starts and then fails leaves a file too, with `meta.status` set to
 a bad config, an unknown job or a provider that can't be set up fails before
 there is anything to record. If the file itself can't be written, the answer
 is still printed, `--json` output carries the reason in `record_error`, and
-the command exits with an error. The file holds:
+the command exits with an error. `--session` works the same way: its database
+is opened before the model is called, so one that can't be opened fails the
+run before anything is spent, and an exchange that can't be saved afterwards
+is reported in `session_error` beside the answer. The file holds:
 
 | Field | What it says |
 | --- | --- |
@@ -192,9 +195,14 @@ Linux and macOS only your account can read it.
 
 Credentials in the configuration are replaced with `[redacted]`: API keys,
 MCP server environment values, telemetry headers, the user and password in a
-URL, and any argument, query parameter or `extra_body` field named like a
-credential. A secret with nothing to mark it, such as a bare value in an MCP
-server's `args`, can't be recognised. Pass those through `env`.
+URL, and any argument, query parameter, URL path part or `extra_body` field
+named like a credential. In an MCP server's `args` that covers
+`--token VALUE`, `--pass VALUE`, `--env=API_KEY=VALUE` and a header such as
+`Authorization: Bearer VALUE`. A value of 20 characters or more that is
+mostly letters and digits mixed together is removed wherever it stands, which
+also removes UUIDs and commit hashes. A short or word-like secret with
+nothing to mark it, such as a bare word in `args`, can't be recognised. Pass
+those through `env`.
 
 ## Let the model propose an action
 

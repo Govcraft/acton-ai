@@ -90,7 +90,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   version of Landlock only.
 - `acton-ai config` and the run record remove credentials from URLs, MCP
   server arguments and `extra_body` fields, as well as the fields they
-  already covered.
+  already covered. In MCP server arguments that includes a header such as
+  `Authorization: Bearer VALUE`, a nested `--env=API_KEY=VALUE`, short flags
+  such as `--pass VALUE`, and a token in a URL's path. A long value of
+  letters and digits mixed together is removed wherever it stands.
+- Keys typed or pasted before an approval question appears no longer answer
+  it. A large paste could leave part of itself waiting in the terminal, and
+  its next character was read as the answer.
+- A file tool refuses a symlink that points at a denied file, such as a link
+  named `notes.txt` to `.env` or to `.git/config`. Denied patterns were
+  checked only in the path as written.
+- File tools work in a workspace whose own path contains `.git`, `.env` or
+  `..`, such as `/srv/site.github.io`. Every path under it was refused, and
+  `grep` and `glob` returned nothing without saying why. Denied patterns are
+  now looked for inside the workspace only.
+- `run-job --session` opens the session's database before the model is
+  called. With a database that could not be opened, the run was paid for
+  first, and `--json` printed the answer and then an error object. An
+  exchange that cannot be saved after the answer is now reported in
+  `session_error` in the same object.
 - Tools reach the model in the same order on every run. Built-in, MCP and
   skill tools were kept in unordered maps, so two runs with the same seed
   sent different prompts and a provider's prompt cache could not hit. They
@@ -119,6 +137,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or pass `--approval auto`.
 - **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
   `run-job` and `heartbeat` take the run's trust settings as a new argument.
+- `grep` skips everything under a hidden directory, one whose name starts
+  with `.`, such as `.github` or `.cache`. It skipped hidden files before,
+  but searched ordinary files inside hidden directories. To search one, name
+  it in `path`. A name containing `.git` or `.env` is still refused.
 - A CLI run with no provider configured now says to run `acton-ai init`.
 - The approval question shows every argument of the call by name. A value
   too long to show keeps its start and its end and says how much is missing.
