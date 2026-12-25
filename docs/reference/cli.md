@@ -2,9 +2,78 @@
 
 [Download a release](https://github.com/Govcraft/acton-ai/releases/latest) or run `cargo install acton-ai --locked`. Start with the [local provider and job](../../README.md#run-a-job-from-the-command-line) or [configure a provider](providers.md). Run `acton-ai config --json` to check which settings apply.
 
+## First run
+
+With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses `claude-opus-5-6`. For any other setup, write a config file first.
+
+```bash
+# Use the provider whose API key is in the environment
+acton-ai init
+
+# Or name the provider and model
+acton-ai init --provider openai --model <model-id>
+acton-ai init --provider ollama --model qwen3:4b-instruct
+
+# Write ~/.config/acton-ai/config.toml instead of ./acton-ai.toml
+acton-ai init --global
+```
+
+The file names the environment variable that holds the key and never contains the key. `init` keeps an existing file unless you pass `--force`.
+
+## What a run may touch
+
+The CLI applies three limits by default.
+
+**A workspace.** The file and shell tools work in one directory: the current one, or `--workspace DIR`. `read_file`, `write_file`, `edit_file`, `list_directory`, `glob` and `grep` refuse paths outside it, and read a relative path as relative to it. Shell commands start there.
+
+**A sandbox.** Shell commands and file writes run in a child process that starts in the workspace. The child gets a short list of environment variables such as `PATH` and `HOME`, so a command the model writes doesn't find your provider API keys in its environment. On Linux, the kernel also refuses writing, creating, deleting and truncating files outside the workspace and the command's temp directory. macOS and Windows have no kernel enforcement, so there the approval step is the control.
+
+The sandbox has limits you should know:
+
+- Reads are allowed everywhere, because toolchains live under your home directory. A command can read any file your account can, including a config file with an API key written in it. Keep keys in environment variables, with `api_key_env`.
+- On Linux it can't stop a command changing the permissions or owner of a file your account owns. The kernel feature it uses, Landlock, doesn't cover that.
+- A kernel older than 6.2 can't refuse truncating a file, and one older than 5.13 enforces none of this.
+- It doesn't block network access.
+
+Add a `[sandbox]` section to replace this profile with [your own limits](tools.md), or switch it off.
+
+```toml
+[sandbox]
+enabled = false
+```
+
+**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking.
+
+| Mode | What happens |
+|---|---|
+| `ask` | The chat asks on the terminal before each call. Answer yes, no, or always for the rest of the session. |
+| `auto` | The call runs. |
+| `deny` | The call is refused, and the model is told so and carries on. |
+
+An interactive `acton-ai chat` defaults to `ask`. Everything else defaults to `deny`, because nobody is there to ask: `run-job`, `heartbeat`, and `chat` with `-m` or piped input. Set the mode with `--approval` or in the config.
+
+```toml
+[cli]
+approval = "auto"
+```
+
+These limits come from the configuration the CLI loads, and a project's own `acton-ai.toml` is part of it. A repository you cloned can set `approval = "auto"` or turn the sandbox off. Read the `acton-ai.toml` of a project you didn't write before you run the CLI in it, or pass `--approval` and `--config` yourself.
+
+A tool you approve in writing never waits. That means a tool in a job's `tools` list, or any tool when `[tool_policy]` has an `allow` list, since the [tool policy](tools.md#tool-approval-policy) already limits the model to those tools.
+
+```toml
+[jobs.fix]
+system_prompt = "Fix the failing test."
+tools = ["read_file", "grep", "edit_file", "bash"]
+```
+
+## Project instructions
+
+The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. Files are read on each run and aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
+
 ## Chat
 
-`acton-ai chat` enables built-in tools, including the shell and file tools. Set a [tool policy](tools.md#tool-approval-policy) to restrict them. For a task that needs no tools, use a job with `tools = []`.
+`acton-ai chat` offers the built-in tools, including the shell and file tools, within [the limits above](#what-a-run-may-touch). Set a [tool policy](tools.md#tool-approval-policy) to restrict them further. For a task that needs no tools, use a job with `tools = []`.
 
 ```bash
 # Single message
@@ -79,6 +148,53 @@ schema job returns `value` in place of `text` and can finish with `tool_use`.
 Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
 and `reasoning_tokens` cover all rounds. The existing `tokenCount` (chat)
 and `token_count` (jobs) count streamed events.
+
+## Record a run
+
+`--record PATH` writes everything a job run did to one JSON file.
+
+```bash
+acton-ai run-job triage --record runs/ < ticket.txt
+jq '.tool_calls[] | {name, decision, duration_ms}' runs/*.json
+```
+
+A path that is a directory, or ends in `/`, receives one file per run, named
+by time, job and run id. To record every run, set `record = "runs"` under
+`[cli]`; that path is relative to the config file. The flag overrides it, and
+`ACTON_RECORD` sets the flag from the environment. Plain output prints the
+file's path on stderr, and `--json` output carries it in `record`.
+
+A run that starts and then fails leaves a file too, with `meta.status` set to
+`failed` and the error in `meta.error`. A run that never starts leaves none:
+a bad config, an unknown job or a provider that can't be set up fails before
+there is anything to record. If the file itself can't be written, the answer
+is still printed, `--json` output carries the reason in `record_error`, and
+the command exits with an error. The file holds:
+
+| Field | What it says |
+| --- | --- |
+| `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, and the whole configuration in force. |
+| `messages` | The conversation as the model last saw it, then its final reply. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, the reply, the stop reason, tokens, cost and duration. |
+| `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
+| `tools` | Every tool the model was offered, with its schema. |
+| `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |
+
+The file is a [`RunRecord`](https://docs.rs/acton-ai/latest/acton_ai/record/struct.RunRecord.html),
+so Rust code can read it back with `serde_json`. A library caller records a
+prompt the same way: start a recorder with `ai.record_run().await`, pass it to
+each prompt with `.record(&recorder)`, and take the record with
+`recorder.finish().await`.
+
+The record keeps the messages and tool results exactly as they were sent,
+without redaction. Handle the file as you would the conversation itself. On
+Linux and macOS only your account can read it.
+
+Credentials in the configuration are replaced with `[redacted]`: API keys,
+MCP server environment values, telemetry headers, the user and password in a
+URL, and any argument, query parameter or `extra_body` field named like a
+credential. A secret with nothing to mark it, such as a bare value in an MCP
+server's `args`, can't be recognised. Pass those through `env`.
 
 ## Let the model propose an action
 
@@ -159,6 +275,34 @@ The CLI checks `--socket`, then `[introspection] socket_path`, then the default 
 --set PATH=VALUE  Set a TOML key for one invocation (repeatable)
 --unset PATH   Remove a configured key before applying --set (repeatable)
 --provider NAME Override default LLM provider
+--workspace DIR Confine file and shell tools to DIR (default: current directory)
+--approval MODE ask, auto or deny for tools that can change something
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output
 ```
+
+## When a run fails
+
+The exit code says what kind of failure it was, so a script can tell a run
+the agent failed from one that never got a fair try.
+
+| Code | `kind` | Meaning |
+|---|---|---|
+| 0 | | The run finished. |
+| 1 | `runtime` | A failure that is none of the others. |
+| 2 | | The command line was not understood. |
+| 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
+| 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
+| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. |
+| 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
+| 7 | `no_answer` | The model finished without the structured answer the job asked for. |
+
+With `--json`, a failed run prints one JSON object on stdout in place of the
+response. The same message still goes to stderr.
+
+```json
+{"schemaVersion":2,"error":{"kind":"provider","message":"LLM provider error: the request failed; see provider logs for details","exit_code":5}}
+```
+
+`hint` is added when there is a next step to suggest. A response has
+`stop_reason` and no `error`, so check for `error` first.

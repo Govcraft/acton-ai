@@ -128,6 +128,7 @@ tempfile = "3"
 tracing-journald = "0.3.2"
 tiktoken-rs = "0.11.0"
 reedline = "0.47.0"
+crossterm = "0.29"
 indicatif = "0.18.4"
 strsim = "0.11.1"
 termimad = "0.34.1"
@@ -151,8 +152,8 @@ serde_ignored = "0.1.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
 # Actor framework, and its bridge to Tokio's I/O and timers
-acton-reactive = "11.1.0"
-acton-tokio = "11.1.0"
+acton-reactive = "12.0.0"
+acton-tokio = "12.0.0"
 acton-ai-core = { version = "0.1.0", path = "crates/acton-ai-core" }
 
 [dev-dependencies]
@@ -197,5 +198,5 @@ required-features = ["otel"]
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
-acton-reactive = { version = "11.1.0", features = ["ipc"] }
+acton-reactive = { version = "12.0.0", features = ["ipc"] }
 nix = { version = "0.32", features = ["user"] }

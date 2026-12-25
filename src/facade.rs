@@ -146,6 +146,12 @@ pub(crate) struct ActonAIInner {
     ///
     /// Read by the prompt loop to label round spans and latency metrics.
     pub(crate) provider_models: HashMap<String, String>,
+    /// Sampling defaults configured on each provider, keyed by provider name.
+    ///
+    /// The provider actor merges these under whatever a request asks for.
+    /// The run record reads them here so it shows the settings that were
+    /// really sent, not only the ones a prompt set itself.
+    pub(crate) provider_sampling: HashMap<String, crate::llm::SamplingParams>,
     /// Failover chain configured for each provider, keyed by provider name.
     ///
     /// Only providers with a non-empty `failover` list appear. Absence is
@@ -175,6 +181,12 @@ pub(crate) struct ActonAIInner {
     /// has to take it on faith, and a sandbox taken on faith is not a
     /// control.
     pub(crate) sandbox_config: Option<ProcessSandboxConfig>,
+    /// The one directory this runtime's filesystem built-ins may touch.
+    ///
+    /// `None` leaves them with the process-wide defaults. Resolved to an
+    /// absolute, symlink-free path at launch, so the boundary cannot move
+    /// when the process changes directory.
+    pub(crate) workspace: Option<PathBuf>,
     /// Default `max_tool_rounds` seeded into every new `PromptBuilder`.
     ///
     /// Resolved at launch from the cascade:
@@ -201,6 +213,12 @@ pub(crate) struct ActonAIInner {
     /// [`ActonAI::usage`] reports as a configuration error rather than as an
     /// empty snapshot — zeros would read as "spent nothing".
     pub(crate) accountant: Option<ActorHandle>,
+    /// What each provider's tokens cost, as configured.
+    ///
+    /// The accountant holds its own copy for the running totals; this one
+    /// prices a [`RunRecord`](crate::record::RunRecord), which is costed
+    /// whether or not usage tracking is on.
+    pub(crate) pricing: PricingTable,
     /// The caps in force, when a budget was configured.
     ///
     /// Kept beside the accountant handle so the prompt loop can skip the
@@ -508,6 +526,24 @@ impl ActonAI {
         self.inner.provider_models.get(name).map(String::as_str)
     }
 
+    /// The sampling settings a request to `name` is sent with.
+    ///
+    /// The provider's configured defaults with `request` laid over them, which
+    /// is the merge the provider actor performs when it dispatches. `None`
+    /// when neither side sets anything.
+    #[must_use]
+    pub(crate) fn sampling_sent(
+        &self,
+        name: &str,
+        request: Option<&crate::llm::SamplingParams>,
+    ) -> Option<crate::llm::SamplingParams> {
+        match (self.inner.provider_sampling.get(name), request) {
+            (Some(base), Some(request)) => Some(base.merge_with(request)),
+            (Some(base), None) => Some(base.clone()),
+            (None, request) => request.cloned(),
+        }
+    }
+
     /// The failover chain configured for a provider, if it has one.
     ///
     /// The returned slice is the list of *fallbacks*, in order; the provider
@@ -574,6 +610,11 @@ impl ActonAI {
     #[must_use]
     pub fn is_budget_enforced(&self) -> bool {
         self.inner.budget.is_some()
+    }
+
+    /// What each provider's tokens cost, as configured.
+    pub(crate) fn pricing(&self) -> &PricingTable {
+        &self.inner.pricing
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -1090,6 +1131,18 @@ impl ActonAI {
         self.inner.sandbox_config.as_ref()
     }
 
+    /// The directory this runtime's filesystem built-ins are confined to.
+    ///
+    /// `None` unless [`ActonAIBuilder::workspace`] set one. When present,
+    /// [`PromptBuilder::use_builtins`](crate::prompt::PromptBuilder::use_builtins)
+    /// — and so every prompt on a runtime with automatic built-ins —
+    /// registers the built-ins confined to it, on both the in-process and the
+    /// sandboxed path.
+    #[must_use]
+    pub fn workspace(&self) -> Option<&std::path::Path> {
+        self.inner.workspace.as_deref()
+    }
+
     /// Returns the named builtin's execution path, sandbox routing included.
     ///
     /// `None` when builtins were not configured on this runtime or the name
@@ -1576,6 +1629,9 @@ pub struct ActonAIBuilder {
     builtins: BuiltinToolsConfig,
     auto_builtins: bool,
     sandbox_mode: SandboxMode,
+    /// The directory staged by [`workspace`](Self::workspace), resolved and
+    /// checked in [`launch`](Self::launch).
+    workspace: Option<PathBuf>,
     /// Custom tools staged by [`with_tool`](Self::with_tool),
     /// [`with_tool_executor`](Self::with_tool_executor), and
     /// [`add_tool`](Self::add_tool). Name-checked against the built-ins, the
@@ -2600,8 +2656,9 @@ impl ActonAIBuilder {
     ///
     /// Only applies if no programmatic sandbox mode is already configured.
     fn apply_sandbox_file_config(mut self, config: &SandboxFileConfig) -> Self {
-        // Only apply file config if no sandbox mode has been explicitly set
-        if matches!(self.sandbox_mode, SandboxMode::None) {
+        // Only apply file config if no sandbox mode has been explicitly set,
+        // and the section does not switch the sandbox off.
+        if matches!(self.sandbox_mode, SandboxMode::None) && config.is_enabled() {
             self.sandbox_mode = SandboxMode::Process(config.to_process_config());
         }
         self
@@ -3061,6 +3118,42 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Confines every filesystem built-in to one directory.
+    ///
+    /// With a workspace set, `read_file`, `write_file`, `edit_file`,
+    /// `list_directory`, `glob`, `grep` and `bash` may touch that directory
+    /// and nothing else: not the process working directory, not the system
+    /// temp directory. Shell commands start there, and when a process
+    /// sandbox is configured the sandbox child runs there too, so files a
+    /// command creates land in the workspace instead of a throwaway
+    /// directory, and on Linux the kernel refuses writes outside it.
+    ///
+    /// This is the single-workspace form of
+    /// [`PromptBuilder::use_builtins_in`](crate::prompt::PromptBuilder::use_builtins_in).
+    /// A host serving several workspaces from one runtime keeps scoping each
+    /// prompt instead.
+    ///
+    /// The path is resolved when the runtime launches, which fails if it is
+    /// not an existing directory.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let runtime = ActonAI::builder()
+    ///     .app_name("my-app")
+    ///     .ollama("qwen2.5:7b")
+    ///     .with_builtins()
+    ///     .with_process_sandbox()
+    ///     .workspace("/srv/checkouts/project")
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn workspace(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(root.into());
+        self
+    }
+
     /// Launches the ActonAI runtime with the configured settings.
     ///
     /// This spawns the actor runtime and LLM providers.
@@ -3205,11 +3298,15 @@ impl ActonAIBuilder {
         // latency metrics — the provider actor knows it, but by then the
         // telemetry has already been recorded.
         let mut provider_models = HashMap::new();
+        let mut provider_sampling = HashMap::new();
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
+            if !config.sampling.is_empty() {
+                provider_sampling.insert(name.clone(), config.sampling.clone());
+            }
             if !config.failover.is_empty() {
                 provider_failover.insert(name.clone(), config.failover.clone());
             }
@@ -3218,6 +3315,28 @@ impl ActonAIBuilder {
             let handle = LLMProvider::spawn(&mut runtime, name.clone(), config).await;
             providers.insert(name, handle);
         }
+
+        // Resolve the workspace once. A relative path would otherwise mean a
+        // different directory after the process changed its own, and the
+        // sandbox child compares canonical paths.
+        let workspace = match self.workspace.take() {
+            None => None,
+            Some(root) => {
+                let resolved = root.canonicalize().map_err(|err| {
+                    ActonAIError::new(ActonAIErrorKind::Configuration {
+                        field: "workspace".to_string(),
+                        reason: format!("cannot use '{}' as the workspace: {err}", root.display()),
+                    })
+                })?;
+                if !resolved.is_dir() {
+                    return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
+                        field: "workspace".to_string(),
+                        reason: format!("workspace '{}' is not a directory", resolved.display()),
+                    }));
+                }
+                Some(resolved)
+            }
+        };
 
         // Initialize sandbox if configured.
         //
@@ -3324,6 +3443,7 @@ impl ActonAIBuilder {
         // accountant is a plain top-level actor: no IO, no connection, so
         // nothing for supervision to repair — and a restart would zero the
         // very totals it exists to keep.
+        let pricing = self.pricing.clone();
         let accountant = if self.usage_tracking.unwrap_or(true) {
             let handle = crate::accounting::CostAccountant::spawn(
                 &mut runtime,
@@ -3440,17 +3560,20 @@ impl ActonAIBuilder {
                 providers,
                 default_provider: default_provider_name,
                 provider_models,
+                provider_sampling,
                 provider_failover,
                 builtins,
                 auto_builtins: self.auto_builtins,
                 skills,
                 sandbox_factory,
                 sandbox_config,
+                workspace,
                 default_max_tool_rounds,
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 compaction,
                 accountant,
+                pricing,
                 budget,
                 mcp,
                 custom_tools: self.custom_tools,

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod chat;
 pub mod config;
 pub mod heartbeat;
+pub mod init;
 pub mod introspect;
 pub mod run_job;
 pub mod sampling;

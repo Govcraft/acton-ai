@@ -1,0 +1,689 @@
+//! Who says yes to a tool call nobody approved in writing.
+//!
+//! One actor, the desk, makes every such decision for a run. It owns what
+//! the person has answered so far, and it puts one question in front of them
+//! at a time: calls that arrive while a question is open wait in its queue,
+//! and an "always" answers the queued calls for the same tool without
+//! asking again.
+//!
+//! The desk never reads the terminal itself. Whoever staffs it, the chat
+//! screen in an interactive session, receives each [`Question`] as a message
+//! and sends back an [`Answered`]. An unstaffed desk refuses instead of
+//! asking.
+//!
+//! The tool-approval hook is the one caller. It asks the desk and waits,
+//! which holds the tool call, and with it the turn, until the person
+//! answers.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use acton_reactive::prelude::*;
+use tokio::sync::watch;
+
+use crate::cli::trust::needs_approval;
+use crate::config::ApprovalMode;
+use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
+
+/// How long the hook waits on the desk: as long as a person takes.
+///
+/// A year stands in for "no limit". A call whose turn is cancelled does not
+/// wait this out; letting go of it withdraws the question.
+const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The standing rules of one run.
+#[derive(Debug, Clone)]
+pub struct ApprovalRules {
+    /// What happens to a call nobody approved in writing.
+    pub mode: ApprovalMode,
+    /// Tool names the operator approved for this run.
+    pub preapproved: Vec<String>,
+}
+
+impl Default for ApprovalRules {
+    /// Nothing approved and nobody to ask.
+    fn default() -> Self {
+        Self {
+            mode: ApprovalMode::Deny,
+            preapproved: Vec::new(),
+        }
+    }
+}
+
+/// What a person answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Run this call.
+    Yes,
+    /// Run this call, and stop asking about this tool until the process
+    /// exits.
+    Always,
+    /// Do not run this call.
+    No,
+}
+
+/// One call, put in front of whoever staffs the desk.
+///
+/// Answer it by sending [`Answered`] through the reply envelope.
+#[acton_message]
+pub struct Question {
+    /// Names the question in the answer.
+    pub ticket: u64,
+    /// The call to show.
+    pub invocation: ToolInvocation,
+    /// Closes when the call is abandoned, as a cancelled turn does. The
+    /// question should come down then; any answer will do.
+    pub leash: watch::Receiver<()>,
+}
+
+/// The person's answer to a [`Question`].
+#[acton_message]
+pub struct Answered {
+    /// The ticket of the question this answers.
+    pub ticket: u64,
+    /// What they said.
+    pub answer: Answer,
+}
+
+/// A run's approvals: the rules, and the way to reach the desk that applies
+/// them.
+///
+/// Made before the runtime exists, because the hook has to be installed
+/// before launch, and [opened](Self::open) once there is a runtime to host
+/// the desk. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Approvals {
+    rules: ApprovalRules,
+    /// The desk's address, written once when it opens.
+    desk: Arc<OnceLock<ActorHandle>>,
+}
+
+impl Approvals {
+    /// Approvals under `rules`, with the desk not yet open.
+    #[must_use]
+    pub fn new(rules: ApprovalRules) -> Self {
+        Self {
+            rules,
+            desk: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Starts the desk. Until someone [staffs](Self::staff) it, a call that
+    /// would need asking about is refused.
+    pub async fn open(&self, runtime: &mut ActorRuntime) {
+        if self.desk.get().is_some() {
+            return;
+        }
+        let mut desk = runtime.new_actor_with_name::<Desk>("approval_desk".to_string());
+        desk.model.rules = self.rules.clone();
+
+        desk.mutate_on::<Decide>(|actor, ctx| {
+            let Decide { invocation, leash } = ctx.message().clone();
+            let effects = actor.model.admit(invocation, leash, ctx.reply_envelope());
+            Reply::pending(deliver(actor.handle(), effects))
+        });
+        desk.mutate_on::<Answered>(|actor, ctx| {
+            let Answered { ticket, answer } = *ctx.message();
+            let effects = actor.model.answered(ticket, answer);
+            Reply::pending(deliver(actor.handle(), effects))
+        });
+        desk.mutate_on_sync::<Staffed>(|actor, ctx| {
+            actor.model.person = Some(ctx.message().person.clone());
+        });
+
+        let _ = self.desk.set(desk.start().await);
+    }
+
+    /// Names the actor that answers questions from now on.
+    ///
+    /// It receives each [`Question`] and replies with an [`Answered`].
+    pub async fn staff(&self, person: &ActorHandle) {
+        if let Some(desk) = self.desk.get() {
+            desk.send(Staffed {
+                person: person.clone(),
+            })
+            .await;
+        }
+    }
+
+    /// Decides one call. This is the body of the tool-approval hook.
+    pub async fn decide(&self, invocation: ToolInvocation) -> ApprovalDecision {
+        let tool = invocation.tool_name.clone();
+        let Some(desk) = self.desk.get() else {
+            return unavailable(&tool, &"the approval desk is not open");
+        };
+        // Held until the desk answers. Dropping this future, as a cancelled
+        // turn does, drops it and so withdraws the question.
+        let (held, leash) = watch::channel(());
+        let decision = desk
+            .ask_with_timeout(Decide { invocation, leash }, PATIENCE)
+            .await;
+        drop(held);
+        decision.unwrap_or_else(|error| unavailable(&tool, &error))
+    }
+}
+
+/// Refuses a call the desk could not rule on. Nothing runs unapproved
+/// because the approval machinery broke.
+fn unavailable(tool: &str, cause: &dyn std::fmt::Display) -> ApprovalDecision {
+    tracing::warn!("`{tool}` was refused because nothing could approve it: {cause}");
+    ApprovalDecision::deny(format!(
+        "`{tool}` could not be approved, so it did not run. Do not retry it. Continue \
+         without it, or say what you could not do."
+    ))
+}
+
+/// Asks the desk to rule on one call.
+#[acton_message]
+struct Decide {
+    invocation: ToolInvocation,
+    leash: watch::Receiver<()>,
+}
+
+impl Request for Decide {
+    type Response = ApprovalDecision;
+}
+
+/// Someone is available to answer questions.
+#[acton_message]
+struct Staffed {
+    person: ActorHandle,
+}
+
+/// A call waiting for a person.
+#[derive(Debug)]
+struct Open {
+    ticket: u64,
+    invocation: ToolInvocation,
+    leash: watch::Receiver<()>,
+    reply: OutboundEnvelope,
+}
+
+/// Something the desk decided to send.
+#[derive(Debug)]
+enum Effect {
+    /// A ruling, to the hook that asked.
+    Decided(OutboundEnvelope, ApprovalDecision),
+    /// A question, to the person.
+    Ask(Box<Asking>),
+}
+
+/// A question and who it goes to.
+#[derive(Debug)]
+struct Asking {
+    person: ActorHandle,
+    question: Question,
+}
+
+/// Sends what a step decided. The answers to questions come back to `desk`.
+fn deliver(
+    desk: &ActorHandle,
+    effects: Vec<Effect>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let desk = desk.clone();
+    async move {
+        for effect in effects {
+            match effect {
+                Effect::Decided(reply, decision) => reply.send(decision).await,
+                Effect::Ask(asking) => {
+                    let Asking { person, question } = *asking;
+                    desk.create_envelope(Some(person.reply_address()))
+                        .send(question)
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+/// How the rules read for one tool, before anyone is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ruling {
+    Approve,
+    Refuse,
+    Ask,
+}
+
+/// The desk's state. Every change to it arrives as a message.
+#[acton_actor]
+struct Desk {
+    rules: ApprovalRules,
+    /// Who answers questions, when anyone does.
+    person: Option<ActorHandle>,
+    /// Tools the person answered "always" for.
+    remembered: BTreeSet<String>,
+    /// Tools already reported as refused, so the hint appears once each.
+    warned: BTreeSet<String>,
+    /// The question in front of the person.
+    asking: Option<Open>,
+    /// Calls waiting their turn.
+    waiting: VecDeque<Open>,
+    tickets: u64,
+}
+
+impl Desk {
+    fn rule_on(&self, tool: &str) -> Ruling {
+        if !needs_approval(tool) || self.is_preapproved(tool) {
+            return Ruling::Approve;
+        }
+        match (self.rules.mode, &self.person) {
+            (ApprovalMode::Auto, _) => Ruling::Approve,
+            (ApprovalMode::Ask, Some(_)) => Ruling::Ask,
+            (ApprovalMode::Ask | ApprovalMode::Deny, _) => Ruling::Refuse,
+        }
+    }
+
+    fn is_preapproved(&self, tool: &str) -> bool {
+        self.rules
+            .preapproved
+            .iter()
+            .any(|pattern| name_matches(pattern, tool))
+            || self.remembered.contains(tool)
+    }
+
+    /// Takes one call: rules on it now, or queues it for the person.
+    fn admit(
+        &mut self,
+        invocation: ToolInvocation,
+        leash: watch::Receiver<()>,
+        reply: OutboundEnvelope,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match self.rule_on(&invocation.tool_name) {
+            Ruling::Approve => effects.push(Effect::Decided(reply, ApprovalDecision::Approve)),
+            Ruling::Refuse => {
+                let refusal = self.refuse(&invocation.tool_name);
+                effects.push(Effect::Decided(reply, refusal));
+            }
+            Ruling::Ask => {
+                self.tickets += 1;
+                self.waiting.push_back(Open {
+                    ticket: self.tickets,
+                    invocation,
+                    leash,
+                    reply,
+                });
+                self.advance(&mut effects);
+            }
+        }
+        effects
+    }
+
+    /// Applies the person's answer to the open question, then moves on.
+    fn answered(&mut self, ticket: u64, answer: Answer) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // An answer to anything but the open question is one that arrived
+        // after its question came down.
+        let Some(open) = self.asking.take_if(|open| open.ticket == ticket) else {
+            return effects;
+        };
+        let tool = open.invocation.tool_name;
+        let decision = match answer {
+            Answer::Yes => ApprovalDecision::Approve,
+            Answer::Always => {
+                self.remembered.insert(tool);
+                ApprovalDecision::Approve
+            }
+            Answer::No => ApprovalDecision::deny(format!(
+                "The user declined this `{tool}` call, so it did not run. Do not retry it \
+                 unless they ask. Continue another way, or ask them what to do instead."
+            )),
+        };
+        effects.push(Effect::Decided(open.reply, decision));
+        self.advance(&mut effects);
+        effects
+    }
+
+    /// Puts the next waiting call in front of the person, unless a question
+    /// is already open.
+    fn advance(&mut self, effects: &mut Vec<Effect>) {
+        if self.asking.is_some() {
+            return;
+        }
+        while let Some(open) = self.waiting.pop_front() {
+            // Its turn was cancelled while it waited: nobody wants the answer.
+            if open.leash.has_changed().is_err() {
+                continue;
+            }
+            // It waited behind an "always" for the same tool.
+            if self.is_preapproved(&open.invocation.tool_name) {
+                effects.push(Effect::Decided(open.reply, ApprovalDecision::Approve));
+                continue;
+            }
+            let Some(person) = self.person.clone() else {
+                let refusal = self.refuse(&open.invocation.tool_name);
+                effects.push(Effect::Decided(open.reply, refusal));
+                continue;
+            };
+            effects.push(Effect::Ask(Box::new(Asking {
+                person,
+                question: Question {
+                    ticket: open.ticket,
+                    invocation: open.invocation.clone(),
+                    leash: open.leash.clone(),
+                },
+            })));
+            self.asking = Some(open);
+            return;
+        }
+    }
+
+    /// Refuses a call that nobody is available to approve, and says once on
+    /// stderr how to approve it next time.
+    fn refuse(&mut self, tool: &str) -> ApprovalDecision {
+        if self.warned.insert(tool.to_string()) {
+            tracing::warn!(
+                "`{tool}` was refused: it can change things and this run has nobody to ask. \
+                 Approve it with --approval auto, or name it under [tool_policy] allow."
+            );
+        }
+        ApprovalDecision::deny(format!(
+            "`{tool}` is not approved for this run, so it did not run. Do not retry it. \
+             Continue without it, or say what you could not do."
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor_host::ActorHost;
+    use crate::types::{CorrelationId, TurnId};
+    use serde_json::json;
+
+    fn call(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
+        ToolInvocation {
+            tool_name: tool.to_string(),
+            arguments,
+            tool_call_id: "call_1".to_string(),
+            correlation_id: CorrelationId::new(),
+            turn_id: TurnId::new(),
+        }
+    }
+
+    /// A person who gives every question the same answer and counts them.
+    #[acton_actor]
+    struct Scripted {
+        answer: Option<Answer>,
+        asked: usize,
+    }
+
+    #[acton_message]
+    struct HowMany;
+
+    #[acton_message]
+    struct Asked(usize);
+
+    impl Request for HowMany {
+        type Response = Asked;
+    }
+
+    async fn person(runtime: &mut ActorRuntime, answer: Answer) -> ActorHandle {
+        let mut person = runtime.new_actor::<Scripted>();
+        person.model.answer = Some(answer);
+        person.mutate_on::<Question>(|actor, ctx| {
+            actor.model.asked += 1;
+            let answered = Answered {
+                ticket: ctx.message().ticket,
+                answer: actor.model.answer.unwrap_or(Answer::No),
+            };
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(answered).await })
+        });
+        person.mutate_on::<HowMany>(|actor, ctx| {
+            let asked = Asked(actor.model.asked);
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(asked).await })
+        });
+        person.start().await
+    }
+
+    async fn asked(person: &ActorHandle) -> usize {
+        person.ask(HowMany).await.expect("the person answers").0
+    }
+
+    async fn open(runtime: &mut ActorRuntime, mode: ApprovalMode, named: &[&str]) -> Approvals {
+        let approvals = Approvals::new(ApprovalRules {
+            mode,
+            preapproved: named.iter().map(ToString::to_string).collect(),
+        });
+        approvals.open(runtime).await;
+        approvals
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_refuses_a_shell_command_but_still_reads_files() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Deny, &[]).await;
+
+        let refused = approvals
+            .decide(call("bash", json!({"command": "rm -rf ."})))
+            .await;
+        let ApprovalDecision::Deny { reason } = refused else {
+            panic!("an unapproved shell command must not run");
+        };
+        assert!(reason.contains("not approved"), "{reason}");
+
+        let read = approvals
+            .decide(call("read_file", json!({"path": "a.txt"})))
+            .await;
+        assert_eq!(read, ApprovalDecision::Approve);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_tool_named_in_the_job_runs_without_asking() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Deny, &["bash", "mcp__docs__*"]).await;
+
+        for tool in ["bash", "mcp__docs__search"] {
+            assert_eq!(
+                approvals.decide(call(tool, json!({}))).await,
+                ApprovalDecision::Approve,
+                "{tool} was named by the operator"
+            );
+        }
+        assert!(matches!(
+            approvals.decide(call("write_file", json!({}))).await,
+            ApprovalDecision::Deny { .. }
+        ));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn asking_with_nobody_at_the_desk_refuses_instead_of_running() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        assert!(matches!(
+            approvals
+                .decide(call("bash", json!({"command": "ls"})))
+                .await,
+            ApprovalDecision::Deny { .. }
+        ));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_desk_that_never_opened_refuses() {
+        let approvals = Approvals::new(ApprovalRules {
+            mode: ApprovalMode::Ask,
+            preapproved: vec!["bash".to_string()],
+        });
+        assert!(matches!(
+            approvals
+                .decide(call("bash", json!({"command": "ls"})))
+                .await,
+            ApprovalDecision::Deny { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn yes_runs_one_call_and_the_next_one_asks_again() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Yes).await;
+        approvals.staff(&person).await;
+
+        for _ in 0..2 {
+            assert_eq!(
+                approvals
+                    .decide(call("bash", json!({"command": "ls"})))
+                    .await,
+                ApprovalDecision::Approve
+            );
+        }
+        assert_eq!(asked(&person).await, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn always_stops_asking_about_that_tool_only() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+
+        for _ in 0..3 {
+            approvals
+                .decide(call("bash", json!({"command": "ls"})))
+                .await;
+        }
+        assert_eq!(asked(&person).await, 1);
+
+        approvals
+            .decide(call("write_file", json!({"path": "a"})))
+            .await;
+        assert_eq!(asked(&person).await, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn no_tells_the_model_the_user_declined() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::No).await;
+        approvals.staff(&person).await;
+
+        let ApprovalDecision::Deny { reason } = approvals
+            .decide(call("bash", json!({"command": "ls"})))
+            .await
+        else {
+            panic!("a declined call must not run");
+        };
+        assert!(reason.contains("declined"), "{reason}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn calls_made_side_by_side_are_each_answered() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Yes).await;
+        approvals.staff(&person).await;
+
+        let decisions = futures::future::join_all(
+            (0..4).map(|_| approvals.decide(call("bash", json!({"command": "ls"})))),
+        )
+        .await;
+        assert!(decisions
+            .iter()
+            .all(|decision| *decision == ApprovalDecision::Approve));
+        assert_eq!(asked(&person).await, 4);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The desk's own state, with someone to ask and three calls taken in.
+    /// Returns the senders that keep each call alive.
+    fn desk_with_three_calls(
+        somebody: &ActorHandle,
+        tools: [&str; 3],
+    ) -> (Desk, Vec<watch::Sender<()>>, Vec<Effect>) {
+        let mut desk = Desk {
+            rules: ApprovalRules {
+                mode: ApprovalMode::Ask,
+                preapproved: Vec::new(),
+            },
+            person: Some(somebody.clone()),
+            ..Desk::default()
+        };
+        let mut held = Vec::new();
+        let mut effects = Vec::new();
+        for tool in tools {
+            let (sender, leash) = watch::channel(());
+            held.push(sender);
+            effects.extend(desk.admit(
+                call(tool, json!({})),
+                leash,
+                somebody.create_envelope(None),
+            ));
+        }
+        (desk, held, effects)
+    }
+
+    fn questions(effects: &[Effect]) -> Vec<u64> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Ask(asking) => Some(asking.question.ticket),
+                Effect::Decided(..) => None,
+            })
+            .collect()
+    }
+
+    fn approvals_in(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Decided(_, ApprovalDecision::Approve)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn one_question_is_open_at_a_time() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let (mut desk, _held, taken) =
+            desk_with_three_calls(&somebody, ["bash", "write_file", "bash"]);
+
+        // Three calls came in; only the first is in front of the person.
+        assert_eq!(questions(&taken), [1]);
+
+        let next = desk.answered(1, Answer::Yes);
+        assert_eq!(approvals_in(&next), 1);
+        assert_eq!(questions(&next), [2]);
+
+        // An answer for a question that is no longer open changes nothing.
+        assert!(desk.answered(1, Answer::Yes).is_empty());
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn always_answers_the_calls_waiting_behind_it_for_the_same_tool() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let (mut desk, _held, _taken) =
+            desk_with_three_calls(&somebody, ["bash", "bash", "write_file"]);
+
+        let next = desk.answered(1, Answer::Always);
+        // The call that was asked about and the bash call behind it.
+        assert_eq!(approvals_in(&next), 2);
+        // A different tool still gets its own question.
+        assert_eq!(questions(&next), [3]);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_call_abandoned_while_it_waited_is_never_asked_about() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let (mut desk, mut held, _taken) =
+            desk_with_three_calls(&somebody, ["bash", "write_file", "edit_file"]);
+
+        // The turn behind the second call was cancelled.
+        drop(held.remove(1));
+
+        let next = desk.answered(1, Answer::Yes);
+        assert_eq!(questions(&next), [3]);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+}

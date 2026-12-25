@@ -100,7 +100,8 @@ struct StartTurn(Parcel<Assignment>);
 
 /// Starts the supervisor every turn in the runtime runs under.
 pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
-    let mut turns = runtime.new_actor_with_name::<Turns>("turns".to_string());
+    let mut turns = runtime
+        .new_supervisor_with_name::<Turns>("turns".to_string(), SupervisionStrategy::OneForOne);
 
     turns.mutate_on_sync::<tool_call::Delegate>(|actor, ctx| {
         actor.model.delegated += 1;
@@ -120,7 +121,12 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         // Never restarted: a turn that dies has already told its caller, and
         // a checkpoint is what picks an interrupted one back up.
         let started = config
-            .map(|config| config.with_restart_policy(RestartPolicy::Temporary))
+            .map(|config| {
+                config
+                    .with_restart_policy(RestartPolicy::Temporary)
+                    // A turn supervises its tool calls.
+                    .with_supervision_strategy(SupervisionStrategy::OneForOne)
+            })
             .map_err(|error| error.to_string())
             .and_then(|config| {
                 actor
@@ -138,7 +144,7 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         release(actor.handle(), &ctx.message().child_id);
     });
 
-    turns.start().await
+    turns.start().await.into()
 }
 
 /// Forgets a child that has stopped, whose record the supervisor would
@@ -363,7 +369,7 @@ enum Ending {
     Panicked(PanicPayload),
 }
 
-fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>) {
+fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Option<Assignment>) {
     turn.model.assignment = assignment;
 
     turn.after_start(|actor| {
@@ -408,7 +414,7 @@ fn configure(turn: &mut ManagedActor<Idle, Turn>, assignment: Option<Assignment>
 }
 
 /// Ends a turn that the runtime is stopping, wherever it had got to.
-fn shut_down(actor: &ManagedActor<Started, Turn>) -> BoxFuture<'static, ()> {
+fn shut_down(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
     let Some(run) = actor.model.run.as_ref().filter(|run| run.start_closing()) else {
         return Reply::ready();
     };
@@ -421,7 +427,7 @@ fn shut_down(actor: &ManagedActor<Started, Turn>) -> BoxFuture<'static, ()> {
 }
 
 /// Whether the actor is still waiting on step `step`.
-fn awaits(actor: &ManagedActor<Started, Turn>, step: u64) -> bool {
+fn awaits(actor: &ManagedActor<Started, Turn, Supervising>, step: u64) -> bool {
     actor
         .model
         .run
@@ -430,14 +436,14 @@ fn awaits(actor: &ManagedActor<Started, Turn>, step: u64) -> bool {
 }
 
 /// Ends an actor that has nothing left to do.
-fn stop(actor: &ManagedActor<Started, Turn>) -> BoxFuture<'static, ()> {
+fn stop(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
     let turn = actor.handle().clone();
     Reply::pending(async move { turn.send(SystemSignal::Terminate).await })
 }
 
 /// Admits the turn and announces it, or refuses it.
 fn begin(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     assignment: Assignment,
 ) -> BoxFuture<'static, ()> {
     let Assignment { prompt, line, log } = assignment;
@@ -508,7 +514,7 @@ fn begin(
 
 /// Runs the next step's work off the mailbox.
 fn launch(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     work: impl Future<Output = Report> + Send + 'static,
 ) {
     let turn = actor.handle().clone();
@@ -533,7 +539,7 @@ fn launch(
     run.pending = Some(Pending::Work(task));
 }
 
-fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {
+fn reported(actor: &mut ManagedActor<Started, Turn, Supervising>, report: Report) {
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
@@ -588,7 +594,7 @@ fn reported(actor: &mut ManagedActor<Started, Turn>, report: Report) {
 
 /// Gives the machine an event and starts what it asks for.
 fn advance(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     mut machine: Box<TurnMachine>,
     mut driver: Box<TurnDriver>,
     event: Event,
@@ -648,7 +654,7 @@ fn advance(
 
 /// Waits out a retry delay on a timer rather than on a task.
 fn rest(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     machine: Box<TurnMachine>,
     driver: Box<TurnDriver>,
     delay: Duration,
@@ -662,7 +668,7 @@ fn rest(
     }
 }
 
-fn rested(actor: &mut ManagedActor<Started, Turn>) {
+fn rested(actor: &mut ManagedActor<Started, Turn, Supervising>) {
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
@@ -674,7 +680,7 @@ fn rested(actor: &mut ManagedActor<Started, Turn>) {
 
 /// Starts a tool call as a child of this turn.
 fn call(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     machine: Box<TurnMachine>,
     driver: Box<TurnDriver>,
     position: usize,
@@ -709,7 +715,7 @@ fn call(
     }
 }
 
-fn call_admitted(actor: &mut ManagedActor<Started, Turn>, number: u64) {
+fn call_admitted(actor: &mut ManagedActor<Started, Turn, Supervising>, number: u64) {
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
@@ -722,7 +728,11 @@ fn call_admitted(actor: &mut ManagedActor<Started, Turn>, number: u64) {
     }
 }
 
-fn call_finished(actor: &mut ManagedActor<Started, Turn>, number: u64, answer: CallAnswer) {
+fn call_finished(
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
+    number: u64,
+    answer: CallAnswer,
+) {
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
@@ -742,7 +752,7 @@ fn call_finished(actor: &mut ManagedActor<Started, Turn>, number: u64, answer: C
 }
 
 /// Works through what the tool calls reported, until the turn is busy again.
-fn catch_up(actor: &mut ManagedActor<Started, Turn>) {
+fn catch_up(actor: &mut ManagedActor<Started, Turn, Supervising>) {
     while let Some(run) = actor.model.run.as_mut().filter(|run| !run.is_closing()) {
         if !matches!(run.stage, Stage::Calling(..)) {
             return;
@@ -783,7 +793,7 @@ fn catch_up(actor: &mut ManagedActor<Started, Turn>) {
 ///
 /// Whether the tool ran is unknown, so the model cannot be told either way. A
 /// checkpointed turn can still be resumed, and settles the call then.
-fn lost(actor: &mut ManagedActor<Started, Turn>, child: &Ern) {
+fn lost(actor: &mut ManagedActor<Started, Turn, Supervising>, child: &Ern) {
     let unfinished = actor
         .model
         .run
@@ -795,7 +805,7 @@ fn lost(actor: &mut ManagedActor<Started, Turn>, child: &Ern) {
     }
 }
 
-fn caller_left(actor: &mut ManagedActor<Started, Turn>) {
+fn caller_left(actor: &mut ManagedActor<Started, Turn, Supervising>) {
     match actor.model.run.as_mut().map(|run| &mut run.stage) {
         Some(Stage::Claiming { abandoned, .. }) => *abandoned = true,
         _ => close(actor, Ending::Interrupted, None),
@@ -804,7 +814,7 @@ fn caller_left(actor: &mut ManagedActor<Started, Turn>) {
 
 /// Ends the turn, then the actor. Does nothing if the turn is already ending.
 fn close(
-    actor: &mut ManagedActor<Started, Turn>,
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
     ending: Ending,
     last: Option<(Box<TurnDriver>, Vec<Notice>)>,
 ) {

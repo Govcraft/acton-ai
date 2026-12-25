@@ -57,6 +57,8 @@ pub(super) struct TurnDriver {
     pub(super) counts: TurnCounts,
     /// Whether this turn continues an earlier attempt.
     pub(super) resumed: bool,
+    /// The caller's full record of the turn, when it asked for one.
+    pub(super) recorder: Option<crate::record::RunRecorder>,
 }
 
 /// What came of a command.
@@ -243,6 +245,18 @@ impl TurnDriver {
             tool_choice,
         };
 
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .round_started(
+                    self.turn_id.to_string(),
+                    name.to_string(),
+                    dispatch,
+                    &request,
+                    self.runtime.sampling_sent(name, request.sampling.as_ref()),
+                )
+                .await;
+        }
+
         let started = std::time::Instant::now();
         let result = run_stream_round(
             &self.runtime.inner.stream_collector,
@@ -273,6 +287,28 @@ impl TurnDriver {
         };
         metrics::record_request_duration(name, model, outcome, elapsed);
         span.finish(&usage, stop_reason, outcome, model);
+        if let Some(recorder) = &self.recorder {
+            let end = match &result {
+                Ok(round) => crate::record::RoundEnd::Answered {
+                    text: round.text.clone(),
+                    tool_calls: round.tool_calls.clone(),
+                    stop_reason: round.stop_reason,
+                    usage: round.usage,
+                    error: round.transient_error.clone(),
+                },
+                Err(error) => crate::record::RoundEnd::Failed {
+                    error: error.to_string(),
+                },
+            };
+            recorder
+                .round_finished(crate::record::RoundFinished {
+                    correlation_id: correlation_id.to_string(),
+                    elapsed: started.elapsed(),
+                    model: model.to_string(),
+                    end,
+                })
+                .await;
+        }
 
         match result {
             Ok(result) => Event::RoundEnded {
@@ -307,6 +343,7 @@ impl TurnDriver {
             audit: self.audit.clone(),
             resumed: self.resumed,
             started: Instant::now(),
+            recorder: self.recorder.clone(),
         }
     }
 }

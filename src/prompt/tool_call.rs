@@ -131,7 +131,7 @@ pub(super) async fn delegate(
 }
 
 pub(super) fn start_delegated<T: Default + Send + std::fmt::Debug + 'static>(
-    supervisor: &mut ManagedActor<Started, T>,
+    supervisor: &mut ManagedActor<Started, T, Supervising>,
     number: u64,
     message: &Delegate,
 ) {
@@ -145,7 +145,7 @@ pub(super) fn start_delegated<T: Default + Send + std::fmt::Debug + 'static>(
 
 /// Starts a call as a child of `turn`, to be reported on as `number`.
 pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
-    turn: &mut ManagedActor<Started, T>,
+    turn: &mut ManagedActor<Started, T, Supervising>,
     number: u64,
     step: ToolStep,
     log: tracing::Span,
@@ -163,7 +163,7 @@ pub(super) fn start<T: Default + Send + std::fmt::Debug + 'static>(
 }
 
 fn start_child<T: Default + Send + std::fmt::Debug + 'static>(
-    turn: &mut ManagedActor<Started, T>,
+    turn: &mut ManagedActor<Started, T, Supervising>,
     assignment: Assignment,
 ) -> Result<Ern, String> {
     let config = ActorConfig::for_supervised_child(
@@ -561,6 +561,8 @@ pub(super) struct ToolStep {
     /// interrupted turn.
     pub(super) resumed: bool,
     pub(super) started: Instant,
+    /// The caller's full record of the turn, when it asked for one.
+    pub(super) recorder: Option<crate::record::RunRecorder>,
 }
 
 /// The part of a tool a single call needs.
@@ -765,6 +767,13 @@ impl ToolStep {
             self.call.arguments.clone(),
             format!("denied by policy: {reason}"),
         );
+        self.note(
+            None,
+            crate::record::ToolDecision::Refused,
+            decided_by,
+            crate::record::ToolResult::Error(reason.to_string()),
+        )
+        .await;
 
         (
             ToolOutcome::Refused(crate::policy::denial_feedback(reason)),
@@ -775,7 +784,7 @@ impl ToolStep {
     /// Opens the record of a call the gate let through.
     fn admit(&self, arguments: &serde_json::Value, decided_by: Decider) -> Admission {
         Admission {
-            arguments: self.audit.is_some().then(|| arguments.clone()),
+            arguments: (self.audit.is_some() || self.recorder.is_some()).then(|| arguments.clone()),
             decided_by,
             // Child of the turn, not of the round: the tool runs after its
             // round has closed, and nesting it under a finished span would
@@ -851,6 +860,16 @@ impl ToolStep {
             .as_ref()
             .ok()
             .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
+        self.note(
+            arguments.as_ref(),
+            crate::record::ToolDecision::Approved,
+            decided_by,
+            match &result {
+                Ok(value) => crate::record::ToolResult::Ok(value.clone()),
+                Err(error) => crate::record::ToolResult::Error(error.to_string()),
+            },
+        )
+        .await;
         self.record(
             arguments.as_ref().unwrap_or(&self.call.arguments),
             audit_outcome,
@@ -886,6 +905,13 @@ impl ToolStep {
     /// of a call the response's `tool_calls` reports — on the one path whose
     /// stated purpose is making crash recovery auditable.
     pub(super) async fn record_uncertain(&self, feedback: &str) {
+        self.note(
+            None,
+            crate::record::ToolDecision::Refused,
+            Decider::Settlement,
+            crate::record::ToolResult::Error(feedback.to_string()),
+        )
+        .await;
         self.record(
             &self.call.arguments,
             AuditOutcome::Uncertain {
@@ -895,6 +921,34 @@ impl ToolStep {
             None,
         )
         .await;
+    }
+
+    /// Writes the call into the caller's run record, if it asked for one.
+    ///
+    /// Unredacted, unlike the trail: the record holds the conversation
+    /// itself, and the same arguments and result are in its messages.
+    async fn note(
+        &self,
+        arguments_run: Option<&serde_json::Value>,
+        decision: crate::record::ToolDecision,
+        decided_by: Decider,
+        result: crate::record::ToolResult,
+    ) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        recorder
+            .tool_call_finished(crate::record::ToolCallFinished {
+                turn_id: self.turn_id.to_string(),
+                correlation_id: self.correlation_id.to_string(),
+                call: self.call.clone(),
+                arguments_run: arguments_run.cloned(),
+                decision,
+                decided_by: decided_by.to_string(),
+                elapsed: self.started.elapsed(),
+                result,
+            })
+            .await;
     }
 
     /// Appends one entry to the trail, if a trail is configured.
@@ -1044,7 +1098,7 @@ mod tests {
 
     async fn asker(runtime: &mut ActorRuntime) -> (ActorHandle, mpsc::UnboundedReceiver<Heard>) {
         let (heard, receiver) = mpsc::unbounded_channel();
-        let mut asker = runtime.new_actor::<Asker>();
+        let mut asker = runtime.new_supervisor::<Asker>(SupervisionStrategy::OneForOne);
         asker.mutate_on_sync::<Ask>(|actor, ctx| {
             let step = ctx.message().step.take().expect("a step");
             let call = start(actor, 7, step, tracing::Span::none()).expect("a call");
@@ -1069,7 +1123,7 @@ mod tests {
         asker.mutate_on_sync::<ChildTerminated>(move |_actor, _ctx| {
             let _ = heard.send(Heard::Stopped);
         });
-        (asker.start().await, receiver)
+        (asker.start().await.into(), receiver)
     }
 
     async fn hear(receiver: &mut mpsc::UnboundedReceiver<Heard>) -> Heard {
@@ -1100,6 +1154,7 @@ mod tests {
             audit: None,
             resumed: false,
             started: Instant::now(),
+            recorder: None,
         }
     }
 

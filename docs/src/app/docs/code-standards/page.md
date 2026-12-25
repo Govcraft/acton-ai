@@ -23,7 +23,7 @@ Conventions, patterns, and processes for contributing to acton-ai.
 - Actor messages use the `#[acton_message]` derive macro, which requires `Any + Send + Sync + Debug + Clone + 'static`. In practice, `#[derive(Clone, Debug)]` on your message struct is sufficient since the blanket impl covers the rest.
 - The public field for user state in actor handlers is `actor.model`.
 - Use `mutate_on` for state changes. Read-only `act_on` handlers may overlap until the next mutation. Avoid waiting on messages that need the current handler to finish.
-- Use the scheduled sends available in acton-reactive 11 for delayed or recurring messages. Keep scheduling decisions with the actor that owns the state.
+- Use the scheduled sends available in acton-reactive 12 for delayed or recurring messages. Keep scheduling decisions with the actor that owns the state.
 - Keep handlers focused and extract pure functions for decisions that can be tested independently.
 
 ### Naming conventions

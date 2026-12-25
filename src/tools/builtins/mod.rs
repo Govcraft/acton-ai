@@ -108,19 +108,24 @@ pub use skill_list::ListSkillsTool;
 use crate::messages::ToolDefinition;
 use crate::tools::security::PathValidator;
 use crate::tools::{BoxedToolExecutor, ToolConfig, ToolError, ToolErrorKind};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Registry of built-in tools.
 ///
 /// Provides methods to access tool configurations and executors
 /// for registration with the tool system.
+///
+/// The tools are kept in name order. A model reads its tool list as part of
+/// the prompt, so the order they are offered in has to be the same on every
+/// run: otherwise a fixed seed does not reproduce a run and a provider's
+/// prompt cache never hits.
 #[derive(Debug, Default)]
 pub struct BuiltinTools {
     /// Tool configurations by name
-    configs: HashMap<String, ToolConfig>,
+    configs: BTreeMap<String, ToolConfig>,
     /// Tool executors by name
-    executors: HashMap<String, Arc<BoxedToolExecutor>>,
+    executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
 }
 
 /// The path validator a builtin checks its arguments against.
@@ -133,6 +138,30 @@ pub(crate) fn scoped_validator(root: Option<&std::path::PathBuf>) -> PathValidat
     root.map_or_else(PathValidator::new, |root| {
         PathValidator::scoped(root.clone())
     })
+}
+
+/// Resolves a path the model named for a filesystem builtin.
+///
+/// A confined tool reads a relative path as relative to its root, the way a
+/// person in that directory would mean it. The model then does not have to
+/// learn an absolute path it has no way to know before it can open a file.
+/// An unconfined tool has no root to resolve against, and guessing the
+/// process working directory is how a call lands in the wrong place, so
+/// there a relative path is still refused.
+///
+/// The result is only *named*: the caller still runs it through the
+/// validator, which is what keeps `../` and symlinks inside the boundary.
+pub(crate) fn named_path(
+    tool: &str,
+    root: Option<&std::path::Path>,
+    path: &str,
+) -> Result<std::path::PathBuf, ToolError> {
+    let path = std::path::Path::new(path);
+    match (path.is_absolute(), root) {
+        (true, _) => Ok(path.to_path_buf()),
+        (false, Some(root)) => Ok(root.join(path)),
+        (false, None) => Err(ToolError::validation_failed(tool, "path must be absolute")),
+    }
 }
 
 /// Builds a filesystem-capable builtin confined to `root`.
@@ -286,12 +315,12 @@ impl BuiltinTools {
         self.executors.get(name).cloned()
     }
 
-    /// Returns an iterator over all tool configurations.
+    /// Returns an iterator over all tool configurations, in name order.
     pub fn configs(&self) -> impl Iterator<Item = (&String, &ToolConfig)> {
         self.configs.iter()
     }
 
-    /// Returns an iterator over all tool executors.
+    /// Returns an iterator over all tool executors, in name order.
     pub fn executors(&self) -> impl Iterator<Item = (&String, &Arc<BoxedToolExecutor>)> {
         self.executors.iter()
     }

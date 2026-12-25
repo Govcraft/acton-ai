@@ -6,10 +6,14 @@
 use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::run_record::{
+    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
+};
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::prompt::PromptBuilder;
+use crate::stream::CollectedResponse;
 use crate::tools::builtins::BuiltinTools;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -54,6 +58,14 @@ pub struct RunJobArgs {
     /// the choice appears in tool_call.
     #[arg(long, value_name = "FILE", conflicts_with = "schema")]
     pub tools: Option<PathBuf>,
+
+    /// Write a complete record of the run as JSON: every request and
+    /// answer, every tool call and whether it was allowed, timing, cost and
+    /// the configuration in force. Written when the run fails too. A
+    /// directory (or a path ending in `/`) receives one file per run.
+    /// Overrides `[cli] record`.
+    #[arg(long, value_name = "PATH", env = "ACTON_RECORD")]
+    pub record: Option<PathBuf>,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -73,6 +85,12 @@ struct JobResponse<'a> {
     #[serde(flatten)]
     answer: Answer<'a>,
     token_count: usize,
+    /// Where the run's record was written, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<&'a Path>,
+    /// Why the record that was asked for could not be written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -191,9 +209,10 @@ pub async fn execute<'a>(
     output: &OutputWriter,
     config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
+    trust: &crate::cli::trust::TrustArgs,
 ) -> Result<(), CliError> {
     let source = config_path.into();
-    let (mut loaded_config, config_dir) = CliRuntime::load_config(source)?;
+    let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
 
     let available = available_job_names(&loaded_config.jobs);
     let job = loaded_config
@@ -261,16 +280,30 @@ pub async fn execute<'a>(
     } else {
         job.tools.as_deref().map(expand_tools)
     };
+    // A job runs with nobody to ask. The tools its definition names are the
+    // operator's approval in writing; anything else that can change
+    // something is refused unless the run or the config says otherwise.
+    let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
+    let trust = match &tools {
+        Some(names) => trust.with_only(names.iter().copied()),
+        None => trust,
+    };
     let rt = CliRuntime::from_config(
         loaded_config,
         source.explicit,
         effective_provider,
         &[],
         tools.as_deref(),
+        &trust,
     )
     .await?;
 
-    let mut prompt = rt.ai.prompt(&message).system(&system_prompt);
+    let system_prompt = rt.system_prompt(&system_prompt);
+    let mut prompt = rt
+        .ai
+        .prompt(&message)
+        .system(&system_prompt)
+        .context_sources(rt.context_sources());
     if !sampling.is_empty() {
         prompt = prompt.sampling(sampling);
     }
@@ -282,48 +315,194 @@ pub async fn execute<'a>(
         prompt = prompt.max_tool_rounds(max);
     }
 
-    let result = finish_job(&rt, prompt, answer, args, output, &message, &system_prompt).await;
+    let recording = Recording::plan(
+        args.record.as_deref(),
+        rt.effective_config().cli.as_ref(),
+        &config_dir,
+        &args.name,
+        &rt,
+    )
+    .await;
+    if let Some(recording) = &recording {
+        // The run takes its turn's id, so the record, the audit trail and
+        // the lifecycle events all name the run the same way.
+        prompt = prompt
+            .record(&recording.recorder)
+            .turn_id(recording.id.clone());
+    }
+    let max_tool_rounds = prompt.current_max_tool_rounds();
+
+    let ran = run(prompt, answer).await;
+
+    // Written before anything is reported, and whether or not the run
+    // worked: a failed run is the one whose record gets read.
+    let recorded = match recording {
+        None => None,
+        Some(recording) => {
+            let (status, error, stop_reason, answer) = match &ran {
+                Ok((response, structured)) => (
+                    RunStatus::Completed,
+                    None,
+                    Some(response.stop_reason),
+                    serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
+                ),
+                Err(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
+            };
+            let meta = RunMeta {
+                id: recording.id.to_string(),
+                acton_ai_version: env!("CARGO_PKG_VERSION"),
+                command: "run-job",
+                job: &args.name,
+                status,
+                error,
+                stop_reason,
+                answer,
+                provider: ProviderMeta::of(&rt, effective_provider),
+                settings: Settings::of(&rt, &trust, max_tool_rounds),
+                input: Input {
+                    params: args
+                        .params
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect(),
+                    stdin: stdin_input.as_deref(),
+                },
+                config: ConfigMeta::of(&rt, config_file.as_deref()),
+                platform: Platform::current(),
+            };
+            Some(recording.finish(&meta).await)
+        }
+    };
+
+    let result = match (ran, recorded) {
+        (Err(error), written) => {
+            // The run's own failure is the one to exit with. Say where its
+            // record went, or that there is none.
+            match written {
+                Some(Ok(path)) => {
+                    let _ = output.status(&format!("record: {}", path.display()));
+                }
+                Some(Err(unwritten)) => {
+                    let _ = output.error(&unwritten.to_string());
+                }
+                None => {}
+            }
+            Err(error)
+        }
+        (Ok((response, structured)), written) => {
+            // The answer was paid for, so it is printed whatever became of
+            // the record. A record that could not be written still fails
+            // the command, after the answer is out.
+            let (record, unwritten) = match written {
+                Some(Ok(path)) => (Some(path), None),
+                Some(Err(unwritten)) => (None, Some(unwritten)),
+                None => (None, None),
+            };
+            let record_error = unwritten.as_ref().map(ToString::to_string);
+            let reported = report(Finished {
+                rt: &rt,
+                response: &response,
+                structured: structured.as_ref(),
+                args,
+                output,
+                message: &message,
+                system_prompt: &system_prompt,
+                record: record.as_deref(),
+                record_error: record_error.as_deref(),
+            })
+            .await;
+            match (reported, unwritten) {
+                (Ok(()), Some(unwritten)) => Err(CliError::after_answer(unwritten)),
+                (reported, _) => reported,
+            }
+        }
+    };
     // A failed extraction still needs to drain the runtime. Keep the
     // original diagnostic if shutdown also fails.
     result.and(rt.shutdown().await)
 }
 
-async fn finish_job(
-    rt: &CliRuntime,
+/// A validated answer, when the job asked for one.
+enum Structured {
+    Value(serde_json::Value),
+    ToolCall(serde_json::Value),
+}
+
+impl<'a> Answer<'a> {
+    fn of(response: &'a CollectedResponse, structured: Option<&Structured>) -> Self {
+        match structured {
+            Some(Structured::Value(value)) => Self::Value(value.clone()),
+            Some(Structured::ToolCall(value)) => Self::ToolCall(value.clone()),
+            None => Self::Text(&response.text),
+        }
+    }
+}
+
+/// Runs the job's one turn.
+async fn run(
     prompt: PromptBuilder,
     spec: Option<AnswerSpec>,
-    args: &RunJobArgs,
-    output: &OutputWriter,
-    message: &str,
-    system_prompt: &str,
-) -> Result<(), CliError> {
-    let (response, answer) = match spec {
-        Some(spec) => {
-            let proposal = spec.is_proposal();
-            let (mut response, value) = prompt.extract_with_spec(spec).await?;
-            // Plain output and session history both use the validated answer.
-            response.text = value.to_string();
-            let answer = if proposal {
-                Answer::ToolCall(value)
-            } else {
-                Answer::Value(value)
-            };
-            (response, Some(answer))
-        }
-        None => (prompt.collect().await?, None),
+) -> Result<(CollectedResponse, Option<Structured>), CliError> {
+    let Some(spec) = spec else {
+        return Ok((prompt.collect().await?, None));
     };
+    let proposal = spec.is_proposal();
+    let (mut response, value) = prompt.extract_with_spec(spec).await?;
+    // Plain output and session history both use the validated answer.
+    response.text = value.to_string();
+    let structured = if proposal {
+        Structured::ToolCall(value)
+    } else {
+        Structured::Value(value)
+    };
+    Ok((response, Some(structured)))
+}
 
+/// A job that ran to an answer, and where that answer goes.
+struct Finished<'a> {
+    rt: &'a CliRuntime,
+    response: &'a CollectedResponse,
+    structured: Option<&'a Structured>,
+    args: &'a RunJobArgs,
+    output: &'a OutputWriter,
+    /// The rendered prompt, kept for the session.
+    message: &'a str,
+    system_prompt: &'a str,
+    /// Where the run's record was written, when it kept one.
+    record: Option<&'a Path>,
+    /// Why the record that was asked for could not be written.
+    record_error: Option<&'a str>,
+}
+
+/// Prints the answer and stores the exchange in the session, if any.
+async fn report(finished: Finished<'_>) -> Result<(), CliError> {
+    let Finished {
+        rt,
+        response,
+        structured,
+        args,
+        output,
+        message,
+        system_prompt,
+        record,
+        record_error,
+    } = finished;
     match output.mode() {
         OutputMode::Json => {
             output.write_json(&JobResponse {
-                metadata: ResponseMetadata::from(&response),
+                metadata: ResponseMetadata::from(response),
                 job: &args.name,
-                answer: answer.unwrap_or(Answer::Text(&response.text)),
+                answer: Answer::of(response, structured),
                 token_count: response.token_count,
+                record,
+                record_error,
             })?;
         }
         OutputMode::Plain => {
             output.write_line(&response.text)?;
+            if let Some(path) = record.filter(|_| !output.is_quiet()) {
+                output.status(&format!("record: {}", path.display()))?;
+            }
         }
     }
 

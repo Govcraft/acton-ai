@@ -90,20 +90,15 @@ impl ToolExecutorTrait for WriteFileTool {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
         let validator = self.validator();
+        let root = self.root.clone();
         Box::pin(async move {
             let args: WriteFileArgs = serde_json::from_value(args).map_err(|e| {
                 ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
             })?;
 
-            let path = Path::new(&args.path);
-
-            // Validate path is absolute
-            if !path.is_absolute() {
-                return Err(ToolError::validation_failed(
-                    "write_file",
-                    "path must be absolute",
-                ));
-            }
+            // Relative to the root for a confined tool; absolute otherwise.
+            let path = super::named_path("write_file", root.as_deref(), &args.path)?;
+            let path = path.as_path();
 
             let validated_path = if path.exists() {
                 // File exists - validate the file path directly
@@ -298,5 +293,25 @@ mod tests {
     fn write_file_config_is_sandboxed() {
         let config = WriteFileTool::config();
         assert!(config.sandboxed, "write_file tool should require sandbox");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_does_not_follow_a_dangling_symlink_out_of_its_root() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("created-outside.txt");
+        std::os::unix::fs::symlink(&target, workspace.join("notes.txt")).unwrap();
+
+        let tool = WriteFileTool::new().with_root(workspace);
+        let result = tool
+            .execute(json!({ "path": "notes.txt", "content": "escaped" }))
+            .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!target.exists(), "the write landed outside the root");
     }
 }

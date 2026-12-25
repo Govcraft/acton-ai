@@ -123,16 +123,36 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
+/// Replaces every credential the config can hold with a marker, so the
+/// result is safe to print or to store beside a run.
+///
+/// The fields that are credentials by name go outright. The rest are the
+/// places one can hide: a URL with a password in it, an MCP server's
+/// arguments, and the provider-specific request fields. Those keep their
+/// shape and lose only what is named or shaped like a credential.
+pub(in crate::cli) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
+    use crate::cli::redact::{self, REDACTED};
+
     for provider in cfg.providers.values_mut() {
         if provider.api_key.is_some() {
-            provider.api_key = Some("[redacted]".to_string());
+            provider.api_key = Some(REDACTED.to_string());
         }
+        if let Some(base_url) = provider.base_url.as_mut() {
+            *base_url = redact::url(base_url);
+        }
+        provider.extra_body = scrub_extra_body(&provider.extra_body);
     }
-    // A child process may receive credentials through any env variable.
+    for job in cfg.jobs.iter_mut().flat_map(|jobs| jobs.values_mut()) {
+        job.extra_body = scrub_extra_body(&job.extra_body);
+    }
     for server in cfg.mcp_servers.values_mut() {
+        // A child process may receive credentials through any env variable.
         for value in server.env.values_mut() {
-            "[redacted]".clone_into(value);
+            REDACTED.clone_into(value);
+        }
+        server.args = redact::arguments(&server.args);
+        if let Some(url) = server.url.as_mut() {
+            *url = redact::url(url);
         }
     }
     // Telemetry headers are how a collector is authenticated, so their values
@@ -141,10 +161,27 @@ fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
     // relying on every future printer to remember.
     if let Some(telemetry) = cfg.telemetry.as_mut() {
         for value in telemetry.headers.values_mut() {
-            "[redacted]".clone_into(value);
+            REDACTED.clone_into(value);
+        }
+        if let Some(endpoint) = telemetry.otlp_endpoint.as_mut() {
+            *endpoint = redact::url(endpoint);
         }
     }
     cfg
+}
+
+/// Provider-specific request fields with their credentials removed.
+pub(in crate::cli) fn scrub_extra_body(
+    extra_body: &crate::llm::ExtraBody,
+) -> crate::llm::ExtraBody {
+    if extra_body.is_empty() {
+        return extra_body.clone();
+    }
+    let mut fields = serde_json::Value::Object(extra_body.as_object().clone());
+    crate::cli::redact::json(&mut fields);
+    // Redacting replaces values and never adds a field, so what was a valid
+    // body still is. Should that ever stop being true, nothing is kept.
+    crate::llm::ExtraBody::try_from(fields).unwrap_or_default()
 }
 
 fn resolve_default_provider(
@@ -400,14 +437,27 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
     }
 
     if let Some(cli) = &report.config.cli {
-        if cli.default_session.is_some() || cli.default_system_prompt.is_some() {
+        let mut lines = Vec::new();
+        if let Some(s) = &cli.default_session {
+            lines.push(format!("  default_session:       {s}"));
+        }
+        if let Some(p) = &cli.default_system_prompt {
+            lines.push(format!("  default_system_prompt: {p}"));
+        }
+        if let Some(mode) = cli.approval {
+            lines.push(format!("  approval:              {mode}"));
+        }
+        if let Some(on) = cli.agents_md {
+            lines.push(format!("  agents_md:             {on}"));
+        }
+        if let Some(path) = &cli.record {
+            lines.push(format!("  record:                {}", path.display()));
+        }
+        if !lines.is_empty() {
             output.write_line("")?;
             output.write_line("CLI defaults:")?;
-            if let Some(s) = &cli.default_session {
-                output.write_line(&format!("  default_session:       {s}"))?;
-            }
-            if let Some(p) = &cli.default_system_prompt {
-                output.write_line(&format!("  default_system_prompt: {p}"))?;
+            for line in lines {
+                output.write_line(&line)?;
             }
         }
     }
@@ -539,6 +589,54 @@ mod tests {
         let scrubbed = scrub_secrets(cfg);
         let claude = scrubbed.providers.get("claude").unwrap();
         assert_eq!(claude.api_key.as_deref(), Some("[redacted]"));
+    }
+
+    #[test]
+    fn scrub_secrets_reaches_the_fields_that_are_not_named_for_credentials() {
+        let cfg: ActonAIConfig = toml::from_str(
+            r#"
+            [providers.local]
+            type = "openai-compatible"
+            model = "m"
+            base_url = "https://user:hunter2@llm.example.com/v1?api_key=abc123"
+            extra_body = { metadata = { api_key = "abc123", user = "u1" }, num_ctx = 5 }
+
+            [jobs.write]
+            system_prompt = "Write."
+            extra_body = { auth = { token = "abc123" } }
+
+            [mcp_servers.docs]
+            url = "https://tok3n@mcp.example.com/sse"
+
+            [mcp_servers.files]
+            command = "npx"
+            args = ["-y", "@scope/server", "--api-key", "abc123", "--root=/srv"]
+
+            [telemetry]
+            otlp_endpoint = "https://collector.example.com:4318?token=abc123"
+            "#,
+        )
+        .expect("the config parses");
+
+        let scrubbed = scrub_secrets(cfg);
+
+        let shown = serde_json::to_string(&scrubbed).expect("serializes");
+        for secret in ["hunter2", "abc123", "tok3n"] {
+            assert!(!shown.contains(secret), "{secret} survived: {shown}");
+        }
+        // What identifies the setup is still there.
+        for kept in [
+            "llm.example.com",
+            "@scope/server",
+            "--root=/srv",
+            "\"user\":\"u1\"",
+        ] {
+            assert!(shown.contains(kept), "{kept} was lost: {shown}");
+        }
+        assert_eq!(
+            scrubbed.providers["local"].extra_body.as_object()["num_ctx"],
+            5
+        );
     }
 
     #[test]

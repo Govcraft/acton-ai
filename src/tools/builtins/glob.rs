@@ -7,7 +7,7 @@ use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait
 use glob::glob as glob_match;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Glob pattern matching tool executor.
 ///
@@ -106,13 +106,8 @@ impl ToolExecutorTrait for GlobTool {
             // Determine and validate base path
             let base_path = match &args.path {
                 Some(p) => {
-                    let path = Path::new(p);
-                    if !path.is_absolute() {
-                        return Err(ToolError::validation_failed(
-                            "glob",
-                            "path must be absolute",
-                        ));
-                    }
+                    let path = super::named_path("glob", root.as_deref(), p)?;
+                    let path = path.as_path();
                     // Validate the base path using PathValidator for security
                     validator
                         .validate_directory(path)
@@ -131,6 +126,23 @@ impl ToolExecutorTrait for GlobTool {
                     })?,
                 },
             };
+
+            // The pattern is read from the base path and stays under it.
+            // Joining an absolute pattern would replace the base, and `..`
+            // would climb out of it.
+            let leaves_base = Path::new(&args.pattern).components().any(|part| {
+                matches!(
+                    part,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            });
+            if leaves_base {
+                return Err(ToolError::validation_failed(
+                    "glob",
+                    "pattern must be relative and must not contain '..'; \
+                     name the directory to search with 'path'",
+                ));
+            }
 
             // Construct the full pattern
             let full_pattern = base_path.join(&args.pattern);
@@ -151,8 +163,13 @@ impl ToolExecutorTrait for GlobTool {
                 }
 
                 match entry {
+                    // A match is reported only if the tool may touch it.
+                    // A pattern can reach through a symlink to somewhere
+                    // else, or into a directory the validator denies.
                     Ok(path) => {
-                        matches.push(path.to_string_lossy().to_string());
+                        if validator.validate(&path).is_ok() {
+                            matches.push(path.to_string_lossy().to_string());
+                        }
                     }
                     Err(e) => {
                         // Log but continue on permission errors, etc.
@@ -340,5 +357,76 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("pattern")));
+    }
+
+    /// A workspace beside a directory it must not list.
+    fn workspace_with_a_neighbour() -> (TempDir, PathBuf, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "content").unwrap();
+        fs::write(workspace.join("inside.txt"), "content").unwrap();
+        (dir, workspace, outside)
+    }
+
+    #[tokio::test]
+    async fn glob_refuses_a_pattern_that_climbs_out_of_the_root() {
+        let (_dir, workspace, _outside) = workspace_with_a_neighbour();
+        let tool = GlobTool::new().with_root(workspace);
+
+        let error = tool
+            .execute(json!({ "pattern": "../outside/*.txt" }))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("must be relative"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn glob_refuses_an_absolute_pattern() {
+        let (_dir, workspace, outside) = workspace_with_a_neighbour();
+        let tool = GlobTool::new().with_root(workspace);
+        let pattern = outside.join("*.txt");
+
+        let error = tool
+            .execute(json!({ "pattern": pattern.to_str().unwrap() }))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("must be relative"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_does_not_list_through_a_symlink_that_leaves_the_root() {
+        let (_dir, workspace, outside) = workspace_with_a_neighbour();
+        std::os::unix::fs::symlink(&outside, workspace.join("linked-dir")).unwrap();
+        let tool = GlobTool::new().with_root(workspace);
+
+        let result = tool
+            .execute(json!({ "pattern": "**/*.txt" }))
+            .await
+            .unwrap();
+
+        let matches = result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{matches:?}");
+        assert!(matches[0].as_str().unwrap().ends_with("inside.txt"));
+    }
+
+    #[tokio::test]
+    async fn glob_does_not_list_what_the_validator_denies() {
+        let (_dir, workspace, _outside) = workspace_with_a_neighbour();
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join(".git").join("config"), "content").unwrap();
+        fs::write(workspace.join(".env"), "KEY=value").unwrap();
+        let tool = GlobTool::new().with_root(workspace);
+
+        let listed = tool.execute(json!({ "pattern": ".git/*" })).await.unwrap();
+        let env = tool.execute(json!({ "pattern": ".env*" })).await.unwrap();
+
+        assert_eq!(listed["count"], 0, "{listed}");
+        assert_eq!(env["count"], 0, "{env}");
     }
 }

@@ -19,6 +19,67 @@ pub mod exit_code {
     /// could not run" from "the check ran and the evidence has been altered".
     /// The second one is an incident.
     pub const AUDIT_CHAIN_BROKEN: i32 = 3;
+    /// The configuration or the request is wrong: no provider, a bad config
+    /// file, a job or session that does not exist, no input. Running it
+    /// again unchanged fails the same way.
+    pub const CONFIGURATION: i32 = 4;
+    /// The model provider could not be reached or failed. The run says
+    /// nothing about the agent, and running it again may work.
+    pub const PROVIDER: i32 = 5;
+    /// The run was stopped at a limit it was given: its tool rounds or a
+    /// spending cap.
+    pub const LIMIT_REACHED: i32 = 6;
+    /// The model finished without the structured answer the job asked for.
+    pub const NO_ANSWER: i32 = 7;
+}
+
+/// What kind of failure a [`CliError`] is, as a script needs to know it.
+///
+/// A harness that runs the CLI many times has to tell a run that failed
+/// because of the agent from one that failed because of what it ran on. The
+/// class decides the exit code and is named in the `--json` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// Not one of the others.
+    Runtime,
+    /// The audit trail's hash chain does not verify.
+    AuditChainBroken,
+    /// The configuration or the request is wrong.
+    Configuration,
+    /// The model provider could not be reached or failed.
+    Provider,
+    /// The run was stopped at a limit it was given.
+    LimitReached,
+    /// The model finished without the structured answer asked for.
+    NoAnswer,
+}
+
+impl FailureClass {
+    /// The exit code a failure of this class ends the process with.
+    #[must_use]
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Runtime => exit_code::RUNTIME_ERROR,
+            Self::AuditChainBroken => exit_code::AUDIT_CHAIN_BROKEN,
+            Self::Configuration => exit_code::CONFIGURATION,
+            Self::Provider => exit_code::PROVIDER,
+            Self::LimitReached => exit_code::LIMIT_REACHED,
+            Self::NoAnswer => exit_code::NO_ANSWER,
+        }
+    }
+
+    /// The name of this class in the `--json` error.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::AuditChainBroken => "audit_chain_broken",
+            Self::Configuration => "configuration",
+            Self::Provider => "provider",
+            Self::LimitReached => "limit_reached",
+            Self::NoAnswer => "no_answer",
+        }
+    }
 }
 
 /// CLI error with an associated exit code.
@@ -63,6 +124,17 @@ pub enum CliErrorKind {
     Framework(ActonAIError),
     /// No input provided (neither --message nor stdin).
     NoInput,
+    /// No config file names a provider and the environment does not settle
+    /// one.
+    NoProvider {
+        /// Whether `OPENAI_API_KEY` is set, which changes the next step.
+        openai_key: bool,
+    },
+    /// Something failed after the command had already printed its answer.
+    ///
+    /// The answer stands and is on stdout. The command still fails, with the
+    /// failure inside, because part of what was asked for did not happen.
+    AfterAnswer(Box<CliError>),
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -76,10 +148,71 @@ impl CliError {
     /// Returns the exit code for this error.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        match self.kind {
-            CliErrorKind::AuditChainBroken { .. } => exit_code::AUDIT_CHAIN_BROKEN,
-            _ => exit_code::RUNTIME_ERROR,
+        self.class().exit_code()
+    }
+
+    /// Wraps a failure that happened after the answer was printed.
+    #[must_use]
+    pub fn after_answer(failure: Self) -> Self {
+        Self {
+            kind: CliErrorKind::AfterAnswer(Box::new(failure)),
         }
+    }
+
+    /// Whether the command's answer is already on stdout.
+    ///
+    /// When it is, the failure is reported on stderr only: stdout holds one
+    /// result, and that result names what went wrong itself.
+    #[must_use]
+    pub fn answer_was_printed(&self) -> bool {
+        matches!(self.kind, CliErrorKind::AfterAnswer(_))
+    }
+
+    /// What kind of failure this is.
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        use crate::error::ActonAIErrorKind as Kind;
+        match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => failure.class(),
+            CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
+            CliErrorKind::Configuration(_)
+            | CliErrorKind::SessionNotFound { .. }
+            | CliErrorKind::SessionAlreadyExists { .. }
+            | CliErrorKind::JobNotFound { .. }
+            | CliErrorKind::NoInput
+            | CliErrorKind::NoProvider { .. } => FailureClass::Configuration,
+            CliErrorKind::ProviderUnavailable { .. } => FailureClass::Provider,
+            CliErrorKind::Framework(error) => match &error.kind {
+                Kind::Configuration { .. } => FailureClass::Configuration,
+                Kind::ProviderError { .. }
+                | Kind::StreamError { .. }
+                | Kind::AllProvidersFailed { .. } => FailureClass::Provider,
+                Kind::BudgetExceeded { .. } | Kind::ToolRoundsExceeded { .. } => {
+                    FailureClass::LimitReached
+                }
+                Kind::Extraction { .. } => FailureClass::NoAnswer,
+                _ => FailureClass::Runtime,
+            },
+            CliErrorKind::Io(_) | CliErrorKind::Persistence(_) => FailureClass::Runtime,
+        }
+    }
+
+    /// The failure as the one JSON object `--json` prints for it.
+    ///
+    /// It carries the same `schemaVersion` as a response, so a reader tells
+    /// the two apart by which of `error` and `stop_reason` is present.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let class = self.class();
+        let mut error = serde_json::json!({
+            "kind": class.name(),
+            "message": self.to_string(),
+            "exit_code": class.exit_code(),
+        });
+        if let Some(hint) = self.hint() {
+            error["hint"] = hint.into();
+        }
+        serde_json::json!({ "schemaVersion": 2, "error": error })
     }
 
     /// Creates a configuration error.
@@ -142,6 +275,14 @@ impl CliError {
             kind: CliErrorKind::NoInput,
         }
     }
+
+    /// Creates the error for a run with no provider to talk to.
+    #[must_use]
+    pub fn no_provider(openai_key: bool) -> Self {
+        Self {
+            kind: CliErrorKind::NoProvider { openai_key },
+        }
+    }
 }
 
 impl CliError {
@@ -151,6 +292,7 @@ impl CliError {
     #[must_use]
     pub fn hint(&self) -> Option<String> {
         match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => failure.hint(),
             CliErrorKind::SessionNotFound {
                 available,
                 suggestion,
@@ -181,6 +323,16 @@ impl CliError {
                 "check the provider config in acton-ai.toml; run with `-vv` for details"
                     .to_string(),
             ),
+            CliErrorKind::NoProvider { openai_key: true } => Some(
+                "OPENAI_API_KEY is set: run `acton-ai init --provider openai --model <model-id>` \
+                 to write acton-ai.toml"
+                    .to_string(),
+            ),
+            CliErrorKind::NoProvider { openai_key: false } => Some(
+                "set ANTHROPIC_API_KEY and run again, or run `acton-ai init` to write \
+                 acton-ai.toml for another provider"
+                    .to_string(),
+            ),
             CliErrorKind::Configuration(_) => {
                 Some("see acton-ai.toml search paths: ./acton-ai.toml then ~/.config/acton-ai/config.toml".to_string())
             }
@@ -204,6 +356,7 @@ fn closest_match(input: &str, candidates: &[String], threshold: f64) -> Option<S
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
+            CliErrorKind::AfterAnswer(failure) => write!(f, "{failure}"),
             CliErrorKind::Configuration(msg) => write!(f, "configuration error: {msg}"),
             CliErrorKind::SessionNotFound { name, .. } => {
                 write!(f, "session '{name}' not found")
@@ -231,6 +384,11 @@ impl fmt::Display for CliError {
             CliErrorKind::NoInput => {
                 write!(f, "no input provided; use --message or pipe via stdin")
             }
+            CliErrorKind::NoProvider { .. } => write!(
+                f,
+                "no model provider is configured: there is no acton-ai.toml here or in \
+                 ~/.config/acton-ai, and no API key in the environment settles one"
+            ),
             CliErrorKind::AuditChainBroken { path, break_found } => {
                 write!(
                     f,
@@ -247,6 +405,7 @@ impl std::error::Error for CliError {
         match &self.kind {
             CliErrorKind::Io(err) => Some(err),
             CliErrorKind::Framework(err) => Some(err),
+            CliErrorKind::AfterAnswer(failure) => Some(failure.as_ref()),
             _ => None,
         }
     }
@@ -273,5 +432,77 @@ impl From<std::io::Error> for CliError {
         Self {
             kind: CliErrorKind::Io(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounting::BudgetScope;
+
+    #[test]
+    fn each_kind_of_failure_has_its_own_exit_code() {
+        let cases: [(CliError, FailureClass, i32); 7] = [
+            (
+                CliError::configuration("bad"),
+                FailureClass::Configuration,
+                4,
+            ),
+            (
+                CliError::job_not_found("nope", Vec::new()),
+                FailureClass::Configuration,
+                4,
+            ),
+            (
+                ActonAIError::provider_error("down").into(),
+                FailureClass::Provider,
+                5,
+            ),
+            (
+                ActonAIError::tool_rounds_exceeded(3).into(),
+                FailureClass::LimitReached,
+                6,
+            ),
+            (
+                ActonAIError::budget_exceeded(BudgetScope::Total, 1, 2).into(),
+                FailureClass::LimitReached,
+                6,
+            ),
+            (
+                ActonAIError::prompt_failed("anything else").into(),
+                FailureClass::Runtime,
+                1,
+            ),
+            (
+                std::io::Error::other("disk").into(),
+                FailureClass::Runtime,
+                1,
+            ),
+        ];
+
+        for (error, class, code) in cases {
+            assert_eq!(error.class(), class, "{error}");
+            assert_eq!(error.exit_code(), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn the_json_error_names_the_class_the_message_and_the_code() {
+        let error = CliError::no_input();
+
+        let json = error.to_json();
+
+        assert_eq!(json["schemaVersion"], 2);
+        assert_eq!(json["error"]["kind"], "configuration");
+        assert_eq!(json["error"]["exit_code"], 4);
+        assert_eq!(json["error"]["message"], error.to_string());
+        assert!(json["error"]["hint"].is_string());
+    }
+
+    #[test]
+    fn a_failure_with_no_advice_leaves_the_hint_out() {
+        let error: CliError = ActonAIError::tool_rounds_exceeded(3).into();
+
+        assert_eq!(error.to_json()["error"].get("hint"), None);
     }
 }

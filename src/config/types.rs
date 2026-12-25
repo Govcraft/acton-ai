@@ -1504,6 +1504,14 @@ impl ActonAIDefaults {
 /// default, so existing TOMLs load cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SandboxFileConfig {
+    /// Set to `false` to run sandboxed tools in-process instead.
+    ///
+    /// The section's presence enables the sandbox, so this exists for the
+    /// one thing presence cannot say: off. The CLI sandboxes by default, and
+    /// `enabled = false` is how a config file declines that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+
     /// OS-hardening policy. Accepts `"off"`, `"besteffort"` (or the friendlier
     /// `"best-effort"` / `"best_effort"`), or `"enforce"`. Defaults to
     /// [`HardeningMode::BestEffort`].
@@ -1567,6 +1575,13 @@ impl SandboxFileConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether this section asks for a sandbox. True unless it says
+    /// `enabled = false`.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
     }
 
     /// Sets the OS-hardening policy.
@@ -1808,6 +1823,82 @@ pub struct CliFileConfig {
     /// Default system prompt for new sessions.
     #[serde(default)]
     pub default_system_prompt: Option<String>,
+
+    /// What the CLI does when the model asks for a tool that can change
+    /// something. `--approval` overrides it for one invocation.
+    ///
+    /// Default: `"ask"` in an interactive chat, `"deny"` everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalMode>,
+
+    /// Whether the CLI adds the workspace's `AGENTS.md` files to the system
+    /// prompt.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_md: Option<bool>,
+
+    /// Where `run-job` writes a record of each run: a file, or a directory
+    /// that receives one file per run. Relative to this config file. The
+    /// `--record` flag overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<PathBuf>,
+}
+
+/// What the CLI does when the model asks for a tool that can change
+/// something: run a command, write a file, fetch a URL, call an MCP server.
+///
+/// Read-only built-ins never wait on this, and neither does a tool the
+/// operator already approved in writing, by listing it under
+/// `[tool_policy] allow` or in a job's `tools`.
+///
+/// ```toml
+/// [cli]
+/// approval = "auto"
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalMode {
+    /// Ask on the terminal before each such call. Without a terminal to ask
+    /// on, this refuses the call instead.
+    Ask,
+    /// Run the call without asking.
+    Auto,
+    /// Refuse the call and tell the model why.
+    Deny,
+}
+
+impl ApprovalMode {
+    /// The spelling used in configuration and on the command line.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl std::fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ApprovalMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            "deny" => Ok(Self::Deny),
+            other => Err(format!(
+                "unknown approval mode '{other}'; use ask, auto or deny"
+            )),
+        }
+    }
 }
 
 /// Job configuration for `acton-ai run-job`.

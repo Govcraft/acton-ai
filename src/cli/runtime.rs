@@ -23,6 +23,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
+use crate::cli::trust::Trust;
 use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::ActonAI;
@@ -41,6 +42,14 @@ pub struct CliRuntime {
     pub ai: ActonAI,
     /// Database path for direct connection access.
     db_path: String,
+    /// The workspace's `AGENTS.md` files, when the run uses them and any
+    /// exist.
+    instructions: Option<crate::instructions::AgentInstructions>,
+    /// The configuration the runtime was launched from, credentials
+    /// removed. What a run record stores as the run's exact settings.
+    effective: config::ActonAIConfig,
+    /// The run's approvals, when any call can be refused or asked about.
+    approvals: Option<crate::cli::approval::Approvals>,
 }
 
 impl CliRuntime {
@@ -57,42 +66,51 @@ impl CliRuntime {
         config_path: impl Into<ConfigSource<'a>>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
+        trust: &crate::cli::trust::TrustArgs,
     ) -> Result<Self, CliError> {
         let source = config_path.into();
-        let (config, _) = Self::load_config(source)?;
+        let (config, _, _) = Self::load_config(source)?;
+        // Nobody is at the terminal for the commands that launch this way.
+        let trust = Trust::resolve(trust, config.cli.as_ref(), false)?;
         Self::from_config(
             config,
             source.explicit,
             provider_override,
             skill_paths,
             None,
+            &trust,
         )
         .await
     }
 
     /// Return the config and its directory so job files resolve relative to
-    /// the same source, including when the config was discovered automatically.
+    /// the same source, including when the config was discovered
+    /// automatically. The third value is the file itself, when one was read.
     pub(super) fn load_config(
         source: ConfigSource<'_>,
-    ) -> Result<(config::ActonAIConfig, PathBuf), CliError> {
+    ) -> Result<(config::ActonAIConfig, PathBuf, Option<PathBuf>), CliError> {
         let (config, resolved) = source.load()?;
         let Some(path) = resolved else {
             tracing::info!("no config file found");
-            return Ok((config, PathBuf::new()));
+            return Ok((config, PathBuf::new(), None));
         };
         tracing::info!(path = %path.display(), "loaded config");
         let config_dir = path.parent().map(PathBuf::from).unwrap_or_default();
-        Ok((config, config_dir))
+        Ok((config, config_dir, Some(path)))
     }
 
     /// Launch with an optional list of the exact tool names a job requested.
     pub(super) async fn from_config(
-        config: config::ActonAIConfig,
+        mut config: config::ActonAIConfig,
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
         tools: Option<&[&str]>,
+        trust: &Trust,
     ) -> Result<Self, CliError> {
+        if config.providers.is_empty() {
+            crate::cli::first_run::provider_from_environment(&mut config)?;
+        }
         for (name, p) in &config.providers {
             tracing::info!(
                 provider = %name,
@@ -124,6 +142,10 @@ impl CliRuntime {
             }
         }
 
+        // Taken after the first-run provider is in, so it describes the
+        // runtime that launches rather than the file that was read.
+        let effective = crate::cli::commands::config::scrub_secrets(config.clone());
+
         let mut builder = ActonAI::builder().app_name("acton-ai");
 
         // Stage CLI-supplied skill paths before apply_config so they appear
@@ -133,7 +155,36 @@ impl CliRuntime {
         }
 
         let db_path = resolve_db_path(config_path, &config);
+
+        // The three defaults that make a fresh CLI safe to point at a
+        // project: tools confined to the workspace, shell commands and file
+        // writes in a sandbox that starts there, and approval before anything
+        // that can change something. See `cli::trust`.
+        let sandboxed_by_default = config.sandbox.is_none();
+        let approvals = trust.approvals(
+            config
+                .tool_policy
+                .as_ref()
+                .is_some_and(|policy| policy.allow.is_some()),
+        );
         builder = builder.apply_config(config)?;
+        builder = builder.workspace(&trust.workspace);
+        if sandboxed_by_default {
+            builder = builder.with_process_sandbox_config(crate::cli::trust::default_sandbox());
+        }
+        if let Some(approvals) = &approvals {
+            let approvals = approvals.clone();
+            builder = builder.on_tool_approval(move |invocation| {
+                let approvals = approvals.clone();
+                async move { approvals.decide(invocation).await }
+            });
+        }
+        tracing::info!(
+            workspace = %trust.workspace.display(),
+            approval = %trust.approval,
+            sandbox_default = sandboxed_by_default,
+            "trust settings",
+        );
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
@@ -158,6 +209,11 @@ impl CliRuntime {
         builder = builder.drain_on_sigterm();
 
         let ai = builder.launch().await?;
+
+        // The hook above reaches a desk that needs the runtime to live on.
+        if let Some(approvals) = &approvals {
+            approvals.open(&mut ai.runtime().clone()).await;
+        }
 
         // Skill and MCP tool names are only known after discovery. An
         // unavailable name must never silently widen the job's tool set.
@@ -195,7 +251,52 @@ impl CliRuntime {
             "runtime launched",
         );
 
-        Ok(Self { ai, db_path })
+        Ok(Self {
+            ai,
+            db_path,
+            instructions: discover_instructions(trust),
+            effective,
+            approvals,
+        })
+    }
+
+    /// The run's approvals, for whoever can put a question to a person.
+    ///
+    /// `None` when the run never refuses or asks.
+    #[must_use]
+    pub const fn approvals(&self) -> Option<&crate::cli::approval::Approvals> {
+        self.approvals.as_ref()
+    }
+
+    /// The configuration this runtime was launched from, with every
+    /// credential replaced by a marker.
+    #[must_use]
+    pub fn effective_config(&self) -> &config::ActonAIConfig {
+        &self.effective
+    }
+
+    /// Adds the workspace's `AGENTS.md` instructions to a system prompt.
+    ///
+    /// The instructions follow the prompt the operator wrote, so that prompt
+    /// stays the frame and the project's files fill it in. Returned
+    /// unchanged when the run uses no instruction files.
+    #[must_use]
+    pub fn system_prompt(&self, base: &str) -> String {
+        match &self.instructions {
+            None => base.to_string(),
+            Some(instructions) if base.trim().is_empty() => instructions.context_fragment(),
+            Some(instructions) => format!("{base}\n\n{}", instructions.context_fragment()),
+        }
+    }
+
+    /// Fingerprints of the instruction files in play, for a turn's audit
+    /// entry and run record. Paths and hashes, never contents.
+    #[must_use]
+    pub fn context_sources(&self) -> Vec<crate::audit::ContextSource> {
+        self.instructions
+            .as_ref()
+            .map(crate::instructions::AgentInstructions::context_sources)
+            .unwrap_or_default()
     }
 
     /// Opens a database connection and ensures the schema is initialized.
@@ -216,6 +317,30 @@ impl CliRuntime {
     pub async fn shutdown(self) -> Result<(), CliError> {
         self.ai.shutdown().await?;
         Ok(())
+    }
+}
+
+/// Finds the `AGENTS.md` files that apply to the workspace.
+///
+/// A file that cannot be read is reported and skipped rather than failing
+/// the run: instructions are advice to the model, and a run that refuses to
+/// start over an unreadable advice file helps nobody.
+fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInstructions> {
+    if !trust.agents_md {
+        return None;
+    }
+    match crate::instructions::AgentInstructions::discover(&trust.workspace) {
+        Ok(instructions) if instructions.is_empty() => None,
+        Ok(instructions) => {
+            for layer in instructions.layers() {
+                tracing::info!(path = %layer.path.display(), "loaded AGENTS.md");
+            }
+            Some(instructions)
+        }
+        Err(error) => {
+            tracing::warn!("skipping AGENTS.md instructions: {error}");
+            None
+        }
     }
 }
 

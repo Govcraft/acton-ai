@@ -82,7 +82,9 @@ Run this command in the same directory to get a one-sentence summary.
 echo "BX-42 arrived today. We put all 30 units in aisle 4, bin 12." | acton-ai run-job summarize
 ```
 
-`tools = []` disables tools for this job. Omitting the setting gives the job access to all registered tools, including the built-in shell and file tools. See the [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md) for chat, saved sessions, and jobs that return validated JSON.
+`tools = []` disables tools for this job. Omitting the setting offers the job every registered tool, but a run with nobody to ask refuses the ones that can change something unless you approve them. Name the tools a job needs in `tools` and they run. The CLI confines file and shell tools to the directory it runs in and runs shell commands in a sandbox. See [what a run may touch](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#what-a-run-may-touch). See the [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md) for chat, saved sessions, and jobs that return validated JSON.
+
+Add `--record runs/` to keep a complete record of a run as JSON: every request and reply, every tool call and whether it was approved, tokens, cost, timing, and the configuration in force. See [record a run](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#record-a-run).
 
 ## Run the agent loop on an ESP32
 

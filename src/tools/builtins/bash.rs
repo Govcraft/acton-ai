@@ -166,13 +166,10 @@ impl ToolExecutorTrait for BashTool {
             // one keeps the older, looser checks.
             let working_dir = match args.cwd.as_deref() {
                 Some(cwd) => {
-                    let path = Path::new(cwd);
-                    if !path.is_absolute() {
-                        return Err(ToolError::validation_failed(
-                            "bash",
-                            "cwd must be an absolute path",
-                        ));
-                    }
+                    let path = super::named_path("bash", root.as_deref(), cwd).map_err(|_| {
+                        ToolError::validation_failed("bash", "cwd must be an absolute path")
+                    })?;
+                    let path = path.as_path();
                     if root.is_some() {
                         Some(
                             validator

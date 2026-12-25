@@ -9,6 +9,7 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::runtime::CliRuntime;
+use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::persistence;
@@ -84,6 +85,7 @@ pub async fn execute<'a>(
     output: &OutputWriter,
     config_path: impl Into<ConfigSource<'a>>,
     provider_override: Option<&str>,
+    trust: &TrustArgs,
 ) -> Result<(), CliError> {
     // Pre-validate skill paths so a typo surfaces as a friendly CliError
     // instead of the framework's generic Configuration error at launch.
@@ -97,15 +99,22 @@ pub async fn execute<'a>(
     }
 
     let source = config_path.into();
-    let (mut config, _) = CliRuntime::load_config(source)?;
+    let (mut config, _, _) = CliRuntime::load_config(source)?;
     let defaults = config.cli.take().unwrap_or_default();
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
+
+    // Somebody is at the terminal for the whole run only in the REPL, so
+    // only there can a tool call wait for an answer. The chat screen staffs
+    // the approval desk once it is up.
+    let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
+    let trust = Trust::resolve(trust, Some(&defaults), interactive)?;
     let rt = CliRuntime::from_config(
         config,
         source.explicit,
         provider_override,
         &args.skill_dirs,
         None,
+        &trust,
     )
     .await?;
 
@@ -173,10 +182,12 @@ pub async fn execute<'a>(
     // Build the Conversation. The exit tool is always enabled for the CLI
     // because the interactive REPL below depends on the model being able to
     // terminate the session via the `exit_conversation` tool.
+    // The project's AGENTS.md files are read fresh on every run and never
+    // stored with the session, so editing one takes effect on the next start.
     let conv = rt
         .ai
         .conversation()
-        .system(&system)
+        .system(rt.system_prompt(&system))
         .sampling(args.sampling.params(args.extra_body.as_ref()))
         .restore(history)
         .with_exit_tool()
@@ -245,6 +256,10 @@ pub async fn execute<'a>(
                 provider: &provider_name,
                 history_len: conv.len(),
                 provider_count,
+                workspace: &trust.workspace,
+                approval: trust.approval,
+                sandboxed: rt.ai.sandbox_config().is_some(),
+                instruction_files: rt.context_sources().len(),
             };
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
 
@@ -262,6 +277,7 @@ pub async fn execute<'a>(
                 history_path,
                 persist: Some(persist),
                 render_markdown: args.render,
+                approvals: rt.approvals().cloned(),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
 

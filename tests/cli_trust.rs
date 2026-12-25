@@ -1,0 +1,426 @@
+//! The CLI's safety defaults, exercised through the real binary against a
+//! scripted model: tools confined to the workspace, shell commands sandboxed
+//! there, approval before anything changes, a first run that says what to do,
+//! and `AGENTS.md` in the system prompt.
+mod mock_llm;
+
+use acton_ai::prelude::*;
+use mock_llm::{MockServer, Round};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Output, Stdio};
+use tempfile::TempDir;
+
+/// A project directory with a config pointing at the scripted model.
+///
+/// `extra` is appended to the config, so each test states only the setting
+/// it is about.
+fn project(server: &MockServer, extra: &str) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"
+        [providers.local]
+        type = "openai-compatible"
+        model = "scripted"
+        base_url = "{}"
+
+        [jobs.work]
+        system_prompt = "Do the work."
+        message_template = "Go."
+        {extra}
+        "#,
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+async fn acton(dir: &Path, args: &[&str]) -> Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        // A developer's own ~/.agents/AGENTS.md must not leak into the
+        // system prompts these tests read back.
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+async fn run_job(dir: &Path, extra_args: &[&str]) -> Output {
+    let mut args = vec!["--json"];
+    args.extend_from_slice(extra_args);
+    args.extend_from_slice(&["run-job", "work"]);
+    let output = acton(dir, &args).await;
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    output
+}
+
+/// A model that runs one shell command and then reports.
+fn shell_then_done(command: &str) -> Vec<Round> {
+    vec![
+        Round::tool_call("call_1", "bash", json!({ "command": command })),
+        Round::text("done"),
+    ]
+}
+
+/// What the harness told the model about its tool call.
+fn tool_result(server: &MockServer) -> String {
+    let requests = server.requests();
+    let follow_up = requests.get(1).expect("the model is told what happened");
+    follow_up["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .expect("a tool result")
+        .to_string()
+}
+
+fn system_prompt(server: &MockServer) -> String {
+    let requests = server.requests();
+    requests[0]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_unattended_run_refuses_a_shell_command_nobody_approved() {
+    let server = MockServer::start(shell_then_done("echo pwned > made.txt")).await;
+    let dir = project(&server, "");
+
+    let output = run_job(dir.path(), &[]).await;
+
+    assert!(
+        !dir.path().join("made.txt").exists(),
+        "the command must not have run"
+    );
+    let told = tool_result(&server);
+    assert!(told.contains("not approved"), "{told}");
+    assert_eq!(
+        server.request_count(),
+        2,
+        "a refusal is a tool result the turn continues from, not an error"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--approval auto") && stderr.contains("[tool_policy] allow"),
+        "the operator is told how to approve it: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn reading_needs_no_approval() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "read_file", json!({ "path": "notes.txt" })),
+        Round::text("done"),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("notes.txt"), "the launch code is tulip").expect("a file");
+
+    run_job(dir.path(), &[]).await;
+
+    let told = tool_result(&server);
+    assert!(told.contains("tulip"), "{told}");
+}
+
+#[tokio::test]
+async fn a_library_runtime_gains_a_workspace_only_when_given_one() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "read_file", json!({ "path": "notes.txt" })),
+        Round::text("done"),
+    ])
+    .await;
+    let unconfined = mock_llm::runtime_pointed_at(&server, "trust-no-workspace").await;
+    assert_eq!(unconfined.workspace(), None);
+    unconfined.shutdown().await.expect("clean shutdown");
+
+    let dir = tempfile::tempdir().expect("a workspace");
+    std::fs::write(dir.path().join("notes.txt"), "relative paths resolve here").expect("a file");
+    let confined = ActonAI::builder()
+        .app_name("trust-workspace")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "scripted",
+        ))
+        .with_builtins()
+        .workspace(dir.path())
+        .launch()
+        .await
+        .expect("runtime launches");
+    assert_eq!(
+        confined.workspace(),
+        Some(dir.path().canonicalize().expect("canonical").as_path())
+    );
+
+    confined
+        .prompt("read it")
+        .collect()
+        .await
+        .expect("the turn completes");
+
+    assert!(tool_result(&server).contains("relative paths resolve here"));
+    confined.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_workspace_that_is_not_a_directory_fails_the_launch() {
+    let error = ActonAI::builder()
+        .app_name("trust-bad-workspace")
+        .provider(ProviderConfig::openai_compatible(
+            "http://127.0.0.1:1/v1".to_string(),
+            "scripted",
+        ))
+        .workspace("/definitely/not/a/real/directory")
+        .launch()
+        .await
+        .expect_err("no such directory");
+    assert!(error.to_string().contains("workspace"), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_shell_command_leaves_its_files_in_the_project() {
+    let server = MockServer::start(shell_then_done("pwd > where.txt && echo ok")).await;
+    let dir = project(&server, "");
+
+    run_job(dir.path(), &["--approval", "auto"]).await;
+
+    let recorded = std::fs::read_to_string(dir.path().join("where.txt"))
+        .expect("the file the command wrote is in the project, not a throwaway directory");
+    assert_eq!(
+        Path::new(recorded.trim()),
+        dir.path().canonicalize().expect("canonical"),
+        "the command ran in the project"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn naming_the_tool_in_the_job_or_the_policy_is_approval_in_writing() {
+    for extra in [
+        "tools = [\"bash\"]",
+        "[tool_policy]\nallow = [\"bash\"]",
+        "[cli]\napproval = \"auto\"",
+    ] {
+        let server = MockServer::start(shell_then_done("echo ok > made.txt")).await;
+        let dir = project(&server, extra);
+
+        run_job(dir.path(), &[]).await;
+
+        assert!(dir.path().join("made.txt").exists(), "with `{extra}`");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_workspace_flag_moves_the_tools_and_nothing_else() {
+    let server = MockServer::start(shell_then_done("echo ok > made.txt")).await;
+    let dir = project(&server, "");
+    let workspace = dir.path().join("checkout");
+    std::fs::create_dir(&workspace).expect("a workspace");
+
+    run_job(
+        dir.path(),
+        &["--approval", "auto", "--workspace", "checkout"],
+    )
+    .await;
+
+    assert!(workspace.join("made.txt").exists());
+    assert!(!dir.path().join("made.txt").exists());
+}
+
+#[tokio::test]
+async fn file_tools_cannot_leave_the_workspace() {
+    let outside = tempfile::tempdir().expect("somewhere else");
+    let target = outside.path().join("escaped.txt");
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "write_file",
+            json!({ "path": target.to_str().expect("utf-8"), "content": "x" }),
+        ),
+        Round::text("done"),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    run_job(dir.path(), &["--approval", "auto"]).await;
+
+    assert!(!target.exists(), "the write must be refused");
+    let told = tool_result(&server);
+    assert!(!told.contains("\"success\":true"), "{told}");
+}
+
+/// Landlock is what stops a *shell command* writing outside the workspace,
+/// and a kernel without it leaves the default best-effort sandbox unable to.
+/// Probe for it with the sandbox's own machinery instead of guessing from
+/// the kernel version.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_kernel_refuses_a_shell_write_outside_the_workspace() {
+    let outside = tempfile::tempdir().expect("somewhere else");
+    let target = outside.path().join("escaped.txt");
+    let server = MockServer::start(shell_then_done(&format!(
+        "echo x > {} ; echo inside > inside.txt",
+        target.display()
+    )))
+    .await;
+    // Enforce makes the run fail loudly where landlock is missing, which is
+    // how this test tells "not supported here" from "supported and leaking".
+    let dir = project(
+        &server,
+        "[sandbox]\nhardening = \"enforce\"\n[sandbox.paths]\nread_exec = [\"/\"]",
+    );
+
+    run_job(dir.path(), &["--approval", "auto"]).await;
+
+    let told = tool_result(&server);
+    if told.contains("landlock") || told.contains("seccomp") {
+        eprintln!("skipping: this kernel cannot enforce the sandbox: {told}");
+        return;
+    }
+    assert!(!target.exists(), "outside the workspace: {told}");
+    assert!(dir.path().join("inside.txt").exists(), "inside it: {told}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_default_sandbox_keeps_provider_keys_away_from_commands() {
+    let server =
+        MockServer::start(shell_then_done("echo key=[$SECRET_API_KEY] home=[$HOME]")).await;
+    let dir = project(&server, "");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir.path())
+        .args(["--json", "--approval", "auto", "run-job", "work"])
+        .env("SECRET_API_KEY", "sk-do-not-leak")
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(output.status.success(), "{output:?}");
+
+    let told = tool_result(&server);
+    assert!(told.contains("key=[]"), "{told}");
+    assert!(!told.contains("sk-do-not-leak"), "{told}");
+    assert!(
+        !told.contains("home=[]"),
+        "ordinary variables still arrive: {told}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_sandbox_can_be_switched_off_in_config() {
+    let server = MockServer::start(shell_then_done("echo key=[$SECRET_API_KEY]")).await;
+    let dir = project(&server, "[sandbox]\nenabled = false");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir.path())
+        .args(["--json", "--approval", "auto", "run-job", "work"])
+        .env("SECRET_API_KEY", "visible-without-a-sandbox")
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(output.status.success(), "{output:?}");
+
+    assert!(tool_result(&server).contains("visible-without-a-sandbox"));
+}
+
+#[tokio::test]
+async fn the_projects_agents_md_joins_the_system_prompt() {
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("AGENTS.md"), "Always run the linter.").expect("a file");
+
+    run_job(dir.path(), &[]).await;
+
+    let system = system_prompt(&server);
+    assert!(system.starts_with("Do the work."), "{system}");
+    assert!(system.contains("Always run the linter."), "{system}");
+}
+
+#[tokio::test]
+async fn agents_md_can_be_left_out() {
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("AGENTS.md"), "Always run the linter.").expect("a file");
+
+    run_job(dir.path(), &["--set", "cli.agents_md=false"]).await;
+
+    assert_eq!(system_prompt(&server), "Do the work.");
+}
+
+#[tokio::test]
+async fn a_first_run_with_nothing_configured_says_what_to_do_next() {
+    let dir = tempfile::tempdir().expect("an empty directory");
+
+    let output = acton(dir.path(), &["chat", "-m", "hello"]).await;
+
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no model provider is configured"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("acton-ai init"), "{stderr}");
+    assert!(
+        !stderr.contains("ollama()") && !stderr.contains("from_config()"),
+        "a CLI user is not told about Rust builder methods: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn init_writes_a_config_the_cli_then_loads() {
+    let dir = tempfile::tempdir().expect("an empty directory");
+
+    let written = acton(
+        dir.path(),
+        &[
+            "--json",
+            "init",
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen2.5:7b",
+        ],
+    )
+    .await;
+    assert!(written.status.success(), "{written:?}");
+    let report: Value = serde_json::from_slice(&written.stdout).expect("a JSON report");
+    assert_eq!(report["provider"], "ollama");
+    assert_eq!(report["model"], "qwen2.5:7b");
+
+    let shown = acton(dir.path(), &["--json", "config"]).await;
+    assert!(shown.status.success(), "{shown:?}");
+    let config: Value = serde_json::from_slice(&shown.stdout).expect("a JSON report");
+    assert_eq!(config["default_provider"]["effective"], "ollama");
+
+    let again = acton(
+        dir.path(),
+        &["init", "--provider", "ollama", "--model", "other"],
+    )
+    .await;
+    assert_eq!(again.status.code(), Some(4), "an existing file is kept");
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+}

@@ -79,6 +79,17 @@ Use TOML booleans, numbers, arrays and inline tables. Plain strings work too. Qu
 
 `chat`, `run-job`, `heartbeat` and `config` load these edits. `session` accepts edits to `persistence.db_path`. Use `--file` for audit queries and `--socket` for runtime controls.
 
+## Keep a record of each attempt
+
+Add `--record runs/` to write everything an attempt did to a JSON file in `runs/`: each request and reply, each tool call and whether it was approved, tokens, cost, timing, and the configuration in force after `--set` and `--unset`. An attempt that starts and then fails leaves a record too. Set `record = "runs"` under `[cli]` to record every run.
+
+```sh
+acton-ai --config jobs.toml --set providers.local.seed=43 run-job write --record runs/ < brief.txt
+jq '{job: .meta.job, seed: .meta.config.effective.providers.local.seed, ms: .duration_ms, tokens: .usage}' runs/*.json
+```
+
+The record keeps messages and tool results as they were sent, without redaction. Credentials in the configuration are replaced with `[redacted]`. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#record-a-run) lists every field.
+
 ## Return one proposed action
 
 When another program owns the decision to change data, let the model propose a single operation. Save a JSON array of native tool definitions as `outline-tools.json` beside `jobs.toml`.

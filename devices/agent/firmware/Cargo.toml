@@ -16,7 +16,7 @@ unsafe_code = "forbid"
 
 [dependencies]
 acton-ai-device = { version = "0.0.0", path = ".." }
-acton-core = { version = "11.1.0", default-features = false, features = ["secure-link"] }
+acton-core = { version = "12.0.0", default-features = false, features = ["secure-link"] }
 embedded-io = "0.7.1"
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["unstable-hal"] }
 esp-hal = { version = "1.3.0", features = ["unstable"] }

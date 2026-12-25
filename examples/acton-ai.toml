@@ -44,14 +44,35 @@ timeout_secs = 300
 # model = "gpt-4o-mini"
 # api_key_env = "OPENAI_API_KEY"
 
+# CLI behaviour (optional)
+# [cli]
+# default_session = "main"
+# # What happens when the model asks for a tool that can change something:
+# # "ask" (the default in an interactive chat), "auto", or "deny" (the default
+# # for run-job, heartbeat and one-shot chat). --approval overrides it.
+# approval = "ask"
+# # Add the project's AGENTS.md files to the system prompt. Default: true.
+# agents_md = true
+# # Keep a complete record of every run-job run: requests, tool calls, cost,
+# # timing and the configuration in force. A directory gets one JSON file per
+# # run. Relative to this file. --record overrides it.
+# record = "runs"
+
 # Sandbox configuration (optional)
-# Uncomment to enable the portable ProcessSandbox for tool execution
-# isolation. The parent re-execs the current binary, applies rlimits, and
-# (on Linux) installs a best-effort landlock + seccomp filter before
-# running the tool. No hypervisor required; works on Linux, macOS, and
-# Windows.
+# The portable ProcessSandbox isolates tool execution. The parent re-execs
+# the current binary, applies rlimits, and (on Linux) installs a best-effort
+# landlock + seccomp filter before running the tool. No hypervisor required;
+# works on Linux, macOS, and Windows.
+#
+# The CLI uses a sandbox without this section: it starts in the workspace,
+# may read anywhere, and on Linux may write only to the workspace. Uncomment
+# to set your own limits instead. A library runtime has no sandbox unless
+# this section or the builder asks for one.
 
 # [sandbox]
+# # Set to false to run shell commands and file writes without a sandbox.
+# enabled = true
+#
 # # OS-hardening policy: "off" | "besteffort" (default) | "enforce"
 # hardening = "besteffort"
 #
@@ -117,9 +138,13 @@ timeout_secs = 300
 # socket_mode = 0o600
 
 # ---------------------------------------------------------------------------
-# Tool-approval policy. Absent, every tool the model asks for simply runs.
-# Patterns are exact names or a single trailing `*`; precedence is deny, then
-# allow, then cap.
+# Tool-approval policy. Patterns are exact names or a single trailing `*`;
+# precedence is deny, then allow, then cap.
+#
+# Absent, a library runtime runs every tool the model asks for. The CLI is
+# stricter: without an `allow` list it asks before a tool that can change
+# something (see `[cli] approval`), and refuses it when nobody is there to
+# ask. An `allow` list is approval in writing: those tools never wait.
 # ---------------------------------------------------------------------------
 # [tool_policy]
 # allow = ["read_file", "glob", "grep", "mcp__docs__*"]

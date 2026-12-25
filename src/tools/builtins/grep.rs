@@ -200,6 +200,14 @@ impl GrepTool {
     }
 }
 
+/// Whether a walked entry's own name marks it as hidden.
+fn is_hidden(entry: &walkdir::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| name.starts_with('.'))
+}
+
 impl ToolExecutorTrait for GrepTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
@@ -225,13 +233,8 @@ impl ToolExecutorTrait for GrepTool {
             // Determine and validate search path
             let search_path = match &args.path {
                 Some(p) => {
-                    let path = Path::new(p);
-                    if !path.is_absolute() {
-                        return Err(ToolError::validation_failed(
-                            "grep",
-                            "path must be absolute",
-                        ));
-                    }
+                    let path = super::named_path("grep", root.as_deref(), p)?;
+                    let path = path.as_path();
                     // Validate the search path using PathValidator for security
                     validator
                         .validate(path)
@@ -265,10 +268,12 @@ impl ToolExecutorTrait for GrepTool {
                     files_searched = 1;
                 }
             } else {
-                // Walk directory
+                // Walk directory. Hidden directories are not entered: a
+                // file under `.git` is as hidden as one named `.env`.
                 for entry in WalkDir::new(&search_path)
                     .follow_links(false)
                     .into_iter()
+                    .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry))
                     .filter_map(Result::ok)
                 {
                     if all_matches.len() >= MAX_MATCHES {
@@ -283,13 +288,11 @@ impl ToolExecutorTrait for GrepTool {
                         continue;
                     }
 
-                    // Skip hidden files and directories
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .map(|s| s.starts_with('.'))
-                        .unwrap_or(false)
-                    {
+                    // Every file is checked, not only the place the walk
+                    // began. A symlink inside the boundary can point
+                    // anywhere, and reading through it would read its
+                    // target.
+                    if validator.validate(path).is_err() {
                         continue;
                     }
 
@@ -583,5 +586,61 @@ mod tests {
         assert!(schema["properties"]["glob"].is_object());
         assert!(schema["properties"]["context_lines"].is_object());
         assert!(schema["properties"]["ignore_case"].is_object());
+    }
+
+    /// A workspace beside a directory it must not read.
+    fn workspace_with_a_neighbour() -> (TempDir, PathBuf, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "needle outside").unwrap();
+        fs::write(workspace.join("inside.txt"), "needle inside").unwrap();
+        (dir, workspace, outside)
+    }
+
+    fn files_matched(result: &Value) -> Vec<String> {
+        result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|found| found["file"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_does_not_read_through_a_symlink_that_leaves_the_root() {
+        let (_dir, workspace, outside) = workspace_with_a_neighbour();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linked-dir")).unwrap();
+
+        let tool = GrepTool::new().with_root(workspace.clone());
+        let result = tool.execute(json!({ "pattern": "needle" })).await.unwrap();
+
+        let files = files_matched(&result);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("inside.txt"), "{files:?}");
+    }
+
+    #[tokio::test]
+    async fn grep_does_not_search_inside_hidden_directories() {
+        let (_dir, workspace, _outside) = workspace_with_a_neighbour();
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join(".git").join("config"), "needle in git").unwrap();
+        fs::create_dir_all(workspace.join("src").join(".cache")).unwrap();
+        fs::write(
+            workspace.join("src").join(".cache").join("entry"),
+            "needle cached",
+        )
+        .unwrap();
+
+        let tool = GrepTool::new().with_root(workspace.clone());
+        let result = tool.execute(json!({ "pattern": "needle" })).await.unwrap();
+
+        let files = files_matched(&result);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("inside.txt"), "{files:?}");
     }
 }
