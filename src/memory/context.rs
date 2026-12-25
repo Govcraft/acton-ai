@@ -367,6 +367,10 @@ pub const EARLIER_REQUESTS_NOTICE: &str =
 /// progress.
 const EARLIER_REQUESTS_SHARE: usize = 4;
 
+/// The part of the budget a turn left by an earlier trim may hold: one in
+/// this many. See [`ContextWindow::earlier_requests`].
+const TRIMMED_RECORD_SHARE: usize = 2;
+
 /// The user's earlier messages that a trim keeps.
 struct EarlierRequests {
     /// For each run before the request, whether it is kept.
@@ -641,8 +645,8 @@ impl ContextWindow {
         let (asked, newer) = rest.split_at(1);
 
         let used = already_used + self.estimate_run_tokens(asked[0]);
-        let allowance = (available / EARLIER_REQUESTS_SHARE).min(available.saturating_sub(used));
-        let said = self.earlier_requests(older, allowance);
+        let room = available.saturating_sub(used);
+        let said = self.earlier_requests(older, available, room);
         let newer = self.take_from_end(newer, available, used + said.tokens);
 
         // Walk back from the question while exchanges fit. A kept request is
@@ -695,23 +699,43 @@ impl ContextWindow {
     /// So the user's own messages are kept ahead of the model's turns and
     /// tool output: the first one, which is what the session set out to do,
     /// then the rest from the newest back. Together with the notice they may
-    /// take `allowance` tokens, which leaves the rest of the budget to the
-    /// work in progress. A message that does not fit in what is left of the
-    /// allowance is passed over.
-    fn earlier_requests(&self, older: &[&[Message]], allowance: usize) -> EarlierRequests {
+    /// take one part in [`EARLIER_REQUESTS_SHARE`] of the budget, which
+    /// leaves the rest to the work in progress, and never more than `room`.
+    /// A message that does not fit in what is left of that is passed over.
+    ///
+    /// A turn that an earlier trim left is the exception. It opens with the
+    /// notice and holds the first request together with whatever that trim
+    /// joined to it, which can be a whole later request. It cannot be taken
+    /// apart again, and passing it over would lose the first request with
+    /// it, so it may take one part in [`TRIMMED_RECORD_SHARE`].
+    fn earlier_requests(
+        &self,
+        older: &[&[Message]],
+        available: usize,
+        room: usize,
+    ) -> EarlierRequests {
         let mut said = EarlierRequests {
             kept: vec![false; older.len()],
             tokens: 0,
         };
         let notice = self.estimate_tokens(&Message::user(EARLIER_REQUESTS_NOTICE));
         let from_user = |index: &usize| older[*index].iter().all(|m| m.role == MessageRole::User);
+        let already_noticed = |index: usize| {
+            older[index]
+                .first()
+                .is_some_and(|m| m.text().starts_with(EARLIER_REQUESTS_NOTICE))
+        };
 
         let mut candidates = (0..older.len()).filter(from_user);
         let first = candidates.next();
         for index in first.into_iter().chain(candidates.rev()) {
-            let opening = if said.tokens == 0 { notice } else { 0 };
+            let (share, opening) = match (already_noticed(index), said.tokens) {
+                (true, _) => (TRIMMED_RECORD_SHARE, 0),
+                (false, 0) => (EARLIER_REQUESTS_SHARE, notice),
+                (false, _) => (EARLIER_REQUESTS_SHARE, 0),
+            };
             let tokens = opening + self.estimate_run_tokens(older[index]);
-            if said.tokens + tokens <= allowance {
+            if said.tokens + tokens <= (available / share).min(room) {
                 said.kept[index] = true;
                 said.tokens += tokens;
             }
@@ -1788,6 +1812,57 @@ mod tests {
                 window.estimate_total_tokens(&history) <= 600,
                 "round {round}"
             );
+        }
+    }
+
+    /// A history that was trimmed before can come back with a new request
+    /// after it: a resumed turn, or a caller that stores what it was sent.
+    /// The turn the trim left is then an earlier message, and larger than
+    /// the earlier messages' share. It holds the first request and cannot be
+    /// taken apart, so it is kept.
+    #[test]
+    fn a_turn_left_by_an_earlier_trim_is_kept_when_a_new_request_follows() {
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(600, strategy);
+            // About 220 tokens: over a quarter of the budget, under half.
+            let record = format!(
+                "{EARLIER_REQUESTS_NOTICE}\n\nTHE ORIGINAL REQUEST {}\n\nA LATER REQUEST {}",
+                "o".repeat(300),
+                "l".repeat(300),
+            );
+            let mut history = vec![
+                msg(MessageRole::System, "be careful"),
+                msg(MessageRole::User, &record),
+                msg(MessageRole::Assistant, &"w".repeat(4_000)),
+                msg(MessageRole::User, "A NEW REQUEST"),
+            ];
+            for round in 0..30 {
+                history.extend(tool_exchange(&round.to_string(), 200).split_off(1));
+                history = window.fit_messages(&history);
+                let said: Vec<_> = history
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .map(Message::text)
+                    .collect();
+                assert!(
+                    said.iter()
+                        .any(|text| text.contains("THE ORIGINAL REQUEST")),
+                    "{strategy:?} round {round}: {said:?}"
+                );
+                assert!(
+                    said.iter().any(|text| text.contains("A NEW REQUEST")),
+                    "{strategy:?} round {round}: {said:?}"
+                );
+                assert_eq!(notices(&history), 1, "{strategy:?} round {round}");
+                assert!(
+                    window.estimate_total_tokens(&history) <= 600,
+                    "{strategy:?} round {round}"
+                );
+            }
         }
     }
 
