@@ -42,6 +42,11 @@ use std::sync::Arc;
 /// Whatever the strategy, the newest user message is kept: it is the request
 /// being worked on, and a long run of tool calls after it must not push it
 /// out.
+///
+/// The user's earlier messages are kept too, in up to a quarter of the
+/// budget, ahead of the model's own turns: in a session the newest message is
+/// often "continue", and what it refers to is older. Where the turns around
+/// them are dropped they follow [`EARLIER_REQUESTS_NOTICE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TruncationStrategy {
     /// Keep the most recent messages, drop oldest.
@@ -343,6 +348,33 @@ struct Taken {
     took_all: bool,
 }
 
+/// Opens the user's earlier messages in a history that was trimmed around
+/// them.
+///
+/// Without it the model sees requests with no replies and may take them for
+/// work still to do. Stable and searchable, like
+/// [`COMPACTION_NOTICE`](super::compaction::COMPACTION_NOTICE).
+pub const EARLIER_REQUESTS_NOTICE: &str =
+    "[earlier messages dropped] Part of this conversation was dropped to stay within the \
+     context window. The user's messages from that part follow, oldest first, without the \
+     replies that came between them.";
+
+/// The part of the budget the user's earlier messages may hold when a history
+/// is trimmed: one in this many.
+///
+/// A person's messages are short next to tool output, so a quarter holds a
+/// long session's worth of them, and three quarters stay with the work in
+/// progress.
+const EARLIER_REQUESTS_SHARE: usize = 4;
+
+/// The user's earlier messages that a trim keeps.
+struct EarlierRequests {
+    /// For each run before the newest user message, whether it is kept.
+    kept: Vec<bool>,
+    /// Estimated tokens of the kept runs.
+    tokens: usize,
+}
+
 /// The position of the newest user message among `runs`.
 fn newest_user_run(runs: &[&[Message]]) -> Option<usize> {
     runs.iter()
@@ -552,7 +584,11 @@ impl ContextWindow {
     /// `runs` while they fit beside it.
     ///
     /// Exchanges from before that message are taken only when everything
-    /// after it was, so what is left out is always one contiguous stretch.
+    /// after it was, and only back to the first that does not fit. What the
+    /// user said before that point is the exception: those messages are kept
+    /// without the turns around them, under [`EARLIER_REQUESTS_NOTICE`], as
+    /// [`earlier_requests`](Self::earlier_requests) describes. A session that
+    /// goes on with "continue" still holds what it was asked to do.
     fn take_recent_exchanges(
         &self,
         runs: &[&[Message]],
@@ -560,24 +596,98 @@ impl ContextWindow {
         already_used: usize,
     ) -> Vec<Message> {
         let Some(question) = newest_user_run(runs) else {
-            return self
-                .take_from_end(runs, available, already_used, true)
-                .messages;
+            return self.take_from_end(runs, available, already_used).messages;
         };
         let (older, rest) = runs.split_at(question);
         let (asked, newer) = rest.split_at(1);
 
         let used = already_used + self.estimate_run_tokens(asked[0]);
-        let newer = self.take_from_end(newer, available, used, true);
-        let mut result = if newer.took_all {
-            self.take_from_end(older, available, newer.total, false)
-                .messages
-        } else {
-            Vec::new()
-        };
+        let allowance = (available / EARLIER_REQUESTS_SHARE).min(available.saturating_sub(used));
+        let said = self.earlier_requests(older, allowance);
+        let newer = self.take_from_end(newer, available, used + said.tokens);
+
+        // Walk back from the question while exchanges fit. A kept request is
+        // already paid for.
+        let mut total = newer.total;
+        let mut start = older.len();
+        let mut stretch: Vec<Vec<Message>> = Vec::new();
+        if newer.took_all {
+            for (index, run) in older.iter().enumerate().rev() {
+                let admitted = if said.kept[index] {
+                    run.to_vec()
+                } else if let Some(admitted) = self.admit(run, available, total) {
+                    total += self.estimate_run_tokens(&admitted);
+                    admitted
+                } else {
+                    break;
+                };
+                stretch.push(admitted);
+                start = index;
+            }
+        }
+
+        // Requests from before that stretch stand without their replies, so
+        // the model is told as much. A history fitted before already opens
+        // with the notice.
+        let mut result: Vec<Message> = Vec::new();
+        let mut detached = (0..start).filter(|&index| said.kept[index]).peekable();
+        if let Some(&first) = detached.peek() {
+            let noticed = older[first]
+                .first()
+                .is_some_and(|message| message.text().starts_with(EARLIER_REQUESTS_NOTICE));
+            if !noticed {
+                result.push(Message::user(EARLIER_REQUESTS_NOTICE));
+            }
+        }
+        for index in detached {
+            result.extend_from_slice(older[index]);
+        }
+        result.extend(stretch.into_iter().rev().flatten());
         result.extend_from_slice(asked[0]);
         result.extend(newer.messages);
         result
+    }
+
+    /// Chooses which of the user's earlier messages outlive a trim.
+    ///
+    /// In a session the newest user message is often "continue" or "yes, do
+    /// that", and the request it refers to is further back. Dropping by age
+    /// alone loses that request first, since it is the oldest thing there.
+    /// So the user's own messages are kept ahead of the model's turns and
+    /// tool output: the first one, which is what the session set out to do,
+    /// then the rest from the newest back. Together with the notice they may
+    /// take `allowance` tokens, which leaves the rest of the budget to the
+    /// work in progress. A message that does not fit in what is left of the
+    /// allowance is passed over.
+    fn earlier_requests(&self, older: &[&[Message]], allowance: usize) -> EarlierRequests {
+        let mut said = EarlierRequests {
+            kept: vec![false; older.len()],
+            tokens: 0,
+        };
+        let notice = self.estimate_tokens(&Message::user(EARLIER_REQUESTS_NOTICE));
+        let from_user = |index: &usize| older[*index].iter().all(|m| m.role == MessageRole::User);
+
+        let mut candidates = (0..older.len()).filter(from_user);
+        let first = candidates.next();
+        for index in first.into_iter().chain(candidates.rev()) {
+            let opening = if said.tokens == 0 { notice } else { 0 };
+            let tokens = opening + self.estimate_run_tokens(older[index]);
+            if said.tokens + tokens <= allowance {
+                said.kept[index] = true;
+                said.tokens += tokens;
+            }
+        }
+        said
+    }
+
+    /// One exchange as it can be taken with `total` tokens already spent:
+    /// whole when it fits, with its tool results replaced when only that
+    /// fits, and not at all otherwise.
+    fn admit(&self, run: &[Message], available: usize, total: usize) -> Option<Vec<Message>> {
+        if total + self.estimate_run_tokens(run) <= available {
+            return Some(run.to_vec());
+        }
+        self.rewrite_run_to_fit(run, available.saturating_sub(total))
     }
 
     /// Takes whole exchanges from the end of `runs` while they fit.
@@ -586,20 +696,14 @@ impl ContextWindow {
     /// bulk is tool results, those are replaced — largest first — with
     /// [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until the exchange fits, keeping
     /// the call/result pairing the providers require. Only when an exchange
-    /// cannot fit even emptied of tool output does taking stop. With
-    /// `keep_newest`, the last exchange is the exception: it is always kept,
+    /// cannot fit even emptied of tool output does taking stop. The
+    /// last exchange is the exception: it is always kept,
     /// over budget or not, because a request without the latest step in it is
     /// worse than one the provider may refuse for size. Without this,
     /// one giant tool result either emptied the history (estimated honestly)
     /// or oversized the request (estimated low) — both of which end the
     /// conversation rather than the one tool round.
-    fn take_from_end(
-        &self,
-        runs: &[&[Message]],
-        available: usize,
-        already_used: usize,
-        keep_newest: bool,
-    ) -> Taken {
+    fn take_from_end(&self, runs: &[&[Message]], available: usize, already_used: usize) -> Taken {
         let mut taken = Taken {
             messages: Vec::new(),
             total: already_used,
@@ -624,7 +728,7 @@ impl ContextWindow {
             // image, a character ratio for text), so the exchange goes out as
             // it is and the provider, which knows the real size, has the last
             // word. Everything older has already been left out.
-            if keep_newest && taken.messages.is_empty() {
+            if taken.messages.is_empty() {
                 tracing::warn!(
                     estimated_tokens = tokens,
                     available_tokens = budget,
@@ -1371,7 +1475,12 @@ mod tests {
             let messages = long_run(40);
             let fitted = window.fit_messages(&messages);
 
-            let tasks = fitted.iter().filter(|m| m.text() == "THE TASK").count();
+            // The earlier question is kept too, so the task shares a user
+            // turn with it once the answer between them is gone.
+            let tasks = fitted
+                .iter()
+                .filter(|m| m.text().contains("THE TASK"))
+                .count();
             assert_eq!(tasks, 1, "{strategy:?}: {fitted:#?}");
             assert_eq!(fitted.last(), messages.last(), "{strategy:?}");
             assert!(fitted.len() > 4, "{strategy:?} kept too little");
@@ -1390,11 +1499,150 @@ mod tests {
             history = window.fit_messages(&history);
             assert_eq!(history[0].text(), "be careful", "round {round}");
             assert!(
-                history.iter().any(|m| m.text() == "THE TASK"),
+                history.iter().any(|m| m.text().contains("THE TASK")),
                 "round {round}: {history:#?}"
             );
             assert!(tool_pairing_is_intact(&history), "round {round}");
         }
+    }
+
+    /// A session: a request, the work on it, then a short follow-up and more
+    /// work. `rounds` rounds of tool calls on each side of the follow-up.
+    fn session_with_a_follow_up(rounds: usize) -> Vec<Message> {
+        let mut messages = vec![
+            msg(MessageRole::System, "be careful"),
+            msg(MessageRole::User, "THE ORIGINAL REQUEST"),
+        ];
+        for round in 0..rounds {
+            messages.extend(tool_exchange(&format!("a{round}"), 200).split_off(1));
+        }
+        messages.push(msg(MessageRole::Assistant, "done so far"));
+        messages.push(msg(MessageRole::User, "continue"));
+        for round in 0..rounds {
+            messages.extend(tool_exchange(&format!("b{round}"), 200).split_off(1));
+        }
+        messages
+    }
+
+    fn notices(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|m| m.text().matches(EARLIER_REQUESTS_NOTICE).count())
+            .sum()
+    }
+
+    /// The newest user message of a session is often "continue". What it
+    /// refers to is older, and was the first thing dropped.
+    #[test]
+    fn a_follow_up_does_not_cost_the_session_its_original_request() {
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(600, strategy);
+            let messages = session_with_a_follow_up(20);
+            let fitted = window.fit_messages(&messages);
+
+            let said: Vec<_> = fitted
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .map(Message::text)
+                .collect();
+            assert_eq!(said.len(), 1, "{strategy:?}: {fitted:#?}");
+            let request = said[0].find("THE ORIGINAL REQUEST");
+            let follow_up = said[0].find("continue");
+            assert!(
+                request.is_some() && request < follow_up,
+                "{strategy:?}: {said:?}"
+            );
+            assert_eq!(notices(&fitted), 1, "{strategy:?}");
+
+            assert_eq!(fitted.last(), messages.last(), "{strategy:?}");
+            assert!(window.estimate_total_tokens(&fitted) <= 600, "{strategy:?}");
+            assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
+        }
+    }
+
+    /// The turn machine fits what the last fitting left, so the notice must
+    /// not pile up and the request must not wear away.
+    #[test]
+    fn the_original_request_survives_being_fitted_every_round() {
+        let window = tight_window(600, TruncationStrategy::KeepSystemAndRecent);
+        let mut history = session_with_a_follow_up(0);
+        history.insert(2, msg(MessageRole::Assistant, &"w".repeat(4_000)));
+        for round in 0..60 {
+            history.extend(tool_exchange(&round.to_string(), 200).split_off(1));
+            history = window.fit_messages(&history);
+            assert!(
+                history
+                    .iter()
+                    .any(|m| m.text().contains("THE ORIGINAL REQUEST")),
+                "round {round}: {history:#?}"
+            );
+            assert_eq!(notices(&history), 1, "round {round}: {history:#?}");
+            assert!(tool_pairing_is_intact(&history), "round {round}");
+        }
+    }
+
+    /// What the user said gets a part of the budget, not all of it: the
+    /// first request and the newest ones, and the work in progress keeps
+    /// the rest.
+    #[test]
+    fn earlier_requests_take_no_more_than_their_share() {
+        let window = tight_window(2_000, TruncationStrategy::KeepSystemAndRecent);
+        let mut messages = vec![
+            msg(MessageRole::System, "be careful"),
+            msg(MessageRole::User, "FIRST"),
+        ];
+        // Eight requests of about 104 tokens each, each answered at length.
+        for request in 0..8 {
+            messages.push(msg(MessageRole::Assistant, &"w".repeat(2_000)));
+            messages.push(msg(
+                MessageRole::User,
+                &format!("REQUEST {request} {}", "q".repeat(390)),
+            ));
+        }
+        messages.extend(tool_exchange("now", 200).split_off(1));
+
+        let fitted = window.fit_messages(&messages);
+        let said = fitted
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| m.text().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // A quarter of 2,000 is 500: the notice, the first request and four
+        // of the others, newest first. Request 7 is the question itself.
+        assert!(said.contains("FIRST"), "{said}");
+        for kept in [3, 4, 5, 6, 7] {
+            assert!(said.contains(&format!("REQUEST {kept} ")), "{kept}: {said}");
+        }
+        for dropped in [0, 1, 2] {
+            assert!(
+                !said.contains(&format!("REQUEST {dropped} ")),
+                "{dropped}: {said}"
+            );
+        }
+        assert_eq!(fitted.last(), messages.last());
+        assert!(window.estimate_total_tokens(&fitted) <= 2_000);
+    }
+
+    /// A request that is kept with its reply needs no notice: nothing was
+    /// taken from around it.
+    #[test]
+    fn a_request_kept_with_its_reply_is_not_announced() {
+        let window = tight_window(400, TruncationStrategy::KeepRecent);
+        let messages = vec![
+            msg(MessageRole::Assistant, &"w".repeat(4_000)),
+            msg(MessageRole::User, "first"),
+            msg(MessageRole::Assistant, "first answer"),
+            msg(MessageRole::User, "second"),
+        ];
+
+        let fitted = window.fit_messages(&messages);
+        assert_eq!(fitted, messages[1..].to_vec());
     }
 
     #[test]

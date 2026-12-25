@@ -355,3 +355,67 @@ async fn the_same_loop_loses_nothing_once_the_models_real_window_is_known() {
 
     ai.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn a_session_that_goes_on_with_a_short_follow_up_keeps_what_it_was_first_asked() {
+    // Two turns of forty file reads each, the second asked for with one
+    // word. By then the task is the oldest message of the session, and the
+    // default window is long full.
+    let client = Reader::new(40, None);
+    let ai = ActonAI::builder()
+        .app_name("window-session")
+        .provider_client(
+            "mine",
+            ProviderConfig::custom("reader-model"),
+            client.clone(),
+        )
+        .max_tool_rounds(50)
+        .launch()
+        .await
+        .expect("a runtime with a supplied client must launch");
+    let conversation = ai
+        .conversation()
+        .system(SYSTEM)
+        .with_tool(
+            ToolDefinition {
+                name: "read".to_string(),
+                description: "Reads a file".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"which": {"type": "integer"}},
+                    "required": ["which"],
+                }),
+                idempotent: false,
+                parallel: false,
+            },
+            |args: Value| async move { Ok(json!({ "n": args["which"], "text": file_contents() })) },
+        )
+        .expect("the name is free")
+        .build()
+        .await;
+
+    conversation.send(TASK).await.expect("the first turn");
+    conversation
+        .send("continue")
+        .await
+        .expect("the second turn");
+
+    let requests = client.seen();
+    assert_eq!(requests.len(), 82);
+    for (round, messages) in requests.iter().enumerate().skip(41) {
+        assert!(
+            holds(messages, SYSTEM),
+            "round {round} lost its system prompt"
+        );
+        assert!(holds(messages, TASK), "round {round} lost the task");
+        assert!(
+            holds(messages, "continue"),
+            "round {round} lost the follow-up"
+        );
+    }
+    // It did fill: the last request no longer carries every file.
+    let last = requests.last().expect("a request");
+    assert!(files_in(last) < 80, "{} files", files_in(last));
+
+    ai.shutdown().await.expect("clean shutdown");
+}

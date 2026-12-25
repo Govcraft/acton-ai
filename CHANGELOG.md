@@ -195,6 +195,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest messages, and the model carried on without either. The newest user
   message is now always kept, and the default strategy is
   `keep-system-and-recent`, which keeps the system prompt too.
+- A session no longer loses what it was first asked once you go on with a
+  short message such as "continue". Trimming kept only the newest user
+  message, so the request it referred to was dropped as the oldest. Your
+  earlier messages are now kept ahead of the model's turns and tool output,
+  in up to a quarter of the budget, under a line that tells the model the
+  replies between them were dropped.
 - The context estimate counts the name and arguments of tool calls. A model
   that wrote files sent twice its context budget without any trimming, since
   only the text of each message was counted.

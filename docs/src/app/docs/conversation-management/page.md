@@ -201,6 +201,8 @@ Every turn of a `Conversation` sends the **entire accumulated history** to the L
 
 By default, acton-ai truncates the history to fit a configurable token budget using the `KeepSystemAndRecent` strategy: the system prompt and the newest user message are kept, and older exchanges are dropped until everything fits. It checks at the start of a turn and before every round inside one, so a long run of tool calls loses its oldest rounds and never the request it is answering. `KeepRecent` keeps the newest user message too, but drops the system prompt once the history outgrows the budget.
 
+In a session the newest user message is often a short one such as "continue", and the request it refers to is much older. So what you said earlier is kept ahead of the model's own turns and tool output: your first message, then your others from the newest back, in up to a quarter of the budget. When the turns around them are dropped, they are sent under a line that begins `[earlier messages dropped]` (`memory::EARLIER_REQUESTS_NOTICE`), which tells the model that the replies between them are gone. This costs no extra request. For a summary of everything that was dropped, turn on [auto-compaction](#auto-compaction).
+
 The estimate counts text, images, and the name and arguments of each tool call. The tool definitions sent with every request are counted too, and come out of the budget before any message does.
 
 ### Default budget
