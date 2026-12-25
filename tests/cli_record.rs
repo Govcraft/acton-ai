@@ -3,6 +3,7 @@
 //! the settings in force — for a run that worked and for one that did not.
 mod mock_llm;
 
+use acton_ai::record::atif::{StepSource, Trajectory, ATIF_SCHEMA_VERSION};
 use acton_ai::record::{RunRecord, ToolDecision, ToolResult};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -49,6 +50,7 @@ async fn acton(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
         .env_remove("ACTON_RECORD")
+        .env_remove("ACTON_TRAJECTORY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env("HOME", dir)
@@ -304,6 +306,71 @@ fn files_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trajectory_is_written_for_an_eval_harness() {
+    let server = MockServer::start(shell_then_done()).await;
+    let dir = project(&server, "");
+    // No --record: the trajectory can be asked for on its own.
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "run-job",
+            "work",
+            "--param",
+            "who=ops",
+            "--trajectory",
+            "logs/trajectory.json",
+        ],
+        "the report",
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("json on stdout");
+    assert_eq!(answer["trajectory"], "logs/trajectory.json");
+    assert_eq!(answer.get("record"), None);
+
+    let text = std::fs::read_to_string(dir.path().join("logs/trajectory.json"))
+        .expect("the trajectory exists");
+    let trajectory: Trajectory = serde_json::from_str(&text).expect("the file is a trajectory");
+    assert_eq!(trajectory.schema_version, ATIF_SCHEMA_VERSION);
+    assert_eq!(trajectory.agent.name, "acton-ai");
+    assert_eq!(trajectory.agent.model_name.as_deref(), Some("scripted"));
+
+    // System prompt, the job's message, the tool round, the answer.
+    let sources: Vec<StepSource> = trajectory.steps.iter().map(|step| step.source).collect();
+    assert_eq!(
+        sources,
+        [
+            StepSource::System,
+            StepSource::User,
+            StepSource::Agent,
+            StepSource::Agent
+        ]
+    );
+    let tool_round = &trajectory.steps[2];
+    let call = &tool_round.tool_calls.as_ref().expect("the call")[0];
+    assert_eq!(call.function_name, "bash");
+    let result = &tool_round.observation.as_ref().expect("a result").results[0];
+    assert_eq!(
+        result.source_call_id.as_deref(),
+        Some(call.tool_call_id.as_str())
+    );
+    assert_eq!(trajectory.steps[3].message, "all done");
+
+    // Tokens and cost add up across both requests, at the configured price.
+    let totals = trajectory.final_metrics.as_ref().expect("totals");
+    assert_eq!(totals.total_prompt_tokens, Some(3000));
+    assert_eq!(totals.total_completion_tokens, Some(150));
+    let cost = totals.total_cost_usd.expect("the provider is priced");
+    assert!((cost - 0.0075).abs() < 1e-9, "{cost}");
+
+    // The settings the run used travel with it, without the API key.
+    assert!(text.contains("\"acton_ai\""), "{text}");
+    assert!(!text.contains("sk-not-for-the-record"));
 }
 
 #[tokio::test]

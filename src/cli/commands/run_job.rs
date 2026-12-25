@@ -7,7 +7,7 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::{
-    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
+    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings, Written,
 };
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
@@ -66,6 +66,12 @@ pub struct RunJobArgs {
     /// Overrides `[cli] record`.
     #[arg(long, value_name = "PATH", env = "ACTON_RECORD")]
     pub record: Option<PathBuf>,
+
+    /// Write the run as an ATIF trajectory, the format eval harnesses such
+    /// as Harbor read. Written when the run fails too, unless it never
+    /// reached a model.
+    #[arg(long, value_name = "FILE", env = "ACTON_TRAJECTORY")]
+    pub trajectory: Option<PathBuf>,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -88,6 +94,9 @@ struct JobResponse<'a> {
     /// Where the run's record was written, when one was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<&'a Path>,
+    /// Where the run's ATIF trajectory was written, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trajectory: Option<&'a Path>,
 }
 
 #[derive(Serialize)]
@@ -314,6 +323,7 @@ pub async fn execute<'a>(
 
     let recording = Recording::plan(
         args.record.as_deref(),
+        args.trajectory.as_deref(),
         rt.effective_config().cli.as_ref(),
         &config_dir,
         &args.name,
@@ -376,8 +386,10 @@ pub async fn execute<'a>(
             // The run's own failure is the one to exit with. Say where its
             // record went, or that there is none.
             match written {
-                Some(Ok(path)) => {
-                    let _ = output.status(&format!("record: {}", path.display()));
+                Some(Ok(written)) => {
+                    for line in written.lines() {
+                        let _ = output.status(&line);
+                    }
                 }
                 Some(Err(unwritten)) => {
                     let _ = output.error(&unwritten.to_string());
@@ -388,7 +400,7 @@ pub async fn execute<'a>(
         }
         (Ok(_), Some(Err(unwritten))) => Err(unwritten),
         (Ok((response, structured)), written) => {
-            let record = written.and_then(Result::ok);
+            let written = written.and_then(Result::ok).unwrap_or_default();
             report(Finished {
                 rt: &rt,
                 response: &response,
@@ -397,7 +409,7 @@ pub async fn execute<'a>(
                 output,
                 message: &message,
                 system_prompt: &system_prompt,
-                record: record.as_deref(),
+                written: &written,
             })
             .await
         }
@@ -453,8 +465,8 @@ struct Finished<'a> {
     /// The rendered prompt, kept for the session.
     message: &'a str,
     system_prompt: &'a str,
-    /// Where the run's record was written, when it kept one.
-    record: Option<&'a Path>,
+    /// The files the run left behind, when it kept a record.
+    written: &'a Written,
 }
 
 /// Prints the answer and stores the exchange in the session, if any.
@@ -467,7 +479,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         output,
         message,
         system_prompt,
-        record,
+        written,
     } = finished;
     match output.mode() {
         OutputMode::Json => {
@@ -476,13 +488,16 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
                 job: &args.name,
                 answer: Answer::of(response, structured),
                 token_count: response.token_count,
-                record,
+                record: written.record.as_deref(),
+                trajectory: written.trajectory.as_deref(),
             })?;
         }
         OutputMode::Plain => {
             output.write_line(&response.text)?;
-            if let Some(path) = record.filter(|_| !output.is_quiet()) {
-                output.status(&format!("record: {}", path.display()))?;
+            if !output.is_quiet() {
+                for line in written.lines() {
+                    output.status(&line)?;
+                }
             }
         }
     }

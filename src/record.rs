@@ -35,6 +35,8 @@
 //! API keys are never part of a request the loop builds, so they are not in
 //! the record.
 
+pub mod atif;
+
 use crate::accounting::{CostBreakdown, PricingTable};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;

@@ -23,74 +23,130 @@ pub(super) struct Recording {
     pub(super) recorder: RunRecorder,
     /// The run's identity, which is also its turn's.
     pub(super) id: TurnId,
-    path: PathBuf,
+    /// Where the record goes, when it was asked for.
+    record: Option<PathBuf>,
+    /// Where the ATIF trajectory goes, when it was asked for.
+    trajectory: Option<PathBuf>,
+}
+
+/// The files a finished run left behind.
+#[derive(Debug, Default)]
+pub(super) struct Written {
+    /// The run record.
+    pub(super) record: Option<PathBuf>,
+    /// The ATIF trajectory.
+    pub(super) trajectory: Option<PathBuf>,
+}
+
+impl Written {
+    /// One line per file, for the terminal.
+    pub(super) fn lines(&self) -> Vec<String> {
+        [("record", &self.record), ("trajectory", &self.trajectory)]
+            .into_iter()
+            .filter_map(|(what, path)| {
+                path.as_ref()
+                    .map(|path| format!("{what}: {}", path.display()))
+            })
+            .collect()
+    }
 }
 
 impl Recording {
-    /// Starts a record when the flag or the config asks for one.
+    /// Starts a record when a flag or the config asks for one.
     ///
-    /// The flag wins and is read relative to the current directory. The
+    /// A flag wins and is read relative to the current directory. The
     /// config's path is relative to the config file, like every other path
-    /// in it. A directory receives one file per run, named so that a plain
-    /// listing sorts by time.
+    /// in it. A directory receives one record per run, named so that a
+    /// plain listing sorts by time. The trajectory is always a single file.
     pub(super) async fn plan(
-        flag: Option<&Path>,
+        record: Option<&Path>,
+        trajectory: Option<&Path>,
         cli: Option<&CliFileConfig>,
         config_dir: &Path,
         job: &str,
         rt: &CliRuntime,
     ) -> Option<Self> {
-        let target = match (flag, cli.and_then(|cli| cli.record.as_deref())) {
-            (Some(path), _) => path.to_path_buf(),
-            (None, Some(path)) => config_dir.join(path),
-            (None, None) => return None,
+        let target = match (record, cli.and_then(|cli| cli.record.as_deref())) {
+            (Some(path), _) => Some(path.to_path_buf()),
+            (None, Some(path)) => Some(config_dir.join(path)),
+            (None, None) => None,
         };
+        if target.is_none() && trajectory.is_none() {
+            return None;
+        }
         let id = TurnId::new();
-        let path = if names_a_directory(&target) {
-            target.join(file_name(job, &id))
-        } else {
-            target
-        };
+        let record = target.map(|target| {
+            if names_a_directory(&target) {
+                target.join(file_name(job, &id))
+            } else {
+                target
+            }
+        });
         Some(Self {
             recorder: rt.ai.record_run().await,
             id,
-            path,
+            record,
+            trajectory: trajectory.map(Path::to_path_buf),
         })
     }
 
-    /// Takes the record, complete or not, and writes it. Returns where.
+    /// Takes the record, complete or not, and writes the files that were
+    /// asked for. Returns where they went.
     ///
-    /// The file appears whole or not at all: it is written beside its final
-    /// name and moved into place, so a reader never finds half a record.
-    pub(super) async fn finish(self, meta: &RunMeta<'_>) -> Result<PathBuf, CliError> {
-        let Self { recorder, path, .. } = self;
-        let failed = |error: &dyn std::fmt::Display| {
-            CliError::configuration(format!(
-                "could not write the run record to '{}': {error}",
-                path.display()
-            ))
-        };
-        let mut record: RunRecord = recorder.finish().await.map_err(|error| failed(&error))?;
-        record.meta = serde_json::to_value(meta).map_err(|error| failed(&error))?;
-        let mut body = serde_json::to_vec_pretty(&record).map_err(|error| failed(&error))?;
-        body.push(b'\n');
+    /// A run that never reached a model has a record and no trajectory.
+    pub(super) async fn finish(self, meta: &RunMeta<'_>) -> Result<Written, CliError> {
+        let Self {
+            recorder,
+            record: record_path,
+            trajectory: trajectory_path,
+            ..
+        } = self;
+        let mut record: RunRecord = recorder.finish().await.map_err(|error| {
+            CliError::configuration(format!("could not read the run record: {error}"))
+        })?;
+        record.meta = serde_json::to_value(meta).map_err(|error| {
+            CliError::configuration(format!("could not describe the run: {error}"))
+        })?;
 
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        std::fs::create_dir_all(directory).map_err(|error| failed(&error))?;
-        let mut partial = path.clone().into_os_string();
-        partial.push(format!(".{}.partial", std::process::id()));
-        let partial = PathBuf::from(partial);
-        std::fs::write(&partial, body)
-            .and_then(|()| std::fs::rename(&partial, &path))
-            .map_err(|error| {
-                let _ = std::fs::remove_file(&partial);
-                failed(&error)
-            })?;
-        Ok(path)
+        let mut written = Written::default();
+        if let Some(path) = record_path {
+            write_whole(&path, "run record", &record)?;
+            written.record = Some(path);
+        }
+        if let (Some(path), Some(trajectory)) = (trajectory_path, record.to_atif()) {
+            write_whole(&path, "trajectory", &trajectory)?;
+            written.trajectory = Some(path);
+        }
+        Ok(written)
     }
+}
+
+/// Writes `value` as pretty JSON, whole or not at all: beside its final
+/// name first, then moved into place, so a reader never finds half a file.
+fn write_whole(path: &Path, what: &str, value: &impl Serialize) -> Result<(), CliError> {
+    let failed = |error: &dyn std::fmt::Display| {
+        CliError::configuration(format!(
+            "could not write the {what} to '{}': {error}",
+            path.display()
+        ))
+    };
+    let mut body = serde_json::to_vec_pretty(value).map_err(|error| failed(&error))?;
+    body.push(b'\n');
+
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(directory).map_err(|error| failed(&error))?;
+    let mut partial = path.to_path_buf().into_os_string();
+    partial.push(format!(".{}.partial", std::process::id()));
+    let partial = PathBuf::from(partial);
+    std::fs::write(&partial, body)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            failed(&error)
+        })
 }
 
 /// An existing directory, or a path written like one.
