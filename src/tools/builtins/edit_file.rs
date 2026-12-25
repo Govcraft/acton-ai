@@ -97,48 +97,14 @@ impl EditFileTool {
         .with_sandbox(true) // File edits require sandbox for security
     }
 
-    /// Generates a simple diff-style output.
+    /// The change as a unified diff: the lines that changed, three lines
+    /// around each place, and where in the file they are.
     fn generate_diff(old_content: &str, new_content: &str, path: &str) -> String {
-        let mut diff = String::new();
-        diff.push_str(&format!("--- {path}\n"));
-        diff.push_str(&format!("+++ {path}\n"));
-
-        let old_lines: Vec<&str> = old_content.lines().collect();
-        let new_lines: Vec<&str> = new_content.lines().collect();
-
-        // Simple line-by-line diff
-        let mut old_idx = 0;
-        let mut new_idx = 0;
-
-        while old_idx < old_lines.len() || new_idx < new_lines.len() {
-            let old_line = old_lines.get(old_idx);
-            let new_line = new_lines.get(new_idx);
-
-            match (old_line, new_line) {
-                (Some(o), Some(n)) if o == n => {
-                    diff.push_str(&format!(" {o}\n"));
-                    old_idx += 1;
-                    new_idx += 1;
-                }
-                (Some(o), Some(n)) => {
-                    diff.push_str(&format!("-{o}\n"));
-                    diff.push_str(&format!("+{n}\n"));
-                    old_idx += 1;
-                    new_idx += 1;
-                }
-                (Some(o), None) => {
-                    diff.push_str(&format!("-{o}\n"));
-                    old_idx += 1;
-                }
-                (None, Some(n)) => {
-                    diff.push_str(&format!("+{n}\n"));
-                    new_idx += 1;
-                }
-                (None, None) => break,
-            }
-        }
-
-        diff
+        similar::TextDiff::from_lines(old_content, new_content)
+            .unified_diff()
+            .context_radius(3)
+            .header(path, path)
+            .to_string()
     }
 }
 
@@ -444,6 +410,22 @@ mod tests {
         let diff = result["diff"].as_str().unwrap();
         assert!(diff.contains("-old"));
         assert!(diff.contains("+new"));
+    }
+
+    #[test]
+    fn the_diff_shows_only_what_changed_and_where() {
+        // Twenty lines, one of them replaced by two. A line-by-line
+        // comparison would call every line after it changed.
+        let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 10\n", "line ten\nand a half\n");
+
+        let diff = EditFileTool::generate_diff(&old, &new, "notes.txt");
+
+        assert_eq!(
+            diff,
+            "--- notes.txt\n+++ notes.txt\n@@ -7,7 +7,8 @@\n line 7\n line 8\n line 9\n\
+             -line 10\n+line ten\n+and a half\n line 11\n line 12\n line 13\n"
+        );
     }
 
     #[test]

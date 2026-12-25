@@ -430,14 +430,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamToolResult>(|actor, ctx| {
-        let result = ctx.message();
-        actor.model.screen.tool_finished(
-            &result.tool_call_id,
-            &result.tool_name,
-            result.success,
-            &result.summary,
-            actor.model.clock.now(),
-        );
+        let now = actor.model.clock.now();
+        actor.model.screen.tool_finished(ctx.message(), now);
         actor.model.settle();
     });
     screen.mutate_on_sync::<PlanUpdated>(|actor, ctx| {
@@ -683,8 +677,12 @@ impl Chat<'_> {
             Some(Ok(response)) => {
                 persist_compactions(&response.compactions, &self.persist).await?;
                 flush_new_messages(self.conv, &self.persist, saved).await?;
+                // The model can say goodbye; only the person ends the
+                // chat.
                 if self.conv.should_exit() {
-                    return Ok(Next::Leave);
+                    self.conv.clear_exit();
+                    self.say(vec![Line::dim("  The chat stays open. Ctrl+D leaves.")])
+                        .await;
                 }
             }
             Some(Err(failure)) => {

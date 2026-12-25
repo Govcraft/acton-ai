@@ -20,6 +20,7 @@ pub mod spinner;
 pub mod style;
 mod text;
 pub mod tool_render;
+mod tool_view;
 
 use std::io::Write;
 use std::path::PathBuf;
