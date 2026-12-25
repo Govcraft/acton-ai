@@ -43,6 +43,10 @@ pub(crate) struct View {
     /// Whether the rows are a sentence, to be wrapped, and not output or a
     /// diff, which are cut at the window's edge.
     pub prose: bool,
+    /// Everything there was to show, a line of it to a row, when the rows
+    /// under the line leave some of it out. The screen keeps it for the
+    /// person to open.
+    pub whole: Option<Vec<Line>>,
 }
 
 /// What to show of a call that was made with `args` and ended with
@@ -59,6 +63,7 @@ pub(crate) fn view(args: &Value, success: bool, summary: &str, output: Option<&V
                 .map(|row| Line::of(Tone::Bad, truncate(&row.text(), REASON_CHARS)))
                 .collect(),
             prose: true,
+            whole: None,
         };
     }
     match output {
@@ -100,6 +105,7 @@ fn of_fields(args: &Value, fields: &Fields) -> Option<View> {
             failed: false,
             note: format!("+{} −{}", diff.added, diff.removed),
             body: diff.rows(DIFF_ROWS),
+            whole: (diff.rows.len() > DIFF_ROWS).then(|| diff.rows(usize::MAX)),
             ..View::default()
         });
     }
@@ -113,6 +119,9 @@ fn of_fields(args: &Value, fields: &Fields) -> Option<View> {
         } else {
             out
         };
+        let (body, cut) = excerpt(printed);
+        // What the other stream said is not under the line at all.
+        let more_elsewhere = !out.trim().is_empty() && !err.trim().is_empty();
         return Some(View {
             failed,
             note: if failed {
@@ -120,7 +129,8 @@ fn of_fields(args: &Value, fields: &Fields) -> Option<View> {
             } else {
                 String::new()
             },
-            body: excerpt(printed),
+            body,
+            whole: (cut || more_elsewhere).then(|| printed_whole(out, err)),
             ..View::default()
         });
     }
@@ -214,9 +224,10 @@ fn of_text(text: &str) -> View {
         note: if more == 0 {
             String::new()
         } else {
-            lines(more as u64 + 1)
+            format!("{} · {OPENS_ALL}", lines(more as u64 + 1))
         },
         body: one_row(first, Tone::Dim),
+        whole: (more > 0).then(|| printed_whole(text, "")),
         ..View::default()
     }
 }
@@ -233,7 +244,7 @@ fn one_row(text: &str, tone: Tone) -> Vec<Line> {
 
 /// The start and the end of what a command printed: the end is where a
 /// test run or a build says how it went.
-fn excerpt(printed: &str) -> Vec<Line> {
+fn excerpt(printed: &str) -> (Vec<Line>, bool) {
     // Every line is read, also those left out below: a colour the command
     // turned on in one of them still holds in the lines that are shown.
     let mut shown = Shown::default();
@@ -243,7 +254,7 @@ fn excerpt(printed: &str) -> Vec<Line> {
         .filter(|row| !row.text().trim().is_empty())
         .collect();
     if rows.len() <= OUTPUT_ROWS {
-        return rows;
+        return (rows, false);
     }
     let tail = OUTPUT_ROWS - 2;
     let left_out = rows.len() - 1 - tail;
@@ -251,6 +262,32 @@ fn excerpt(printed: &str) -> Vec<Line> {
     rows.truncate(1);
     rows.push(Line::dim(more_lines(left_out)));
     rows.extend(end);
+    (rows, true)
+}
+
+/// Everything a command printed, a line to a row, in the colours it
+/// printed. What it wrote as errors follows what it wrote as output, under
+/// a row that says so.
+fn printed_whole(out: &str, err: &str) -> Vec<Line> {
+    let read = |printed: &str| -> Vec<Line> {
+        let mut shown = Shown::default();
+        printed
+            .trim_end()
+            .lines()
+            .map(|row| shown.line(row.trim_end(), Tone::Plain))
+            .collect()
+    };
+    let mut rows = Vec::new();
+    if !out.trim().is_empty() {
+        rows.extend(read(out));
+    }
+    if !err.trim().is_empty() {
+        if !rows.is_empty() {
+            rows.push(Line::new());
+            rows.push(Line::dim("stderr"));
+        }
+        rows.extend(read(err));
+    }
     rows
 }
 
@@ -258,11 +295,14 @@ fn lines(n: u64) -> String {
     plural(n, "line")
 }
 
+/// How the person gets to what a row left out, said on that row.
+pub(crate) const OPENS_ALL: &str = "ctrl+o shows all";
+
 /// The row that stands for `n` rows left out.
 fn more_lines(n: usize) -> String {
     match n {
-        1 => "… 1 more line".to_string(),
-        n => format!("… {} more lines", count(n as u64)),
+        1 => format!("… 1 more line · {OPENS_ALL}"),
+        n => format!("… {} more lines · {OPENS_ALL}", count(n as u64)),
     }
 }
 
@@ -456,7 +496,9 @@ mod tests {
         let (_, note, body) = shown(json!({}), json!({ "diff": diff }));
         assert_eq!(note, "+30 −30");
         assert_eq!(body.len(), DIFF_ROWS + 1);
-        assert_eq!(body[DIFF_ROWS], "… 44 more lines");
+        assert_eq!(body[DIFF_ROWS], "… 44 more lines · ctrl+o shows all");
+        let kept = whole(json!({ "diff": diff })).expect("the whole diff");
+        assert_eq!(kept.len(), 60);
     }
 
     #[test]
@@ -493,8 +535,73 @@ mod tests {
         let (_, _, body) = shown(json!({}), json!({ "exit_code": 0, "stdout": printed }));
         assert_eq!(
             body,
-            ["row 1", "… 36 more lines", "row 38", "row 39", "row 40"]
+            [
+                "row 1",
+                "… 36 more lines · ctrl+o shows all",
+                "row 38",
+                "row 39",
+                "row 40"
+            ]
         );
+    }
+
+    fn whole(output: Value) -> Option<Vec<String>> {
+        view(&json!({}), true, "summary", Some(&output))
+            .whole
+            .map(|rows| rows.iter().map(Line::text).collect())
+    }
+
+    #[test]
+    fn output_shown_in_part_is_kept_whole_for_the_person_to_open() {
+        let printed: String = (1..=40).map(|n| format!("row {n}\n")).collect();
+        let kept = whole(json!({ "exit_code": 0, "stdout": printed })).expect("kept");
+        assert_eq!(kept.len(), 40);
+        assert_eq!(kept[19], "row 20");
+        // Output shown whole has nothing more to open.
+        assert_eq!(
+            whole(json!({ "exit_code": 0, "stdout": "one\ntwo\n" })),
+            None
+        );
+        assert_eq!(whole(json!("a few words")), None);
+        assert_eq!(
+            whole(json!("first line\nsecond\n\nthird")),
+            Some(vec![
+                "first line".to_string(),
+                "second".to_string(),
+                String::new(),
+                "third".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn what_a_command_wrote_as_errors_is_kept_under_what_it_printed() {
+        let kept = whole(json!({
+            "exit_code": 0, "stdout": "built\n", "stderr": "warning: unused\n"
+        }))
+        .expect("the errors are not under the line");
+        assert_eq!(kept, ["built", "", "stderr", "warning: unused"]);
+    }
+
+    #[test]
+    fn kept_output_keeps_its_colours_and_its_empty_lines() {
+        let rows = view(
+            &json!({}),
+            true,
+            "summary",
+            Some(&json!({
+                "exit_code": 0,
+                "stdout": "\u{1b}[31mBLINKY\n one\n\n two\u{1b}[0m\nthree\nfour\nfive\nsix\n"
+            })),
+        )
+        .whole
+        .expect("kept");
+        assert_eq!(rows.len(), 8);
+        assert!(matches!(rows[0].0[0].tone, Tone::Shown(_)), "{:?}", rows[0]);
+        assert_eq!(rows[2].text(), "");
+        // The colour holds across the empty line, as on a terminal.
+        assert!(matches!(rows[3].0[0].tone, Tone::Shown(_)), "{:?}", rows[3]);
+        assert_eq!(rows[4].0[0].tone, Tone::Plain);
     }
 
     #[test]
@@ -606,7 +713,7 @@ mod tests {
     fn a_short_text_is_the_note_and_a_long_one_shows_its_first_line() {
         assert_eq!(note(json!("done")), "done");
         let (_, note, body) = shown(json!({}), json!("first line\nsecond\n\nthird"));
-        assert_eq!(note, "3 lines");
+        assert_eq!(note, "3 lines · ctrl+o shows all");
         assert_eq!(body, ["first line"]);
     }
 

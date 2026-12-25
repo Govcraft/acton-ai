@@ -25,6 +25,7 @@ use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::shell::{self, Ending, Shared};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
+use super::viewer::{Did, Kept, Viewer};
 use super::{question, slash, tool_render, tool_view};
 
 /// How long the terminal has to stay silent before a key counts as an
@@ -59,6 +60,13 @@ const TYPING: Duration = Duration::from_secs(2);
 /// How long the model may send nothing, while it is writing, before the
 /// status row says so.
 const QUIET_MODEL: Duration = Duration::from_secs(10);
+
+/// How many outputs are kept for the person to open. The oldest goes when
+/// one more comes.
+const KEPT_OUTPUTS: usize = 20;
+
+/// How long the row that answers a key with nothing to do stays up.
+const NOTICE: Duration = Duration::from_secs(4);
 /// The column where the note on a finished tool call ends, on a terminal at
 /// least that wide.
 const NOTE_COLUMN: usize = 96;
@@ -301,6 +309,11 @@ pub(crate) struct Screen {
     said_trimmed: bool,
     /// The turn the chat itself is running, once it has started.
     own_turn: Option<TurnId>,
+    /// What the chat showed only part of, oldest first, for the person to
+    /// open whole.
+    kept: Vec<Kept>,
+    /// The view of one of them that covers the window, while it is open.
+    viewer: Option<Viewer>,
     effects: Vec<Effect>,
 }
 
@@ -337,6 +350,8 @@ impl Screen {
             context: None,
             said_trimmed: false,
             own_turn: None,
+            kept: Vec::new(),
+            viewer: None,
             effects: Vec::new(),
         }
     }
@@ -805,6 +820,19 @@ impl Screen {
                 note.push_str(&elapsed(took.as_secs()));
             }
         }
+        if let Some(rows) = view.whole {
+            if self.kept.len() == KEPT_OUTPUTS {
+                self.kept.remove(0);
+                // The view holds its output by where it is in the list.
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.moved_up();
+                }
+            }
+            self.kept.push(Kept {
+                title: head.clone(),
+                rows,
+            });
+        }
         let note = Line::of(if view.failed { Tone::Bad } else { Tone::Dim }, note);
         // An edit the person has just read line by line in the question
         // is not drawn a second time under its result.
@@ -813,7 +841,11 @@ impl Screen {
         // The note ends the call's line, in a column that a wide terminal
         // does not move out of sight of the name.
         let room = self.width.saturating_sub(1).min(NOTE_COLUMN);
-        if head.width() + 2 + note.width() <= room {
+        if note.width() == 0 {
+            // Nothing to set at the end of the line, and no spaces to
+            // reach there: a narrower window would wrap them.
+            self.print(Block::Tool, head, 6);
+        } else if head.width() + 2 + note.width() <= room {
             self.print(Block::Tool, spread(head, note, room), 6);
         } else {
             self.print(Block::Tool, head, 6);
@@ -866,6 +898,8 @@ impl Screen {
 
     /// A tool call is waiting for a yes.
     pub(crate) fn asked(&mut self, ticket: u64, invocation: &ToolInvocation, now: Instant) {
+        // A question is not asked behind a cover.
+        self.viewer = None;
         self.flush_partial();
         let typing = self
             .last_key
@@ -1003,7 +1037,7 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        if self.asking.is_empty() {
+        if self.asking.is_empty() && self.viewer.is_none() {
             self.composer.insert_str(text);
         }
     }
@@ -1017,6 +1051,25 @@ impl Screen {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // While an output covers the window every key is for it: none is
+        // typed into the box, and none answers a question.
+        if let Some(viewer) = &mut self.viewer {
+            match viewer.key(key, &self.kept, self.width, self.height) {
+                Did::Stayed => {}
+                Did::Closed => self.viewer = None,
+                Did::Printed => {
+                    let at = viewer.at();
+                    self.viewer = None;
+                    self.print_kept(at);
+                }
+            }
+            return;
+        }
+        if control && key.code == KeyCode::Char('o') {
+            self.open_output(at);
+            return;
+        }
 
         if let Some(asking) = self.asking.front_mut() {
             if let Some((answer, _)) = asking.chosen.take() {
@@ -1106,6 +1159,39 @@ impl Screen {
             KeyCode::Char(c) if !control && !alt => self.composer.insert(c),
             _ => {}
         }
+    }
+
+    /// Covers the window with the newest output the chat showed part of.
+    fn open_output(&mut self, at: Instant) {
+        if self.kept.is_empty() {
+            self.notice = Some((
+                "Nothing to open yet: Ctrl+O shows the whole output of a command.".to_string(),
+                at + NOTICE,
+            ));
+        } else {
+            self.viewer = Some(Viewer::newest(&self.kept));
+        }
+    }
+
+    /// Adds a kept output to the chat's own lines, all of it, where the
+    /// terminal can scroll, search and copy it.
+    fn print_kept(&mut self, at: usize) {
+        let Some(kept) = self.kept.get(at).cloned() else {
+            return;
+        };
+        self.flush_partial();
+        self.print(Block::Tool, kept.title, 6);
+        for row in kept.rows {
+            let mut line = Line::plain("      ");
+            line.0.extend(row.0);
+            self.print(Block::Tool, line, 6);
+        }
+    }
+
+    /// The rows that cover the window, while an output is open.
+    pub(crate) fn cover(&mut self) -> Option<Vec<Line>> {
+        let viewer = self.viewer.as_mut()?;
+        Some(viewer.rows(&self.kept, self.width, self.height))
     }
 
     /// Time has passed. Returns whether the rows may have changed.
@@ -3409,6 +3495,195 @@ mod tests {
         assert_eq!(
             printed(&screen.take_effects()),
             ["› /help", "", "Commands:"]
+        );
+    }
+    // ---------------------------------------------------------------------
+    // A command's whole output
+    // ---------------------------------------------------------------------
+
+    fn long_output(lines: usize) -> serde_json::Value {
+        let printed: String = (1..=lines).map(|n| format!("row {n}\n")).collect();
+        serde_json::json!({ "exit_code": 0, "stdout": printed, "stderr": "" })
+    }
+
+    /// A screen on which a command has printed `lines` lines.
+    fn after_a_command(lines: usize, now: Instant) -> Screen {
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&call("c1", "bash"), now);
+        screen.tool_finished(&finished("c1", "bash", Some(long_output(lines))), now);
+        screen.turn_over(Ended::Completed, now);
+        screen
+    }
+
+    fn cover(screen: &mut Screen) -> Vec<String> {
+        screen
+            .cover()
+            .expect("an output is open")
+            .iter()
+            .map(|row| row.text().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_row_that_stands_for_rows_left_out_names_the_key_that_shows_them() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        let lines = printed(&screen.take_effects());
+        assert!(
+            lines.contains(&"      … 26 more lines · ctrl+o shows all".to_string()),
+            "{lines:?}"
+        );
+        // A call with nothing to say at the end of its line is not padded
+        // out to where that would have gone.
+        assert!(
+            lines.contains(&"  ✓ bash  cargo test".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn control_o_opens_the_whole_output_and_closes_it_again() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        assert!(screen.cover().is_none());
+        screen.key(control('o'), now);
+        let rows = cover(&mut screen);
+        assert_eq!(rows.len(), screen.height());
+        assert_eq!(rows[0], "  ✓ bash  cargo test");
+        assert_eq!(rows[1], "  row 1");
+        assert!(rows.last().is_some_and(|row| row.contains("esc close")));
+
+        screen.key(press(KeyCode::Char('G')), now);
+        let rows = cover(&mut screen);
+        assert_eq!(rows[rows.len() - 2], "  row 30");
+
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_none());
+        screen.key(control('o'), now);
+        screen.key(press(KeyCode::Esc), now);
+        assert!(screen.cover().is_none());
+        // Opening and closing printed nothing and asked nothing of the loop.
+        screen.take_effects();
+        screen.key(control('o'), now);
+        screen.key(press(KeyCode::Char('q')), now);
+        assert!(screen.take_effects().is_empty());
+    }
+
+    #[test]
+    fn keys_pressed_over_an_open_output_are_not_typed_or_sent() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        screen.take_effects();
+        screen.key(control('o'), now);
+        type_text(&mut screen, "jjk", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.pasted("rm -rf /", now);
+        assert!(screen.take_effects().is_empty());
+        screen.key(press(KeyCode::Esc), now);
+        // Esc closed the view. It did not stop anything, and nothing was
+        // typed into the box meanwhile.
+        assert!(screen.take_effects().is_empty());
+        assert!(shown(&screen, now)
+            .iter()
+            .any(|row| row.contains("Message the model")));
+    }
+
+    #[test]
+    fn p_adds_the_whole_output_to_the_chats_own_lines() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        screen.take_effects();
+        screen.key(control('o'), now);
+        screen.key(press(KeyCode::Char('p')), now);
+        assert!(screen.cover().is_none());
+        let lines = printed(&screen.take_effects());
+        let from = lines
+            .iter()
+            .position(|line| line == "  ✓ bash  cargo test")
+            .expect("the call's line");
+        assert_eq!(lines[from + 1], "      row 1");
+        assert_eq!(lines[from + 30], "      row 30");
+        assert_eq!(lines.len(), from + 31);
+    }
+
+    #[test]
+    fn with_nothing_to_open_control_o_says_what_it_is_for() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_none());
+        assert!(shown(&screen, now)
+            .iter()
+            .any(|row| row.contains("Ctrl+O shows the whole output")));
+        // A command whose output was shown whole leaves nothing to open.
+        let mut screen = after_a_command(3, now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_none());
+    }
+
+    #[test]
+    fn a_question_is_never_asked_behind_an_open_output() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
+        screen.turn_began(now);
+        screen.asked(7, &invocation("bash"), now + Duration::from_secs(5));
+        assert!(screen.cover().is_none());
+        assert!(screen.is_asking());
+    }
+
+    #[test]
+    fn the_newest_output_opens_first_and_the_arrows_turn_to_the_others() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        for (id, lines) in [("c1", 10), ("c2", 20)] {
+            screen.tool_called(&call(id, "bash"), now);
+            screen.tool_finished(&finished(id, "bash", Some(long_output(lines))), now);
+        }
+        screen.key(control('o'), now);
+        let rows = cover(&mut screen);
+        assert!(rows[0].ends_with("output 2 of 2"), "{rows:?}");
+        assert!(
+            rows.last().is_some_and(|row| row.ends_with("of 20")),
+            "{rows:?}"
+        );
+        screen.key(press(KeyCode::Left), now);
+        let rows = cover(&mut screen);
+        assert!(rows[0].ends_with("output 1 of 2"), "{rows:?}");
+        assert!(
+            rows.last().is_some_and(|row| row.ends_with("of 10")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn only_so_many_outputs_are_kept_and_an_open_one_stays_the_same_one() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        let run = |screen: &mut Screen, n: usize| {
+            let id = format!("c{n}");
+            screen.tool_called(&call(&id, "bash"), now);
+            screen.tool_finished(&finished(&id, "bash", Some(long_output(10 + n))), now);
+        };
+        for n in 0..KEPT_OUTPUTS {
+            run(&mut screen, n);
+        }
+        screen.key(control('o'), now);
+        screen.key(press(KeyCode::Left), now);
+        let open = cover(&mut screen);
+        assert!(open[0].ends_with(&format!("output {} of {KEPT_OUTPUTS}", KEPT_OUTPUTS - 1)));
+        // One more finishes under the cover: the oldest goes, and the one
+        // being read is still the one being read.
+        run(&mut screen, KEPT_OUTPUTS);
+        let after = cover(&mut screen);
+        assert!(after[0].ends_with(&format!("output {} of {KEPT_OUTPUTS}", KEPT_OUTPUTS - 2)));
+        assert_eq!(
+            open.last().map(|row| row.rsplit("of ").next()),
+            after.last().map(|row| row.rsplit("of ").next())
         );
     }
 }
