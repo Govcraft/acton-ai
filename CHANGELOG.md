@@ -43,15 +43,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   everything in the file and does not reset on its own. Without `ledger`,
   nothing changes. See `acton_inference_accounting::SpendLedger` for the
   ledger alone.
-- A budget with a ledger cannot be crossed. Before a request is sent, the
-  most it can cost is set aside: its estimated input plus the provider's
-  whole `max_tokens` of output. A request whose worst case does not fit under
-  a cap is refused with the new `BudgetWouldBeExceeded` error, for which
-  `is_budget_exceeded()` is also true. The real cost replaces the hold when
-  the request reports back, and a failed request gives its hold back. A hold
-  left by a process that died is counted at its full amount on restart. Set
-  `max_tokens` to what you expect to need: a large limit makes every
-  request's worst case large.
+- A budget with a ledger refuses a request before it could cross the cap.
+  Before a request is sent, an estimate of the most it can cost is set aside:
+  its estimated input plus the provider's whole `max_tokens` of output. A
+  request whose estimate does not fit under a cap is refused, not queued,
+  with the new `BudgetWouldBeExceeded` error, for which `is_budget_exceeded()`
+  is also true. Summaries requested by compaction are covered too. The real
+  cost replaces the hold when the request finishes cleanly. A request that
+  was sent and cancelled, cut off, or answered without usage is charged the
+  whole hold, because what it cost is not known. A request the provider
+  refused gives its hold back. A hold left by a process that died is counted
+  in full on restart. Set `max_tokens` to what you expect to need: a large
+  limit makes every estimate large. The estimate is not a guarantee: a
+  request can cost more than was set aside, and is then charged what it cost.
+- A ledger file belongs to one process at a time. A second runtime that names
+  a file in use fails to launch.
+- Providers broadcast `RoundSettled` when a request is over, saying whether it
+  was served, not served, or sent with an unknown outcome.
 
 ### Changed
 

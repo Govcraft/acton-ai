@@ -198,11 +198,24 @@ impl Budget {
     /// recorded, and a process that starts later counts what is already
     /// there. The file is created when it does not exist.
     ///
-    /// With a ledger the cap also cannot be crossed. Before a request is
-    /// sent, the most it can cost is set aside: its estimated input plus the
-    /// provider's whole `max_tokens` of output. A request whose worst case
-    /// does not fit is refused. A large `max_tokens` therefore makes every
-    /// request's worst case large; set it to what you expect to need.
+    /// With a ledger, a request is also refused before it could cross the
+    /// cap. Before a request is sent, an estimate of the most it can cost is
+    /// set aside: its estimated input plus the provider's whole `max_tokens`
+    /// of output. A request whose estimate does not fit is refused, not
+    /// queued, even when the room is only taken by other requests in flight.
+    /// A large `max_tokens` therefore makes every estimate large; set it to
+    /// what you expect to need.
+    ///
+    /// The estimate is one token for every three bytes of the request. It is
+    /// not a guarantee: unusual text can run to more tokens, and settings
+    /// passed through `extra_body` that raise the output limit or ask for
+    /// several answers are not seen. A request that costs more than was set
+    /// aside is charged what it cost.
+    ///
+    /// A request that was sent and did not finish cleanly, because it was
+    /// cancelled, its connection failed, or it reported no usage, is charged
+    /// the whole amount set aside, since what the provider billed is not
+    /// known. A request the provider refused costs nothing.
     ///
     /// The cap then covers everything in the file. It does not reset on its
     /// own: to start a new period, point at a new file. One process should
@@ -286,12 +299,15 @@ impl Request for CheckBudget {
 }
 
 /// Asks the accountant whether a request may go out and, when the budget
-/// keeps a ledger, to set the most it can cost aside.
+/// keeps a ledger, to set an estimate of the most it can cost aside.
 ///
-/// Sent by the prompt loop for every dispatch, after [`CheckBudget`]. With
-/// a ledger, the answer arrives once the hold is on disk, and a request is
-/// refused with [`BudgetDecision::WouldExceed`] when its worst case does not
-/// fit under a cap. Without a ledger the answer is the same as
+/// Sent by the prompt loop for every dispatch, after [`CheckBudget`], and
+/// for the summaries it requests when it compacts a conversation. With a
+/// ledger, the answer arrives once the hold is on disk, and a request is
+/// refused with [`BudgetDecision::WouldExceed`] when its estimated worst
+/// case does not fit under a cap. Requests are refused, not queued: one that
+/// does not fit while others are in flight is refused even if it would fit
+/// once they finish. Without a ledger the answer is the same as
 /// [`CheckBudget`]'s.
 #[acton_message]
 pub struct ReserveBudget {
@@ -310,11 +326,13 @@ impl Request for ReserveBudget {
     type Response = BudgetDecision;
 }
 
-/// Tells the accountant a request it set money aside for was never served.
+/// Tells the accountant that a request it set money aside for never reached
+/// a provider, so nothing will report back for it.
 ///
-/// A request that was served reports its usage, which settles the hold, so
-/// this is only for the ones that failed. Sending it for a hold that is
-/// already settled does nothing.
+/// The prompt loop sends it when a caller leaves between the reservation and
+/// the dispatch. Once a request has reached a provider, the provider's
+/// [`RoundSettled`](crate::messages::RoundSettled) settles the hold instead.
+/// Sending this for a hold that is already settled does nothing.
 #[acton_message]
 pub struct ReleaseBudget {
     /// The key the hold was placed under.

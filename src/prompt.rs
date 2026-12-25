@@ -38,7 +38,7 @@
 //!     .await?;
 //! ```
 
-use crate::accounting::{BudgetDecision, CheckBudget, ReserveBudget};
+use crate::accounting::{BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
@@ -1931,19 +1931,39 @@ impl CompactionGate {
             tool_choice: None,
         };
 
-        pass.dispatched = true;
-        let round = match run_stream_round(collector, &self.provider, request, turn_id, None).await
-        {
-            Ok(round) => round,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "summarization request failed; continuing this turn without compaction",
-                );
-                self.stalled = true;
-                return pass;
+        // The summary is set aside for like any other request. Checking
+        // alone would let it through whenever nothing is over the cap yet.
+        let hold = match &self.accountant {
+            Some(accountant) => {
+                match reserve_budget(accountant, &self.provider_name, "", &request).await {
+                    Ok(hold) => Some(hold),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "budget refused the summarization request; \
+                             continuing this turn without compaction",
+                        );
+                        self.stalled = true;
+                        return pass;
+                    }
+                }
             }
+            None => None,
         };
+
+        pass.dispatched = true;
+        let round =
+            match run_stream_round(collector, &self.provider, request, turn_id, None, hold).await {
+                Ok(round) => round,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "summarization request failed; continuing this turn without compaction",
+                    );
+                    self.stalled = true;
+                    return pass;
+                }
+            };
 
         // Spent whether or not the summary is usable.
         pass.token_count = round.token_count;
@@ -2040,17 +2060,55 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
     refusal(decision)
 }
 
-/// Asks the accountant to let one request go and, when the budget keeps a
-/// ledger, to set its worst-case cost aside first.
+/// What the budget set aside for one request, until the request reaches a
+/// provider.
 ///
-/// Called for every dispatch, once the request and its correlation id exist.
-/// With a ledger the answer arrives only after the hold is on disk.
-async fn reserve_budget(
+/// From then on the provider reports how the request ended and that settles
+/// the hold. Before then, nothing else knows about it: if the caller leaves,
+/// this is dropped and tells the accountant to give the money back.
+pub(crate) struct Hold {
+    accountant: ActorHandle,
+    key: Option<String>,
+}
+
+impl Hold {
+    /// The request has been handed to a provider, which now answers for it.
+    pub(crate) fn handed_over(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            // Drop can run outside the runtime, and cannot wait. Acton's
+            // synchronous reply schedules the delivery.
+            let _ = self
+                .accountant
+                .create_envelope(None)
+                .reply(ReleaseBudget { key });
+        }
+    }
+}
+
+/// Asks the accountant to let one request go and, when the budget keeps a
+/// ledger, to set its estimated worst-case cost aside first.
+///
+/// Called for every request to a provider, once the request and its
+/// correlation id exist. With a ledger the answer arrives only after the
+/// hold is on disk. Pass the returned [`Hold`] to the dispatch.
+pub(crate) async fn reserve_budget(
     accountant: &ActorHandle,
     provider: &str,
     model: &str,
     request: &LLMRequest,
-) -> Result<(), ActonAIError> {
+) -> Result<Hold, ActonAIError> {
+    // Made before asking, so a caller that leaves while the answer is on
+    // its way still gives the hold back.
+    let hold = Hold {
+        accountant: accountant.clone(),
+        key: Some(request.correlation_id.to_string()),
+    };
     let decision = accountant
         .ask(ReserveBudget {
             provider: provider.to_owned(),
@@ -2064,15 +2122,17 @@ async fn reserve_budget(
                 "could not reach the cost accountant to reserve the budget: {e}"
             ))
         })?;
-    refusal(decision)
+    refusal(decision)?;
+    Ok(hold)
 }
 
 /// Estimates a request's input tokens from its size, on the high side.
 ///
-/// One token for every three bytes of the request as JSON. Ordinary text
-/// runs nearer four bytes a token and the JSON adds its own, so this
-/// overstates most requests. It is an estimate: text made mostly of digits,
-/// symbols or some scripts can run to more tokens than this.
+/// One token for every three bytes of the request as JSON: its messages,
+/// its tools and its sampling settings, which is where a response schema
+/// travels. Ordinary text runs nearer four bytes a token and the JSON adds
+/// its own, so this overstates most requests. It is an estimate: text made
+/// mostly of digits, symbols or some scripts can run to more tokens.
 fn input_token_estimate(request: &LLMRequest) -> u64 {
     let messages = serde_json::to_vec(&request.messages).map_or(0, |json| json.len());
     let tools = request
@@ -2080,7 +2140,12 @@ fn input_token_estimate(request: &LLMRequest) -> u64 {
         .as_ref()
         .and_then(|tools| serde_json::to_vec(tools).ok())
         .map_or(0, |json| json.len());
-    let bytes = messages + tools;
+    let sampling = request
+        .sampling
+        .as_ref()
+        .and_then(|sampling| serde_json::to_vec(sampling).ok())
+        .map_or(0, |json| json.len());
+    let bytes = messages + tools + sampling;
     u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX)
 }
 

@@ -72,6 +72,8 @@ pub(crate) struct SpendNotStored {
 
 /// An open journal and everything it held when it was opened.
 pub(crate) struct OpenJournal {
+    /// Held for as long as this process uses the file.
+    lock: std::fs::File,
     database: Database,
     connection: Connection,
     path: PathBuf,
@@ -97,6 +99,8 @@ impl OpenJournal {
 /// State owned by the journal actor.
 #[acton_actor]
 pub(crate) struct SpendJournal {
+    /// The claim on the file. Dropping it lets another process open it.
+    lock: Option<std::fs::File>,
     /// Kept so the connection outlives nothing it depends on.
     database: Option<Database>,
     connection: Option<Connection>,
@@ -122,6 +126,10 @@ impl SpendJournal {
                 .await
                 .map_err(|error| failed("has no directory and one could not be made", &error))?;
         }
+
+        // One process at a time. A second one would not see this one's
+        // spending, and would take this one's open holds for abandoned ones.
+        let lock = claim(path).map_err(|error| failed("cannot be used", &error))?;
 
         let database = libsql::Builder::new_local(path)
             .build()
@@ -162,6 +170,7 @@ impl SpendJournal {
             .map_err(|error| failed("could not be read", &error))?;
 
         Ok(OpenJournal {
+            lock,
             database,
             connection,
             path: path.to_path_buf(),
@@ -172,6 +181,7 @@ impl SpendJournal {
     /// Starts the actor that writes to an open journal.
     pub(crate) async fn spawn(runtime: &mut ActorRuntime, journal: OpenJournal) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<SpendJournal>("spend_journal".to_string());
+        builder.model.lock = Some(journal.lock);
         builder.model.database = Some(journal.database);
         builder.model.connection = Some(journal.connection);
         builder.model.path = journal.path;
@@ -263,6 +273,39 @@ impl SpendJournal {
     }
 }
 
+/// Claims the ledger for this process by locking a file beside it.
+///
+/// The lock is advisory and is released when the returned file is dropped
+/// or the process ends, however it ends.
+fn claim(path: &Path) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            format!(
+                "its lock file {} could not be opened: {error}",
+                lock_path.display()
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(
+            "another process is using it. A ledger file belongs to one process at a time; \
+             give each process its own file, or stop the other one"
+                .to_owned(),
+        ),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!(
+            "its lock file {} could not be locked: {error}",
+            lock_path.display()
+        )),
+    }
+}
+
 /// Reads the layout version the file declares. A new file declares `0`.
 async fn read_version(connection: &Connection) -> Result<i64, libsql::Error> {
     let mut rows = connection.query("PRAGMA user_version", ()).await?;
@@ -277,6 +320,10 @@ async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
     // A commit that returns has reached the disk. This is what lets a
     // process that is killed right after a request still find it on restart.
     let mut rows = connection.query("PRAGMA synchronous = FULL", ()).await?;
+    while rows.next().await?.is_some() {}
+    // Another program that opens the file, such as a backup tool, can hold
+    // its lock for a moment. Wait for it instead of failing the write.
+    let mut rows = connection.query("PRAGMA busy_timeout = 5000", ()).await?;
     while rows.next().await?.is_some() {}
 
     connection
@@ -555,6 +602,49 @@ mod tests {
 
         let reopened = SpendJournal::open(&path).await.unwrap();
         assert_eq!(reopened.records, [record("a", Some(7))]);
+    }
+
+    #[tokio::test]
+    async fn a_file_in_use_is_refused_until_it_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let first = SpendJournal::open(&path).await.unwrap();
+
+        let error = SpendJournal::open(&path).await.err().unwrap().to_string();
+        assert!(error.contains("another process is using it"), "{error}");
+
+        drop(first);
+        SpendJournal::open(&path).await.expect("free again");
+    }
+
+    #[tokio::test]
+    async fn a_second_opener_does_not_touch_the_holds_of_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let first = SpendJournal::open(&path).await.unwrap();
+        place(&first.connection, &hold("live", 900)).await.unwrap();
+
+        assert!(SpendJournal::open(&path).await.is_err());
+
+        // The hold is still a hold: nothing turned it into a charge.
+        let mut rows = first
+            .connection
+            .query("SELECT COUNT(*) FROM holds", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            1
+        );
+        let mut rows = first
+            .connection
+            .query("SELECT COUNT(*) FROM spend", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

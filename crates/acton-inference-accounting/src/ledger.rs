@@ -149,6 +149,13 @@ pub struct SpendLedger {
     holds_payable: Account,
     /// Holds that have been placed and not yet settled or released.
     holds: BTreeMap<String, SpendHold>,
+    /// Running balances, kept beside the book so that reading what is spent
+    /// or held does not walk every transaction. [`Self::is_balanced`] checks
+    /// them against the book.
+    spent: BTreeMap<String, u64>,
+    spent_total: u64,
+    held: BTreeMap<String, u64>,
+    held_total: u64,
 }
 
 impl Default for SpendLedger {
@@ -174,7 +181,17 @@ impl SpendLedger {
             reserved: account(RESERVED_CODE, "Reserved for requests", AccountType::Asset),
             holds_payable: account(HOLDS_CODE, "Holds", AccountType::Liability),
             holds: BTreeMap::new(),
+            spent: BTreeMap::new(),
+            spent_total: 0,
+            held: BTreeMap::new(),
+            held_total: 0,
         }
+    }
+
+    /// The open hold under `key`, if there is one.
+    #[must_use]
+    pub fn hold(&self, key: &str) -> Option<&SpendHold> {
+        self.holds.get(key)
     }
 
     /// Sets money aside for a request that is about to be sent. Returns
@@ -190,6 +207,9 @@ impl SpendLedger {
         }
         self.move_hold(hold, hold.placed_at_ms, false)?;
         self.holds.insert(hold.key.clone(), hold.clone());
+        let slot = self.held.entry(hold.provider.clone()).or_default();
+        *slot = slot.saturating_add(hold.bound_microusd);
+        self.held_total = self.held_total.saturating_add(hold.bound_microusd);
         Ok(true)
     }
 
@@ -202,6 +222,10 @@ impl SpendLedger {
         if self.move_hold(&hold, at_ms, true).is_err() {
             let _ = self.move_hold(&hold, hold.placed_at_ms, true);
         }
+        if let Some(slot) = self.held.get_mut(&hold.provider) {
+            *slot = slot.saturating_sub(hold.bound_microusd);
+        }
+        self.held_total = self.held_total.saturating_sub(hold.bound_microusd);
         Some(hold)
     }
 
@@ -213,22 +237,13 @@ impl SpendLedger {
     /// What is set aside for one provider's open holds, in micro-USD.
     #[must_use]
     pub fn provider_held_microusd(&self, provider: &str) -> u64 {
-        self.holds
-            .values()
-            .filter(|hold| hold.provider == provider)
-            .fold(0_u64, |sum, hold| sum.saturating_add(hold.bound_microusd))
+        self.held.get(provider).copied().unwrap_or(0)
     }
 
-    /// What is set aside for every open hold, in micro-USD. This is the
-    /// balance of the holds account.
+    /// What is set aside for every open hold, in micro-USD.
     #[must_use]
     pub fn held_microusd(&self) -> u64 {
-        self.book
-            .balance_for(&self.holds_payable)
-            .ok()
-            .map_or(0, |balance| {
-                u64::try_from(balance.minor_units()).unwrap_or(u64::MAX)
-            })
+        self.held_total
     }
 
     /// Posts or reverses the transaction behind a hold.
@@ -318,6 +333,9 @@ impl SpendLedger {
                 let transaction =
                     entry(date, record, &expense, &self.payable, amount).map_err(failed)?;
                 self.book.post(transaction);
+                let slot = self.spent.entry(record.provider.clone()).or_default();
+                *slot = slot.saturating_add(cost);
+                self.spent_total = self.spent_total.saturating_add(cost);
             }
         }
 
@@ -348,42 +366,47 @@ impl SpendLedger {
     /// What one provider has spent, in micro-USD.
     #[must_use]
     pub fn provider_microusd(&self, provider: &str) -> u64 {
-        self.expense
-            .get(provider)
-            .and_then(|account| self.book.balance_for(account).ok())
-            .map_or(0, |balance| {
-                u64::try_from(balance.minor_units()).unwrap_or(u64::MAX)
-            })
+        self.spent.get(provider).copied().unwrap_or(0)
     }
 
-    /// What every provider has spent together, in micro-USD. This is the
-    /// balance owed to providers, the other side of every expense.
+    /// What every provider has spent together, in micro-USD.
     #[must_use]
     pub fn total_microusd(&self) -> u64 {
-        self.book
-            .balance_for(&self.payable)
-            .ok()
-            .map_or(0, |balance| {
-                u64::try_from(balance.minor_units()).unwrap_or(u64::MAX)
-            })
+        self.spent_total
     }
 
     /// Spending split by provider, in the form the budget functions take.
     #[must_use]
     pub fn spend(&self) -> Spend {
         Spend::from_priced(
-            self.expense
-                .keys()
-                .map(|provider| (provider.clone(), self.provider_microusd(provider))),
+            self.spent
+                .iter()
+                .map(|(provider, spent)| (provider.clone(), *spent)),
             self.unpriced.iter().cloned(),
         )
     }
 
-    /// Whether total debits equal total credits. Always true unless the
-    /// arithmetic overflowed.
+    /// Whether the book balances and agrees with the running balances:
+    /// total debits equal total credits, what is owed to providers is what
+    /// has been spent, each provider's expense account is its spending, and
+    /// the holds account is what is set aside.
+    ///
+    /// Walks every transaction, so it is for checks and tests, not for the
+    /// path of a request. False only if the arithmetic overflowed.
     #[must_use]
     pub fn is_balanced(&self) -> bool {
+        let balance = |account: &Account| {
+            self.book
+                .balance_for(account)
+                .ok()
+                .and_then(|balance| u64::try_from(balance.minor_units()).ok())
+        };
         self.book.is_balanced().unwrap_or(false)
+            && balance(&self.payable) == Some(self.spent_total)
+            && balance(&self.holds_payable) == Some(self.held_total)
+            && self.expense.iter().all(|(provider, account)| {
+                balance(account) == Some(self.provider_microusd(provider))
+            })
     }
 
     /// The expense account of one provider, created on first use.
@@ -629,8 +652,8 @@ mod tests {
         ledger.post(&record("a", "claude", Some(u64::MAX))).unwrap();
         ledger.post(&record("b", "claude", Some(1))).unwrap();
 
-        // The balance is held in 128 bits; what is reported saturates.
+        // The book holds the balance in 128 bits; what is reported saturates.
         assert_eq!(ledger.provider_microusd("claude"), u64::MAX);
-        assert!(ledger.is_balanced());
+        assert_eq!(ledger.total_microusd(), u64::MAX);
     }
 }

@@ -9,7 +9,6 @@ use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
 use super::{check_budget, reserve_budget, CompactionGate, RoundResult, ToolSpec};
-use crate::accounting::ReleaseBudget;
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -243,13 +242,15 @@ impl TurnDriver {
         // With a budget that keeps a ledger, the most this request can cost
         // is set aside before it is sent. A refusal here costs nothing and
         // is not a round: nothing has been sent or recorded.
-        if let Some(accountant) = &self.accountant {
-            if let Err(refused) =
-                reserve_budget(accountant, name, configured_model(), &request).await
-            {
-                return Event::Unserved(Unserved::Rejected(refused));
+        let hold = match &self.accountant {
+            Some(accountant) => {
+                match reserve_budget(accountant, name, configured_model(), &request).await {
+                    Ok(hold) => Some(hold),
+                    Err(refused) => return Event::Unserved(Unserved::Rejected(refused)),
+                }
             }
-        }
+            None => None,
+        };
 
         let span = self.turn.round(
             name,
@@ -276,6 +277,7 @@ impl TurnDriver {
             request,
             &self.turn_id,
             Some(&self.line),
+            hold,
         )
         .await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -297,19 +299,6 @@ impl TurnDriver {
         } else {
             metrics::OUTCOME_OK
         };
-        // A round that ended in an error may never have reported usage, and
-        // then nothing would settle what was set aside for it. Give it back.
-        // If the provider did report usage, the hold is already settled or
-        // will be replaced by the real cost, and this changes nothing.
-        if stop_reason == StopReason::Error {
-            if let Some(accountant) = &self.accountant {
-                accountant
-                    .send(ReleaseBudget {
-                        key: correlation_id.to_string(),
-                    })
-                    .await;
-            }
-        }
         metrics::record_request_duration(name, model, outcome, elapsed);
         span.finish(&usage, stop_reason, outcome, model);
         if let Some(recorder) = &self.recorder {

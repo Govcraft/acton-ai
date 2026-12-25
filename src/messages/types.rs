@@ -447,6 +447,36 @@ pub struct UsageReport {
     pub usage: Usage,
 }
 
+/// Broadcast once when a request to a provider is over, after any
+/// [`UsageReport`] for it and before its [`LLMStreamEnd`].
+///
+/// It says what is known about whether the request cost anything, which the
+/// token counts alone cannot: a request that was cancelled or broke partway
+/// reports few or no tokens and may still be billed. A budget that keeps a
+/// ledger uses it to settle what it set aside for the request.
+#[acton_message]
+#[derive(Serialize, Deserialize)]
+pub struct RoundSettled {
+    /// Correlation ID of the request.
+    pub correlation_id: CorrelationId,
+    /// What is known about its cost.
+    pub outcome: RoundOutcome,
+}
+
+/// What is known about the cost of a finished request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoundOutcome {
+    /// The provider answered in full. Its usage report is the cost.
+    Served,
+    /// The request was sent and did not finish cleanly: it was cancelled,
+    /// the connection failed, or the stream broke. The provider may have
+    /// billed for it and the tokens reported, if any, may be short.
+    Unknown,
+    /// The request was never sent, or the provider refused it with an error
+    /// before producing anything. It cost nothing.
+    NotServed,
+}
+
 /// Result of executing a tool call, broadcast after `PromptBuilder::collect`
 /// runs the tool. Consumers (e.g. the chat REPL) render this inline so the
 /// user can see tool success/failure in the same timeline as the

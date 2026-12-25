@@ -308,7 +308,7 @@ fn budget_run(root: &Path, checks: &mut Checks) -> Result<(), Failure> {
             report["requests_before_refusal"]
         ),
     );
-    // The budget sets the most a request can cost aside before sending it,
+    // The budget sets an estimate of the most a request can cost aside first,
     // so spending stops short of the cap instead of one request past it.
     let spent = report["spent_usd"].as_f64().unwrap_or(f64::NAN);
     checks.check(
