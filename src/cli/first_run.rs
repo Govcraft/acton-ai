@@ -268,10 +268,7 @@ mod tests {
         let provider = &config.providers["ollama"];
         assert_eq!(provider.provider_type, "ollama");
         assert_eq!(provider.model, "a-model");
-        assert_eq!(
-            provider.base_url.as_deref(),
-            Some("http://localhost:11500")
-        );
+        assert_eq!(provider.base_url.as_deref(), Some("http://localhost:11500"));
         assert_eq!(provider.api_key_env, None);
         assert!(settles(&config, |_| false).is_ok());
     }
