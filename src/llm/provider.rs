@@ -6,15 +6,16 @@
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, StopReason, SystemEvent, Usage, UsageReport,
+    LLMStreamToolCall, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage, UsageReport,
 };
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
-    build_client, LLMClient, LLMError, LLMStreamEvent, ProviderConfig, SamplingParams,
+    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
+    SamplingParams,
 };
 use acton_reactive::prelude::*;
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +32,13 @@ pub struct InitLLMProvider {
     pub name: String,
     /// Provider configuration
     pub config: ProviderConfig,
+    /// The client to send requests through, when the application supplies
+    /// its own. `None` builds the client the configuration describes.
+    ///
+    /// The client travels in this message and the actor keeps it from then
+    /// on: there is no registry of clients to look one up in, and nothing
+    /// else holds it unless the application kept its own clone of the `Arc`.
+    pub client: Option<Arc<dyn LLMClient>>,
 }
 
 /// Internal message for processing queued requests.
@@ -206,6 +214,10 @@ pub struct LLMProvider {
     pub config: Option<ProviderConfig>,
     /// The LLM client (trait object for provider abstraction)
     client: Option<Arc<dyn LLMClient>>,
+    /// Whether the application supplied the client. The provider then
+    /// enforces the configured timeout itself, which the built-in clients
+    /// do in their HTTP layer.
+    client_supplied: bool,
     /// A second client bound to `config.fallback_model`, built at init.
     ///
     /// The model is fixed when a client is constructed, so degrading to a
@@ -276,6 +288,43 @@ impl LLMProvider {
         name: impl Into<String>,
         config: ProviderConfig,
     ) -> ActorHandle {
+        Self::spawn_inner(runtime, name.into(), config, None).await
+    }
+
+    /// Spawns the LLM Provider actor around a client the application
+    /// supplies.
+    ///
+    /// Everything the provider does around a request applies to this client
+    /// exactly as it does to the built-in ones: the rate limit and its queue,
+    /// retries of an error that carries a retry-after, the circuit breaker,
+    /// failover, cancellation, usage reports and telemetry. `config` supplies
+    /// those settings and the model name they are reported under; start from
+    /// [`ProviderConfig::custom`].
+    ///
+    /// The provider calls the client from a task it tracks, never from inside
+    /// a message handler, and drops the client's future when a request is
+    /// cancelled or the provider stops. A client must therefore be safe to
+    /// drop at any `.await`.
+    ///
+    /// `config.fallback_model` is ignored here, with an error in the log: a
+    /// second client for another model is something only the application can
+    /// build. [`ActonAIBuilder::provider_client`](crate::facade::ActonAIBuilder::provider_client)
+    /// refuses that combination at launch.
+    pub async fn spawn_with_client(
+        runtime: &mut ActorRuntime,
+        name: impl Into<String>,
+        config: ProviderConfig,
+        client: Arc<dyn LLMClient>,
+    ) -> ActorHandle {
+        Self::spawn_inner(runtime, name.into(), config, Some(client)).await
+    }
+
+    async fn spawn_inner(
+        runtime: &mut ActorRuntime,
+        name: String,
+        config: ProviderConfig,
+        client: Option<Arc<dyn LLMClient>>,
+    ) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<LLMProvider>("llm_provider".to_string());
 
         // Set up lifecycle hooks
@@ -311,8 +360,9 @@ impl LLMProvider {
         // Initialize with config
         handle
             .send(InitLLMProvider {
-                name: name.into(),
+                name,
                 config,
+                client,
             })
             .await;
 
@@ -327,27 +377,43 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let config = envelope.message().config.clone();
         let name = envelope.message().name.clone();
 
+        let supplied = envelope.message().client.clone();
+
         // A second client for the degraded model, built here so the rate-limit
         // path can switch to it without doing any construction work while a
-        // request is waiting.
-        let fallback_client = config.fallback_model.as_ref().and_then(|model| {
-            let degraded = config.clone().with_model(model);
-            match build_client(&degraded) {
-                Ok(client) => Some(client),
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        fallback_model = %model,
-                        "Failed to create the fallback-model client; rate limits will queue \
-                         instead of degrading"
-                    );
-                    None
+        // request is waiting. A supplied client has no second model to
+        // switch to: the runtime cannot build another one of it.
+        let fallback_client = match (&config.fallback_model, &supplied) {
+            (None, _) => None,
+            (Some(model), Some(_)) => {
+                tracing::error!(
+                    fallback_model = %model,
+                    "a fallback model cannot be used with a supplied client; rate limits \
+                     will queue instead of degrading"
+                );
+                None
+            }
+            (Some(model), None) => {
+                let degraded = config.clone().with_model(model);
+                match build_client(&degraded) {
+                    Ok(client) => Some(client),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            fallback_model = %model,
+                            "Failed to create the fallback-model client; rate limits will \
+                             queue instead of degrading"
+                        );
+                        None
+                    }
                 }
             }
-        });
+        };
 
-        match build_client(&config) {
+        let client_supplied = supplied.is_some();
+        match supplied.map_or_else(|| build_client(&config), Ok) {
             Ok(client) => {
+                actor.model.client_supplied = client_supplied;
                 let provider_name = client.provider_name();
                 actor.model.client = Some(client);
                 actor.model.fallback_client = fallback_client;
@@ -385,6 +451,18 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     "Provider not configured",
                 ));
             };
+
+            // An image no provider can be sent is the caller's mistake, not
+            // the provider's. Refused here, before the circuit breaker and
+            // the rate limiter are consulted, it costs nobody else anything.
+            if let Err(error) = acton_llm::validate_images(&request.messages) {
+                tracing::warn!(
+                    correlation_id = %correlation_id,
+                    error = %error,
+                    "Rejecting request - it carries an image that cannot be sent"
+                );
+                return Reply::try_err(error);
+            }
 
             let now = Instant::now();
 
@@ -529,6 +607,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 // this round — and its caller is blocked on the terminal
                 // event. Refusing a request is only fail-fast if the caller
                 // finds out fast.
+                settle_round(&broker, &correlation_id, RoundOutcome::NotServed).await;
                 broker
                     .broadcast(LLMStreamEnd {
                         correlation_id,
@@ -572,6 +651,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let broker = actor.broker().clone();
         let end = failed_round(correlation_id.clone(), configured_model(actor));
         Reply::pending(async move {
+            settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
         })
     });
@@ -679,6 +759,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let broker = actor.broker().clone();
         let end = failed_round(request.correlation_id, configured_model(actor));
         Reply::pending(async move {
+            // Every attempt was answered with a rate limit.
+            settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
         })
     });
@@ -874,6 +956,13 @@ fn dispatch_request(
         .as_ref()
         .is_none_or(|config| config.streaming);
 
+    let deadline = actor
+        .model
+        .client_supplied
+        .then(|| actor.model.config.as_ref().map(|config| config.timeout))
+        .flatten()
+        .map(|allowed| (tokio::time::Instant::now() + allowed, allowed));
+
     let dispatch = actor.model.next_dispatch;
     actor.model.next_dispatch += 1;
     let (cancel, mut cancelled) = oneshot::channel();
@@ -896,6 +985,7 @@ fn dispatch_request(
         sampling,
         attempts,
         pending_event,
+        deadline,
     };
 
     ctx.provider.tracker().spawn(async move {
@@ -1030,6 +1120,9 @@ struct DispatchContext {
     /// An event to publish before the request goes out, if this dispatch is
     /// itself news — currently only model degradation.
     pending_event: Option<FailoverEvent>,
+    /// When this request must be finished by, and the allowance that was
+    /// counted from. Set only for a client the application supplied.
+    deadline: Option<(tokio::time::Instant, Duration)>,
 }
 
 /// Whether an in-band stream error event names a failure worth re-running.
@@ -1060,17 +1153,84 @@ enum Halted {
 /// and finishes any accounting in progress. Must not be called again once it
 /// has returned [`Halted`].
 async fn await_http<T>(
+    ctx: &DispatchContext,
     cancelled: &mut oneshot::Receiver<()>,
     operation: impl std::future::Future<Output = Result<T, LLMError>>,
 ) -> Result<T, Halted> {
+    // A client is code the provider does not control. If it panics, the
+    // task this runs on would end without a terminal event and the caller
+    // would wait forever, with the breaker and the failover chain none the
+    // wiser. Caught here, a panic is one more way for a request to fail.
+    let operation = std::panic::AssertUnwindSafe(operation).catch_unwind();
+    // The built-in clients enforce the configured timeout in their HTTP
+    // layer. A supplied client has no such layer the provider can see, so
+    // the provider holds the deadline for it: one for the whole request,
+    // from dispatch to the last piece of the answer.
+    let deadline = async {
+        match ctx.deadline {
+            Some((at, _)) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         signal = cancelled => Err(match signal {
             Ok(()) => Halted::Cancelled,
             // The provider dropped its end, so it is gone.
             Err(_) => Halted::Failed(LLMError::shutting_down()),
         }),
-        result = operation => result.map_err(Halted::Failed),
+        () = deadline => Err(Halted::Failed(LLMError::timeout(
+            ctx.deadline.map_or(Duration::ZERO, |(_, allowed)| allowed),
+        ))),
+        result = operation => match result {
+            Ok(result) => result.map_err(Halted::Failed),
+            Err(panic) => Err(Halted::Failed(LLMError::api_error(
+                500,
+                format!("the model client panicked: {}", panic_message(&*panic)),
+                None,
+            ))),
+        },
     }
+}
+
+/// Tells whoever keeps the books what is known about a finished request's
+/// cost. Sent before the round's terminal event, so the books are settled
+/// before the caller hears the round is over.
+async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outcome: RoundOutcome) {
+    broker
+        .broadcast(RoundSettled {
+            correlation_id: correlation_id.clone(),
+            outcome,
+        })
+        .await;
+}
+
+/// What a request that failed before any response says about its cost.
+///
+/// An error the provider answered with cost nothing, and neither did a
+/// connection that could not be made, because then nothing was sent. A
+/// timeout or a connection lost after the request went out says nothing
+/// either way: the provider may have received it and worked on it.
+fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
+    if error.never_sent() {
+        return RoundOutcome::NotServed;
+    }
+    match error.kind {
+        acton_llm::LLMErrorKind::RateLimited { .. }
+        | acton_llm::LLMErrorKind::ApiError { .. }
+        | acton_llm::LLMErrorKind::AuthenticationFailed { .. }
+        | acton_llm::LLMErrorKind::InvalidRequest { .. }
+        | acton_llm::LLMErrorKind::ModelOverloaded { .. } => RoundOutcome::NotServed,
+        _ => RoundOutcome::Unknown,
+    }
+}
+
+/// What a panic said, when it said it in words.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 /// The terminal event of a round that produced nothing and spent nothing.
@@ -1099,6 +1259,20 @@ fn configured_model(actor: &ManagedActor<Started, LLMProvider>) -> String {
 }
 
 /// Processes a streaming request using the unified LLMClient trait.
+/// The request a client is handed: borrowed views of what the actor's
+/// request message holds, so nothing is copied to make the call.
+fn client_request<'a>(
+    request: &'a LLMRequest,
+    tools: Option<&'a [crate::messages::ToolDefinition]>,
+    sampling: Option<&'a SamplingParams>,
+) -> ClientRequest<'a> {
+    let mut client_request = ClientRequest::new(&request.messages);
+    client_request.tools = tools;
+    client_request.sampling = sampling;
+    client_request.tool_choice = request.tool_choice.as_ref();
+    client_request
+}
+
 async fn process_streaming_request(
     ctx: &DispatchContext,
     request: &LLMRequest,
@@ -1126,13 +1300,9 @@ async fn process_streaming_request(
 
     // Start streaming request
     match await_http(
+        ctx,
         cancelled,
-        client.send_streaming_request(
-            &request.messages,
-            tools,
-            sampling,
-            request.tool_choice.as_ref(),
-        ),
+        client.send_streaming_request(client_request(request, tools, sampling)),
     )
     .await
     {
@@ -1151,7 +1321,10 @@ async fn process_streaming_request(
             // what keeps a long stream from re-recording on every chunk.
             let mut awaiting_first_token = Some(stream_started);
 
-            while let Some(result) = await_http(cancelled, stream.try_next()).await.transpose() {
+            while let Some(result) = await_http(ctx, cancelled, stream.try_next())
+                .await
+                .transpose()
+            {
                 match result {
                     Ok(event) => {
                         match event {
@@ -1214,6 +1387,10 @@ async fn process_streaming_request(
                                 stop_reason = StopReason::Error;
                                 break;
                             }
+                            // An event kind added to the client surface
+                            // later is ignored until the provider learns
+                            // what to do with it.
+                            _ => {}
                         }
                     }
                     Err(Halted::Cancelled) => {
@@ -1262,6 +1439,14 @@ async fn process_streaming_request(
             // includes it. The caller walking away is no evidence for or
             // against the provider, so the breaker hears nothing about it.
             report_usage(ctx, request, usage).await;
+            // A stream that was cut short may be billed for more than it
+            // reported, so only a clean end counts as a known cost.
+            let outcome = if stop_reason == StopReason::Error {
+                RoundOutcome::Unknown
+            } else {
+                RoundOutcome::Served
+            };
+            settle_round(broker, correlation_id, outcome).await;
             if !was_cancelled {
                 ctx.provider.send(RequestOutcome { succeeded }).await;
             }
@@ -1292,6 +1477,8 @@ async fn process_streaming_request(
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            // It was sent. Whether the provider worked on it is not known.
+            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -1320,6 +1507,7 @@ async fn process_streaming_request(
             // caller-side re-dispatch exists only for streams that died after
             // they started.
             if !will_retry {
+                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                     .await;
@@ -1341,13 +1529,9 @@ async fn process_non_streaming_request(
     let tools = request.tools.as_deref();
 
     match await_http(
+        ctx,
         cancelled,
-        client.send_request(
-            &request.messages,
-            tools,
-            ctx.sampling.as_ref(),
-            request.tool_choice.as_ref(),
-        ),
+        client.send_request(client_request(request, tools, ctx.sampling.as_ref())),
     )
     .await
     {
@@ -1357,6 +1541,7 @@ async fn process_non_streaming_request(
 
             // Settled before the round ends, as for a streamed one.
             report_usage(ctx, request, usage).await;
+            settle_round(broker, correlation_id, RoundOutcome::Served).await;
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
 
             broker
@@ -1383,6 +1568,8 @@ async fn process_non_streaming_request(
         }
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
+            // It was sent. Whether the provider worked on it is not known.
+            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -1398,6 +1585,7 @@ async fn process_non_streaming_request(
             let will_retry = e.retry_after().is_some();
             report_failure(ctx, request, &e).await;
             if !will_retry {
+                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                     .await;
@@ -1408,10 +1596,20 @@ async fn process_non_streaming_request(
 
 /// Estimates the number of tokens in a request.
 fn estimate_tokens(request: &LLMRequest) -> u32 {
-    // Rough estimate: 4 characters per token
-    let char_count: usize = request.messages.iter().map(|m| m.content.len()).sum();
+    // Rough estimate: 4 characters per token, and a flat figure per image.
+    // The length of an image's data says nothing about what it costs.
+    let (chars, images) =
+        request
+            .messages
+            .iter()
+            .fold((0_usize, 0_usize), |(chars, images), message| {
+                (
+                    chars + message.content.text_len(),
+                    images + message.content.images().count(),
+                )
+            });
 
-    u32::try_from(char_count / 4).unwrap_or(u32::MAX)
+    u32::try_from(chars / 4 + images * acton_llm::DEFAULT_IMAGE_TOKENS).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

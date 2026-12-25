@@ -1,18 +1,37 @@
 //! Shared conversation, tool and usage types.
 
+use crate::content::Content;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 // =============================================================================
 // Conversation Messages
 // =============================================================================
 
 /// A message in a conversation.
+///
+/// The content is text, images, or both in order. A string converts into
+/// it, so text-only code reads as it always has:
+///
+/// ```
+/// use acton_llm::{Content, Image, Message};
+///
+/// let question = Message::user("What is Rust?");
+/// assert_eq!(question.text(), "What is Rust?");
+///
+/// let with_image = Message::user(
+///     Content::new()
+///         .image(Image::from_url("https://example.com/chart.png"))
+///         .text("What does this chart show?"),
+/// );
+/// assert!(with_image.content.has_images());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     /// The role of the message sender
     pub role: MessageRole,
-    /// The content of the message
-    pub content: String,
+    /// The content of the message: text, images, or both in order.
+    pub content: Content,
     /// Optional tool calls in this message
     pub tool_calls: Option<Vec<ToolCall>>,
     /// ID of the tool call this message responds to
@@ -22,7 +41,7 @@ pub struct Message {
 impl Message {
     /// Creates a new user message.
     #[must_use]
-    pub fn user(content: impl Into<String>) -> Self {
+    pub fn user(content: impl Into<Content>) -> Self {
         Self {
             role: MessageRole::User,
             content: content.into(),
@@ -33,7 +52,7 @@ impl Message {
 
     /// Creates a new assistant message.
     #[must_use]
-    pub fn assistant(content: impl Into<String>) -> Self {
+    pub fn assistant(content: impl Into<Content>) -> Self {
         Self {
             role: MessageRole::Assistant,
             content: content.into(),
@@ -44,7 +63,7 @@ impl Message {
 
     /// Creates a new assistant message with tool calls.
     #[must_use]
-    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+    pub fn assistant_with_tools(content: impl Into<Content>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: MessageRole::Assistant,
             content: content.into(),
@@ -55,7 +74,7 @@ impl Message {
 
     /// Creates a new tool response message.
     #[must_use]
-    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<Content>) -> Self {
         Self {
             role: MessageRole::Tool,
             content: content.into(),
@@ -66,13 +85,21 @@ impl Message {
 
     /// Creates a new system message.
     #[must_use]
-    pub fn system(content: impl Into<String>) -> Self {
+    pub fn system(content: impl Into<Content>) -> Self {
         Self {
             role: MessageRole::System,
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
         }
+    }
+
+    /// The text of the message, without any images.
+    ///
+    /// Shorthand for [`Content::to_text`] on [`content`](Self::content).
+    #[must_use]
+    pub fn text(&self) -> Cow<'_, str> {
+        self.content.to_text()
     }
 }
 

@@ -34,6 +34,26 @@ runtime
     .await?;
 ```
 
+### Images
+
+#### `image()`
+
+```rust
+pub fn image(self, image: Image) -> Self
+```
+
+Attaches an image to the prompt, after its text. Call it once per image. When the builder has a history, the image joins the history's last user message.
+
+```rust
+let response = runtime
+    .prompt("What does this chart show?")
+    .image(Image::from_file("chart.png")?)
+    .collect()
+    .await?;
+```
+
+`prompt()` also accepts a `Content` you build yourself, for images placed between pieces of text. See [Sending images](/docs/providers-and-configuration#sending-images).
+
 ### Conversation history
 
 #### `messages()`

@@ -169,7 +169,10 @@ A run that starts and then fails leaves a file too, with `meta.status` set to
 a bad config, an unknown job or a provider that can't be set up fails before
 there is anything to record. If the file itself can't be written, the answer
 is still printed, `--json` output carries the reason in `record_error`, and
-the command exits with an error. The file holds:
+the command exits with an error. `--session` works the same way: its database
+is opened before the model is called, so one that can't be opened fails the
+run before anything is spent, and an exchange that can't be saved afterwards
+is reported in `session_error` beside the answer. The file holds:
 
 | Field | What it says |
 | --- | --- |
@@ -199,9 +202,14 @@ as it stood, with `meta.status` still `running`.
 
 Credentials in the configuration are replaced with `[redacted]`: API keys,
 MCP server environment values, telemetry headers, the user and password in a
-URL, and any argument, query parameter or `extra_body` field named like a
-credential. A secret with nothing to mark it, such as a bare value in an MCP
-server's `args`, can't be recognised. Pass those through `env`.
+URL, and any argument, query parameter, URL path part or `extra_body` field
+named like a credential. In an MCP server's `args` that covers
+`--token VALUE`, `--pass VALUE`, `--env=API_KEY=VALUE` and a header such as
+`Authorization: Bearer VALUE`. A value of 20 characters or more that is
+mostly letters and digits mixed together is removed wherever it stands, which
+also removes UUIDs and commit hashes. A short or word-like secret with
+nothing to mark it, such as a bare word in `args`, can't be recognised. Pass
+those through `env`.
 
 ## Run in an eval harness
 
@@ -288,6 +296,34 @@ acton-ai heartbeat
 # Run entries for a specific session only
 acton-ai heartbeat --session main
 ```
+
+## Serve and tick
+
+`acton-ai heartbeat` starts a whole process for each wake-up. `acton-ai serve` stays resident and runs one heartbeat pass each time a tick arrives on its introspection socket. Point the timer at `acton-ai tick` instead of a new run.
+
+If you already run `acton-ai heartbeat` from a timer or cron, remove that job when you move to `serve`. With both in place, an entry can run twice: once in the resident process and once in the one-shot run.
+
+Give each `serve` process its own `--tick-journal`. A second process pointed at a journal that is in use refuses to start. On Windows the claim is a `<journal>.lock` file beside the journal.
+
+```bash
+# Long-lived process; needs [introspection] socket_path in the config
+acton-ai serve --tick-journal /var/lib/acton-ai/ticks.jsonl
+
+# From the timer
+acton-ai tick
+```
+
+If `acton-ai tick` reports that the clock did not answer in time, the tick may still have been recorded. Check the journal before sending another.
+
+A tick carries no timestamp. The process stamps it with its own clock, numbers it, and appends it to the journal before any work starts, so a socket client can wake the process but cannot set its time. Each pass runs what was due at the tick's time and records that time as each entry's `last_run`. Ticks that queue behind a long pass fold into the latest one. A paused process still records ticks and defers the work. A draining one starts no more passes and exits.
+
+The journal holds one JSON object per line, numbered with no gaps:
+
+```json
+{"seq":1,"at":"2026-09-23T03:00:00.000000Z","kind":"tick","origin":"socket"}
+```
+
+A runtime built with a driven time source can replay a journal: time then moves only to the recorded tick times. See `acton_ai::clock`.
 
 ## Inspect and drain a runtime
 

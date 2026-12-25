@@ -726,3 +726,84 @@ async fn a_run_that_is_killed_leaves_its_record_and_trajectory() {
     assert_eq!(trajectory["final_metrics"]["total_completion_tokens"], 150);
     assert_eq!(trajectory["extra"]["acton_ai"]["meta"]["status"], "running");
 }
+
+// =============================================================================
+// --image
+// =============================================================================
+
+/// The signature is all the media type check reads.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[tokio::test]
+async fn an_image_given_to_a_job_is_sent_and_kept_in_the_record() {
+    let server = MockServer::start(vec![Round::text("a chart of sales")]).await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("chart.png"), PNG).expect("the image is written");
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "run-job",
+            "unapproved",
+            "--image",
+            "chart.png",
+            "--record",
+            "run.json",
+        ],
+        "",
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+
+    // On the wire: the image first, then the job's message.
+    let request = &server.requests()[0];
+    let user = request["messages"]
+        .as_array()
+        .expect("the request carries messages")
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("the user message is sent");
+    assert_eq!(user["content"][0]["type"], "image_url");
+    let url = user["content"][0]["image_url"]["url"]
+        .as_str()
+        .expect("the image is a data URI");
+    assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    assert_eq!(user["content"][1]["text"], "Go.");
+
+    // In the record: the same message, image included, so the run can be
+    // read back as it was sent.
+    let record = read(&dir.path().join("run.json"));
+    let sent = record
+        .request_messages(0)
+        .expect("the first request exists");
+    let user = sent
+        .iter()
+        .find(|message| message.role == acton_ai::messages::MessageRole::User)
+        .expect("the record has the user message");
+    assert_eq!(user.text(), "Go.");
+    let images: Vec<_> = user.content.images().collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].media_type(), Some("image/png"));
+    assert_eq!(images[0].to_url(), url);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_an_image_stops_the_job_before_any_request() {
+    let server = MockServer::start(vec![Round::text("never asked")]).await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("notes.txt"), "not an image").expect("the file is written");
+
+    let output = acton(
+        dir.path(),
+        &["run-job", "unapproved", "--image", "notes.txt"],
+        "",
+    )
+    .await;
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("notes.txt"), "{stderr}");
+    assert!(stderr.contains("--image"), "{stderr}");
+    assert_eq!(server.requests().len(), 0, "nothing may have been sent");
+}

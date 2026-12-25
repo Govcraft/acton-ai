@@ -14,9 +14,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
 - The [crash recovery example](examples/crash_recovery.rs) kills an agent
   mid-task, restarts it and checks the result: no finished tool call ran
-  twice, the audit trail verifies and the spending cap refuses. It runs
-  without a model, and it reports one limit: a budget is counted per process,
-  so a restart does not count what was spent before it.
+  twice, the audit trail verifies, the spending cap counts what was spent
+  before the kill, and spending never passes the cap. It runs without a model.
+- A budget can keep its spending in a file, so the cap survives a restart:
+  `Budget::usd(5.00).ledger("spend.db")`, or `ledger = "spend.db"` under
+  `[budget]`. Each request is posted to a double-entry ledger built on
+  [beankeeper](https://crates.io/crates/beankeeper) and written to the file
+  before the next request is checked against it on restart. The cap covers
+  everything in the file and does not reset on its own. Without `ledger`,
+  nothing changes. See `acton_inference_accounting::SpendLedger` for the
+  ledger alone.
+- A budget with a ledger refuses a request before it could cross the cap.
+  Before a request is sent, an estimate of the most it can cost is set aside:
+  its estimated input plus the provider's whole `max_tokens` of output. A
+  request whose estimate does not fit under a cap is refused, not queued,
+  with the new `BudgetWouldBeExceeded` error, for which `is_budget_exceeded()`
+  is also true. Summaries requested by compaction are covered too. The real
+  cost replaces the hold when the request finishes cleanly. A request that
+  was sent and cancelled, cut off, or answered without usage is charged the
+  whole hold, because what it cost is not known. A request the provider
+  refused, or that could not connect at all, gives its hold back. A hold
+  left by a process that died is counted in full on restart. Set `max_tokens` to what you expect to need: a large
+  limit makes every estimate large. The estimate is not a guarantee: a
+  request can cost more than was set aside, and is then charged what it cost.
+- A ledger file belongs to one process at a time. A second runtime that names
+  a file in use fails to launch.
+- Providers broadcast `RoundSettled` when a request is over, saying whether it
+  was served, not served, or sent with an unknown outcome.
 - `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
   Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
 - The CLI adds the project's `AGENTS.md` files to the system prompt of every
@@ -49,6 +73,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   commands the tool runs.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- `acton_ai::clock` makes time an input. A `TimeSource` is the wall clock or
+  a driven timeline that moves only when told to. A `ClockActor` numbers each
+  tick, stamps it, appends it to an optional JSONL journal and then broadcasts
+  `Ticked`. The builder adds `time_source`, `tick_journal` and `on_tick`. The
+  runtime adds `now`, `time_source`, `tick` and `replay_journal`.
+- `acton-ai serve` stays resident and runs one heartbeat pass per tick,
+  against the tick's time. `acton-ai tick` asks it for one over the
+  introspection socket. A tick carries no timestamp, so a socket client
+  cannot set the process's time. Heartbeat reports name the `tick` that
+  started them.
+- A tick journal has one writer. A second process given a journal that is
+  in use refuses to start. A line left unfinished by a crash is removed when
+  the journal is next opened.
 - One agent can call another as a tool. A `Delegate` offers an `Agent` to a
   model, which calls it with a task; the agent runs the task as a turn of its
   own and its answer is the tool's result. Give one to an agent with
@@ -62,6 +99,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out when empty, so existing trails still verify.
 - `AddDelegate` gives a running agent another agent to call, for agents that
   call each other.
+- Messages can carry images. `PromptBuilder::image` attaches one to a prompt,
+  and `ActonAI::prompt` and `Conversation::send` accept a `Content` of text
+  and images in any order. Build an `Image` from a file, bytes, base64 or a
+  URL. The Anthropic and OpenAI-compatible clients send them.
+- `chat --image PATH` and `run-job --image PATH` send image files with the
+  message. Both can be repeated.
+- `ActonAIBuilder::provider_client` registers your own `LLMClient` as a
+  provider, with `ProviderConfig::custom` for its settings. Rate limits,
+  retries, the circuit breaker, failover, cancellation, usage and the run
+  record apply to it as they do to the built-in clients.
+  `LLMProvider::spawn_with_client` does the same for one provider actor. See
+  the new Custom Model Clients guide and `examples/custom_client.rs`.
+- Sessions, checkpoints and run records keep a message's images. A turn's
+  checkpoint fingerprint covers them.
+- The context window counts each image as 1,600 tokens. Set another figure
+  with `with_image_tokens` on `CharRatioEstimator` or `TiktokenEstimator`.
+- `acton-llm` has a `client` feature that provides `LLMClient` without the
+  HTTP clients, and re-exports `async_trait`.
 - New public items in the CLI's Rust API: `cli::approval`, `cli::trust`,
   `config::ApprovalMode`, `CliFileConfig::{approval, agents_md, record}`,
   `SandboxFileConfig::enabled` with `is_enabled`,
@@ -97,7 +152,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   version of Landlock only.
 - `acton-ai config` and the run record remove credentials from URLs, MCP
   server arguments and `extra_body` fields, as well as the fields they
-  already covered.
+  already covered. In MCP server arguments that includes a header such as
+  `Authorization: Bearer VALUE`, a nested `--env=API_KEY=VALUE`, short flags
+  such as `--pass VALUE`, and a token in a URL's path. A long value of
+  letters and digits mixed together is removed wherever it stands.
+- Keys typed or pasted before an approval question appears no longer answer
+  it. A large paste could leave part of itself waiting in the terminal, and
+  its next character was read as the answer.
+- A file tool refuses a symlink that points at a denied file, such as a link
+  named `notes.txt` to `.env` or to `.git/config`. Denied patterns were
+  checked only in the path as written.
+- File tools work in a workspace whose own path contains `.git`, `.env` or
+  `..`, such as `/srv/site.github.io`. Every path under it was refused, and
+  `grep` and `glob` returned nothing without saying why. Denied patterns are
+  now looked for inside the workspace only.
+- `run-job --session` opens the session's database before the model is
+  called. With a database that could not be opened, the run was paid for
+  first, and `--json` printed the answer and then an error object. An
+  exchange that cannot be saved after the answer is now reported in
+  `session_error` in the same object.
 - Tools reach the model in the same order on every run. Built-in, MCP and
   skill tools were kept in unordered maps, so two runs with the same seed
   sent different prompts and a provider's prompt cache could not hit. They
@@ -124,8 +197,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
+- **Breaking:** Persistence functions that read SQLite's `datetime('now')`
+  take the time as an `EventTime` argument: `save_agent_state`,
+  `touch_session`, `create_heartbeat_entry`, `list_due_entries`,
+  `list_entries_for_session`, `update_entry_after_run` and `save_checkpoint`.
+- Audit records, checkpoints, session activity and heartbeat reports take
+  their timestamps from the runtime's `TimeSource`.
+  `MemoryStore::spawn_with_time_source` and `AuditLog::spawn_with_time_source`
+  do the same for a store or log started by hand. The run record, stored
+  memories and SQLite's default `created_at` columns still read the wall
+  clock.
+- `ActonAIErrorKind` adds `Clock`.
 - **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
   `run-job` and `heartbeat` take the run's trust settings as a new argument.
+- `grep` skips everything under a hidden directory, one whose name starts
+  with `.`, such as `.github` or `.cache`. It skipped hidden files before,
+  but searched ordinary files inside hidden directories. To search one, name
+  it in `path`. A name containing `.git` or `.env` is still refused.
 - A CLI run with no provider configured now says to run `acton-ai init`.
 - **Breaking:** `ToolInvocation`, which the approval hook receives, has two new
   fields, `agent` and `delegated_by`. Code that builds one by hand must set
@@ -157,11 +245,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed fails with `ActonAIErrorKind::ProviderError`. Both were
   `PromptFailed`. The trace outcome for the first is `tool_rounds_exceeded`.
 
+- **Breaking:** `Message::content` is a `Content`, an ordered list of text and
+  image parts, in place of a `String`. Constructors still take text. Read
+  text with `Message::text()`. A text-only message serializes as the same
+  JSON as before, so stored histories, checkpoints and records read back
+  unchanged.
+- **Breaking:** `LLMClient::send_request` and `send_streaming_request` take
+  one `ClientRequest` in place of four arguments, and
+  `send_streaming_request` has a default. `LLMClientResponse` is built with
+  `LLMClientResponse::new`. `LLMStreamEvent`, `LLMClientResponse` and
+  `ProviderType` are non-exhaustive.
+- **Breaking:** `InitLLMProvider` has a `client` field. Pass `None` to build
+  the client the configuration describes.
+- Trimming history to fit the context window always keeps the newest exchange.
+  One that exceeded the budget on its own was dropped, which sent the model
+  an empty conversation.
+- The sessions database moves to schema version 4, which adds one nullable
+  column to `messages`. Existing rows are not changed.
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its
   [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).
 - **Breaking:** `mcp::launch::spawn_mcp_supervisor` returns a
   `SupervisorHandle`, and `spawn_mcp_server` takes one.
+- **Breaking:** The minimum Rust version of `acton-ai` and
+  `acton-inference-accounting` is 1.91, up from 1.89.
+- **Breaking:** `BudgetDecision` has two new variants, `LedgerUnavailable`
+  and `WouldExceed`; `ActonAIErrorKind` has a new variant,
+  `BudgetWouldBeExceeded`; and `BudgetFileConfig` has a new field, `ledger`.
 
 ## 0.42.0 - 2026-12-21
 

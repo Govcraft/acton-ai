@@ -7,7 +7,8 @@ use crate::llm::SamplingParams;
 use crate::stream::CollectedResponse;
 use crate::types::{AgentId, CorrelationId, TaskId, TurnId};
 pub use acton_llm::{
-    Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+    Content, ContentPart, Image, ImageDetail, ImageSource, Message, MessageRole, StopReason,
+    ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -155,7 +156,7 @@ impl LLMRequest {
     /// assert!(!request.messages.is_empty());
     /// ```
     #[must_use]
-    pub fn simple(content: impl Into<String>) -> Self {
+    pub fn simple(content: impl Into<Content>) -> Self {
         Self {
             correlation_id: CorrelationId::new(),
             agent_id: AgentId::new(),
@@ -182,7 +183,7 @@ impl LLMRequest {
     /// assert_eq!(request.messages.len(), 2);
     /// ```
     #[must_use]
-    pub fn with_system(system: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn with_system(system: impl Into<Content>, content: impl Into<Content>) -> Self {
         Self {
             correlation_id: CorrelationId::new(),
             agent_id: AgentId::new(),
@@ -265,21 +266,21 @@ impl LLMRequestBuilder {
 
     /// Adds a system message.
     #[must_use]
-    pub fn system(mut self, content: impl Into<String>) -> Self {
+    pub fn system(mut self, content: impl Into<Content>) -> Self {
         self.messages.push(Message::system(content));
         self
     }
 
     /// Adds a user message.
     #[must_use]
-    pub fn user(mut self, content: impl Into<String>) -> Self {
+    pub fn user(mut self, content: impl Into<Content>) -> Self {
         self.messages.push(Message::user(content));
         self
     }
 
     /// Adds an assistant message.
     #[must_use]
-    pub fn assistant(mut self, content: impl Into<String>) -> Self {
+    pub fn assistant(mut self, content: impl Into<Content>) -> Self {
         self.messages.push(Message::assistant(content));
         self
     }
@@ -445,6 +446,36 @@ pub struct UsageReport {
     pub agent_id: AgentId,
     /// What the provider reported. May be [`Usage::default()`].
     pub usage: Usage,
+}
+
+/// Broadcast once when a request to a provider is over, after any
+/// [`UsageReport`] for it and before its [`LLMStreamEnd`].
+///
+/// It says what is known about whether the request cost anything, which the
+/// token counts alone cannot: a request that was cancelled or broke partway
+/// reports few or no tokens and may still be billed. A budget that keeps a
+/// ledger uses it to settle what it set aside for the request.
+#[acton_message]
+#[derive(Serialize, Deserialize)]
+pub struct RoundSettled {
+    /// Correlation ID of the request.
+    pub correlation_id: CorrelationId,
+    /// What is known about its cost.
+    pub outcome: RoundOutcome,
+}
+
+/// What is known about the cost of a finished request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoundOutcome {
+    /// The provider answered in full. Its usage report is the cost.
+    Served,
+    /// The request was sent and did not finish cleanly: it was cancelled,
+    /// the connection failed, or the stream broke. The provider may have
+    /// billed for it and the tokens reported, if any, may be short.
+    Unknown,
+    /// The request was never sent, or the provider refused it with an error
+    /// before producing anything. It cost nothing.
+    NotServed,
 }
 
 /// Result of executing a tool call, broadcast after `PromptBuilder::collect`

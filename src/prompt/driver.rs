@@ -8,7 +8,7 @@ use super::caller::Line;
 use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
-use super::{check_budget, CompactionGate, Origin, RoundResult, ToolSpec};
+use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -41,6 +41,8 @@ pub(super) struct TurnDriver {
     pub(super) accountant: Option<ActorHandle>,
     pub(super) policy: Option<ToolPolicy>,
     pub(super) audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where audit entries read their timestamps.
+    pub(super) time: crate::clock::TimeSource,
     /// `None` when this runtime does not compact.
     pub(super) compaction: Option<CompactionGate>,
     pub(super) checkpoint: CheckpointSink,
@@ -232,20 +234,34 @@ impl TurnDriver {
         // Never reused: a retry or a second provider is a separate request.
         let correlation_id = CorrelationId::new();
         let agent_id = AgentId::new();
+        let request = LLMRequest {
+            correlation_id: correlation_id.clone(),
+            agent_id: agent_id.clone(),
+            messages,
+            tools: (!self.tool_definitions.is_empty()).then(|| self.tool_definitions.clone()),
+            sampling: self.sampling.clone(),
+            tool_choice,
+        };
+
+        // With a budget that keeps a ledger, the most this request can cost
+        // is set aside before it is sent. A refusal here costs nothing and
+        // is not a round: nothing has been sent or recorded.
+        let hold = match &self.accountant {
+            Some(accountant) => {
+                match reserve_budget(accountant, name, configured_model(), &request).await {
+                    Ok(hold) => Some(hold),
+                    Err(refused) => return Event::Unserved(Unserved::Rejected(refused)),
+                }
+            }
+            None => None,
+        };
+
         let span = self.turn.round(
             name,
             &correlation_id.to_string(),
             &agent_id.to_string(),
             dispatch,
         );
-        let request = LLMRequest {
-            correlation_id: correlation_id.clone(),
-            agent_id,
-            messages,
-            tools: (!self.tool_definitions.is_empty()).then(|| self.tool_definitions.clone()),
-            sampling: self.sampling.clone(),
-            tool_choice,
-        };
 
         if let Some(recorder) = &self.recorder {
             recorder
@@ -267,6 +283,7 @@ impl TurnDriver {
             request,
             &self.turn_id,
             Some(&self.line),
+            hold,
         )
         .await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -351,6 +368,7 @@ impl TurnDriver {
             counts: self.counts.clone(),
             keeper: None,
             audit: self.audit.clone(),
+            time: self.time.clone(),
             resumed: self.resumed,
             started: Instant::now(),
             recorder: self.recorder.clone(),

@@ -2,12 +2,14 @@
 name = "acton-inference-accounting"
 version = "0.4.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT"
 description = "Token pricing, spend limits and budget decisions for model inference"
 repository = "https://github.com/Govcraft/acton-ai"
 readme = "README.md"
 
 [dependencies]
+beankeeper = "0.7.0"
+chrono = { version = "0.4.43", default-features = false }
 acton-llm = { version = "0.4.0", path = "../acton-llm", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }

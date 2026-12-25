@@ -70,6 +70,7 @@ pub mod agent;
 pub mod audit;
 pub mod checkpoint;
 pub mod cli;
+pub mod clock;
 pub mod config;
 pub mod conversation;
 pub mod error;
@@ -133,7 +134,8 @@ pub mod prelude {
     pub use crate::accounting::{
         dollars_to_microusd, Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope,
         BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
-        ProviderUsage, ScopeStatus, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
+        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, UsageSnapshot,
+        DEFAULT_WARN_AT_PERCENT,
     };
     pub use crate::actor_host::ActorHost;
     pub use crate::audit::{
@@ -147,6 +149,7 @@ pub mod prelude {
         CheckpointError, CheckpointErrorKind, CheckpointRecord, CheckpointSink, CheckpointStatus,
         ResumePlan, TurnFingerprint, TurnInputs,
     };
+    pub use crate::clock::{ClockError, ClockErrorKind, EventTime, TickOrigin, Ticked, TimeSource};
     pub use crate::config::{
         ActonAIConfig, ActonAIDefaults, AuditFileConfig, BudgetFileConfig,
         CircuitBreakerFileConfig, IntrospectionFileConfig, McpServerConfig, NamedProviderConfig,
@@ -180,11 +183,11 @@ pub mod prelude {
     };
     pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
-        AnthropicClient, CheckHealth, CircuitBreakerConfig, ExtraBody, FailoverEvent,
-        InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind,
-        LLMEventStream, LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig, ProviderHealth,
-        ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig,
-        SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest, ExtraBody,
+        FailoverEvent, InitLLMProvider, JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError,
+        LLMErrorKind, LLMEventStream, LLMProvider, LLMStreamEvent, OpenAIClient, ProviderConfig,
+        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
+        RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,

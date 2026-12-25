@@ -1,0 +1,178 @@
+//! The approval question through the real binary on a real terminal.
+//!
+//! The chat is started on a pseudo-terminal and driven the way a person's
+//! terminal would drive it, because what is being checked is which bytes
+//! the question takes for its answer.
+//!
+//! Linux only: how much a pseudo-terminal holds, and what it does with more,
+//! differs between systems, and this has only been run on Linux. The code
+//! under test is the same on every Unix.
+#![cfg(target_os = "linux")]
+mod mock_llm;
+
+use mock_llm::{MockServer, Round};
+use serde_json::json;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tempfile::TempDir;
+
+/// More than the terminal library reads at once, so some of it is still in
+/// the terminal's own queue when the question goes up.
+const PASTED: usize = 1116;
+
+fn project(server: &MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"
+        [providers.local]
+        type = "openai-compatible"
+        model = "scripted"
+        base_url = "{}"
+        api_key = "sk-test"
+        "#,
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find(haystack, needle).is_some()
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+/// Plays the person at the terminal: sends one message with a paste right
+/// behind it, has more of the paste land as the approval question goes up,
+/// answers the question with `n`, then leaves. Returns everything the chat
+/// drew.
+fn person(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut positions_reported, mut sent, mut answered, mut left) = (0, false, false, false);
+    // Reading fails once the chat exits and its end of the terminal closes.
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        // The line editor asks where the cursor is and waits for the answer.
+        while count(&drawn, b"\x1b[6n") > positions_reported {
+            positions_reported += 1;
+            send(b"\x1b[10;1R");
+        }
+        if !sent && positions_reported > 0 && contains(&drawn, b"Ctrl+D to exit") {
+            let mut typed = b"go\r".to_vec();
+            typed.extend(std::iter::repeat_n(b'a', PASTED));
+            send(&typed);
+            sent = true;
+        }
+        if !answered && contains(&drawn, b"[n] no") {
+            // The rest of the paste lands as the question goes up.
+            send(&[b'a'; PASTED]);
+            // A person reads the question before answering it.
+            std::thread::sleep(Duration::from_millis(600));
+            send(b"n");
+            answered = true;
+        }
+        // Leaves at the next prompt, which is up once the line editor has
+        // asked for the cursor again. Ctrl+D sent any earlier would reach
+        // the terminal while nothing is reading keys.
+        let prompt_is_back =
+            find(&drawn, b"all finished").is_some_and(|at| contains(&drawn[at..], b"\x1b[6n"));
+        if !left && prompt_is_back {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
+    let end = || Stdio::from(terminal.try_clone().expect("the terminal can be shared"));
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir)
+        .args(["chat", "--session", "pasted", "--create"])
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .env("TERM", "xterm")
+        .stdin(end())
+        .stdout(end())
+        .stderr(end())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts")
+}
+
+/// A paste that is still arriving when the question goes up must not
+/// answer it. An `a` among it would approve the tool for the rest of the
+/// session, when the person pressed `n`.
+///
+/// The question waits for the terminal to go quiet before a key counts.
+/// This test relies on the paste reaching the terminal within that wait,
+/// which it does unless the machine stalls this thread for longer than the
+/// wait just as the question is drawn.
+#[tokio::test]
+async fn text_pasted_as_the_question_appears_does_not_answer_it() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "bash", json!({ "command": "echo ran > ran.txt" })),
+        Round::text("all finished"),
+    ])
+    .await;
+    let dir = project(&server);
+    let pty = nix::pty::openpty(None, None).expect("a pseudo-terminal opens");
+
+    let mut chat = chat_on(&pty.slave, dir.path());
+    // Only the chat holds its end now, so the person's reads end when it
+    // exits.
+    drop(pty.slave);
+    let master = pty.master;
+    let played = tokio::task::spawn_blocking(move || person(&master));
+    let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
+        Ok(drawn) => drawn.expect("the person does not panic"),
+        Err(_) => {
+            let _ = chat.kill().await;
+            panic!("the chat did not finish");
+        }
+    };
+    let _ = chat.wait().await;
+
+    let drawn = String::from_utf8_lossy(&drawn);
+    // The answer is drawn after the question. On a busy machine the paste
+    // can reach the terminal while it still echoes what is typed, and the
+    // echo then sits between the question and the answer. An answer of
+    // "always" does not survive the trim as "no".
+    let answer = drawn
+        .split_once("[n] no")
+        .map(|(_, after)| after.trim_start_matches(|c: char| c == 'a' || c.is_whitespace()));
+    assert!(
+        answer.is_some_and(|answer| answer.starts_with("no")),
+        "the question took `n` for its answer: {drawn}"
+    );
+    assert!(
+        !dir.path().join("ran.txt").exists(),
+        "a declined command does not run"
+    );
+    assert_eq!(server.request_count(), 2);
+}

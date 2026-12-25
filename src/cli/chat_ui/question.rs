@@ -130,6 +130,77 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How long the terminal has to stay silent before a key counts as an
+/// answer. A paste arrives in bursts a few milliseconds apart, and nobody
+/// reads a question and answers it this fast.
+const QUIET: Duration = Duration::from_millis(150);
+
+/// The longest the question waits for the terminal to go silent. Input
+/// that never stops, such as a held key, is not waited out.
+const LONGEST_WAIT_FOR_QUIET: Duration = Duration::from_secs(2);
+
+/// Throws away everything typed before the question was on screen.
+///
+/// Only a key pressed after the question was shown is an answer to it.
+/// Anything earlier was meant for something else, and a stray `a` among it
+/// would otherwise approve a tool for the whole session.
+///
+/// Input waits in two places. Some has been read from the terminal and is
+/// queued inside crossterm, which reads at most 1024 bytes at a time. The
+/// rest is still in the terminal's own queue, and crossterm is not told
+/// about it again until another key arrives, so reading events until none
+/// are ready leaves it behind. Both are emptied, until nothing has arrived
+/// for [`QUIET`].
+fn discard_typed_ahead() {
+    use crossterm::event;
+
+    let give_up = std::time::Instant::now() + LONGEST_WAIT_FOR_QUIET;
+    loop {
+        discard_terminal_input();
+        while matches!(event::poll(Duration::ZERO), Ok(true)) {
+            if event::read().is_err() {
+                return;
+            }
+        }
+        let quiet = !matches!(event::poll(QUIET), Ok(true));
+        if quiet || std::time::Instant::now() >= give_up {
+            break;
+        }
+    }
+    // Whatever arrived between the last look and now.
+    discard_terminal_input();
+}
+
+/// Empties the input queue of the terminal crossterm reads keys from:
+/// standard input when that is a terminal, the controlling terminal
+/// otherwise.
+#[cfg(unix)]
+fn discard_terminal_input() {
+    use std::io::IsTerminal as _;
+
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        discard_pending_input(&stdin);
+    } else if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        discard_pending_input(&tty);
+    }
+}
+
+/// The console hands crossterm its events one at a time and keeps no
+/// second queue behind them, so reading until none are ready empties it.
+#[cfg(not(unix))]
+fn discard_terminal_input() {}
+
+/// Drops every byte waiting to be read from `terminal`.
+#[cfg(unix)]
+fn discard_pending_input(terminal: impl std::os::fd::AsFd) {
+    use nix::sys::termios::{tcflush, FlushArg};
+
+    if let Err(error) = tcflush(terminal, FlushArg::TCIFLUSH) {
+        tracing::debug!("could not discard typed-ahead input: {error}");
+    }
+}
+
 fn read_answer(tool: &str, preview: &str, stop: &AtomicBool) -> Answer {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -145,13 +216,7 @@ fn read_answer(tool: &str, preview: &str, stop: &AtomicBool) -> Answer {
         let _ = writeln!(stderr, "no (cannot read the terminal)");
         return Answer::No;
     }
-    // Only a key pressed after the question was shown is an answer to it.
-    // Anything typed earlier was meant for something else.
-    while matches!(event::poll(Duration::ZERO), Ok(true)) {
-        if event::read().is_err() {
-            break;
-        }
-    }
+    discard_typed_ahead();
     let answer = loop {
         if stop.load(Ordering::Relaxed) {
             break Answer::No;
@@ -205,6 +270,33 @@ mod tests {
             agent: None,
             delegated_by: None,
         }
+    }
+
+    /// More than crossterm reads at once, typed before the question: none of
+    /// it is still there to be read as the answer.
+    ///
+    /// Linux only, where a pseudo-terminal is known to hold this much with
+    /// nobody reading it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn input_waiting_in_the_terminal_is_gone_before_an_answer_is_read() {
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+
+        let pty = nix::pty::openpty(None, None).expect("a pseudo-terminal opens");
+        // Raw, as the question's terminal is, so bytes are readable at once.
+        let mut mode = tcgetattr(&pty.slave).expect("the terminal has a mode");
+        cfmakeraw(&mut mode);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).expect("the mode is set");
+        let pasted = [b'a'; 3000];
+        assert_eq!(nix::unistd::write(&pty.master, &pasted), Ok(pasted.len()));
+
+        discard_pending_input(&pty.slave);
+
+        // The next key is the first thing read, not the paste before it.
+        assert_eq!(nix::unistd::write(&pty.master, b"n"), Ok(1));
+        let mut read = [0_u8; 64];
+        let count = nix::unistd::read(&pty.slave, &mut read).expect("the key is readable");
+        assert_eq!(&read[..count], b"n");
     }
 
     #[test]

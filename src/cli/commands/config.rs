@@ -640,6 +640,61 @@ mod tests {
     }
 
     #[test]
+    fn scrub_secrets_reaches_credentials_written_the_ways_mcp_servers_take_them() {
+        let cfg: ActonAIConfig = toml::from_str(
+            r#"
+            [mcp_servers.remote]
+            command = "npx"
+            args = [
+                "-y", "mcp-remote", "https://mcp.example.com/v1/sse",
+                "--header", "Authorization: Bearer hdr-s3cret",
+                "--header=X-Api-Key: hdr-s3cret-2",
+            ]
+
+            [mcp_servers.docker]
+            command = "docker"
+            args = ["run", "-i", "--env=API_KEY=env-s3cret", "-e", "DB_PASSWORD=env-s3cret-2", "image:1.2"]
+
+            [mcp_servers.db]
+            command = "db-mcp"
+            args = ["--user", "app", "--pass", "pass-s3cret", "--pw=pass-s3cret-2"]
+
+            [mcp_servers.hook]
+            url = "https://mcp.example.com/token/path-s3cret/sse"
+
+            [mcp_servers.hosted]
+            url = "https://mcp.example.com/a1B2c3D4e5F6g7H8i9J0k1L2m3N4/mcp"
+            "#,
+        )
+        .expect("the config parses");
+
+        let scrubbed = scrub_secrets(cfg);
+
+        let shown = serde_json::to_string(&scrubbed).expect("serializes");
+        for secret in [
+            "hdr-s3cret",
+            "env-s3cret",
+            "pass-s3cret",
+            "path-s3cret",
+            "a1B2c3D4e5F6g7H8i9J0k1L2m3N4",
+        ] {
+            assert!(!shown.contains(secret), "{secret} survived: {shown}");
+        }
+        for kept in [
+            "mcp-remote",
+            "https://mcp.example.com/v1/sse",
+            "Authorization",
+            "X-Api-Key",
+            "API_KEY",
+            "image:1.2",
+            "\"app\"",
+            "mcp.example.com/token/",
+        ] {
+            assert!(shown.contains(kept), "{kept} was lost: {shown}");
+        }
+    }
+
+    #[test]
     fn scrub_secrets_redacts_telemetry_header_values_but_keeps_the_names() {
         // The name is what an operator needs to confirm; the value is a
         // bearer token, and `acton-ai config` output gets pasted into issues.

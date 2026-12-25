@@ -38,7 +38,7 @@
 //!     .await?;
 //! ```
 
-use crate::accounting::{BudgetDecision, CheckBudget};
+use crate::accounting::{BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
@@ -48,7 +48,8 @@ use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    LLMRequest, Message, MessageRole, StopReason, ToolCall, ToolDefinition, Usage,
+    Content, ContentPart, Image, ImageSource, LLMRequest, Message, MessageRole, StopReason,
+    ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
@@ -56,6 +57,7 @@ use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -459,8 +461,8 @@ struct StreamCallbacks {
 pub struct PromptBuilder {
     /// The ActonAI runtime (cheaply cloned via Arc)
     runtime: ActonAI,
-    /// The user's prompt content
-    user_content: String,
+    /// The user's prompt content: text, and any images attached to it
+    user_content: Content,
     /// Optional system prompt
     system_prompt: Option<String>,
     /// Optional conversation history (replaces user_content when set)
@@ -515,7 +517,8 @@ impl PromptBuilder {
     ///
     /// This is called internally by `ActonAI::prompt()`.
     #[must_use]
-    pub(crate) fn new(runtime: ActonAI, user_content: String) -> Self {
+    pub(crate) fn new(runtime: ActonAI, user_content: impl Into<Content>) -> Self {
+        let user_content = user_content.into();
         let max_tool_rounds = runtime.default_max_tool_rounds();
         let tool_timeout = runtime.default_tool_timeout();
         Self {
@@ -544,6 +547,48 @@ impl PromptBuilder {
     #[must_use]
     pub fn current_max_tool_rounds(&self) -> usize {
         self.max_tool_rounds
+    }
+
+    /// Attaches an image to the prompt, after its text.
+    ///
+    /// Call it once per image; they reach the model in the order given. The
+    /// provider has to accept images: the Anthropic client and the
+    /// OpenAI-compatible client both send them, and a model that cannot see
+    /// answers with the provider's own error.
+    ///
+    /// When the builder was given a history (through
+    /// [`messages`](Self::messages) or
+    /// [`ActonAI::continue_with`](crate::facade::ActonAI::continue_with)), the image
+    /// joins the history's last user message, which is the one this turn
+    /// answers.
+    ///
+    /// For full control over where images sit between pieces of text, build a
+    /// [`Content`] and pass it to [`ActonAI::prompt`](crate::facade::ActonAI::prompt).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::prelude::*;
+    ///
+    /// let answer = runtime
+    ///     .prompt("What does this chart show?")
+    ///     .image(Image::from_file("chart.png")?)
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn image(mut self, image: Image) -> Self {
+        let in_history = self.conversation_history.as_mut().and_then(|history| {
+            history
+                .iter_mut()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+        });
+        match in_history {
+            Some(message) => message.content.push_image(image),
+            None => self.user_content.push_image(image),
+        }
+        self
     }
 
     /// Sets the system prompt for this request.
@@ -1554,12 +1599,31 @@ impl PromptBuilder {
             accountant.clone(),
         );
 
+        // Images attached before the history was set would otherwise be
+        // lost with the placeholder content the history replaces. They
+        // belong to the message this turn answers, whichever order the
+        // builder methods were called in.
+        let mut conversation_history = conversation_history;
+        let mut user_content = user_content;
+        if let Some(question) = conversation_history.as_mut().and_then(|history| {
+            history
+                .iter_mut()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+        }) {
+            for part in std::mem::take(&mut user_content).into_parts() {
+                if let ContentPart::Image(image) = part {
+                    question.content.push_image(image);
+                }
+            }
+        }
+
         // What this turn is actually about, for the checkpoint fingerprint.
         // Resolved before the history is moved into `messages`: with a
         // history, `user_content` is the empty placeholder `continue_with`
         // passed and the real question is the history's last user message.
         let fingerprint_content =
-            turn_user_content(conversation_history.as_deref(), &user_content).to_string();
+            turn_user_content(conversation_history.as_deref(), &user_content).into_owned();
 
         // Build the initial messages
         let mut messages = Vec::new();
@@ -1571,8 +1635,15 @@ impl PromptBuilder {
         if let Some(history) = conversation_history {
             messages.extend(history);
         } else {
-            messages.push(Message::user(&user_content));
+            messages.push(Message::user(user_content));
         }
+
+        // An image no provider can be sent is refused here, with the reason,
+        // before anything is dispatched: the caller learns what is wrong
+        // with it, and a provider's circuit breaker never hears of a
+        // mistake that was not the provider's.
+        acton_llm::validate_images(&messages)
+            .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
 
         // Filter the offer, keeping the executor list intact for the gate
         // and audit trail if the provider invents a hidden call. The synthetic
@@ -1727,6 +1798,7 @@ impl PromptBuilder {
             audit: runtime
                 .audit()
                 .map(|(handle, config)| (handle.clone(), config.clone())),
+            time: runtime.time_source().clone(),
             runtime,
             turn,
             turn_id,
@@ -1808,7 +1880,22 @@ impl std::fmt::Display for DisplayId<'_> {
 /// message is the question this turn answers, and it is what goes into the
 /// hash instead. Without a history, or with one that holds no user message,
 /// the placeholder `user_content` stands.
-fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) -> &'a str {
+///
+/// Images count: a turn that asks the same words about a different picture
+/// is a different turn. Each image adds a digest of its bytes (or of its URL)
+/// after the text, so a prompt with no image hashes exactly as it did before
+/// images existed and a checkpoint written by an earlier version still
+/// matches.
+fn turn_user_content<'a>(
+    history: Option<&'a [Message]>,
+    user_content: &'a Content,
+) -> Cow<'a, str> {
+    fingerprint_text(turn_content(history, user_content))
+}
+
+/// The content this turn answers: the history's last user message when
+/// there is one, the builder's own content otherwise.
+fn turn_content<'a>(history: Option<&'a [Message]>, user_content: &'a Content) -> &'a Content {
     history
         .and_then(|messages| {
             messages
@@ -1816,12 +1903,51 @@ fn turn_user_content<'a>(history: Option<&'a [Message]>, user_content: &'a str) 
                 .rev()
                 .find(|message| message.role == MessageRole::User)
         })
-        .map_or(user_content, |message| message.content.as_str())
+        .map_or(user_content, |message| &message.content)
+}
+
+/// The string a checkpoint fingerprint hashes for `content`.
+///
+/// The text alone when there are no images. Otherwise the text followed by
+/// one line per image holding the BLAKE3 digest of what identifies it. The
+/// separator starts with a NUL, which no prompt text typed by a person
+/// contains, so text cannot be written to collide with an image line.
+fn fingerprint_text(content: &Content) -> Cow<'_, str> {
+    if !content.has_images() {
+        return content.to_text();
+    }
+    let mut out = content.to_text().into_owned();
+    for image in content.images() {
+        let mut hasher = blake3::Hasher::new();
+        match &image.source {
+            ImageSource::Base64 { media_type, data } => {
+                hasher.update(b"base64\0");
+                hasher.update(media_type.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(data.as_bytes());
+            }
+            ImageSource::Url(url) => {
+                hasher.update(b"url\0");
+                hasher.update(url.as_bytes());
+            }
+            // A source this version does not know still has to change the
+            // fingerprint; its debug form is stable within a build.
+            other => {
+                hasher.update(b"other\0");
+                hasher.update(format!("{other:?}").as_bytes());
+            }
+        }
+        out.push_str("\n\u{0}image:");
+        out.push_str(hasher.finalize().to_hex().as_str());
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone)]
 struct TurnAuditContext {
     audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
+    /// Where the entry's timestamp comes from.
+    time: crate::clock::TimeSource,
     correlation_id: CorrelationId,
     conversation_id: Option<crate::types::ConversationId>,
     turn_id: TurnId,
@@ -1841,7 +1967,7 @@ impl TurnAuditContext {
     ) -> Option<TurnRecord> {
         let (_, config) = self.audit.as_ref()?;
         Some(TurnRecord {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: self.time.now().to_rfc3339(),
             correlation_id: self.correlation_id.clone(),
             conversation_id: self.conversation_id.clone(),
             user: config.user().map(str::to_string),
@@ -1883,6 +2009,17 @@ impl TurnAuditContext {
 
 fn byte_count(value: &str) -> u64 {
     u64::try_from(value.len()).unwrap_or(u64::MAX)
+}
+
+/// The size of a prompt for the audit record: its text, plus the bytes of
+/// every image sent inline. An image given by address adds the length of the
+/// address, which is all of it the runtime sends.
+fn content_bytes(content: &Content) -> u64 {
+    let images: usize = content
+        .images()
+        .map(|image| image.byte_len().unwrap_or_else(|| image.to_url().len()))
+        .sum();
+    u64::try_from(content.text_len().saturating_add(images)).unwrap_or(u64::MAX)
 }
 
 /// The auto-compaction step of the prompt loop.
@@ -1992,19 +2129,39 @@ impl CompactionGate {
             tool_choice: None,
         };
 
-        pass.dispatched = true;
-        let round = match run_stream_round(collector, &self.provider, request, turn_id, None).await
-        {
-            Ok(round) => round,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "summarization request failed; continuing this turn without compaction",
-                );
-                self.stalled = true;
-                return pass;
+        // The summary is set aside for like any other request. Checking
+        // alone would let it through whenever nothing is over the cap yet.
+        let hold = match &self.accountant {
+            Some(accountant) => {
+                match reserve_budget(accountant, &self.provider_name, "", &request).await {
+                    Ok(hold) => Some(hold),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "budget refused the summarization request; \
+                             continuing this turn without compaction",
+                        );
+                        self.stalled = true;
+                        return pass;
+                    }
+                }
             }
+            None => None,
         };
+
+        pass.dispatched = true;
+        let round =
+            match run_stream_round(collector, &self.provider, request, turn_id, None, hold).await {
+                Ok(round) => round,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "summarization request failed; continuing this turn without compaction",
+                    );
+                    self.stalled = true;
+                    return pass;
+                }
+            };
 
         // Spent whether or not the summary is usable.
         pass.token_count = round.token_count;
@@ -2064,7 +2221,7 @@ impl CompactionGate {
 fn outcome_for(error: &ActonAIError) -> &'static str {
     use crate::error::ActonAIErrorKind as Kind;
     match &error.kind {
-        Kind::BudgetExceeded { .. } => "budget_exceeded",
+        Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         Kind::Configuration { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
@@ -2080,6 +2237,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         // errors, or a clean rollout looks like an incident.
         Kind::TurnsNotAdmitted { .. } => "turns_not_admitted",
         Kind::Checkpoint { .. } => "checkpoint",
+        Kind::Clock { .. } => "clock",
     }
 }
 
@@ -2099,8 +2257,115 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
             ))
         })?;
 
+    refusal(decision)
+}
+
+/// What the budget set aside for one request, until the request reaches a
+/// provider.
+///
+/// From then on the provider reports how the request ended and that settles
+/// the hold. Before then, nothing else knows about it: if the caller leaves,
+/// this is dropped and tells the accountant to give the money back.
+pub(crate) struct Hold {
+    accountant: ActorHandle,
+    key: Option<String>,
+}
+
+impl Hold {
+    /// The request has been handed to a provider, which now answers for it.
+    pub(crate) fn handed_over(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            // Drop can run outside the runtime, and cannot wait. Acton's
+            // synchronous reply schedules the delivery.
+            let _ = self
+                .accountant
+                .create_envelope(None)
+                .reply(ReleaseBudget { key });
+        }
+    }
+}
+
+/// Asks the accountant to let one request go and, when the budget keeps a
+/// ledger, to set its estimated worst-case cost aside first.
+///
+/// Called for every request to a provider, once the request and its
+/// correlation id exist. With a ledger the answer arrives only after the
+/// hold is on disk. Pass the returned [`Hold`] to the dispatch.
+pub(crate) async fn reserve_budget(
+    accountant: &ActorHandle,
+    provider: &str,
+    model: &str,
+    request: &LLMRequest,
+) -> Result<Hold, ActonAIError> {
+    // Made before asking, so a caller that leaves while the answer is on
+    // its way still gives the hold back.
+    let hold = Hold {
+        accountant: accountant.clone(),
+        key: Some(request.correlation_id.to_string()),
+    };
+    let decision = accountant
+        .ask(ReserveBudget {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            key: request.correlation_id.to_string(),
+            input_tokens: input_token_estimate(request),
+        })
+        .await
+        .map_err(|e| {
+            ActonAIError::provider_error(format!(
+                "could not reach the cost accountant to reserve the budget: {e}"
+            ))
+        })?;
+    refusal(decision)?;
+    Ok(hold)
+}
+
+/// Estimates a request's input tokens from its size, on the high side.
+///
+/// One token for every three bytes of the request as JSON: its messages,
+/// its tools and its sampling settings, which is where a response schema
+/// travels. Ordinary text runs nearer four bytes a token and the JSON adds
+/// its own, so this overstates most requests. It is an estimate: text made
+/// mostly of digits, symbols or some scripts can run to more tokens.
+fn input_token_estimate(request: &LLMRequest) -> u64 {
+    let messages = serde_json::to_vec(&request.messages).map_or(0, |json| json.len());
+    let tools = request
+        .tools
+        .as_ref()
+        .and_then(|tools| serde_json::to_vec(tools).ok())
+        .map_or(0, |json| json.len());
+    let sampling = request
+        .sampling
+        .as_ref()
+        .and_then(|sampling| serde_json::to_vec(sampling).ok())
+        .map_or(0, |json| json.len());
+    let bytes = messages + tools + sampling;
+    u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX)
+}
+
+/// Turns a refusal from the accountant into the error a caller sees.
+fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
     match decision {
         BudgetDecision::Allowed => Ok(()),
+        BudgetDecision::WouldExceed {
+            scope,
+            limit_microusd,
+            committed_microusd,
+            request_microusd,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::BudgetWouldBeExceeded {
+                scope,
+                limit_microusd,
+                committed_microusd,
+                request_microusd,
+            },
+        )),
         BudgetDecision::Denied {
             scope,
             limit_microusd,
@@ -2122,6 +2387,14 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
                     .map(|name| format!("`{name}`"))
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+        )),
+        BudgetDecision::LedgerUnavailable { ledger, reason } => Err(ActonAIError::configuration(
+            "budget.ledger",
+            format!(
+                "the spend ledger at {ledger} could not be written ({reason}), so spending can \
+                 no longer be carried across a restart; no further requests are sent until the \
+                 file is writable and the process is restarted"
             ),
         )),
     }
@@ -2159,7 +2432,10 @@ mod tests {
 
     #[test]
     fn without_a_history_the_placeholder_content_is_the_turn() {
-        assert_eq!(turn_user_content(None, "what is 2 + 2?"), "what is 2 + 2?");
+        assert_eq!(
+            turn_user_content(None, &"what is 2 + 2?".into()),
+            "what is 2 + 2?"
+        );
     }
 
     #[test]
@@ -2172,7 +2448,10 @@ mod tests {
             Message::user("And borrowing?"),
         ];
 
-        assert_eq!(turn_user_content(Some(&history), ""), "And borrowing?");
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            "And borrowing?"
+        );
     }
 
     #[test]
@@ -2182,15 +2461,40 @@ mod tests {
             Message::assistant("Deploying."),
         ];
 
-        assert_eq!(turn_user_content(Some(&history), ""), "Deploy the fix");
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            "Deploy the fix"
+        );
+    }
+
+    #[test]
+    fn an_image_changes_the_fingerprint_text_and_plain_text_does_not() {
+        let png = |byte: u8| Image::from_base64("image/png", format!("AAAA{byte}"));
+        let text_only = Content::from("describe this");
+        assert_eq!(turn_user_content(None, &text_only), "describe this");
+
+        let first = Content::from("describe this").image(png(1));
+        let second = Content::from("describe this").image(png(2));
+        let first_text = turn_user_content(None, &first).into_owned();
+        let second_text = turn_user_content(None, &second).into_owned();
+        assert!(first_text.starts_with("describe this\n\u{0}image:"));
+        assert_ne!(first_text, second_text);
+        assert_eq!(first_text, turn_user_content(None, &first));
+
+        // The history's last user message carries its images too.
+        let history = vec![Message::user(first.clone())];
+        assert_eq!(
+            turn_user_content(Some(&history), &Content::new()),
+            first_text
+        );
     }
 
     #[test]
     fn a_history_without_a_user_message_falls_back_to_the_placeholder() {
         let history = vec![Message::system("Be brief."), Message::assistant("Hello.")];
 
-        assert_eq!(turn_user_content(Some(&history), "seed"), "seed");
-        assert_eq!(turn_user_content(Some(&[]), ""), "");
+        assert_eq!(turn_user_content(Some(&history), &"seed".into()), "seed");
+        assert_eq!(turn_user_content(Some(&[]), &Content::new()), "");
     }
 
     #[test]

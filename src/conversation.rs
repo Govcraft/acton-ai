@@ -35,7 +35,7 @@
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
-use crate::messages::{Message, ToolDefinition};
+use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::stream::CollectedResponse;
 use crate::types::ConversationId;
@@ -384,9 +384,20 @@ impl Conversation {
     /// let response = conv.send("What about Germany?").await?;
     /// println!("{}", response.text);  // "Berlin"
     /// ```
+    ///
+    /// To send an image with the message, pass a [`Content`]:
+    ///
+    /// ```rust,ignore
+    /// let photo = Image::from_file("receipt.jpg")?;
+    /// let response = conv
+    ///     .send(Content::from("What is the total on this receipt?").image(photo))
+    ///     .await?;
+    /// ```
+    ///
+    /// The image stays in the history, so later messages can refer to it.
     pub async fn send(
         &self,
-        content: impl Into<String>,
+        content: impl Into<Content>,
     ) -> Result<CollectedResponse, ActonAIError> {
         self.deliver(content.into(), None).await
     }
@@ -411,7 +422,7 @@ impl Conversation {
     /// ```
     pub async fn send_streaming(
         &self,
-        content: impl Into<String>,
+        content: impl Into<Content>,
         token_handle: &ActorHandle,
     ) -> Result<CollectedResponse, ActonAIError> {
         self.deliver(content.into(), Some(token_handle.clone()))
@@ -420,9 +431,18 @@ impl Conversation {
 
     async fn deliver(
         &self,
-        content: String,
+        content: Content,
         token_target: Option<ActorHandle>,
     ) -> Result<CollectedResponse, ActonAIError> {
+        // Checked before the message joins the history. An image that
+        // cannot be sent would otherwise stay there and fail every later
+        // send as well.
+        for image in content.images() {
+            image
+                .validate()
+                .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+        }
+
         let (caller, mut answer) = mpsc::channel(1);
         self.handle
             .send(Operation::Send(SendTurn {

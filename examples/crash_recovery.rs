@@ -8,16 +8,13 @@
 //!    idempotent tool ran again, and one that is not was left alone and the
 //!    model was told.
 //! 3. The audit trail the two processes wrote is one chain, and it verifies.
-//! 4. Spending is refused at the cap.
+//! 4. The budget of the restarted process counts what the killed one spent.
+//!    The budget keeps a ledger file, and the restart reads it back.
+//! 5. A request that could take spending past the cap is refused before it
+//!    is sent, so spending never passes the cap.
 //!
 //! Each check prints `PASS` or `FAIL`, and the example exits with an error if
 //! any fails.
-//!
-//! One line prints `GAP` instead. It is a known limit of the runtime, shown
-//! here so that nobody has to find it in production: a budget is counted per
-//! process, so the restarted process does not count what the killed one had
-//! already spent. The checkpoint does carry that figure, and the example
-//! prints both.
 //!
 //! The kill is a process kill. It says nothing about a power cut, where
 //! what matters is what had reached the disk.
@@ -81,7 +78,10 @@ const DOLLARS_PER_MTOK: (f64, f64) = (3.0, 15.0);
 /// Far above what the task costs. The recovery runs must never reach it.
 const TASK_BUDGET_USD: f64 = 0.05;
 /// Below what the task costs. The budget run must be refused.
-const TIGHT_BUDGET_USD: f64 = 0.001;
+const TIGHT_BUDGET_USD: f64 = 0.0055;
+/// The most output a request may ask for. With the price of output, this is
+/// most of what the budget sets aside for each request before sending it.
+const MAX_OUTPUT_TOKENS: u32 = 256;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -119,10 +119,9 @@ fn orchestrate() -> Result<bool, Failure> {
     budget_run(&root, &mut checks)?;
 
     println!(
-        "\n{} of {} checks passed, {} known gap.",
+        "\n{} of {} checks passed.",
         checks.passed,
-        checks.passed + checks.failed,
-        checks.gaps
+        checks.passed + checks.failed
     );
     Ok(checks.failed == 0)
 }
@@ -213,8 +212,9 @@ fn recovery_run(
         spent.is_some_and(|spent| spent < TASK_BUDGET_USD),
         format!("${:.6} of ${TASK_BUDGET_USD:.2}", spent.unwrap_or(f64::NAN)),
     );
-    // The cap is counted per process. The checkpoint knows what the killed
-    // process spent; the restarted process's budget starts from nothing.
+    // The budget keeps a ledger file, so the restarted process starts from
+    // what the killed one spent. The checkpoint carries the same figure,
+    // which is what the ledger is checked against here.
     let before_kill = report["usd_before_kill"].as_f64().unwrap_or(0.0);
     let own = report["own_requests_usd"].as_f64().unwrap_or(f64::NAN);
     let counted = spent.is_some_and(|spent| spent >= own + before_kill - 1e-9);
@@ -223,18 +223,11 @@ fn recovery_run(
          process's budget shows ${:.6}",
         spent.unwrap_or(f64::NAN)
     );
-    if counted && before_kill > 0.0 {
-        checks.check(
-            "the budget counts spending from before the kill",
-            true,
-            evidence,
-        );
-    } else {
-        checks.gap(
-            "the budget does not count spending from before the kill",
-            evidence,
-        );
-    }
+    checks.check(
+        "the budget counts spending from before the kill",
+        counted && before_kill > 0.0,
+        evidence,
+    );
     println!();
     Ok(())
 }
@@ -307,16 +300,21 @@ fn budget_run(root: &Path, checks: &mut Checks) -> Result<(), Failure> {
     spawn_worker(&dir, "tight-budget")?.wait()?;
     let report = read_json(&dir.join("report.json"));
     checks.check(
-        "a request past the cap is refused before it is sent",
+        "a request that could pass the cap is refused before it is sent",
         report["refused"] == json!(true)
             && report["requests_after_refusal"] == report["requests_before_refusal"],
-        // The cap is checked before a request goes out, so the request that
-        // crosses it is paid for and the next one is refused.
         format!(
-            "refused after {} request(s) and ${:.6}; the request that crossed the cap was sent",
-            report["requests_before_refusal"],
-            report["spent_usd"].as_f64().unwrap_or(f64::NAN)
+            "refused after {} request(s)",
+            report["requests_before_refusal"]
         ),
+    );
+    // The budget sets an estimate of the most a request can cost aside first,
+    // so spending stops short of the cap instead of one request past it.
+    let spent = report["spent_usd"].as_f64().unwrap_or(f64::NAN);
+    checks.check(
+        "spending never passes the cap",
+        spent > 0.0 && spent <= TIGHT_BUDGET_USD,
+        format!("${spent:.6} spent against a ${TIGHT_BUDGET_USD} cap"),
     );
     Ok(())
 }
@@ -360,7 +358,6 @@ fn read_json(path: &Path) -> Value {
 struct Checks {
     passed: usize,
     failed: usize,
-    gaps: usize,
 }
 
 impl Checks {
@@ -372,12 +369,6 @@ impl Checks {
         }
         let verdict = if holds { "PASS" } else { "FAIL" };
         println!("   {verdict}  {claim} ({evidence})");
-    }
-
-    /// A limit of the runtime that the example shows and does not hide.
-    fn gap(&mut self, limit: &str, evidence: String) {
-        self.gaps += 1;
-        println!("   GAP   {limit} ({evidence})");
     }
 }
 
@@ -392,16 +383,24 @@ async fn worker(dir: &Path, kill_in: &str) -> Result<bool, Failure> {
 
     let mut builder = ActonAI::builder()
         .app_name("crash-recovery-example")
-        .provider(ProviderConfig::openai_compatible(model_url, "scripted"))
+        .provider(
+            ProviderConfig::openai_compatible(model_url, "scripted")
+                .with_max_tokens(MAX_OUTPUT_TOKENS),
+        )
         .pricing(
             DEFAULT_PROVIDER_NAME,
             ModelPricing::from_dollars_per_mtok(DOLLARS_PER_MTOK.0, DOLLARS_PER_MTOK.1),
         )
-        .budget_usd(if tight {
-            TIGHT_BUDGET_USD
-        } else {
-            TASK_BUDGET_USD
-        })
+        // The ledger file is what lets a restarted process count what the
+        // killed one spent.
+        .budget(
+            Budget::usd(if tight {
+                TIGHT_BUDGET_USD
+            } else {
+                TASK_BUDGET_USD
+            })
+            .ledger(dir.join("spend.db")),
+        )
         // Strict: an entry is on disk before the turn moves on.
         .audit(AuditConfig::new(dir.join("audit.jsonl")).with_durability(AuditDurability::Strict))
         // On request: this process decides when to pick a turn back up.

@@ -63,7 +63,7 @@ impl From<&Message> for MessageSummary {
     fn from(msg: &Message) -> Self {
         Self {
             role: msg.role.to_string(),
-            content: msg.content.clone(),
+            content: msg.content.to_transcript().into_owned(),
         }
     }
 }
@@ -176,7 +176,7 @@ async fn execute_show(
                 for msg in &recent {
                     let role = msg.role.to_string();
                     // Truncate long content for display
-                    let content = truncate_for_display(&msg.content, 120);
+                    let content = truncate_for_display(&msg.content.to_transcript(), 120);
                     output.write_line(&format!("[{role}] {content}"))?;
                 }
             }

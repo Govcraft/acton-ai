@@ -913,7 +913,7 @@ fn test_truncation_strategies() {
     // one message on the way out — providers reject a repeated role — so this
     // asks whether the content survived, not whether it kept its own message.
     assert!(
-        fitted.iter().any(|m| m.content.contains("msg3")),
+        fitted.iter().any(|m| m.text().contains("msg3")),
         "newest turn was dropped: {fitted:#?}"
     );
 }
@@ -936,9 +936,9 @@ fn test_build_context_with_memories() {
 
     // First message should be system with memories
     assert_eq!(context[0].role, MessageRole::System);
-    assert!(context[0].content.contains("Relevant Context"));
-    assert!(context[0].content.contains("software developer"));
-    assert!(context[0].content.contains("concise answers"));
+    assert!(context[0].text().contains("Relevant Context"));
+    assert!(context[0].text().contains("software developer"));
+    assert!(context[0].text().contains("concise answers"));
 
     // Should have system + 2 conversation messages
     assert_eq!(context.len(), 3);

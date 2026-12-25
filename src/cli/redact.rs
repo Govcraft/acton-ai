@@ -6,9 +6,11 @@
 //! it, a command-line argument, a provider-specific request field.
 //!
 //! The rules are deliberately about shape and name, and they err towards
-//! removing too much. What they cannot see is a secret with nothing to mark
-//! it, such as a bare positional argument. The documentation says to keep
-//! secrets in environment variables for that reason.
+//! removing too much. A long run of mixed letters and digits is taken for a
+//! credential wherever it stands. What the rules cannot see is a secret
+//! with nothing to mark it: a short or word-like value given as a bare
+//! argument. The documentation says to keep secrets in environment
+//! variables for that reason.
 
 use serde_json::Value;
 
@@ -16,14 +18,22 @@ use serde_json::Value;
 pub(super) const REDACTED: &str = "[redacted]";
 
 /// Words that mark a name as holding a credential.
-const SECRET_WORDS: [&str; 16] = [
+const SECRET_WORDS: [&str; 24] = [
     "key",
     "apikey",
     "token",
     "secret",
+    "secrets",
     "password",
+    "passwords",
     "passwd",
+    "passphrase",
+    "pass",
     "pwd",
+    "pw",
+    "cred",
+    "creds",
+    "jwt",
     "auth",
     "authorization",
     "credential",
@@ -36,7 +46,9 @@ const SECRET_WORDS: [&str; 16] = [
 ];
 
 /// How well-known credentials begin.
-const TOKEN_PREFIXES: [&str; 12] = [
+const TOKEN_PREFIXES: [&str; 13] = [
+    // A JSON Web Token: base64 of `{"`.
+    "eyJ",
     "sk-",
     "sk_",
     "ghp_",
@@ -90,8 +102,44 @@ fn looks_like_a_token(value: &str) -> bool {
             .any(|prefix| value.starts_with(prefix) && value.len() > prefix.len() + 8)
 }
 
+/// Whether a value has the look of a generated credential: letters, digits,
+/// `-` and `_` only, with letters and digits mixed together through most of
+/// it.
+///
+/// The value is read in the pieces between `-` and `_`, and only pieces
+/// holding both a letter and a digit count. That is what tells a key from a
+/// name: `claude-sonnet-4-20250514` and `x86_64-unknown-linux-gnu` have
+/// almost none, a hex digest or a random token is one long piece of it.
+/// Paths, hosts and package names have other punctuation and never match.
+/// Identifiers such as UUIDs and commit hashes do match, and are removed
+/// with the rest: losing one from a printed config costs less than printing
+/// a key.
+fn looks_generated(value: &str) -> bool {
+    const SHORTEST: usize = 20;
+    const FEWEST_MIXED: usize = 16;
+
+    if value.len() < SHORTEST
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    let mixed: usize = value
+        .split(['-', '_'])
+        .filter(|piece| {
+            piece.chars().any(|c| c.is_ascii_digit())
+                && piece.chars().any(|c| c.is_ascii_alphabetic())
+        })
+        .map(str::len)
+        .sum();
+    mixed >= FEWEST_MIXED
+}
+
 /// Removes the credentials a URL can carry: the user and password before
-/// the host, and the value of any query parameter named like a credential.
+/// the host, the value of any query parameter named like a credential, and
+/// any part of the path that is a credential by its look or by the name of
+/// the part before it, as in `/token/abc`.
 ///
 /// Text that is not a URL is returned unchanged, so this is safe to call on
 /// a field that only sometimes holds one.
@@ -108,20 +156,50 @@ pub(super) fn url(text: &str) -> String {
         }
         changed = true;
     }
+    if let Some(segments) = parsed.path_segments() {
+        let segments: Vec<String> = segments.map(str::to_string).collect();
+        let mut after_secret_name = false;
+        let cleaned: Vec<String> = segments
+            .iter()
+            .map(|segment| {
+                let secret = !segment.is_empty()
+                    && (after_secret_name
+                        || looks_like_a_token(segment)
+                        || looks_generated(segment));
+                after_secret_name = is_secret_name(segment);
+                if secret {
+                    "redacted".to_string()
+                } else {
+                    segment.clone()
+                }
+            })
+            .collect();
+        if cleaned != segments {
+            match parsed.path_segments_mut() {
+                Ok(mut path) => {
+                    path.clear().extend(&cleaned);
+                }
+                Err(()) => return REDACTED.to_string(),
+            }
+            changed = true;
+        }
+    }
     if parsed.query().is_some() {
+        let mut query_changed = false;
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(name, value)| {
-                if is_secret_name(&name) || looks_like_a_token(&value) {
-                    changed = true;
+                if is_secret_name(&name) || looks_like_a_token(&value) || looks_generated(&value) {
+                    query_changed = true;
                     (name.into_owned(), REDACTED.to_string())
                 } else {
                     (name.into_owned(), value.into_owned())
                 }
             })
             .collect();
-        if changed {
+        if query_changed {
             parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            changed = true;
         }
     }
     if changed {
@@ -136,8 +214,9 @@ pub(super) fn url(text: &str) -> String {
 /// Removes credentials from a command's arguments.
 ///
 /// Covers `--token VALUE`, `--token=VALUE`, `NAME=VALUE` with a name like a
-/// credential, a URL with credentials in it, and a value that begins the way
-/// a well-known credential does.
+/// credential, at any depth as in `--env=API_KEY=VALUE`, a header such as
+/// `Authorization: Bearer VALUE`, a URL with credentials in it, and a value
+/// that looks like a credential on its own.
 pub(super) fn arguments(arguments: &[String]) -> Vec<String> {
     let mut cleaned = Vec::with_capacity(arguments.len());
     let mut value_of_secret_flag = false;
@@ -147,26 +226,60 @@ pub(super) fn arguments(arguments: &[String]) -> Vec<String> {
             cleaned.push(REDACTED.to_string());
             continue;
         }
-        if looks_like_a_token(argument) {
-            cleaned.push(REDACTED.to_string());
-            continue;
-        }
-        if let Some((name, value)) = argument.split_once('=') {
-            if is_secret_name(name) || looks_like_a_token(value) {
-                cleaned.push(format!("{name}={REDACTED}"));
-            } else {
-                cleaned.push(format!("{name}={}", url(value)));
-            }
-            continue;
-        }
-        if argument.starts_with('-') && is_secret_name(argument) {
+        if argument.starts_with('-') && !argument.contains('=') && is_secret_name(argument) {
             value_of_secret_flag = true;
             cleaned.push(argument.clone());
             continue;
         }
-        cleaned.push(url(argument));
+        cleaned.push(argument_alone(argument));
     }
     cleaned
+}
+
+/// One argument, read without its neighbours.
+fn argument_alone(argument: &str) -> String {
+    if looks_like_a_token(argument) || looks_generated(argument) {
+        return REDACTED.to_string();
+    }
+    // Before anything is split at `=`: a URL's query is full of them, and
+    // its user and password come before the first.
+    if is_a_url(argument) {
+        return url(argument);
+    }
+    if let Some((name, value)) = header(argument) {
+        return if is_secret_name(name) || looks_like_a_token(value) || looks_generated(value) {
+            format!("{name}: {REDACTED}")
+        } else {
+            argument.to_string()
+        };
+    }
+    if let Some((name, value)) = argument.split_once('=') {
+        return if is_secret_name(name) {
+            format!("{name}={REDACTED}")
+        } else {
+            // The value can be a whole argument of its own.
+            format!("{name}={}", argument_alone(value))
+        };
+    }
+    argument.to_string()
+}
+
+/// Whether text is a URL with a host, as opposed to anything else with a
+/// colon in it.
+fn is_a_url(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|parsed| parsed.has_host())
+}
+
+/// Reads `Name: value`, the way an HTTP header is written on a command
+/// line.
+fn header(argument: &str) -> Option<(&str, &str)> {
+    let (name, value) = argument.split_once(':')?;
+    let named = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let value = value.strip_prefix(' ')?.trim();
+    (named && !value.is_empty()).then_some((name, value))
 }
 
 /// Removes credentials from a JSON value, at any depth: the value of every
@@ -275,6 +388,131 @@ mod tests {
                 "https://redacted@example.com/db",
                 "[redacted]",
             ])
+        );
+    }
+
+    #[test]
+    fn a_header_given_as_an_argument_loses_its_credential() {
+        let cleaned = arguments(&strings(&[
+            "--header",
+            "Authorization: Bearer abc123",
+            "--header=X-Api-Key: def456",
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "X-Session: 9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        ]));
+
+        assert_eq!(
+            cleaned,
+            strings(&[
+                "--header",
+                "Authorization: [redacted]",
+                "--header=X-Api-Key: [redacted]",
+                "-H",
+                "Accept: application/json",
+                "-H",
+                "X-Session: [redacted]",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_named_value_inside_a_flag_value_is_still_found() {
+        let cleaned = arguments(&strings(&[
+            "--env=API_KEY=abc123",
+            "--env=REGION=eu",
+            "-e",
+            "DB_PASSWORD=hunter2",
+            "--set=db.url=postgres://app:hunter2@db.internal/app?sslmode=require",
+        ]));
+
+        assert_eq!(
+            cleaned,
+            strings(&[
+                "--env=API_KEY=[redacted]",
+                "--env=REGION=eu",
+                "-e",
+                "DB_PASSWORD=[redacted]",
+                "--set=db.url=postgres://redacted@db.internal/app?sslmode=require",
+            ])
+        );
+    }
+
+    #[test]
+    fn short_words_for_a_password_mark_the_next_argument() {
+        let cleaned = arguments(&strings(&[
+            "--pass",
+            "hunter2",
+            "--passphrase",
+            "correct horse",
+            "--pw=hunter2",
+            "--compass",
+            "north",
+        ]));
+
+        assert_eq!(
+            cleaned,
+            strings(&[
+                "--pass",
+                "[redacted]",
+                "--passphrase",
+                "[redacted]",
+                "--pw=[redacted]",
+                "--compass",
+                "north",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_credential_in_a_url_path_is_removed() {
+        // By its look.
+        assert_eq!(
+            url("https://hooks.example.com/services/T01ABCDEF/B02GHIJKL/a1B2c3D4e5F6g7H8i9J0k1L2"),
+            "https://hooks.example.com/services/T01ABCDEF/B02GHIJKL/redacted"
+        );
+        assert_eq!(
+            url("https://mcp.example.com/sk-0123456789abcdef/sse"),
+            "https://mcp.example.com/redacted/sse"
+        );
+        // By the name of the part before it.
+        assert_eq!(
+            url("https://mcp.example.com/token/abc123/sse"),
+            "https://mcp.example.com/token/redacted/sse"
+        );
+        // And in an argument, where the same URL is one value among others.
+        assert_eq!(
+            arguments(&strings(&["--url", "https://mcp.example.com/key/abc123"])),
+            strings(&["--url", "https://mcp.example.com/key/redacted"])
+        );
+    }
+
+    #[test]
+    fn a_long_generated_value_is_removed_and_ordinary_arguments_stay() {
+        let kept = strings(&[
+            "-y",
+            "@modelcontextprotocol/server-sequential-thinking",
+            "mcp-server-sequential-thinking-v2",
+            "--root=/srv/projects/2026/reports",
+            "/usr/local/lib/node_modules/server/index.js",
+            "--port=8080",
+            "postgres",
+            "claude-sonnet-4-20250514",
+            "--model=llama3-70b-8192-instruct-q4_K_M",
+            "x86_64-unknown-linux-gnu",
+            "2026-12-25T06-00-00Z",
+        ]);
+        assert_eq!(arguments(&kept), kept);
+
+        assert_eq!(
+            arguments(&strings(&[
+                "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+                "123e4567-e89b-12d3-a456-426614174000",
+                "a1B2c3D4e5F6g7H8i9J0",
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+            ])),
+            strings(&["[redacted]", "[redacted]", "[redacted]", "[redacted]"])
         );
     }
 

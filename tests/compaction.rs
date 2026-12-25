@@ -233,7 +233,7 @@ async fn a_tool_loop_that_outgrows_its_window_is_compacted_on_the_wire() {
     assert!(record.outcome.tokens_after < record.outcome.tokens_before);
     assert!(record.outcome.messages_elided > 0);
     assert!(
-        record.as_message().content.starts_with(COMPACTION_NOTICE),
+        record.as_message().text().starts_with(COMPACTION_NOTICE),
         "the persistable message is the marked one",
     );
 
@@ -501,4 +501,63 @@ async fn every_compaction_announces_itself_on_the_lifecycle_channel() {
     }
 
     ai.shutdown().await.expect("clean shutdown");
+}
+
+// =============================================================================
+// A budget that keeps a ledger
+// =============================================================================
+
+#[tokio::test]
+async fn a_summary_that_could_cross_a_ledger_cap_is_not_sent() {
+    // Two tool rounds cost $0.00315 each. The summary the third iteration
+    // asks for carries most of an 8,000 character result, so its worst case is
+    // $0.0082, which with the $0.0063 already spent does not fit under the
+    // $0.014 cap. Nothing is over the cap when it is checked, so a check
+    // alone would let it go.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![
+        Round::tool_call("call-0", "dump", json!({"which": 0})).with_usage(1_000, 10),
+        Round::tool_call("call-1", "dump", json!({"which": 1})).with_usage(1_000, 10),
+        Round::text(SUMMARY).with_usage(1_000, 10),
+        Round::text("done").with_usage(1_000, 10),
+    ])
+    .await;
+    let ai = ActonAI::builder()
+        .app_name("compaction-ledger")
+        .provider(
+            ProviderConfig::openai_compatible(server.base_url().to_string(), "mock-model")
+                .with_max_tokens(100),
+        )
+        .pricing(
+            DEFAULT_PROVIDER_NAME,
+            ModelPricing::from_dollars_per_mtok(3.0, 15.0),
+        )
+        .budget(Budget::usd(0.014).ledger(dir.path().join("spend.db")))
+        .context_window(tight_window(WINDOW_TOKENS))
+        .compaction(keep_one())
+        .launch()
+        .await
+        .expect("launch");
+
+    let error = run_dump_loop(&ai)
+        .await
+        .expect_err("the third round does not fit either");
+    assert!(error.is_budget_exceeded(), "{error}");
+
+    let requests = server.requests();
+    assert!(
+        !requests.iter().any(is_summarization),
+        "the summary must not reach the wire"
+    );
+    assert_eq!(requests.len(), 2);
+    let spent = ai
+        .usage()
+        .await
+        .expect("usage")
+        .budget
+        .expect("a budget")
+        .total
+        .expect("a total cap");
+    assert_eq!(spent.spent_microusd, 6_300);
+    ai.shutdown().await.expect("shutdown");
 }

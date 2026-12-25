@@ -394,12 +394,17 @@ fn context_step(steps: &mut Vec<Step>, message: &Message, rewritten: bool) {
         timestamp: None,
         source,
         model_name: None,
-        message: message.content.clone(),
+        // The text. ATIF 1.8 has no place for an image, so a message that
+        // carried any says how many were left out.
+        message: message.text().into_owned(),
         tool_calls: None,
         observation: None,
         metrics: None,
         is_copied_context: copied.then_some(true),
-        extra: None,
+        extra: match message.content.images().count() {
+            0 => None,
+            images => Some(extra([("images_omitted", json!(images))])),
+        },
     };
     match message.role {
         MessageRole::System => steps.push(plain(StepSource::System, rewritten)),
@@ -416,7 +421,7 @@ fn context_step(steps: &mut Vec<Step>, message: &Message, rewritten: bool) {
         MessageRole::Tool => {
             let result = ObservationResult {
                 source_call_id: message.tool_call_id.clone(),
-                content: Some(message.content.clone()),
+                content: Some(message.text().into_owned()),
                 extra: None,
             };
             // A result belongs to the step that made the call. ATIF refuses
@@ -570,7 +575,7 @@ mod tests {
     fn tool_message(id: &str, content: &str) -> Message {
         Message {
             role: MessageRole::Tool,
-            content: content.to_string(),
+            content: content.into(),
             tool_calls: None,
             tool_call_id: Some(id.to_string()),
         }

@@ -30,3 +30,33 @@ The caller stores the tallies and checks the budget before dispatch. A missing
 rate for nonzero usage blocks new requests unless you opt into `allow_unpriced`.
 Use `crossings` to detect threshold events between two snapshots and `status`
 to report remaining headroom. Checks do not reserve funds for in-flight requests.
+
+## Spending that survives a restart
+
+`SpendLedger` keeps spending as a double-entry ledger built on
+[beankeeper](https://crates.io/crates/beankeeper). Each request is a
+`SpendRecord`, posted as a debit to its provider's expense account and a
+credit to what is owed to providers. A record posted twice under the same key
+is counted once. The ledger reads no clock and writes no file: store the
+records yourself and rebuild with `SpendLedger::replay`.
+
+```rust
+use acton_inference_accounting::{Budget, BudgetDecision, SpendLedger, SpendRecord, Usage, decide};
+
+let stored = vec![SpendRecord {
+    key: "request-1".to_owned(),
+    provider: "local".to_owned(),
+    model: "qwen".to_owned(),
+    usage: Usage::default(),
+    cost_microusd: Some(1_000_000),
+    posted_at_ms: 1_798_156_800_000,
+    unsettled_hold: false,
+}];
+
+let ledger = SpendLedger::replay(&stored)?;
+let cap = Budget::usd(1.0).to_config()?;
+assert!(matches!(decide(&cap, &ledger.spend(), "local"), BudgetDecision::Denied { .. }));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The minimum Rust version is 1.91.

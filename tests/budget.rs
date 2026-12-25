@@ -288,6 +288,368 @@ async fn the_usage_snapshot_reports_where_spending_stands() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+#[tokio::test]
+async fn spending_kept_in_a_ledger_file_is_counted_by_the_next_runtime() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    let budget = format!(
+        "[budget]\ntotal_usd = 5.00\nledger = {:?}\n",
+        ledger.to_str().expect("a UTF-8 path")
+    );
+
+    // The first runtime spends $3.00 of the $5.00 and stops.
+    let server = MockServer::start(vec![Round::text("one").with_usage(1_000_000, 0)]).await;
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-1").await;
+    ai.prompt("one").collect().await.expect("under the cap");
+    flush_broadcasts(&ai).await;
+    ai.shutdown().await.expect("clean shutdown");
+
+    // The second starts with that $3.00 already counted, before it has sent
+    // anything of its own.
+    let server = MockServer::start(vec![
+        Round::text("two").with_usage(1_000_000, 0),
+        Round::text("never sent").with_usage(1_000_000, 0),
+    ])
+    .await;
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-2").await;
+    let before = ai.usage().await.expect("usage");
+    assert_eq!(before.requests, 0, "this runtime has sent nothing yet");
+    assert_eq!(
+        before.budget.unwrap().total.unwrap().spent_microusd,
+        3_000_000
+    );
+
+    // $3.00 is under $5.00, so one more request goes out and takes the total
+    // to $6.00. The one after that is refused.
+    ai.prompt("two").collect().await.expect("under the cap");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("three")
+        .collect()
+        .await
+        .expect_err("the cap counts both runtimes");
+    let message = error.to_string();
+    assert!(message.contains("$6.0000"), "{message}");
+    assert_eq!(server.request_count(), 1, "the refused prompt sent nothing");
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn with_a_ledger_a_request_that_could_cross_the_cap_is_not_sent() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    // The first request spends $3.00 of $3.01. Without a ledger the second
+    // would be sent, because nothing is over the cap when it is checked,
+    // and would take spending to $6.00.
+    let server = MockServer::start(vec![
+        Round::text("one").with_usage(1_000_000, 0),
+        Round::text("never sent").with_usage(1_000_000, 0),
+    ])
+    .await;
+    let budget = format!(
+        "[budget]\ntotal_usd = 3.01\nledger = {:?}\n",
+        ledger.to_str().expect("a UTF-8 path")
+    );
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-hold").await;
+
+    ai.prompt("one")
+        .collect()
+        .await
+        .expect("fits under the cap");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("two")
+        .collect()
+        .await
+        .expect_err("the second request's worst case does not fit");
+
+    assert!(error.is_budget_exceeded());
+    let message = error.to_string();
+    assert!(message.contains("would be exceeded"), "{message}");
+    assert!(message.contains("$3.0100"), "{message}");
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the refused request sent nothing"
+    );
+    let spent = ai
+        .usage()
+        .await
+        .expect("usage")
+        .budget
+        .unwrap()
+        .total
+        .unwrap();
+    assert_eq!(
+        spent.spent_microusd, 3_000_000,
+        "spending stayed under the cap"
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_request_that_fails_gives_back_what_was_set_aside_for_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    // The cap has room for one request's worst case and not for two. Every
+    // attempt is a request of its own, so the later ones only go out if the
+    // failed ones gave their holds back.
+    let server = MockServer::start(vec![
+        Round::server_error(),
+        Round::server_error(),
+        Round::server_error(),
+        Round::server_error(),
+        Round::text("served").with_usage(10, 10),
+    ])
+    .await;
+    let budget = format!(
+        "[budget]\ntotal_usd = 0.10\nledger = {:?}\n",
+        ledger.to_str().expect("a UTF-8 path")
+    );
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-release").await;
+
+    let mut served = None;
+    for _ in 0..5 {
+        match ai.prompt("try").collect().await {
+            Ok(response) => {
+                served = Some(response.text);
+                break;
+            }
+            Err(error) => assert!(
+                !error.is_budget_exceeded(),
+                "a failed request must not keep its hold: {error}"
+            ),
+        }
+    }
+
+    assert_eq!(served.as_deref(), Some("served"));
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// What the budget sets aside for a small request to the scripted provider:
+/// its 4,096 token output limit at $15 per MTok, plus a little input.
+const SMALL_REQUEST_HOLD: std::ops::RangeInclusive<u64> = 61_440..=62_500;
+
+/// What a runtime's budget says has been spent, in micro-USD.
+async fn spent(ai: &ActonAI) -> u64 {
+    flush_broadcasts(ai).await;
+    ai.usage()
+        .await
+        .expect("usage")
+        .budget
+        .expect("a budget")
+        .total
+        .expect("a total cap")
+        .spent_microusd
+}
+
+fn ledger_budget(dir: &tempfile::TempDir, total_usd: f64) -> String {
+    format!(
+        "[budget]\ntotal_usd = {total_usd}\nledger = {:?}\n",
+        dir.path().join("spend.db").to_str().expect("a UTF-8 path")
+    )
+}
+
+#[tokio::test]
+async fn a_stream_that_breaks_partway_is_charged_its_whole_hold() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![Round::mid_stream_error("half an ans", "boom")]).await;
+    let ai = runtime_from_toml(
+        &toml_with_budget(&server, &ledger_budget(&dir, 1.0)),
+        "budget-ledger-broken-stream",
+    )
+    .await;
+
+    let _ = ai.prompt("go").collect().await;
+
+    // The provider produced output before it broke and reported no usage.
+    // What it billed is unknown, so the whole hold is charged, not nothing.
+    let spent = spent(&ai).await;
+    assert!(SMALL_REQUEST_HOLD.contains(&spent), "{spent}");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn an_answer_that_reports_no_usage_is_charged_its_whole_hold() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![Round::text("no usage here")]).await;
+    let ai = runtime_from_toml(
+        &toml_with_budget(&server, &ledger_budget(&dir, 1.0)),
+        "budget-ledger-no-usage",
+    )
+    .await;
+
+    ai.prompt("go").collect().await.expect("an answer");
+
+    let spent = spent(&ai).await;
+    assert!(SMALL_REQUEST_HOLD.contains(&spent), "{spent}");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A server that accepts connections and never answers. It says so on the
+/// channel each time a request has started to arrive.
+async fn silent_server() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let url = format!("http://{}/v1", listener.local_addr().expect("an address"));
+    let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut first = [0_u8; 1];
+            if matches!(socket.read(&mut first).await, Ok(1)) {
+                let _ = arrived.send(());
+            }
+            open.push(socket);
+        }
+    });
+    (url, arrivals, task)
+}
+
+#[tokio::test]
+async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (url, mut arrivals, server) = silent_server().await;
+    let toml = format!(
+        "[providers.claude]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"{url}\"\n\
+         {PRICING}{}",
+        ledger_budget(&dir, 1.0)
+    );
+    let ai = runtime_from_toml(&toml, "budget-ledger-cancelled").await;
+
+    // The caller gives up while the request is on the wire: not after a
+    // guessed delay, but once the server has seen the request arrive.
+    let gave_up = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            answer = ai.prompt("go").collect() => Some(answer),
+            _ = arrivals.recv() => None,
+        }
+    })
+    .await
+    .expect("the request never reached the server");
+    assert!(gave_up.is_none(), "the server never answers");
+
+    // The provider was told to stop and said how the request ended. It was
+    // sent, so its whole hold is charged; nothing stays held. Whoever opens
+    // the file next finds one charge and no abandoned hold on top of it.
+    let charged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let spent = spent(&ai).await;
+            if spent > 0 {
+                return spent;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled request was never settled");
+    assert!(SMALL_REQUEST_HOLD.contains(&charged), "{charged}");
+    ai.shutdown().await.expect("clean shutdown");
+    server.abort();
+
+    let ai = runtime_from_toml(&toml, "budget-ledger-cancelled-2").await;
+    assert_eq!(spent(&ai).await, charged, "settled once, not twice");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_refused_connection_costs_nothing_and_holds_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // A port that was open a moment ago and has nothing listening now.
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        listener.local_addr().expect("an address")
+    };
+    // Room for one request and not for two, so a hold that was kept or
+    // charged would refuse the next attempt.
+    let toml = format!(
+        "[providers.claude]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"http://{closed}/v1\"\n\
+         {PRICING}{}",
+        ledger_budget(&dir, 0.10)
+    );
+    let ai = runtime_from_toml(&toml, "budget-ledger-refused").await;
+
+    for attempt in 0..3 {
+        let error = ai
+            .prompt("go")
+            .collect()
+            .await
+            .expect_err("nothing is listening");
+        assert!(
+            !error.is_budget_exceeded(),
+            "attempt {attempt}: an outage must not use up the budget: {error}"
+        );
+    }
+
+    assert_eq!(spent(&ai).await, 0);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_second_runtime_on_a_ledger_in_use_fails_to_launch() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![]).await;
+    let toml = toml_with_budget(&server, &ledger_budget(&dir, 1.0));
+    let first = runtime_from_toml(&toml, "budget-ledger-owner").await;
+
+    let config = acton_ai::config::from_str(&toml).expect("the config must parse");
+    let second = ActonAI::builder()
+        .app_name("budget-ledger-intruder")
+        .apply_config(config)
+        .expect("the config must apply")
+        .launch()
+        .await;
+    let Err(error) = second else {
+        panic!("two runtimes must not share one ledger file");
+    };
+    assert!(
+        error.to_string().contains("another process is using it"),
+        "{error}"
+    );
+
+    first.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_ledger_that_cannot_be_opened_fails_the_launch() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    std::fs::write(&ledger, "this is a sentence and not a database at all").expect("written");
+    let server = MockServer::start(vec![]).await;
+    let toml = toml_with_budget(
+        &server,
+        &format!(
+            "[budget]\ntotal_usd = 5.00\nledger = {:?}\n",
+            ledger.to_str().expect("a UTF-8 path")
+        ),
+    );
+
+    let config = acton_ai::config::from_str(&toml).expect("the config must parse");
+    let launched = ActonAI::builder()
+        .app_name("budget-ledger-unreadable")
+        .apply_config(config)
+        .expect("the config must apply")
+        .launch()
+        .await;
+    let Err(error) = launched else {
+        panic!("a ledger that is not a database must fail the launch");
+    };
+    let error = error.to_string();
+
+    assert!(error.contains("spend ledger"), "{error}");
+}
+
 // =============================================================================
 // 3. Events
 // =============================================================================

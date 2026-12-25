@@ -82,7 +82,10 @@ fn transcript(request: &Value) -> Vec<String> {
 
 fn texts(conversation: &Conversation) -> Vec<String> {
     let history = conversation.history();
-    history.into_iter().map(|message| message.content).collect()
+    history
+        .into_iter()
+        .map(|message| message.text().into_owned())
+        .collect()
 }
 
 #[tokio::test]

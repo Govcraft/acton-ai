@@ -298,6 +298,23 @@ pub enum ActonAIErrorKind {
         /// Spend in that scope when the request was refused, in micro-USD.
         spent_microusd: u64,
     },
+    /// The request could have taken spending past a cap, so it was refused
+    /// before it was sent.
+    ///
+    /// Only raised when the budget keeps a ledger, which sets the most a
+    /// request can cost aside before sending it. Nothing is over the cap
+    /// yet. [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    BudgetWouldBeExceeded {
+        /// Which ceiling the request could cross.
+        scope: BudgetScope,
+        /// The ceiling, in integer micro-USD.
+        limit_microusd: u64,
+        /// What is spent in that scope plus what is set aside for requests
+        /// that are in flight, in micro-USD.
+        committed_microusd: u64,
+        /// The most the refused request could have cost, in micro-USD.
+        request_microusd: u64,
+    },
     /// The turn used every tool round it was allowed and the model still
     /// had not finished.
     ///
@@ -346,6 +363,11 @@ pub enum ActonAIErrorKind {
         checkpoint_id: Option<crate::types::CheckpointId>,
         /// What went wrong, already rendered.
         reason: String,
+    },
+    /// The clock refused a tick or a replay, or could not reach its journal.
+    Clock {
+        /// The clock's own error.
+        error: crate::clock::ClockError,
     },
 }
 
@@ -545,6 +567,18 @@ impl ActonAIError {
         })
     }
 
+    /// Creates a clock error.
+    #[must_use]
+    pub fn clock(error: crate::clock::ClockError) -> Self {
+        Self::new(ActonAIErrorKind::Clock { error })
+    }
+
+    /// Returns true if the clock refused a tick or a replay.
+    #[must_use]
+    pub fn is_clock(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::Clock { .. })
+    }
+
     /// Returns true if this error concerns a turn checkpoint.
     #[must_use]
     pub fn is_checkpoint(&self) -> bool {
@@ -569,7 +603,11 @@ impl ActonAIError {
     /// refused request.
     #[must_use]
     pub fn is_budget_exceeded(&self) -> bool {
-        matches!(self.kind, ActonAIErrorKind::BudgetExceeded { .. })
+        matches!(
+            self.kind,
+            ActonAIErrorKind::BudgetExceeded { .. }
+                | ActonAIErrorKind::BudgetWouldBeExceeded { .. }
+        )
     }
 
     /// Returns true if the turn ran out of tool rounds before the model
@@ -653,6 +691,23 @@ impl fmt::Display for ActonAIError {
                     crate::accounting::budget::usd(*limit_microusd),
                 )
             }
+            ActonAIErrorKind::BudgetWouldBeExceeded {
+                scope,
+                limit_microusd,
+                committed_microusd,
+                request_microusd,
+            } => {
+                write!(
+                    f,
+                    "budget would be exceeded for {scope}: ${:.4} is spent or set aside for \
+                     requests in flight, and this request could cost up to ${:.4}, against a \
+                     ${:.4} cap; the request was refused before it was sent. Raise the cap, or \
+                     lower the provider's max_tokens so a request's worst case is smaller",
+                    crate::accounting::budget::usd(*committed_microusd),
+                    crate::accounting::budget::usd(*request_microusd),
+                    crate::accounting::budget::usd(*limit_microusd),
+                )
+            }
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
                 write!(
                     f,
@@ -678,6 +733,7 @@ impl fmt::Display for ActonAIError {
                 Some(id) => write!(f, "checkpoint {id}: {reason}"),
                 None => write!(f, "checkpoint: {reason}"),
             },
+            ActonAIErrorKind::Clock { error } => write!(f, "clock: {error}"),
             ActonAIErrorKind::AllProvidersFailed { attempts } => {
                 write!(
                     f,
@@ -737,6 +793,17 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("web_search"));
         assert!(message.contains("connection timeout"));
+    }
+
+    #[test]
+    fn acton_ai_error_clock_carries_the_clock_error() {
+        let error = ActonAIError::clock(crate::clock::ClockError::out_of_sequence(2, 4));
+
+        assert!(error.is_clock());
+        assert!(!error.is_configuration());
+        let message = error.to_string();
+        assert!(message.starts_with("clock: "), "{message}");
+        assert!(message.contains("entry 4"), "{message}");
     }
 
     // ActonAIError tests

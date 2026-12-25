@@ -624,6 +624,49 @@ mod tests {
         assert!(files[0].ends_with("inside.txt"), "{files:?}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_does_not_read_a_denied_file_through_a_link_to_it() {
+        let (_dir, workspace, _outside) = workspace_with_a_neighbour();
+        fs::write(workspace.join(".env"), "needle in env").unwrap();
+        std::os::unix::fs::symlink(workspace.join(".env"), workspace.join("notes.txt")).unwrap();
+
+        let tool = GrepTool::new().with_root(workspace.clone());
+        let walked = tool.execute(json!({ "pattern": "needle" })).await.unwrap();
+        let named = tool
+            .execute(json!({ "pattern": "needle", "path": "notes.txt" }))
+            .await;
+
+        let files = files_matched(&walked);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("inside.txt"), "{files:?}");
+        assert!(named.is_err(), "{named:?}");
+    }
+
+    #[tokio::test]
+    async fn grep_searches_a_workspace_whose_own_path_looks_denied() {
+        let dir = TempDir::new().unwrap();
+        for name in ["site.github.io", ".environments", "notes..old"] {
+            let workspace = dir.path().join(name).join("project");
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src").join("inside.txt"), "needle").unwrap();
+            fs::write(workspace.join(".env"), "needle in env").unwrap();
+
+            let tool = GrepTool::new().with_root(workspace.clone());
+            let all = tool.execute(json!({ "pattern": "needle" })).await.unwrap();
+            let under = tool
+                .execute(json!({ "pattern": "needle", "path": "src" }))
+                .await
+                .unwrap();
+
+            for result in [all, under] {
+                let files = files_matched(&result);
+                assert_eq!(files.len(), 1, "{name}: {files:?}");
+                assert!(files[0].ends_with("inside.txt"), "{name}: {files:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn grep_does_not_search_inside_hidden_directories() {
         let (_dir, workspace, _outside) = workspace_with_a_neighbour();

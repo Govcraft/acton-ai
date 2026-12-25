@@ -25,6 +25,13 @@ pub enum LLMErrorKind {
         /// Description of the network error
         message: String,
     },
+    /// The connection to the API could not be made at all: the name did not
+    /// resolve, the connection was refused, or the TLS handshake failed.
+    /// The request was never sent.
+    ConnectionFailed {
+        /// Description of the failure
+        message: String,
+    },
     /// Rate limit exceeded
     RateLimited {
         /// Time to wait before retrying
@@ -113,6 +120,27 @@ impl LLMError {
     #[must_use]
     pub fn new(kind: LLMErrorKind) -> Self {
         Self { kind }
+    }
+
+    /// Creates the error for a connection that could not be made, so the
+    /// request was never sent.
+    #[must_use]
+    pub fn connection_failed(message: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::ConnectionFailed {
+            message: message.into(),
+        })
+    }
+
+    /// Whether the request certainly never reached the provider.
+    #[must_use]
+    pub fn never_sent(&self) -> bool {
+        matches!(
+            self.kind,
+            LLMErrorKind::ConnectionFailed { .. }
+                | LLMErrorKind::InvalidConfig { .. }
+                | LLMErrorKind::CircuitOpen { .. }
+                | LLMErrorKind::ShuttingDown
+        )
     }
 
     /// Creates a network error.
@@ -229,6 +257,7 @@ impl LLMError {
         matches!(
             self.kind,
             LLMErrorKind::Network { .. }
+                | LLMErrorKind::ConnectionFailed { .. }
                 | LLMErrorKind::RateLimited { .. }
                 | LLMErrorKind::ModelOverloaded { .. }
                 | LLMErrorKind::Timeout { .. }
@@ -267,6 +296,13 @@ impl fmt::Display for LLMError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             LLMErrorKind::Network { message } => {
+                write!(
+                    f,
+                    "network error communicating with LLM API: {}; check network connectivity",
+                    message
+                )
+            }
+            LLMErrorKind::ConnectionFailed { message } => {
                 write!(
                     f,
                     "network error communicating with LLM API: {}; check network connectivity",
@@ -474,5 +510,17 @@ mod tests {
     fn model_overloaded_is_retriable() {
         let error = LLMError::model_overloaded("claude-3-opus-20240229");
         assert!(error.is_retriable());
+    }
+
+    #[test]
+    fn a_connection_that_could_not_be_made_was_never_sent_and_can_be_retried() {
+        let error = LLMError::connection_failed("connection refused");
+        assert!(error.never_sent());
+        assert!(error.is_retriable());
+        assert!(error.to_string().contains("connection refused"));
+
+        // A failure after the connection was made says nothing either way.
+        assert!(!LLMError::network("connection reset").never_sent());
+        assert!(!LLMError::timeout(Duration::from_secs(1)).never_sent());
     }
 }

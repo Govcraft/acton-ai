@@ -88,7 +88,8 @@ impl RoundHost {
         if self.replies.last()?.reply() != Reply::Answer {
             return None;
         }
-        Some(&self.history().last()?.content)
+        // An assistant message is text; the model does not answer in images.
+        self.history().last()?.content.as_text()
     }
 
     /// Perform one request with in-memory receipts. Keep this host alive
