@@ -91,6 +91,9 @@ impl RoundHost {
             dispatch: usize::from(round.number()),
             messages: self.history().to_vec(),
             tool_choice: None,
+            // A portable turn's history is not fitted to a window here, so
+            // the reply keeps the provider's own limit.
+            reply_limit: None,
         };
         let Done::Event(event) = self.driver().await?.perform(command).await else {
             return Err(failed_step());

@@ -4,7 +4,7 @@ use std::io;
 use std::process::ExitStatus;
 
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A started command, stopped when this value is dropped before
 /// [`finish`](Self::finish).
@@ -66,6 +66,19 @@ impl RunningCommand {
     /// Takes the command's standard input, if it was piped and not taken.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()
+    }
+
+    /// Takes the command's standard output, if it was piped and not taken,
+    /// to read it while the command runs. [`read_output`](Self::read_output)
+    /// then finds nothing there.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Takes the command's standard error, as
+    /// [`take_stdout`](Self::take_stdout) takes its output.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// Reads standard output and standard error until both are closed.

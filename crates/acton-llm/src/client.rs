@@ -33,6 +33,11 @@ pub struct ClientRequest<'a> {
     pub sampling: Option<&'a SamplingParams>,
     /// How the model picks a tool. `None` leaves the provider's default.
     pub tool_choice: Option<&'a ToolChoice>,
+    /// The most tokens this reply may take, where that is less than the
+    /// provider's configured `max_tokens`. A model with a small context
+    /// window is asked for a shorter reply, so that the prompt and the reply
+    /// fit the window together. `None` leaves the configured limit.
+    pub max_tokens: Option<u32>,
 }
 
 impl<'a> ClientRequest<'a> {
@@ -45,6 +50,7 @@ impl<'a> ClientRequest<'a> {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         }
     }
 
@@ -67,6 +73,21 @@ impl<'a> ClientRequest<'a> {
     pub const fn tool_choice(mut self, tool_choice: &'a ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
         self
+    }
+
+    /// Asks for a reply of at most `max_tokens`, when the provider's
+    /// configured limit is larger.
+    #[must_use]
+    pub const fn max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// The reply limit to send: the request's own, never above `configured`.
+    #[must_use]
+    pub fn reply_limit(&self, configured: u32) -> u32 {
+        self.max_tokens
+            .map_or(configured, |cap| cap.min(configured))
     }
 }
 
@@ -351,6 +372,14 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_can_lower_the_reply_limit_and_never_raise_it() {
+        let request = ClientRequest::new(&[]);
+        assert_eq!(request.reply_limit(4_096), 4_096);
+        assert_eq!(request.max_tokens(2_048).reply_limit(4_096), 2_048);
+        assert_eq!(request.max_tokens(100_000).reply_limit(4_096), 4_096);
+    }
 
     #[derive(Debug)]
     struct Fixed;

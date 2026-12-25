@@ -460,18 +460,23 @@ impl AnthropicClient {
     /// Build a single wire format for both response modes.
     async fn send(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
         stream: bool,
     ) -> Result<reqwest::Response, LLMError> {
+        let max_tokens = request.reply_limit(self.config.max_tokens);
+        let ClientRequest {
+            messages,
+            tools,
+            sampling,
+            tool_choice,
+            ..
+        } = request;
         crate::validate_images(messages)?;
         let (system, api_messages) = self.convert_messages(messages);
 
         let request_body = MessagesRequest {
             model: self.config.model.clone(),
-            max_tokens: self.config.max_tokens,
+            max_tokens,
             system,
             messages: api_messages,
             tools: tools.map(|t| self.convert_tools(t)),
@@ -516,9 +521,13 @@ impl AnthropicClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<MessagesResponse, LLMError> {
-        let response = self
-            .send(messages, tools, sampling, tool_choice, false)
-            .await?;
+        self.messages(request_of(messages, tools, sampling, tool_choice))
+            .await
+    }
+
+    /// Sends one request and reads the whole reply.
+    async fn messages(&self, request: ClientRequest<'_>) -> Result<MessagesResponse, LLMError> {
+        let response = self.send(request, false).await?;
         self.handle_response(response).await
     }
 
@@ -543,9 +552,16 @@ impl AnthropicClient {
         sampling: Option<&SamplingParams>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<impl futures::Stream<Item = Result<StreamEvent, LLMError>>, LLMError> {
-        let response = self
-            .send(messages, tools, sampling, tool_choice, true)
-            .await?;
+        self.messages_streaming(request_of(messages, tools, sampling, tool_choice))
+            .await
+    }
+
+    /// Sends one request and reads the reply as it is written.
+    async fn messages_streaming(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent, LLMError>>, LLMError> {
+        let response = self.send(request, true).await?;
         let status = response.status();
         if !status.is_success() {
             let error = self.parse_error_response(response).await;
@@ -806,20 +822,27 @@ impl AnthropicClient {
     }
 }
 
+/// The parts of a request as [`ClientRequest`] carries them.
+fn request_of<'a>(
+    messages: &'a [Message],
+    tools: Option<&'a [ToolDefinition]>,
+    sampling: Option<&'a SamplingParams>,
+    tool_choice: Option<&'a ToolChoice>,
+) -> ClientRequest<'a> {
+    let mut request = ClientRequest::new(messages);
+    request.tools = tools;
+    request.sampling = sampling;
+    request.tool_choice = tool_choice;
+    request
+}
+
 #[async_trait]
 impl LLMClient for AnthropicClient {
     async fn send_request(
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
-        let response = self
-            .send_messages(
-                request.messages,
-                request.tools,
-                request.sampling,
-                request.tool_choice,
-            )
-            .await?;
+        let response = self.messages(request).await?;
         let stop_reason = response
             .stop_reason
             .as_ref()
@@ -836,14 +859,7 @@ impl LLMClient for AnthropicClient {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
-        let stream = self
-            .send_messages_streaming(
-                request.messages,
-                request.tools,
-                request.sampling,
-                request.tool_choice,
-            )
-            .await?;
+        let stream = self.messages_streaming(request).await?;
         Ok(Box::pin(convert_anthropic_stream(stream)))
     }
 

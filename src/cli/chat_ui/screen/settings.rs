@@ -365,6 +365,69 @@ mod tests {
             .any(|effect| matches!(effect, Effect::Submit(_))));
     }
 
+    /// A line that starts with `!` would run in the person's own shell.
+    /// Typed where a word is waited for, it is not the word: nothing
+    /// runs, the box does not dress as a command, and the setting stays.
+    #[test]
+    fn a_command_typed_where_the_word_is_waited_for_does_not_run() {
+        let mut screen = screen();
+        let now = Instant::now();
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.take_effects();
+
+        type_text(&mut screen, "!touch made.txt", now);
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter().any(|row| row == "› !touch made.txt"),
+            "it is shown as typed, not as a command: {rows:#?}"
+        );
+        assert!(status(&screen, now).contains("only you can answer this"));
+
+        screen.key(press(KeyCode::Enter), now);
+        let effects = screen.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(_))),
+            "{effects:?}"
+        );
+        assert!(matches!(asks(&effects)[..], [Ask::Withdraw(_)]));
+        assert!(printed(&effects)
+            .iter()
+            .any(|line| line.contains("approval  stays asks before changes")));
+    }
+
+    /// A command entered before the question went up waits in the queue
+    /// like a message, and goes once the person is done.
+    #[test]
+    fn a_command_queued_behind_a_pending_change_waits_for_the_answer() {
+        let mut screen = screen();
+        let now = Instant::now();
+        // The loop is busy asking the keeper when the command is entered.
+        screen.settings_asked(Ask::Look { open: None });
+        screen.busy = true;
+        type_text(&mut screen, "!touch made.txt", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        screen.ready();
+        let effects = screen.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(_))),
+            "{effects:?}"
+        );
+
+        screen.key(press(KeyCode::Esc), now);
+        let effects = screen.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Submit(text) if text == "!touch made.txt")),
+            "the command goes once the change is dropped: {effects:?}"
+        );
+    }
+
     #[test]
     fn any_other_word_or_escape_leaves_the_setting_as_it_was() {
         for keys in ["yes", "", "auto please"] {

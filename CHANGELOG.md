@@ -19,7 +19,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
 - `Conversation::set_sampling` replaces a conversation's sampling settings
   from its next turn.
-
+- In the interactive chat, a line that starts with `!` runs a shell command
+  as you: in your shell and the workspace, outside the sandbox and without
+  the approval step, which are for the model's calls. Its output shows as it
+  arrives, in the command's own colours, and Esc or Ctrl+C stops it with
+  everything it started. The command and its output join the conversation as
+  a note the model reads with your next message, and are saved with the
+  session. No request is made for it. A command entered while the model
+  works runs when the turn ends. A program that takes over the screen, such
+  as `vim`, is stopped with a message. See
+  [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
+- `Conversation::note` adds a user message to the history without sending
+  it, for something the model should know and is not asked about. The model
+  reads it with the next message.
+- `RunningCommand::take_stdout` and `take_stderr` in `acton-sandbox` hand out
+  a command's output to be read while it runs.
 - Three `TurnLifecycle` events say what happens to a turn's history.
   `ContextMeasured` is published on each round of a turn whose provider has
   a context window: the history's size and the room it has, both without the
@@ -72,6 +86,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ActonAIBuilder::context_window` still win over all of it. When a
   server takes more than two seconds to answer, as Ollama does while it
   loads a model, the log says what the launch is waiting for.
+- A runtime warns at launch when a provider's context window leaves under
+  8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`). The
+  warning gives the size, says where it came from and names what to raise:
+  the server's own setting when the server reported the size, such as
+  `OLLAMA_CONTEXT_LENGTH`, and `context_window_tokens` when the size was
+  assumed. `ActonAI::small_window_notice` returns the same text, and
+  `memory::small_window_notice` builds it.
+- `LLMRequest` and `acton_llm::ClientRequest` have a `max_tokens` field, the
+  most a reply may take when that is less than the provider's own limit. The
+  built-in clients send the smaller of the two.
+  `ClientRequest::reply_limit` works it out for a custom client.
 - Each provider has its own context window. `ActonAI::context_window_for`
   and `ActonAI::context_window_source` report its size and where the size
   came from. A request that fails over to a provider with a smaller window is
@@ -235,8 +260,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is recorded as before. `Plan::next_open()` returns that step.
 - `edit_file` answers an edit it cannot make with what the file holds. When
   `old_string` is not in the file, the error quotes the lines that differ
-  from it only in whitespace, or says that `new_string` is already there, or
-  quotes the closest lines, each with line numbers. When `old_string` and
+  from it only in whitespace, or says that it spells a line break as a
+  backslash and a letter, or says that `new_string` is already there, or
+  quotes the closest text, each with line numbers. Inside a long line, such
+  as a paragraph kept on one line, it quotes the part that is close. When
+  `old_string` and
   `new_string` are the same, it says that nothing would change and whether
   the file already has that text. When `old_string` is found more than once,
   it names the lines. A `replace_all` that changed whole words in some places
@@ -603,6 +631,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that records a structured answer is not affected.
 - `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
   exhaustive Rust literals of it.
+- A small context window is divided so that work fits in it. A window under
+  16,384 tokens holds back a quarter for the reply, and no less than 2048
+  tokens or half of itself (`memory::reply_reserve`). It held back half
+  before, which left a model loaded with 8192 tokens about 1,700 for the
+  conversation once the built-in tools and the system prompt were in. Each
+  request now asks for a reply no longer than its own prompt leaves room
+  for, up to the provider's `max_tokens`, so the `max_tokens` a provider
+  receives can be lower than the one configured. A window of 16,384 tokens or
+  more is divided as before, unless `max_tokens` is more than a quarter of it.
+- The newest tool result is cut to fit when it is larger than the room left,
+  and no longer replaced whole. The model gets its start and its end, with a
+  line between them that says how many characters were left out and how to
+  read a smaller piece. A small model that was told only that the output was
+  dropped made the same call again, round after round. Older results that no
+  longer fit are still replaced by the line that says so.
+- A model whose window is assumed logs the small-window warning in place of
+  the one that began "could not learn this model's context window".
 - Auto-compaction is on by default for each provider whose context window
   size is known and is at least 32,000 tokens
   (`memory::AUTO_COMPACT_MIN_WINDOW`). A history that reaches 80% of the

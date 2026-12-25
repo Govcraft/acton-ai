@@ -219,11 +219,27 @@ Each provider gets its own budget, sized to its model. The runtime works it out 
 
 A setting of yours always wins over what the runtime finds. Set `context_window_tokens` when you want less than the model can hold, for example to cap cost per request, or when your server does not report a size.
 
-Out of the window, room is held back for the reply: the provider's `max_tokens`, and never more than half the window. `[context] reserved_for_response` overrides it. Some models take less input than their window less the reply, and for those the smaller figure is the budget.
+Out of the window, room is held back for the reply: the provider's `max_tokens` where a quarter of the window covers it, which is every window from 16,384 tokens up at the default of 4096. A smaller window holds back a quarter, and no less than 2048 tokens or half of itself. `[context] reserved_for_response` overrides it. Some models take less input than their window less the reply, and for those the smaller figure is the budget.
+
+That reserve is the least a reply gets, when the history has filled the rest. Each request asks for a reply as long as its own prompt leaves room for, up to the provider's `max_tokens`. Early in a session, a model with an 8192-token window can still write a 4096-token reply, such as a whole file in one `write_file` call. A reply that does reach its limit in the middle of a tool call is not run: the model is told it was cut off and to do the work in smaller steps.
 
 A local server reports the context it was started with, which is often smaller than the model's trained size. That is the number that matters: Ollama cuts a longer prompt short without an error. To give a model more room, raise it on the server (`OLLAMA_CONTEXT_LENGTH` or `num_ctx` for Ollama, `--ctx-size` for llama.cpp) and the runtime picks it up at the next launch. If an Ollama model is not loaded yet, the runtime loads it to read its size, so the first launch can wait as long as the model takes to load.
 
 To see what was chosen, read the `context window resolved` log line at launch, or call `ActonAI::context_window_for(provider)` and `ActonAI::context_window_source(provider)`.
+
+### A window too small to work in
+
+The built-in tools and the default system prompt take about 2,400 tokens of every request. A window that leaves under 8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`) still runs, on a history a few steps long. The runtime logs a warning at launch that gives the size, says where it came from and names what to raise. `ActonAI::small_window_notice(provider)` returns the same text, for an application that keeps its log off the screen.
+
+Ollama is where most people meet this. It loads a model with 4096 tokens on a machine with less than 24 GiB of video memory, whatever the model was trained for, and that is less than the tool list, the system prompt and a reply need together. Start it with a larger window:
+
+```sh
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+```
+
+A larger window takes more memory. Measured with `qwen3:4b` (Q4_K_M) on Ollama 0.40: 3.3 GiB at 4096 tokens, 4.0 at 8192, 5.1 at 16,384, 7.4 at 32,768 and 12.2 at 65,536. Setting `context_window_tokens` higher than the server loaded the model with does not help: acton-ai then sends prompts that Ollama cuts short without saying so.
+
+When the newest tool result is larger than the room left, the model gets its start and its end, with a line in between that says how many characters were left out and how to ask for a smaller piece. Older results that no longer fit are replaced whole by a line that says they were dropped.
 
 The default token estimator is `tiktoken-rs`: `o200k_base` for GPT-4o / o-series models, `cl100k_base` for GPT-4 / GPT-3.5, and `cl100k_base` as a fallback for Anthropic and Ollama models (accurate ±10% — sufficient for budgeting).
 
@@ -409,8 +425,10 @@ Every pass logs at `info` and broadcasts `TurnLifecycle::ContextCompacted`:
 ```text
 INFO acton_ai::prompt: compacted conversation history to stay within the context window
     messages_before=23 messages_after=4 messages_elided=20
-    tokens_before=7904 tokens_after=1220 max_tokens=8192
+    tokens_before=7904 tokens_after=1220 max_tokens=8192 earlier_summary=none
 ```
+
+`earlier_summary` says what the pass did with the summaries before it: `none` on a first pass, `kept` when they stayed word for word, `rewritten` when one summary took their place and passed the check, `kept_beside_lossy_rewrite` and `lost_to_lossy_rewrite` when it did not. The last two also log a warning. See [a summary after a summary](#a-summary-after-a-summary).
 
 The `CollectedResponse` a turn returns carries one `CompactionRecord` per pass, with the summary text and the measured effect; `record.as_message()` is the exact marked message the model saw, ready to store. The CLI's `chat` and `run-job` sessions persist those rows automatically, so a stored session records that — and what — the model was told it forgot.
 

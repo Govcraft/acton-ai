@@ -100,6 +100,21 @@ for message in conv.history() {
 }
 ```
 
+#### `note()`
+
+```rust
+pub async fn note(&self, content: impl Into<Content>)
+```
+
+Adds a user message to the history without sending it. Use it for something the model should know and is not asked about, such as a command the user ran themselves. No request is made. The model reads the note with the next message that is sent, ahead of it in the same user turn.
+
+Awaiting the call enqueues the note. Like `clear()`, it is applied after a send already in flight and before anything sent afterwards.
+
+```rust
+conv.note("I ran `cargo test` myself: 3 tests failed.").await;
+let response = conv.send("Why would they fail?").await?;
+```
+
 #### `clear()`
 
 ```rust

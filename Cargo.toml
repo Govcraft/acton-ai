@@ -214,4 +214,4 @@ tikv-jemallocator = { version = "0.6", default-features = false }
 # unconditional dependency above for Unix targets only: upstream, `ipc` is a
 # hard compile error on Windows (Unix domain sockets).
 acton-reactive = { version = "12.0.0", features = ["ipc"] }
-nix = { version = "0.32", features = ["term", "user"] }
+nix = { version = "0.32", features = ["fs", "signal", "term", "user"] }

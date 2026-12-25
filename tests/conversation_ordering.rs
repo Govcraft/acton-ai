@@ -132,3 +132,35 @@ async fn sync_is_idempotent() {
         .await
         .expect("shutdown failed");
 }
+
+/// A note is something the user says that asks for no answer: it joins the
+/// history as a user message, in order with what is sent around it, and no
+/// request is made for it.
+#[tokio::test]
+async fn a_note_joins_the_history_in_order_and_asks_nothing() {
+    let (runtime, conv) = conversation_with_prompt("original").await;
+
+    conv.note("I ran the tests myself: 3 failed.").await;
+    conv.note("Then I ran them again: all passed.").await;
+    conv.sync().await.expect("sync must succeed");
+
+    let history = conv.history();
+    assert_eq!(conv.len(), 2);
+    assert!(history
+        .iter()
+        .all(|message| message.role == MessageRole::User));
+    assert_eq!(history[0].text(), "I ran the tests myself: 3 failed.");
+    assert_eq!(history[1].text(), "Then I ran them again: all passed.");
+
+    conv.clear().await;
+    conv.note("Starting over.").await;
+    conv.sync().await.expect("sync must succeed");
+    assert_eq!(conv.history().len(), 1);
+
+    runtime
+        .runtime()
+        .clone()
+        .shutdown_all()
+        .await
+        .expect("shutdown failed");
+}

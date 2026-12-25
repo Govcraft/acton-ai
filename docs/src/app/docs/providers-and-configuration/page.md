@@ -358,7 +358,7 @@ acton-ai run-job review --image before.png --image after.png --record runs/ < no
 
 ## Context window size
 
-Models have very different context limits, from a few thousand tokens on a small local model to a million on current hosted ones. You do not have to set one: the runtime knows the size of models served by their own vendor, and asks the server for any other, including Ollama, llama.cpp, LM Studio, vLLM and OpenRouter. A model nothing is known about gets 8192 tokens and a warning in the log.
+Models have very different context limits, from a few thousand tokens on a small local model to a million on current hosted ones. You do not have to set one: the runtime knows the size of models served by their own vendor, and asks the server for any other, including Ollama, llama.cpp, LM Studio, vLLM and OpenRouter. A model nothing is known about gets 8192 tokens and a warning in the log. So does a model loaded with too little to work in, which is how Ollama starts on most machines: see [A window too small to work in](/docs/conversation-management#a-window-too-small-to-work-in).
 
 Each provider section also accepts a `context_window_tokens` field. Set it to use less than the model can hold, or when your server does not report a size:
 
