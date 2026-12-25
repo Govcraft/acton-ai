@@ -84,6 +84,24 @@ let printer_handle = printer.start().await;
 let response = conv.send_streaming("Tell me a story", &printer_handle).await?;
 ```
 
+#### `start()`
+
+```rust
+pub async fn start(
+    &self,
+    content: impl Into<Content>,
+    options: TurnOptions,
+) -> Result<TurnId, ActonAIError>
+```
+
+Sends a message and returns its turn's id at once. The actor named with `TurnOptions::report_to` is sent a `StreamToken` for each token and one `TurnEnded { turn_id, result }` when the turn is over. Stop the turn with `CancelTurn` or `ActonAI::cancel_turn`. Returns an error, with nothing sent, when the options name no actor. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor) for what is guaranteed.
+
+```rust
+let turn_id = conv
+    .start("Tell me a story", TurnOptions::new().report_to(&session))
+    .await?;
+```
+
 ### History management
 
 #### `history()`
@@ -504,16 +522,19 @@ ChatConfig::new()
 ## StreamToken
 
 ```rust
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamToken {
+    pub turn_id: TurnId,
     pub text: String,
 }
 ```
 
-A streamed token message sent from the conversation to a user-provided actor. Register a handler for this message type on your actor to receive individual tokens during `send_streaming()`.
+A streamed token message sent from the conversation to a user-provided actor. Register a handler for this message type on your actor to receive individual tokens during `send_streaming()` or a turn begun with `start()`. Build one with `StreamToken::new(turn_id, text)`.
 
 | Field | Type | Description |
 |---|---|---|
+| `turn_id` | `TurnId` | The turn the token is part of |
 | `text` | `String` | The token text |
 
 ```rust

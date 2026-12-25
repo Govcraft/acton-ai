@@ -635,6 +635,8 @@ async fn a_provider_outage_reaches_the_caller() {
 
 `Round::rate_limited(seconds)` answers with HTTP 429 and a `retry-after` header, and `Round::mid_stream_error(text, message)` breaks a stream after some text. `Round::with_usage(prompt_tokens, completion_tokens)` reports token counts, which makes [budgets and pricing](/docs/providers-and-configuration) testable. The [crate documentation](https://docs.rs/acton-ai-testkit) lists every round.
 
+To test what happens in the middle of an answer, such as a cancel, send the answer slowly: `Round::text_by_word(text)` and `Round::text_chunks(pieces)` send it in pieces, and `.paced(pause)` waits before each one. `MockServer::start_looping(script)` starts the script again after its last round, for a stand-in model behind an app you run by hand.
+
 {% callout type="note" title="What a scripted model cannot tell you" %}
 The script decides what the model says, so these tests prove what your agent does with a given reply. They cannot show whether a real model would choose the right tool or give a good answer. Use an evaluation against a live model for that.
 {% /callout %}

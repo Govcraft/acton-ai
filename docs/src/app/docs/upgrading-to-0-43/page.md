@@ -202,8 +202,25 @@ To turn it off, pass `chat --no-memory` or write `memory = false` under `[cli]`.
 
 The sessions database moves to schema version 7: seven more columns on `memories` and a new `memory_changes` table. Memories an embedder saved with `StoreMemory` are untouched and belong to no project.
 
+## Stream tokens name their turn
+
+`StreamToken` has a new field, `turn_id`, and is `#[non_exhaustive]`. A handler that reads `ctx.message().text` compiles unchanged. Code that builds a `StreamToken`, usually a test of your own actor, calls the constructor:
+
+```rust
+// Before
+let token = StreamToken { text: "Hello".to_string() };
+
+// After
+let token = StreamToken::new(turn_id, "Hello");
+```
+
+Compare `turn_id` with the turn your actor is showing, and a token of a turn that was cancelled a moment ago is never taken for the next turn's. An actor that only did that relaying can go: see [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
 ## Smaller changes
 
+- `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
+- `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
+- The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
 - `CliFileConfig` has a new public field, `record_chat`. Add it to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
