@@ -35,6 +35,26 @@ Reading has changed. Use these in place of string methods on the field.
 
 `text()` joins pieces of text that an image separates with a newline. `as_text()` returns `None` when the message has an image. For a short description that mentions the images, such as a log line, use `message.content.to_transcript()`.
 
+### Functions that forward text
+
+`ActonAI::prompt`, `Conversation::send`, the `Message` constructors and `LLMRequest::simple` now take `impl Into<Content>` where they took `impl Into<String>`. `&str`, `String`, `&String`, `Cow<str>`, `Box<str>` and `char` all convert, so direct calls are unchanged.
+
+A generic wrapper of your own that forwards its argument stops compiling, because `Into<String>` does not imply `Into<Content>`:
+
+```rust
+// Before
+fn ask(ai: &ActonAI, text: impl Into<String>) -> PromptBuilder {
+    ai.prompt(text)
+}
+
+// After: accept content, or convert to a String first
+fn ask(ai: &ActonAI, content: impl Into<Content>) -> PromptBuilder {
+    ai.prompt(content)
+}
+```
+
+A type of your own that implements `Into<String>` needs `.into()` to a `String` at the call, or its own `From` for `Content`.
+
 ### Stored data keeps working
 
 A text-only message serializes as the same JSON string as before, so saved histories, checkpoints and run records written by 0.42 read back unchanged, and text-only output from 0.43 is readable by 0.42. A message with images serializes its content as an array of parts.
@@ -102,4 +122,6 @@ To use your client as a provider, see [Custom Model Clients](/docs/custom-model-
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.
 - `TokenEstimator` has a new method, `estimate_image`, with a default. Custom estimators compile unchanged and count each image as 1,600 tokens.
+- When history is trimmed to fit the context window, the newest exchange is now always kept, even when its own estimate is over budget. It was previously dropped, which sent the model an empty conversation.
+- A supplied or built-in client's request with an image that cannot be sent is refused before dispatch and no longer counts as a provider failure.
 - `acton-llm` has a new `client` feature that provides the trait without the HTTP clients. The `transport` feature includes it.

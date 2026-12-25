@@ -297,6 +297,18 @@ impl From<Cow<'_, str>> for Content {
     }
 }
 
+impl From<Box<str>> for Content {
+    fn from(text: Box<str>) -> Self {
+        Self::new().text(String::from(text))
+    }
+}
+
+impl From<char> for Content {
+    fn from(text: char) -> Self {
+        Self::new().text(String::from(text))
+    }
+}
+
 impl From<Image> for Content {
     fn from(image: Image) -> Self {
         Self::new().image(image)
@@ -406,8 +418,12 @@ pub enum ImageSource {
 }
 
 /// How closely an OpenAI-compatible model looks at an image.
+///
+/// Which values a model accepts is up to the model. More may be added, so a
+/// `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ImageDetail {
     /// Let the model decide.
     Auto,
@@ -415,6 +431,10 @@ pub enum ImageDetail {
     Low,
     /// A closer look that costs more tokens.
     High,
+    /// The image at its own dimensions, without resizing. For dense or
+    /// spatially exact images such as screenshots. Newer OpenAI models
+    /// only.
+    Original,
 }
 
 impl ImageDetail {
@@ -425,8 +445,25 @@ impl ImageDetail {
             Self::Auto => "auto",
             Self::Low => "low",
             Self::High => "high",
+            Self::Original => "original",
         }
     }
+}
+
+/// The part of an address that is safe to show: `scheme://host`, or just the
+/// scheme when there is no host to name (as for a `data:` URI).
+fn address_origin(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return "address".to_string();
+    };
+    let Some(authority) = rest.strip_prefix("//") else {
+        return format!("{scheme}: address");
+    };
+    let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    // Credentials before an `@` are not part of the host.
+    let host = host.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 impl Image {
@@ -518,7 +555,12 @@ impl Image {
     }
 
     /// A short description for a transcript or a log, such as
-    /// `[image: image/png, 412 KB]`. Never includes the data.
+    /// `[image: image/png, 412 KB]` or `[image: https://example.com]`.
+    ///
+    /// Never includes the data. For an address it gives the scheme and host
+    /// only: the path and query of a URL can hold a signature or a token,
+    /// and a `data:` URI is the image itself, and this text ends up in
+    /// session listings, logs and compaction summaries.
     #[must_use]
     pub fn placeholder(&self) -> String {
         match &self.source {
@@ -526,7 +568,7 @@ impl Image {
                 let kilobytes = (data.len() / 4 * 3).div_ceil(1024);
                 format!("[image: {media_type}, {kilobytes} KB]")
             }
-            ImageSource::Url(url) => format!("[image: {url}]"),
+            ImageSource::Url(url) => format!("[image: {}]", address_origin(url)),
         }
     }
 
@@ -945,6 +987,39 @@ mod tests {
         assert_eq!(
             Image::from_url("https://example.com/a.png").to_url(),
             "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_never_shows_more_of_an_address_than_its_host() {
+        let signed = Image::from_url(
+            "https://user:pw@bucket.example.com/private/a.png?X-Signature=secret#frag",
+        );
+        assert_eq!(signed.placeholder(), "[image: https://bucket.example.com]");
+
+        let inline = Image::from_url("data:image/png;base64,AAAASECRETAAAA");
+        assert_eq!(inline.placeholder(), "[image: data: address]");
+        assert_eq!(
+            Image::from_url("nonsense").placeholder(),
+            "[image: address]"
+        );
+
+        let content = Content::from("see").image(signed);
+        assert!(!content.to_transcript().contains("secret"));
+    }
+
+    #[test]
+    fn everything_a_string_was_built_from_builds_content() {
+        assert_eq!(Content::from('x'), "x");
+        assert_eq!(Content::from(Box::<str>::from("boxed")), "boxed");
+    }
+
+    #[test]
+    fn the_original_detail_is_sent_by_its_wire_name() {
+        assert_eq!(ImageDetail::Original.as_str(), "original");
+        assert_eq!(
+            serde_json::to_string(&ImageDetail::Original).unwrap(),
+            "\"original\""
         );
     }
 }

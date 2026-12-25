@@ -1824,6 +1824,13 @@ impl ActonAIBuilder {
     /// shuts down, the client's future is dropped; write the client so that
     /// dropping it at any `.await` is safe.
     ///
+    /// The provider enforces the configuration's
+    /// [`timeout`](ProviderConfig::with_timeout) for the whole request and
+    /// turns a panic in the client into a failed request. The
+    /// configuration's `max_tokens`, `api_key`, `base_url` and provider-level
+    /// `extra_body` are settings of the built-in HTTP clients and are not
+    /// passed to yours.
+    ///
     /// # Errors at launch
     ///
     /// [`launch`](Self::launch) refuses a supplied client whose configuration

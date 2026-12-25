@@ -473,7 +473,10 @@ impl ContextWindow {
     /// bulk is tool results, those are replaced — largest first — with
     /// [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until the exchange fits, keeping
     /// the call/result pairing the providers require. Only when an exchange
-    /// cannot fit even emptied of tool output does taking stop. Without this,
+    /// cannot fit even emptied of tool output does taking stop. The newest
+    /// exchange is the exception: it is always kept, over budget or not,
+    /// because a request without the question in it is worse than one the
+    /// provider may refuse for size. Without this,
     /// one giant tool result either emptied the history (estimated honestly)
     /// or oversized the request (estimated low) — both of which end the
     /// conversation rather than the one tool round.
@@ -494,11 +497,28 @@ impl ContextWindow {
                 continue;
             }
             let budget = available.saturating_sub(total);
-            let Some(rewritten) = self.rewrite_run_to_fit(run, budget) else {
-                break;
-            };
-            total += self.estimate_run_tokens(&rewritten);
-            result.splice(0..0, rewritten);
+            if let Some(rewritten) = self.rewrite_run_to_fit(run, budget) {
+                total += self.estimate_run_tokens(&rewritten);
+                result.splice(0..0, rewritten);
+                continue;
+            }
+            // The newest exchange is the question being asked. Dropping it
+            // would send the model a conversation with nothing to answer
+            // and hand the caller whatever came back as if it were a reply.
+            // The estimate is only an estimate (a flat figure per image, a
+            // character ratio for text), so the exchange goes out as it is
+            // and the provider, which knows the real size, has the last
+            // word. Everything older has already been left out.
+            if result.is_empty() {
+                tracing::warn!(
+                    estimated_tokens = tokens,
+                    available_tokens = budget,
+                    "the newest exchange exceeds the context budget by estimate; sending it \
+                     anyway rather than an empty conversation"
+                );
+                result.extend(run.iter().cloned());
+            }
+            break;
         }
 
         result
@@ -782,6 +802,53 @@ mod tests {
             .collect();
 
         calls.len() == results.len() && calls.iter().all(|id| results.contains(id))
+    }
+
+    #[test]
+    fn the_newest_user_message_is_kept_even_when_it_exceeds_the_budget() {
+        // The default window leaves 4,096 tokens for history. Three images
+        // are 4,800 by estimate, which used to drop the only message there
+        // was and send the model an empty conversation.
+        let window = ContextWindow::new(ContextWindowConfig {
+            max_tokens: 8_192,
+            reserved_for_response: 4_096,
+            ..ContextWindowConfig::default()
+        });
+        let image = || Image::from_bytes("image/png", &[0x89, b'P', b'N', b'G']);
+        let question = Message::user(
+            crate::messages::Content::from("compare these")
+                .image(image())
+                .image(image())
+                .image(image()),
+        );
+        assert!(window.estimate_total_tokens(std::slice::from_ref(&question)) > 4_096);
+
+        assert_eq!(
+            window.fit_messages(std::slice::from_ref(&question)),
+            vec![question.clone()]
+        );
+
+        // With older history, the older exchanges go and the question stays,
+        // system prompt included.
+        let history = vec![
+            Message::system("be brief"),
+            Message::user("an earlier question"),
+            Message::assistant("an earlier answer"),
+            question.clone(),
+        ];
+        let fitted = window.fit_messages(&history);
+        assert_eq!(fitted.last(), Some(&question));
+        assert!(!fitted.iter().any(|m| m.content == "an earlier question"));
+    }
+
+    #[test]
+    fn oversized_text_in_the_newest_message_is_kept_too() {
+        let window = ContextWindow::new(ContextWindowConfig::default());
+        let question = Message::user("x".repeat(100_000));
+        assert_eq!(
+            window.fit_messages(std::slice::from_ref(&question)),
+            vec![question]
+        );
     }
 
     #[test]
@@ -1219,8 +1286,9 @@ mod tests {
         let messages = vec![msg(MessageRole::User, &"a".repeat(100))];
         let fitted = window.fit_messages(&messages);
 
-        // Even the one message doesn't fit
-        assert!(fitted.is_empty());
+        // It does not fit by estimate, and it is still sent: it is the
+        // question, and a request without it has nothing to answer.
+        assert_eq!(fitted, messages);
     }
 
     #[test]

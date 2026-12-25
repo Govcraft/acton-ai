@@ -562,3 +562,215 @@ async fn registering_a_name_again_replaces_the_supplied_client() {
         .expect_err("the second registration has no client, and must not inherit the first");
     assert!(error.to_string().contains("provider_client"), "{error}");
 }
+
+// =============================================================================
+// Review findings, each reproduced before it was fixed
+// =============================================================================
+
+#[tokio::test]
+async fn several_images_in_one_message_still_reach_the_model() {
+    // On default settings three images are more than the context budget by
+    // estimate. The question used to be dropped whole, and the model was
+    // sent an empty conversation while the caller got `Ok`.
+    let client = ScriptedClient::new([answer("three squares"), answer("again")]);
+    let ai = runtime("custom-client-three-images", config(), client.clone()).await;
+
+    let response = ai
+        .prompt("compare these")
+        .image(png())
+        .image(png())
+        .image(png())
+        .collect()
+        .await
+        .expect("the turn must complete");
+    assert_eq!(response.text, "three squares");
+
+    let conversation = ai.conversation().build().await;
+    conversation
+        .send(
+            Content::from("and in a conversation")
+                .image(png())
+                .image(png())
+                .image(png()),
+        )
+        .await
+        .expect("the turn must complete");
+
+    for seen in client.seen() {
+        let user = seen
+            .messages
+            .iter()
+            .find(|message| message.role == MessageRole::User)
+            .expect("the question must be in the request");
+        assert_eq!(user.content.images().count(), 3);
+    }
+    ai.shutdown().await.unwrap();
+}
+
+/// A client whose first call panics.
+#[derive(Debug)]
+struct Panics;
+
+#[async_trait]
+impl LLMClient for Panics {
+    async fn send_request(
+        &self,
+        _request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        panic!("the client has a bug")
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "panics"
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_the_client_fails_the_round_instead_of_hanging() {
+    let ai = runtime("custom-client-panic", config(), Arc::new(Panics)).await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), ai.prompt("go").collect())
+        .await
+        .expect("a panicking client must not leave the caller waiting");
+    assert!(outcome.is_err(), "{outcome:?}");
+
+    // The provider is still there and counted the failure.
+    let health = ai.provider_handle().ask(CheckHealth).await.unwrap();
+    assert_ne!(
+        health,
+        ProviderHealth::Closed {
+            consecutive_failures: 0
+        }
+    );
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_panic_in_the_client_fails_over_like_any_other_failure() {
+    let backup = ScriptedClient::new([answer("served by the backup")]);
+    let ai = ActonAI::builder()
+        .app_name("custom-client-panic-failover")
+        .provider_client(
+            "primary",
+            ProviderConfig::custom("primary-model").with_failover(["backup"]),
+            Arc::new(Panics),
+        )
+        .provider_client("backup", ProviderConfig::custom("backup-model"), backup)
+        .default_provider("primary")
+        .launch()
+        .await
+        .expect("the runtime must launch");
+
+    let response = tokio::time::timeout(Duration::from_secs(10), ai.prompt("go").collect())
+        .await
+        .expect("no hang")
+        .expect("the backup must serve");
+    assert_eq!(response.text, "served by the backup");
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_configured_timeout_ends_a_client_that_never_answers() {
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let ai = runtime(
+        "custom-client-timeout",
+        config().with_timeout(Duration::from_millis(50)),
+        Arc::new(NeverAnswers {
+            started,
+            dropped: dropped.clone(),
+        }),
+    )
+    .await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), ai.prompt("go").collect())
+        .await
+        .expect("the provider must enforce the timeout for a supplied client");
+    assert!(outcome.is_err(), "{outcome:?}");
+    tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+        .await
+        .expect("a timed-out request's future is dropped");
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_sent_is_refused_with_its_reason_and_harms_nobody() {
+    let client = ScriptedClient::new([answer("fine")]);
+    // The default breaker, which five failures would open.
+    let ai = runtime(
+        "custom-client-bad-image",
+        ProviderConfig::custom("scripted-model"),
+        client.clone(),
+    )
+    .await;
+    let bitmap = || Image::from_bytes("image/bmp", b"BM not really");
+
+    for _ in 0..6 {
+        let error = ai
+            .prompt("what is this?")
+            .image(bitmap())
+            .collect()
+            .await
+            .expect_err("a bitmap cannot be sent");
+        let message = error.to_string();
+        assert!(message.contains("image/bmp"), "{message}");
+        assert!(message.contains("image/png"), "{message}");
+    }
+
+    // Nothing was sent, the provider is healthy, and the next caller is
+    // served.
+    assert!(client.seen().is_empty());
+    let health = ai.provider_handle().ask(CheckHealth).await.unwrap();
+    assert_eq!(
+        health,
+        ProviderHealth::Closed {
+            consecutive_failures: 0
+        }
+    );
+    assert_eq!(ai.prompt("hello").collect().await.unwrap().text, "fine");
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_image_does_not_stay_in_the_conversation() {
+    let client = ScriptedClient::new([answer("hello")]);
+    let ai = runtime("custom-client-bad-image-history", config(), client).await;
+    let conversation = ai.conversation().build().await;
+
+    let error = conversation
+        .send(Content::from("look").image(Image::from_bytes("image/bmp", b"BM")))
+        .await
+        .expect_err("a bitmap cannot be sent");
+    assert!(error.to_string().contains("image/bmp"), "{error}");
+    assert!(conversation.history().is_empty());
+
+    let response = conversation
+        .send("hi")
+        .await
+        .expect("the conversation is not poisoned by the refused message");
+    assert_eq!(response.text, "hello");
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_image_attached_before_the_history_is_set_is_not_lost() {
+    let client = ScriptedClient::new([answer("seen")]);
+    let ai = runtime("custom-client-image-then-history", config(), client.clone()).await;
+
+    ai.prompt("")
+        .image(png())
+        .messages([
+            Message::user("earlier"),
+            Message::assistant("noted"),
+            Message::user("what is this?"),
+        ])
+        .collect()
+        .await
+        .expect("the turn must complete");
+
+    let seen = client.seen();
+    let question = seen[0].messages.last().expect("the request has messages");
+    assert_eq!(question.text(), "what is this?");
+    assert_eq!(question.content.images().collect::<Vec<_>>(), vec![&png()]);
+    ai.shutdown().await.unwrap();
+}

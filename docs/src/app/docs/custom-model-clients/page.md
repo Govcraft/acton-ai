@@ -63,7 +63,7 @@ LLMClientResponse::new("", StopReason::ToolUse)
 ```
 
 - Return `StopReason::ToolUse` with the tool calls when the model wants tools run. The runtime runs them and sends you the next request with their results as `tool` messages.
-- Report `Usage` when you know it. Budgets, cost and the run record are computed from what the client reports.
+- Report `Usage` when you know it. Budgets, cost and the run record are computed from what the client reports. A client that reports no usage spends nothing as far as the runtime can tell, so a budget never stops it.
 - Use `with_reasoning` for reasoning text the model shares.
 
 ### Errors
@@ -93,14 +93,22 @@ let runtime = ActonAI::builder()
 let response = runtime.prompt("Hello").collect().await?;
 ```
 
-`ProviderConfig::custom(model)` names the model that usage reports, price tables and run records show. Everything else on `ProviderConfig` applies as usual:
+`ProviderConfig::custom(model)` names the model that usage reports, price tables and run records show. The settings that govern what happens around a request apply to your client:
 
 ```rust
 let config = ProviderConfig::custom("my-model-1")
     .with_rate_limit(RateLimitConfig::new(60, 0))
+    .with_timeout(Duration::from_secs(120))
     .with_failover(["claude"])
     .without_streaming();
 ```
+
+| Setting | With a supplied client |
+|---|---|
+| `rate_limit`, `retry`, `circuit_breaker`, `failover`, `streaming` | Applied by the provider, as for the built-in clients |
+| `timeout` | Enforced by the provider for the whole request, from dispatch to the end of the answer. Past it, the request fails with a timeout and your client's future is dropped. The default is 300 seconds. |
+| `sampling` | Merged with the prompt's own sampling and passed to you in `request.sampling`, including its `extra_body` |
+| `max_tokens`, `api_key`, `base_url`, `api_version`, provider-level `extra_body` | Not passed to your client. They configure the built-in HTTP clients. Give your client its own settings when you construct it. |
 
 A custom client can sit beside built-in providers, be the default, and appear in a failover chain in either direction.
 
@@ -118,6 +126,8 @@ Each provider is an actor, and the actor owns its client. `provider_client` hand
 - The provider calls your client from a task it tracks, not from inside a message handler. A slow model does not block the provider, and several requests can be in flight at once, so `send_request` takes `&self` and must be safe to call concurrently.
 - When a turn is cancelled or dropped, or the runtime shuts down, the provider drops the future your client returned. Write the client so that being dropped at any `.await` is safe: hold no lock across an await, and release what you acquired in `Drop`.
 - The provider calls `send_streaming_request` unless the configuration says `without_streaming()`, in which case it calls `send_request`.
+- A panic in your client fails that request like any other error: it counts toward the circuit breaker and the next provider in a failover chain is tried. The caller is not left waiting.
+- Images are checked before your client is called. A request with an inline image that is not JPEG, PNG, GIF or WebP is refused with the reason and never reaches you.
 - Keep your own clone of the `Arc` if you want to inspect the client afterwards, as a test double does.
 
 If you start actors yourself, `LLMProvider::spawn_with_client(&mut runtime, name, config, client)` does the same for one provider.

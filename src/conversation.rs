@@ -434,6 +434,15 @@ impl Conversation {
         content: Content,
         token_target: Option<ActorHandle>,
     ) -> Result<CollectedResponse, ActonAIError> {
+        // Checked before the message joins the history. An image that
+        // cannot be sent would otherwise stay there and fail every later
+        // send as well.
+        for image in content.images() {
+            image
+                .validate()
+                .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+        }
+
         let (caller, mut answer) = mpsc::channel(1);
         self.handle
             .send(Operation::Send(SendTurn {

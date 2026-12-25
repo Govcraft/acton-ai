@@ -48,8 +48,8 @@ use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
-    Content, Image, ImageSource, LLMRequest, Message, MessageRole, StopReason, ToolCall,
-    ToolDefinition, Usage,
+    Content, ContentPart, Image, ImageSource, LLMRequest, Message, MessageRole, StopReason,
+    ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
@@ -1548,6 +1548,25 @@ impl PromptBuilder {
             accountant.clone(),
         );
 
+        // Images attached before the history was set would otherwise be
+        // lost with the placeholder content the history replaces. They
+        // belong to the message this turn answers, whichever order the
+        // builder methods were called in.
+        let mut conversation_history = conversation_history;
+        let mut user_content = user_content;
+        if let Some(question) = conversation_history.as_mut().and_then(|history| {
+            history
+                .iter_mut()
+                .rev()
+                .find(|message| message.role == MessageRole::User)
+        }) {
+            for part in std::mem::take(&mut user_content).into_parts() {
+                if let ContentPart::Image(image) = part {
+                    question.content.push_image(image);
+                }
+            }
+        }
+
         // What this turn is actually about, for the checkpoint fingerprint.
         // Resolved before the history is moved into `messages`: with a
         // history, `user_content` is the empty placeholder `continue_with`
@@ -1567,6 +1586,13 @@ impl PromptBuilder {
         } else {
             messages.push(Message::user(user_content));
         }
+
+        // An image no provider can be sent is refused here, with the reason,
+        // before anything is dispatched: the caller learns what is wrong
+        // with it, and a provider's circuit breaker never hears of a
+        // mistake that was not the provider's.
+        acton_llm::validate_images(&messages)
+            .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
 
         // Filter the offer, keeping the executor list intact for the gate
         // and audit trail if the provider invents a hidden call. The synthetic

@@ -80,6 +80,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ProviderType` are non-exhaustive.
 - **Breaking:** `InitLLMProvider` has a `client` field. Pass `None` to build
   the client the configuration describes.
+- Trimming history to fit the context window always keeps the newest exchange.
+  One that exceeded the budget on its own was dropped, which sent the model
+  an empty conversation.
 - The sessions database moves to schema version 4, which adds one nullable
   column to `messages`. Existing rows are not changed.
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside

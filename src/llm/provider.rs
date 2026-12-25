@@ -15,7 +15,7 @@ use acton_llm::{
     SamplingParams,
 };
 use acton_reactive::prelude::*;
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -214,6 +214,10 @@ pub struct LLMProvider {
     pub config: Option<ProviderConfig>,
     /// The LLM client (trait object for provider abstraction)
     client: Option<Arc<dyn LLMClient>>,
+    /// Whether the application supplied the client. The provider then
+    /// enforces the configured timeout itself, which the built-in clients
+    /// do in their HTTP layer.
+    client_supplied: bool,
     /// A second client bound to `config.fallback_model`, built at init.
     ///
     /// The model is fixed when a client is constructed, so degrading to a
@@ -406,8 +410,10 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             }
         };
 
+        let client_supplied = supplied.is_some();
         match supplied.map_or_else(|| build_client(&config), Ok) {
             Ok(client) => {
+                actor.model.client_supplied = client_supplied;
                 let provider_name = client.provider_name();
                 actor.model.client = Some(client);
                 actor.model.fallback_client = fallback_client;
@@ -445,6 +451,18 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     "Provider not configured",
                 ));
             };
+
+            // An image no provider can be sent is the caller's mistake, not
+            // the provider's. Refused here, before the circuit breaker and
+            // the rate limiter are consulted, it costs nobody else anything.
+            if let Err(error) = acton_llm::validate_images(&request.messages) {
+                tracing::warn!(
+                    correlation_id = %correlation_id,
+                    error = %error,
+                    "Rejecting request - it carries an image that cannot be sent"
+                );
+                return Reply::try_err(error);
+            }
 
             let now = Instant::now();
 
@@ -934,6 +952,13 @@ fn dispatch_request(
         .as_ref()
         .is_none_or(|config| config.streaming);
 
+    let deadline = actor
+        .model
+        .client_supplied
+        .then(|| actor.model.config.as_ref().map(|config| config.timeout))
+        .flatten()
+        .map(|allowed| (tokio::time::Instant::now() + allowed, allowed));
+
     let dispatch = actor.model.next_dispatch;
     actor.model.next_dispatch += 1;
     let (cancel, mut cancelled) = oneshot::channel();
@@ -956,6 +981,7 @@ fn dispatch_request(
         sampling,
         attempts,
         pending_event,
+        deadline,
     };
 
     ctx.provider.tracker().spawn(async move {
@@ -1090,6 +1116,9 @@ struct DispatchContext {
     /// An event to publish before the request goes out, if this dispatch is
     /// itself news — currently only model degradation.
     pending_event: Option<FailoverEvent>,
+    /// When this request must be finished by, and the allowance that was
+    /// counted from. Set only for a client the application supplied.
+    deadline: Option<(tokio::time::Instant, Duration)>,
 }
 
 /// Whether an in-band stream error event names a failure worth re-running.
@@ -1120,17 +1149,52 @@ enum Halted {
 /// and finishes any accounting in progress. Must not be called again once it
 /// has returned [`Halted`].
 async fn await_http<T>(
+    ctx: &DispatchContext,
     cancelled: &mut oneshot::Receiver<()>,
     operation: impl std::future::Future<Output = Result<T, LLMError>>,
 ) -> Result<T, Halted> {
+    // A client is code the provider does not control. If it panics, the
+    // task this runs on would end without a terminal event and the caller
+    // would wait forever, with the breaker and the failover chain none the
+    // wiser. Caught here, a panic is one more way for a request to fail.
+    let operation = std::panic::AssertUnwindSafe(operation).catch_unwind();
+    // The built-in clients enforce the configured timeout in their HTTP
+    // layer. A supplied client has no such layer the provider can see, so
+    // the provider holds the deadline for it: one for the whole request,
+    // from dispatch to the last piece of the answer.
+    let deadline = async {
+        match ctx.deadline {
+            Some((at, _)) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         signal = cancelled => Err(match signal {
             Ok(()) => Halted::Cancelled,
             // The provider dropped its end, so it is gone.
             Err(_) => Halted::Failed(LLMError::shutting_down()),
         }),
-        result = operation => result.map_err(Halted::Failed),
+        () = deadline => Err(Halted::Failed(LLMError::timeout(
+            ctx.deadline.map_or(Duration::ZERO, |(_, allowed)| allowed),
+        ))),
+        result = operation => match result {
+            Ok(result) => result.map_err(Halted::Failed),
+            Err(panic) => Err(Halted::Failed(LLMError::api_error(
+                500,
+                format!("the model client panicked: {}", panic_message(&*panic)),
+                None,
+            ))),
+        },
     }
+}
+
+/// What a panic said, when it said it in words.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 /// The terminal event of a round that produced nothing and spent nothing.
@@ -1200,6 +1264,7 @@ async fn process_streaming_request(
 
     // Start streaming request
     match await_http(
+        ctx,
         cancelled,
         client.send_streaming_request(client_request(request, tools, sampling)),
     )
@@ -1220,7 +1285,10 @@ async fn process_streaming_request(
             // what keeps a long stream from re-recording on every chunk.
             let mut awaiting_first_token = Some(stream_started);
 
-            while let Some(result) = await_http(cancelled, stream.try_next()).await.transpose() {
+            while let Some(result) = await_http(ctx, cancelled, stream.try_next())
+                .await
+                .transpose()
+            {
                 match result {
                     Ok(event) => {
                         match event {
@@ -1414,6 +1482,7 @@ async fn process_non_streaming_request(
     let tools = request.tools.as_deref();
 
     match await_http(
+        ctx,
         cancelled,
         client.send_request(client_request(request, tools, ctx.sampling.as_ref())),
     )

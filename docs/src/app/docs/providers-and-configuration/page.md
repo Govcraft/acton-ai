@@ -333,9 +333,9 @@ A conversation keeps images in its history, so later messages can refer to them,
 | `Image::from_base64(media_type, data)` | Data that is already base64 |
 | `Image::from_url(url)` | An address the provider fetches itself |
 
-Inline images must be JPEG, PNG, GIF or WebP. A request with any other media type is refused before it is sent. Anthropic and OpenAI fetch an image from a URL. Ollama and most local servers do not, so send those an inline image.
+Inline images must be JPEG, PNG, GIF or WebP, for every provider including a custom client. A prompt with any other media type fails with an error that names the type, before anything is sent, and does not count against the provider's circuit breaker. A conversation does not keep a message that was refused this way. Anthropic and OpenAI fetch an image from a URL. Ollama and most local servers do not, so send those an inline image.
 
-`image.with_detail(ImageDetail::Low)` asks an OpenAI-compatible model to look less closely and spend fewer tokens. Anthropic ignores it.
+`image.with_detail(ImageDetail::Low)` asks an OpenAI-compatible model to look less closely and spend fewer tokens. `ImageDetail::Original` keeps the image at its own dimensions on OpenAI models that support it. Anthropic ignores the setting.
 
 Images belong in user messages. A system or assistant message with an image is refused. Whether a model accepts images at all is up to the model: one that cannot see answers with the provider's own error.
 
@@ -350,7 +350,8 @@ acton-ai run-job review --image before.png --image after.png --record runs/ < no
 
 ### Images and limits
 
-- **Context window.** The conversation's token estimate counts each image as 1,600 tokens, whatever its size. Providers charge by pixel dimensions, which the runtime does not read. Change the figure with `CharRatioEstimator::default().with_image_tokens(n)` or `TiktokenEstimator::with_image_tokens`.
+- **Context window.** The conversation's token estimate counts each image as 1,600 tokens, whatever its size. Providers charge by pixel dimensions, which the runtime does not read. The figure suits a typical image on older models and is low for large images on newer ones: Claude 4.7 and later can use up to 4,784 tokens for one image. Raise it with `CharRatioEstimator::default().with_image_tokens(n)` or `TiktokenEstimator::with_image_tokens` if you send large images to those models.
+- **The newest message is always sent.** When history is trimmed to fit, older exchanges are dropped first. The message being answered is sent even when its own estimate exceeds the budget, and the provider decides whether it is too large.
 - **Compaction.** When history is summarized, an image is described to the summarizer as a placeholder such as `[image: image/png, 412 KB]`. The summary does not contain the image.
 - **Storage.** Sessions, checkpoints and run records keep images inline, as base64. A run record with images can be read back exactly as it was sent, and is as large as its images.
 - **Checkpoints.** A turn's fingerprint covers its images, so resuming with a different image is refused as a different prompt.
