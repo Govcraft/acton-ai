@@ -21,7 +21,10 @@
 //! answers at once, and `collect()` returns only when every round has been
 //! served. The one slow server runs on a paused clock.
 
-use acton_ai::memory::{ContextWindow, ContextWindowConfig, TruncationStrategy};
+use acton_ai::memory::{
+    ContextWindow, ContextWindowConfig, TruncationStrategy, COMPACTION_NOTICE, COMPACTION_PROMPT,
+    KEPT_REQUESTS_NOTICE,
+};
 use acton_ai::prelude::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -470,6 +473,160 @@ async fn a_session_that_goes_on_with_a_short_follow_up_keeps_what_it_was_first_a
     // It did fill: the last request no longer carries every file.
     let last = requests.last().expect("a request");
     assert!(files_in(last) < 80, "{} files", files_in(last));
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+// =============================================================================
+// What survives a summary
+// =============================================================================
+
+/// What a careless summary keeps of [`TASK`]: none of its particulars.
+const VAGUE_SUMMARY: &str = "The user wants something fixed. Several files were read.";
+
+/// A model that works like [`Reader`] and also writes the summaries it is
+/// asked for, badly.
+#[derive(Debug)]
+struct Forgetful {
+    rounds: usize,
+    limits: ModelLimits,
+    work: Mutex<Vec<Vec<Message>>>,
+    summaries: AtomicUsize,
+}
+
+#[async_trait]
+impl LLMClient for Forgetful {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        if holds(request.messages, COMPACTION_PROMPT) {
+            self.summaries.fetch_add(1, Ordering::SeqCst);
+            return Ok(LLMClientResponse::new(VAGUE_SUMMARY, StopReason::EndTurn));
+        }
+        let round = {
+            let mut work = self.work.lock().unwrap();
+            work.push(request.messages.to_vec());
+            work.len() - 1
+        };
+        if round == self.rounds {
+            return Ok(LLMClientResponse::new("done", StopReason::EndTurn));
+        }
+        Ok(
+            LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![ToolCall {
+                id: format!("call-{round}"),
+                name: "read".to_string(),
+                arguments: json!({ "which": round }),
+            }]),
+        )
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        Some(self.limits)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "forgetful"
+    }
+}
+
+/// How often `marker` occurs across a request's messages.
+fn occurrences(messages: &[Message], marker: &str) -> usize {
+    messages
+        .iter()
+        .map(|message| message.content.to_text().matches(marker).count())
+        .sum()
+}
+
+#[tokio::test]
+async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
+    // One request and 45 file reads of about 2,000 tokens against a window
+    // of 32,000 the server stated, with nothing set: the default. About
+    // 22,000 tokens of history bring a summary due, so the run is summarized
+    // several times, each summary folding the one before it. The summaries
+    // say nothing of the task's particulars, so only the request itself,
+    // carried word for word, can hold them.
+    let client = Arc::new(Forgetful {
+        rounds: 45,
+        limits: ModelLimits::new(32_000),
+        work: Mutex::new(Vec::new()),
+        summaries: AtomicUsize::new(0),
+    });
+    let ai = ActonAI::builder()
+        .app_name("window-summarized")
+        .provider_client(
+            "mine",
+            ProviderConfig::custom("reader-model"),
+            client.clone(),
+        )
+        .launch()
+        .await
+        .expect("a runtime with a supplied client must launch");
+    assert_eq!(
+        ai.context_window_source("mine"),
+        Some(ContextWindowSource::Server)
+    );
+    assert!(ai.compaction_for("mine").is_some(), "on by default here");
+
+    let response = ai
+        .prompt(TASK)
+        .system(SYSTEM)
+        .tool(
+            "read",
+            "Reads a file",
+            json!({
+                "type": "object",
+                "properties": {"which": {"type": "integer"}},
+                "required": ["which"],
+            }),
+            |args: Value| async move {
+                Ok(json!({ "n": args["which"], "text": file_contents().repeat(4) }))
+            },
+        )
+        .max_tool_rounds(60)
+        .collect()
+        .await
+        .expect("the turn must finish");
+
+    let summaries = client.summaries.load(Ordering::SeqCst);
+    assert!(summaries >= 3, "summarized {summaries} times");
+    assert_eq!(response.compactions.len(), summaries);
+
+    let requests = client.work.lock().unwrap().clone();
+    assert_eq!(requests.len(), 46);
+    let mut summarized = 0;
+    for (round, messages) in requests.iter().enumerate() {
+        assert!(
+            holds(messages, SYSTEM),
+            "round {round} lost its system prompt"
+        );
+        assert_eq!(
+            occurrences(messages, TASK),
+            1,
+            "round {round} must hold the task once, as it was written",
+        );
+        if holds(messages, COMPACTION_NOTICE) {
+            summarized += 1;
+            assert_eq!(occurrences(messages, COMPACTION_NOTICE), 1, "round {round}");
+            assert_eq!(occurrences(messages, VAGUE_SUMMARY), 1, "round {round}");
+            assert_eq!(
+                occurrences(messages, KEPT_REQUESTS_NOTICE),
+                1,
+                "round {round}"
+            );
+        }
+        // The results the model asked for last are still the last thing in
+        // front of it.
+        if round > 0 {
+            let last = messages.last().expect("a message");
+            assert_eq!(last.role, MessageRole::Tool, "round {round}");
+            assert!(
+                last.content.to_text().contains("fn handle"),
+                "round {round}"
+            );
+        }
+    }
+    assert!(summarized > 30, "{summarized} rounds ran on a summary");
 
     ai.shutdown().await.expect("clean shutdown");
 }

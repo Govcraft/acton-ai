@@ -147,7 +147,9 @@ impl TurnDriver {
 
     pub(super) async fn perform(&mut self, command: Command) -> Done {
         let event = match command {
-            Command::Compact(messages) => Event::Compacted(self.compact(&messages).await),
+            Command::Compact { messages, request } => {
+                Event::Compacted(self.compact(&messages, request.as_ref()).await)
+            }
             Command::Admit { candidate } => match self.admit(candidate).await {
                 Ok(()) => Event::Admitted,
                 Err(why) => Event::Unserved(why),
@@ -186,13 +188,14 @@ impl TurnDriver {
         Done::Event(Box::new(event))
     }
 
-    async fn compact(&mut self, messages: &[Message]) -> CompactionPass {
+    async fn compact(&mut self, messages: &[Message], request: Option<&Message>) -> CompactionPass {
         match &mut self.compaction {
             Some(gate) => {
                 gate.apply(
                     &self.runtime.inner.stream_collector,
                     &self.turn_id,
                     messages,
+                    request,
                 )
                 .await
             }
