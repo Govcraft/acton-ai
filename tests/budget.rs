@@ -350,15 +350,16 @@ async fn a_ledger_that_cannot_be_opened_fails_the_launch() {
     );
 
     let config = acton_ai::config::from_str(&toml).expect("the config must parse");
-    let error = ActonAI::builder()
+    let launched = ActonAI::builder()
         .app_name("budget-ledger-unreadable")
         .apply_config(config)
         .expect("the config must apply")
         .launch()
-        .await
-        .err()
-        .expect("a ledger that is not a database must fail the launch")
-        .to_string();
+        .await;
+    let Err(error) = launched else {
+        panic!("a ledger that is not a database must fail the launch");
+    };
+    let error = error.to_string();
 
     assert!(error.contains("spend ledger"), "{error}");
 }

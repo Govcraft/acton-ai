@@ -169,8 +169,8 @@ impl SpendLedger {
                     .ok_or_else(|| failed(format!("{} is not a time", record.posted_at_ms)))?;
                 let expense = self.expense_account(&record.provider);
                 let amount = Money::from_minor(i128::from(cost), MICRO_USD);
-                let transaction = entry(date, record, &expense, &self.payable, amount)
-                    .map_err(|error| failed(error))?;
+                let transaction =
+                    entry(date, record, &expense, &self.payable, amount).map_err(failed)?;
                 self.book.post(transaction);
             }
         }
