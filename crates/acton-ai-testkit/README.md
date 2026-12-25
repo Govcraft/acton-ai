@@ -1,0 +1,72 @@
+# acton-ai-testkit
+
+Test an AI agent without a live model. You script what the model says, point
+your agent at a local server that speaks the OpenAI chat completions format,
+and check what the agent did.
+
+Your agent, its tools, the HTTP client and the prompt loop all run for real.
+Only the model is scripted, so a test gives the same result every time and
+needs no API key or network.
+
+```rust
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+use acton_ai_testkit::{MockServer, Round};
+use serde_json::json;
+
+let server = MockServer::start(vec![
+    Round::tool_call("call_1", "weather", json!({"city": "Paris"})),
+    Round::text("It is sunny in Paris."),
+])
+.await;
+
+// Point the agent under test here, with any model name and no API key.
+assert!(server.base_url().starts_with("http://127.0.0.1:"));
+# }
+```
+
+With `acton-ai`, pass
+`ProviderConfig::openai_compatible(server.base_url(), "test-model")` to the
+builder. The [testing guide](https://govcraft.github.io/acton-ai/docs/testing)
+has complete tests. This crate does not depend on `acton-ai`, so it also works
+with the `acton-ai` CLI and with other OpenAI-compatible clients.
+
+## Script the model
+
+The server answers one request with each `Round`, in order.
+
+| Round | What the agent sees |
+| --- | --- |
+| `Round::text` | An answer that ends the turn |
+| `Round::tool_call` | A request to run a tool |
+| `.with_tool_call` | Another tool call in the same round |
+| `.with_reasoning` | Reasoning before the answer |
+| `.with_usage`, `.with_cached_usage` | Token counts, for cost and budget tests |
+| `.with_finish_reason` | A different stop reason, such as `length` |
+| `Round::rate_limited` | HTTP 429 with a `retry-after` header |
+| `Round::server_error` | HTTP 500 |
+| `Round::mid_stream_error` | A stream that breaks after some text |
+
+A request past the end of the script gets HTTP 500, so an agent that loops
+fails instead of hanging.
+
+## Check what the agent did
+
+| Call | What it tells you |
+| --- | --- |
+| `server.requests()` | Every request body, as JSON |
+| `server.request_count()` | How many times the agent called the model |
+| `server.remaining_rounds()` | How much of the script is unused |
+| `server.models_requested()` | Which model each request named |
+| `tool_named(&request, name)` | The definition of a tool the agent offered |
+| `tool_results(&request)` | What the tools returned to the model |
+
+For a config file or a CLI test, `server.provider_toml(name, model)` renders
+the provider block of an `acton-ai.toml`.
+
+## Limits
+
+The server speaks the OpenAI chat completions format only. It does not check
+tool arguments against a schema, and it cannot tell you whether a real model
+would pick the right tool. Rounds go out in the order requests arrive, so give
+each agent its own server when several run at once.
