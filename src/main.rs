@@ -39,7 +39,42 @@ fn main() {
         std::process::exit(acton_ai::cli::error::exit_code::RUNTIME_ERROR);
     }
 
-    cli_main();
+    on_a_roomy_thread(cli_main);
+}
+
+/// The stack the command line runs on, on every platform.
+///
+/// What a main thread gets is the platform's choice: 8 MiB on Linux and
+/// macOS, 1 MiB on Windows. An unoptimized build of this program needs
+/// about 1 MiB to launch a runtime, so on Windows it ran out, and every
+/// feature moved the line. Asking for the size makes the program behave
+/// the same everywhere, and leaves room.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Runs `command` on a thread with [`STACK_BYTES`] of stack and waits for it.
+///
+/// `command` ends the process itself with its exit code. Signals are not
+/// tied to a thread: Tokio's handlers are installed for the process, and a
+/// signal nobody handles ends the process whichever thread is running. The
+/// thread is named `main` so a panic reads as it did, and it exits with the
+/// code a panic on the main thread exits with.
+fn on_a_roomy_thread(command: fn()) {
+    /// What the standard library exits with after a panic on the main thread.
+    const PANICKED: i32 = 101;
+
+    let thread = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(command);
+    match thread {
+        Ok(thread) => {
+            if thread.join().is_err() {
+                std::process::exit(PANICKED);
+            }
+        }
+        // No thread to be had. The main thread may still be enough.
+        Err(_) => command(),
+    }
 }
 
 /// Regular CLI entry point.
