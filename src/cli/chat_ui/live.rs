@@ -113,8 +113,16 @@ impl LiveScreen {
                 }
             }
         }
-        self.painter.paint(&self.screen.frame(self.clock.now()));
-        self.painter.flush();
+        match self.screen.cover() {
+            // An output is open over the whole window. Lines printed
+            // meanwhile wait in the painter for the window to come back.
+            Some(rows) => self.painter.cover(&rows),
+            None => {
+                self.painter.uncover();
+                self.painter.paint(&self.screen.frame(self.clock.now()));
+                self.painter.flush();
+            }
+        }
         answers
     }
 

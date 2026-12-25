@@ -523,6 +523,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - Ctrl+O opens the whole output of a command over the window, and Esc,
+    `q` or Ctrl+O again gives the window back as it was. Under a command's
+    line the chat still shows only the first and last rows of a long
+    output, and the row that stands for the rest now names the key:
+    `… 21 more lines · ctrl+o shows all`. The view scrolls with the arrows,
+    the mouse wheel, Space and `b`, `g` and `G`; the left and right arrows
+    turn to the outputs of earlier commands, the last twenty of which are
+    kept; `p` prints the output in full into the chat, where the terminal
+    can search and copy it. A long diff and a long text result open the
+    same way. The view is drawn on the terminal's other screen, so the
+    chat's own lines, the terminal's scrolling and selecting text are not
+    touched, and a turn that is running goes on underneath. A question
+    that needs an answer closes the view.
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and
