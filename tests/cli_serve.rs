@@ -156,3 +156,34 @@ async fn serve_runs_what_is_due_on_a_tick_and_exits_on_a_drain() {
     assert_eq!(journal.len(), 1);
     assert_eq!(report["timestamp"], journal[0].at.to_rfc3339());
 }
+
+#[tokio::test]
+async fn a_sigterm_as_soon_as_the_socket_appears_drains_instead_of_killing() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server).await;
+    let socket = dir.path().join("control.sock");
+
+    let mut serve = acton(dir.path(), &["serve"]).spawn().expect("serve starts");
+    tokio::time::timeout(WAIT, async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("serve opens its socket");
+
+    let pid = serve.id().expect("serve is running").to_string();
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill runs");
+    assert!(kill.success());
+
+    // Killed by the signal, the status has no exit code; drained, it is 0.
+    let status = tokio::time::timeout(WAIT, serve.wait())
+        .await
+        .expect("serve exits after SIGTERM")
+        .expect("serve can be waited for");
+    assert_eq!(status.code(), Some(0), "serve exited with {status}");
+    assert_eq!(server.request_count(), 0);
+}

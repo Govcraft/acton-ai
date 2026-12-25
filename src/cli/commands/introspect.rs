@@ -306,7 +306,7 @@ fn write_tick_ack(
                 ack.admission
             ))?,
             _ => output.write_line(&format!(
-                "tick not recorded: {} (admission: {})",
+                "tick not confirmed: {} (admission: {})",
                 ack.error.as_deref().unwrap_or("no reason given"),
                 ack.admission
             ))?,

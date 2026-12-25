@@ -3729,6 +3729,14 @@ impl ActonAIBuilder {
         // pause/resume/drain with no socket at all.
         let admission = crate::introspection::AdmissionGate::new();
 
+        // Installed before the socket opens and before readiness is
+        // announced. A supervisor that sees either may send SIGTERM at once,
+        // and without a handler the default disposition kills the process
+        // mid-launch instead of draining it.
+        if self.drain_on_sigterm {
+            spawn_sigterm_drain(admission.clone());
+        }
+
         // Last of the actors, deliberately. Everything a status report reads —
         // providers, MCP supervision, the accountant — is up by now, so the
         // first `acton-ai status` to arrive describes a complete runtime
@@ -3753,10 +3761,6 @@ impl ActonAIBuilder {
             ),
             None => None,
         };
-
-        if self.drain_on_sigterm {
-            spawn_sigterm_drain(admission.clone());
-        }
 
         let context_window = resolve_context_window(
             self.context_window_override.take(),
@@ -4531,7 +4535,9 @@ fn validate_custom_tool_names(
 /// `shutdown()` the owner performed.
 fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
     #[cfg(unix)]
-    tokio::spawn(async move {
+    {
+        // Registered here, not inside the task: the handler has to be in
+        // place when this returns, and a spawned task has not run yet.
         let mut term = match tokio::signal::unix::signal(
             tokio::signal::unix::SignalKind::terminate(),
         ) {
@@ -4542,15 +4548,17 @@ fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
             }
         };
 
-        // One shot: a second SIGTERM means the operator has stopped asking
-        // politely, and the default disposition — terminate — is the right
-        // answer to that. Staying installed would swallow it.
-        if term.recv().await.is_some() {
-            let state = admission.drain();
-            crate::introspection::sd_notify::notify_stopping();
-            tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
-        }
-    });
+        tokio::spawn(async move {
+            // One shot: a second SIGTERM means the operator has stopped asking
+            // politely, and the default disposition — terminate — is the right
+            // answer to that. Staying installed would swallow it.
+            if term.recv().await.is_some() {
+                let state = admission.drain();
+                crate::introspection::sd_notify::notify_stopping();
+                tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
+            }
+        });
+    }
 
     #[cfg(not(unix))]
     let _ = admission;

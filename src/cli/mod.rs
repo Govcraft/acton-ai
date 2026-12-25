@@ -162,8 +162,9 @@ pub enum Commands {
         long_about = "Ask a running `acton-ai serve` process to record a tick. The \
                             process stamps the tick with its own clock — this command \
                             cannot choose the time — journals it, and runs whatever is \
-                            due. Exits non-zero when the tick was not recorded, so the \
-                            timer unit that fired it shows as failed."
+                            due. Exits non-zero unless the process confirms it recorded \
+                            the tick, so the timer unit that fired it shows as failed. \
+                            After a timeout the tick may still have been recorded."
     )]
     Tick(commands::introspect::TickArgs),
 

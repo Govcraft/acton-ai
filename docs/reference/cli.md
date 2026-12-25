@@ -258,7 +258,7 @@ acton-ai heartbeat --session main
 
 If you already run `acton-ai heartbeat` from a timer or cron, remove that job when you move to `serve`. With both in place, an entry can run twice: once in the resident process and once in the one-shot run.
 
-Give each `serve` process its own `--tick-journal`. A second process pointed at a journal that is in use refuses to start.
+Give each `serve` process its own `--tick-journal`. A second process pointed at a journal that is in use refuses to start. On Windows the claim is a `<journal>.lock` file beside the journal.
 
 ```bash
 # Long-lived process; needs [introspection] socket_path in the config

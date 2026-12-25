@@ -159,14 +159,17 @@ pub(crate) fn check_follows(
 /// minutes apart, so paying for an `fsync` on every one is cheap, and it is
 /// what makes "the tick was acknowledged" mean "the tick will be replayed".
 ///
-/// The writer holds the file open and locked for as long as it lives, so one
+/// The writer holds the file open and claimed for as long as it lives, so one
 /// journal has one writer: two processes numbering ticks into the same file
 /// would each write sequence 1.
 #[derive(Debug, Default)]
 pub struct JournalWriter {
     path: PathBuf,
-    /// The locked journal. `None` only in a default-built writer.
+    /// The journal. `None` only in a default-built writer.
     file: Option<File>,
+    /// The claim on the journal, where that is a file of its own; see
+    /// [`claim`].
+    _lock: Option<File>,
     /// Length of the file up to the last acknowledged entry.
     committed: u64,
     /// Why the writer refuses further entries, once it does.
@@ -191,11 +194,7 @@ impl JournalWriter {
         let io = |error: std::io::Error| ClockError::journal_io(path, error.to_string());
 
         let mut file = open_journal(path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(ClockError::journal_busy(path)),
-            Err(TryLockError::Error(error)) => return Err(io(error)),
-        }
+        let lock = claim(path, &file)?;
 
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io)?;
@@ -216,6 +215,7 @@ impl JournalWriter {
             Self {
                 path: path.to_path_buf(),
                 file: Some(file),
+                _lock: lock,
                 committed: complete as u64,
                 broken: None,
                 #[cfg(test)]
@@ -318,6 +318,45 @@ fn write_and_sync(file: &mut File, line: &[u8]) -> std::io::Result<()> {
 fn cut_back(file: &mut File, committed: u64) -> std::io::Result<()> {
     file.set_len(committed)?;
     file.sync_data()
+}
+
+/// Takes the journal for this writer alone.
+///
+/// The claim lasts as long as the handle that holds it: the journal's own
+/// handle on Unix, where the lock is advisory, and the returned handle on
+/// Windows. Windows locks are mandatory, so a lock on the journal itself
+/// would stop anything else reading it, [`read_journal`] included. There the
+/// lock goes on a sibling `<journal>.lock` file instead, as the audit trail's
+/// does.
+///
+/// # Errors
+///
+/// A journal-busy error when another writer holds the claim, or a journal
+/// I/O error when the lock cannot be taken at all.
+fn claim(path: &Path, journal: &File) -> Result<Option<File>, ClockError> {
+    #[cfg(windows)]
+    let own = {
+        let _ = journal;
+        let mut target = path.as_os_str().to_os_string();
+        target.push(".lock");
+        Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(target)
+                .map_err(|error| ClockError::journal_io(path, error.to_string()))?,
+        )
+    };
+    #[cfg(not(windows))]
+    let own: Option<File> = None;
+
+    match own.as_ref().unwrap_or(journal).try_lock() {
+        Ok(()) => Ok(own),
+        Err(TryLockError::WouldBlock) => Err(ClockError::journal_busy(path)),
+        Err(TryLockError::Error(error)) => Err(ClockError::journal_io(path, error.to_string())),
+    }
 }
 
 /// Opens the journal for reading and writing, creating it with owner-only
