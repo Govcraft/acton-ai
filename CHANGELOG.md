@@ -34,6 +34,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads it with the next message.
 - `RunningCommand::take_stdout` and `take_stderr` in `acton-sandbox` hand out
   a command's output to be read while it runs.
+- A provider of `type = "ollama"` now speaks Ollama's own API through the
+  new `acton_llm::OllamaClient`, and has the model loaded with a context
+  window an agent can work in. Ollama gives a model 4096 tokens on a machine
+  with less than 24 GiB of video memory, which the built-in tools and the
+  system prompt nearly fill. The runtime now asks for 16,384, steps down to
+  8192 when that does not fit in memory, and keeps a size of 8192 or more
+  that the server already gives the model. `context_window_tokens` on the
+  provider is the size the model is loaded with, and the launch fails with
+  the server's own words when the model cannot have it. Every request names
+  the same size, so the model is not loaded again between a turn and a
+  summary. See
+  [Ollama](docs/src/app/docs/providers-and-configuration/page.md#ollama).
+- `LLMClient::settle_window` lets a client choose the context window its
+  server takes on each request. It answers with a
+  `acton_llm::WindowSettlement`: the model's limits, the size to name on
+  each request and anything the person running the model should be told.
+  The default reports `model_limits` and settles nothing.
+  `ClientRequest::context_window` carries the settled size to the client.
+- `DescribeModel` has a `wanted` field, the window the user set, and
+  `ModelDescription` has `notices` and `refusal`. A provider actor keeps the
+  window its client settled and names it on every request.
 - Three `TurnLifecycle` events say what happens to a turn's history.
   `ContextMeasured` is published on each round of a turn whose provider has
   a context window: the history's size and the room it has, both without the
@@ -89,9 +110,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A runtime warns at launch when a provider's context window leaves under
   8,000 tokens for the prompt (`memory::WORKABLE_PROMPT_TOKENS`). The
   warning gives the size, says where it came from and names what to raise:
-  the server's own setting when the server reported the size, such as
-  `OLLAMA_CONTEXT_LENGTH`, and `context_window_tokens` when the size was
-  assumed. `ActonAI::small_window_notice` returns the same text, and
+  how the server comes to load the model with more when the server reported
+  the size, such as `--ctx-size` for llama.cpp, and `context_window_tokens`
+  when the size was assumed. `ActonAI::small_window_notice` returns the same text, and
   `memory::small_window_notice` builds it.
 - `LLMRequest` and `acton_llm::ClientRequest` have a `max_tokens` field, the
   most a reply may take when that is less than the provider's own limit. The
@@ -276,6 +297,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working
   at its round limit.
+- Chats remember facts about a project. The model saves one sentence worth
+  knowing next time with the new `memory_save` tool, and every later chat in
+  that project is told the saved facts after the system prompt and the
+  `AGENTS.md` files, under a heading that says they are notes and not
+  instructions. `memory_search`, `memory_update` and `memory_forget` look
+  one up, correct it and remove it. The facts take at most a twentieth of
+  the context window, between 200 and 2,000 tokens, and when they don't all
+  fit the newest are kept. Facts live in the sessions database, belong to
+  one project, and each records the session and turn it came from. Saving,
+  correcting and forgetting wait for approval like `write_file`: an
+  interactive chat shows the fact and asks, and a one-shot chat refuses
+  unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
+  and `memory = false` under `[cli]` turn memory off. Memory adds about 500
+  tokens to every request of a chat before anything is saved, about 450 of
+  them the four tool definitions, so a chat whose model has a context
+  window under 8,000 tokens leaves memory out and says so. A fact is plain
+  text of at most 400 characters: one with a control character or a
+  text-direction mark is refused, and `acton-ai memory` replaces any such
+  character in what it prints.
+- `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
+  `forget`, `log` and `export`. `log` lists every save, change and forget
+  with its earlier wording, by the model or by you, so nothing the model
+  does to its memory is lost. `forget ID --erase` also removes a fact's text
+  from that history and overwrites the space it took in the database file.
+- `run-job --memory` and `eval --memory` tell a job the project's facts,
+  read-only. Without the flag a job is told none, so a run does not change
+  with what a chat saved. The run record names the facts it was given, and
+  a hash of their text, under `meta.settings.memory`.
+- Library: `memory::facts` holds the rules and database functions for
+  facts, `MemoryStore` answers `SaveFact`, `UpdateFact`, `ForgetFact`,
+  `EraseFactHistory`, `ListFacts`, `ListFactEvents` and `ListFactProjects`,
+  and `MemoryTools` adds the four tools to a `ConversationBuilder`. A new
+  `MemoryChangeId` (`memchg_`) names a row of the history.
+- The sessions database moves to schema version 7: seven more columns
+  on `memories` and a new `memory_changes` table. Earlier versions read an
+  upgraded database as before.
 
 ### Fixed
 
@@ -291,7 +348,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   killed with `SIGKILL`.
 - Ctrl+C ends `run-job`, `eval`, `heartbeat`, `serve` and a single-message
   `chat` with exit code 130 and stops the command they were running.
-  Closing the terminal does the same for the interactive chat. Without the
+  Closing the terminal does the same for these and for the interactive chat,
+  with exit code 129, unless acton-ai was started with `nohup`. Without the
   sandbox a command now has a process group of its own, so a host that
   embeds `BashTool` and is ended by a signal has to call the new
   `acton_sandbox::stop_all` before it exits, as the CLI does, to stop a
@@ -490,6 +548,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** `ProviderType::ollama()` returns the new
+  `ProviderType::Ollama` variant, and `ProviderConfig::ollama` and
+  `ActonAIBuilder::ollama_at` build the client for Ollama's own API. Its
+  default address is `http://localhost:11434`, without `/v1`. An address
+  written with a trailing `/v1` names the same server, so existing
+  configurations keep working against Ollama. A `type = "ollama"` provider
+  pointed at a server that is not Ollama, such as llama.cpp or LM Studio, no
+  longer launches: the error names `type = "openai-compatible"` with the
+  server's `/v1` address, which is the configuration for it. Use the same
+  configuration to keep reaching Ollama through its OpenAI-compatible
+  endpoint.
+- Launching with an Ollama provider now loads the model, where it used to
+  only read its size, and may load it a second time with a larger window.
+  The model then takes more memory than at the server's default: about 5.1
+  GiB where it took 3.3 for `qwen3:4b`.
 - The interactive chat starts with the name in block letters two rows high,
   "ACTON" in the violet of the website's logo, with an empty row above and
   below them in a window of at least 16 rows. The facts under it are the
@@ -564,6 +637,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - Ctrl+O opens the whole output of a command over the window, and Esc,
+    `q` or Ctrl+O again gives the window back as it was. Under a command's
+    line the chat still shows only the first and last rows of a long
+    output, and the row that stands for the rest now names the key:
+    `… 21 more lines · ctrl+o shows all`. The view scrolls with the arrows,
+    the mouse wheel, Space and `b`, `g` and `G`; the left and right arrows
+    turn to the outputs of earlier commands, the last twenty of which are
+    kept; `p` prints the output in full into the chat, where the terminal
+    can search and copy it. A long diff and a long text result open the
+    same way. The view is drawn on the terminal's other screen, so the
+    chat's own lines, the terminal's scrolling and selecting text are not
+    touched, and a turn that is running goes on underneath. A question
+    that needs an answer closes the view.
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and

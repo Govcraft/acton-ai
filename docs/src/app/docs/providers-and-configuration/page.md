@@ -10,7 +10,7 @@ acton-ai supports multiple LLM providers and can be configured programmatically,
 |---|---|---|---|
 | **Anthropic** (Claude) | `ProviderConfig::anthropic(key)` | Yes | Default model: `claude-sonnet-4-20250514` |
 | **OpenAI** (GPT) | `ProviderConfig::openai(key)` | Yes | Default model: `gpt-4o` |
-| **Ollama** (local) | `ProviderConfig::ollama(model)` | No | Default URL: `http://localhost:11434/v1` |
+| **Ollama** (local) | `ProviderConfig::ollama(model)` | No | Default URL: `http://localhost:11434`. Speaks Ollama's own API: see [Ollama](#ollama). |
 | **OpenAI-compatible** | `ProviderConfig::openai_compatible(url, model)` | No | Works with vLLM, LocalAI, LiteLLM, etc. |
 | **Your own client** | `ProviderConfig::custom(model)` with `provider_client(..)` | No | Any `LLMClient` you implement. See [Custom Model Clients](/docs/custom-model-clients). |
 
@@ -58,7 +58,7 @@ ActonAI::builder().openai("sk-...").launch().await?;
 ActonAI::builder().openai_model("sk-...", "gpt-4-turbo").launch().await?;
 
 // Ollama on a different host
-ActonAI::builder().ollama_at("http://192.168.1.100:11434/v1", "llama3.2").launch().await?;
+ActonAI::builder().ollama_at("http://192.168.1.100:11434", "llama3.2").launch().await?;
 
 // Any OpenAI-compatible endpoint
 ActonAI::builder()
@@ -356,11 +356,74 @@ acton-ai run-job review --image before.png --image after.png --record runs/ < no
 - **Storage.** Sessions, checkpoints and run records keep images inline, as base64. A run record with images can be read back exactly as it was sent, and is as large as its images.
 - **Checkpoints.** A turn's fingerprint covers its images, so resuming with a different image is refused as a different prompt.
 
+## Ollama
+
+A provider of `type = "ollama"` speaks Ollama's own API (`/api/chat`). Ollama's OpenAI-compatible endpoint cannot say how large a context window the model is loaded with, and the server's default is 4096 tokens on a machine with less than 24 GiB of video memory. The built-in tools, the system prompt and a reply do not fit in that. Ollama's own API takes the window on each request, so the runtime can ask for one an agent can work in.
+
+```toml
+[providers.local]
+type = "ollama"
+model = "qwen3:4b"
+# base_url = "http://localhost:11434"     # the default
+# context_window_tokens = 32768           # to choose the window yourself
+```
+
+### The window the model is loaded with
+
+The window is settled once, when the runtime starts, and every request then names the same size: a turn, a summary and a delegated task alike. A request that named another size would make Ollama load the model again.
+
+- **You set `context_window_tokens`** (or `[context] max_tokens`, or a window in code). The model is loaded with exactly that. If it cannot be, the launch fails and the error carries the server's own words, such as `insufficient memory`. Nothing smaller is tried: a number you chose is not changed for you. A size larger than the model was trained for is refused the same way.
+- **You set nothing, and the server already gives the model 8192 tokens or more.** That size is kept, whether the model is running for another program or the server was started with `OLLAMA_CONTEXT_LENGTH`.
+- **You set nothing, and the server gives less.** The runtime asks for 16,384 tokens. If the model does not fit in memory with that, it tries 8192, and then keeps the server's size. A warning at launch says which size was loaded and why.
+- **The model's Modelfile sets `num_ctx`.** That size is kept.
+- **Ollama runs the model on another machine** (a cloud model, or a provider pointed at `https://ollama.com`). The window is the one the model has there. Nothing is loaded and no size is sent.
+
+A model that fits in video memory at the server's default and no longer fits at 16,384 tokens runs partly on the CPU, which is much slower. The runtime then tries 8192 and keeps it if the model is back in video memory. It does not go below 8192 for speed alone. A model that is too large for the card at any size keeps 16,384.
+
+A larger window takes more memory. Measured with `qwen3:4b` (Q4_K_M) on Ollama 0.40: 3.3 GiB at 4096 tokens, 4.0 at 8192, 5.1 at 16,384, 7.4 at 32,768 and 12.2 at 65,536.
+
+Settling the window loads the model, so the first launch waits as long as the model takes to load: once for the server's own size and once more when a larger one is asked for. The log says what the launch is waiting for after two seconds. Later launches find the model loaded and wait for nothing.
+
+To see what was settled, read the `context window resolved` log line, or call `ActonAI::context_window_for(provider)`.
+
+### What is sent
+
+| Setting | Ollama field |
+|---|---|
+| `temperature`, `top_p`, `top_k`, `seed`, `stop_sequences`, `frequency_penalty`, `presence_penalty` | the same names under `options` |
+| `max_tokens` | `options.num_predict` |
+| the settled context window | `options.num_ctx` |
+| `reasoning_effort` | `think` (`false` for `none`, else `"low"`, `"medium"` or `"high"`) |
+| a response schema | `format` |
+| `api_key`, `api_key_env`, `api_key_file` | an `Authorization: Bearer` header, for a server behind a proxy or `https://ollama.com` |
+| `extra_body` | top-level fields as written, such as `keep_alive`. Fields under `options` are kept beside the ones above. |
+
+`extra_body = { options = { num_ctx = 32768 } }` counts as a window you set. Setting it and a different `context_window_tokens` is an error at launch.
+
+Ollama has no field that forces a tool call. Naming one tool as the tool choice offers the model only that tool, and a choice of none offers no tools.
+
+An image goes as its bytes. An image given as a URL is refused before the request is sent, because Ollama does not fetch addresses.
+
+### Other servers, and the OpenAI-compatible endpoint
+
+`type = "ollama"` is for an Ollama server. Pointed at llama.cpp, LM Studio or vLLM, the launch fails and names the configuration to use:
+
+```toml
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+model = "my-model"
+```
+
+The same configuration with `base_url = "http://localhost:11434/v1"` reaches Ollama through its OpenAI-compatible endpoint. The window is then whatever the server loads the model with, and the runtime only reads it.
+
+An address ending in `/v1` on a `type = "ollama"` provider, as earlier releases wanted it, names the same server and keeps working.
+
 ## Context window size
 
-Models have very different context limits, from a few thousand tokens on a small local model to a million on current hosted ones. You do not have to set one: the runtime knows the size of models served by their own vendor, and asks the server for any other, including Ollama, llama.cpp, LM Studio, vLLM and OpenRouter. A model nothing is known about gets 8192 tokens and a warning in the log. So does a model loaded with too little to work in, which is how Ollama starts on most machines: see [A window too small to work in](/docs/conversation-management#a-window-too-small-to-work-in).
+Models have very different context limits, from a few thousand tokens on a small local model to a million on current hosted ones. You do not have to set one: the runtime knows the size of models served by their own vendor, loads an [Ollama](#ollama) model with a window it can work in, and asks the server for any other, including llama.cpp, LM Studio, vLLM and OpenRouter. A model nothing is known about gets 8192 tokens and a warning in the log. So does a model loaded with too little to work in: see [A window too small to work in](/docs/conversation-management#a-window-too-small-to-work-in).
 
-Each provider section also accepts a `context_window_tokens` field. Set it to use less than the model can hold, or when your server does not report a size:
+Each provider section also accepts a `context_window_tokens` field. Set it to use less than the model can hold, or when your server does not report a size. On an Ollama provider it is also the size the model is loaded with:
 
 ```toml
 [providers.ollama]
@@ -456,7 +519,7 @@ default_provider = "ollama"
 [providers.ollama]
 type = "ollama"
 model = "qwen2.5:7b"
-base_url = "http://localhost:11434/v1"
+base_url = "http://localhost:11434"
 
 [providers.claude]
 type = "anthropic"

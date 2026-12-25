@@ -13,6 +13,7 @@ mod first_run;
 pub mod output;
 mod overrides;
 mod project;
+mod project_memory;
 mod redact;
 mod run_record;
 pub mod runtime;
@@ -181,6 +182,17 @@ pub enum Commands {
     /// Manage persistent sessions (list, show, delete).
     Session(commands::session::SessionArgs),
 
+    /// See and control what the model has saved about this project.
+    #[command(
+        long_about = "A chat saves facts about the project it is started in and tells \
+                            them to every later chat there. List them and where each came \
+                            from, add one, correct one, forget one, read the history of \
+                            every change, or export them. The project is the Git checkout \
+                            the workspace is part of. `chat --no-memory` or `[cli] memory = \
+                            false` turns memory off."
+    )]
+    Memory(commands::memory::MemoryArgs),
+
     /// Show the resolved configuration file and effective values.
     #[command(long_about = "Display which configuration file the CLI loaded (or \
                             was overridden to load via --config), the full search \
@@ -300,6 +312,9 @@ pub async fn run(cli: Cli) -> i32 {
         Commands::Session(args) => {
             commands::session::execute(args, &output, source, provider).await
         }
+        Commands::Memory(args) => {
+            commands::memory::execute(args, &output, source, &cli.trust).await
+        }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {
             commands::settings::execute(args, &output, source, provider, &cli.trust)
@@ -342,6 +357,96 @@ pub async fn run(cli: Cli) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command, with the names that lead to it.
+    fn every_command(
+        command: &clap::Command,
+        path: &str,
+        found: &mut Vec<(String, clap::Command)>,
+    ) {
+        let path = if path.is_empty() {
+            command.get_name().to_string()
+        } else {
+            format!("{path} {}", command.get_name())
+        };
+        found.push((path.clone(), command.clone()));
+        for child in command.get_subcommands() {
+            every_command(child, &path, found);
+        }
+    }
+
+    /// Where a sentence holds more than one space in a row: a letter or a
+    /// comma, spaces, then a small letter. Columns of examples are lined up
+    /// with spaces after a colon, and are left alone.
+    fn gap_in_a_sentence(text: &str) -> Option<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            if chars[at] != ' ' {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < chars.len() && chars[at] == ' ' {
+                at += 1;
+            }
+            let before = start.checked_sub(1).map(|i| chars[i]);
+            let after = chars.get(at).copied();
+            let in_a_sentence = before.is_some_and(|c| c.is_alphabetic() || matches!(c, ',' | ';'))
+                && after.is_some_and(char::is_lowercase);
+            if at - start > 1 && in_a_sentence {
+                let from = start.saturating_sub(20);
+                let to = (at + 20).min(chars.len());
+                return Some(chars[from..to].iter().collect());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn no_help_text_has_a_gap_where_a_line_was_joined() {
+        // A long help text is written over several source lines. One that
+        // loses the backslash at the end of a line keeps the next line's
+        // indentation as a run of spaces in the middle of a sentence.
+        assert!(gap_in_a_sentence("tells                    them").is_some());
+        assert!(gap_in_a_sentence("one, two,   three").is_some());
+        assert!(gap_in_a_sentence("From file:      acton-ai chat < q.txt").is_none());
+        assert!(gap_in_a_sentence("a sentence. Another one").is_none());
+
+        let mut commands = Vec::new();
+        every_command(&Cli::command(), "", &mut commands);
+        assert!(
+            commands
+                .iter()
+                .any(|(path, _)| path.ends_with("memory forget")),
+            "the walk reaches subcommands"
+        );
+        for (path, command) in &commands {
+            let mut texts: Vec<(String, String)> = Vec::new();
+            for (what, text) in [
+                ("about", command.get_about()),
+                ("long about", command.get_long_about()),
+                ("after help", command.get_after_help()),
+                ("after long help", command.get_after_long_help()),
+            ] {
+                if let Some(text) = text {
+                    texts.push((what.to_string(), text.to_string()));
+                }
+            }
+            for arg in command.get_arguments() {
+                for text in [arg.get_help(), arg.get_long_help()].into_iter().flatten() {
+                    texts.push((format!("--{}", arg.get_id()), text.to_string()));
+                }
+            }
+            for (what, text) in texts {
+                assert_eq!(
+                    gap_in_a_sentence(&text),
+                    None,
+                    "the {what} text of `{path}` has a run of spaces in a sentence"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_program_is_named_as_it_was_started() {

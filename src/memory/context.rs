@@ -1213,9 +1213,10 @@ pub fn reply_reserve(completion: usize, window: usize) -> usize {
 /// enough.
 ///
 /// Names what to change, which depends on where the size came from. A size
-/// the server reported is the server's to raise: telling the runtime a
-/// larger number would only have the server cut the prompt itself, without
-/// saying so. A window handed over in code is taken as meant.
+/// the server reported is what the model is loaded with: telling the runtime
+/// alone a larger number would only have the server cut the prompt itself,
+/// without saying so. So the notice names how each kind of server comes to
+/// load the model with more. A window handed over in code is taken as meant.
 #[must_use]
 pub fn small_window_notice(
     provider: &str,
@@ -1235,9 +1236,10 @@ pub fn small_window_notice(
     Some(match source {
         ContextWindowSource::Server => format!(
             "`{model}` on provider `{provider}` is loaded with a context window of {size} \
-             tokens, {effect}. To give it more, raise the size its server loads it with and \
-             restart the server (Ollama: `OLLAMA_CONTEXT_LENGTH=16384` or more; llama.cpp: \
-             `--ctx-size`). A larger window takes more memory."
+             tokens, {effect}. To give it more, have its server load it with more. With \
+             Ollama, a provider of `type = \"ollama\"` asks for 16384 tokens itself, and \
+             `context_window_tokens` on it asks for another size. With llama.cpp, start the \
+             server with a larger `--ctx-size`. A larger window takes more memory."
         ),
         ContextWindowSource::Default => format!(
             "Could not learn the context window of `{model}` on provider `{provider}`, so \
@@ -1604,10 +1606,11 @@ mod tests {
             .expect("2,048 tokens for a prompt is too few");
         assert!(loaded.contains("`qwen3:4b`") && loaded.contains("`local`"));
         assert!(loaded.contains("4096 tokens") && loaded.contains("leaves 2048"));
-        assert!(loaded.contains("OLLAMA_CONTEXT_LENGTH") && loaded.contains("--ctx-size"));
         // The server cuts a prompt larger than it loaded the model for, so
-        // the runtime's own setting is not the one to raise.
-        assert!(!loaded.contains("context_window_tokens"), "{loaded}");
+        // what is named is how each server comes to load the model with
+        // more. Only Ollama's own API takes the size from the runtime.
+        assert!(loaded.contains("`type = \"ollama\"`") && loaded.contains("--ctx-size"));
+        assert!(loaded.contains("`context_window_tokens` on it"), "{loaded}");
 
         let unknown = small_window_notice("local", "mystery", &small, ContextWindowSource::Default)
             .expect("an assumed window this small is worth saying");

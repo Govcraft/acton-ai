@@ -7,6 +7,7 @@ pub mod eval;
 pub mod heartbeat;
 pub mod init;
 pub mod introspect;
+pub mod memory;
 pub mod run_job;
 pub mod sampling;
 pub mod serve;

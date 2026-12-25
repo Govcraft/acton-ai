@@ -12,8 +12,8 @@ use crate::messages::{
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
-    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ModelLimits, ProviderConfig,
-    SamplingParams,
+    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
+    SamplingParams, WindowSettlement,
 };
 use acton_reactive::prelude::*;
 use futures::{FutureExt, TryStreamExt};
@@ -71,6 +71,24 @@ type DispatchId = u64;
 /// Internal message reporting that a dispatch's task has nothing left to send.
 #[acton_message]
 struct DispatchEnded(DispatchId);
+
+/// Internal message carrying what a [`DescribeModel`] question found, from
+/// the task that asked the server back to the provider.
+///
+/// The provider keeps the windows, since it is the one that names them on
+/// every request, and then answers whoever asked.
+#[acton_message]
+struct WindowSettled {
+    /// The window to name on each request to the model, when its server
+    /// takes one that way.
+    window: Option<usize>,
+    /// The same for the fallback model.
+    fallback_window: Option<usize>,
+    /// The answer for whoever asked.
+    description: ModelDescription,
+    /// Where the answer goes.
+    reply_to: OutboundEnvelope,
+}
 
 /// A request currently on the wire.
 #[derive(Debug)]
@@ -226,6 +244,13 @@ pub struct LLMProvider {
     /// per-request model override through the whole `LLMClient` trait and
     /// both of its implementations. `None` unless `fallback_model` is set.
     fallback_client: Option<Arc<dyn LLMClient>>,
+    /// The context window named on every request to the model, for a server
+    /// that takes the window on each request. Settled once, by
+    /// [`DescribeModel`], and the same for a turn, a summary and a delegated
+    /// task alike: a server asked for another size loads the model again.
+    request_window: Option<usize>,
+    /// The same for the fallback model, which is loaded on its own.
+    fallback_request_window: Option<usize>,
     /// This provider's circuit breaker.
     ///
     /// State per actor, never a shared registry behind a lock: the actor that
@@ -840,48 +865,103 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         })
     });
 
-    // Ask the server what the model can take.
+    // Settle what the model can take.
     //
-    // Read-only, and the question itself runs on the tracker: a server slow
-    // to answer, or one loading a model in order to answer, must not hold up
-    // the requests queued behind this message.
+    // The question itself runs on the tracker: a server slow to answer, or
+    // one loading a model in order to answer, must not hold up the requests
+    // queued behind this message. What it finds comes back as a message, so
+    // the windows are written here, by the actor that owns them.
     builder.act_on_sync::<DescribeModel>(|actor, envelope| {
         let client = actor.model.client.clone();
         let fallback_client = actor.model.fallback_client.clone();
+        let wanted = envelope.message().wanted;
         let reply_to = envelope.reply_envelope();
+        let provider = actor.handle().clone();
         actor.handle().tracker().spawn(async move {
-            let (limits, fallback_limits) =
-                futures::join!(limits_of(client), limits_of(fallback_client));
-            reply_to
-                .send(ModelDescription {
-                    limits,
-                    fallback_limits,
+            let (settled, fallback_settled) = futures::join!(
+                settled_by(client, wanted),
+                settled_by(fallback_client, wanted)
+            );
+            let (window, fallback_window, description) =
+                window_settled(settled, fallback_settled, wanted);
+            provider
+                .send(WindowSettled {
+                    window,
+                    fallback_window,
+                    description,
+                    reply_to,
                 })
                 .await;
         });
     });
+
+    builder.mutate_on::<WindowSettled>(|actor, envelope| {
+        let settled = envelope.message().clone();
+        actor.model.request_window = settled.window;
+        actor.model.fallback_request_window = settled.fallback_window;
+        Reply::pending(async move {
+            settled.reply_to.send(settled.description).await;
+        })
+    });
 }
 
-/// What a client's server says its model can take.
+/// What a client's server settles for its model's window.
 ///
 /// A client that panics while asking is one that does not say: the size of
 /// a window is never worth the runtime that asked for it.
-async fn limits_of(client: Option<Arc<dyn LLMClient>>) -> Option<ModelLimits> {
-    let client = client?;
-    match std::panic::AssertUnwindSafe(client.model_limits())
+async fn settled_by(
+    client: Option<Arc<dyn LLMClient>>,
+    wanted: Option<usize>,
+) -> Result<Option<WindowSettlement>, LLMError> {
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    match std::panic::AssertUnwindSafe(client.settle_window(wanted))
         .catch_unwind()
         .await
     {
-        Ok(limits) => limits,
+        Ok(settled) => settled,
         Err(panic) => {
             tracing::error!(
                 provider = client.provider_name(),
                 panic = panic_message(&*panic),
                 "the client panicked when asked for its model's limits",
             );
-            None
+            Ok(None)
         }
     }
+}
+
+/// Folds what both clients settled into what the provider keeps and what it
+/// answers: the window to name on each request to the model, the same for
+/// the fallback model, and the description for whoever asked.
+///
+/// A server that could not be asked settles nothing, and may be there by
+/// the first request. A window the user set is then still named on each
+/// request, so a server that takes one loads the model with what the
+/// runtime trims the history to.
+fn window_settled(
+    settled: Result<Option<WindowSettlement>, LLMError>,
+    fallback_settled: Result<Option<WindowSettlement>, LLMError>,
+    wanted: Option<usize>,
+) -> (Option<usize>, Option<usize>, ModelDescription) {
+    let mut description = ModelDescription::default();
+    let mut window_of = |settled: Result<Option<WindowSettlement>, LLMError>| match settled {
+        Ok(Some(settlement)) => {
+            description.notices.extend(settlement.notices);
+            (Some(settlement.limits), settlement.per_request)
+        }
+        Ok(None) => (None, wanted),
+        Err(refusal) => {
+            description.refusal.get_or_insert(refusal.to_string());
+            (None, None)
+        }
+    };
+    let (limits, window) = window_of(settled);
+    let (fallback_limits, fallback_window) = window_of(fallback_settled);
+    description.limits = limits;
+    description.fallback_limits = fallback_limits;
+    (window, fallback_window, description)
 }
 
 /// Drains as many queued requests as the rate limiter currently permits.
@@ -978,6 +1058,11 @@ fn dispatch_request(
         _ => None,
     };
 
+    let context_window = if degraded.is_some() {
+        actor.model.fallback_request_window
+    } else {
+        actor.model.request_window
+    };
     let (client, model, pending_event) = match degraded {
         Some((client, model, retry_after)) => {
             let event = FailoverEvent::ModelDegraded {
@@ -1034,6 +1119,7 @@ fn dispatch_request(
         broker: actor.broker().clone(),
         provider: actor.handle().clone(),
         sampling,
+        context_window,
         attempts,
         pending_event,
         deadline,
@@ -1166,6 +1252,9 @@ struct DispatchContext {
     model: String,
     /// Merged sampling parameters, if any apply
     sampling: Option<SamplingParams>,
+    /// The context window to name on the request, for a server that takes
+    /// one that way. The window of the model serving this dispatch.
+    context_window: Option<usize>,
     /// How many attempts this request has already used
     attempts: u32,
     /// An event to publish before the request goes out, if this dispatch is
@@ -1475,15 +1564,16 @@ fn configured_model(actor: &ManagedActor<Started, LLMProvider>) -> String {
 /// The request a client is handed: borrowed views of what the actor's
 /// request message holds, so nothing is copied to make the call.
 fn client_request<'a>(
+    ctx: &'a DispatchContext,
     request: &'a LLMRequest,
     tools: Option<&'a [crate::messages::ToolDefinition]>,
-    sampling: Option<&'a SamplingParams>,
 ) -> ClientRequest<'a> {
     let mut client_request = ClientRequest::new(&request.messages);
     client_request.tools = tools;
-    client_request.sampling = sampling;
+    client_request.sampling = ctx.sampling.as_ref();
     client_request.tool_choice = request.tool_choice.as_ref();
     client_request.max_tokens = request.max_tokens;
+    client_request.context_window = ctx.context_window;
     client_request
 }
 
@@ -1494,7 +1584,6 @@ async fn process_streaming_request(
 ) {
     let correlation_id = &request.correlation_id;
     let DispatchContext { client, broker, .. } = ctx;
-    let sampling = ctx.sampling.as_ref();
 
     // Convert tools if present
     let tools = request.tools.as_deref();
@@ -1516,7 +1605,7 @@ async fn process_streaming_request(
     match await_http(
         ctx,
         cancelled,
-        client.send_streaming_request(client_request(request, tools, sampling)),
+        client.send_streaming_request(client_request(ctx, request, tools)),
     )
     .await
     {
@@ -1758,7 +1847,7 @@ async fn process_non_streaming_request(
     match await_http(
         ctx,
         cancelled,
-        client.send_request(client_request(request, tools, ctx.sampling.as_ref())),
+        client.send_request(client_request(ctx, request, tools)),
     )
     .await
     {
@@ -2420,5 +2509,64 @@ mod tests {
             outcome_of_failure(&LLMError::api_error(500, "down", None)),
             RoundOutcome::NotServed
         );
+    }
+
+    #[test]
+    fn a_settled_window_is_named_on_requests_and_reported_with_its_notices() {
+        use acton_llm::ModelLimits;
+        let settled = WindowSettlement::per_request(16_384).with_notice("loaded with 16384");
+        let fallback = WindowSettlement::fixed(ModelLimits::new(131_072));
+
+        let (window, fallback_window, description) =
+            window_settled(Ok(Some(settled)), Ok(Some(fallback)), None);
+
+        assert_eq!(window, Some(16_384));
+        // A model whose window is fixed where it runs is not asked for one.
+        assert_eq!(fallback_window, None);
+        assert_eq!(description.limits, Some(ModelLimits::new(16_384)));
+        assert_eq!(description.fallback_limits, Some(ModelLimits::new(131_072)));
+        assert_eq!(description.notices, ["loaded with 16384"]);
+        assert_eq!(description.refusal, None);
+    }
+
+    #[test]
+    fn a_server_that_could_not_be_asked_is_still_sent_the_window_the_user_set() {
+        // Down when the runtime started, and perhaps up by the first
+        // request. The history is trimmed to what the user set, so that is
+        // what the model has to be loaded with.
+        let (window, fallback_window, description) =
+            window_settled(Ok(None), Ok(None), Some(32_768));
+        assert_eq!(window, Some(32_768));
+        assert_eq!(fallback_window, Some(32_768));
+        assert_eq!(description, ModelDescription::default());
+
+        // With nothing set there is nothing to name.
+        let (window, fallback_window, _) = window_settled(Ok(None), Ok(None), None);
+        assert_eq!((window, fallback_window), (None, None));
+    }
+
+    #[test]
+    fn a_window_the_model_cannot_have_is_a_refusal_and_names_nothing() {
+        let refused = || {
+            Err(LLMError::invalid_config(
+                "context_window_tokens",
+                "the model could not be loaded with 65536 tokens",
+            ))
+        };
+        let (window, _, description) = window_settled(refused(), Ok(None), Some(65_536));
+        assert_eq!(window, None);
+        let refusal = description.refusal.expect("the launch has to be told");
+        assert!(
+            refusal.contains("could not be loaded with 65536"),
+            "{refusal}"
+        );
+
+        // The fallback model's refusal stops the launch as well: a turn that
+        // degraded to it would be cut by the server without a word.
+        let settled = WindowSettlement::per_request(65_536);
+        let (window, fallback_window, description) =
+            window_settled(Ok(Some(settled)), refused(), Some(65_536));
+        assert_eq!((window, fallback_window), (Some(65_536), None));
+        assert!(description.refusal.is_some());
     }
 }

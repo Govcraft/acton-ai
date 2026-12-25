@@ -274,7 +274,7 @@ Configures for Ollama at a custom URL.
 
 ```rust
 ActonAI::builder()
-    .ollama_at("http://192.168.1.100:11434/v1", "llama3.2")
+    .ollama_at("http://192.168.1.100:11434", "llama3.2")
     .launch()
     .await?;
 ```

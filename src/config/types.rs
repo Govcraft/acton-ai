@@ -29,7 +29,7 @@ use std::time::Duration;
 /// [providers.ollama]
 /// type = "ollama"
 /// model = "qwen2.5:7b"
-/// base_url = "http://localhost:11434/v1"
+/// base_url = "http://localhost:11434"
 ///
 /// [sandbox]
 /// hardening = "besteffort"    # "off" | "besteffort" | "enforce"
@@ -935,9 +935,10 @@ pub struct NamedProviderConfig {
     /// Custom base URL for the API.
     ///
     /// Overrides the endpoint without changing the provider type. Ollama
-    /// defaults to `http://localhost:11434/v1` and OpenAI-compatible
-    /// providers to `http://localhost:8080/v1`. Anthropic and OpenAI use
-    /// their hosted endpoints by default.
+    /// defaults to `http://localhost:11434`, the server's own address (one
+    /// written with a trailing `/v1` names the same server), and
+    /// OpenAI-compatible providers to `http://localhost:8080/v1`. Anthropic
+    /// and OpenAI use their hosted endpoints by default.
     #[serde(default)]
     pub base_url: Option<String>,
 
@@ -1187,7 +1188,7 @@ impl NamedProviderConfig {
             api_key: None,
             api_key_env: None,
             api_key_file: None,
-            base_url: Some("http://localhost:11434/v1".to_string()),
+            base_url: Some("http://localhost:11434".to_string()),
             timeout_secs: Some(300),
             max_tokens: None,
             rate_limit: None,
@@ -1889,6 +1890,15 @@ pub struct CliFileConfig {
     /// `--record` flag overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<PathBuf>,
+
+    /// Whether `chat` keeps facts about a project from one chat to the
+    /// next: tells the model the facts saved for the project it is started
+    /// in, and gives it the tools to save, correct and forget them.
+    /// `chat --no-memory` turns it off for one invocation.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<bool>,
 }
 
 /// What the CLI does when the model asks for a tool that can change
@@ -2182,10 +2192,7 @@ mod tests {
 
         assert_eq!(config.provider_type, "ollama");
         assert_eq!(config.model, "qwen2.5:7b");
-        assert_eq!(
-            config.base_url,
-            Some("http://localhost:11434/v1".to_string())
-        );
+        assert_eq!(config.base_url, Some("http://localhost:11434".to_string()));
         assert_eq!(config.timeout_secs, Some(300));
         assert!(config.rate_limit.is_none());
         assert_eq!(
@@ -2241,7 +2248,31 @@ mod tests {
         let provider = config.to_provider_config();
 
         assert_eq!(provider.model, "llama3.2");
-        assert_eq!(provider.base_url, "http://localhost:11434/v1");
+        assert_eq!(provider.base_url, "http://localhost:11434");
+        assert_eq!(provider.provider_type, acton_llm::ProviderType::ollama());
+    }
+
+    #[test]
+    fn an_ollama_provider_keeps_its_type_whatever_form_its_address_is_written_in() {
+        // An address written for the OpenAI-compatible endpoint, as every
+        // earlier release wanted it, still names the same server.
+        for written in [
+            "http://box:11434",
+            "http://box:11434/",
+            "http://box:11434/v1",
+            "http://box:11434/v1/",
+            "http://box:11434/api",
+        ] {
+            let provider = NamedProviderConfig::ollama("llama3.2")
+                .with_base_url(written)
+                .to_provider_config();
+            assert_eq!(provider.base_url, "http://box:11434", "{written}");
+            assert_eq!(
+                provider.provider_type,
+                acton_llm::ProviderType::ollama_at("http://box:11434"),
+                "{written}"
+            );
+        }
     }
 
     #[test]

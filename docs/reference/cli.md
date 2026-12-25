@@ -171,6 +171,38 @@ acton-ai settings unset temperature     # back to the default
 
 `settings set` asks for the same typed word before it loosens safety, and refuses when nobody is at a terminal to type it. A chat that is already open keeps what it started with.
 
+## Project memory
+
+A chat keeps facts about the project it is started in, and every later chat there is told them. A fact is one sentence worth knowing next time, such as "Tests need cargo nextest". The model saves one with the `memory_save` tool, looks one up with `memory_search`, corrects one with `memory_update` and removes one with `memory_forget`. Facts live in the sessions database, next to the chats.
+
+```bash
+acton-ai chat                      # "Remember that we cut releases on Tuesdays."
+acton-ai memory list               # what is saved, and where each fact came from
+acton-ai memory add "Tests need cargo nextest" --tag testing
+acton-ai memory edit k3x9qd "Tests need cargo nextest, not cargo test"
+acton-ai memory forget k3x9qd      # later chats are not told it; its history stays
+acton-ai memory log                # every save, change and forget
+acton-ai memory export -o memory.json
+```
+
+**What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
+
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
+
+**What you control.**
+
+- Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
+- `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that was changed says when and by whom.
+- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
+- With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
+- `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
+
+**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character or a text-direction mark in it is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
+
+**Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
+
+`memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
 ## Jobs
 
 In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.
@@ -635,6 +667,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
+| 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 
 With `--json`, a failed run prints one JSON object on stdout in place of the

@@ -15,9 +15,20 @@ pub enum ProviderType {
     /// Anthropic Claude API
     #[default]
     Anthropic,
-    /// OpenAI-compatible API (including Ollama, vLLM, LocalAI, etc.)
+    /// OpenAI-compatible API (vLLM, llama.cpp, LM Studio, LocalAI, and
+    /// Ollama's `/v1`)
     OpenAI {
-        /// Base URL for the API (e.g., "http://localhost:11434/v1" for Ollama)
+        /// Base URL for the API (e.g., "http://localhost:8080/v1")
+        base_url: String,
+    },
+    /// Ollama's own API, `/api/chat`.
+    ///
+    /// Unlike Ollama's OpenAI-compatible `/v1`, it lets a request say how
+    /// large a context window the model is loaded with, which `/v1` leaves
+    /// at the server's default of 4096 tokens on most machines.
+    Ollama {
+        /// The server's address, without a path (e.g.,
+        /// "http://localhost:11434"). A trailing `/v1` or `/api` is dropped.
         base_url: String,
     },
     /// A client the application supplies itself, as an implementation of
@@ -40,14 +51,43 @@ impl ProviderType {
         }
     }
 
-    /// Creates an OpenAI-compatible provider configured for Ollama.
+    /// Ollama's own API on this machine, at `http://localhost:11434`.
+    ///
+    /// To reach Ollama through its OpenAI-compatible endpoint instead, use
+    /// [`openai_compatible`](Self::openai_compatible) with
+    /// `http://localhost:11434/v1`.
     #[must_use]
     pub fn ollama() -> Self {
-        Self::OpenAI {
-            base_url: "http://localhost:11434/v1".to_string(),
-        }
+        Self::ollama_at(OLLAMA_LOCAL_URL)
     }
 
+    /// Ollama's own API at `base_url`.
+    ///
+    /// The address is the server's, with no path. One that ends in `/v1`
+    /// or `/api`, as a configuration written for the OpenAI-compatible
+    /// endpoint does, has that ending dropped.
+    #[must_use]
+    pub fn ollama_at(base_url: impl AsRef<str>) -> Self {
+        Self::Ollama {
+            base_url: ollama_root(base_url.as_ref()).to_string(),
+        }
+    }
+}
+
+/// Where Ollama listens on the machine it runs on.
+const OLLAMA_LOCAL_URL: &str = "http://localhost:11434";
+
+/// An Ollama server's address without the path a client adds to it.
+fn ollama_root(base_url: &str) -> &str {
+    let root = base_url.trim().trim_end_matches('/');
+    let root = root
+        .strip_suffix("/v1")
+        .or_else(|| root.strip_suffix("/api"))
+        .unwrap_or(root);
+    root.trim_end_matches('/')
+}
+
+impl ProviderType {
     /// Creates an OpenAI-compatible provider configured for OpenAI.
     #[must_use]
     pub fn openai() -> Self {
@@ -551,6 +591,16 @@ impl ProviderConfig {
     ///
     /// Ollama runs locally and does not require an API key.
     ///
+    /// The client this builds is [`OllamaClient`](crate::OllamaClient),
+    /// which speaks Ollama's own API at `http://localhost:11434` and so can
+    /// have the model loaded with a context window larger than the server's
+    /// default. [`with_base_url`](Self::with_base_url) names another server,
+    /// and takes an address written with a trailing `/v1` as the same one.
+    /// To use Ollama's OpenAI-compatible endpoint instead, with the window
+    /// left to the server, use
+    /// [`openai_compatible`](Self::openai_compatible) with
+    /// `http://localhost:11434/v1`.
+    ///
     /// # Arguments
     ///
     /// * `model` - The model name (e.g., "llama3.2", "mistral")
@@ -558,20 +608,24 @@ impl ProviderConfig {
     /// # Examples
     ///
     /// ```
-    /// use acton_llm::ProviderConfig;
+    /// use acton_llm::{ProviderConfig, ProviderType};
     ///
     /// let config = ProviderConfig::ollama("llama3.2");
     /// assert!(config.api_key.is_empty());
+    /// assert_eq!(config.base_url, "http://localhost:11434");
+    ///
+    /// let remote = ProviderConfig::ollama("llama3.2").with_base_url("http://gpu-box:11434/v1");
+    /// assert_eq!(remote.provider_type, ProviderType::ollama_at("http://gpu-box:11434"));
     /// ```
     #[must_use]
     pub fn ollama(model: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::ollama(),
-            openai_extensions: true,
+            openai_extensions: false,
             api_key: String::new(),
             model: model.into(),
             max_tokens: 4096,
-            base_url: "http://localhost:11434/v1".to_string(),
+            base_url: OLLAMA_LOCAL_URL.to_string(),
             api_version: String::new(),
             timeout: Duration::from_secs(300), // Longer timeout for local inference
             rate_limit: RateLimitConfig::unlimited(),
@@ -693,8 +747,13 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
-        if let ProviderType::OpenAI { base_url } = &mut self.provider_type {
-            base_url.clone_from(&self.base_url);
+        match &mut self.provider_type {
+            ProviderType::OpenAI { base_url } => base_url.clone_from(&self.base_url),
+            ProviderType::Ollama { base_url } => {
+                self.base_url = ollama_root(&self.base_url).to_string();
+                base_url.clone_from(&self.base_url);
+            }
+            ProviderType::Anthropic | ProviderType::Custom => {}
         }
         self
     }
@@ -1119,8 +1178,41 @@ mod tests {
         let provider = ProviderType::ollama();
         assert!(matches!(
             provider,
-            ProviderType::OpenAI { base_url } if base_url == "http://localhost:11434/v1"
+            ProviderType::Ollama { base_url } if base_url == "http://localhost:11434"
         ));
+    }
+
+    #[test]
+    fn an_ollama_address_written_for_the_openai_endpoint_still_names_the_server() {
+        for written in [
+            "http://gpu-box:11434",
+            "http://gpu-box:11434/",
+            "http://gpu-box:11434/v1",
+            "http://gpu-box:11434/v1/",
+            "http://gpu-box:11434/api",
+            " http://gpu-box:11434/v1 ",
+        ] {
+            assert_eq!(
+                ProviderType::ollama_at(written),
+                ProviderType::Ollama {
+                    base_url: "http://gpu-box:11434".to_string()
+                },
+                "{written}"
+            );
+            let config = ProviderConfig::ollama("llama3.2").with_base_url(written);
+            assert_eq!(config.base_url, "http://gpu-box:11434", "{written}");
+            assert_eq!(
+                config.provider_type,
+                ProviderType::ollama_at("http://gpu-box:11434")
+            );
+        }
+        // A proxy that serves Ollama under a path keeps the path.
+        assert_eq!(
+            ProviderType::ollama_at("https://proxy.example/ollama/v1"),
+            ProviderType::Ollama {
+                base_url: "https://proxy.example/ollama".to_string()
+            }
+        );
     }
 
     #[test]
@@ -1163,10 +1255,10 @@ mod tests {
     #[test]
     fn provider_config_ollama_has_empty_api_key() {
         let config = ProviderConfig::ollama("llama3.2");
-        assert!(matches!(config.provider_type, ProviderType::OpenAI { .. }));
+        assert!(matches!(config.provider_type, ProviderType::Ollama { .. }));
         assert!(config.api_key.is_empty());
         assert_eq!(config.model, "llama3.2");
-        assert_eq!(config.base_url, "http://localhost:11434/v1");
+        assert_eq!(config.base_url, "http://localhost:11434");
     }
 
     #[test]
@@ -1240,7 +1332,7 @@ mod tests {
         let config =
             ProviderConfig::anthropic("test-key").with_provider_type(ProviderType::ollama());
 
-        assert!(matches!(config.provider_type, ProviderType::OpenAI { .. }));
+        assert!(matches!(config.provider_type, ProviderType::Ollama { .. }));
     }
 
     #[test]
