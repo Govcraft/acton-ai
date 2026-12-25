@@ -16,9 +16,17 @@
 //! This is the subset of markdown that models write in a chat, read line by
 //! line: headings, lists, quotes, rules, fenced code, tables, and bold,
 //! italic, code and links inside a line. Anything else is shown as written.
+//!
+//! Asked for colour, a model writes the terminal's own colour codes into
+//! its answer. They are read as a command's output is ([`super::ansi`]):
+//! the ones that colour or stress text do that, every other instruction to
+//! the terminal is left out whole, and none of them reaches the terminal
+//! as the model wrote it. A colour left on ends with its paragraph or its
+//! code block. One still arriving is held back until it is whole.
 
+use super::ansi::{self, Shown};
 use super::highlight::Code;
-use super::text::{width, Line, Tone};
+use super::text::{width, Line, Paint, Tone};
 
 /// How far past a `[` its `]` may be for the two to be a link's text.
 const LINK_TEXT: usize = 80;
@@ -62,6 +70,12 @@ pub(crate) struct Markdown {
     fence: Option<Fence>,
     /// What colours that block's code, when its language is known.
     code: Option<Code>,
+    /// Whether that block has colour codes of its own. From its first one
+    /// on, the block is shown in its own colours and not in ours.
+    own: bool,
+    /// The look the answer's own colour codes have turned on, in the
+    /// paragraph or the code block the answer is inside.
+    shown: Shown,
     /// The rows of a table that has not ended yet.
     table: Vec<String>,
 }
@@ -83,19 +97,23 @@ impl Markdown {
     /// A finished line of the answer. `room` is how wide a row may be.
     pub(crate) fn line(&mut self, raw: &str, room: usize) -> Vec<Piece> {
         if !self.styled {
-            return vec![if raw.trim().is_empty() {
+            // Without colours the codes for them have nothing to say, and
+            // are no more to be read than with them.
+            let text = ansi::text_of(raw);
+            return vec![if text.trim().is_empty() {
                 Piece::Blank
             } else {
-                Piece::text(Line::plain(raw), 0)
+                Piece::text(Line::plain(text), 0)
             }];
         }
         if let Some(fence) = self.fence {
             if closes(raw, fence) {
-                self.fence = None;
-                self.code = None;
+                self.leave_block();
                 return Vec::new();
             }
+            self.own |= ansi::instructs(raw);
             let code = match &mut self.code {
+                _ if self.own => self.shown.written(raw, Tone::Plain),
                 Some(code) => code.line(raw),
                 None => Line::plain(raw),
             };
@@ -107,38 +125,65 @@ impl Markdown {
         }
         let mut pieces = self.end_table(room);
         match Block::of(raw) {
-            Block::Blank => pieces.push(Piece::Blank),
+            Block::Blank => {
+                // A colour left on ends with its paragraph.
+                self.shown = Shown::default();
+                pieces.push(Piece::Blank);
+            }
             Block::Fence { fence, label } => {
+                self.leave_block();
                 self.fence = Some(fence);
                 self.code = Code::of(label);
                 if !label.is_empty() {
                     pieces.push(Piece::text(Line::dim(format!("  {label}")), 2));
                 }
             }
-            block => pieces.extend(block.piece(true)),
+            block => pieces.extend(block.piece(true, &mut self.shown).map(|piece| {
+                // A line of nothing but colour codes is an empty line.
+                if shows_nothing(&piece) {
+                    Piece::Blank
+                } else {
+                    piece
+                }
+            })),
         }
         pieces
+    }
+
+    /// The code block has ended, or one is about to begin: nothing of the
+    /// one is carried into the other, or into the text around them.
+    fn leave_block(&mut self) {
+        self.fence = None;
+        self.code = None;
+        self.own = false;
+        self.shown = Shown::default();
     }
 
     /// The answer has stopped, for now or for good: a table still open is
     /// shown, and a code block left open is not carried into what follows.
     pub(crate) fn finish(&mut self, room: usize) -> Vec<Piece> {
-        self.fence = None;
-        self.code = None;
+        self.leave_block();
         self.end_table(room)
     }
 
     /// An unfinished line, as far as it can be shown without having to be
     /// changed later. `None` while nothing of it is settled.
     pub(crate) fn preview(&self, raw: &str) -> Option<Piece> {
+        // A colour code cut short by the end of what has arrived is not
+        // shown as the characters it is made of. It waits to be whole.
+        let raw = ansi::settled(raw);
         if !self.styled {
-            return (!raw.trim().is_empty()).then(|| Piece::text(Line::plain(raw), 0));
+            let text = ansi::text_of(raw);
+            return (!text.trim().is_empty()).then(|| Piece::text(Line::plain(text), 0));
         }
         if let Some(fence) = self.fence {
             // It may be the fence that ends the block.
             let unsettled = raw.trim().chars().all(|c| c == fence.mark);
             return (!unsettled).then(|| {
                 let code = match &self.code {
+                    _ if self.own || ansi::instructs(raw) => {
+                        self.shown.clone().written(raw, Tone::Plain)
+                    }
                     Some(code) => code.preview(raw),
                     None => Line::plain(raw),
                 };
@@ -150,7 +195,9 @@ impl Markdown {
         }
         match Block::of(raw) {
             Block::Blank | Block::Fence { .. } | Block::Rule => None,
-            block => block.piece(false),
+            block => block
+                .piece(false, &mut self.shown.clone())
+                .filter(|piece| !shows_nothing(piece)),
         }
     }
 
@@ -254,8 +301,10 @@ impl<'a> Block<'a> {
     }
 
     /// The line styled. `whole` is whether the line is finished; an
-    /// unfinished one is styled as far as it is settled.
-    fn piece(&self, whole: bool) -> Option<Piece> {
+    /// unfinished one is styled as far as it is settled. `shown` is the
+    /// look the answer's own colour codes have left on, and is left as the
+    /// line leaves it.
+    fn piece(&self, whole: bool, shown: &mut Shown) -> Option<Piece> {
         Some(match self {
             Self::Blank | Self::Fence { .. } => return None,
             Self::Rule => Piece::text(Line::dim(RULE), 0),
@@ -268,22 +317,22 @@ impl<'a> Block<'a> {
                     Tone::Strong
                 };
                 let mut line = Line::new();
-                inline(text, tone, whole, &mut line);
+                inline(text, tone, whole, shown, &mut line);
                 Piece::text(line, 0)
             }
             Self::Quote(text) => {
                 let mut line = Line::dim("│ ");
-                inline(text, Tone::Dim, whole, &mut line);
+                inline(text, Tone::Dim, whole, shown, &mut line);
                 Piece::text(line, 2)
             }
             Self::Item { indent, mark, text } => {
                 let mut line = Line::plain(" ".repeat(*indent)).with(Tone::Accent, mark.as_str());
-                inline(text, Tone::Plain, whole, &mut line);
+                inline(text, Tone::Plain, whole, shown, &mut line);
                 Piece::text(line, indent + width(mark))
             }
             Self::Paragraph(text) => {
                 let mut line = Line::new();
-                inline(text, Tone::Plain, whole, &mut line);
+                inline(text, Tone::Plain, whole, shown, &mut line);
                 Piece::text(line, 0)
             }
         })
@@ -330,6 +379,11 @@ fn settled(raw: &str) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether a piece is text with nothing in it to see.
+fn shows_nothing(piece: &Piece) -> bool {
+    matches!(piece, Piece::Text { line, .. } if line.text().trim().is_empty())
 }
 
 /// A line of a code block, set in from the text around it.
@@ -387,6 +441,21 @@ struct Style {
 }
 
 impl Style {
+    /// The tone of text in this styling, under the look the answer's own
+    /// colour codes have turned on, if any. That look is the answer's
+    /// choice and wins over ours, and the marks around the text still make
+    /// it bold or italic.
+    fn tone_under(self, base: Tone, paint: Option<Paint>) -> Tone {
+        match paint {
+            Some(paint) => Tone::Shown(Paint {
+                bold: paint.bold || self.bold.is_some() || base == Tone::Title,
+                italic: paint.italic || self.italic.is_some(),
+                ..paint
+            }),
+            None => self.tone(base),
+        }
+    }
+
     fn tone(self, base: Tone) -> Tone {
         if base == Tone::Title {
             // A heading is bold already, and keeps its colour throughout.
@@ -405,7 +474,10 @@ impl Style {
 ///
 /// When `whole` is false the text is the start of a line still arriving,
 /// and what could change with the next character is left out.
-fn inline(text: &str, base: Tone, whole: bool, line: &mut Line) {
+///
+/// The text's own colour codes change `shown`, and text after one takes
+/// the look it turned on.
+fn inline(text: &str, base: Tone, whole: bool, shown: &mut Shown, line: &mut Line) {
     let chars: Vec<char> = text.chars().collect();
     let mut end = chars.len();
     if !whole {
@@ -422,19 +494,32 @@ fn inline(text: &str, base: Tone, whole: bool, line: &mut Line) {
     while at < chars.len() {
         let c = chars[at];
         match c {
+            c if ansi::begins_an_instruction(c) => {
+                line.push(
+                    style.tone_under(base, shown.paint()),
+                    std::mem::take(&mut plain),
+                );
+                let mut rest = chars[at + 1..].iter().copied();
+                shown.sequence(c, &mut rest);
+                at = chars.len() - rest.len();
+            }
             '\\' if chars.get(at + 1).is_some_and(char::is_ascii_punctuation) => {
                 plain.push(chars[at + 1]);
                 at += 2;
             }
             '`' => {
-                line.push(style.tone(base), std::mem::take(&mut plain));
+                line.push(
+                    style.tone_under(base, shown.paint()),
+                    std::mem::take(&mut plain),
+                );
                 let run = run_of(chars, at);
                 let from = at + run;
                 // To the run that closes it, or to the end of the line.
                 let to = (from..chars.len())
                     .find(|&i| chars[i] == '`' && run_of(chars, i) == run && !follows(chars, i))
                     .unwrap_or(chars.len());
-                line.push(Tone::Accent, chars[from..to].iter().collect::<String>());
+                let code: String = chars[from..to].iter().collect();
+                line.0.extend(shown.written(&code, Tone::Accent).0);
                 at = (to + run).min(chars.len());
             }
             '*' | '_' => {
@@ -464,16 +549,24 @@ fn inline(text: &str, base: Tone, whole: bool, line: &mut Line) {
                     } else {
                         break;
                     }
-                    line.push(was.tone(base), std::mem::take(&mut plain));
+                    line.push(
+                        was.tone_under(base, shown.paint()),
+                        std::mem::take(&mut plain),
+                    );
                 }
                 plain.extend(std::iter::repeat_n(c, left));
                 at += run;
             }
             '[' => match link_at(chars, at) {
                 Scan::Link { text_end, end } => {
-                    line.push(style.tone(base), std::mem::take(&mut plain));
-                    let text: String = chars[at + 1..text_end].iter().collect();
-                    let address: String = chars[text_end + 2..end].iter().collect();
+                    line.push(
+                        style.tone_under(base, shown.paint()),
+                        std::mem::take(&mut plain),
+                    );
+                    // A link is shown as a link, whatever is written in it.
+                    let text = ansi::text_of(&chars[at + 1..text_end].iter().collect::<String>());
+                    let address =
+                        ansi::text_of(&chars[text_end + 2..end].iter().collect::<String>());
                     let address = address.split(' ').next().unwrap_or_default();
                     if text == address || text.is_empty() {
                         line.push(Tone::Link, address);
@@ -497,7 +590,7 @@ fn inline(text: &str, base: Tone, whole: bool, line: &mut Line) {
             }
         }
     }
-    line.push(style.tone(base), plain);
+    line.push(style.tone_under(base, shown.paint()), plain);
 }
 
 /// How many times the character at `at` repeats from there.
@@ -555,7 +648,7 @@ fn link_at(chars: &[char], open: usize) -> Scan {
 fn table(rows: &[String], room: usize) -> Vec<Piece> {
     let as_written = || -> Vec<Piece> {
         rows.iter()
-            .map(|row| Piece::text(Line::plain(row.as_str()), 0))
+            .map(|row| Piece::text(Line::plain(ansi::text_of(row)), 0))
             .collect()
     };
     let cells: Vec<Vec<String>> = rows.iter().map(|row| cells_of(row)).collect();
@@ -567,9 +660,10 @@ fn table(rows: &[String], room: usize) -> Vec<Piece> {
         .iter()
         .map(|cell| cell.ends_with(':') && !cell.starts_with(':'))
         .collect();
+    // A cell's colour codes colour that cell, and end with it.
     let styled = |text: &str, base: Tone| {
         let mut line = Line::new();
-        inline(text, base, true, &mut line);
+        inline(text, base, true, &mut Shown::default(), &mut line);
         line
     };
     let head: Vec<Line> = cells[0]
@@ -1048,5 +1142,271 @@ mod tests {
         markdown.line("```", 60);
         assert!(markdown.preview("``").is_none());
         assert_eq!(text(&markdown.preview("let x").expect("shown")), "  let x");
+    }
+    // ---------------------------------------------------------------------
+    // The answer's own colour codes
+    // ---------------------------------------------------------------------
+
+    const ESC: char = '\u{1b}';
+
+    fn ink(n: u8) -> Tone {
+        Tone::Shown(Paint {
+            ink: Some(super::super::text::Color::Indexed(n)),
+            ..Paint::default()
+        })
+    }
+
+    /// The drawing a model wrote when asked to use colour.
+    fn drawing() -> String {
+        format!(
+            "Here it is:\n\n```text\n{ESC}[34m    __( {ESC}[37mo{ESC}[34m ){ESC}[34m___{ESC}[0m\n\
+             {ESC}[35m   /  \\___/   \\{ESC}[0m\n```\n\nDone."
+        )
+    }
+
+    fn pieces_of(answer: &str) -> Vec<Piece> {
+        let mut markdown = Markdown::new(true);
+        let mut pieces = Vec::new();
+        for raw in answer.lines() {
+            pieces.extend(markdown.line(raw, 60));
+        }
+        pieces.extend(markdown.finish(60));
+        pieces
+    }
+
+    #[test]
+    fn colour_codes_in_a_code_block_colour_its_text() {
+        let pieces = pieces_of(&drawing());
+        let shown: Vec<String> = pieces.iter().map(text).collect();
+        assert_eq!(
+            shown,
+            [
+                "Here it is:",
+                "",
+                "  text",
+                "      __( o )___",
+                "     /  \\___/   \\",
+                "",
+                "Done."
+            ]
+        );
+        assert_eq!(
+            spans(&pieces[3]),
+            [
+                (Tone::Plain, "  "),
+                (ink(4), "    __( "),
+                (ink(7), "o"),
+                (ink(4), " )___"),
+            ]
+        );
+        assert_eq!(
+            spans(&pieces[4]),
+            [(Tone::Plain, "  "), (ink(5), "   /  \\___/   \\")]
+        );
+    }
+
+    #[test]
+    fn nothing_of_a_colour_code_is_ever_shown_as_text() {
+        for styled in [true, false] {
+            let mut markdown = Markdown::new(styled);
+            let mut shown = String::new();
+            for raw in drawing().lines() {
+                for piece in markdown.line(raw, 60) {
+                    shown.push_str(&text(&piece));
+                    shown.push('\n');
+                }
+            }
+            assert!(!shown.contains(ESC), "{shown:?}");
+            assert!(!shown.contains('\u{fffd}'), "{shown:?}");
+            assert!(!shown.contains("[34m"), "{shown:?}");
+            assert!(shown.contains("__( o )___"), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn without_colours_the_codes_are_left_out_and_the_text_is_kept() {
+        let mut markdown = Markdown::new(false);
+        let piece = markdown.line(&format!("{ESC}[1;31mred{ESC}[0m and plain"), 60);
+        assert_eq!(spans(&piece[0]), [(Tone::Plain, "red and plain")]);
+        let piece = markdown
+            .preview(&format!("{ESC}[1;31mred{ESC}[0"))
+            .expect("the text so far");
+        assert_eq!(spans(&piece), [(Tone::Plain, "red")]);
+    }
+
+    #[test]
+    fn a_colour_code_still_arriving_waits_to_be_whole() {
+        let raw = format!("{ESC}[34m  __( {ESC}[38;5;201mo{ESC}[0m )");
+        // In a code block, and in a paragraph.
+        for fenced in [true, false] {
+            let mut markdown = Markdown::new(true);
+            if fenced {
+                markdown.line("```", 60);
+            }
+            let whole = markdown
+                .preview(&raw)
+                .map(|piece| text(&piece))
+                .unwrap_or_default();
+            let mut cut = 0;
+            for (at, _) in raw.char_indices().chain([(raw.len(), ' ')]) {
+                let so_far = markdown
+                    .preview(&raw[..at])
+                    .map(|piece| text(&piece))
+                    .unwrap_or_default();
+                assert!(
+                    whole.starts_with(&so_far),
+                    "{:?} showed {so_far:?}, which the whole line {whole:?} does not start with",
+                    &raw[..at]
+                );
+                cut += 1;
+            }
+            assert!(cut > 20);
+        }
+    }
+
+    #[test]
+    fn a_line_shown_while_it_arrives_keeps_its_colours_when_it_is_whole() {
+        let raw = format!("{ESC}[34m  __( {ESC}[37mo{ESC}[34m ){ESC}[0m");
+        let mut markdown = Markdown::new(true);
+        markdown.line("```text", 60);
+        let whole = markdown.preview(&raw).expect("a line");
+        let whole = spans(&whole);
+        for (at, _) in raw.char_indices() {
+            let Some(piece) = markdown.preview(&raw[..at]) else {
+                continue;
+            };
+            let so_far = spans(&piece);
+            for (index, (tone, text)) in so_far.iter().enumerate() {
+                let (whole_tone, whole_text) = whole[index];
+                assert_eq!(*tone, whole_tone, "{:?}", &raw[..at]);
+                assert!(whole_text.starts_with(text), "{:?}", &raw[..at]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_colour_left_on_ends_with_its_code_block() {
+        let answer = format!("```\n{ESC}[31mred\nstill red\n```\nplain again\n```\nplain too\n```");
+        let pieces = pieces_of(&answer);
+        assert_eq!(spans(&pieces[0]), [(Tone::Plain, "  "), (ink(1), "red")]);
+        assert_eq!(
+            spans(&pieces[1]),
+            [(Tone::Plain, "  "), (ink(1), "still red")]
+        );
+        assert_eq!(spans(&pieces[2]), [(Tone::Plain, "plain again")]);
+        assert_eq!(spans(&pieces[3]), [(Tone::Plain, "  plain too")]);
+    }
+
+    #[test]
+    fn a_colour_left_on_ends_when_the_answer_stops() {
+        let mut markdown = Markdown::new(true);
+        markdown.line("```", 60);
+        markdown.line(&format!("{ESC}[31mred"), 60);
+        markdown.finish(60);
+        assert_eq!(
+            spans(&markdown.line("the next answer", 60)[0]),
+            [(Tone::Plain, "the next answer")]
+        );
+    }
+
+    #[test]
+    fn a_block_with_colours_of_its_own_is_not_coloured_by_language() {
+        let answer = format!("```python\nprint(1)\n{ESC}[32mprint(2){ESC}[0m\nprint(3)\n```");
+        let pieces = pieces_of(&answer);
+        // Until the block shows a colour of its own, the language's.
+        assert!(spans(&pieces[1]).len() > 2, "{:?}", pieces[1]);
+        assert_eq!(
+            spans(&pieces[2]),
+            [(Tone::Plain, "  "), (ink(2), "print(2)")]
+        );
+        assert_eq!(spans(&pieces[3]), [(Tone::Plain, "  print(3)")]);
+    }
+
+    #[test]
+    fn colour_codes_in_a_paragraph_colour_its_text() {
+        let answer = format!(
+            "A {ESC}[31mred **bold** word{ESC}[0m and `{ESC}[32mcode{ESC}[0m`.\n\
+             {ESC}[33mleft on\nthe next line\n\na new paragraph"
+        );
+        let pieces = pieces_of(&answer);
+        let bold_red = Tone::Shown(Paint {
+            ink: Some(super::super::text::Color::Indexed(1)),
+            bold: true,
+            ..Paint::default()
+        });
+        assert_eq!(
+            spans(&pieces[0]),
+            [
+                (Tone::Plain, "A "),
+                (ink(1), "red "),
+                (bold_red, "bold"),
+                (ink(1), " word"),
+                (Tone::Plain, " and "),
+                (ink(2), "code"),
+                (Tone::Plain, "."),
+            ]
+        );
+        assert_eq!(spans(&pieces[1]), [(ink(3), "left on")]);
+        assert_eq!(spans(&pieces[2]), [(ink(3), "the next line")]);
+        assert_eq!(pieces[3], Piece::Blank);
+        assert_eq!(spans(&pieces[4]), [(Tone::Plain, "a new paragraph")]);
+    }
+
+    #[test]
+    fn other_instructions_to_the_terminal_are_left_out_whole() {
+        // Clear the screen, move the cursor, set the window's title.
+        let raw = format!("safe{ESC}[2J{ESC}[10;10H{ESC}]0;title\u{7} text{ESC}[?25l");
+        assert_eq!(spans(&one(&raw)), [(Tone::Plain, "safe text")]);
+        let mut markdown = Markdown::new(true);
+        markdown.line("```", 60);
+        assert_eq!(
+            spans(&markdown.line(&raw, 60)[0]),
+            [(Tone::Plain, "  safe text")]
+        );
+    }
+
+    #[test]
+    fn a_line_of_nothing_but_colour_codes_is_an_empty_line() {
+        let mut markdown = Markdown::new(true);
+        assert_eq!(markdown.line(&format!("{ESC}[0m"), 60), [Piece::Blank]);
+        assert_eq!(markdown.preview(&format!("{ESC}[31m")), None);
+    }
+
+    #[test]
+    fn a_colour_code_written_out_as_text_is_left_as_written() {
+        for raw in [
+            "Use \\033[34m for blue and \\033[0m to reset.",
+            "printf '\\x1b[31mred\\x1b[0m'",
+            "the code is ^[[34m or \\e[34m",
+        ] {
+            let mut markdown = Markdown::new(true);
+            markdown.line("```", 60);
+            assert_eq!(text(&markdown.line(raw, 60)[0]), format!("  {raw}"));
+        }
+        assert_eq!(
+            text(&one("In a shell, `\\033[34m` turns text blue.")),
+            "In a shell, \\033[34m turns text blue."
+        );
+    }
+
+    #[test]
+    fn colour_codes_in_a_table_colour_their_cell_and_keep_the_columns_straight() {
+        let answer = format!(
+            "| Name | State |\n|---|---|\n| build | {ESC}[32mpassed{ESC}[0m |\n| lint | {ESC}[31mfailed |\n"
+        );
+        let pieces = pieces_of(&answer);
+        let shown: Vec<String> = pieces.iter().map(text).collect();
+        assert_eq!(
+            shown,
+            [
+                "Name  │ State",
+                "──────┼───────",
+                "build │ passed",
+                "lint  │ failed",
+            ]
+        );
+        assert!(spans(&pieces[2]).contains(&(ink(2), "passed")));
+        // The colour the last cell left on is not the next thing's.
+        assert!(spans(&pieces[3]).contains(&(ink(1), "failed")));
     }
 }
