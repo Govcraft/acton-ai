@@ -278,6 +278,11 @@ pub async fn execute<'a>(
         // asked about and audited like any other tool call.
         conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
             .install(conv)?;
+        // A question about forgetting or correcting a fact shows what
+        // the fact says, which the id the model gives does not.
+        if let Some(approvals) = rt.approvals() {
+            approvals.show_facts_of(&store, &memory.project);
+        }
     }
     let conv = conv.build().await;
 
