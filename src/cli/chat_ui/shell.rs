@@ -44,11 +44,12 @@ use super::text::{Line, Tone};
 /// What a line in the input box starts with to be a command.
 pub(crate) const MARK: char = '!';
 
-/// How a note about a command opens in the conversation. The model reads
-/// the note as part of the user's next message; a reader of a stored
-/// session can tell by this line that the message is a command's record.
-pub(crate) const NOTE_OPENING: &str = "[I ran this command in my terminal myself. It is here so \
-     you know what happened; it asks nothing of you.]";
+/// How a note about a command opens in the conversation, inside the lines
+/// [`Conversation::note`](crate::conversation::Conversation::note) puts
+/// around every note. The model reads the note as part of the user's next
+/// message; a reader of a stored session can tell by this line that the
+/// note is a command's record.
+pub(crate) const NOTE_OPENING: &str = "I ran this command in my terminal myself.";
 
 /// The most the model is given of a command's output, in bytes of whole
 /// lines, however large its window is.
@@ -118,16 +119,25 @@ const COMMAND_VARIABLE: &str = "ACTON_AI_COMMAND";
 /// pager set in the environment the shell starts with. Set here, after
 /// those files, it holds. The command is not written into this line, where
 /// its quotes, comments and line breaks would have to be quoted again: the
-/// shell reads it from a variable and runs it whole.
+/// shell reads it from [`COMMAND_VARIABLE`], takes that out of the
+/// environment so that nothing the command starts is handed it, and runs
+/// it whole.
 #[cfg(unix)]
 const SETS_PAGERS_THEN_RUNS: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
-     SYSTEMD_PAGER=cat; eval \"$ACTON_AI_COMMAND\"";
+     SYSTEMD_PAGER=cat; __acton_ai_command=$ACTON_AI_COMMAND; unset ACTON_AI_COMMAND; \
+     eval \"$__acton_ai_command\"";
 
-/// The shells that read [`SETS_PAGERS_THEN_RUNS`] as meant. Any other is
-/// given the command alone, with the pagers set only in what it starts
-/// with.
+/// The same in fish, which sets and unsets variables in its own words.
 #[cfg(unix)]
-const READS_THAT: [&str; 8] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "ash"];
+const SETS_PAGERS_THEN_RUNS_IN_FISH: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
+     SYSTEMD_PAGER=cat; set -l __acton_ai_command $ACTON_AI_COMMAND; set -e ACTON_AI_COMMAND; \
+     eval $__acton_ai_command";
+
+/// The shells that read [`SETS_PAGERS_THEN_RUNS`] as meant. Any other but
+/// fish is given the command alone, with the pagers set only in what it
+/// starts with.
+#[cfg(unix)]
+const READS_THAT: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
 /// The program that runs the person's commands.
 #[derive(Debug, Clone, Default)]
@@ -823,19 +833,19 @@ fn launch(
 #[cfg(unix)]
 fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
     let program = interpreter.program();
-    let known = Path::new(&program)
+    let asked = match Path::new(&program)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| READS_THAT.contains(&name));
+    {
+        Some("fish") => Some(SETS_PAGERS_THEN_RUNS_IN_FISH),
+        Some(name) if READS_THAT.contains(&name) => Some(SETS_PAGERS_THEN_RUNS),
+        _ => None,
+    };
     let mut shell = Command::new(program);
-    if known {
-        shell
-            .arg("-c")
-            .arg(SETS_PAGERS_THEN_RUNS)
-            .env(COMMAND_VARIABLE, command);
-    } else {
-        shell.arg("-c").arg(command);
-    }
+    match asked {
+        Some(asked) => shell.arg("-c").arg(asked).env(COMMAND_VARIABLE, command),
+        None => shell.arg("-c").arg(command),
+    };
     shell
 }
 
@@ -904,6 +914,74 @@ impl Takeover {
     }
 }
 
+/// A line with what it struck over itself turned into the looks that
+/// stands for.
+///
+/// `man` and its kin write for a printer: a letter, a backspace and the
+/// same letter again is bold, and an underscore, a backspace and a letter
+/// is underlined. Read without the backspaces those come out as doubled
+/// letters. Here each pair becomes one letter in bold or underlined, which
+/// the model is given as the plain letter. Any other letter written over
+/// another takes its place.
+fn overstruck(line: &str) -> std::borrow::Cow<'_, str> {
+    const BACK: char = '\u{8}';
+    if !line.contains(BACK) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Look {
+        Plain,
+        Bold,
+        Under,
+    }
+    let mut cells: Vec<(char, Look)> = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != BACK {
+            cells.push((c, Look::Plain));
+            continue;
+        }
+        // A backspace with nothing before or after it moves nothing.
+        if cells.is_empty() {
+            continue;
+        }
+        let Some(over) = chars.next_if(|&next| next != BACK) else {
+            continue;
+        };
+        let Some(under) = cells.pop() else { continue };
+        cells.push(match (under.0, over) {
+            (was, now) if was == now => (now, Look::Bold),
+            ('_', now) => (now, Look::Under),
+            (was, '_') => (was, Look::Under),
+            (_, now) => (now, under.1),
+        });
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut look = Look::Plain;
+    for (c, wanted) in cells {
+        if wanted != look {
+            out.push_str(match look {
+                Look::Bold => "\u{1b}[22m",
+                Look::Under => "\u{1b}[24m",
+                Look::Plain => "",
+            });
+            out.push_str(match wanted {
+                Look::Bold => "\u{1b}[1m",
+                Look::Under => "\u{1b}[4m",
+                Look::Plain => "",
+            });
+            look = wanted;
+        }
+        out.push(c);
+    }
+    out.push_str(match look {
+        Look::Bold => "\u{1b}[22m",
+        Look::Under => "\u{1b}[24m",
+        Look::Plain => "",
+    });
+    std::borrow::Cow::Owned(out)
+}
+
 /// Turns what a command writes into lines, as the bytes arrive.
 #[derive(Debug, Default)]
 struct Reader {
@@ -924,7 +1002,10 @@ impl Reader {
         let mut lines = Vec::new();
         while let Some(end) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=end).collect();
-            lines.push(self.shown.line(line.trim_end_matches('\n'), Tone::Plain));
+            lines.push(
+                self.shown
+                    .line(&overstruck(line.trim_end_matches('\n')), Tone::Plain),
+            );
         }
         // A progress bar rewrites one line for as long as it runs. What a
         // carriage return has written over can go, once the look it left
@@ -937,7 +1018,7 @@ impl Reader {
         }
         if self.partial.len() > LINE_MAX {
             let line = std::mem::take(&mut self.partial);
-            lines.push(self.shown.line(&line, Tone::Plain));
+            lines.push(self.shown.line(&overstruck(&line), Tone::Plain));
         }
         (lines, self.preview())
     }
@@ -950,12 +1031,15 @@ impl Reader {
             self.undecoded.clear();
         }
         let partial = std::mem::take(&mut self.partial);
-        let line = self.shown.line(&partial, Tone::Plain);
+        let line = self.shown.line(&overstruck(&partial), Tone::Plain);
         (!line.text().is_empty()).then_some(line)
     }
 
     fn preview(&self) -> Option<Line> {
-        let line = self.shown.clone().line(&self.partial, Tone::Plain);
+        let line = self
+            .shown
+            .clone()
+            .line(&overstruck(&self.partial), Tone::Plain);
         (!line.text().trim().is_empty()).then_some(line)
     }
 
@@ -1323,6 +1407,26 @@ mod tests {
     }
 
     #[test]
+    fn letters_struck_over_themselves_are_bold_and_read_once() {
+        let mut reader = Reader::default();
+        // As `man` writes a heading, an option and a word in a sentence.
+        let (lines, _) = reader.read(
+            b"S\x08SE\x08EE\x08E A\x08AL\x08LS\x08SO\x08O\n  _\x08f_\x08i_\x08l_\x08e plain a\x08b\n",
+        );
+        assert_eq!(lines[0].text(), "SEE ALSO");
+        assert!(lines[0].0.iter().all(|span| span.text.trim().is_empty()
+            || matches!(span.tone, Tone::Shown(paint) if paint.bold)));
+        assert_eq!(lines[1].text(), "  file plain b");
+        assert!(lines[1].0.iter().any(|span| span.text == "file"
+            && matches!(span.tone, Tone::Shown(paint) if paint.underline)));
+        // The look ends with the letters it was for.
+        let (lines, _) = reader.read(b"after\n");
+        assert_eq!(lines[0], Line::plain("after"));
+        // A stray backspace is nothing.
+        assert_eq!(overstruck("\u{8}a\u{8}"), "a");
+    }
+
+    #[test]
     fn one_enormous_line_is_cut() {
         let mut transcript = Transcript::default();
         transcript.push(&"é".repeat(NOTE_LINE));
@@ -1540,7 +1644,7 @@ mod tests {
         }
 
         /// What a command sees of the pagers and of itself, in each shell.
-        const AS_TYPED: &str = "echo \"two  spaces\" # and a comment\necho $PAGER-$GIT_PAGER-$MANPAGER-$SYSTEMD_PAGER\nexit 3";
+        const AS_TYPED: &str = "echo \"two  spaces\" # and a comment\necho $PAGER-$GIT_PAGER-$MANPAGER-$SYSTEMD_PAGER\nenv | grep -c ACTON_AI_COMMAND\nexit 3";
 
         #[tokio::test]
         async fn a_pager_set_by_a_startup_file_does_not_outlast_the_chat_s_own() {
@@ -1595,6 +1699,8 @@ mod tests {
                 let finished = finished.recv().await.expect("an outcome");
                 let note = &finished.note;
                 assert!(note.contains("\ncat-cat-cat-cat\n"), "{name}: {note}");
+                // What the command starts is not handed the command.
+                assert!(note.contains("\ncat-cat-cat-cat\n0\n"), "{name}: {note}");
                 assert!(note.contains("\ntwo  spaces\n"), "{name}: {note}");
                 assert_eq!(finished.ending, Ending::Exited(Some(3)), "{name}");
             }
