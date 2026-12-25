@@ -304,10 +304,6 @@ pub async fn execute<'a>(
                         .unwrap_or(&provider_name)
                         .to_string(),
                     safety: safety_summary(rt.ai.sandbox_config().is_some(), trust.approval),
-                    context_window: rt
-                        .ai
-                        .context_window()
-                        .and_then(|window| u64::try_from(window.config().max_tokens).ok()),
                     workspace: Some(trust.workspace.clone()),
                 },
             };

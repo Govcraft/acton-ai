@@ -2273,6 +2273,13 @@ impl CompactionGate {
         };
 
         pass.dispatched = true;
+        // The summary shows nothing of its own, so whoever shows the turn
+        // to a person is told why it is quiet.
+        self.provider
+            .broadcast(crate::messages::TurnLifecycle::ContextCompacting {
+                turn_id: turn_id.clone(),
+            })
+            .await;
         let round =
             match run_stream_round(collector, &self.provider, request, turn_id, None, hold).await {
                 Ok(round) => round,

@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Three `TurnLifecycle` events say what happens to a turn's history.
+  `ContextMeasured` is published on each round of a turn whose provider has
+  a context window: the history's size and the room it has, both without the
+  system messages. `ContextTrimmed` is published when a history did not fit
+  and older parts were left out of the request. `ContextCompacting` is
+  published when a summary is asked for, before its outcome is known;
+  `ContextCompacted` still follows a summary that was used.
 - `acton-ai eval JOB --dataset cases.jsonl` runs a job over a dataset and
   scores the answers. Each case names its input and the checks its answer has
   to meet: `contains`, `not_contains`, `equals`, `regex`, `json`,
@@ -413,6 +420,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     come, and one about a new file shows the lines it writes, instead of the
     raw arguments. Every other argument is still listed. An edit you
     approved this way is not drawn a second time under its result.
+  - The chat says so, once a turn, when the model's context is full and
+    older parts of the conversation are left out of what it is sent. It says
+    when older messages were replaced by a summary, and the status row reads
+    `Summarizing older messages` while that summary is being written.
+  - The context figure on the status row is measured against the room the
+    conversation really has: the model's window less its reply, its tools
+    and its system prompt. It reads `context full` when the conversation is
+    larger than that. It used to compare the last request with the whole
+    window, and read 66% while tool results were already being left out.
   - When a turn is stopped, a tool that had started says `stopped` and one
     that was still waiting for an answer says `not run`.
   - A plan the model sends again without changes is not printed again.

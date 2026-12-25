@@ -248,6 +248,19 @@ pub(super) struct CompactionPass {
 pub(super) enum Notice {
     /// The history was replaced by a shorter one.
     Compacted(crate::memory::CompactionOutcome),
+    /// The size of the history as a round begins, and the room it has.
+    Measured {
+        history_tokens: usize,
+        history_room: usize,
+    },
+    /// The history did not fit the window and its oldest messages were
+    /// left out.
+    Trimmed {
+        tokens_before: usize,
+        tokens_available: usize,
+        messages_before: usize,
+        messages_after: usize,
+    },
     /// One provider did not serve; the next is being tried.
     FailedOver { from: String, to: String },
     /// The model published a plan.
@@ -551,8 +564,28 @@ impl TurnMachine {
     }
 
     fn walk_providers(&mut self) -> Step {
-        self.fit_history();
+        let measured = self.measure();
+        let trimmed = self.fit_history();
         self.admit(Walk::default())
+            .after(measured.into_iter().chain(trimmed).collect())
+    }
+
+    /// The history's size and its room, with the system messages taken out
+    /// of both: they are sent whatever the conversation holds.
+    fn measure(&self) -> Option<Notice> {
+        let window = self.config.window.as_ref()?;
+        let instructions: usize = self
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .map(|message| window.estimate_tokens(message))
+            .sum();
+        Some(Notice::Measured {
+            history_tokens: window
+                .estimate_total_tokens(&self.messages)
+                .saturating_sub(instructions),
+            history_room: window.available_tokens().saturating_sub(instructions),
+        })
     }
 
     /// Truncates a history that would not fit the request.
@@ -560,15 +593,19 @@ impl TurnMachine {
     /// Compaction is best effort and often not configured. Without this hard
     /// bound, one oversized tool result costs the whole turn when the
     /// provider rejects the prompt.
-    fn fit_history(&mut self) {
-        let Some(window) = &self.config.window else {
-            return;
-        };
+    fn fit_history(&mut self) -> Option<Notice> {
+        let window = self.config.window.as_ref()?;
         let estimated = window.estimate_total_tokens(&self.messages);
         if estimated <= window.available_tokens() {
-            return;
+            return None;
         }
         let fitted = window.fit_turn(&self.messages, self.request.as_ref());
+        let notice = Notice::Trimmed {
+            tokens_before: estimated,
+            tokens_available: window.available_tokens(),
+            messages_before: self.messages.len(),
+            messages_after: fitted.len(),
+        };
         tracing::warn!(
             estimated_tokens = estimated,
             available_tokens = window.available_tokens(),
@@ -577,6 +614,7 @@ impl TurnMachine {
             "history exceeded the context window; truncated to fit"
         );
         self.messages = fitted;
+        Some(notice)
     }
 
     /// The history as the provider at `candidate` can take it.
@@ -2124,6 +2162,60 @@ mod tests {
         assert_eq!(machine.dispatches(), 1);
         assert_eq!(admit(&mut machine), seed().messages);
         assert_eq!(completed(machine.step(answer("x"))).response.token_count, 9);
+    }
+
+    #[test]
+    fn a_history_too_large_for_the_window_says_what_it_left_out() {
+        use crate::memory::ContextWindowConfig;
+
+        let old = "an old message, long enough to count for something ".repeat(8);
+        let messages = vec![
+            Message::user(old.clone()),
+            Message::assistant(old.clone()),
+            Message::user(old),
+            Message::user("question"),
+        ];
+        let window = ContextWindow::new(
+            ContextWindowConfig::with_max_tokens(120).with_reserved_for_response(20),
+        );
+        let fits = window.fit_turn(&messages, None).len();
+        assert!(fits < messages.len(), "the history has to be too large");
+
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                window: Some(window),
+                ..config()
+            },
+            TurnSeed {
+                messages: messages.clone(),
+                ..TurnSeed::default()
+            },
+        );
+        let step = machine.step(Event::Started);
+        match step.notices.as_slice() {
+            [Notice::Measured {
+                history_tokens,
+                history_room,
+            }, Notice::Trimmed {
+                tokens_before,
+                tokens_available,
+                messages_before,
+                messages_after,
+            }] => {
+                assert!(tokens_before > tokens_available);
+                assert_eq!((*messages_before, *messages_after), (messages.len(), fits));
+                // No system message here, so the two measures agree.
+                assert_eq!(
+                    (history_tokens, history_room),
+                    (tokens_before, tokens_available)
+                );
+            }
+            other => panic!("expected one notice of trimming, got {other:?}"),
+        }
+
+        // A history that fits says nothing.
+        let step = TurnMachine::new(config(), seed()).step(Event::Started);
+        assert!(step.notices.is_empty(), "{:?}", step.notices);
     }
 
     #[test]

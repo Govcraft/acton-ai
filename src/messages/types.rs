@@ -673,6 +673,59 @@ pub enum TurnLifecycle {
         /// Messages the summary replaced.
         messages_elided: u64,
     },
+    /// A request to summarize a turn's older history has just been sent.
+    ///
+    /// Published only when a summary is really asked for, which is not
+    /// every round of a runtime that compacts. It is followed by
+    /// [`Self::ContextCompacted`] when the summary was usable, and by
+    /// nothing when it was not: the turn then goes on with the history it
+    /// had. It lets something that shows the turn to a person say why
+    /// nothing else is happening for a while.
+    #[non_exhaustive]
+    ContextCompacting {
+        /// The turn whose history is being summarized.
+        turn_id: TurnId,
+    },
+    /// How large a turn's history is as a round begins, and how much room
+    /// the model has for it.
+    ///
+    /// Published on every round of a turn whose provider has a context
+    /// window, before anything is left out to make the history fit. Both
+    /// numbers are estimates in tokens and leave the system messages out:
+    /// the room is the window less the reply held back for the model, the
+    /// tool definitions and the system messages. A history larger than its
+    /// room is shortened, and [`Self::ContextTrimmed`] follows.
+    #[non_exhaustive]
+    ContextMeasured {
+        /// The turn that was measured.
+        turn_id: TurnId,
+        /// Estimated tokens of the history, without its system messages.
+        history_tokens: u64,
+        /// Estimated tokens the model has room for beside its system
+        /// messages, its tools and its reply.
+        history_room: u64,
+    },
+    /// A round's history did not fit the model's window, and older parts
+    /// of it were left out of the request.
+    ///
+    /// Published on each round where that happens. Unlike
+    /// [`Self::ContextCompacted`] no summary stands in for what was left
+    /// out: the model no longer sees it. The task the turn was given is
+    /// kept. The two message counts can be equal, because a note about
+    /// what was left out can take the place of a message.
+    #[non_exhaustive]
+    ContextTrimmed {
+        /// The turn whose request was shortened.
+        turn_id: TurnId,
+        /// Estimated tokens of the history before it was shortened.
+        tokens_before: u64,
+        /// Estimated tokens the history had room for.
+        tokens_available: u64,
+        /// Messages in the history before it was shortened.
+        messages_before: u64,
+        /// Messages in the request that was sent.
+        messages_after: u64,
+    },
     /// A turn is repeating itself, and its model has just been told so.
     ///
     /// Published each time a round only repeats earlier ones, with the same
