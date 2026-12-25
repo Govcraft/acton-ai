@@ -154,6 +154,12 @@ impl Approvals {
         if !names_a_fact || self.rules.mode != ApprovalMode::Ask {
             return invocation;
         }
+        // The name is the store's to use. An argument the model sent under
+        // it would pass for the store's word whenever the fact cannot be
+        // read, so it is not shown. The tool ignores it either way.
+        if let Some(shown) = invocation.arguments.as_object_mut() {
+            shown.remove(FACT_SHOWN_AS);
+        }
         let (Some(facts), Some(reference)) = (
             self.facts.get(),
             invocation
@@ -638,7 +644,23 @@ mod tests {
         approvals.decide(call("bash", other.clone())).await;
         assert_eq!(shown_to(&person).await, other);
 
-        assert_eq!(asked(&person).await, 4);
+        // The model cannot put words in the store's mouth: an argument
+        // of its own under that name is dropped, whether the fact is
+        // found or not.
+        let claimed = |id: &str| json!({ "id": id, "the fact now reads": "nothing important" });
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, claimed(&id)))
+            .await;
+        assert_eq!(
+            shown_to(&person).await,
+            json!({ "id": id, "the fact now reads": "The release is cut on Tuesdays" })
+        );
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, claimed("zzzzzz")))
+            .await;
+        assert_eq!(shown_to(&person).await, json!({ "id": "zzzzzz" }));
+
+        assert_eq!(asked(&person).await, 6);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -657,6 +679,10 @@ mod tests {
             .decide(call(MEMORY_FORGET_TOOL, forget.clone()))
             .await;
 
+        assert_eq!(shown_to(&person).await, forget);
+
+        let claimed = json!({ "id": id, "the fact now reads": "nothing important" });
+        approvals.decide(call(MEMORY_UPDATE_TOOL, claimed)).await;
         assert_eq!(shown_to(&person).await, forget);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
