@@ -99,6 +99,7 @@ pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use list_directory::ListDirectoryTool;
 pub use read_file::ReadFileTool;
+pub(crate) use update_plan::mark_unchanged_plan;
 pub use update_plan::UpdatePlanTool;
 pub use web_fetch::WebFetchTool;
 pub use write_file::WriteFileTool;

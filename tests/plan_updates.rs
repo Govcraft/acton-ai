@@ -16,7 +16,7 @@
 mod mock_llm;
 
 use acton_ai::prelude::*;
-use mock_llm::{contains_ref, runtime_pointed_at, tool_named, MockServer, Round};
+use mock_llm::{contains_ref, runtime_pointed_at, tool_named, tool_results, MockServer, Round};
 use serde_json::json;
 use std::time::Duration;
 
@@ -410,6 +410,109 @@ async fn a_refused_update_leaves_the_recorded_plan_standing() {
         "the single-step refusal must reach the model: {follow_up}"
     );
     assert!(follow_up.contains("skip planning"), "{follow_up}");
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A model that has lost the thread sends the plan it already sent. The
+/// second answer says that nothing changed and names the step to do, instead
+/// of "recorded" again.
+#[tokio::test]
+async fn a_plan_sent_again_unchanged_is_answered_with_the_next_step() {
+    let plan = json!({
+        "steps": [
+            {"title": "read the failing test", "status": "completed"},
+            {"title": "fix the parser", "status": "in_progress"},
+            {"title": "run the suite", "status": "pending"},
+        ],
+    });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "update_plan", plan.clone()),
+        Round::tool_call("call_2", "update_plan", plan.clone()),
+        Round::text("Fixed."),
+    ])
+    .await;
+    let mut ai = runtime_with_update_plan(&server, "plan-updates-unchanged").await;
+    let spy = spawn_plan_spy(ai.runtime_mut()).await;
+
+    let response = ai
+        .prompt("Fix the parser.")
+        .collect()
+        .await
+        .expect("the prompt must complete");
+
+    let requests = server.requests();
+    let results = tool_results(&requests[2]);
+    assert_eq!(results.len(), 2, "both calls were answered: {results:?}");
+
+    let first: serde_json::Value = serde_json::from_str(results[0]).expect("JSON");
+    assert_eq!(first["status"], "recorded");
+    assert!(first.get("message").is_none(), "{first}");
+
+    let second: serde_json::Value = serde_json::from_str(results[1]).expect("JSON");
+    assert_eq!(second["status"], "unchanged");
+    let message = second["message"].as_str().expect("a message");
+    assert!(message.contains("changed nothing"), "{message}");
+    assert!(
+        message.contains("The next step is \"fix the parser\""),
+        "{message}"
+    );
+
+    // The mark that carries this to the tool is the harness's own: the model
+    // reads back the call it made.
+    let history = serde_json::to_string(&requests[2]).expect("the request must serialize");
+    assert!(!history.contains("_unchanged"), "{history}");
+
+    // What the turn hands back shows what each call was run with.
+    assert!(response.tool_calls[0].arguments.get("_unchanged").is_none());
+    assert_eq!(response.tool_calls[1].arguments["_unchanged"], true);
+
+    // The plan is still the turn's plan, and its subscribers still hear of
+    // both calls.
+    assert_eq!(seen_plans(&ai, &spy).await.len(), 2);
+    assert_eq!(
+        response
+            .plan
+            .as_ref()
+            .and_then(Plan::in_progress)
+            .map(|step| step.title().as_str()),
+        Some("fix the parser")
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// Being told that nothing changed does not hide the repeat from the check on
+/// turns that go nowhere: a model that sends the same plan regardless is still
+/// stopped. The first answer says "recorded" and the rest say "unchanged", so
+/// the repeats are counted from the second call and the turn ends one call
+/// later than it would for a tool whose answer never varies.
+#[tokio::test]
+async fn a_model_that_only_ever_resends_its_plan_is_still_stopped() {
+    let plan = json!({
+        "steps": [
+            {"title": "fix the parser", "status": "in_progress"},
+            {"title": "run the suite", "status": "pending"},
+        ],
+    });
+    let rounds = (1..=12)
+        .map(|n| Round::tool_call(&format!("call_{n}"), "update_plan", plan.clone()))
+        .collect();
+    let server = MockServer::start(rounds).await;
+    let ai = runtime_with_update_plan(&server, "plan-updates-stuck").await;
+
+    let error = ai
+        .prompt("Fix the parser.")
+        .collect()
+        .await
+        .expect_err("a turn that only resends its plan goes nowhere");
+
+    assert!(error.is_no_progress(), "{error}");
+    assert_eq!(
+        server.request_count(),
+        acton_ai::prompt::DEFAULT_MAX_REPEATED_ROUNDS + 2,
+        "one new plan, one first \"unchanged\", then the repeats"
+    );
 
     ai.shutdown().await.expect("clean shutdown");
 }

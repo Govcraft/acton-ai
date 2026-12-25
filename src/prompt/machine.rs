@@ -37,8 +37,10 @@ use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATIO
 use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
-use crate::tools::builtins::{inject_context_state, GET_CONTEXT_REMAINING_TOOL};
-use crate::tools::plan::{plan_from_tool_result, Plan};
+use crate::tools::builtins::{
+    inject_context_state, mark_unchanged_plan, GET_CONTEXT_REMAINING_TOOL,
+};
+use crate::tools::plan::{plan_from_tool_result, Plan, UPDATE_PLAN_TOOL};
 use crate::types::CorrelationId;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -899,6 +901,13 @@ impl TurnMachine {
             call.arguments =
                 inject_context_state(&call.arguments, self.config.window.as_ref(), &self.messages);
         }
+        // The plan on record is the machine's too. A plan sent again
+        // unchanged is marked, so the tool can say that nothing changed and
+        // name the step to do instead of answering "recorded" once more.
+        if call.name == UPDATE_PLAN_TOOL {
+            call.arguments =
+                mark_unchanged_plan(std::mem::take(&mut call.arguments), self.plan.as_ref());
+        }
         let correlation_id = round.correlation_id.clone();
         self.phase = Phase::RunningTools(round);
         Step::perform(Command::RunTool {
@@ -1251,6 +1260,57 @@ mod tests {
         let response = completed(machine.step(answer("done"))).response;
         assert_eq!(response.tool_calls.len(), 2);
         assert_eq!(response.usage.input_tokens, 20);
+    }
+
+    #[test]
+    fn a_plan_sent_again_unchanged_reaches_the_tool_marked_as_such() {
+        let plan = |status: &str| {
+            json!({"steps": [
+                {"title": "write the fix", "status": status},
+                {"title": "run the tests", "status": "pending"},
+            ]})
+        };
+        let update = |id: &str, status: &str| ToolCall {
+            id: id.to_string(),
+            name: UPDATE_PLAN_TOOL.to_string(),
+            arguments: plan(status),
+        };
+        // What the tool answers: the machine reads the plan back out of it.
+        let recorded = |status: &str| json!({"status": "recorded", "plan": plan(status)});
+        /// The arguments the tool is run with for the round `sent` asks for.
+        #[track_caller]
+        fn run_with(machine: &mut TurnMachine, sent: &ToolCall) -> serde_json::Value {
+            let step = machine.step(round("", StopReason::ToolUse, vec![sent.clone()]));
+            match command(step) {
+                Command::RunTool { call, .. } => call.arguments,
+                other => panic!("expected the tool to run, got {other:?}"),
+            }
+        }
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        // The first plan of the turn is new.
+        let first = update("1", "in_progress");
+        assert_eq!(run_with(&mut machine, &first), first.arguments);
+        machine.step(ran(0, &first, recorded("in_progress")));
+        admit(&mut machine);
+
+        // The same plan again changes nothing, and the tool is told so.
+        let second = update("2", "in_progress");
+        let arguments = run_with(&mut machine, &second);
+        assert_eq!(arguments["_unchanged"], true);
+        assert_eq!(arguments["steps"], second.arguments["steps"]);
+        machine.step(ran(0, &second, recorded("in_progress")));
+        let messages = admit(&mut machine);
+        assert_eq!(
+            messages[3],
+            Message::assistant_with_tools("", vec![second]),
+            "the history keeps the call the model made, without the mark"
+        );
+
+        // A plan that moved is new again.
+        let third = update("3", "completed");
+        assert_eq!(run_with(&mut machine, &third), third.arguments);
     }
 
     #[test]
