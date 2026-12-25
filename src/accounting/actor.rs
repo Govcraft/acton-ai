@@ -682,6 +682,33 @@ impl CostAccountant {
 }
 
 /// Wires the accountant's three handlers.
+/// Stops the accountant and then the journal behind it, in that order.
+///
+/// Stopping the two side by side loses spending: the accountant handles what
+/// is left in its mailbox as it stops, and each settlement in there becomes a
+/// write the journal must still be running to take. So the broker is flushed
+/// first, which puts every usage report and settlement already broadcast into
+/// the accountant's mailbox; then the accountant stops, handling them and
+/// sending its last batch; and only then the journal stops, writing what it
+/// was sent.
+///
+/// A request still in flight at this point settles after the accountant has
+/// gone. Its hold stays in the file and is counted in full when the file is
+/// next opened.
+pub(crate) async fn stop_in_order(
+    broker: &ActorHandle,
+    accountant: &ActorHandle,
+    journal: &ActorHandle,
+) {
+    // A broker that cannot answer is already gone, and has nothing to flush.
+    let _ = broker.ask(FlushBroadcasts).await;
+    for (name, actor) in [("cost accountant", accountant), ("spend journal", journal)] {
+        if let Err(error) = actor.stop().await {
+            tracing::warn!(%error, "the {name} did not stop cleanly");
+        }
+    }
+}
+
 fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // Folding a report is bookkeeping: no IO, nothing to await. The one
     // asynchronous thing it can produce is a broadcast, which is a *send* —
@@ -850,10 +877,13 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         })
     });
 
-    // A graceful stop sends the journal whatever is still queued, so the
-    // file is not left behind by a stop that came during a burst. The
-    // journal drains its mailbox before it stops.
-    builder.before_stop(|actor| {
+    // A graceful stop sends the journal whatever is still queued. This is
+    // `after_stop`, not `before_stop`: the mailbox is drained between the
+    // two, and a settlement handled in that drain queues a write of its own
+    // behind a batch whose answer can no longer arrive. Whoever stops the
+    // runtime stops the journal after this actor (see [`stop_in_order`]), so
+    // the journal is still there to take the batch.
+    builder.after_stop(|actor| {
         let last = actor.model.ledger.as_ref().and_then(|ledger| {
             (!ledger.outbox.is_empty()).then(|| {
                 let writes = ledger.outbox.iter().cloned().collect();
@@ -2113,6 +2143,7 @@ mod tests {
         let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
             .await
             .with_output_limits(limits());
+        let journal = ledger.journal.clone();
         let budget = crate::accounting::Budget::usd(100_000.0)
             .to_config()
             .unwrap();
@@ -2135,10 +2166,69 @@ mod tests {
         // still queued, and the file then holds one record for each request
         // that was charged. A lost settlement would leave a hold, which
         // opening the file turns into one record too many.
+        stop_in_order(&app.broker(), &accountant, &journal).await;
         app.shutdown_all().await.unwrap();
         let reopened = SpendJournal::open(&path).await.unwrap();
         assert_eq!(charged, 2_000);
         assert_eq!(reopened.records.len(), charged);
+    }
+
+    /// Settlements still in the accountant's mailbox when the runtime stops
+    /// must reach the file. Stopped side by side with the accountant, the
+    /// journal saw an empty mailbox and was gone before the accountant had
+    /// sent it all but the first of them: 199 of these 200 holds were left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settlements_handled_while_stopping_still_reach_the_file() {
+        const REQUESTS: usize = 200;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        let journal = ledger.journal.clone();
+        let budget = crate::accounting::Budget::usd(100_000.0)
+            .to_config()
+            .unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let mut sent = Vec::new();
+        for _ in 0..REQUESTS {
+            let id = CorrelationId::new();
+            let decision = accountant.ask(request_named(&id.to_string())).await;
+            assert_eq!(decision.unwrap(), BudgetDecision::Allowed);
+            sent.push(id);
+        }
+        // Every request ends at once without having been served, and the
+        // runtime stops straight after.
+        for correlation_id in sent {
+            accountant
+                .send(RoundSettled {
+                    correlation_id,
+                    outcome: RoundOutcome::NotServed,
+                })
+                .await;
+        }
+        stop_in_order(&app.broker(), &accountant, &journal).await;
+        app.shutdown_all().await.unwrap();
+
+        // Nothing was spent, so the file holds nothing. A settlement that
+        // did not reach it would have left its hold there, and opening the
+        // file counts an abandoned hold as a charge.
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.records.len(),
+            0,
+            "{} holds were left",
+            reopened.records.len()
+        );
     }
 
     #[test]
