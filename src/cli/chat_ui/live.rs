@@ -350,7 +350,8 @@ pub(super) async fn run(
         (usize::from(width), usize::from(height)),
         rows_below_the_cursor(height),
         crate::cli::output::OutputWriter::use_colors(),
-    );
+    )
+    .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
     screen.model.history = history_path;
     screen.model.closed = Some(closed.clone());

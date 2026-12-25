@@ -484,7 +484,7 @@ impl Setup {
             let pad = if detail.is_empty() { 0 } else { pad };
             let mut line = if chosen {
                 Line::plain("  ")
-                    .with(Tone::Accent, "› ")
+                    .with(Tone::Brand, "› ")
                     .with(Tone::Strong, format!("{name:<pad$}"))
             } else {
                 Line::plain(format!("    {name:<pad$}"))
@@ -514,7 +514,7 @@ impl Setup {
             let caret = (rows.len(), 4 + columns);
             rows.push(
                 Line::plain("  ")
-                    .with(Tone::Accent, "› ")
+                    .with(Tone::Brand, "› ")
                     .with(Tone::Plain, shown),
             );
             caret
@@ -903,7 +903,8 @@ pub async fn run(found: Found) -> Result<Outcome, ActonAIError> {
             (usize::from(width), usize::from(height)),
             rows_below_the_cursor(height).min(FRAME_ROWS),
             crate::cli::output::OutputWriter::use_colors(),
-        ),
+        )
+        .with_violet(super::painter::terminal_shows_256_colors()),
         width: usize::from(width),
         height: usize::from(height),
         done: Some(done),

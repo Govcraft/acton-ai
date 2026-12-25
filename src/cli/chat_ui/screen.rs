@@ -1310,7 +1310,7 @@ impl Screen {
         // it with no gap.
         let (mark, block, said) = match shell::command_in(&text) {
             Some(command) => (Line::of(Tone::Busy, "! "), Block::Shell, command),
-            None => (Line::of(Tone::Accent, "› "), Block::User, text.trim()),
+            None => (Line::of(Tone::Brand, "› "), Block::User, text.trim()),
         };
         if block == Block::Shell && self.last_block == Some(Block::Shell) {
             // Set apart from the command before it.
@@ -1438,7 +1438,7 @@ impl Screen {
             return Vec::new();
         };
         let mut row = if self.answer_rows == 0 && self.partial_rows == 0 {
-            Line::of(Tone::Accent, "● ")
+            Line::of(Tone::Brand, "● ")
         } else {
             Line::plain("  ")
         };
@@ -1650,7 +1650,7 @@ impl Screen {
             } else {
                 "Message the model, / for commands, ! to run a command yourself"
             };
-            let row = Line::of(Tone::Accent, "› ").with(Tone::Dim, truncate(hint, inner));
+            let row = Line::of(Tone::Brand, "› ").with(Tone::Dim, truncate(hint, inner));
             return (vec![row], (0, 2));
         }
         let (mut lines, cursor_line, mut cursor_offset) = self.composer.lines_and_cursor();
@@ -1711,7 +1711,7 @@ impl Screen {
                 let lead = if index == 0 && command {
                     Line::of(Tone::Busy, "! ")
                 } else if index == 0 {
-                    Line::of(Tone::Accent, "› ")
+                    Line::of(Tone::Brand, "› ")
                 } else if index == first {
                     Line::dim("↑ ")
                 } else {

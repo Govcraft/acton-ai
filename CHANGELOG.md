@@ -605,6 +605,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     answer to a question takes the answer back, as any other key does. The
     kept outputs share four megabytes of text: the oldest go first, and the
     newest stays whatever its size.
+  - The prompt mark and the dot an answer opens with are the violet of
+    the name in the banner, on a terminal that says it has 256 colours.
+    On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
+    Everything else keeps the terminal's own colours.
   - A first run asks which model to use instead of refusing to start. With
     no configuration file and no Anthropic key, `acton-ai chat` in a
     terminal lists what the machine has (an Ollama server and its models,
