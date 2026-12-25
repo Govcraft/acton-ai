@@ -840,6 +840,9 @@ struct SetupScreen {
     height: usize,
     /// Where the outcome goes, once.
     done: Option<mpsc::Sender<Outcome>>,
+    /// Ends when the asking is over, so a server still being waited for
+    /// is let go of.
+    leash: Option<watch::Receiver<()>>,
 }
 
 impl Default for SetupScreen {
@@ -850,6 +853,7 @@ impl Default for SetupScreen {
             width: 80,
             height: 24,
             done: None,
+            leash: None,
         }
     }
 }
@@ -889,12 +893,25 @@ struct Answered {
 
 /// Asks a server for its models off the mailbox: the wait for one that may
 /// never answer must not hold up the key that goes back.
-fn look(screen: &ActorHandle, what: Lookup) {
+///
+/// The wait is on the leash: once the person has left or chosen, nobody
+/// wants the answer, and stopping the actor must not wait for it.
+fn look(screen: &ActorHandle, what: Lookup, leash: Option<watch::Receiver<()>>) {
     let me = screen.clone();
     screen.tracker().spawn(async move {
-        let heard = match &what {
-            Lookup::Ollama { address } => ollama_models(address).await.into(),
-            Lookup::Server { address } => server_models(address).await,
+        let asking = async {
+            match &what {
+                Lookup::Ollama { address } => ollama_models(address).await.into(),
+                Lookup::Server { address } => server_models(address).await,
+            }
+        };
+        let heard = match leash {
+            Some(mut leash) => tokio::select! {
+                heard = asking => heard,
+                // The sender is only ever dropped: this ends when it is.
+                _ = leash.changed() => return,
+            },
+            None => asking.await,
         };
         me.send(Answered { what, heard }).await;
     });
@@ -923,7 +940,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, SetupScreen>) {
             ctx.message().cursor_row.map(usize::from),
         );
         if let Some(what) = model.settle() {
-            look(actor.handle(), what);
+            let leash = actor.model.leash.clone();
+            look(actor.handle(), what, leash);
         }
     });
     screen.mutate_on_sync::<Answered>(|actor, ctx| {
@@ -970,6 +988,7 @@ pub async fn run(found: Found) -> Result<Outcome, ActonAIError> {
         width: usize::from(width),
         height: usize::from(height),
         done: Some(done),
+        leash: Some(closed.clone()),
     };
     handle_messages(&mut screen);
     let screen = screen.start().await;
