@@ -202,6 +202,7 @@ model = {model}
 # [cli]
 # approval = "ask"     # "ask", "auto" or "deny"; --approval overrides it
 # agents_md = true     # add the project's AGENTS.md files to the system prompt
+# memory = true        # let chats keep facts about a project; see `memory list`
 #
 # [tool_policy]
 # allow = ["read_file", "glob", "grep", "bash"]   # these never wait for approval
