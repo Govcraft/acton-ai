@@ -4,7 +4,11 @@
 
 ## First run
 
-With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses `claude-opus-5-6`. For any other setup, write a config file first.
+With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses `claude-opus-5-6`.
+
+With no config file and no Anthropic key, `acton-ai chat` in a terminal asks which model to use before it starts. It lists what the machine has: an Ollama server and its models (at `OLLAMA_HOST`, or `localhost:11434`), and whether `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are set. It can also take the address of any server that speaks OpenAI's API, and asks that server for its models without sending it a key. The arrow keys choose, Enter selects, and Esc goes back a step or leaves. The answer is written to `./acton-ai.toml`, or to `~/.config/acton-ai/config.toml` for every project, and the chat starts with it. A file that exists is never changed.
+
+The question is asked only of a person: a piped run, `--message`, `--json`, `--config`, `--provider` and `ACTON_AI_CHAT_UI=classic` get the error that names `init` instead. To write the file without the question:
 
 ```bash
 # Use the provider whose API key is in the environment

@@ -110,15 +110,31 @@ pub async fn execute<'a>(
         }
     }
 
-    let source = config_path.into();
-    let (mut config, _, _) = CliRuntime::load_config(source)?;
-    let defaults = config.cli.take().unwrap_or_default();
-    apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
-
     // Somebody is at the terminal for the whole run only in the REPL, so
     // only there can a tool call wait for an answer. The chat screen staffs
     // the approval desk once it is up.
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
+
+    let source = config_path.into();
+    let (mut config, _, _) = CliRuntime::load_config(source)?;
+    // A first run has no provider to chat with. Somebody at a terminal is
+    // asked which to use, and the chat goes on with the file that answer
+    // is written to. Everyone else is told what to run, further down.
+    let asked = interactive
+        && args.images.is_empty()
+        && crate::cli::first_run::can_settle(&config).is_err()
+        && crate::cli::first_run::can_ask(source.explicit.is_some(), provider_override.is_some());
+    if asked {
+        if !crate::cli::first_run::ask().await? {
+            // They left without choosing, and were told how to come back.
+            // Nothing failed.
+            return Ok(());
+        }
+        (config, _, _) = CliRuntime::load_config(source)?;
+    }
+    let defaults = config.cli.take().unwrap_or_default();
+    apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
+
     let trust = Trust::resolve(trust, Some(&defaults), interactive)?;
     if interactive {
         // An image belongs to one message, and in the interactive loop
@@ -130,11 +146,18 @@ pub async fn execute<'a>(
                  message on stdin",
             ));
         }
+        // With no provider to launch with, the launch below refuses. That
+        // is known now, and said on the window as it is.
+        crate::cli::first_run::can_settle(&config)?;
         // The chat draws on an empty window. It is emptied here, before
         // the launch says anything: a warning about the configuration or
         // the model then stays on the screen, above the banner. A mistake
         // found above this line is reported on the window as it was.
-        crate::cli::chat_ui::start_on_an_empty_window();
+        // After a first run's question the window is empty already, but
+        // for the line that says what was chosen.
+        if !asked {
+            crate::cli::chat_ui::start_on_an_empty_window();
+        }
     }
     let rt = CliRuntime::from_config(
         config,

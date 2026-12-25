@@ -264,6 +264,24 @@ fn startup_lines(
     (width, height): (usize, usize),
     colors: bool,
 ) -> Vec<String> {
+    let mut rows = name_rows(glyphs, (width, height));
+    for group in facts(info, workspace) {
+        rows.extend(flow(group, glyphs.separator(), width));
+    }
+    let hint = vec![
+        Row::default()
+            .with(Ink::Dim, "Type ")
+            .with(Ink::Plain, "/help")
+            .with(Ink::Dim, " for commands"),
+        Row::default().with(Ink::Dim, "Ctrl+D to exit."),
+    ];
+    rows.extend(flow(hint, ", ", width));
+
+    rows.iter().map(|row| row.render(colors)).collect()
+}
+
+/// The name as the banner opens with it.
+fn name_rows(glyphs: Glyphs, (width, height): (usize, usize)) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     match block_name(glyphs, width) {
         Some(name) if height >= ROOMY_HEIGHT => {
@@ -279,19 +297,97 @@ fn startup_lines(
                 .with(Ink::Dim, VERSION),
         ),
     }
-    for group in facts(info, workspace) {
-        rows.extend(flow(group, glyphs.separator(), width));
-    }
-    let hint = vec![
-        Row::default()
-            .with(Ink::Dim, "Type ")
-            .with(Ink::Plain, "/help")
-            .with(Ink::Dim, " for commands"),
-        Row::default().with(Ink::Dim, "Ctrl+D to exit."),
-    ];
-    rows.extend(flow(hint, ", ", width));
+    rows
+}
 
+/// What a first run opens with, above the question of which model to use.
+fn welcome_lines(glyphs: Glyphs, (width, height): (usize, usize), colors: bool) -> Vec<String> {
+    let mut rows = name_rows(glyphs, (width, height));
+    let said = [
+        "Welcome. No model is set up yet, so the chat starts by asking which to use.",
+        "Your answer goes in a settings file. API keys stay in your environment.",
+    ];
+    for sentence in said {
+        let words = sentence
+            .split(' ')
+            .map(|word| Row::default().with(Ink::Dim, word))
+            .collect();
+        rows.extend(flow(words, " ", width));
+    }
+    rows.push(Row::default());
     rows.iter().map(|row| row.render(colors)).collect()
+}
+
+/// The line that says which model was chosen and where that is written.
+fn chosen_line(model: &str, provider: &str, file: &str, glyphs: Glyphs, colors: bool) -> String {
+    let mark = match glyphs {
+        Glyphs::Blocks => "✓ ",
+        Glyphs::Ascii => "ok: ",
+    };
+    Row::default()
+        .with(Ink::Strong, mark)
+        .with(Ink::Strong, model)
+        .with(Ink::Dim, " on ")
+        .with(Ink::Plain, provider)
+        .with(Ink::Dim, glyphs.separator())
+        .with(Ink::Dim, "saved in ")
+        .with(Ink::Plain, file)
+        .render(colors)
+}
+
+fn window() -> (usize, usize) {
+    match crossterm::terminal::size() {
+        Ok((width, height)) if width > 0 && height > 0 => (usize::from(width), usize::from(height)),
+        _ => USUAL_SIZE,
+    }
+}
+
+fn glyphs() -> Glyphs {
+    Glyphs::for_terminal(std::env::var("TERM").ok().as_deref())
+}
+
+/// Print what a first run opens with, on stderr like the banner.
+pub fn print_welcome() {
+    for line in welcome_lines(glyphs(), window(), OutputWriter::use_colors()) {
+        eprintln!("{line}");
+    }
+}
+
+/// Print which model a first run settled on and the file that now says so.
+pub fn print_chosen(model: &str, provider: &str, file: &str) {
+    eprintln!(
+        "{}",
+        chosen_line(model, provider, file, glyphs(), OutputWriter::use_colors())
+    );
+}
+
+/// What someone who left a first run's question without choosing is told.
+fn left_lines(program: &str, width: usize, colors: bool) -> Vec<String> {
+    let said = format!(
+        "No model chosen, so there is no chat yet. Run `{program} chat` to choose again, or \
+         `{program} init --help` to write the settings yourself."
+    );
+    let words = said
+        .split(' ')
+        .map(|word| Row::default().with(Ink::Dim, word))
+        .collect();
+    flow(words, " ", width)
+        .iter()
+        .map(|row| row.render(colors))
+        .collect()
+}
+
+/// Print what someone who left a first run without choosing is told.
+pub fn print_left(program: &str) {
+    for line in left_lines(program, window().0, OutputWriter::use_colors()) {
+        eprintln!("{line}");
+    }
+}
+
+/// A path as the person would write it: under their home directory it
+/// starts with `~`.
+pub(crate) fn from_home(path: &Path) -> String {
+    shown_path(path, dirs::home_dir().as_deref())
 }
 
 /// Whether the banner and the exit summary have a reader: a terminal on
@@ -309,19 +405,8 @@ pub fn print_startup(info: &BannerInfo<'_>, output: &OutputWriter, theme: &Theme
         return;
     }
 
-    let size = match crossterm::terminal::size() {
-        Ok((width, height)) if width > 0 && height > 0 => (usize::from(width), usize::from(height)),
-        _ => USUAL_SIZE,
-    };
-    let term = std::env::var("TERM").ok();
     let workspace = shown_path(info.workspace, dirs::home_dir().as_deref());
-    for line in startup_lines(
-        info,
-        &workspace,
-        Glyphs::for_terminal(term.as_deref()),
-        size,
-        theme.colors_enabled,
-    ) {
+    for line in startup_lines(info, &workspace, glyphs(), window(), theme.colors_enabled) {
         eprintln!("{line}");
     }
 }
@@ -602,5 +687,51 @@ mod tests {
     fn duration_hours_are_rendered() {
         assert_eq!(format_duration(Duration::from_secs(3600)), "1h00m");
         assert_eq!(format_duration(Duration::from_secs(3720)), "1h02m");
+    }
+    #[test]
+    fn a_first_run_is_welcomed_under_the_name_in_lines_that_fit() {
+        let lines = welcome_lines(Glyphs::Blocks, (100, 32), false);
+        assert_eq!(lines[0], "");
+        assert!(lines[1].starts_with("▄▀█"), "{lines:?}");
+        assert_eq!(
+            lines[4],
+            "Welcome. No model is set up yet, so the chat starts by asking which to use."
+        );
+        assert_eq!(lines.last().map(String::as_str), Some(""));
+
+        let narrow = welcome_lines(Glyphs::Blocks, (30, 32), false);
+        assert!(narrow[0].starts_with("acton-ai "), "{narrow:?}");
+        for line in &narrow {
+            assert!(line.width() <= 30, "{line:?}");
+        }
+        assert!(narrow.len() > lines.len() - 3, "the sentences wrap");
+    }
+
+    #[test]
+    fn the_choice_is_named_with_its_file_and_without_colors_when_they_are_off() {
+        assert_eq!(
+            chosen_line(
+                "qwen3:4b",
+                "Ollama",
+                "./acton-ai.toml",
+                Glyphs::Blocks,
+                false
+            ),
+            "✓ qwen3:4b on Ollama · saved in ./acton-ai.toml"
+        );
+        assert_eq!(
+            chosen_line("m", "OpenAI", "~/c.toml", Glyphs::Ascii, false),
+            "ok: m on OpenAI | saved in ~/c.toml"
+        );
+        assert!(chosen_line("m", "OpenAI", "f", Glyphs::Blocks, true).contains("\x1b[1m"));
+    }
+
+    #[test]
+    fn leaving_a_first_run_says_how_to_come_back() {
+        let lines = left_lines("acton-ai-dev", 60, false);
+        assert!(lines.len() > 1);
+        let said = lines.join(" ");
+        assert!(said.contains("`acton-ai-dev chat`"), "{said}");
+        assert!(said.contains("`acton-ai-dev init --help`"), "{said}");
     }
 }
