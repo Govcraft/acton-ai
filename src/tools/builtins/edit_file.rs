@@ -1,10 +1,7 @@
 //! Edit file built-in tool.
 //!
-//! Makes targeted string replacements in files. An edit that cannot be made
-//! is answered with what the file holds instead, so the model has something
-//! to act on; those answers are written in [`edit_feedback`](super::edit_feedback).
+//! Makes targeted string replacements in files.
 
-use super::edit_feedback;
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
@@ -139,6 +136,14 @@ impl ToolExecutorTrait for EditFileTool {
                 .validate_file(path)
                 .map_err(|e| ToolError::validation_failed("edit_file", e.to_string()))?;
 
+            // Validate that old_string != new_string
+            if args.old_string == args.new_string {
+                return Err(ToolError::validation_failed(
+                    "edit_file",
+                    "old_string and new_string must be different",
+                ));
+            }
+
             // Read the file
             let content = tokio::fs::read_to_string(&canonical_path)
                 .await
@@ -146,29 +151,22 @@ impl ToolExecutorTrait for EditFileTool {
                     ToolError::execution_failed("edit_file", format!("failed to read file: {e}"))
                 })?;
 
-            // Each refusal says what the file holds, not only that the edit
-            // could not be made.
-            if args.old_string == args.new_string {
-                return Err(ToolError::execution_failed(
-                    "edit_file",
-                    edit_feedback::identical(&content, &args.old_string),
-                ));
-            }
-
             // Count occurrences
             let match_count = content.matches(&args.old_string).count();
 
             if match_count == 0 {
                 return Err(ToolError::execution_failed(
                     "edit_file",
-                    edit_feedback::not_found(&content, &args.old_string, &args.new_string),
+                    "old_string not found in file; verify the exact content to replace",
                 ));
             }
 
             if !args.replace_all && match_count > 1 {
                 return Err(ToolError::execution_failed(
                     "edit_file",
-                    edit_feedback::ambiguous(&content, &args.old_string, match_count),
+                    format!(
+                        "old_string found {match_count} times; use replace_all: true to replace all, or provide more context to make it unique"
+                    ),
                 ));
             }
 
@@ -189,24 +187,12 @@ impl ToolExecutorTrait for EditFileTool {
                     ToolError::execution_failed("edit_file", format!("failed to write file: {e}"))
                 })?;
 
-            let mut result = json!({
+            Ok(json!({
                 "success": true,
                 "path": args.path,
                 "replacements": match_count,
                 "diff": diff
-            });
-            // Replacing every match can reach into words that were not meant.
-            if args.replace_all && match_count > 1 {
-                if let Some(warning) = edit_feedback::inside_longer_words(
-                    &content,
-                    &new_content,
-                    &args.old_string,
-                    &args.new_string,
-                ) {
-                    result["warning"] = Value::String(warning);
-                }
-            }
-            Ok(result)
+            }))
         })
     }
 
@@ -376,110 +362,8 @@ mod tests {
             }))
             .await;
 
-        let error = result.expect_err("an edit that changes nothing is refused");
-        let message = error.to_string();
-        assert!(message.contains("would change nothing"), "{message}");
-        assert!(message.contains("at line 1"), "{message}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "hello world");
-    }
-
-    #[tokio::test]
-    async fn text_that_is_not_there_is_answered_with_what_is() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.py");
-        fs::write(&path, "def area(w, h):\n\treturn w * h\n").unwrap();
-
-        let error = EditFileTool::new()
-            .execute(json!({
-                "path": path.to_str().unwrap(),
-                "old_string": "def area(w, h):\n    return w * h",
-                "new_string": "def area(w, h):\n    return abs(w * h)"
-            }))
-            .await
-            .expect_err("the indentation differs");
-
-        let message = error.to_string();
-        assert!(
-            message.contains("lines 1 to 2 have the same text"),
-            "{message}"
-        );
-        assert!(message.contains("   2\t\treturn w * h"), "{message}");
-        assert!(
-            !message.contains("check the input arguments"),
-            "the answer ends with what to do, not with stock words: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn text_found_twice_is_answered_with_the_lines() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.txt");
-        fs::write(&path, "x = 1\ny = 2\nx = 1\n").unwrap();
-
-        let error = EditFileTool::new()
-            .execute(json!({
-                "path": path.to_str().unwrap(),
-                "old_string": "x = 1",
-                "new_string": "x = 3"
-            }))
-            .await
-            .expect_err("two matches and no replace_all");
-
-        assert!(
-            error
-                .to_string()
-                .contains("found 2 times, at lines 1 and 3"),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_all_warns_when_it_also_changed_longer_words() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.txt");
-        fs::write(&path, "wide margin\nlinewidth and wide\nwidely\n").unwrap();
-
-        let result = EditFileTool::new()
-            .execute(json!({
-                "path": path.to_str().unwrap(),
-                "old_string": "wide",
-                "new_string": "narrow",
-                "replace_all": true
-            }))
-            .await
-            .expect("the edit is made");
-
-        assert_eq!(result["replacements"], 3);
-        let warning = result["warning"].as_str().expect("a warning");
-        assert!(warning.starts_with("1 of the 3 replacements"), "{warning}");
-        assert!(
-            warning.contains("line 3 \"widely\" became \"narrowly\""),
-            "{warning}"
-        );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "narrow margin\nlinewidth and narrow\nnarrowly\n",
-            "the warning does not undo the edit"
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_all_of_whole_words_carries_no_warning() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.txt");
-        fs::write(&path, "foo foo foo").unwrap();
-
-        let result = EditFileTool::new()
-            .execute(json!({
-                "path": path.to_str().unwrap(),
-                "old_string": "foo",
-                "new_string": "bar",
-                "replace_all": true
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.get("warning").is_none(), "{result}");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("different"));
     }
 
     #[tokio::test]

@@ -6,15 +6,16 @@
 //! can then discover them via `list_skills` / `activate_skill`.
 
 use super::sampling::{apply_completion_limit, SamplingArgs};
+use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::project::Project;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::persistence;
 use crate::messages::Message;
-use crate::types::AgentId;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
@@ -22,7 +23,9 @@ use std::path::PathBuf;
 /// Options for the chat command.
 #[derive(Debug, clap::Args)]
 pub struct ChatArgs {
-    /// Session name to use (defaults to cli.default_session or "main").
+    /// Session name to use. Without one, and without cli.default_session,
+    /// the chat of the project this is started in: the Git checkout the
+    /// workspace is part of, or the workspace itself outside one.
     #[arg(long, env = "ACTON_SESSION")]
     pub session: Option<String>,
 
@@ -49,7 +52,8 @@ pub struct ChatArgs {
     #[arg(long, value_name = "JSON", value_parser = super::parse_extra_body)]
     pub extra_body: Option<crate::llm::ExtraBody>,
 
-    /// Create the session if it doesn't exist.
+    /// Create the session named by --session if it doesn't exist. A
+    /// project's own chat is created the first time without this.
     #[arg(long)]
     pub create: bool,
 
@@ -126,37 +130,41 @@ pub async fn execute<'a>(
     )
     .await?;
 
-    let session_name = args
-        .session
-        .clone()
-        .or(defaults.default_session)
-        .unwrap_or_else(|| "main".to_string());
-
-    // Resolve or create session
-    let conn = rt.connection().await?;
-    let session = persistence::resolve_session(&conn, &session_name).await?;
-
-    let (conversation_id, system_prompt, session_origin) = if let Some(info) = session {
-        (info.conversation_id, info.system_prompt, "resumed")
-    } else if args.create || args.session.is_none() || session_name == "main" {
-        // The default session is created on first use.
-        let agent_id = AgentId::new();
-        let system = args
-            .system
+    // The session named for this invocation or in the config, or else the
+    // chat of the project this was started in. The store actor owns the
+    // session database for the run: which session there is, and whether one
+    // has to be made, is asked of it.
+    let store = rt.open_store().await?;
+    let project = Project::containing(&trust.workspace);
+    let choice = SessionChoice::decide(
+        args.session.as_deref(),
+        args.create,
+        defaults.default_session.as_deref(),
+    );
+    let opened = chat_session::open(
+        &store,
+        &choice,
+        &project,
+        args.system
             .as_deref()
             .or(defaults.default_system_prompt.as_deref())
-            .unwrap_or(DEFAULT_SYSTEM_PROMPT);
-        let conv_id =
-            persistence::create_session(&conn, &session_name, &agent_id, Some(system), None)
-                .await?;
-        (conv_id, Some(system.to_string()), "created")
+            .unwrap_or(DEFAULT_SYSTEM_PROMPT),
+    )
+    .await?;
+    let earlier_chat_note = if opened.created && opened.of_project {
+        chat_session::earlier_chat_note(
+            &opened,
+            &chat_session::list(&store).await?,
+            &crate::cli::program_name(),
+        )
     } else {
-        let available = persistence::list_sessions(&conn)
-            .await
-            .map(|rows| rows.into_iter().map(|s| s.name).collect())
-            .unwrap_or_default();
-        return Err(CliError::session_not_found(&session_name, available));
+        None
     };
+    let session_origin = opened.origin();
+    let (session_name, conversation_id, system_prompt) =
+        (opened.name, opened.conversation_id, opened.system_prompt);
+
+    let conn = rt.connection().await?;
 
     // Load conversation history
     // What the session held when it was left: a summary stands in for the
@@ -180,6 +188,7 @@ pub async fn execute<'a>(
         origin = %session_origin,
         conversation_id = %conversation_id,
         history_len = history.len(),
+        project = %project.root().display(),
         "chat session resolved",
     );
     tracing::info!(
@@ -282,6 +291,9 @@ pub async fn execute<'a>(
                 instruction_files: rt.context_sources().len(),
             };
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
+            if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
+                output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
+            }
 
             // Per-turn persistence: each finished turn (and its tool-result
             // messages) is flushed inside the REPL. A Ctrl+C or crash

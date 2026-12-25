@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 
 const JOB: &[&str] = &["run-job", "write"];
-const CHAT: &[&str] = &["chat", "-m", "Write a story."];
+/// The session is named, so the answer does not depend on what the
+/// directory this checkout sits in is called.
+const CHAT: &[&str] = &["chat", "--session", "main", "-m", "Write a story."];
 
 async fn invoke(args: &[&str], rounds: Vec<Round>) -> String {
     let expected_requests = rounds.len();

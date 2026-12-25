@@ -105,21 +105,39 @@ async fn execute_list(conn: &Connection, output: &OutputWriter) -> Result<(), Cl
             output.write_json(&sessions)?;
         }
         OutputMode::Plain => {
-            output.write_line(&format!(
-                "{:<20} {:>8}  {:<20} {:<20}",
-                "NAME", "MESSAGES", "CREATED", "LAST ACTIVE"
-            ))?;
-            output.write_line(&"-".repeat(72))?;
-            for s in &sessions {
-                output.write_line(&format!(
-                    "{:<20} {:>8}  {:<20} {:<20}",
-                    s.name, s.message_count, s.created_at, s.last_active
-                ))?;
+            for line in session_table(&sessions) {
+                output.write_line(&line)?;
             }
         }
     }
 
     Ok(())
+}
+
+/// The session list as lines of a table.
+///
+/// The project column is last because a path is the one value with no
+/// useful width to pad to. A session somebody named has no project and
+/// shows a dash there.
+fn session_table(sessions: &[SessionInfo]) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "{:<20} {:>8}  {:<20} {:<20} {}",
+            "NAME", "MESSAGES", "CREATED", "LAST ACTIVE", "PROJECT"
+        ),
+        "-".repeat(80),
+    ];
+    lines.extend(sessions.iter().map(|s| {
+        format!(
+            "{:<20} {:>8}  {:<20} {:<20} {}",
+            s.name,
+            s.message_count,
+            s.created_at,
+            s.last_active,
+            s.project.as_deref().unwrap_or("-")
+        )
+    }));
+    lines
 }
 
 /// Show details for a single session.
@@ -156,6 +174,9 @@ async fn execute_show(
         }
         OutputMode::Plain => {
             output.write_line(&format!("Session:      {}", session.name))?;
+            if let Some(ref project) = session.project {
+                output.write_line(&format!("Project:      {project}"))?;
+            }
             output.write_line(&format!("Agent ID:     {}", session.agent_id))?;
             output.write_line(&format!("Conversation: {}", session.conversation_id))?;
             if let Some(ref prompt) = session.system_prompt {
@@ -218,5 +239,39 @@ fn truncate_for_display(s: &str, max_chars: usize) -> String {
         let mut truncated: String = single_line.chars().take(max_chars).collect();
         truncated.push_str("...");
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AgentId, ConversationId};
+
+    fn session(name: &str, project: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            name: name.to_string(),
+            conversation_id: ConversationId::new(),
+            agent_id: AgentId::new(),
+            system_prompt: None,
+            created_at: "2026-12-25 20:00:00".to_string(),
+            last_active: "2026-12-25 21:00:00".to_string(),
+            message_count: 4,
+            metadata: None,
+            project: project.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_session_list_says_which_project_a_chat_belongs_to() {
+        let lines = session_table(&[
+            session("api", Some("/home/me/code/api")),
+            session("main", None),
+        ]);
+
+        assert!(lines[0].ends_with("PROJECT"), "{}", lines[0]);
+        assert!(lines[2].starts_with("api "), "{}", lines[2]);
+        assert!(lines[2].ends_with(" /home/me/code/api"), "{}", lines[2]);
+        assert!(lines[3].starts_with("main "), "{}", lines[3]);
+        assert!(lines[3].ends_with(" -"), "{}", lines[3]);
     }
 }

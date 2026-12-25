@@ -176,5 +176,5 @@ Use `--tools FILE` for a request-specific list. Use `--schema FILE` for one chec
 
 - Correct unknown provider and job keys. A load error now names the table and key. Move custom model fields to `extra_body`.
 - Check `--provider` in scripts that relied on a job always selecting its own endpoint. A flag now wins.
-- Check `persistence.db_path` before opening existing sessions. Relative database paths resolve beside the TOML. Chat uses `cli.default_session` when no session is requested. `--system` takes precedence over a stored session prompt, then `cli.default_system_prompt`.
+- Check `persistence.db_path` before opening existing sessions. Relative database paths resolve beside the TOML. Chat uses `cli.default_session` when no session is requested, and the chat of the project it is started in when that is unset. `--system` takes precedence over a stored session prompt, then `cli.default_system_prompt`.
 - In Rust struct literals, add `overrides: Default::default()` to `Cli`, `sampling: Default::default()` to both `ChatArgs` and `RunJobArgs`, and `tools: None` to `RunJobArgs`. For `JobConfig`, initialize `proposal_tools` and the nine settings in the table above to `None` to inherit existing behavior. Use [`ConversationBuilder::sampling`](/docs/api-conversation#sampling) to set request defaults for one conversation.

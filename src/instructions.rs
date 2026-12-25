@@ -223,7 +223,13 @@ fn canonical_directory(path: &Path) -> Result<PathBuf, InstructionsError> {
         })
 }
 
-fn find_workspace_root(working_directory: &Path) -> PathBuf {
+/// The root of the project `working_directory` is in: the nearest ancestor
+/// holding a `.git` file or directory, or the directory itself when no
+/// ancestor does.
+///
+/// One rule decides where a project starts, for the instruction files read
+/// from it and for the chat that belongs to it.
+pub(crate) fn find_workspace_root(working_directory: &Path) -> PathBuf {
     working_directory
         .ancestors()
         .find(|directory| directory.join(".git").exists())

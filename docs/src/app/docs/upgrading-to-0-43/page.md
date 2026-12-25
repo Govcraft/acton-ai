@@ -132,6 +132,21 @@ Two endings that used to pass for a finished or a long turn are now reported for
 
 `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Add it to any literal that lists every field.
 
+## A chat for each project
+
+A plain `acton-ai chat` used to open one session named `main` wherever it ran. It now opens the chat of the project it is started in: the Git checkout the workspace is part of, or the workspace itself outside a checkout. The first run in a project creates the session and names it after the directory.
+
+Nothing is moved or deleted. Your earlier conversation is still the session `main`:
+
+```bash
+acton-ai chat --session main     # the shared session from before
+acton-ai session list            # every session, with its project
+```
+
+A session named with `--session`, `ACTON_SESSION` or `default_session` under `[cli]` is opened by that name in every directory, as before. To keep one shared chat, write `default_session = "main"`. A script that relied on plain `chat -m` adding to `main` from several directories should pass `--session main`.
+
+The sessions database moves to schema version 6 the first time 0.43 opens it, with one more nullable column, `sessions.project`. Version 0.42 reads an upgraded database as before.
+
 ## Smaller changes
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.

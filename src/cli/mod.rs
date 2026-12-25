@@ -4,12 +4,14 @@
 //! chat, and job execution capabilities.
 
 pub mod approval;
+mod chat_session;
 pub mod chat_ui;
 pub mod commands;
 pub mod error;
 mod first_run;
 pub mod output;
 mod overrides;
+mod project;
 mod redact;
 mod run_record;
 pub mod runtime;
@@ -138,9 +140,12 @@ pub enum Commands {
                               From pipe:      git log -5 --oneline | acton-ai chat --system \"Summarize these commits.\"\n  \
                               Interactive:    acton-ai chat\n  \
                               Resume session: acton-ai chat --session work\n\n\
+                            Without --session, the chat is the one that belongs to the \
+                            project this is started in: the Git checkout the workspace is \
+                            part of, or the workspace itself outside one.\n\n\
                             JSON OUTPUT:\n  \
                               With --json, single-shot responses are one line:\n    \
-                              {\"schemaVersion\":2,\"session\":\"main\",\"role\":\"assistant\",\n     \
+                              {\"schemaVersion\":2,\"session\":\"my-project\",\"role\":\"assistant\",\n     \
                                \"text\":\"...\",\"tokenCount\":42,\"stop_reason\":\"end_turn\",\n     \
                                \"input_tokens\":90,\"output_tokens\":60,\"reasoning_tokens\":12}",
         after_long_help = RESPONSE_HELP

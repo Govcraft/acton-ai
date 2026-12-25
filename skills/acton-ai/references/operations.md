@@ -9,7 +9,7 @@ acton-ai --config jobs.toml --json session show review
 
 Use the same path selection as the original command. In 0.41.0 and later, `persistence.db_path` selects the database, with relative paths resolved beside the TOML. Repeat a temporary `--set persistence.db_path=review.db` on the `session` command as well. Otherwise `--config FILE` places `acton-ai.db` beside that file and automatic discovery uses the platform data directory. If a session appears missing, check `db_path` in `acton-ai --json config` before creating another one. `session show` returns a recent window in `recent_messages`.
 
-`chat` creates its default session automatically (`cli.default_session` or `main`). Supply `--create` the first time you explicitly name a new session. A chat `--system` override wins over the session's stored system prompt, then `cli.default_system_prompt`. A job using `--session` appends its exchange and creates the session if necessary. Deleting a session removes its history and requires `session delete NAME --force`. Use it only for an authorized deletion.
+`chat` creates its default session automatically: `cli.default_session` when set, otherwise the chat of the project it is started in, named after the directory of the Git checkout. Supply `--create` the first time you explicitly name a new session. A chat `--system` override wins over the session's stored system prompt, then `cli.default_system_prompt`. A job using `--session` appends its exchange and creates the session if necessary. Deleting a session removes its history and requires `session delete NAME --force`. Use it only for an authorized deletion.
 
 ## Diagnose a runtime
 

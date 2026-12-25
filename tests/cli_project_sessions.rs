@@ -1,0 +1,225 @@
+//! A plain `chat` opens the chat of the project it is started in.
+//!
+//! Before this, every `acton-ai chat` without `--session` opened one session
+//! named `main`, so a conversation about one codebase came along into the
+//! next. These run the built program in several directories against one
+//! session database and look at which session each run used.
+pub mod mock_llm;
+
+use mock_llm::{provider_toml, MockServer, Round};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+/// More starts than a container has cores, so they really do overlap.
+const STARTS: usize = 16;
+
+/// A config file and the directories of a few projects beside it.
+struct Fixture {
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// `settings` goes ahead of the provider, where a `[cli]` table has to
+    /// come after it in the file.
+    fn new(server: &MockServer, settings: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("acton-ai.toml"),
+            format!(
+                "default_provider = \"mock\"\n{}\n{settings}",
+                provider_toml("mock", server, "test-model")
+            ),
+        )
+        .unwrap();
+        Self { root }
+    }
+
+    /// A directory under the fixture, created with its parents. With
+    /// `checkout`, it is the top of a Git checkout.
+    fn directory(&self, relative: &str, checkout: bool) -> PathBuf {
+        let directory = self.root.path().join(relative);
+        std::fs::create_dir_all(&directory).unwrap();
+        if checkout {
+            std::fs::create_dir(directory.join(".git")).unwrap();
+        }
+        directory
+    }
+
+    /// Starts the command in `directory` and returns the wait for it.
+    fn invoke(&self, directory: &Path, args: &[&str]) -> impl std::future::Future<Output = Output> {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+        command
+            .current_dir(directory)
+            // The session database goes next to the config, so every
+            // project here shares one, as every project on a machine does.
+            .arg("--config")
+            .arg(self.root.path().join("acton-ai.toml"))
+            .args(args)
+            .env_remove("ACTON_PROVIDER")
+            .env_remove("ACTON_SESSION")
+            .env("OPENAI_API_KEY", "test-key")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = command.spawn().expect("the command starts");
+        async move { child.wait_with_output().await.expect("the command ends") }
+    }
+
+    /// Sends one message with a plain `chat` and returns the session that
+    /// answered it.
+    async fn chat_in(&self, directory: &Path, extra: &[&str]) -> String {
+        let mut args = vec!["--json", "chat", "-m", "hello"];
+        args.extend_from_slice(extra);
+        let output = self.invoke(directory, &args).await;
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        answer["session"]
+            .as_str()
+            .expect("the answer names its session")
+            .to_string()
+    }
+
+    async fn sessions(&self) -> Vec<serde_json::Value> {
+        let output = self
+            .invoke(self.root.path(), &["--json", "session", "list"])
+            .await;
+        assert!(output.status.success(), "{output:?}");
+        if output.stdout.is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn session<'a>(sessions: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    sessions
+        .iter()
+        .find(|session| session["name"] == name)
+        .unwrap_or_else(|| panic!("no session '{name}' in {sessions:#?}"))
+}
+
+/// The directory as the program names it: with symlinks resolved.
+fn resolved(directory: &Path) -> String {
+    directory
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_project_gets_its_own_chat_and_a_subdirectory_finds_its_projects() {
+    let server = MockServer::start(vec![Round::text("ok"); 5]).await;
+    let fixture = Fixture::new(&server, "");
+    let api = fixture.directory("work/api", true);
+    let inside_api = fixture.directory("work/api/src/handlers", false);
+    let web = fixture.directory("work/web", false);
+    let other_api = fixture.directory("play/api", true);
+
+    assert_eq!(fixture.chat_in(&api, &[]).await, "api");
+    assert_eq!(fixture.chat_in(&inside_api, &[]).await, "api");
+    assert_eq!(fixture.chat_in(&web, &[]).await, "web");
+    // A second project with the same directory name gets its own chat.
+    assert_eq!(fixture.chat_in(&other_api, &[]).await, "api-2");
+    // The workspace decides, not where the command happens to be typed.
+    let workspace = api.to_string_lossy().into_owned();
+    assert_eq!(
+        fixture
+            .chat_in(fixture.root.path(), &["--workspace", &workspace])
+            .await,
+        "api"
+    );
+
+    let sessions = fixture.sessions().await;
+    assert_eq!(sessions.len(), 3, "{sessions:#?}");
+    let api_chat = session(&sessions, "api");
+    assert_eq!(api_chat["message_count"], 6, "{api_chat:#?}");
+    assert_eq!(api_chat["project"], resolved(&api));
+    assert_eq!(session(&sessions, "web")["message_count"], 2);
+    assert_eq!(session(&sessions, "web")["project"], resolved(&web));
+    assert_eq!(session(&sessions, "api-2")["project"], resolved(&other_api));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_from_before_stays_where_it_was_and_opens_by_its_name() {
+    let server = MockServer::start(vec![Round::text("ok"); 4]).await;
+    let fixture = Fixture::new(&server, "");
+    let api = fixture.directory("api", true);
+    let web = fixture.directory("web", true);
+
+    // What every plain `chat` used to open, and a session named by hand.
+    assert_eq!(fixture.chat_in(&api, &["--session", "main"]).await, "main");
+    assert_eq!(
+        fixture
+            .chat_in(&api, &["--session", "notes", "--create"])
+            .await,
+        "notes"
+    );
+
+    // A plain chat now opens the project's own and adds nothing to either.
+    assert_eq!(fixture.chat_in(&api, &[]).await, "api");
+    // Both open by name from any other project.
+    assert_eq!(fixture.chat_in(&web, &["--session", "main"]).await, "main");
+
+    let sessions = fixture.sessions().await;
+    assert_eq!(sessions.len(), 3, "{sessions:#?}");
+    assert_eq!(session(&sessions, "main")["message_count"], 4);
+    assert_eq!(session(&sessions, "notes")["message_count"], 2);
+    assert_eq!(session(&sessions, "api")["message_count"], 2);
+    // A session somebody named belongs to no project.
+    assert!(session(&sessions, "main").get("project").is_none());
+    assert!(session(&sessions, "notes").get("project").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_nobody_has_used_is_still_refused_without_create() {
+    let server = MockServer::start(vec![]).await;
+    let fixture = Fixture::new(&server, "");
+    let api = fixture.directory("api", true);
+
+    let output = fixture
+        .invoke(&api, &["chat", "--session", "typo", "-m", "hello"])
+        .await;
+
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("typo"), "{said}");
+    assert!(fixture.sessions().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_default_session_is_opened_in_every_project() {
+    let server = MockServer::start(vec![Round::text("ok"); 2]).await;
+    let fixture = Fixture::new(&server, "[cli]\ndefault_session = \"team\"\n");
+    let api = fixture.directory("api", true);
+    let web = fixture.directory("web", true);
+
+    assert_eq!(fixture.chat_in(&api, &[]).await, "team");
+    assert_eq!(fixture.chat_in(&web, &[]).await, "team");
+
+    let sessions = fixture.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:#?}");
+    assert_eq!(sessions[0]["message_count"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_started_together_in_a_new_project_share_one_session() {
+    let server = MockServer::start(vec![Round::text("ok"); STARTS]).await;
+    let fixture = Fixture::new(&server, "");
+    let api = fixture.directory("api", true);
+
+    let runs = (0..STARTS).map(|_| fixture.invoke(&api, &["--json", "chat", "-m", "hello"]));
+    let outputs = futures::future::join_all(runs).await;
+
+    for output in &outputs {
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["session"], "api", "{answer:#?}");
+    }
+    // One of them created the chat and the others found it. Every question
+    // and answer is in it.
+    let sessions = fixture.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:#?}");
+    assert_eq!(sessions[0]["message_count"], 2 * STARTS, "{sessions:#?}");
+}

@@ -21,8 +21,9 @@ use acton_ai::checkpoint::{
 use acton_ai::memory::{
     CheckpointClaims, CheckpointLoaded, CreateSession, DeleteSession, InitMemoryStore,
     ListCheckpointClaims, ListConversations, ListSessions, LoadCheckpoint, LoadConversation,
-    MemoryStore, OperationCompleted, PersistenceConfig, ResolveSession, SaveMessage,
-    SessionCreated, SessionInfo, SessionList, SessionResolved, TouchSession, UpdateSessionMetadata,
+    MemoryStore, NewProjectSession, OpenProjectSession, OperationCompleted, PersistenceConfig,
+    ProjectSession, ResolveSession, SaveMessage, SessionCreated, SessionInfo, SessionList,
+    SessionResolved, TouchSession, UpdateSessionMetadata,
 };
 use acton_ai::prelude::*;
 use acton_ai::types::{CheckpointId, ConversationId};
@@ -128,6 +129,110 @@ async fn load_record(store: &ActorHandle, id: &CheckpointId) -> Option<Checkpoin
 // =============================================================================
 // Session messages
 // =============================================================================
+
+#[tokio::test]
+async fn asking_the_store_to_start_says_when_it_is_ready() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = MemoryStore::spawn(&mut runtime).await;
+
+    let started = operation(
+        &store,
+        InitMemoryStore {
+            config: PersistenceConfig::in_memory(),
+        },
+    )
+    .await;
+
+    assert!(started.result.is_ok(), "{:?}", started.result);
+    // The very next request finds the database: nothing has to be waited
+    // for between the answer and the first use.
+    assert!(list(&store).await.is_empty());
+
+    runtime.shutdown_all().await.expect("shutdown failed");
+}
+
+#[tokio::test]
+async fn asking_the_store_to_start_says_why_it_could_not() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = MemoryStore::spawn(&mut runtime).await;
+    let nowhere = tempfile::tempdir().expect("a temporary directory");
+    let missing = nowhere.path().join("no-such-directory").join("sessions.db");
+
+    let started = operation(
+        &store,
+        InitMemoryStore {
+            config: PersistenceConfig::new(missing.to_string_lossy()),
+        },
+    )
+    .await;
+
+    assert!(
+        started.result.is_err(),
+        "a database in a directory that is not there cannot open"
+    );
+    // The store is still there to be asked, and says it has no database.
+    let listed: SessionList = store
+        .ask_with_timeout(ListSessions, REPLY_DEADLINE)
+        .await
+        .expect("the store must answer a list");
+    let error = listed.result.expect_err("there is no database to list");
+    assert!(error.is_not_initialized(), "{error}");
+
+    runtime.shutdown_all().await.expect("shutdown failed");
+}
+
+async fn open_project(store: &ActorHandle, project: &str, name: &str) -> ProjectSession {
+    store
+        .ask_with_timeout(
+            OpenProjectSession {
+                request: NewProjectSession {
+                    project: project.to_string(),
+                    preferred_name: name.to_string(),
+                    agent_id: AgentId::new(),
+                    system_prompt: None,
+                },
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer an open")
+        .result
+        .expect("opening a project's chat must succeed")
+}
+
+#[tokio::test]
+async fn a_project_is_given_one_chat_however_many_ask_at_once() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    // A session somebody named after the directory. It is nobody's project
+    // chat, so the project's takes the next name.
+    create(&store, "api", None).await;
+
+    let asks = (0..16).map(|_| open_project(&store, "/work/api", "api"));
+    let opened = futures::future::join_all(asks).await;
+
+    assert_eq!(
+        opened.iter().filter(|chat| chat.created).count(),
+        1,
+        "exactly one request creates the chat"
+    );
+    for chat in &opened {
+        assert_eq!(chat.session.name, "api-2");
+        assert_eq!(chat.session.project.as_deref(), Some("/work/api"));
+        assert_eq!(
+            chat.session.conversation_id,
+            opened[0].session.conversation_id
+        );
+    }
+    assert_eq!(list(&store).await.len(), 2);
+
+    // Another project by the same directory name is a different chat.
+    let other = open_project(&store, "/play/api", "api").await;
+    assert!(other.created);
+    assert_eq!(other.session.name, "api-3");
+
+    runtime.shutdown_all().await.expect("shutdown failed");
+}
 
 #[tokio::test]
 async fn a_created_session_resolves_with_its_metadata_and_lists() {

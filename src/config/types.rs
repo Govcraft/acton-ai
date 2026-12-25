@@ -1858,9 +1858,11 @@ impl PersistenceFileConfig {
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CliFileConfig {
-    /// Default session name when `--session` is not specified.
+    /// The session `chat` opens in every directory when `--session` is not
+    /// specified.
     ///
-    /// Default: "main"
+    /// Default: unset, and `chat` opens the chat of the project it is
+    /// started in.
     #[serde(default)]
     pub default_session: Option<String>,
 

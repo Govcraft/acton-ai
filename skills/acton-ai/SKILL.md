@@ -17,7 +17,7 @@ Use the same `--config FILE` for inspection and execution. Without it, the CLI t
 
 ## Choose the command
 
-- For one message with history, use `acton-ai chat --session review --create -m "Summarize our decision." --json`. Reusing the name resumes the session. The default `main` is shared across invocations using the same database.
+- For one message with history, use `acton-ai chat --session review --create -m "Summarize our decision." --json`. Reusing the name resumes the session. Without `--session`, chat uses the session of the project it is started in, which is shared across invocations started in that Git checkout.
 - For piped content, omit `-m`. It takes precedence over stdin. For example, `acton-ai chat --system "Summarize the supplied notes." --json < notes.txt` reads the file as the message.
 - For an independent workflow step, use `acton-ai run-job NAME --json < input.txt`. The job starts with its own prompt. `--session` or `ACTON_SESSION` records the exchange without restoring earlier turns. Check for an inherited `ACTON_SESSION` if no persistence is wanted.
 - For a job or pipeline, read [jobs and output](references/jobs.md). The [starter configuration](assets/jobs.toml) includes a rewrite, a schema-checked judge and a proposed outline edit. Keep the assets together when copying them.

@@ -1,0 +1,360 @@
+//! Which session a `chat` invocation opens.
+//!
+//! A session named on the command line, in `ACTON_SESSION` or by `[cli]
+//! default_session` is opened by that name wherever the command runs. With
+//! none of those, the command opens the chat of the project it was started
+//! in, and creates it the first time.
+//!
+//! Every lookup and creation here is asked of the store actor, which owns the
+//! session database for the run. The command only decides what to ask for.
+
+use crate::cli::error::CliError;
+use crate::cli::project::Project;
+use crate::memory::persistence::BUSY_WAIT;
+use crate::memory::{
+    CreateSession, ListSessions, NewProjectSession, OpenProjectSession, ResolveSession, SessionInfo,
+};
+use crate::types::{AgentId, ConversationId};
+use acton_reactive::prelude::*;
+use std::time::Duration;
+
+/// The session `chat` opened before each project had its own, and the one
+/// name that is created without `--create`.
+pub(crate) const LEGACY_DEFAULT_SESSION: &str = "main";
+
+/// How long the store gets to answer. A write waits up to [`BUSY_WAIT`] for
+/// another process to finish with the database, and the answer that says so
+/// has to arrive before the question is given up on.
+pub(crate) const STORE_REPLY: Duration = Duration::from_secs(BUSY_WAIT.as_secs().saturating_add(5));
+
+/// What a `chat` invocation asked to talk in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionChoice {
+    /// A session with this name, wherever the command runs.
+    Named {
+        /// The session's name.
+        name: String,
+        /// Whether a name nobody has used yet starts a new session. When it
+        /// does not, an unknown name is a mistake to report.
+        create_if_missing: bool,
+    },
+    /// The chat that belongs to the project the command was started in.
+    Project,
+}
+
+impl SessionChoice {
+    /// Decides from `--session` (or `ACTON_SESSION`), `--create`, and `[cli]
+    /// default_session`, in that order.
+    ///
+    /// A name given for this invocation has to exist unless `--create` is
+    /// there too, so a typing mistake does not quietly start an empty chat.
+    /// A configured default is created on first use, as is `main`.
+    #[must_use]
+    pub(crate) fn decide(
+        requested: Option<&str>,
+        create: bool,
+        configured_default: Option<&str>,
+    ) -> Self {
+        match (requested, configured_default) {
+            (Some(name), _) => Self::Named {
+                name: name.to_string(),
+                create_if_missing: create || name == LEGACY_DEFAULT_SESSION,
+            },
+            (None, Some(name)) => Self::Named {
+                name: name.to_string(),
+                create_if_missing: true,
+            },
+            (None, None) => Self::Project,
+        }
+    }
+}
+
+/// The session a `chat` invocation talks in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedSession {
+    /// The session's name.
+    pub(crate) name: String,
+    /// The conversation behind it.
+    pub(crate) conversation_id: ConversationId,
+    /// The system prompt stored with the session.
+    pub(crate) system_prompt: Option<String>,
+    /// Whether this invocation created the session.
+    pub(crate) created: bool,
+    /// Whether the session is the chat of the project the command runs in.
+    pub(crate) of_project: bool,
+}
+
+impl OpenedSession {
+    /// `created` or `resumed`, for the banner and the log.
+    #[must_use]
+    pub(crate) const fn origin(&self) -> &'static str {
+        if self.created {
+            "created"
+        } else {
+            "resumed"
+        }
+    }
+
+    fn found(session: SessionInfo, created: bool, of_project: bool) -> Self {
+        Self {
+            name: session.name,
+            conversation_id: session.conversation_id,
+            system_prompt: session.system_prompt,
+            created,
+            of_project,
+        }
+    }
+}
+
+/// The store did not answer: it has stopped, or the deadline passed.
+fn unanswered(what: &str, error: &AskError) -> CliError {
+    CliError::request(format!(
+        "the session store did not answer when asked to {what}: {error}"
+    ))
+}
+
+/// Every session in the store, most recently active first.
+pub(crate) async fn list(store: &ActorHandle) -> Result<Vec<SessionInfo>, CliError> {
+    let listed = store
+        .ask_with_timeout(ListSessions, STORE_REPLY)
+        .await
+        .map_err(|error| unanswered("list the sessions", &error))?;
+    Ok(listed.result?)
+}
+
+/// Opens the session `choice` names, creating it where `choice` allows.
+///
+/// `system_prompt` is what a session created here runs under. A session that
+/// already exists keeps the prompt it was created with.
+///
+/// # Errors
+///
+/// A session-not-found error, naming the sessions there are, when a name
+/// that may not be created is unknown. Otherwise whatever kept the store
+/// from answering.
+pub(crate) async fn open(
+    store: &ActorHandle,
+    choice: &SessionChoice,
+    project: &Project,
+    system_prompt: &str,
+) -> Result<OpenedSession, CliError> {
+    match choice {
+        SessionChoice::Project => {
+            let opened = store
+                .ask_with_timeout(
+                    OpenProjectSession {
+                        request: NewProjectSession {
+                            project: project.key(),
+                            preferred_name: project.session_name(),
+                            agent_id: AgentId::new(),
+                            system_prompt: Some(system_prompt.to_string()),
+                        },
+                    },
+                    STORE_REPLY,
+                )
+                .await
+                .map_err(|error| unanswered("open this project's chat", &error))?
+                .result?;
+            Ok(OpenedSession::found(opened.session, opened.created, true))
+        }
+        SessionChoice::Named {
+            name,
+            create_if_missing,
+        } => {
+            let resolved = store
+                .ask_with_timeout(ResolveSession { name: name.clone() }, STORE_REPLY)
+                .await
+                .map_err(|error| unanswered("look the session up", &error))?
+                .result?;
+            if let Some(session) = resolved {
+                let of_project = session.project.as_deref() == Some(project.key().as_str());
+                return Ok(OpenedSession::found(session, false, of_project));
+            }
+            if !create_if_missing {
+                let available = list(store)
+                    .await
+                    .map(|sessions| sessions.into_iter().map(|s| s.name).collect())
+                    .unwrap_or_default();
+                return Err(CliError::session_not_found(name, available));
+            }
+            let conversation_id = store
+                .ask_with_timeout(
+                    CreateSession {
+                        name: name.clone(),
+                        agent_id: AgentId::new(),
+                        system_prompt: Some(system_prompt.to_string()),
+                        metadata: None,
+                    },
+                    STORE_REPLY,
+                )
+                .await
+                .map_err(|error| unanswered("create the session", &error))?
+                .result?;
+            Ok(OpenedSession {
+                name: name.clone(),
+                conversation_id,
+                system_prompt: Some(system_prompt.to_string()),
+                created: true,
+                of_project: false,
+            })
+        }
+    }
+}
+
+/// What to tell someone whose plain `chat` used to open one shared session
+/// and has just opened a project's own for the first time.
+///
+/// Said once: when the session just created is the first project chat in
+/// the database, and the shared session has something in it to go back to.
+/// `None` in every other case.
+#[must_use]
+pub(crate) fn earlier_chat_note(
+    opened: &OpenedSession,
+    sessions: &[SessionInfo],
+    program: &str,
+) -> Option<String> {
+    if !(opened.created && opened.of_project) {
+        return None;
+    }
+    let project_chats = sessions.iter().filter(|s| s.project.is_some()).count();
+    let shared = sessions
+        .iter()
+        .find(|s| s.name == LEGACY_DEFAULT_SESSION && s.project.is_none())?;
+    if project_chats != 1 || shared.message_count == 0 {
+        return None;
+    }
+    Some(format!(
+        "This project now has its own chat, '{}'. Your earlier chat is still saved: {program} \
+         chat --session {LEGACY_DEFAULT_SESSION}",
+        opened.name
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str, create_if_missing: bool) -> SessionChoice {
+        SessionChoice::Named {
+            name: name.to_string(),
+            create_if_missing,
+        }
+    }
+
+    #[test]
+    fn with_nothing_named_the_projects_chat_is_opened() {
+        assert_eq!(
+            SessionChoice::decide(None, false, None),
+            SessionChoice::Project
+        );
+        // `--create` says to make a named session. With no name it changes
+        // nothing: the project's chat is made on first use either way.
+        assert_eq!(
+            SessionChoice::decide(None, true, None),
+            SessionChoice::Project
+        );
+    }
+
+    #[test]
+    fn a_name_for_this_invocation_wins_and_has_to_exist() {
+        assert_eq!(
+            SessionChoice::decide(Some("work"), false, Some("team")),
+            named("work", false)
+        );
+        assert_eq!(
+            SessionChoice::decide(Some("work"), true, None),
+            named("work", true)
+        );
+    }
+
+    #[test]
+    fn the_old_shared_session_is_still_opened_by_its_name_alone() {
+        assert_eq!(
+            SessionChoice::decide(Some("main"), false, None),
+            named("main", true)
+        );
+    }
+
+    #[test]
+    fn a_configured_default_is_opened_everywhere_and_made_on_first_use() {
+        assert_eq!(
+            SessionChoice::decide(None, false, Some("team")),
+            named("team", true)
+        );
+    }
+
+    fn session(name: &str, project: Option<&str>, message_count: usize) -> SessionInfo {
+        SessionInfo {
+            name: name.to_string(),
+            conversation_id: ConversationId::new(),
+            agent_id: AgentId::new(),
+            system_prompt: None,
+            created_at: String::new(),
+            last_active: String::new(),
+            message_count,
+            metadata: None,
+            project: project.map(str::to_string),
+        }
+    }
+
+    fn opened(name: &str, created: bool, of_project: bool) -> OpenedSession {
+        OpenedSession {
+            name: name.to_string(),
+            conversation_id: ConversationId::new(),
+            system_prompt: None,
+            created,
+            of_project,
+        }
+    }
+
+    #[test]
+    fn the_first_project_chat_says_where_the_shared_one_went() {
+        let sessions = [session("main", None, 78), session("api", Some("/w/api"), 0)];
+
+        let note = earlier_chat_note(&opened("api", true, true), &sessions, "acton-ai-dev")
+            .expect("there is an earlier chat to point at");
+
+        assert!(note.contains("its own chat, 'api'"), "{note}");
+        assert!(note.ends_with("acton-ai-dev chat --session main"), "{note}");
+    }
+
+    #[test]
+    fn the_note_is_not_repeated_for_the_next_project() {
+        let sessions = [
+            session("main", None, 78),
+            session("api", Some("/w/api"), 4),
+            session("web", Some("/w/web"), 0),
+        ];
+
+        assert_eq!(
+            earlier_chat_note(&opened("web", true, true), &sessions, "acton-ai"),
+            None
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_when_there_is_nothing_to_go_back_to() {
+        let chat = [session("api", Some("/w/api"), 0)];
+        let empty_main = [session("main", None, 0), session("api", Some("/w/api"), 0)];
+        let used_main = [session("main", None, 9), session("api", Some("/w/api"), 3)];
+
+        // No shared session, and one nobody ever wrote in.
+        assert_eq!(
+            earlier_chat_note(&opened("api", true, true), &chat, "acton-ai"),
+            None
+        );
+        assert_eq!(
+            earlier_chat_note(&opened("api", true, true), &empty_main, "acton-ai"),
+            None
+        );
+        // A chat that was already there, and a session opened by name.
+        assert_eq!(
+            earlier_chat_note(&opened("api", false, true), &used_main, "acton-ai"),
+            None
+        );
+        assert_eq!(
+            earlier_chat_note(&opened("work", true, false), &used_main, "acton-ai"),
+            None
+        );
+    }
+}
