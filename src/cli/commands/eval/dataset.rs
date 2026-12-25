@@ -57,6 +57,19 @@ pub(super) struct Expect {
     pub(super) tools_not_called: Vec<String>,
 }
 
+impl Expect {
+    /// Whether the case checks nothing, so that any answer meets it.
+    pub(super) fn is_empty(&self) -> bool {
+        self.contains.is_empty()
+            && self.not_contains.is_empty()
+            && self.equals.is_none()
+            && self.regex.is_none()
+            && self.json.is_none()
+            && self.tools_called.is_empty()
+            && self.tools_not_called.is_empty()
+    }
+}
+
 /// A regular expression, compiled when the dataset is read so that a bad
 /// one stops the evaluation before a model is called.
 #[derive(Debug, Clone)]
@@ -156,6 +169,20 @@ fn as_parameter(value: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_with_no_checks_is_empty_and_one_with_any_check_is_not() {
+        let cases = parse(
+            "{\"input\": \"a\"}\n\
+             {\"input\": \"b\", \"expect\": {}}\n\
+             {\"input\": \"c\", \"expect\": {\"tools_not_called\": \"bash\"}}\n\
+             {\"input\": \"d\", \"expect\": {\"json\": null}}",
+        )
+        .expect("the cases read");
+
+        let empty: Vec<bool> = cases.iter().map(|case| case.expect.is_empty()).collect();
+        assert_eq!(empty, [true, true, false, true]);
+    }
 
     #[test]
     fn a_case_reads_its_input_parameters_and_checks() {

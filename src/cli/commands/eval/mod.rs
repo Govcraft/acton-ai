@@ -87,6 +87,17 @@ pub struct EvalArgs {
     #[arg(long, value_name = "COMMAND")]
     pub grader: Option<String>,
 
+    /// How many seconds the grader may take over one answer. One that takes
+    /// longer is stopped and the answer fails.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        requires = "grader",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub grader_timeout: u64,
+
     /// Sampling settings that override the job and its provider.
     #[command(flatten)]
     pub sampling: SamplingArgs,
@@ -136,6 +147,18 @@ pub async fn execute<'a>(
     // Everything that can be wrong before a model is called is found
     // first: a trial costs money and a typo should not.
     let (cases, dataset) = read_dataset(&args.dataset)?;
+    if args.grader.is_none() {
+        // A case that checks nothing passes whatever the model says, and a
+        // pass rate with such cases in it reads better than it is.
+        if let Some(case) = cases.iter().find(|case| case.expect.is_empty()) {
+            return Err(CliError::configuration(format!(
+                "dataset '{}': case '{}' has no checks under expect and there is no --grader, \
+                 so any answer would pass it",
+                args.dataset.display(),
+                case.id
+            )));
+        }
+    }
     let baseline = args
         .baseline
         .as_deref()
@@ -186,7 +209,10 @@ pub async fn execute<'a>(
         plan,
         cases,
         out: args.out.clone(),
-        grader: args.grader.clone(),
+        grader: args.grader.clone().map(|command| trial::Grader {
+            command,
+            limit: std::time::Duration::from_secs(args.grader_timeout),
+        }),
         progress: (!output.is_quiet())
             .then(|| OutputWriter::new(output.mode()).with_quiet(output.is_quiet())),
     });
@@ -208,12 +234,13 @@ pub async fn execute<'a>(
 
     let cases = results::by_case(&ids, scored);
     let summary = Summary::of(&cases);
-    let comparison = match (&args.baseline, &baseline) {
+    let compared = |cases: &[results::CaseResult]| match (&args.baseline, &baseline) {
         (Some(path), Some(baseline)) => {
-            Comparison::between(&path.display().to_string(), baseline, &dataset, &cases)
+            Comparison::between(&path.display().to_string(), baseline, &dataset, cases)
         }
         _ => None,
     };
+    let comparison = compared(&cases);
     let bar = Bar {
         // With nothing else to hold the run to, every trial has to pass.
         fail_under: args
@@ -222,6 +249,17 @@ pub async fn execute<'a>(
         max_drop: args.max_drop,
     };
     let verdict = Verdict::of(&summary, comparison.as_ref(), bar);
+    // A missed bar is the job's doing only if it is still missed with the
+    // runs the provider failed counted as passes.
+    let verdict = match results::had_the_provider_held(&cases) {
+        Some((best, lost))
+            if !verdict.passed
+                && Verdict::of(&Summary::of(&best), compared(&best).as_ref(), bar).passed =>
+        {
+            verdict.left_undecided(lost)
+        }
+        _ => verdict,
+    };
     let results = Results {
         schema_version: results::RESULTS_SCHEMA_VERSION,
         acton_ai_version: env!("CARGO_PKG_VERSION"),
@@ -264,7 +302,12 @@ pub async fn execute<'a>(
     let failure = if results.verdict.passed {
         written.err().or(stopped.err())
     } else {
-        Some(CliError::eval_failed(results.verdict.reasons.clone()))
+        let reasons = results.verdict.reasons.clone();
+        Some(if results.verdict.undecided {
+            CliError::eval_undecided(reasons)
+        } else {
+            CliError::eval_failed(reasons)
+        })
     };
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
 }

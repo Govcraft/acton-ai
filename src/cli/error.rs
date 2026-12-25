@@ -147,6 +147,12 @@ pub enum CliErrorKind {
         /// Each bar that was missed, as a sentence.
         reasons: Vec<String>,
     },
+    /// An evaluation missed its bar, and the runs the provider failed
+    /// could account for all of it.
+    EvalUndecided {
+        /// The bar that was missed and why that settles nothing.
+        reasons: Vec<String>,
+    },
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -194,7 +200,9 @@ impl CliError {
             | CliErrorKind::JobNotFound { .. }
             | CliErrorKind::NoInput
             | CliErrorKind::NoProvider { .. } => FailureClass::Configuration,
-            CliErrorKind::ProviderUnavailable { .. } => FailureClass::Provider,
+            CliErrorKind::ProviderUnavailable { .. } | CliErrorKind::EvalUndecided { .. } => {
+                FailureClass::Provider
+            }
             CliErrorKind::Framework(error) => match &error.kind {
                 Kind::Configuration { .. } => FailureClass::Configuration,
                 Kind::ProviderError { .. }
@@ -294,6 +302,15 @@ impl CliError {
     pub fn eval_failed(reasons: Vec<String>) -> Self {
         Self {
             kind: CliErrorKind::EvalFailed { reasons },
+        }
+    }
+
+    /// Creates the error for an evaluation that missed its bar only as far
+    /// as the provider's failures can explain.
+    #[must_use]
+    pub fn eval_undecided(reasons: Vec<String>) -> Self {
+        Self {
+            kind: CliErrorKind::EvalUndecided { reasons },
         }
     }
 
@@ -407,6 +424,13 @@ impl fmt::Display for CliError {
             }
             CliErrorKind::EvalFailed { reasons } => {
                 write!(f, "the evaluation did not pass: {}", reasons.join("; "))
+            }
+            CliErrorKind::EvalUndecided { reasons } => {
+                write!(
+                    f,
+                    "the evaluation could not be judged: {}",
+                    reasons.join("; ")
+                )
             }
             CliErrorKind::NoProvider { .. } => write!(
                 f,

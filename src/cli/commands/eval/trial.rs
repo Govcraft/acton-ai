@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt as _;
 
 /// The directory under `--out` that holds one record per trial.
@@ -33,9 +33,17 @@ pub(super) struct Work {
     /// The `--out` directory, when records are kept.
     pub(super) out: Option<PathBuf>,
     /// A program that judges each answer, when one was named.
-    pub(super) grader: Option<String>,
+    pub(super) grader: Option<Grader>,
     /// Where a line goes as each trial comes in, unless the run is quiet.
     pub(super) progress: Option<OutputWriter>,
+}
+
+/// A program that judges answers.
+pub(super) struct Grader {
+    /// The shell command line.
+    pub(super) command: String,
+    /// How long it may take over one answer.
+    pub(super) limit: Duration,
 }
 
 impl Trials for Work {
@@ -287,8 +295,11 @@ struct Graded<'a> {
 /// the trial number in `ACTON_EVAL_TRIAL` and, when records are kept, the
 /// run's record in `ACTON_EVAL_RECORD`. Exit code 0 passes. Anything else
 /// fails, and the first line it printed is the reason.
-async fn grade(grader: &str, graded: &Graded<'_>) -> Result<(), String> {
-    let mut command = shell(grader);
+///
+/// A grader still running at its time limit is stopped, and the answer
+/// fails: one that hangs would otherwise hold the whole evaluation.
+async fn grade(grader: &Grader, graded: &Graded<'_>) -> Result<(), String> {
+    let mut command = shell(&grader.command);
     command
         .env("ACTON_EVAL_CASE", graded.case.written.to_string())
         .env("ACTON_EVAL_CASE_ID", &graded.case.id)
@@ -314,8 +325,20 @@ async fn grade(grader: &str, graded: &Graded<'_>) -> Result<(), String> {
             let _ = stdin.shutdown().await;
         }
     };
-    let (output, ()) = tokio::join!(child.wait_with_output(), feed);
-    let output = output.map_err(|error| format!("the grader could not be waited for: {error}"))?;
+    // The child is killed when it is dropped, which the time limit does by
+    // dropping the wait.
+    let judged = async { tokio::join!(child.wait_with_output(), feed).0 };
+    let output = match tokio::time::timeout(grader.limit, judged).await {
+        Ok(output) => {
+            output.map_err(|error| format!("the grader could not be waited for: {error}"))?
+        }
+        Err(_) => {
+            return Err(format!(
+                "the grader did not finish in {:?} and was stopped",
+                grader.limit
+            ))
+        }
+    };
     if output.status.success() {
         return Ok(());
     }
@@ -358,9 +381,16 @@ mod tests {
     }
 
     async fn graded(grader: &str, answer: &str) -> Result<(), String> {
+        graded_within(Duration::from_secs(60), grader, answer).await
+    }
+
+    async fn graded_within(limit: Duration, grader: &str, answer: &str) -> Result<(), String> {
         let case = case();
         grade(
-            grader,
+            &Grader {
+                command: grader.to_string(),
+                limit,
+            },
             &Graded {
                 case: &case,
                 trial: 2,
@@ -403,6 +433,22 @@ mod tests {
         .await;
 
         assert_eq!(told, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_grader_that_hangs_is_stopped_and_fails_the_answer() {
+        let started = Instant::now();
+
+        let failed = graded_within(Duration::from_millis(200), "exec sleep 60", "soon").await;
+
+        assert_eq!(
+            failed,
+            Err("the grader did not finish in 200ms and was stopped".to_string())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "it was waited for"
+        );
     }
 
     #[test]

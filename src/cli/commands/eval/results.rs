@@ -369,10 +369,50 @@ pub(super) struct Bar {
     pub(super) max_drop: f64,
 }
 
+/// `cases` as they would stand had every run the provider failed passed
+/// instead, and how many such runs there were. `None` when there were none.
+///
+/// A run that ended at the provider says nothing about the answers, so a
+/// bar that only these runs put out of reach was not missed by the job.
+pub(super) fn had_the_provider_held(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, usize)> {
+    let provider = crate::cli::error::FailureClass::Provider.name();
+    let lost = |trial: &&TrialResult| {
+        trial
+            .error
+            .as_ref()
+            .is_some_and(|error| error.kind == provider)
+    };
+    let total: usize = cases
+        .iter()
+        .map(|case| case.trials.iter().filter(lost).count())
+        .sum();
+    if total == 0 {
+        return None;
+    }
+    let best = cases
+        .iter()
+        .map(|case| {
+            let passed = case.passed + case.trials.iter().filter(lost).count();
+            CaseResult {
+                id: case.id.clone(),
+                passed,
+                pass_rate: rate(passed, case.trials.len()),
+                trials: case.trials.clone(),
+            }
+        })
+        .collect();
+    Some((best, total))
+}
+
 /// Whether the bar was met, and each way it was not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Verdict {
     pub(super) passed: bool,
+    /// Set when the bar was missed and the runs the provider failed could
+    /// account for all of it: had they passed, the bar would have been met.
+    /// The run then shows an outage, not worse answers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) undecided: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) reasons: Vec<String>,
 }
@@ -404,8 +444,21 @@ impl Verdict {
         }
         Self {
             passed: reasons.is_empty(),
+            undecided: false,
             reasons,
         }
+    }
+
+    /// This verdict, left undecided: `lost` runs failed at the provider,
+    /// and with them passing the bar would have been met.
+    #[must_use]
+    pub(super) fn left_undecided(mut self, lost: usize) -> Self {
+        self.undecided = true;
+        self.reasons.push(format!(
+            "{lost} of the trials failed at the provider, and had they passed the bar would \
+             have been met, so this run does not show worse answers"
+        ));
+        self
     }
 }
 
@@ -508,6 +561,90 @@ mod tests {
 
     fn close(left: f64, right: f64) -> bool {
         (left - right).abs() < 1e-9
+    }
+
+    /// `case`, with its failed trials ended by a failure of class `kind`.
+    fn failing_with(mut case: CaseResult, kind: &str) -> CaseResult {
+        for trial in case.trials.iter_mut().filter(|trial| !trial.passed) {
+            trial.error = Some(TrialError {
+                kind: kind.to_string(),
+                message: "it failed".to_string(),
+            });
+        }
+        case
+    }
+
+    const EVERY_TRIAL: Bar = Bar {
+        fail_under: Some(1.0),
+        max_drop: 0.0,
+    };
+
+    #[test]
+    fn runs_the_provider_failed_are_counted_as_passes_to_see_what_they_cost() {
+        let cases = [failing_with(case("a", 1, 3), "provider"), case("b", 2, 2)];
+
+        let (best, lost) = had_the_provider_held(&cases).expect("the provider failed two runs");
+
+        assert_eq!(lost, 2);
+        assert_eq!(best[0].passed, 3);
+        assert!(close(best[0].pass_rate, 1.0));
+        assert_eq!(best[1].passed, 2);
+        // The trials themselves are left as they ran.
+        assert_eq!(best[0].trials, cases[0].trials);
+    }
+
+    #[test]
+    fn only_the_providers_failures_are_set_aside() {
+        // A wrong answer, a run stopped at its limit and a missing
+        // structured answer are all the job's own doing.
+        let cases = [
+            case("wrong", 0, 2),
+            failing_with(case("limit", 0, 2), "limit_reached"),
+            failing_with(case("silent", 0, 2), "no_answer"),
+        ];
+
+        assert_eq!(had_the_provider_held(&cases), None);
+    }
+
+    #[test]
+    fn a_bar_missed_only_by_provider_failures_is_left_undecided() {
+        let cases = [failing_with(case("a", 1, 3), "provider"), case("b", 2, 2)];
+        let missed = Verdict::of(&Summary::of(&cases), None, EVERY_TRIAL);
+        assert!(!missed.passed);
+        let (best, lost) = had_the_provider_held(&cases).expect("the provider failed runs");
+        assert!(Verdict::of(&Summary::of(&best), None, EVERY_TRIAL).passed);
+
+        let verdict = missed.left_undecided(lost);
+
+        assert!(!verdict.passed);
+        assert!(verdict.undecided);
+        assert_eq!(verdict.reasons.len(), 2);
+        assert!(
+            verdict.reasons[1].starts_with("2 of the trials failed at the provider"),
+            "{:?}",
+            verdict.reasons
+        );
+    }
+
+    #[test]
+    fn a_bar_still_missed_with_the_provider_excused_is_a_failed_evaluation() {
+        // One run was lost to the provider, and another answer was wrong.
+        let cases = [failing_with(case("a", 1, 2), "provider"), case("b", 1, 2)];
+        let (best, _) = had_the_provider_held(&cases).expect("the provider failed a run");
+
+        assert!(!Verdict::of(&Summary::of(&best), None, EVERY_TRIAL).passed);
+    }
+
+    #[test]
+    fn an_undecided_verdict_says_so_in_the_results_and_a_decided_one_does_not() {
+        let cases = [case("a", 0, 1)];
+        let missed = Verdict::of(&Summary::of(&cases), None, EVERY_TRIAL);
+
+        let decided = serde_json::to_value(&missed).expect("it serializes");
+        let undecided = serde_json::to_value(missed.left_undecided(1)).expect("it serializes");
+
+        assert_eq!(decided.get("undecided"), None);
+        assert_eq!(undecided["undecided"], true);
     }
 
     #[test]

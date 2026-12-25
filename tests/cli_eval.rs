@@ -378,9 +378,14 @@ async fn a_check_can_ask_which_tools_the_run_called() {
 }
 
 #[tokio::test]
-async fn a_trial_whose_run_fails_is_a_failed_trial_not_a_failed_command() {
+async fn a_provider_that_is_down_fails_the_trials_and_exits_5_not_8() {
     let server = MockServer::start(vec![Round::server_error(); 16]).await;
-    let cases = [json!({ "id": "only", "input": "hello", "params": { "tier": "Gold" } })];
+    let cases = [json!({
+        "id": "only",
+        "input": "hello",
+        "params": { "tier": "Gold" },
+        "expect": { "contains": "hello" },
+    })];
     let dir = project(&server, &cases);
 
     let output = acton(
@@ -389,15 +394,98 @@ async fn a_trial_whose_run_fails_is_a_failed_trial_not_a_failed_command() {
     )
     .await;
 
-    // The evaluation ran to the end and reports what it found: exit 8, not
-    // the 5 a single failed run exits with.
-    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    // The evaluation ran to the end and printed what it found. Nothing in
+    // it says the answers got worse, so the exit code is the provider's 5
+    // and not the 8 of a missed bar.
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
     let results = results_on_stdout(&output);
     assert_eq!(results["summary"]["errors"], 1);
     assert_eq!(results["summary"]["passed"], 0);
     let trial = &results["cases"][0]["trials"][0];
     assert_eq!(trial["passed"], false);
     assert_eq!(trial["error"]["kind"], "provider");
+    assert_eq!(results["verdict"]["passed"], false);
+    assert_eq!(results["verdict"]["undecided"], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not be judged"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_wrong_answer_beside_a_provider_failure_is_still_exit_8() {
+    // The first case is answered wrongly. Every request after that fails.
+    let mut rounds = vec![Round::text("I can't help with that.")];
+    rounds.extend(vec![Round::server_error(); 16]);
+    let server = MockServer::start(rounds).await;
+    let dir = project(&server, &refund_and_cancel());
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    // Even with the lost run counted as a pass, the bar is missed.
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["cases"][0]["trials"][0]["passed"], false);
+    assert_eq!(results["cases"][0]["trials"][0]["error"], Value::Null);
+    assert_eq!(
+        results["cases"][1]["trials"][0]["error"]["kind"],
+        "provider"
+    );
+    assert_eq!(results["verdict"].get("undecided"), None);
+}
+
+#[tokio::test]
+async fn a_case_that_checks_nothing_is_refused_before_any_model_is_called() {
+    let server = MockServer::start(vec![]).await;
+    let cases = [
+        json!({ "id": "checked", "input": "hello", "expect": { "contains": "hi" } }),
+        json!({ "id": "unchecked", "input": "hello", "params": { "tier": "Gold" } }),
+    ];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(mock_llm::only_an_error(&output.stdout), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("case 'unchecked' has no checks"),
+        "{stderr}"
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_grader_alone_is_enough_to_judge_a_case_with_no_checks() {
+    let server = MockServer::start(vec![Round::text("It takes 5 days.")]).await;
+    let cases = [json!({ "id": "only", "input": "hello", "params": { "tier": "Gold" } })];
+    let dir = project(&server, &cases);
+
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "eval",
+            "support",
+            "--dataset",
+            "cases.jsonl",
+            "--grader",
+            "grep -q days",
+            "--grader-timeout",
+            "30",
+        ],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(results_on_stdout(&output)["summary"]["passed"], 1);
 }
 
 #[cfg(unix)]
