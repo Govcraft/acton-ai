@@ -116,6 +116,22 @@ pub async fn execute<'a>(
     // the approval desk once it is up.
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
     let trust = Trust::resolve(trust, Some(&defaults), interactive)?;
+    if interactive {
+        // An image belongs to one message, and in the interactive loop
+        // there is not one yet. Refusing is better than attaching it to
+        // whatever happens to be typed first.
+        if !args.images.is_empty() {
+            return Err(CliError::request(
+                "--image needs a message to go with: add --message \"...\" or pipe the \
+                 message on stdin",
+            ));
+        }
+        // The chat draws on an empty window. It is emptied here, before
+        // the launch says anything: a warning about the configuration or
+        // the model then stays on the screen, above the banner. A mistake
+        // found above this line is reported on the window as it was.
+        crate::cli::chat_ui::start_on_an_empty_window();
+    }
     let rt = CliRuntime::from_config(
         config,
         source.explicit,
@@ -261,16 +277,6 @@ pub async fn execute<'a>(
             if !OutputWriter::stdin_is_tty() {
                 return Err(CliError::no_input());
             }
-            // An image belongs to one message, and in the interactive loop
-            // there is not one yet. Refusing is better than attaching it to
-            // whatever happens to be typed first.
-            if !args.images.is_empty() {
-                return Err(CliError::request(
-                    "--image needs a message to go with: add --message \"...\" or pipe the \
-                     message on stdin",
-                ));
-            }
-
             tracing::info!(mode = "interactive", "entering chat loop");
             // Drive the richer CLI REPL: reedline line editor, persistent
             // per-session history, slash commands, styled labels + spinner.
@@ -289,7 +295,6 @@ pub async fn execute<'a>(
                 sandboxed: rt.ai.sandbox_config().is_some(),
                 instruction_files: rt.context_sources().len(),
             };
-            crate::cli::chat_ui::start_on_an_empty_window();
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
 
             // Per-turn persistence: each finished turn (and its tool-result
