@@ -41,8 +41,13 @@ const AI: [&str; 2] = ["▄▀█ █", "█▀█ █"];
 /// The space between the two words, and between the name and the version.
 const LETTER_GAP: &str = "  ";
 
-/// The width assumed for a terminal that does not say how wide it is.
-const USUAL_WIDTH: usize = 80;
+/// The size assumed for a terminal that does not say how large it is.
+const USUAL_SIZE: (usize, usize) = (80, 24);
+
+/// The fewest rows a window has for the block letters to get an empty row
+/// above and below them. A shorter window needs its rows for the
+/// conversation.
+const ROOMY_HEIGHT: usize = 16;
 
 /// Information the banner needs from the caller. Kept as plain data so the
 /// banner remains trivially testable and free of runtime dependencies.
@@ -245,20 +250,27 @@ fn flow(items: Vec<Row>, separator: &str, width: usize) -> Vec<Row> {
     rows
 }
 
-/// The banner's lines for a terminal `width` columns wide: the name, the
-/// facts in their two groups, and where to find the commands.
+/// The banner's lines for a terminal of `width` columns and `height` rows:
+/// the name, the facts in their two groups, and where to find the commands.
 ///
-/// A window too narrow for the block letters gets the name in ordinary
-/// ones, and so does a terminal that could not draw them.
+/// The block letters stand clear of what is above and below them by an
+/// empty row each, unless the window is short. A window too narrow for them
+/// gets the name in ordinary letters, and so does a terminal that could not
+/// draw them.
 fn startup_lines(
     info: &BannerInfo<'_>,
     workspace: &str,
     glyphs: Glyphs,
-    width: usize,
+    (width, height): (usize, usize),
     colors: bool,
 ) -> Vec<String> {
     let mut rows: Vec<Row> = Vec::new();
     match block_name(glyphs, width) {
+        Some(name) if height >= ROOMY_HEIGHT => {
+            rows.push(Row::default());
+            rows.extend(name);
+            rows.push(Row::default());
+        }
         Some(name) => rows.extend(name),
         None => rows.push(
             Row::default()
@@ -297,9 +309,9 @@ pub fn print_startup(info: &BannerInfo<'_>, output: &OutputWriter, theme: &Theme
         return;
     }
 
-    let width = match crossterm::terminal::size() {
-        Ok((width, _)) if width > 0 => usize::from(width),
-        _ => USUAL_WIDTH,
+    let size = match crossterm::terminal::size() {
+        Ok((width, height)) if width > 0 && height > 0 => (usize::from(width), usize::from(height)),
+        _ => USUAL_SIZE,
     };
     let term = std::env::var("TERM").ok();
     let workspace = shown_path(info.workspace, dirs::home_dir().as_deref());
@@ -307,7 +319,7 @@ pub fn print_startup(info: &BannerInfo<'_>, output: &OutputWriter, theme: &Theme
         info,
         &workspace,
         Glyphs::for_terminal(term.as_deref()),
-        width,
+        size,
         theme.colors_enabled,
     ) {
         eprintln!("{line}");
@@ -374,12 +386,18 @@ mod tests {
         }
     }
 
+    /// The banner without colours in a window `width` columns wide and too
+    /// short for the empty rows around the block letters.
     fn plain(width: usize, glyphs: Glyphs) -> Vec<String> {
+        plain_in((width, ROOMY_HEIGHT - 1), glyphs)
+    }
+
+    fn plain_in(size: (usize, usize), glyphs: Glyphs) -> Vec<String> {
         startup_lines(
             &info(Path::new("/work/acton-ai")),
             "~/code/acton-ai",
             glyphs,
-            width,
+            size,
             false,
         )
     }
@@ -396,6 +414,26 @@ mod tests {
                 "Type /help for commands, Ctrl+D to exit.".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn the_block_letters_have_an_empty_row_above_and_below_in_a_window_with_room() {
+        let short = plain(80, Glyphs::Blocks);
+        let roomy = plain_in((80, ROOMY_HEIGHT), Glyphs::Blocks);
+
+        assert_eq!(roomy[0], "");
+        assert_eq!(roomy[1..3], short[..2]);
+        assert_eq!(roomy[3], "");
+        assert_eq!(roomy[4..], short[2..]);
+    }
+
+    #[test]
+    fn the_name_in_ordinary_letters_has_no_empty_rows_around_it() {
+        for glyphs in [Glyphs::Blocks, Glyphs::Ascii] {
+            let lines = plain_in((30, 50), glyphs);
+            assert_eq!(lines[0], format!("acton-ai {VERSION}"));
+            assert!(lines.iter().all(|line| !line.is_empty()), "{lines:?}");
+        }
     }
 
     #[test]
@@ -477,7 +515,7 @@ mod tests {
                 &info(Path::new("/work/acton-ai")),
                 "~/code/acton-ai",
                 Glyphs::Blocks,
-                width,
+                (width, ROOMY_HEIGHT - 1),
                 true,
             );
             let mut terminal = vt100::Parser::new(12, 80, 0);
@@ -517,7 +555,7 @@ mod tests {
         several.provider_count = 3;
         several.instruction_files = 2;
 
-        let lines = startup_lines(&several, "/work/acton-ai", Glyphs::Blocks, 100, false);
+        let lines = startup_lines(&several, "/work/acton-ai", Glyphs::Blocks, (100, 10), false);
 
         assert!(lines[2].ends_with("provider gemma (+2 more)"), "{lines:?}");
         assert!(lines[3].ends_with("AGENTS.md x2"), "{lines:?}");

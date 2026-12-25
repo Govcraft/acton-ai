@@ -378,7 +378,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The interactive chat starts with the name in block letters two rows high,
-  "ACTON" in the violet of the website's logo. The facts under it are the
+  "ACTON" in the violet of the website's logo, with an empty row above and
+  below them in a window of at least 16 rows. The facts under it are the
   same as before, set as `session dev (resumed, 46 msg) · provider gemma`
   and `~/code/app · approval ask · sandbox on · AGENTS.md`, and move to the
   next row where the window is too narrow for them. A window under about 35
