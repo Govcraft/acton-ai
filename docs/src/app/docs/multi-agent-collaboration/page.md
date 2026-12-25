@@ -4,13 +4,19 @@ title: Multi-Agent Collaboration
 
 Acton AI lets you orchestrate multiple specialized agents that collaborate to solve complex tasks. Because every agent is an actor, they run concurrently with built-in fault isolation -- one agent crashing never takes down another.
 
-This guide covers the high-level prompt-chaining pattern, the low-level agent actor API with per-agent tool configuration, and the delegation tracking system for coordinating work between agents.
+This guide covers three ways to combine agents: chaining prompts yourself, running agents as actors with their own tools, and letting one agent call another as a tool.
 
 ---
 
 ## How agents collaborate
 
-Use distinct system prompts to assign roles to successive requests. For independently running actors, send messages between agents and register tools with each agent. The application coordinates the workflow.
+| You want | Use |
+|---|---|
+| Your code to decide each step and pass results along | Pattern 1, prompt chaining |
+| Long-lived agents, each limited to its own tools | Pattern 2, agent actors |
+| The model to decide when a specialist is needed | Pattern 3, delegation |
+
+In the first two the application coordinates the workflow. In the third a model does: it is offered other agents as tools and calls them when it sees fit.
 
 ---
 
@@ -184,7 +190,7 @@ An agent keeps prompts, final answers and messages from other agents in its hist
 Use an envelope that carries your own address, and handle the answer like any other message:
 
 ```rust
-coordinator.mutate_on::<Delegate>(|actor, ctx| {
+coordinator.mutate_on::<ReadTheReadme>(|actor, ctx| {
     let reader = actor.model.reader.as_ref().expect("wired before start");
     let request = ctx.new_envelope(&reader.reply_address());
     Reply::pending(async move { request.send(UserPrompt::new("Read README.md")).await })
@@ -200,108 +206,127 @@ An agent offers the model only the tools its `AgentConfig` names, and a call to 
 
 ---
 
-## Agent delegation with DelegatedTask
+## Pattern 3: Delegation (one agent calls another)
 
-For complex workflows where agents need to assign work to each other, Acton AI provides a formal delegation system through `DelegatedTask` and `DelegationTracker`.
-
-### Task lifecycle
-
-A delegated task moves through these states:
-
-```text
-Pending --> Accepted --> Completed
-                    \-> Failed
-```
-
-| State | Meaning |
-|---|---|
-| `Pending` | Task sent, awaiting acceptance |
-| `Accepted` | Target agent accepted the task |
-| `Completed` | Task finished successfully with a result |
-| `Failed` | Task failed with an error message |
-
-### Creating and tracking tasks
+A `Delegate` offers an agent to a model as a tool. The model calls it with a task, the agent runs the task as a turn of its own, and the agent's final answer comes back as the tool's result.
 
 ```rust
-use acton_ai::agent::delegation::{
-    DelegatedTask, DelegatedTaskState, DelegationTracker,
-};
-use acton_ai::types::{AgentId, TaskId};
+use acton_ai::prelude::*;
 use std::time::Duration;
 
-let mut tracker = DelegationTracker::new();
+let researcher = Agent::create(
+    &ai,
+    AgentConfig::new("You find facts.")
+        .with_name("researcher")
+        .with_tools(&["web_fetch"]),
+)?
+.start()
+.await;
 
-// Create a task delegated to another agent
-let task_id = TaskId::new();
-let target_agent = AgentId::new();
-let task = DelegatedTask::new(
-    task_id.clone(),
-    target_agent,
-    "code_review".to_string(),
-)
-.with_deadline(Duration::from_secs(60));
+let response = ai
+    .prompt("How many people live in France, and what is 15% of that?")
+    .system("Ask the researcher for facts. Do not guess them.")
+    .with_delegate(
+        Delegate::new("researcher", "Finds facts on the web.", &researcher)
+            .timeout(Duration::from_secs(120)),
+    )
+    .collect()
+    .await?;
+```
 
-// Track the outgoing task
-tracker.track_outgoing(task);
+The calling model sees a tool named `researcher` that takes one string, `task`. Its result is a JSON object with the agent's `answer` and a `truncated` flag, which is `true` when the agent ran out of tokens mid-answer.
 
-// Later, when the target agent completes the task:
-if let Some(task) = tracker.get_outgoing_mut(&task_id) {
-    task.accept();
-    task.complete(serde_json::json!({
-        "review": "Looks good, approved.",
-        "issues": 0
-    }));
+An agent can be given delegates too, so it can call other agents while it works:
+
+```rust
+let lead = AgentConfig::new("You answer questions. Use your specialists.")
+    .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher))
+    .with_delegate(Delegate::new("analyst", "Does arithmetic exactly.", &analyst));
+let lead = Agent::create(&ai, lead)?.start().await;
+```
+
+`ConversationBuilder::with_delegate` offers an agent on every turn of a conversation.
+
+### Every task starts clean
+
+The called agent sees its own system prompt and the task. It does not see the caller's conversation, earlier tasks, or its own chat history. The same task is therefore the same input every time, and tasks can run side by side without affecting each other. Write the task so it stands alone, and tell the calling model to do the same in the delegate's description or its system prompt.
+
+### What covers a delegated task
+
+A task is an ordinary turn, so everything that governs a turn governs it.
+
+| Concern | What happens |
+|---|---|
+| Tools | The agent uses only the tools in its own `AgentConfig`. It may have tools its caller lacks. |
+| Approval | Each of the agent's tool calls passes the runtime's `ToolPolicy` and approval hook. `ToolInvocation::agent` names the agent, and `delegated_by` the turn that called it. |
+| Per-turn caps | A `cap_per_turn` counts the caller and every agent below it together, including agents that work at the same time. Delegating does not reset a cap. A call that is waiting on an approval holds its place until it is decided. |
+| Spending | The budget is checked before each of the agent's requests. Its usage is in the runtime's totals. |
+| Failure | The caller's model gets a tool error with the reason, and its turn carries on. |
+| Timeout | `Delegate::timeout`, ten minutes by default, replaces the caller's `tool_timeout` for the call. Time the agent's tools spend waiting on an approval hook does not count. When time is up, the agent's turn and its tools stop. |
+| Cancellation | When the caller's turn is cancelled, every task below it stops. |
+| Overlap | Calls to a delegate run one at a time unless you call `.parallel()` on it. |
+| Pause and drain | A turn that is already running may still delegate. New turns are refused as usual. |
+| Crash recovery | A task that was in flight when the process died is reported to the caller as uncertain and is not run again. |
+
+### Agents that call each other
+
+Two agents can each hold a delegate for the other. Neither exists when the other is configured, so add the second link once both are running:
+
+```rust
+let critic = Agent::create(&ai, critic_config)?.start().await;
+let writer = Agent::create(
+    &ai,
+    writer_config.with_delegate(Delegate::new("critic", "Reviews a draft.", &critic)),
+)?
+.start()
+.await;
+
+let added = critic
+    .ask(AddDelegate::new(Delegate::new("writer", "Rewrites a draft.", &writer)))
+    .await?;
+added.result?;
+```
+
+A chain of delegations stops three agents below the turn a caller started. The call that would go deeper fails with an error the model can read. `Delegate::max_depth` changes the limit for calls to that delegate.
+
+### Following delegated work
+
+The audit trail and the run record say whose work each entry was.
+
+- **Audit trail:** the delegation is one tool entry. The agent's turn and each of its tool calls are entries too, with `agent` and `delegated_by` set. Following `delegated_by` leads from any call back to the turn a caller started. Entries without them are written as before, so existing trails still verify.
+- **Run record:** a `RunRecorder` on the caller's prompt also captures the agent's requests and tool calls, each carrying the same two fields. `RunRecord::final_text` and `messages` stay the caller's own.
+
+```rust
+let recorder = ai.record_run().await;
+let response = ai
+    .prompt("...")
+    .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher))
+    .record(&recorder)
+    .collect()
+    .await?;
+
+for round in &recorder.finish().await?.rounds {
+    let who = round.agent.as_deref().unwrap_or("caller");
+    println!("{who}: {} tokens", round.usage.input_tokens + round.usage.output_tokens);
 }
-
-// Check pending work
-println!("Pending tasks: {}", tracker.pending_outgoing_count());
 ```
 
-### Tracking incoming tasks
+### Tasks sent as messages
 
-Agents can also track tasks delegated _to_ them:
+An actor that is not a model can hand an agent work with `IncomingTask`. The agent runs it the same way and broadcasts the outcome, so subscribe to hear it.
 
 ```rust
-// When this agent receives a task from another agent
-let from_agent = AgentId::new();
-let incoming_task_id = TaskId::new();
+handle.subscribe::<TaskCompleted>().await;
+handle.subscribe::<TaskFailed>().await;
 
-tracker.track_incoming(
-    incoming_task_id.clone(),
-    from_agent,
-    "code_review".to_string(),
-);
-
-// Accept the task
-tracker.accept_incoming(&incoming_task_id);
-
-// After completing the work, remove it
-tracker.remove_incoming(&incoming_task_id);
+let task = IncomingTask::new(my_id, "code_review", serde_json::json!("fn main() {}"))
+    .with_deadline(Duration::from_secs(60));
+reviewer.send(task).await;
 ```
 
-### Deadline monitoring
+The agent broadcasts `TaskAccepted`, then `TaskCompleted` with the same `answer` and `truncated` fields, or `TaskFailed` with the reason. A task whose deadline passes fails and its turn stops.
 
-Tasks can have optional deadlines. Use `is_overdue()` to detect tasks that have exceeded their time limit:
-
-```rust
-let task = DelegatedTask::new(task_id, agent_id, "analysis".to_string())
-    .with_deadline(Duration::from_secs(30));
-
-// ... time passes ...
-
-if task.is_overdue() {
-    eprintln!("Task {} exceeded deadline!", task.task_type);
-}
-```
-
-### Cleanup
-
-Use `cleanup_completed` to remove terminal tasks from the tracker:
-
-```rust
-// Remove all completed and failed tasks
-tracker.cleanup_completed();
-```
+`DelegationTracker` and `DelegatedTask` are plain bookkeeping types for code that wants to keep its own list of tasks it sent. They do not run anything.
 
 ---
 
@@ -332,63 +357,33 @@ assert!(!state.is_terminal());        // true only for Stopping
 
 ## Practical example: research team
 
-Here is a complete multi-agent workflow that demonstrates sequential delegation with tool usage. You can find the full runnable version at `examples/multi_agent.rs`.
+`examples/multi_agent.rs` is a complete, runnable version of Pattern 3. A lead model is offered a researcher, which may use `web_fetch`, and an analyst, which may use `calculate`. The lead has no tools of its own.
 
 ```rust
-use acton_ai::prelude::*;
-use std::io::Write;
+let answer = runtime
+    .prompt(question)
+    .system(
+        "You lead a small team. Ask the researcher for facts and the analyst for \
+         any arithmetic; do neither yourself. Each of them sees only the task you \
+         write, so put everything they need into it.",
+    )
+    .with_delegate(
+        Delegate::new("researcher", "Finds facts on the web.", &researcher)
+            .timeout(Duration::from_secs(120)),
+    )
+    .with_delegate(
+        Delegate::new("analyst", "Does arithmetic exactly.", &analyst)
+            .timeout(Duration::from_secs(60)),
+    )
+    .record(&recorder)
+    .collect()
+    .await?;
+```
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let runtime = ActonAI::builder()
-        .app_name("multi-agent-research")
-        .from_config()?
-        .with_builtin_tools(&["web_fetch", "calculate"])
-        .launch()
-        .await?;
+The example ends by printing, from the run record, which agent made each tool call and how many tokens each used.
 
-    let question = "What is the population of the USA, and what's 15% of that?";
-
-    // Step 1: Researcher fetches data
-    let research = runtime
-        .prompt("Find the USA population using web_fetch.")
-        .system("You are a research specialist. Use web_fetch to find facts.")
-        .use_builtins()
-        .on_token(|t| { print!("{t}"); std::io::stdout().flush().ok(); })
-        .collect()
-        .await?;
-
-    // Step 2: Analyst runs calculations
-    let analysis = runtime
-        .prompt(&format!(
-            "Research: '{}'\nCalculate 15% of the population using calculate.",
-            research.text
-        ))
-        .system("You are a data analyst. Always use the calculate tool.")
-        .use_builtins()
-        .collect()
-        .await?;
-
-    // Step 3: Coordinator synthesizes
-    let answer = runtime
-        .prompt(&format!(
-            "Research: {}\nAnalysis: {}\nQuestion: {}\n\nSynthesize a final answer.",
-            research.text, analysis.text, question
-        ))
-        .system("Combine specialist findings into a clear, concise answer.")
-        .collect()
-        .await?;
-
-    println!("\nFinal: {}", answer.text);
-    println!(
-        "Tool calls: research={}, analysis={}, synthesis={}",
-        research.tool_calls.len(),
-        analysis.tool_calls.len(),
-        answer.tool_calls.len()
-    );
-
-    Ok(())
-}
+```bash
+cargo run --example multi_agent
 ```
 
 ---

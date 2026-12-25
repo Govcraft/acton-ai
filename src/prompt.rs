@@ -66,6 +66,7 @@ mod caller;
 mod collector;
 mod driver;
 mod machine;
+mod origin;
 pub mod portable;
 mod tool_call;
 mod turn;
@@ -75,6 +76,7 @@ use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
+pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
 pub(crate) use turn::start_turns;
 use turn::Prepared;
@@ -182,6 +184,15 @@ use crate::tools::ToolFuture;
 pub trait ToolExecutorFn: Send + Sync {
     /// Executes the tool with the given arguments.
     fn call(&self, args: serde_json::Value) -> ToolFuture;
+
+    /// The agent this tool stands for, when it is a
+    /// [`Delegate`](crate::agent::Delegate).
+    ///
+    /// A turn sends such a call to the agent instead of running
+    /// [`call`](Self::call). Every other tool leaves this as it is.
+    fn delegate(&self) -> Option<&crate::agent::Delegate> {
+        None
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -338,6 +349,15 @@ impl SharedToolSpec {
         }
     }
 
+    /// Builds the tool that offers an agent, as
+    /// [`PromptBuilder::with_delegate`] does.
+    pub(crate) fn from_delegate(delegate: crate::agent::Delegate) -> Self {
+        Self {
+            definition: delegate.definition(),
+            executor: Arc::new(crate::agent::DelegateExecutor(delegate)),
+        }
+    }
+
     /// The name the model calls this tool by.
     pub(crate) fn name(&self) -> &str {
         &self.definition.name
@@ -486,6 +506,8 @@ pub struct PromptBuilder {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where the turn writes its full record, when the caller asked for one.
     recorder: Option<crate::record::RunRecorder>,
+    /// The agent running the turn and the call that delegated it, if any.
+    origin: Origin,
 }
 
 impl PromptBuilder {
@@ -514,6 +536,7 @@ impl PromptBuilder {
             turn_id: None,
             context_sources: Vec::new(),
             recorder: None,
+            origin: Origin::default(),
         }
     }
 
@@ -822,6 +845,33 @@ impl PromptBuilder {
             executor: Arc::new(TraitToolExecutor { tool }),
             on_result: None,
         });
+        self
+    }
+
+    /// Offers an agent to the model as a tool.
+    ///
+    /// The model calls it with a task, the agent runs the task as a turn of
+    /// its own, and the agent's final answer is the tool's result. See
+    /// [`Delegate`](crate::agent::Delegate) for what covers the agent's work.
+    ///
+    /// ```rust,ignore
+    /// let response = runtime
+    ///     .prompt("How many people live in France, and what is 15% of that?")
+    ///     .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher))
+    ///     .collect()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn with_delegate(mut self, delegate: crate::agent::Delegate) -> Self {
+        self.tools
+            .push(SharedToolSpec::from_delegate(delegate).to_tool_spec());
+        self
+    }
+
+    /// Says which agent runs this turn, and for which call.
+    #[must_use]
+    pub(crate) fn origin(mut self, origin: Origin) -> Self {
+        self.origin = origin;
         self
     }
 
@@ -1471,6 +1521,7 @@ impl PromptBuilder {
             turn_id: _,
             context_sources: _,
             recorder,
+            origin,
         } = self;
 
         // Resolve the provider handle
@@ -1691,9 +1742,16 @@ impl PromptBuilder {
             tool_timeout: tool_timeout.filter(|limit| !limit.is_zero()),
             tool_definitions,
             sampling,
-            counts: crate::policy::TurnCounts::new(),
+            // A delegated turn starts from what the turns above it have
+            // used, so delegating does not reset a cap.
+            counts: origin
+                .delegation
+                .as_ref()
+                .map(|delegation| delegation.counts.clone())
+                .unwrap_or_default(),
             resumed,
             recorder,
+            origin,
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
     }
@@ -1771,6 +1829,7 @@ struct TurnAuditContext {
     provider: String,
     model: String,
     context_sources: Vec<crate::audit::ContextSource>,
+    origin: Origin,
 }
 
 impl TurnAuditContext {
@@ -1794,6 +1853,8 @@ impl TurnAuditContext {
             model: self.model.clone(),
             usage,
             context_sources: self.context_sources.clone(),
+            agent: self.origin.agent.clone(),
+            delegated_by: self.origin.delegated_by().cloned(),
         })
     }
 

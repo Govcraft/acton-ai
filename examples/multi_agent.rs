@@ -1,17 +1,19 @@
-//! Example: Multi-Agent Research Team
+//! Example: a lead that delegates to two specialist agents
 //!
-//! A complete end-to-end example demonstrating:
-//! - Multi-agent collaboration with role-based specialists
-//! - Built-in tool usage (web_fetch, calculate)
-//! - Sequential task delegation and result collection
-//! - LLM-powered task processing and synthesis
+//! The lead model is given two tools, `researcher` and `analyst`. Each is an
+//! [`Agent`] with its own system prompt and its own tools, offered to the lead
+//! through a [`Delegate`]. The lead decides when to call them and what to
+//! ask; nothing in this file passes one answer on to the next.
 //!
-//! ## Scenario
+//! - **Researcher**: may use `web_fetch`, and nothing else.
+//! - **Analyst**: may use `calculate`, and nothing else.
+//! - **Lead**: has no tools of its own, only the two agents.
 //!
-//! A user asks a question. The coordinator orchestrates specialists:
-//! - **Researcher**: Uses `web_fetch` tool to find information
-//! - **Analyst**: Uses `calculate` tool for numerical analysis
-//! - **Coordinator**: Synthesizes findings into a final answer
+//! Each task an agent is given runs as a turn of its own, from a clean
+//! context. The runtime's tool policy, approval hook, budget and audit trail
+//! cover those turns exactly as they cover the lead's. A `RunRecorder` on
+//! the lead's prompt captures the specialists' work too, and the summary at
+//! the end is printed from it.
 //!
 //! # Configuration
 //!
@@ -34,40 +36,10 @@
 //! ```
 
 use acton_ai::prelude::*;
+use acton_ai::record::{RunRecord, ToolResult};
 use colored::Colorize;
 use std::io::Write;
-
-/// Summarize a tool result for display.
-fn summarize_tool_result(tool_name: &str, result: &Result<serde_json::Value, String>) -> String {
-    match result {
-        Ok(value) => match tool_name {
-            "web_fetch" => {
-                let status = value
-                    .get("status_code")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let size = value
-                    .get("body_length")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                format!("(HTTP {} - {} bytes)", status, size)
-            }
-            "calculate" => {
-                let expr = value
-                    .get("expression")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let result = value
-                    .get("formatted")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                format!("({} = {})", expr, result)
-            }
-            _ => "(OK)".to_string(),
-        },
-        Err(e) => format!("(Error: {})", e),
-    }
-}
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -76,45 +48,75 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("{}", "Loading configuration from acton-ai.toml...".dimmed());
     eprintln!();
 
-    // Launch ActonAI runtime from config file
-    // Register web_fetch and calculate builtins for the agents
+    // The runtime holds every tool any agent here may be given. With
+    // `manual_builtins`, a prompt gets none of them unless it asks, which
+    // leaves the lead with its two agents and nothing else.
     let runtime = ActonAI::builder()
         .app_name("multi-agent-research")
         .from_config()?
         .with_builtin_tools(&["web_fetch", "calculate"])
+        .manual_builtins()
         .launch()
         .await?;
 
-    // The user's question
-    let user_question = "What is the population of USA, and what's 15% of that number?";
-    println!("{} {}\n", "User:".white().bold(), user_question);
-
-    // === Step 1: Researcher Agent ===
-    // The researcher uses the web_fetch tool to find factual information
-    println!(
-        "{} {}",
-        "[Researcher]".blue().bold(),
-        "Fetching population data from the web...".dimmed()
-    );
-
-    // Build the research prompt dynamically from the user's question
-    let research_prompt = format!(
-        "The user asked: \"{}\"\n\n\
-         Find the population data needed to answer this question. \
-         Use the web_fetch tool to fetch from https://restcountries.com/v3.1/name/{{country}} \
-         (replace {{country}} with the appropriate country name from the question). \
-         Extract the population from the JSON response.",
-        user_question
-    );
-
-    let research_result = runtime
-        .prompt(&research_prompt)
-        .system(
-            "You are a research specialist. Your job is to find factual information. \
-             Use the web_fetch tool to retrieve data from URLs. \
-             After getting the response, extract and summarize the key facts found.",
+    // Two specialists. Each can use only the tools named in its own config.
+    let researcher = Agent::create(
+        &runtime,
+        AgentConfig::new(
+            "You are a research specialist. Use the web_fetch tool to retrieve data from \
+             URLs. Country facts are at https://restcountries.com/v3.1/name/{country}. \
+             Answer with the facts you found and where they came from.",
         )
-        .use_builtins()
+        .with_name("researcher")
+        .with_tools(&["web_fetch"]),
+    )?
+    .start()
+    .await;
+
+    let analyst = Agent::create(
+        &runtime,
+        AgentConfig::new(
+            "You are a data analyst. ALWAYS use the calculate tool for arithmetic. \
+             Answer with the result and the expression you evaluated.",
+        )
+        .with_name("analyst")
+        .with_tools(&["calculate"]),
+    )?
+    .start()
+    .await;
+
+    let question = "What is the population of the USA, and what is 15% of that number?";
+    println!("{} {}\n", "User:".white().bold(), question);
+
+    // The lead is offered the two agents as tools and decides how to use
+    // them. A task that takes longer than its limit is stopped, and the lead
+    // is told.
+    let recorder = runtime.record_run().await;
+    let answer = runtime
+        .prompt(question)
+        .system(
+            "You lead a small team. Ask the researcher for facts and the analyst for \
+             any arithmetic; do neither yourself. Each of them sees only the task you \
+             write, so put everything they need into it. Then answer the user in two \
+             or three sentences.",
+        )
+        .with_delegate(
+            Delegate::new(
+                "researcher",
+                "Finds facts on the web. Give it one question to answer.",
+                &researcher,
+            )
+            .timeout(Duration::from_secs(120)),
+        )
+        .with_delegate(
+            Delegate::new(
+                "analyst",
+                "Does arithmetic exactly. Give it the numbers and what to compute.",
+                &analyst,
+            )
+            .timeout(Duration::from_secs(60)),
+        )
+        .record(&recorder)
         .on_token(|token| {
             print!("{token}");
             std::io::stdout().flush().ok();
@@ -123,121 +125,51 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     println!("\n");
 
-    // === Step 2: Analyst Agent ===
-    // The analyst uses the calculate tool to perform numerical analysis
-    println!(
-        "{} {}",
-        "[Analyst]".magenta().bold(),
-        "Calculating 15% of the population...".dimmed()
-    );
-    let analysis_prompt = format!(
-        "The user's original question: \"{}\"\n\n\
-         Research findings: '{}'\n\n\
-         Calculate 15% of the population mentioned in the research using the calculate tool. \
-         Use the actual number from the research (e.g., population * 0.15).",
-        user_question, research_result.text
-    );
-
-    let analysis_result = runtime
-        .prompt(&analysis_prompt)
-        .system(
-            "You are a data analyst. Your job is to perform calculations and interpret numbers. \
-             ALWAYS use the calculate tool for any math operations. \
-             After getting the result, explain what the number means.",
-        )
-        .use_builtins()
-        .on_token(|token| {
-            print!("{token}");
-            std::io::stdout().flush().ok();
-        })
-        .collect()
-        .await?;
-    println!("\n");
-
-    // === Step 3: Coordinator Agent ===
-    // The coordinator synthesizes the findings into a coherent answer
-    println!(
-        "{} {}",
-        "[Coordinator]".green().bold(),
-        "Synthesizing final answer...".dimmed()
-    );
-    let synthesis_prompt = format!(
-        "Combine these specialist findings into a clear, concise answer:\n\n\
-         Research findings: {}\n\n\
-         Analysis findings: {}\n\n\
-         Original question: {}",
-        research_result.text, analysis_result.text, user_question
-    );
-
-    let final_answer = runtime
-        .prompt(&synthesis_prompt)
-        .system(
-            "You are a coordinator who synthesizes information from specialists. \
-             Combine the research and analysis into a single, clear answer. \
-             Be concise and direct. Include both the population and the calculated percentage.",
-        )
-        .on_token(|token| {
-            print!("{token}");
-            std::io::stdout().flush().ok();
-        })
-        .collect()
-        .await?;
-    println!("\n");
-
-    // === Summary ===
     println!("{}", "=========================".dimmed());
-
-    // Tool usage summary
-    println!("{}", "Tool usage:".cyan().bold());
+    summarize(&recorder.finish().await?);
     println!(
-        "  {} {} tool calls",
-        "Research:".blue(),
-        research_result.tool_calls.len().to_string().green()
-    );
-    for tc in &research_result.tool_calls {
-        let result_summary = summarize_tool_result(&tc.name, &tc.result);
-        println!("    - {} {}", tc.name.yellow(), result_summary.dimmed());
-    }
-    println!(
-        "  {} {} tool calls",
-        "Analysis:".magenta(),
-        analysis_result.tool_calls.len().to_string().green()
-    );
-    for tc in &analysis_result.tool_calls {
-        let result_summary = summarize_tool_result(&tc.name, &tc.result);
-        println!("    - {} {}", tc.name.yellow(), result_summary.dimmed());
-    }
-    println!(
-        "  {} {} tool calls",
-        "Synthesis:".green(),
-        final_answer.tool_calls.len().to_string().green()
-    );
-    println!();
-
-    // Token usage summary
-    println!("{}", "Token usage:".cyan().bold());
-    println!(
-        "  {}  {} tokens",
-        "Research:".blue(),
-        research_result.token_count.to_string().green()
-    );
-    println!(
-        "  {}  {} tokens",
-        "Analysis:".magenta(),
-        analysis_result.token_count.to_string().green()
-    );
-    println!(
-        "  {} {} tokens",
-        "Synthesis:".green(),
-        final_answer.token_count.to_string().green()
-    );
-    let total =
-        research_result.token_count + analysis_result.token_count + final_answer.token_count;
-    println!(
-        "  {}     {} tokens",
-        "Total:".cyan().bold(),
-        total.to_string().green().bold()
+        "\n{} {} delegated tasks",
+        "Lead:".green().bold(),
+        answer.tool_calls.len().to_string().green()
     );
 
+    runtime.shutdown().await?;
     Ok(())
+}
+
+/// Prints who did what, from the record of the run.
+fn summarize(record: &RunRecord) {
+    println!("{}", "Who did what:".cyan().bold());
+    for call in &record.tool_calls {
+        let who = call.agent.as_deref().unwrap_or("lead");
+        let outcome = match &call.result {
+            ToolResult::Ok(_) => "ok".green(),
+            ToolResult::Error(error) => format!("failed: {error}").red(),
+        };
+        println!(
+            "  {:<11} {} {} {}",
+            format!("[{who}]").blue(),
+            call.name.yellow(),
+            format!("({} ms)", call.duration_ms).dimmed(),
+            outcome
+        );
+    }
+
+    println!("{}", "Tokens:".cyan().bold());
+    for who in ["lead", "researcher", "analyst"] {
+        let rounds = record
+            .rounds
+            .iter()
+            .filter(|round| round.agent.as_deref().unwrap_or("lead") == who);
+        let (requests, tokens) = rounds.fold((0, 0), |(requests, tokens), round| {
+            let used = round.usage.input_tokens + round.usage.output_tokens;
+            (requests + 1, tokens + used)
+        });
+        println!(
+            "  {:<11} {} requests, {} tokens",
+            format!("[{who}]").blue(),
+            requests,
+            tokens.to_string().green()
+        );
+    }
 }
