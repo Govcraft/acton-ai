@@ -20,6 +20,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Tests that panic on purpose print a backtrace, and finding the lines for
+  # it in a build with full debug information has taken a loaded runner more
+  # than five seconds, long enough to fail the test's next wait. Line tables
+  # keep the file and line in every backtrace and leave out the rest, which
+  # also makes the builds and their caches smaller.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   # Fast feedback: lint + test on ubuntu-latest only.
