@@ -231,17 +231,17 @@ impl LiveScreen {
 /// is one change to the screen and one redraw, and the screen never falls
 /// behind the keyboard.
 #[acton_message]
-struct Input {
-    events: Vec<(Event, Instant)>,
+pub(super) struct Input {
+    pub(super) events: Vec<(Event, Instant)>,
     /// The row the terminal says its cursor is on, counted from 0. Asked
     /// when the window changed size, because where a terminal puts its
     /// text in a window of another size is its own choice.
-    cursor_row: Option<u16>,
+    pub(super) cursor_row: Option<u16>,
 }
 
 /// The terminal can no longer be read.
 #[acton_message]
-struct TerminalLost;
+pub(super) struct TerminalLost;
 
 /// Time has passed.
 #[acton_message]
@@ -360,10 +360,10 @@ fn emptied(rows: u16) -> String {
 
 /// Puts the terminal in the mode the chat needs, and back when dropped,
 /// whichever way the chat ends.
-struct TerminalMode;
+pub(super) struct TerminalMode;
 
 impl TerminalMode {
-    fn enter() -> Result<Self, ActonAIError> {
+    pub(super) fn enter() -> Result<Self, ActonAIError> {
         crossterm::terminal::enable_raw_mode().map_err(|error| {
             ActonAIError::prompt_failed(format!("the terminal could not be set up: {error}"))
         })?;
@@ -390,7 +390,7 @@ impl Drop for TerminalMode {
 ///
 /// A terminal that does not say where its cursor is gets the whole window,
 /// so what is on it moves up into the scrollback to make that true.
-fn rows_below_the_cursor(height: u16) -> usize {
+pub(super) fn rows_below_the_cursor(height: u16) -> usize {
     let Ok((column, row)) = crossterm::cursor::position() else {
         return usize::from(height);
     };
@@ -450,7 +450,8 @@ pub(super) async fn run(
         (usize::from(width), usize::from(height)),
         rows_below_the_cursor(height),
         crate::cli::output::OutputWriter::use_colors(),
-    );
+    )
+    .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
     screen.model.history = history_path;
     screen.model.closed = Some(closed.clone());
@@ -742,7 +743,7 @@ const INPUT_BATCH: usize = 4096;
 
 /// Turns what the terminal reports into messages for the screen, until the
 /// chat is over or the terminal is gone.
-fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
+pub(super) fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
     let handle = screen.clone();
     screen.tracker().spawn(async move {
         let mut terminal = EventStream::new();

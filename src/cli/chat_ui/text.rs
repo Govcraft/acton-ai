@@ -19,8 +19,12 @@ pub(crate) enum Tone {
     Dim,
     /// What the eye should land on in a line.
     Strong,
-    /// The prompt mark, keys and the product's one colour.
+    /// Keys, names of commands and what a list is marked with.
     Accent,
+    /// The product's own colour, on the prompt mark and the answer's dot
+    /// and nowhere else: it is fixed, so it is never the colour of words,
+    /// which the person's theme has to keep readable.
+    Brand,
     /// Something finished well.
     Good,
     /// Something failed or was refused.

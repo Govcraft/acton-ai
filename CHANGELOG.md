@@ -667,7 +667,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     same way. The view is drawn on the terminal's other screen, so the
     chat's own lines, the terminal's scrolling and selecting text are not
     touched, and a turn that is running goes on underneath. A question
-    that needs an answer closes the view.
+    that needs an answer closes the view. Ctrl+O pressed right behind an
+    answer to a question takes the answer back, as any other key does. The
+    kept outputs share four megabytes of text: the oldest go first, and the
+    newest stays whatever its size.
+  - The prompt mark and the dot an answer opens with are the violet of
+    the name in the banner, on a terminal that says it has 256 colours.
+    On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
+    Everything else keeps the terminal's own colours.
+  - A first run asks which model to use instead of refusing to start. With
+    no configuration file and no Anthropic key, `acton-ai chat` in a
+    terminal lists what the machine has (an Ollama server and its models,
+    and whether the Anthropic and OpenAI keys are set) and takes the address
+    of any other server that speaks OpenAI's API. The arrow keys choose,
+    Enter selects, Esc goes back or leaves. The answer is written to
+    `./acton-ai.toml` or, for every project, to the configuration
+    directory, and the chat starts with it. A key is never written, a file
+    that exists is never changed, and a server someone types the address
+    of is asked for its models without a key. An Ollama server that is not
+    running or has no models is said so on the question, and Enter looks
+    again. A run with nobody to ask (piped, `--message`, `--json`,
+    `--config`, `--provider`, the classic prompt) gets the same error as
+    before. See [First run](docs/reference/cli.md#first-run).
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and

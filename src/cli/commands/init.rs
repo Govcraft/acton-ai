@@ -147,6 +147,8 @@ fn choose(
     Ok((provider, model))
 }
 
+/// Where a configuration is written: the folder the program runs in, or
+/// the person's own configuration directory.
 pub(crate) fn target_path(global: bool) -> Result<PathBuf, CliError> {
     if !global {
         return Ok(PathBuf::from("acton-ai.toml"));
@@ -172,19 +174,73 @@ fn write(path: &Path, contents: &str, force: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// What a starter configuration says about its one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Starter {
+    /// The provider's name in the file.
+    pub name: &'static str,
+    /// Its `type`.
+    pub kind: &'static str,
+    pub model: String,
+    /// The environment variable its key is read from. The key itself never
+    /// goes into the file.
+    pub key_variable: Option<&'static str>,
+    /// Where the provider is, when that is not implied by its type.
+    pub base_url: Option<String>,
+    /// How long a request may take, for a local server that has to load
+    /// its model first.
+    pub timeout_secs: Option<u32>,
+}
+
+impl Starter {
+    fn of(provider: InitProvider, model: &str) -> Self {
+        let ollama = provider == InitProvider::Ollama;
+        Self {
+            name: provider.name(),
+            kind: provider.name(),
+            model: model.to_string(),
+            key_variable: key_variable(provider),
+            base_url: ollama.then(|| "http://localhost:11434".to_string()),
+            timeout_secs: ollama.then_some(300),
+        }
+    }
+}
+
+/// Writes a starter configuration for the folder the program runs in, or
+/// for every project of the person's. Returns where it was written.
+///
+/// # Errors
+///
+/// Fails when the file exists already, or cannot be written.
+pub(crate) fn write_starter(starter: &Starter, global: bool) -> Result<PathBuf, CliError> {
+    let path = target_path(global)?;
+    write(&path, &render_starter(starter), false)?;
+    Ok(path)
+}
+
 /// The file `init` writes. Quoting goes through the TOML serializer so a
 /// model name cannot break out of its string.
 fn render(provider: InitProvider, model: &str) -> String {
-    let name = provider.name();
-    let model = toml::Value::String(model.to_string());
-    let key_line = key_variable(provider)
+    render_starter(&Starter::of(provider, model))
+}
+
+pub(crate) fn render_starter(starter: &Starter) -> String {
+    let Starter { name, kind, .. } = starter;
+    let quoted = |text: &str| toml::Value::String(text.to_string());
+    let model = quoted(&starter.model);
+    let key_line = starter
+        .key_variable
         .map(|variable| format!("api_key_env = \"{variable}\"\n"))
         .unwrap_or_default();
-    let ollama_lines = if provider == InitProvider::Ollama {
-        "base_url = \"http://localhost:11434\"\ntimeout_secs = 300\n"
-    } else {
-        ""
-    };
+    let address_line = starter
+        .base_url
+        .as_deref()
+        .map(|address| format!("base_url = {}\n", quoted(address)))
+        .unwrap_or_default();
+    let timeout_line = starter
+        .timeout_secs
+        .map(|seconds| format!("timeout_secs = {seconds}\n"))
+        .unwrap_or_default();
     format!(
         r#"# Acton AI configuration, written by `acton-ai init`.
 # `acton-ai config` shows the values in effect and where they came from.
@@ -192,9 +248,9 @@ fn render(provider: InitProvider, model: &str) -> String {
 default_provider = "{name}"
 
 [providers.{name}]
-type = "{name}"
+type = "{kind}"
 model = {model}
-{key_line}{ollama_lines}
+{key_line}{address_line}{timeout_line}
 # The CLI confines its file and shell tools to the directory it runs in, runs
 # shell commands in a sandbox, and asks before a tool changes anything. A run
 # with nobody to ask refuses those tools unless they are approved here.

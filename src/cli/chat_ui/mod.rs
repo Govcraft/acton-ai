@@ -19,6 +19,7 @@ mod receipt;
 pub mod render;
 mod screen;
 mod settings_view;
+pub mod setup;
 mod shell;
 pub mod slash;
 pub mod spinner;
@@ -235,6 +236,13 @@ pub fn formats_answers() -> bool {
 /// Does nothing unless the chat is going to show the pinned input box.
 pub fn start_on_an_empty_window() {
     live::start_on_an_empty_window();
+}
+
+/// Whether this terminal can show the guided setup and the pinned input
+/// box: a real terminal on both ends that can move its cursor.
+#[must_use]
+pub fn pinned() -> bool {
+    live::usable()
 }
 
 /// Run the interactive chat REPL.
