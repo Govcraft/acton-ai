@@ -313,6 +313,13 @@ impl RunRecord {
             ("dispatch", json!(round.dispatch)),
             ("duration_ms", json!(round.duration_ms)),
         ];
+        // Set on the steps of a turn the run delegated to another agent.
+        if let Some(agent) = &round.agent {
+            fields.push(("agent", json!(agent)));
+        }
+        if let Some(delegated_by) = &round.delegated_by {
+            fields.push(("delegated_by", json!(delegated_by)));
+        }
         if let Some(stop_reason) = round.stop_reason {
             fields.push(("stop_reason", json!(stop_reason)));
         }
@@ -504,6 +511,8 @@ mod tests {
         RoundRecord {
             index,
             turn_id: "turn_1".to_string(),
+            agent: None,
+            delegated_by: None,
             correlation_id: format!("request_{index}"),
             provider: "local".to_string(),
             model: "scripted".to_string(),
@@ -570,6 +579,8 @@ mod tests {
     fn ran(round: usize, id: &str, result: ToolResult) -> ToolCallRecord {
         ToolCallRecord {
             turn_id: "turn_1".to_string(),
+            agent: None,
+            delegated_by: None,
             round: Some(round),
             id: id.to_string(),
             name: "bash".to_string(),
