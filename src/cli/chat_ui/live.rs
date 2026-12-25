@@ -50,6 +50,11 @@ const SIGNALS: usize = 32;
 /// taken. Stopping is nearly always immediate; this bounds the rest.
 const STOPPED_TURN_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the last write of a turn's record may take before the chat
+/// goes on without it. The turn is already drawn by then; what waits is
+/// the next message.
+const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
+
 /// What the screen asks of the loop.
 #[derive(Debug)]
 enum Signal {
@@ -793,7 +798,7 @@ impl Chat<'_> {
             Some(Err(failure)) => (Ended::Failed, ChatTurnEnd::Failed(failure)),
             None => (Ended::Stopped, ChatTurnEnd::Stopped),
         };
-        let receipt = match (&self.records, recording) {
+        let (receipt, taken) = match (&self.records, recording) {
             (Some(records), Some(recording)) => {
                 if matches!(end, ChatTurnEnd::Stopped) {
                     // A stopped turn is still winding down. Its record is
@@ -805,18 +810,17 @@ impl Chat<'_> {
                 }
                 let turn = recording.id.clone();
                 let meta = records.meta(&turn, content, Some(&end));
-                Some(match recording.finish_and_keep(&meta).await {
-                    Ok((written, record)) => Receipt::of(
-                        &turn,
-                        &record,
-                        written
-                            .record
-                            .ok_or_else(|| "no file was written".to_string()),
+                // The record is read here and written below, once the turn
+                // has been drawn: the screen does not wait on the disk.
+                match recording.take(&meta).await {
+                    Ok(taken) => (
+                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
+                        Some(taken),
                     ),
-                    Err(error) => Receipt::unrecorded(&turn, error.to_string()),
-                })
+                    Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
+                }
             }
-            _ => None,
+            _ => (None, None),
         };
         let failure = match &outcome {
             Some(Err(failure)) => failure_lines(failure),
@@ -833,7 +837,14 @@ impl Chat<'_> {
                 spend: self.spend().await,
             })
             .await;
-        if let Some(receipt) = receipt {
+        if let Some(mut receipt) = receipt {
+            // The file has been written as the turn went. This is its last
+            // write, with how the turn ended.
+            if let Some(taken) = taken {
+                if let Err(error) = taken.keep(LAST_WRITE_WAIT).await {
+                    receipt = receipt.not_kept(error.to_string());
+                }
+            }
             if let Some(why) = receipt.not_recorded() {
                 self.say(vec![Line::dim(format!(
                     "  This turn's record was not kept: {why}"

@@ -149,9 +149,9 @@ The sessions database moves to schema version 6 the first time 0.43 opens it, wi
 
 ## The chat records each turn
 
-An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold what the session database already holds, the messages and tool results of the conversation, plus the settings each request was sent with. Provider API keys are replaced with `[redacted]`, and the files are readable by their owner only.
+An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold more than the session database does: every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
 
-Each turn's file holds the conversation as the model was sent it, so a long chat's records take more room than its session does. To keep none:
+Nothing removes old records, so they take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. To keep none:
 
 ```toml
 [cli]

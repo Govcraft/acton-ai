@@ -95,7 +95,7 @@ pub(crate) struct Receipt {
 
 impl Receipt {
     /// Reads a turn's receipt from its record. `written` is where the record
-    /// went, or why it could not be written.
+    /// goes, or why there is none.
     pub(crate) fn of(turn: &TurnId, record: &RunRecord, written: Result<PathBuf, String>) -> Self {
         let mut answered_by: Vec<(String, String)> = Vec::new();
         for round in &record.rounds {
@@ -152,6 +152,13 @@ impl Receipt {
     /// Why the turn has no record, when it has none.
     pub(crate) fn not_recorded(&self) -> Option<&str> {
         self.record.as_ref().err().map(String::as_str)
+    }
+
+    /// The record could not be written after all, and why.
+    #[must_use]
+    pub(crate) fn not_kept(mut self, why: String) -> Self {
+        self.record = Err(why);
+        self
     }
 
     /// What the line under the turn says of it.

@@ -123,7 +123,7 @@ impl Recording {
     pub(super) async fn of_chat_turn(directory: &Path, rt: &CliRuntime) -> Self {
         let id = TurnId::new();
         let files = Files {
-            record: Some(directory.join(format!("{id}.json"))),
+            record: Some(chat_turn_file(directory, &id)),
             trajectory: None,
             secrets: rt.secrets().to_vec(),
         };
@@ -163,13 +163,24 @@ impl Recording {
         self,
         meta: &RunMeta<'_>,
     ) -> Result<(Written, RunRecord), CliError> {
+        let taken = self.take(meta).await?;
+        let record = taken.record.clone();
+        let written = taken.keep(LONGEST_FINAL_WRITE).await?;
+        Ok((written, record))
+    }
+
+    /// Takes the record, complete or not, without writing it yet.
+    ///
+    /// This is the half of finishing that never waits on a disk. A caller
+    /// with a person waiting reads the record here, says what it has to
+    /// say, and then has the files written with [`Taken::keep`].
+    pub(super) async fn take(self, meta: &RunMeta<'_>) -> Result<Taken, CliError> {
         let Self {
             recorder, keeper, ..
         } = self;
         // Every change the recorder passed on is in the keeper's mailbox by
-        // the time this returns, so the final record below is handled last.
-        let taken = recorder.finish().await;
-        let kept = match taken {
+        // the time this returns, so the final record is handled last.
+        let record = match recorder.finish().await {
             Err(error) => Err(CliError::request(format!(
                 "could not read the run record: {error}"
             ))),
@@ -182,29 +193,53 @@ impl Recording {
                     // The caller's copy is the one that is written: with
                     // the credentials in its request settings removed.
                     scrub(&mut record);
-                    match keeper
-                        .ask_with_timeout(
-                            Keep {
-                                record: record.clone(),
-                            },
-                            LONGEST_FINAL_WRITE,
-                        )
-                        .await
-                    {
-                        Ok(Kept { written }) => written
-                            .map(|written| (written, record))
-                            .map_err(CliError::request),
-                        Err(error) => Err(CliError::request(format!(
-                            "could not write the run record: {error}"
-                        ))),
-                    }
+                    Ok(record)
                 }
             },
         };
-        if let Err(error) = keeper.stop().await {
-            tracing::debug!(%error, "the record keeper did not stop cleanly");
+        match record {
+            Ok(record) => Ok(Taken { record, keeper }),
+            Err(error) => {
+                stop(&keeper).await;
+                Err(error)
+            }
         }
+    }
+}
+
+/// Where the record of a chat's turn goes.
+fn chat_turn_file(directory: &Path, turn: &TurnId) -> PathBuf {
+    directory.join(format!("{turn}.json"))
+}
+
+/// A finished run's record, read and not yet written.
+pub(super) struct Taken {
+    /// The record as it will be written.
+    pub(super) record: RunRecord,
+    keeper: ActorHandle,
+}
+
+impl Taken {
+    /// Writes the files that were asked for and returns where they went.
+    /// Gives up after `limit`: what the keeper wrote as the run went is
+    /// then what is on disk.
+    pub(super) async fn keep(self, limit: Duration) -> Result<Written, CliError> {
+        let Self { record, keeper } = self;
+        let kept = match keeper.ask_with_timeout(Keep { record }, limit).await {
+            Ok(Kept { written }) => written.map_err(CliError::request),
+            Err(error) => Err(CliError::request(format!(
+                "could not write the run record: {error}"
+            ))),
+        };
+        stop(&keeper).await;
         kept
+    }
+}
+
+/// Stops a keeper whose run is over.
+async fn stop(keeper: &ActorHandle) {
+    if let Err(error) = keeper.stop().await {
+        tracing::debug!(%error, "the record keeper did not stop cleanly");
     }
 }
 
@@ -644,6 +679,11 @@ impl ChatRecords<'_> {
             .keep_as_it_goes(&self.meta(&recording.id, message, None))
             .await;
         recording
+    }
+
+    /// The file a turn's record is written to.
+    pub(super) fn file(&self, turn: &TurnId) -> PathBuf {
+        chat_turn_file(&self.directory, turn)
     }
 
     /// What the record says of the turn, at whatever point it is written.
