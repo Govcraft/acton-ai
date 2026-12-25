@@ -261,3 +261,29 @@ The CLI checks `--socket`, then `[introspection] socket_path`, then the default 
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output
 ```
+
+## When a run fails
+
+The exit code says what kind of failure it was, so a script can tell a run
+the agent failed from one that never got a fair try.
+
+| Code | `kind` | Meaning |
+|---|---|---|
+| 0 | | The run finished. |
+| 1 | `runtime` | A failure that is none of the others. |
+| 2 | | The command line was not understood. |
+| 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
+| 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
+| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. |
+| 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
+| 7 | `no_answer` | The model finished without the structured answer the job asked for. |
+
+With `--json`, a failed run prints one JSON object on stdout in place of the
+response. The same message still goes to stderr.
+
+```json
+{"schemaVersion":2,"error":{"kind":"provider","message":"LLM provider error: the request failed; see provider logs for details","exit_code":5}}
+```
+
+`hint` is added when there is a next step to suggest. A response has
+`stop_reason` and no `error`, so check for `error` first.

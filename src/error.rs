@@ -298,6 +298,16 @@ pub enum ActonAIErrorKind {
         /// Spend in that scope when the request was refused, in micro-USD.
         spent_microusd: u64,
     },
+    /// The turn used every tool round it was allowed and the model still
+    /// had not finished.
+    ///
+    /// The model was working, so this is a result of the run rather than a
+    /// fault in what it ran on. Raise the limit with
+    /// [`PromptBuilder::max_tool_rounds`](crate::prompt::PromptBuilder::max_tool_rounds).
+    ToolRoundsExceeded {
+        /// The number of rounds the turn was allowed.
+        limit: usize,
+    },
     /// Every provider in a failover chain was unusable, so the round could
     /// not be dispatched anywhere.
     ///
@@ -463,6 +473,21 @@ impl ActonAIError {
         })
     }
 
+    /// Creates the error for a turn that ran out of tool rounds.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::ActonAIError;
+    ///
+    /// let err = ActonAIError::tool_rounds_exceeded(10);
+    ///
+    /// assert!(err.is_tool_rounds_exceeded());
+    /// assert!(err.to_string().contains("exceeded maximum tool rounds (10)"));
+    /// ```
+    #[must_use]
+    pub fn tool_rounds_exceeded(limit: usize) -> Self {
+        Self::new(ActonAIErrorKind::ToolRoundsExceeded { limit })
+    }
+
     /// Creates an all-providers-failed error from the attempts, in chain order.
     ///
     /// ```rust
@@ -547,6 +572,13 @@ impl ActonAIError {
         matches!(self.kind, ActonAIErrorKind::BudgetExceeded { .. })
     }
 
+    /// Returns true if the turn ran out of tool rounds before the model
+    /// finished.
+    #[must_use]
+    pub fn is_tool_rounds_exceeded(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::ToolRoundsExceeded { .. })
+    }
+
     /// Returns true if a failover chain was exhausted without a dispatch.
     ///
     /// Only ever true when a chain is configured; a single-provider runtime
@@ -619,6 +651,12 @@ impl fmt::Display for ActonAIError {
                      your config file",
                     crate::accounting::budget::usd(*spent_microusd),
                     crate::accounting::budget::usd(*limit_microusd),
+                )
+            }
+            ActonAIErrorKind::ToolRoundsExceeded { limit } => {
+                write!(
+                    f,
+                    "prompt execution failed: exceeded maximum tool rounds ({limit})"
                 )
             }
             ActonAIErrorKind::TurnsNotAdmitted { state } => {

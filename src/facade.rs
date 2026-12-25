@@ -146,6 +146,12 @@ pub(crate) struct ActonAIInner {
     ///
     /// Read by the prompt loop to label round spans and latency metrics.
     pub(crate) provider_models: HashMap<String, String>,
+    /// Sampling defaults configured on each provider, keyed by provider name.
+    ///
+    /// The provider actor merges these under whatever a request asks for.
+    /// The run record reads them here so it shows the settings that were
+    /// really sent, not only the ones a prompt set itself.
+    pub(crate) provider_sampling: HashMap<String, crate::llm::SamplingParams>,
     /// Failover chain configured for each provider, keyed by provider name.
     ///
     /// Only providers with a non-empty `failover` list appear. Absence is
@@ -518,6 +524,24 @@ impl ActonAI {
     #[must_use]
     pub fn provider_model(&self, name: &str) -> Option<&str> {
         self.inner.provider_models.get(name).map(String::as_str)
+    }
+
+    /// The sampling settings a request to `name` is sent with.
+    ///
+    /// The provider's configured defaults with `request` laid over them, which
+    /// is the merge the provider actor performs when it dispatches. `None`
+    /// when neither side sets anything.
+    #[must_use]
+    pub(crate) fn sampling_sent(
+        &self,
+        name: &str,
+        request: Option<&crate::llm::SamplingParams>,
+    ) -> Option<crate::llm::SamplingParams> {
+        match (self.inner.provider_sampling.get(name), request) {
+            (Some(base), Some(request)) => Some(base.merge_with(request)),
+            (Some(base), None) => Some(base.clone()),
+            (None, request) => request.cloned(),
+        }
     }
 
     /// The failover chain configured for a provider, if it has one.
@@ -3274,11 +3298,15 @@ impl ActonAIBuilder {
         // latency metrics — the provider actor knows it, but by then the
         // telemetry has already been recorded.
         let mut provider_models = HashMap::new();
+        let mut provider_sampling = HashMap::new();
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
+            if !config.sampling.is_empty() {
+                provider_sampling.insert(name.clone(), config.sampling.clone());
+            }
             if !config.failover.is_empty() {
                 provider_failover.insert(name.clone(), config.failover.clone());
             }
@@ -3532,6 +3560,7 @@ impl ActonAIBuilder {
                 providers,
                 default_provider: default_provider_name,
                 provider_models,
+                provider_sampling,
                 provider_failover,
                 builtins,
                 auto_builtins: self.auto_builtins,

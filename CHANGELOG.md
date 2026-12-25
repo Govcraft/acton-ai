@@ -31,6 +31,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- Each round in a run record has a `sampling` field with the settings the
+  request was sent with.
+- `ActonAIErrorKind::ToolRoundsExceeded`, with
+  `ActonAIError::tool_rounds_exceeded` and `is_tool_rounds_exceeded`, for a
+  turn that used all its tool rounds.
+
+### Fixed
+
+- Tools reach the model in the same order on every run. Built-in, MCP and
+  skill tools were kept in unordered maps, so two runs with the same seed
+  sent different prompts and a provider's prompt cache could not hit. They
+  are now offered in name order.
+- A run record's `sampling` shows the settings set on the provider as well as
+  those set on the prompt. It was empty when the seed and temperature came
+  from the provider's config.
 
 ### Changed
 
@@ -49,6 +64,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for
+  a wrong config or request, 5 for a provider failure, 6 for a run stopped at
+  its tool round limit or spending cap, and 7 for a job that got no
+  structured answer. These all exited with 1 before, which now means none of
+  the above.
+- With `--json`, a failed run prints one JSON object with an `error` on
+  stdout. It printed nothing there before.
+- **Breaking:** A turn that runs out of tool rounds fails with
+  `ActonAIErrorKind::ToolRoundsExceeded`, and a request the only provider
+  failed fails with `ActonAIErrorKind::ProviderError`. Both were
+  `PromptFailed`. The trace outcome for the first is `tool_rounds_exceeded`.
 
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its

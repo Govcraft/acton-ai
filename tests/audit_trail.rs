@@ -927,8 +927,8 @@ async fn a_tampered_trail_fails_the_cli_where_the_library_says_it_should() {
         verdict.stderr
     );
     assert!(
-        verdict.stdout.trim().is_empty(),
-        "a broken chain must not also print a success report on stdout, got: {}",
+        mock_llm::only_an_error(verdict.stdout.as_bytes()),
+        "a broken chain must print its error and no success report on stdout, got: {}",
         verdict.stdout
     );
 }

@@ -3,6 +3,7 @@
 //! the settings in force — for a run that worked and for one that did not.
 mod mock_llm;
 
+use acton_ai::prelude::*;
 use acton_ai::record::{RunRecord, ToolDecision, ToolResult};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -340,5 +341,55 @@ async fn a_library_prompt_records_without_the_cli() {
         serde_json::from_str::<RunRecord>(&json).expect("parses"),
         record
     );
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn the_record_shows_the_sampling_the_provider_was_configured_with() {
+    let server = MockServer::start(vec![Round::text("one"), Round::text("two")]).await;
+    let ai = ActonAI::builder()
+        .app_name("record-sampling")
+        .provider(
+            ProviderConfig::openai_compatible(server.base_url(), "mock-model").with_sampling(
+                SamplingParams::new()
+                    .with_temperature(0.0)
+                    .with_seed(7)
+                    .with_top_p(0.5),
+            ),
+        )
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let recorder = ai.record_run().await;
+
+    // The first prompt sets nothing itself. The second overrides one value.
+    ai.prompt("hi")
+        .record(&recorder)
+        .collect()
+        .await
+        .expect("the turn completes");
+    ai.prompt("again")
+        .sampling(SamplingParams::new().with_top_p(0.9))
+        .record(&recorder)
+        .collect()
+        .await
+        .expect("the turn completes");
+    let record = recorder.finish().await.expect("the recorder answers");
+
+    // What the record says is what travelled the wire.
+    let requests = server.requests();
+    assert_eq!(requests[0]["temperature"], 0.0);
+    assert_eq!(requests[0]["seed"], 7);
+    assert_eq!(requests[1]["top_p"], 0.9);
+
+    let first = record.rounds[0].sampling.as_ref().expect("recorded");
+    assert_eq!(first.temperature, Some(0.0));
+    assert_eq!(first.seed, Some(7));
+    assert_eq!(first.top_p, Some(0.5));
+    assert_eq!(record.sampling.as_ref(), Some(first));
+
+    let second = record.rounds[1].sampling.as_ref().expect("recorded");
+    assert_eq!(second.seed, Some(7), "the provider's seed still applies");
+    assert_eq!(second.top_p, Some(0.9), "the prompt's own value wins");
     ai.shutdown().await.expect("clean shutdown");
 }

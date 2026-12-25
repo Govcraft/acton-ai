@@ -210,6 +210,11 @@ pub async fn run(cli: Cli) -> i32 {
         Err(err) => {
             let hint = err.hint();
             let _ = output.error_with_hint(&err.to_string(), hint.as_deref());
+            // A script reading stdout gets the failure in the format it
+            // asked for. The line on stderr stays for whoever reads the log.
+            if output.mode() == OutputMode::Json {
+                let _ = output.write_json(&err.to_json());
+            }
             err.exit_code()
         }
     }
