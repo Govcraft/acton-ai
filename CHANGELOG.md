@@ -5,6 +5,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
+  model. A local server answers with the rounds you script, including tool
+  calls, token usage, rate limits and broken streams, and records every
+  request the agent sent. See the
+  [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
+
 ### Fixed
 
 - The audit trail starts on exFAT and FAT32, which have no hard links

@@ -249,18 +249,20 @@ jobs:
 
       # https://crates.io/docs/trusted-publishing requires an initial API
       # token upload before a crate can authorize this workflow.
-      - name: Check that the portable core has its first release
+      - name: Check that each new crate has its first release
         run: |
-          status=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 \
-            -A "acton-ai-ci (roland@govcraft.ai)" \
-            "https://crates.io/api/v1/crates/acton-ai-core")
-          case "$status" in
-            200) ;;
-            404)
-              echo "::error::Publish acton-ai-core once with an API token, then authorize release.yml in its Trusted Publishing settings."
-              exit 1 ;;
-            *) echo "crates.io returned $status for acton-ai-core" >&2; exit 1 ;;
-          esac
+          for crate in acton-ai-core acton-ai-testkit; do
+            status=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 \
+              -A "acton-ai-ci (roland@govcraft.ai)" \
+              "https://crates.io/api/v1/crates/${crate}")
+            case "$status" in
+              200) ;;
+              404)
+                echo "::error::Publish ${crate} once with an API token, then authorize release.yml in its Trusted Publishing settings."
+                exit 1 ;;
+              *) echo "crates.io returned $status for ${crate}" >&2; exit 1 ;;
+            esac
+          done
 
       - name: Authenticate with crates.io (Trusted Publishing)
         id: auth
@@ -271,9 +273,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           # Accounting uses the LLM wire types. The agent runtime depends on
-          # all six libraries and the macro crate. Retry only missing releases.
+          # all six libraries and the macro crate, and its tests use the test
+          # kit. Retry only missing releases.
           metadata=$(cargo metadata --no-deps --format-version 1)
-          for crate in acton-ai-macros acton-ai-core acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit acton-ai; do
+          for crate in acton-ai-macros acton-ai-core acton-llm acton-inference-accounting acton-mcp acton-sandbox acton-audit acton-ai-testkit acton-ai; do
             version=$(jq -er --arg crate "$crate" '.packages[] | select(.name == $crate) | .version' <<<"$metadata")
             status=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 \
               -A "acton-ai-ci (roland@govcraft.ai)" \
