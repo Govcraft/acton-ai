@@ -582,6 +582,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 .as_ref()
                 .map(|config| config.model.clone())
                 .unwrap_or_default();
+            // An open circuit or a full queue: the caller is told which.
+            let told = failure_reason(error, &model);
             let rate_limit = error.retry_after().map(|retry_after| {
                 (
                     actor
@@ -619,7 +621,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         // full queue — so an immediate re-dispatch would be
                         // refused identically.
                         transient_error: None,
-                        failure_reason: None,
+                        failure_reason: told,
                     })
                     .await;
             })
@@ -759,7 +761,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         // request to its configured limit before dropping it, and another loop
         // of retries on top would just extend the same rate limit.
         let broker = actor.broker().clone();
-        let end = failed_round(request.correlation_id, configured_model(actor));
+        let model = configured_model(actor);
+        let end = LLMStreamEnd {
+            failure_reason: failure_reason(&LLMError::rate_limited(Duration::ZERO), &model),
+            ..failed_round(request.correlation_id, model)
+        };
         Reply::pending(async move {
             // Every attempt was answered with a rate limit.
             settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
@@ -1300,7 +1306,7 @@ fn failed_round_because(
     error: &LLMError,
 ) -> LLMStreamEnd {
     LLMStreamEnd {
-        failure_reason: failure_reason(error),
+        failure_reason: failure_reason(error, &model),
         ..failed_round(correlation_id, model)
     }
 }
@@ -1309,15 +1315,149 @@ fn failed_round_because(
 ///
 /// Written here, never copied from the server: an error body can repeat
 /// part of the request, and a refused key is often echoed back in it. The
-/// server's own words go to the log. A failure with nothing to add to "the
-/// request failed" has no reason.
-fn failure_reason(error: &LLMError) -> Option<String> {
-    match error.kind {
-        acton_llm::LLMErrorKind::AuthenticationFailed { .. } => Some(
-            "the API key was refused; check the key this provider is configured with".to_string(),
-        ),
+/// server's own words go to the log. They are read here only to tell one
+/// kind of refusal from another. `model` is the name this provider is
+/// configured with.
+///
+/// A reason says what went wrong and, where there is one, the setting to
+/// look at. `None` is left for a failure of this program itself, which has
+/// nothing for the caller to act on.
+fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
+    use acton_llm::LLMErrorKind as Kind;
+
+    const TOO_LARGE: &str = "the request is larger than the model accepts; shorten the \
+        conversation, or set `context_window_tokens` on the provider to the model's real \
+        size so that history is cut to fit";
+
+    const REPLY_TOO_LARGE: &str = "the reply the model was asked for is longer than it can \
+        give; lower `max_tokens` on the provider";
+
+    // What the server said, for a refusal that may be about size. A server's
+    // own failure is not one, whatever its words.
+    let refusal = match &error.kind {
+        Kind::InvalidRequest { reason } => Some(reason.as_str()),
+        Kind::ApiError {
+            status_code,
+            message,
+            ..
+        } if *status_code < 500 => Some(message.as_str()),
         _ => None,
+    };
+    match refusal.map(size_named) {
+        Some(Size::Request) => return Some(TOO_LARGE.to_string()),
+        Some(Size::Reply) => return Some(REPLY_TOO_LARGE.to_string()),
+        Some(Size::Neither) | None => {}
     }
+
+    Some(match &error.kind {
+        Kind::AuthenticationFailed { .. } => {
+            "the API key was refused; check the key this provider is configured with".to_string()
+        }
+        Kind::ApiError {
+            status_code: 413, ..
+        } => TOO_LARGE.to_string(),
+        Kind::InvalidRequest { .. } => {
+            "the provider did not accept the request as valid for this model".to_string()
+        }
+        Kind::ApiError {
+            status_code: 404, ..
+        } => format!(
+            "the model '{model}' was not found; check the model's name and the provider's address"
+        ),
+        Kind::ApiError {
+            status_code: 403, ..
+        } => format!(
+            "access to the model '{model}' was refused; the key may not be allowed to use it"
+        ),
+        Kind::ApiError {
+            status_code: 402, ..
+        } => "the provider says the account has no credit for this request".to_string(),
+        Kind::ApiError {
+            status_code: code @ 500..=599,
+            ..
+        } => format!("the provider failed on its side (HTTP {code}); sending again may work"),
+        Kind::ApiError { status_code, .. } => {
+            format!("the provider refused the request (HTTP {status_code})")
+        }
+        Kind::RateLimited { .. } => "the provider's rate limit was reached and waiting did not \
+            clear it; the account may be out of quota"
+            .to_string(),
+        Kind::ConnectionFailed { .. } => "the provider could not be reached; check that it is \
+            running and that its address is right"
+            .to_string(),
+        Kind::Network { .. } => {
+            "the connection to the provider failed; check the network".to_string()
+        }
+        Kind::Timeout { duration } => format!(
+            "the provider did not answer within {} seconds",
+            duration.as_secs().max(1)
+        ),
+        Kind::ModelOverloaded { .. } => {
+            "the provider says the model is overloaded; sending again in a moment may work"
+                .to_string()
+        }
+        Kind::StreamError { .. } => {
+            "the connection was lost while the answer was arriving".to_string()
+        }
+        Kind::ParseError { .. } => "the provider's reply could not be read; check that its \
+            address is an API of the kind this provider is configured as"
+            .to_string(),
+        Kind::CircuitOpen { remaining, .. } => format!(
+            "the provider failed several times in a row and is left alone for another {} seconds",
+            remaining.as_secs().max(1)
+        ),
+        _ => return None,
+    })
+}
+
+/// Which size a server's refusal is about, if any.
+#[derive(Debug, PartialEq, Eq)]
+enum Size {
+    /// The conversation does not fit the model's context window.
+    Request,
+    /// The limit set on the reply is more than the model can give.
+    Reply,
+    Neither,
+}
+
+/// Reads a server's refusal for the few ways servers say that something is
+/// too large. They agree on no code for it.
+///
+/// A refusal that names the context window is about the request, also when
+/// it names `max_tokens` on the way: some servers word a conversation that
+/// is too long as "your messages plus `max_tokens` exceed the context
+/// length". One that names only the reply limit is about that limit.
+fn size_named(said: &str) -> Size {
+    let said = said.to_ascii_lowercase();
+    let says = |ways: &[&str]| ways.iter().any(|way| said.contains(way));
+    if says(&[
+        "context length",
+        "context_length",
+        "context window",
+        "context size",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "reduce the length",
+    ]) {
+        return Size::Request;
+    }
+    let too_much = says(&[
+        "too large",
+        "too long",
+        "too high",
+        "exceed",
+        "at most",
+        "maximum",
+    ]);
+    if says(&["max_tokens", "max_completion_tokens", "max_output_tokens"]) && too_much {
+        return Size::Reply;
+    }
+    if says(&["too large", "too long"]) {
+        return Size::Request;
+    }
+    Size::Neither
 }
 
 /// The model this provider is configured to use, or empty before it has been
@@ -1493,7 +1633,7 @@ async fn process_streaming_request(
                         transient_error = (e.is_transient()
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
-                        told = failure_reason(&e);
+                        told = failure_reason(&e, &ctx.model);
                         stop_reason = StopReason::Error;
                         break;
                     }
@@ -1716,23 +1856,126 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_is_the_one_failure_the_caller_is_told_about_in_words() {
+    fn a_refused_key_is_told_in_our_words_not_the_servers() {
         let refused = LLMError::authentication_failed("Incorrect API key provided: sk-abc123");
 
-        let told = failure_reason(&refused).expect("a reason");
+        let told = failure_reason(&refused, "m").expect("a reason");
 
         assert!(told.contains("the API key was refused"), "{told}");
         // Our words, not the server's: nothing it sent is passed on.
         assert!(!told.contains("sk-abc123"), "{told}");
         assert!(!told.contains("Incorrect"), "{told}");
+    }
 
-        for other in [
-            LLMError::invalid_request("max_tokens is too large"),
-            LLMError::api_error(500, "boom", None),
-            LLMError::network("connection reset"),
+    #[test]
+    fn each_kind_of_failure_has_a_reason_the_caller_can_act_on() {
+        let secret = "sk-abc123 said the server";
+        for (error, expected) in [
+            (
+                LLMError::api_error(404, secret, Some("not_found_error".to_string())),
+                "the model 'qwen3' was not found",
+            ),
+            (
+                LLMError::api_error(403, secret, None),
+                "access to the model 'qwen3' was refused",
+            ),
+            (LLMError::api_error(402, secret, None), "no credit"),
+            (LLMError::api_error(503, secret, None), "(HTTP 503)"),
+            (LLMError::api_error(409, secret, None), "(HTTP 409)"),
+            (
+                LLMError::api_error(413, secret, None),
+                "larger than the model accepts",
+            ),
+            (
+                LLMError::invalid_request(
+                    "This model's maximum context length is 8192 tokens. sk-abc123",
+                ),
+                "larger than the model accepts",
+            ),
+            (
+                LLMError::api_error(
+                    400,
+                    "the request exceeds the available context size, sk-abc123",
+                    None,
+                ),
+                "larger than the model accepts",
+            ),
+            (
+                LLMError::invalid_request("sk-abc123: unknown field `tools`"),
+                "did not accept the request as valid",
+            ),
+            (
+                LLMError::rate_limited(Duration::from_secs(60)),
+                "rate limit was reached",
+            ),
+            (LLMError::connection_failed(secret), "could not be reached"),
+            (
+                LLMError::network(secret),
+                "the connection to the provider failed",
+            ),
+            (
+                LLMError::timeout(Duration::from_secs(300)),
+                "within 300 seconds",
+            ),
+            (LLMError::model_overloaded("qwen3"), "overloaded"),
+            (
+                LLMError::stream_error(secret),
+                "while the answer was arriving",
+            ),
+            (LLMError::parse_error(secret), "could not be read"),
         ] {
-            assert_eq!(failure_reason(&other), None, "{other}");
+            let told =
+                failure_reason(&error, "qwen3").unwrap_or_else(|| panic!("no reason for {error}"));
+            assert!(told.contains(expected), "{error}: {told}");
+            assert!(!told.contains("sk-abc123"), "{told}");
+            assert!(!told.contains("said the server"), "{told}");
         }
+        // A failure of this program itself has nothing to act on.
+        assert_eq!(failure_reason(&LLMError::shutting_down(), "qwen3"), None);
+    }
+
+    #[test]
+    fn a_reply_limit_that_is_too_large_points_at_max_tokens() {
+        for said in [
+            "max_tokens is too large",
+            "max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens",
+            "max_completion_tokens is too large: 50000. This model supports at most 16384",
+        ] {
+            let told = failure_reason(&LLMError::invalid_request(said), "m").expect("a reason");
+            assert!(told.contains("lower `max_tokens`"), "{said}: {told}");
+            assert!(!told.contains("shorten the conversation"), "{said}: {told}");
+        }
+        // The limit named with nothing said to be wrong with its size.
+        let told = failure_reason(&LLMError::invalid_request("max_tokens must be set"), "m")
+            .expect("a reason");
+        assert!(
+            told.contains("did not accept the request as valid"),
+            "{told}"
+        );
+    }
+
+    #[test]
+    fn a_context_window_that_is_full_wins_over_the_reply_limit_named_with_it() {
+        let said = "This model's maximum context length is 8192 tokens. However, you requested \
+                    9000 tokens (5000 in the messages, 4000 in max_tokens). Please reduce the \
+                    length of the messages or max_tokens.";
+        let told = failure_reason(&LLMError::invalid_request(said), "m").expect("a reason");
+        assert!(told.contains("larger than the model accepts"), "{told}");
+        assert!(!told.contains("lower `max_tokens`"), "{told}");
+        assert_eq!(
+            size_named("max_tokens exceeds the context window"),
+            Size::Request
+        );
+    }
+
+    #[test]
+    fn a_server_error_about_size_is_not_taken_for_a_request_too_large() {
+        let told = failure_reason(
+            &LLMError::api_error(500, "upstream response too large", None),
+            "m",
+        )
+        .expect("a reason");
+        assert!(told.contains("(HTTP 500)"), "{told}");
     }
 
     #[test]
@@ -1744,7 +1987,7 @@ mod tests {
 
         assert_eq!(end.stop_reason, StopReason::Error);
         assert_eq!(end.transient_error, None, "a refused key is not sent again");
-        assert_eq!(end.failure_reason, failure_reason(&refused));
+        assert_eq!(end.failure_reason, failure_reason(&refused, "m"));
         assert_eq!(failed_round(id, "m".to_string()).failure_reason, None);
     }
 
