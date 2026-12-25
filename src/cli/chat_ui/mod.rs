@@ -154,12 +154,16 @@ pub struct RunOptions<'a> {
 /// What the model is told about the screen its answers appear on.
 ///
 /// A model that takes its reader for a bare terminal avoids tables and
-/// code fences, and says it cannot show colour. It is told only when it is
-/// true: see [`formats_answers`].
+/// code fences, and says it cannot show colour. One that takes its reader
+/// to have seen all of a command's output says "as shown above" about
+/// lines the screen left out. It is told only when it is true: see
+/// [`formats_answers`].
 pub const SCREEN_NOTE: &str = "\
 DISPLAY: Your answers appear in a terminal that formats Markdown: headings, lists, tables, and \
-code blocks, which are colored by language when the fence names one. The output of a shell \
-command is shown in the colors the command prints.";
+code blocks, colored by language when the fence names one. A shell command's output is shown in \
+its own colors, but when it has more than 5 lines the person sees only its first and last \
+lines: put what they must see in your answer. If asked for colored text, write ANSI color codes \
+in a code block; never put them in ordinary code.";
 
 /// Whether an interactive chat in this terminal formats what the model
 /// writes: the pinned screen, with colours on.

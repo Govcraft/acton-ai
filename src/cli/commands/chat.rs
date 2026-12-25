@@ -453,7 +453,7 @@ mod tests {
         assert!(told.starts_with("Be brief.\n\nDISPLAY: "), "{told}");
         assert!(told.contains("formats Markdown"));
         assert_eq!(with_screen_note("  "), crate::cli::chat_ui::SCREEN_NOTE);
-        // Small windows are tight: the note stays a couple of lines.
-        assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 300);
+        // Small windows are tight: the note stays a few lines.
+        assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 450);
     }
 }
