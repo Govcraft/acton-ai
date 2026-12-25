@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `/settings` in a chat lists the settings it runs with and where each value
+  came from: a flag, the environment, the configuration file or the default.
+  An API key is never shown. A setting is changed from the list or in one
+  line, such as `/settings temperature 0.2`, and every value is checked
+  first. Approval, reasoning effort and temperature change in the running
+  chat; the rest are read when a chat starts and can be saved for the next
+  one with `--save`. Saving keeps the file's comments and layout. Turning
+  approval to `auto`, the sandbox off, or the spend cap up waits for a typed
+  word. `acton-ai settings` lists the same from the shell, and `settings set
+  NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
+- `Conversation::set_sampling` replaces a conversation's sampling settings
+  from its next turn.
+
 - Three `TurnLifecycle` events say what happens to a turn's history.
   `ContextMeasured` is published on each round of a turn whose provider has
   a context window: the history's size and the room it has, both without the

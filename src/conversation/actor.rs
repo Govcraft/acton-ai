@@ -31,6 +31,8 @@ pub(super) enum Operation {
     Send(SendTurn),
     Clear,
     SetSystemPrompt(Option<String>),
+    /// The sampling settings of every turn sent from here on.
+    SetSampling(SamplingParams),
     /// Tell the asker that everything ahead of this has been applied.
     Acknowledge(OutboundEnvelope),
 }
@@ -157,6 +159,7 @@ impl Dialogue {
                 Some(Operation::SetSystemPrompt(prompt)) => {
                     self.system_prompt.send_replace(prompt);
                 }
+                Some(Operation::SetSampling(sampling)) => self.sampling = sampling,
                 Some(Operation::Acknowledge(asker)) => due.push(asker),
                 None => break,
             }

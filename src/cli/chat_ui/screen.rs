@@ -24,7 +24,9 @@ use crate::types::TurnId;
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
-use super::{question, slash, tool_render, tool_view};
+use super::{question, settings_view, slash, tool_render, tool_view};
+
+mod settings;
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -103,6 +105,8 @@ pub(crate) enum Effect {
     Quit,
     /// The person's answer to an approval question.
     Answer { ticket: u64, answer: Answer },
+    /// Something for the settings keeper.
+    Settings(settings_view::Ask),
 }
 
 /// How a turn came to its end.
@@ -281,6 +285,9 @@ pub(crate) struct Screen {
     said_trimmed: bool,
     /// The turn the chat itself is running, once it has started.
     own_turn: Option<TurnId>,
+    /// `/settings`: the panel, a change waiting for its word, and whether
+    /// the keeper has yet to answer.
+    settings: settings::Settings,
     effects: Vec<Effect>,
 }
 
@@ -316,6 +323,7 @@ impl Screen {
             context: None,
             said_trimmed: false,
             own_turn: None,
+            settings: settings::Settings::default(),
             effects: Vec::new(),
         }
     }
@@ -362,7 +370,9 @@ impl Screen {
     /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
-        if self.held {
+        // A message typed before `/settings` was answered waits until the
+        // person is done there: it is not sent under a panel.
+        if self.held || self.settings.holds_the_box() {
             return;
         }
         if let Some(next) = self.queued.pop_front() {
@@ -902,7 +912,7 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        if self.asking.is_empty() {
+        if self.asking.is_empty() && !self.settings.panel_is_open() {
             self.composer.insert_str(text);
         }
     }
@@ -948,6 +958,10 @@ impl Screen {
             if let Some(answer) = answer {
                 asking.chosen = Some((answer, 0));
             }
+            return;
+        }
+
+        if self.settings_key(key) {
             return;
         }
 
@@ -1348,6 +1362,11 @@ impl Screen {
             ));
         }
 
+        // The settings panel takes what the terminal has left above the
+        // box, the rule and the status row.
+        let spare = self.height.saturating_sub(rows.len() + 5);
+        rows.extend(self.settings.panel_rows(room, spare));
+
         let rule = Line::dim("─".repeat(room));
         rows.push(rule.clone());
         let (input, (caret_row, caret_col)) = self.input_rows(room);
@@ -1378,13 +1397,16 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: self.asking.is_empty().then_some(caret),
+            caret: (self.asking.is_empty() && !self.settings.panel_is_open()).then_some(caret),
         }
     }
 
     /// The input box's rows and where the cursor is among them.
     fn input_rows(&self, room: usize) -> (Vec<Line>, (usize, usize)) {
         let inner = room.saturating_sub(2).max(1);
+        if let Some(row) = self.settings.box_row(self.composer.is_empty(), inner) {
+            return (vec![row], (0, 2));
+        }
         if self.composer.is_empty() {
             let hint = if !self.asking.is_empty() {
                 "Answer the question above with y, a or n"
@@ -1451,6 +1473,9 @@ impl Screen {
     }
 
     fn status_row(&self, room: usize, now: Instant) -> Line {
+        if let Some(row) = self.settings.status_row(room) {
+            return row;
+        }
         let Some(turn) = &self.turn else {
             return spread(self.idle_status(), self.idle_gauge(), room);
         };
@@ -1614,7 +1639,7 @@ mod tests {
     use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
 
-    fn screen() -> Screen {
+    pub(super) fn screen() -> Screen {
         Screen::new(
             60,
             24,
@@ -1627,7 +1652,7 @@ mod tests {
         )
     }
 
-    fn press(code: KeyCode) -> KeyEvent {
+    pub(super) fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
@@ -1635,7 +1660,7 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn type_text(screen: &mut Screen, text: &str, at: Instant) {
+    pub(super) fn type_text(screen: &mut Screen, text: &str, at: Instant) {
         for c in text.chars() {
             screen.key(press(KeyCode::Char(c)), at);
         }
@@ -1648,7 +1673,7 @@ mod tests {
         }
     }
 
-    fn printed(effects: &[Effect]) -> Vec<String> {
+    pub(super) fn printed(effects: &[Effect]) -> Vec<String> {
         effects
             .iter()
             .filter_map(|effect| match effect {
@@ -1658,11 +1683,11 @@ mod tests {
             .collect()
     }
 
-    fn shown(screen: &Screen, now: Instant) -> Vec<String> {
+    pub(super) fn shown(screen: &Screen, now: Instant) -> Vec<String> {
         screen.frame(now).rows.iter().map(Line::text).collect()
     }
 
-    fn status(screen: &Screen, now: Instant) -> String {
+    pub(super) fn status(screen: &Screen, now: Instant) -> String {
         shown(screen, now).pop().unwrap_or_default()
     }
 

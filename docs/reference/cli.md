@@ -99,6 +99,56 @@ acton-ai chat
 
 Without `--session`, `chat` opens the chat of the project it is started in and creates it the first time. The project is the Git checkout the workspace is part of, so a subdirectory finds the same chat, and outside a checkout it is the workspace itself. The session is named after the directory, with a number added when the name is taken. Set `default_session` under `[cli]` to open one named session everywhere instead.
 
+## Settings
+
+`/settings` in a chat, and `acton-ai settings` in the shell, list the settings a chat runs with: what each is, and whether it came from a flag, the environment, the configuration file or the default. An API key is never shown, only whether one is set and where from.
+
+```text
+› /settings
+
+  Settings                                saved in ~/.config/acton-ai/config.toml
+
+  Model
+  › provider           local                    config file
+    model              gemma                    config file
+    reasoning effort   the model's own          default
+    temperature        0.7                      config file
+  Safety
+    approval           asks before changes      --approval flag
+    sandbox            on                       default
+    spend cap          none                     default
+```
+
+Move with the arrow keys and press Enter to change the marked setting, or do it in one line:
+
+```text
+/settings                       list them
+/settings approval              choose a value for one
+/settings temperature 0.2       change one for this chat
+/settings context 65536 --save  save one to the configuration file
+/settings effort default        go back to the default
+```
+
+Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
+
+**This chat or every chat.** A change is for the chat it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
+
+**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
+
+**Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
+
+From the shell, the same list and the same checks, always saved:
+
+```bash
+acton-ai settings                       # the list, with each setting's key
+acton-ai settings --json                # the same for a script
+acton-ai settings set temperature 0.2   # NAME is a setting's name or its key
+acton-ai settings set "spend cap" 5
+acton-ai settings unset temperature     # back to the default
+```
+
+`settings set` asks for the same typed word before it loosens safety, and refuses when nobody is at a terminal to type it. A chat that is already open keeps what it started with.
+
 ## Jobs
 
 In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.

@@ -1,0 +1,739 @@
+//! Checking a change before anything is touched.
+
+use super::catalog::{approval_shown, dollars, grouped, number};
+use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
+use crate::cli::config_file::Edit;
+use crate::config::ApprovalMode;
+use crate::llm::ReasoningEffort;
+
+/// What the checks know about the configuration beyond the entries.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Context {
+    /// The provider in use.
+    pub(crate) provider: String,
+    /// Providers the configuration gives no prices for.
+    pub(crate) unpriced: Vec<String>,
+    /// Whether spending that cannot be priced is let through.
+    pub(crate) allow_unpriced: bool,
+    /// Whether a spending cap is saved.
+    pub(crate) capped: bool,
+    /// Whether commands run in the sandbox now.
+    pub(crate) sandboxed: bool,
+    /// Whether the next chat starts with the sandbox.
+    pub(crate) sandbox_saved: bool,
+    /// The workspace, as a person would type it, in a chat.
+    pub(crate) workspace: Option<String>,
+}
+
+/// A change that takes away something that holds the model back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Loosening {
+    /// What it means, a sentence a line.
+    pub(crate) means: Vec<String>,
+    /// The word a person types to go ahead.
+    pub(crate) word: String,
+}
+
+/// A change that has been checked and can be carried out.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Proposal {
+    pub(crate) id: Id,
+    pub(crate) name: &'static str,
+    /// The value before and after, as the list shows them.
+    pub(crate) from: String,
+    pub(crate) to: String,
+    /// The new value as it would be typed. `None` goes back to the default.
+    pub(crate) value: Option<String>,
+    /// What saving it writes.
+    pub(crate) edits: Vec<Edit>,
+    /// What it does to the chat it is made in, when it can do anything.
+    pub(crate) live: Option<Live>,
+    pub(crate) when: When,
+    pub(crate) loosens: Option<Loosening>,
+}
+
+/// Why a change was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// No setting has that name.
+    NoSuchSetting { named: String, words: Vec<String> },
+    /// The setting is not changed here.
+    Fixed { name: &'static str, why: String },
+    /// The value is not one the setting takes.
+    NotAValue { name: &'static str, takes: String },
+    /// The value is what the setting already is.
+    Unchanged { name: &'static str, shown: String },
+    /// A chat cannot take the change, and it was not asked to be saved.
+    NeedsSaving { name: &'static str },
+    /// The change would stop the next chat from starting, or make no sense.
+    WouldBreak { name: &'static str, why: String },
+}
+
+impl Refusal {
+    /// The refusal as one or two sentences.
+    pub(crate) fn said(&self) -> String {
+        match self {
+            Self::NoSuchSetting { named, words } => {
+                format!(
+                    "`{named}` is not a setting. The settings are: {}.",
+                    words.join(", ")
+                )
+            }
+            Self::Fixed { name, why } => format!("{name} is not changed here. {why}"),
+            Self::NotAValue { name, takes } => format!("{name} takes {takes}."),
+            Self::Unchanged { name, shown } => format!("{name} is unchanged ({shown})."),
+            Self::NeedsSaving { name } => format!(
+                "{name} is read when a chat starts, so it cannot change in this one. Add \
+                 --save to save it for your next chat."
+            ),
+            Self::WouldBreak { why, .. } => why.clone(),
+        }
+    }
+}
+
+/// What a person asked a setting to become.
+#[derive(Debug, Clone, PartialEq)]
+enum Wanted {
+    Default,
+    Word(String),
+    Whole(u64),
+    Decimal(f64),
+}
+
+impl Entry {
+    /// The values this setting takes, in words.
+    pub(crate) fn takes(&self) -> String {
+        let entry = self;
+        let or_default = if entry.resets { ", or `default`" } else { "" };
+        match &entry.kind {
+            Kind::Choice(choices) => {
+                let values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
+                format!("one of {}{or_default}", values.join(", "))
+            }
+            Kind::Whole { least, most } if *most >= u64::from(u32::MAX) => {
+                format!("a whole number of at least {}{or_default}", grouped(*least))
+            }
+            Kind::Whole { least, most } => format!(
+                "a whole number from {} to {}{or_default}",
+                grouped(*least),
+                grouped(*most)
+            ),
+            Kind::Decimal { least, most } => {
+                format!(
+                    "a number from {} to {}{or_default}",
+                    number(*least),
+                    number(*most)
+                )
+            }
+            Kind::Dollars => "an amount in dollars above zero, such as 5 or 2.50, or `none`".into(),
+            Kind::Text => "a name without spaces".to_string(),
+            Kind::Fixed(_) => "nothing".to_string(),
+        }
+    }
+}
+
+fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
+    let not_a_value = || Refusal::NotAValue {
+        name: entry.name,
+        takes: entry.takes(),
+    };
+    let text = raw.trim();
+    let lowered = text.to_ascii_lowercase();
+    let reset = lowered == "default" || (entry.id == Id::SpendCap && lowered == "none");
+    if reset && entry.resets {
+        return Ok(Wanted::Default);
+    }
+    // Digits with separators a person might type: `131,072`, `131_072`.
+    let digits = || text.replace([',', '_'], "");
+    match &entry.kind {
+        Kind::Fixed(why) => Err(Refusal::Fixed {
+            name: entry.name,
+            why: why.clone(),
+        }),
+        Kind::Choice(choices) => choices
+            .iter()
+            .find(|choice| choice.value.eq_ignore_ascii_case(text))
+            // Names of providers keep the case they were written in.
+            .map(|choice| Wanted::Word(choice.value.clone()))
+            .or_else(|| {
+                let switch = choices.iter().any(|choice| choice.value == "on");
+                match lowered.as_str() {
+                    "true" | "yes" if switch => Some(Wanted::Word("on".to_string())),
+                    "false" | "no" if switch => Some(Wanted::Word("off".to_string())),
+                    _ => None,
+                }
+            })
+            .ok_or_else(not_a_value),
+        Kind::Whole { least, most } => digits()
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (least..=most).contains(&value))
+            .map(Wanted::Whole)
+            .ok_or_else(not_a_value),
+        Kind::Decimal { least, most } => text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && (*least..=*most).contains(value))
+            .map(Wanted::Decimal)
+            .ok_or_else(not_a_value),
+        Kind::Dollars => digits()
+            .trim_start_matches('$')
+            .parse::<f64>()
+            .ok()
+            .filter(|amount| amount.is_finite() && *amount > 0.0 && *amount <= 1_000_000.0)
+            .map(Wanted::Decimal)
+            .ok_or_else(not_a_value),
+        Kind::Text => {
+            let fits = !text.is_empty()
+                && text.len() <= 200
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control());
+            fits.then(|| Wanted::Word(text.to_string()))
+                .ok_or_else(not_a_value)
+        }
+    }
+}
+
+impl Sheet {
+    /// Checks a change a person asked for.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`] says why the change cannot be made. Nothing has been
+    /// touched either way.
+    pub(crate) fn propose(&self, named: &str, raw: &str, keep: Keep) -> Result<Proposal, Refusal> {
+        let entry = self.find(named).ok_or_else(|| Refusal::NoSuchSetting {
+            named: named.trim().to_string(),
+            words: self.words().into_iter().map(String::from).collect(),
+        })?;
+        let wanted = parse(entry, raw)?;
+        let Some(key) = entry.key.clone() else {
+            return Err(Refusal::Fixed {
+                name: entry.name,
+                why: "It has no key in the configuration.".to_string(),
+            });
+        };
+        // A chat cannot take a value that is read when it starts. Outside a
+        // chat every change is a saved one.
+        if self.in_chat && keep == Keep::ThisChat && entry.when == When::NextChat {
+            return Err(Refusal::NeedsSaving { name: entry.name });
+        }
+
+        let (value, to) = self.outcome(entry, &wanted);
+        // Saved for the next chat already, and asked for again.
+        let pending_same = entry.next.as_deref() == Some(to.as_str());
+        let same_now = value == entry.value && entry.next.is_none();
+        // Saving a value that only this run has, from a flag or an earlier
+        // change, is a change: the file does not hold it yet.
+        let only_here = keep == Keep::Saved
+            && matches!(
+                entry.source,
+                super::Source::ThisChat | super::Source::Flag(_) | super::Source::Override
+            );
+        if (same_now && !only_here) || pending_same {
+            return Err(Refusal::Unchanged {
+                name: entry.name,
+                shown: to,
+            });
+        }
+        self.would_break(entry, value.as_deref())?;
+
+        let edits = match (entry.id, value.as_deref()) {
+            // The section's presence switches a sandbox on, and one with
+            // only `enabled = true` in it would replace the CLI's own
+            // profile with the library's. Taking the key out says "on".
+            (Id::Sandbox, Some("on")) | (_, None) => vec![Edit::remove(key)],
+            (Id::Sandbox, Some(_)) => vec![Edit::set(key, false)],
+            (Id::Summaries | Id::AgentsMd, Some(word)) => vec![Edit::set(key, word == "on")],
+            (_, Some(_)) => vec![Edit::set(key, toml_value(&wanted))],
+        };
+        Ok(Proposal {
+            id: entry.id,
+            name: entry.name,
+            from: entry.next.clone().unwrap_or_else(|| entry.shown.clone()),
+            live: live(entry.id, value.as_deref()).filter(|_| self.in_chat),
+            loosens: self.loosening(entry, value.as_deref(), &to, keep),
+            to,
+            value,
+            edits,
+            when: entry.when,
+        })
+    }
+
+    /// The new value as it would be typed, and as the list would show it.
+    fn outcome(&self, entry: &Entry, wanted: &Wanted) -> (Option<String>, String) {
+        let value = match wanted {
+            Wanted::Default => None,
+            Wanted::Word(word) => Some(word.clone()),
+            Wanted::Whole(count) => Some(count.to_string()),
+            Wanted::Decimal(amount) => Some(number(*amount)),
+        };
+        let shown = match (entry.id, wanted) {
+            (Id::Approval, Wanted::Word(word)) => word
+                .parse::<ApprovalMode>()
+                .map_or_else(|_| word.clone(), |mode| approval_shown(mode).to_string()),
+            (Id::AgentsMd, Wanted::Word(word)) => {
+                if word == "on" { "read" } else { "ignored" }.to_string()
+            }
+            (Id::AgentsMd, Wanted::Default) => "read".to_string(),
+            (Id::SpendCap, Wanted::Decimal(amount)) => dollars(*amount),
+            (Id::SpendCap, Wanted::Default) => "none".to_string(),
+            (Id::Window | Id::AnswerLimit, Wanted::Whole(count)) => {
+                format!("{} tokens", grouped(*count))
+            }
+            (Id::ToolRounds, Wanted::Whole(count)) => format!("{} a turn", grouped(*count)),
+            (Id::ToolRounds, Wanted::Default) => {
+                format!("{} a turn", crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
+            }
+            (Id::Effort, Wanted::Default) => "the model's own".to_string(),
+            (Id::Window, Wanted::Default) => "the model's own".to_string(),
+            (Id::Summaries, Wanted::Default) => "on for a known window".to_string(),
+            (_, Wanted::Default) => "the provider's own".to_string(),
+            (_, Wanted::Word(word)) => word.clone(),
+            (_, Wanted::Whole(count)) => grouped(*count),
+            (_, Wanted::Decimal(amount)) => number(*amount),
+        };
+        (value, shown)
+    }
+
+    /// What a launch would refuse, found now instead of at the next start.
+    fn would_break(&self, entry: &Entry, value: Option<&str>) -> Result<(), Refusal> {
+        let context = &self.context;
+        if entry.id == Id::SpendCap
+            && value.is_some()
+            && !context.allow_unpriced
+            && !context.unpriced.is_empty()
+        {
+            let tables: Vec<String> = context
+                .unpriced
+                .iter()
+                .map(|name| format!("[providers.{name}.pricing]"))
+                .collect();
+            return Err(Refusal::WouldBreak {
+                name: entry.name,
+                why: format!(
+                    "A cap is counted with the prices in the configuration, and {} {} none, \
+                     so the next chat would refuse to start. Add input_per_mtok and \
+                     output_per_mtok under {} first.",
+                    context.unpriced.join(" and "),
+                    if context.unpriced.len() == 1 {
+                        "has"
+                    } else {
+                        "have"
+                    },
+                    tables.join(" and "),
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the change loosens what holds the model back, and what a
+    /// person is told before they confirm it.
+    fn loosening(
+        &self,
+        entry: &Entry,
+        value: Option<&str>,
+        to: &str,
+        keep: Keep,
+    ) -> Option<Loosening> {
+        let context = &self.context;
+        let kept = match (keep, self.in_chat) {
+            (Keep::ThisChat, _) => "For this chat only. Nothing is saved.".to_string(),
+            (Keep::Saved, true) if entry.when == When::AtOnce => {
+                "For this chat and, saved, for every chat after it.".to_string()
+            }
+            (Keep::Saved, true) => {
+                "Saved for your next chat. This chat keeps what it started with.".to_string()
+            }
+            (Keep::Saved, false) => "Saved for every chat from now on.".to_string(),
+        };
+        let means = match (entry.id, value) {
+            (Id::Approval, Some("auto")) => {
+                let sandbox = match (context.sandboxed, &context.workspace) {
+                    (true, Some(workspace)) if cfg!(target_os = "linux") => format!(
+                        "The sandbox stays on: a command still cannot write outside {workspace}."
+                    ),
+                    (true, _) if cfg!(target_os = "linux") => {
+                        "The sandbox stays on: a command still cannot write outside the \
+                         workspace."
+                            .to_string()
+                    }
+                    (true, _) => "The sandbox stays on, but on this system it does not stop a \
+                                  command from writing outside the workspace."
+                        .to_string(),
+                    (false, _) => {
+                        "The sandbox is off too, so nothing else holds a command back.".to_string()
+                    }
+                };
+                vec![
+                    "The model will run shell commands and write files without showing you first."
+                        .to_string(),
+                    sandbox,
+                ]
+            }
+            (Id::Sandbox, Some("off")) => vec![
+                "Commands the model runs will be able to write anywhere you can, and will see \
+                 your environment, API keys included."
+                    .to_string(),
+            ],
+            (Id::SpendCap, None) if context.capped => {
+                vec!["Nothing will stop a run on what it has spent.".to_string()]
+            }
+            (Id::SpendCap, Some(new)) => {
+                let before: f64 = entry.value.as_deref()?.parse().ok()?;
+                let after: f64 = new.parse().ok()?;
+                if after <= before {
+                    return None;
+                }
+                vec![format!("A run may spend up to {to} before it is stopped.")]
+            }
+            _ => return None,
+        };
+        Some(Loosening {
+            means: means.into_iter().chain([kept]).collect(),
+            word: value.unwrap_or("none").to_string(),
+        })
+    }
+}
+
+fn toml_value(wanted: &Wanted) -> toml::Value {
+    match wanted {
+        Wanted::Default => toml::Value::String(String::new()),
+        Wanted::Word(word) => toml::Value::String(word.clone()),
+        Wanted::Whole(count) => toml::Value::Integer(i64::try_from(*count).unwrap_or(i64::MAX)),
+        Wanted::Decimal(amount) => toml::Value::Float(*amount),
+    }
+}
+
+/// What a value does to a running chat, for the settings a chat can take.
+fn live(id: Id, value: Option<&str>) -> Option<Live> {
+    match id {
+        Id::Approval => value?.parse().ok().map(Live::Approval),
+        Id::Effort => match value {
+            None => Some(Live::Effort(None)),
+            Some(level) => effort(level).map(|level| Live::Effort(Some(level))),
+        },
+        Id::Temperature => match value {
+            None => Some(Live::Temperature(None)),
+            Some(number) => number.parse().ok().map(|n| Live::Temperature(Some(n))),
+        },
+        _ => None,
+    }
+}
+
+fn effort(level: &str) -> Option<ReasoningEffort> {
+    Some(match level {
+        "none" => ReasoningEffort::None,
+        "minimal" => ReasoningEffort::Minimal,
+        "low" => ReasoningEffort::Low,
+        "medium" => ReasoningEffort::Medium,
+        "high" => ReasoningEffort::High,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::catalog::tests::{running, sheet_of, FILE};
+    use super::*;
+    use crate::cli::config_file::edited;
+
+    fn in_chat() -> Sheet {
+        sheet_of(FILE, Some(&running()))
+    }
+
+    /// The file after a proposal's edits.
+    fn saved(proposal: &Proposal) -> String {
+        edited(FILE, &proposal.edits).expect("the edits fit the file")
+    }
+
+    #[test]
+    fn a_value_is_checked_against_what_the_setting_takes() {
+        let sheet = in_chat();
+        let refused = |named: &str, raw: &str| {
+            sheet
+                .propose(named, raw, Keep::Saved)
+                .expect_err("not a value")
+                .said()
+        };
+
+        assert_eq!(
+            refused("temperature", "warm"),
+            "temperature takes a number from 0 to 2, or `default`."
+        );
+        assert_eq!(refused("temperature", "2.5"), refused("temperature", "NaN"));
+        assert_eq!(
+            refused("effort", "extreme"),
+            "reasoning effort takes one of none, minimal, low, medium, high, or `default`."
+        );
+        assert_eq!(
+            refused("approval", "sometimes"),
+            "approval takes one of ask, auto, deny."
+        );
+        assert!(refused("context", "12").contains("from 1,024 to"));
+        assert!(refused("cap", "-3").contains("above zero"));
+        assert!(refused("cap", "0").contains("above zero"));
+        assert!(refused("model", "two words").contains("without spaces"));
+        assert!(refused("provider", "nobody").contains("one of claude, local"));
+        assert!(refused("volume", "11").contains("`volume` is not a setting"));
+        assert!(refused("key", "sk-123").contains("never typed here"));
+        assert!(refused("workspace", "/tmp").contains("chosen when a chat starts"));
+    }
+
+    #[test]
+    fn a_value_can_be_typed_the_ways_people_type_it() {
+        let sheet = in_chat();
+        let to = |named: &str, raw: &str| {
+            sheet
+                .propose(named, raw, Keep::Saved)
+                .unwrap_or_else(|refusal| panic!("{named} {raw}: {}", refusal.said()))
+                .to
+        };
+
+        assert_eq!(to("context", "65,536"), "65,536 tokens");
+        assert_eq!(to("context", "65_536"), "65,536 tokens");
+        let priced = sheet_of(PRICED, None);
+        let cap = |raw: &str| priced.propose("cap", raw, Keep::Saved).map(|p| p.to);
+        assert_eq!(cap("$2.50").as_deref(), Ok("$2.50"));
+        assert_eq!(cap("7").as_deref(), Ok("$7.00"));
+        assert_eq!(cap("1,000").as_deref(), Ok("$1,000.00"));
+        assert_eq!(to("effort", "HIGH"), "high");
+        assert_eq!(to("summaries", "false"), "off");
+        assert_eq!(to("agents", "no"), "ignored");
+        assert_eq!(to("temperature", "default"), "the provider's own");
+        assert_eq!(to("approval", "deny"), "refuses changes");
+    }
+
+    #[test]
+    fn what_is_already_so_is_not_changed_again() {
+        let sheet = in_chat();
+        assert_eq!(
+            sheet
+                .propose("approval", "ask", Keep::ThisChat)
+                .expect_err("already ask")
+                .said(),
+            "approval is unchanged (asks before changes)."
+        );
+        assert!(matches!(
+            sheet.propose("temperature", "0.70", Keep::Saved),
+            Err(Refusal::Unchanged { .. })
+        ));
+        // Nothing sets the effort, so `default` changes nothing.
+        assert!(matches!(
+            sheet.propose("effort", "default", Keep::Saved),
+            Err(Refusal::Unchanged { .. })
+        ));
+    }
+
+    #[test]
+    fn a_value_only_this_chat_has_can_still_be_saved() {
+        let mut sheet = in_chat();
+        let here = sheet
+            .propose("effort", "high", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&here, Keep::ThisChat);
+
+        assert!(matches!(
+            sheet.propose("effort", "high", Keep::ThisChat),
+            Err(Refusal::Unchanged { .. })
+        ));
+        let kept = sheet
+            .propose("effort", "high", Keep::Saved)
+            .expect("the file does not hold it yet");
+        assert!(saved(&kept).contains("reasoning_effort = \"high\""));
+    }
+
+    #[test]
+    fn a_setting_read_at_the_start_is_never_said_to_change_a_running_chat() {
+        let sheet = in_chat();
+
+        let refusal = sheet
+            .propose("context", "65536", Keep::ThisChat)
+            .expect_err("a chat cannot take it");
+        assert!(refusal.said().contains("read when a chat starts"));
+
+        let proposal = sheet
+            .propose("context", "65536", Keep::Saved)
+            .expect("saving it is fine");
+        assert_eq!(proposal.when, When::NextChat);
+        assert_eq!(proposal.live, None);
+        assert!(saved(&proposal).contains("context_window_tokens = 65536"));
+    }
+
+    #[test]
+    fn the_settings_a_chat_can_take_say_what_to_do_to_it() {
+        let sheet = in_chat();
+        let live = |named: &str, raw: &str| {
+            sheet
+                .propose(named, raw, Keep::ThisChat)
+                .expect("a valid change")
+                .live
+        };
+
+        assert_eq!(
+            live("approval", "deny"),
+            Some(Live::Approval(ApprovalMode::Deny))
+        );
+        assert_eq!(
+            live("effort", "low"),
+            Some(Live::Effort(Some(ReasoningEffort::Low)))
+        );
+        assert_eq!(live("temperature", "0"), Some(Live::Temperature(Some(0.0))));
+        assert_eq!(
+            live("temperature", "default"),
+            Some(Live::Temperature(None))
+        );
+
+        // Outside a chat there is nothing for a change to take effect in.
+        let outside = sheet_of(FILE, None);
+        let proposal = outside
+            .propose("effort", "low", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(proposal.live, None);
+    }
+
+    #[test]
+    fn saving_writes_the_key_the_setting_is_kept_under() {
+        let sheet = in_chat();
+        let file = |named: &str, raw: &str| {
+            saved(
+                &sheet
+                    .propose(named, raw, Keep::Saved)
+                    .unwrap_or_else(|refusal| panic!("{}", refusal.said())),
+            )
+        };
+
+        assert!(file("provider", "claude").contains("default_provider = \"claude\""));
+        assert!(file("model", "gemma-4").contains("model = \"gemma-4\"\nbase_url"));
+        assert!(file("approval", "deny").contains("[cli]\napproval = \"deny\""));
+        assert!(file("summaries", "off").contains("[context]\nauto_compact = false"));
+        assert!(file("agents", "off").contains("agents_md = false"));
+        assert!(file("rounds", "80").contains("[defaults]\nmax_tool_rounds = 80"));
+        assert!(file("max-tokens", "4096").contains("max_tokens = 4096"));
+        // Back to the default takes the key out.
+        assert!(!file("temperature", "default").contains("temperature"));
+    }
+
+    // Where there is no sandbox by default there is none to switch off.
+    #[cfg(unix)]
+    #[test]
+    fn the_sandbox_is_switched_off_with_one_key_and_on_by_removing_it() {
+        let sheet = in_chat();
+        let off = sheet
+            .propose("sandbox", "off", Keep::Saved)
+            .expect("a valid change");
+        let without = saved(&off);
+        assert!(
+            without.ends_with("\n[sandbox]\nenabled = false\n"),
+            "{without}"
+        );
+
+        let off_file = sheet_of(&without, None);
+        let on = off_file
+            .propose("sandbox", "on", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(on.loosens, None, "switching it on loosens nothing");
+        // No `[sandbox]` section is left to replace the CLI's own profile.
+        assert_eq!(edited(&without, &on.edits).as_deref(), Ok(FILE));
+    }
+
+    #[test]
+    fn loosening_what_holds_the_model_back_asks_for_a_typed_word() {
+        let sheet = in_chat();
+        let loosens = |named: &str, raw: &str, keep| {
+            sheet
+                .propose(named, raw, keep)
+                .unwrap_or_else(|refusal| panic!("{}", refusal.said()))
+                .loosens
+        };
+
+        let auto = loosens("approval", "auto", Keep::ThisChat).expect("it loosens");
+        assert_eq!(auto.word, "auto");
+        assert!(auto.means[0].contains("without showing you first"));
+        assert!(auto.means[1].contains("sandbox stays on"));
+        assert_eq!(
+            auto.means.last().map(String::as_str),
+            Some("For this chat only. Nothing is saved.")
+        );
+
+        // Where there is no sandbox by default there is none to switch off.
+        if cfg!(unix) {
+            let off = loosens("sandbox", "off", Keep::Saved).expect("it loosens");
+            assert_eq!(off.word, "off");
+            assert!(off.means[0].contains("API keys included"));
+            assert!(off.means[1].contains("This chat keeps what it started with"));
+        }
+
+        // Tightening, and changes that hold nothing back, need no word.
+        assert_eq!(loosens("approval", "deny", Keep::ThisChat), None);
+        assert_eq!(loosens("effort", "high", Keep::ThisChat), None);
+        assert_eq!(loosens("rounds", "500", Keep::Saved), None);
+    }
+
+    #[test]
+    fn with_the_sandbox_off_auto_approval_says_nothing_else_holds_a_command() {
+        let mut exposed = running();
+        exposed.sandboxed = false;
+        let sheet = sheet_of(FILE, Some(&exposed));
+
+        let auto = sheet
+            .propose("approval", "auto", Keep::ThisChat)
+            .expect("a valid change")
+            .loosens
+            .expect("it loosens");
+        assert!(auto.means[1].contains("nothing else holds a command back"));
+    }
+
+    const PRICED: &str = r#"
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+
+[providers.local.pricing]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+
+[budget]
+total_usd = 5.0
+"#;
+
+    #[test]
+    fn raising_or_removing_the_cap_loosens_and_lowering_it_does_not() {
+        let sheet = sheet_of(PRICED, None);
+        let loosens = |raw: &str| {
+            sheet
+                .propose("cap", raw, Keep::Saved)
+                .unwrap_or_else(|refusal| panic!("{}", refusal.said()))
+                .loosens
+        };
+
+        let raised = loosens("20").expect("it loosens");
+        assert_eq!(raised.word, "20");
+        assert!(raised.means[0].contains("$20.00"));
+        let removed = loosens("none").expect("it loosens");
+        assert_eq!(removed.word, "none");
+        assert!(removed.means[0].contains("Nothing will stop a run"));
+        assert_eq!(loosens("2"), None);
+    }
+
+    #[test]
+    fn a_cap_the_next_chat_could_not_start_with_is_refused_now() {
+        // No provider in this file has prices.
+        let sheet = sheet_of(FILE, None);
+        let refusal = sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect_err("unpriced providers");
+
+        let said = refusal.said();
+        assert!(said.contains("claude and local have none"), "{said}");
+        assert!(said.contains("[providers.local.pricing]"), "{said}");
+
+        // Priced, the same cap is fine, and a first cap loosens nothing.
+        let priced = sheet_of(&PRICED.replace("[budget]\ntotal_usd = 5.0\n", ""), None);
+        let proposal = priced
+            .propose("cap", "5", Keep::Saved)
+            .expect("every provider is priced");
+        assert_eq!(proposal.loosens, None);
+    }
+}

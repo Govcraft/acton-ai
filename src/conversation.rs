@@ -537,6 +537,18 @@ impl Conversation {
         self.handle.send(Operation::SetSystemPrompt(None)).await;
     }
 
+    /// Replaces the sampling settings of the turns sent from here on.
+    ///
+    /// What [`ConversationBuilder::sampling`] set at the start, changed
+    /// while the conversation is running: a person who asks for more
+    /// reasoning halfway through a chat gets it from their next message.
+    /// A turn already running finishes with the settings it started with.
+    /// Ordering behaves as described on
+    /// [`set_system_prompt`](Self::set_system_prompt).
+    pub async fn set_sampling(&self, params: SamplingParams) {
+        self.handle.send(Operation::SetSampling(params)).await;
+    }
+
     /// Waits until every operation issued before this call has been applied.
     ///
     /// [`clear`](Self::clear) and [`set_system_prompt`](Self::set_system_prompt)

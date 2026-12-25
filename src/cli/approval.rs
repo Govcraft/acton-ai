@@ -131,6 +131,9 @@ impl Approvals {
         desk.mutate_on_sync::<Staffed>(|actor, ctx| {
             actor.model.person = Some(ctx.message().person.clone());
         });
+        desk.mutate_on_sync::<SetMode>(|actor, ctx| {
+            actor.model.set_mode(ctx.message().mode);
+        });
 
         let _ = self.desk.set(desk.start().await);
     }
@@ -145,6 +148,20 @@ impl Approvals {
             })
             .await;
         }
+    }
+
+    /// Changes what happens to a call nobody approved in writing, for the
+    /// calls the desk takes from now on.
+    ///
+    /// The desk owns the mode, so the change is a message to it like any
+    /// other: a call already in front of the person keeps its question.
+    /// Returns whether there is a desk to tell.
+    pub async fn set_mode(&self, mode: ApprovalMode) -> bool {
+        let Some(desk) = self.desk.get() else {
+            return false;
+        };
+        desk.send(SetMode { mode }).await;
+        true
     }
 
     /// Decides one call. This is the body of the tool-approval hook.
@@ -189,6 +206,12 @@ impl Request for Decide {
 #[acton_message]
 struct Staffed {
     person: ActorHandle,
+}
+
+/// The mode changes for the calls that arrive from now on.
+#[acton_message]
+struct SetMode {
+    mode: ApprovalMode,
 }
 
 /// A call waiting for a person.
@@ -271,6 +294,16 @@ impl Desk {
             (ApprovalMode::Auto, _) => Ruling::Approve,
             (ApprovalMode::Ask, Some(_)) => Ruling::Ask,
             (ApprovalMode::Ask | ApprovalMode::Deny, _) => Ruling::Refuse,
+        }
+    }
+
+    /// Takes a new mode. Refusing everything also forgets each "always"
+    /// the person gave: they asked for nothing to run unasked, and a tool
+    /// they waved through an hour ago is part of that.
+    fn set_mode(&mut self, mode: ApprovalMode) {
+        self.rules.mode = mode;
+        if mode == ApprovalMode::Deny {
+            self.remembered.clear();
         }
     }
 
@@ -593,6 +626,43 @@ mod tests {
             .all(|decision| *decision == ApprovalDecision::Approve));
         assert_eq!(asked(&person).await, 4);
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_changed_mode_decides_the_calls_that_come_after_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        // A chat that started in auto still has a desk to tell.
+        let approvals = open(&mut runtime, ApprovalMode::Auto, &[]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+        let bash = || call("bash", json!({"command": "ls"}));
+
+        assert_eq!(approvals.decide(bash()).await, ApprovalDecision::Approve);
+        assert_eq!(asked(&person).await, 0, "auto asks nobody");
+
+        assert!(approvals.set_mode(ApprovalMode::Ask).await);
+        assert_eq!(approvals.decide(bash()).await, ApprovalDecision::Approve);
+        assert_eq!(asked(&person).await, 1, "ask puts the call to the person");
+        // They said "always", so the tool is not asked about again.
+        assert_eq!(approvals.decide(bash()).await, ApprovalDecision::Approve);
+        assert_eq!(asked(&person).await, 1);
+
+        // Refusing everything takes that "always" back with it.
+        assert!(approvals.set_mode(ApprovalMode::Deny).await);
+        assert!(matches!(
+            approvals.decide(bash()).await,
+            ApprovalDecision::Deny { .. }
+        ));
+        assert!(approvals.set_mode(ApprovalMode::Ask).await);
+        assert_eq!(approvals.decide(bash()).await, ApprovalDecision::Approve);
+        assert_eq!(asked(&person).await, 2, "asked afresh");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_mode_cannot_be_changed_where_no_desk_is_open() {
+        let approvals = Approvals::new(ApprovalRules::default());
+        assert!(!approvals.set_mode(ApprovalMode::Auto).await);
     }
 
     /// The desk's own state, with someone to ask and three calls taken in.

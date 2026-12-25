@@ -1,0 +1,383 @@
+//! Settings through the real binary: the `settings` command, and `/settings`
+//! typed into a chat on a real terminal.
+//!
+//! The unit tests cover which changes are accepted and how the panel
+//! behaves. What is checked here is the whole path: that a change reaches
+//! the file with its comments kept, that one made in a chat reaches the
+//! approval desk and the next request to the model, and that loosening is
+//! refused when nobody is at a terminal.
+mod mock_llm;
+
+use mock_llm::{MockServer, Round};
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Output, Stdio};
+use tempfile::TempDir;
+
+/// A project whose configuration has comments worth keeping.
+fn project(server: &MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"# The team's setup.
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "scripted"   # the mock answers to any name
+base_url = "{}"
+api_key = "sk-test-not-to-be-shown"
+
+[cli]
+approval = "ask"   # show each change first
+"#,
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+fn config(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("acton-ai.toml")).expect("the config is there")
+}
+
+/// Runs `acton-ai` in `dir` with nobody at a terminal.
+async fn invoke(dir: &Path, args: &[&str]) -> Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+#[tokio::test]
+async fn the_list_says_where_each_value_came_from_and_shows_no_key() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+
+    let listed = invoke(dir.path(), &["--json", "--approval", "deny", "settings"]).await;
+    assert!(listed.status.success(), "{listed:?}");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(!stdout.contains("sk-test-not-to-be-shown"), "{stdout}");
+    let report: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let setting = |word: &str| {
+        report["settings"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|setting| setting["word"] == word)
+            .unwrap_or_else(|| panic!("`{word}` is listed: {report}"))
+            .clone()
+    };
+    assert_eq!(setting("model")["value"], "scripted");
+    assert_eq!(setting("model")["from"], "config file");
+    assert_eq!(setting("model")["key"], "providers.local.model");
+    assert_eq!(setting("approval")["value"], "deny");
+    assert_eq!(setting("approval")["from"], "--approval flag");
+    assert_eq!(setting("temperature")["from"], "default");
+    assert_eq!(setting("key")["shown"], "set");
+    assert_eq!(setting("key")["changeable"], false);
+
+    let plain = invoke(dir.path(), &["settings"]).await;
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("saved in"), "{text}");
+    assert!(!text.contains("sk-test-not-to-be-shown"), "{text}");
+    assert_eq!(server.request_count(), 0, "listing settings asks no model");
+}
+
+#[tokio::test]
+async fn a_saved_change_is_checked_and_keeps_the_rest_of_the_file() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+    let before = config(dir.path());
+
+    let refused = invoke(dir.path(), &["settings", "set", "temperature", "warm"]).await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("takes a number from 0 to 2"),
+        "{refused:?}"
+    );
+    assert_eq!(config(dir.path()), before);
+
+    let saved = invoke(dir.path(), &["settings", "set", "temperature", "0.2"]).await;
+    assert!(saved.status.success(), "{saved:?}");
+    let after = config(dir.path());
+    assert!(after.contains("temperature = 0.2"), "{after}");
+    for kept in [
+        "# The team's setup.",
+        "# the mock answers to any name",
+        "approval = \"ask\"   # show each change first",
+    ] {
+        assert!(after.contains(kept), "`{kept}` was kept: {after}");
+    }
+    // What was saved is what the next run reads.
+    let listed = invoke(dir.path(), &["--json", "settings"]).await;
+    let report: Value = serde_json::from_slice(&listed.stdout).expect("one JSON object");
+    let temperature = report["settings"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|setting| setting["word"] == "temperature")
+        .expect("listed");
+    assert_eq!(temperature["value"], "0.2");
+    assert_eq!(temperature["from"], "config file");
+
+    let unset = invoke(dir.path(), &["settings", "unset", "temperature"]).await;
+    assert!(unset.status.success(), "{unset:?}");
+    assert_eq!(
+        config(dir.path()),
+        before,
+        "unsetting leaves the file as it was"
+    );
+}
+
+#[tokio::test]
+async fn loosening_is_refused_with_nobody_at_a_terminal() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+    let before = config(dir.path());
+
+    // Where there is no sandbox by default there is none to switch off.
+    let sandbox = cfg!(unix).then_some(["sandbox", "off"]);
+    let loosening = [["approval", "auto"], ["cli.approval", "auto"]];
+    for change in loosening.into_iter().chain(sandbox) {
+        let refused = invoke(dir.path(), &["settings", "set", change[0], change[1]]).await;
+        assert!(!refused.status.success(), "{change:?}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("a person has to confirm it at a terminal"),
+            "{change:?}: {refused:?}"
+        );
+        assert_eq!(config(dir.path()), before, "{change:?}");
+    }
+
+    // Tightening needs nobody.
+    let tightened = invoke(dir.path(), &["settings", "set", "approval", "deny"]).await;
+    assert!(tightened.status.success(), "{tightened:?}");
+    assert!(config(dir.path()).contains("approval = \"deny\"   # show each change first"));
+}
+
+/// `/settings` typed into a chat on a pseudo-terminal.
+///
+/// Linux only, as the other tests that drive a pseudo-terminal are: how one
+/// behaves differs between systems, and this has only been run on Linux.
+#[cfg(target_os = "linux")]
+mod in_a_chat {
+    use super::*;
+    use serde_json::json;
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    /// Something the person does once `after` has been drawn.
+    struct Step {
+        after: &'static str,
+        /// What is typed, each part after a pause, so that the parts are
+        /// keys pressed and not one paste.
+        typed: &'static [&'static [u8]],
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// Plays a person who does `steps` in order, each once what it waits
+    /// for has been drawn since the step before. Returns everything the
+    /// chat drew.
+    fn person(terminal: &OwnedFd, steps: &[Step]) -> Vec<u8> {
+        let send = |bytes: &[u8]| {
+            let _ = nix::unistd::write(terminal, bytes);
+        };
+        let mut drawn = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let (mut told, mut from, mut next) = (0, 0, 0);
+        while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+            if read == 0 {
+                break;
+            }
+            drawn.extend_from_slice(&chunk[..read]);
+            // The chat asks where the cursor is when it starts, to put its
+            // box at the bottom of the window. A terminal answers.
+            let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+            if asked > told {
+                let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+                send(format!("\x1b[{row};1R").as_bytes());
+                told = asked;
+            }
+            let Some(step) = steps.get(next) else {
+                continue;
+            };
+            if contains(&drawn[from..], step.after.as_bytes()) {
+                for part in step.typed {
+                    std::thread::sleep(Duration::from_millis(300));
+                    send(part);
+                }
+                from = drawn.len();
+                next += 1;
+            }
+        }
+        drawn
+    }
+
+    /// Runs the chat in `dir` with a person doing `steps`, and returns what
+    /// was drawn.
+    async fn played(dir: &Path, steps: &'static [Step]) -> String {
+        let size = nix::pty::Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = nix::pty::openpty(Some(&size), None).expect("a pseudo-terminal opens");
+        // Another test's chat must not inherit this terminal: the person's
+        // reads end only when every holder of the chat's end has gone.
+        for end in [&pty.master, &pty.slave] {
+            nix::fcntl::fcntl(
+                end,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )
+            .expect("the terminal can be kept from other processes");
+        }
+        let end = || Stdio::from(pty.slave.try_clone().expect("the terminal can be shared"));
+        let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+            .current_dir(dir)
+            .args(["chat", "--session", "settings", "--create"])
+            .env_remove("ACTON_SESSION")
+            .env_remove("ACTON_PROVIDER")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".data"))
+            .env("TERM", "xterm")
+            .env("ACTON_AI_CHAT_UI", "pinned")
+            .stdin(end())
+            .stdout(end())
+            .stderr(end())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the binary starts");
+        drop(pty.slave);
+        let master = pty.master;
+        let played = tokio::task::spawn_blocking(move || person(&master, steps));
+        let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
+            Ok(drawn) => drawn.expect("the person does not panic"),
+            Err(_) => {
+                let _ = chat.kill().await;
+                panic!("the chat did not finish");
+            }
+        };
+        let _ = chat.wait().await;
+        String::from_utf8_lossy(&drawn).into_owned()
+    }
+
+    fn a_turn_that_writes_a_file() -> Vec<Round> {
+        vec![
+            Round::tool_call("call_1", "bash", json!({ "command": "echo ran > ran.txt" })),
+            Round::text("all finished"),
+        ]
+    }
+
+    /// Approval is loosened for the chat by typing its word, and the
+    /// temperature is changed: the command the model then asks for runs
+    /// without a question, and the request carries the new temperature.
+    /// The file is not touched, because nothing was saved.
+    #[tokio::test]
+    async fn changes_made_in_a_chat_reach_the_desk_and_the_model() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"/settings approval auto\r"],
+            },
+            Step {
+                after: "press Enter to confirm",
+                typed: &[b"auto", b"\r"],
+            },
+            Step {
+                after: "\u{b7} this chat",
+                typed: &[b"/settings temperature 0.2\r"],
+            },
+            Step {
+                after: "From your next message.",
+                typed: &[b"go\r"],
+            },
+            Step {
+                after: "all finished",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(a_turn_that_writes_a_file()).await;
+        let dir = project(&server);
+        let before = config(dir.path());
+
+        let drawn = played(dir.path(), STEPS).await;
+
+        assert!(
+            dir.path().join("ran.txt").exists(),
+            "the command ran without a question: {drawn}"
+        );
+        assert!(!drawn.contains("Allow "), "nothing was asked: {drawn}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{drawn}");
+        assert_eq!(requests[0]["temperature"], 0.2, "{drawn}");
+        assert_eq!(config(dir.path()), before, "nothing was saved");
+    }
+
+    /// The word has to be typed. A paste that holds the word and its Enter
+    /// confirms nothing, and neither does another word: approval stays as
+    /// it was and the model's command waits for a yes it does not get.
+    #[tokio::test]
+    async fn loosening_takes_its_word_typed_at_the_keyboard() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"/settings approval auto\r"],
+            },
+            // One write, as a paste arrives: its Enter is not the person's.
+            Step {
+                after: "press Enter to confirm",
+                typed: &[b"auto\r", b"\x1b"],
+            },
+            Step {
+                after: "stays asks before changes",
+                typed: &[b"/settings approval auto\r"],
+            },
+            Step {
+                after: "press Enter to confirm",
+                typed: &[b"yes", b"\r"],
+            },
+            Step {
+                after: "stays asks before changes",
+                typed: &[b"go\r"],
+            },
+            Step {
+                after: "Allow ",
+                typed: &[b"", b"", b"", b"", b"", b"n"],
+            },
+            Step {
+                after: "all finished",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(a_turn_that_writes_a_file()).await;
+        let dir = project(&server);
+
+        let drawn = played(dir.path(), STEPS).await;
+
+        assert!(
+            !dir.path().join("ran.txt").exists(),
+            "approval was not loosened, so the command was asked about and declined: {drawn}"
+        );
+        assert!(drawn.contains("not allowed"), "{drawn}");
+    }
+}

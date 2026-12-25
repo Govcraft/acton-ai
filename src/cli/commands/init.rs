@@ -147,7 +147,7 @@ fn choose(
     Ok((provider, model))
 }
 
-fn target_path(global: bool) -> Result<PathBuf, CliError> {
+pub(crate) fn target_path(global: bool) -> Result<PathBuf, CliError> {
     if !global {
         return Ok(PathBuf::from("acton-ai.toml"));
     }

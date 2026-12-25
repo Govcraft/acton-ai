@@ -39,6 +39,13 @@ pub(crate) fn provider_from_environment(config: &mut ActonAIConfig) -> Result<()
     Ok(())
 }
 
+/// As [`provider_from_environment`], without saying anything: for a command
+/// that only reports what a run would use. Returns the variable that
+/// settled it, and leaves the config alone when nothing does.
+pub(crate) fn provider_a_run_would_use(config: &mut ActonAIConfig) -> Option<&'static str> {
+    choose(config, is_set).ok().map(|_| ANTHROPIC_KEY)
+}
+
 /// The decision, with the environment passed in so it can be tested.
 fn choose(config: &mut ActonAIConfig, is_set: impl Fn(&str) -> bool) -> Result<String, CliError> {
     if is_set(ANTHROPIC_KEY) {
