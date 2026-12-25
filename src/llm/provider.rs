@@ -11,7 +11,8 @@ use crate::messages::{
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
-    build_client, LLMClient, LLMError, LLMStreamEvent, ProviderConfig, SamplingParams,
+    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
+    SamplingParams,
 };
 use acton_reactive::prelude::*;
 use futures::TryStreamExt;
@@ -31,6 +32,13 @@ pub struct InitLLMProvider {
     pub name: String,
     /// Provider configuration
     pub config: ProviderConfig,
+    /// The client to send requests through, when the application supplies
+    /// its own. `None` builds the client the configuration describes.
+    ///
+    /// The client travels in this message and the actor keeps it from then
+    /// on: there is no registry of clients to look one up in, and nothing
+    /// else holds it unless the application kept its own clone of the `Arc`.
+    pub client: Option<Arc<dyn LLMClient>>,
 }
 
 /// Internal message for processing queued requests.
@@ -276,6 +284,43 @@ impl LLMProvider {
         name: impl Into<String>,
         config: ProviderConfig,
     ) -> ActorHandle {
+        Self::spawn_inner(runtime, name.into(), config, None).await
+    }
+
+    /// Spawns the LLM Provider actor around a client the application
+    /// supplies.
+    ///
+    /// Everything the provider does around a request applies to this client
+    /// exactly as it does to the built-in ones: the rate limit and its queue,
+    /// retries of an error that carries a retry-after, the circuit breaker,
+    /// failover, cancellation, usage reports and telemetry. `config` supplies
+    /// those settings and the model name they are reported under; start from
+    /// [`ProviderConfig::custom`].
+    ///
+    /// The provider calls the client from a task it tracks, never from inside
+    /// a message handler, and drops the client's future when a request is
+    /// cancelled or the provider stops. A client must therefore be safe to
+    /// drop at any `.await`.
+    ///
+    /// `config.fallback_model` is ignored here, with an error in the log: a
+    /// second client for another model is something only the application can
+    /// build. [`ActonAIBuilder::provider_client`](crate::ActonAIBuilder::provider_client)
+    /// refuses that combination at launch.
+    pub async fn spawn_with_client(
+        runtime: &mut ActorRuntime,
+        name: impl Into<String>,
+        config: ProviderConfig,
+        client: Arc<dyn LLMClient>,
+    ) -> ActorHandle {
+        Self::spawn_inner(runtime, name.into(), config, Some(client)).await
+    }
+
+    async fn spawn_inner(
+        runtime: &mut ActorRuntime,
+        name: String,
+        config: ProviderConfig,
+        client: Option<Arc<dyn LLMClient>>,
+    ) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<LLMProvider>("llm_provider".to_string());
 
         // Set up lifecycle hooks
@@ -311,8 +356,9 @@ impl LLMProvider {
         // Initialize with config
         handle
             .send(InitLLMProvider {
-                name: name.into(),
+                name,
                 config,
+                client,
             })
             .await;
 
@@ -327,26 +373,40 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let config = envelope.message().config.clone();
         let name = envelope.message().name.clone();
 
+        let supplied = envelope.message().client.clone();
+
         // A second client for the degraded model, built here so the rate-limit
         // path can switch to it without doing any construction work while a
-        // request is waiting.
-        let fallback_client = config.fallback_model.as_ref().and_then(|model| {
-            let degraded = config.clone().with_model(model);
-            match build_client(&degraded) {
-                Ok(client) => Some(client),
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        fallback_model = %model,
-                        "Failed to create the fallback-model client; rate limits will queue \
-                         instead of degrading"
-                    );
-                    None
+        // request is waiting. A supplied client has no second model to
+        // switch to: the runtime cannot build another one of it.
+        let fallback_client = match (&config.fallback_model, &supplied) {
+            (None, _) => None,
+            (Some(model), Some(_)) => {
+                tracing::error!(
+                    fallback_model = %model,
+                    "a fallback model cannot be used with a supplied client; rate limits \
+                     will queue instead of degrading"
+                );
+                None
+            }
+            (Some(model), None) => {
+                let degraded = config.clone().with_model(model);
+                match build_client(&degraded) {
+                    Ok(client) => Some(client),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            fallback_model = %model,
+                            "Failed to create the fallback-model client; rate limits will \
+                             queue instead of degrading"
+                        );
+                        None
+                    }
                 }
             }
-        });
+        };
 
-        match build_client(&config) {
+        match supplied.map_or_else(|| build_client(&config), Ok) {
             Ok(client) => {
                 let provider_name = client.provider_name();
                 actor.model.client = Some(client);
@@ -1099,6 +1159,20 @@ fn configured_model(actor: &ManagedActor<Started, LLMProvider>) -> String {
 }
 
 /// Processes a streaming request using the unified LLMClient trait.
+/// The request a client is handed: borrowed views of what the actor's
+/// request message holds, so nothing is copied to make the call.
+fn client_request<'a>(
+    request: &'a LLMRequest,
+    tools: Option<&'a [crate::messages::ToolDefinition]>,
+    sampling: Option<&'a SamplingParams>,
+) -> ClientRequest<'a> {
+    let mut client_request = ClientRequest::new(&request.messages);
+    client_request.tools = tools;
+    client_request.sampling = sampling;
+    client_request.tool_choice = request.tool_choice.as_ref();
+    client_request
+}
+
 async fn process_streaming_request(
     ctx: &DispatchContext,
     request: &LLMRequest,
@@ -1127,12 +1201,7 @@ async fn process_streaming_request(
     // Start streaming request
     match await_http(
         cancelled,
-        client.send_streaming_request(
-            &request.messages,
-            tools,
-            sampling,
-            request.tool_choice.as_ref(),
-        ),
+        client.send_streaming_request(client_request(request, tools, sampling)),
     )
     .await
     {
@@ -1214,6 +1283,10 @@ async fn process_streaming_request(
                                 stop_reason = StopReason::Error;
                                 break;
                             }
+                            // An event kind added to the client surface
+                            // later is ignored until the provider learns
+                            // what to do with it.
+                            _ => {}
                         }
                     }
                     Err(Halted::Cancelled) => {
@@ -1342,12 +1415,7 @@ async fn process_non_streaming_request(
 
     match await_http(
         cancelled,
-        client.send_request(
-            &request.messages,
-            tools,
-            ctx.sampling.as_ref(),
-            request.tool_choice.as_ref(),
-        ),
+        client.send_request(client_request(request, tools, ctx.sampling.as_ref())),
     )
     .await
     {
@@ -1408,10 +1476,20 @@ async fn process_non_streaming_request(
 
 /// Estimates the number of tokens in a request.
 fn estimate_tokens(request: &LLMRequest) -> u32 {
-    // Rough estimate: 4 characters per token
-    let char_count: usize = request.messages.iter().map(|m| m.content.len()).sum();
+    // Rough estimate: 4 characters per token, and a flat figure per image.
+    // The length of an image's data says nothing about what it costs.
+    let (chars, images) =
+        request
+            .messages
+            .iter()
+            .fold((0_usize, 0_usize), |(chars, images), message| {
+                (
+                    chars + message.content.text_len(),
+                    images + message.content.images().count(),
+                )
+            });
 
-    u32::try_from(char_count / 4).unwrap_or(u32::MAX)
+    u32::try_from(chars / 4 + images * acton_llm::DEFAULT_IMAGE_TOKENS).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

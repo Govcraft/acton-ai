@@ -76,9 +76,9 @@ use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
-use crate::llm::{FailoverEvent, LLMProvider, ProviderConfig};
+use crate::llm::{FailoverEvent, LLMClient, LLMProvider, ProviderConfig};
 use crate::logging::{init_and_store_logging, LoggingConfig};
-use crate::messages::{Message, ToolDefinition};
+use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
 use crate::tools::sandbox::{ProcessSandboxConfig, ProcessSandboxFactory, SandboxFactory};
@@ -425,7 +425,7 @@ impl ActonAI {
     ///     .await?;
     /// ```
     #[must_use]
-    pub fn prompt(&self, content: impl Into<String>) -> PromptBuilder {
+    pub fn prompt(&self, content: impl Into<Content>) -> PromptBuilder {
         let mut builder = PromptBuilder::new(self.clone(), content.into());
         if self.inner.auto_builtins && self.inner.builtins.is_some() {
             builder = builder.use_builtins();
@@ -1589,6 +1589,10 @@ pub struct ActonAIBuilder {
     app_name: Option<String>,
     /// Named provider configurations
     providers: HashMap<String, ProviderConfig>,
+    /// Clients the application supplied, by the provider name they serve.
+    /// Each is handed to its provider actor at launch, which owns it from
+    /// then on.
+    provider_clients: HashMap<String, Arc<dyn LLMClient>>,
     /// The name of the default provider
     default_provider_name: Option<String>,
     builtins: BuiltinToolsConfig,
@@ -1773,7 +1777,75 @@ impl ActonAIBuilder {
     /// ```
     #[must_use]
     pub fn provider_named(mut self, name: impl Into<String>, config: ProviderConfig) -> Self {
-        self.providers.insert(name.into(), config);
+        let name = name.into();
+        // The latest registration of a name wins whole: a configuration that
+        // replaces a supplied client does not inherit that client.
+        self.provider_clients.remove(&name);
+        self.providers.insert(name, config);
+        self
+    }
+
+    /// Registers a provider that sends its requests through a client of your
+    /// own.
+    ///
+    /// Implement [`LLMClient`] for anything that
+    /// can answer a request (a vendor this crate has no client for, a
+    /// gateway with its own protocol, a recorded transcript, a scripted model
+    /// for tests) and register it here. From then on it is a provider like
+    /// any other: prompts, conversations, tools, structured output, failover,
+    /// the rate limit and its queue, retries, the circuit breaker, budgets,
+    /// usage reports and telemetry all work as they do for the built-in
+    /// clients.
+    ///
+    /// `config` carries the settings around the client. Start from
+    /// [`ProviderConfig::custom`], which names the model that usage reports
+    /// and run records will show. The client's own
+    /// [`provider_name`](crate::llm::LLMClient::provider_name) is the vendor
+    /// label in logs and telemetry.
+    ///
+    /// # How the client is called
+    ///
+    /// The provider actor owns the client. It calls
+    /// [`send_streaming_request`](crate::llm::LLMClient::send_streaming_request)
+    /// (or `send_request`, when the configuration turns streaming off) from a
+    /// task it tracks, never from inside a message handler, so a slow client
+    /// does not hold up the actor. When a request is cancelled or the runtime
+    /// shuts down, the client's future is dropped; write the client so that
+    /// dropping it at any `.await` is safe.
+    ///
+    /// # Errors at launch
+    ///
+    /// [`launch`](Self::launch) refuses a supplied client whose configuration
+    /// sets a [`fallback_model`](ProviderConfig::with_fallback_model): the
+    /// runtime cannot build a second client for another model. Use
+    /// [`with_failover`](ProviderConfig::with_failover) to a second provider
+    /// instead. It also refuses a [`ProviderType::Custom`](crate::llm::ProviderType::Custom)
+    /// configuration registered without a client.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::prelude::*;
+    /// use std::sync::Arc;
+    ///
+    /// let runtime = ActonAI::builder()
+    ///     .app_name("my-app")
+    ///     .provider_client("mine", ProviderConfig::custom("my-model"), Arc::new(MyClient::new()))
+    ///     .launch()
+    ///     .await?;
+    ///
+    /// let answer = runtime.prompt("Hello").collect().await?;
+    /// ```
+    #[must_use]
+    pub fn provider_client(
+        mut self,
+        name: impl Into<String>,
+        config: ProviderConfig,
+        client: Arc<dyn LLMClient>,
+    ) -> Self {
+        let name = name.into();
+        self.provider_clients.insert(name.clone(), client);
+        self.providers.insert(name, config);
         self
     }
 
@@ -3200,6 +3272,7 @@ impl ActonAIBuilder {
         // otherwise surface as an unexplained failure on the day the primary
         // dies, which is the worst possible day to discover it.
         validate_failover(&self.providers)?;
+        validate_supplied_clients(&self.providers, &self.provider_clients)?;
 
         // Telemetry is resolved and installed before anything is spawned, so
         // spans and metrics from the launch itself have somewhere to land.
@@ -3273,7 +3346,14 @@ impl ActonAIBuilder {
             }
             // The provider is told its configured name so the usage reports
             // it broadcasts are keyed by it rather than by vendor.
-            let handle = LLMProvider::spawn(&mut runtime, name.clone(), config).await;
+            // A supplied client moves into its actor here; the builder keeps
+            // nothing, so the actor is the client's only owner on this side.
+            let handle = match self.provider_clients.remove(&name) {
+                Some(client) => {
+                    LLMProvider::spawn_with_client(&mut runtime, name.clone(), config, client).await
+                }
+                None => LLMProvider::spawn(&mut runtime, name.clone(), config).await,
+            };
             providers.insert(name, handle);
         }
 
@@ -3993,6 +4073,44 @@ fn validate_budget_coverage(
             quoted(&unpriced),
         ),
     ))
+}
+
+/// Checks that every supplied client can be used as configured, and that
+/// every custom configuration has a client.
+///
+/// Pure: takes the builder's two maps and returns a verdict. Names are
+/// visited in order so the same mistake always reports the same provider.
+fn validate_supplied_clients(
+    providers: &HashMap<String, ProviderConfig>,
+    clients: &HashMap<String, Arc<dyn LLMClient>>,
+) -> Result<(), ActonAIError> {
+    let mut names: Vec<&String> = providers.keys().collect();
+    names.sort();
+    for name in names {
+        let config = &providers[name];
+        let supplied = clients.contains_key(name);
+        if supplied {
+            if let Some(model) = &config.fallback_model {
+                return Err(ActonAIError::configuration(
+                    format!("providers.{name}.fallback_model"),
+                    format!(
+                        "provider '{name}' uses a client you supplied, and the runtime cannot \
+                         build a second one for the fallback model '{model}'; register that \
+                         model as its own provider and name it in with_failover() instead"
+                    ),
+                ));
+            }
+        } else if config.provider_type == crate::llm::ProviderType::Custom {
+            return Err(ActonAIError::configuration(
+                format!("providers.{name}"),
+                format!(
+                    "provider '{name}' has a custom configuration but no client; register it \
+                     with provider_client(name, config, client)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects failover and circuit-breaker settings that could not do what they

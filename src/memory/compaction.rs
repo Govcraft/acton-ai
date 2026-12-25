@@ -630,7 +630,8 @@ pub fn transcript(messages: &[Message]) -> String {
 
 /// Renders one message as a transcript entry.
 fn transcript_entry(message: &Message) -> String {
-    let content = capped(&message.content, TRANSCRIPT_MESSAGE_CAP);
+    // An image is named, not sent: the summary is of what was said.
+    let content = capped(&message.content.to_transcript(), TRANSCRIPT_MESSAGE_CAP);
     match message.role {
         MessageRole::System => format!("system: {content}"),
         MessageRole::User => format!("user: {content}"),
@@ -955,7 +956,7 @@ mod tests {
         assert_eq!(request[0].role, MessageRole::System);
         assert_eq!(request[0].content, COMPACTION_PROMPT);
         assert_eq!(request[1].role, MessageRole::User);
-        assert!(request[1].content.contains("q0"), "{}", request[1].content);
+        assert!(request[1].text().contains("q0"), "{}", request[1].content);
     }
 
     #[test]
@@ -1030,8 +1031,8 @@ mod tests {
 
         assert_eq!(compacted[0].role, MessageRole::System);
         assert_eq!(compacted[1].role, MessageRole::User);
-        assert!(compacted[1].content.starts_with(COMPACTION_NOTICE));
-        assert!(compacted[1].content.contains(SUMMARY));
+        assert!(compacted[1].text().starts_with(COMPACTION_NOTICE));
+        assert!(compacted[1].text().contains(SUMMARY));
     }
 
     #[test]
@@ -1119,9 +1120,7 @@ mod tests {
             "the fixture should have compacted at least once"
         );
         assert!(
-            current
-                .iter()
-                .any(|m| m.content.contains(COMPACTION_NOTICE)),
+            current.iter().any(|m| m.text().contains(COMPACTION_NOTICE)),
             "the fixpoint still declares that it was compacted",
         );
     }
@@ -1162,7 +1161,7 @@ mod tests {
         let (compacted, _) = finish_compaction(&window, &plan, SUMMARY).expect("should reclaim");
 
         assert_eq!(compacted[0].role, MessageRole::User);
-        assert!(compacted[0].content.starts_with(COMPACTION_NOTICE));
+        assert!(compacted[0].text().starts_with(COMPACTION_NOTICE));
     }
 
     #[test]

@@ -35,7 +35,7 @@
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
-use crate::messages::{Message, ToolDefinition};
+use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::stream::CollectedResponse;
 use crate::types::ConversationId;
@@ -383,10 +383,20 @@ impl Conversation {
     /// // Conversation remembers context
     /// let response = conv.send("What about Germany?").await?;
     /// println!("{}", response.text);  // "Berlin"
+    ///
+    /// To send an image with the message, pass a [`Content`](crate::messages::Content):
+    ///
+    /// ```rust,ignore
+    /// let photo = Image::from_file("receipt.jpg")?;
+    /// let response = conv
+    ///     .send(Content::from("What is the total on this receipt?").image(photo))
+    ///     .await?;
     /// ```
+    ///
+    /// The image stays in the history, so later messages can refer to it.
     pub async fn send(
         &self,
-        content: impl Into<String>,
+        content: impl Into<Content>,
     ) -> Result<CollectedResponse, ActonAIError> {
         self.deliver(content.into(), None).await
     }
@@ -411,7 +421,7 @@ impl Conversation {
     /// ```
     pub async fn send_streaming(
         &self,
-        content: impl Into<String>,
+        content: impl Into<Content>,
         token_handle: &ActorHandle,
     ) -> Result<CollectedResponse, ActonAIError> {
         self.deliver(content.into(), Some(token_handle.clone()))
@@ -420,7 +430,7 @@ impl Conversation {
 
     async fn deliver(
         &self,
-        content: String,
+        content: Content,
         token_target: Option<ActorHandle>,
     ) -> Result<CollectedResponse, ActonAIError> {
         let (caller, mut answer) = mpsc::channel(1);

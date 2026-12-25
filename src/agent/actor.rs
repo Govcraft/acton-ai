@@ -469,7 +469,7 @@ mod tests {
             keep_recent(&mut conversation, 2);
         }
 
-        let kept: Vec<_> = conversation.iter().map(|m| m.content.as_str()).collect();
+        let kept: Vec<_> = conversation.iter().map(Message::text).collect();
         assert_eq!(kept, ["2", "3"]);
     }
 

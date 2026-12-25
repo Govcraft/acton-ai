@@ -16,7 +16,7 @@ pub use config::{
 };
 pub use content::{
     sniff_media_type, validate_images, Content, ContentPart, Image, ImageDetail, ImageSource,
-    SUPPORTED_IMAGE_MEDIA_TYPES,
+    DEFAULT_IMAGE_TOKENS, SUPPORTED_IMAGE_MEDIA_TYPES,
 };
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
@@ -52,7 +52,9 @@ use std::sync::Arc;
 ///
 /// # Errors
 ///
-/// Returns an [`LLMError`] if the HTTP client cannot be initialized.
+/// Returns an [`LLMError`] if the HTTP client cannot be initialized, or if
+/// the configuration is for a [`ProviderType::Custom`] client, which only
+/// the application can supply.
 #[cfg(feature = "transport")]
 pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMError> {
     match &config.provider_type {
@@ -62,6 +64,10 @@ pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMEr
         ProviderType::OpenAI { base_url } => {
             OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
         }
+        ProviderType::Custom => Err(LLMError::invalid_config(
+            "provider_type",
+            "a custom provider has no built-in client; supply your own LLMClient",
+        )),
     }
 }
 

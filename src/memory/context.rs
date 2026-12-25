@@ -29,7 +29,8 @@
 //! ```
 
 use crate::memory::Memory;
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Image, Message, MessageRole};
+pub use acton_llm::DEFAULT_IMAGE_TOKENS;
 use std::sync::Arc;
 
 // =============================================================================
@@ -139,7 +140,19 @@ const ROLE_OVERHEAD_TOKENS: usize = 4;
 /// ([`CharRatioEstimator`]) or a real BPE tokenizer ([`TiktokenEstimator`]).
 pub trait TokenEstimator: std::fmt::Debug + Send + Sync {
     /// Estimates tokens for a single message, including role framing overhead.
+    ///
+    /// Count the text with [`estimate_string`](Self::estimate_string) and
+    /// each image with [`estimate_image`](Self::estimate_image). Never count
+    /// the length of an image's data: a one-megabyte image is well over a
+    /// million characters and costs a model a few thousand tokens at most.
     fn estimate_message(&self, message: &Message) -> usize;
+    /// Estimates tokens for one image.
+    ///
+    /// The default is [`DEFAULT_IMAGE_TOKENS`], whatever the image. A real
+    /// count depends on its dimensions and the model.
+    fn estimate_image(&self, _image: &Image) -> usize {
+        DEFAULT_IMAGE_TOKENS
+    }
     /// Estimates tokens for a bare string (no framing overhead).
     fn estimate_string(&self, text: &str) -> usize;
     /// Short identifier for logging and diagnostics (e.g., "char-ratio", "cl100k_base").
@@ -152,14 +165,36 @@ pub trait TokenEstimator: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct CharRatioEstimator {
     tokens_per_char: f32,
+    image_tokens: usize,
 }
 
 impl CharRatioEstimator {
     /// Creates an estimator with the given `tokens_per_char` ratio.
     #[must_use]
     pub fn new(tokens_per_char: f32) -> Self {
-        Self { tokens_per_char }
+        Self {
+            tokens_per_char,
+            image_tokens: DEFAULT_IMAGE_TOKENS,
+        }
     }
+
+    /// Counts each image as this many tokens in place of
+    /// [`DEFAULT_IMAGE_TOKENS`].
+    #[must_use]
+    pub const fn with_image_tokens(mut self, tokens: usize) -> Self {
+        self.image_tokens = tokens;
+        self
+    }
+}
+
+/// Tokens for a message: its text, its images and the role framing.
+fn estimate_parts(estimator: &(impl TokenEstimator + ?Sized), message: &Message) -> usize {
+    let images: usize = message
+        .content
+        .images()
+        .map(|image| estimator.estimate_image(image))
+        .sum();
+    estimator.estimate_string(&message.content.to_text()) + images + ROLE_OVERHEAD_TOKENS
 }
 
 impl Default for CharRatioEstimator {
@@ -170,8 +205,11 @@ impl Default for CharRatioEstimator {
 
 impl TokenEstimator for CharRatioEstimator {
     fn estimate_message(&self, message: &Message) -> usize {
-        let content_tokens = (message.content.len() as f32 * self.tokens_per_char).ceil() as usize;
-        content_tokens + ROLE_OVERHEAD_TOKENS
+        estimate_parts(self, message)
+    }
+
+    fn estimate_image(&self, _image: &Image) -> usize {
+        self.image_tokens
     }
 
     fn estimate_string(&self, text: &str) -> usize {
@@ -190,6 +228,7 @@ impl TokenEstimator for CharRatioEstimator {
 pub struct TiktokenEstimator {
     bpe: &'static tiktoken_rs::CoreBPE,
     encoding_name: &'static str,
+    image_tokens: usize,
 }
 
 impl std::fmt::Debug for TiktokenEstimator {
@@ -209,12 +248,22 @@ impl TiktokenEstimator {
             Ok(bpe) => Self {
                 bpe,
                 encoding_name: resolve_encoding_name(model),
+                image_tokens: DEFAULT_IMAGE_TOKENS,
             },
             Err(_) => Self {
                 bpe: tiktoken_rs::cl100k_base_singleton(),
                 encoding_name: "cl100k_base",
+                image_tokens: DEFAULT_IMAGE_TOKENS,
             },
         }
+    }
+
+    /// Counts each image as this many tokens in place of
+    /// [`DEFAULT_IMAGE_TOKENS`].
+    #[must_use]
+    pub const fn with_image_tokens(mut self, tokens: usize) -> Self {
+        self.image_tokens = tokens;
+        self
     }
 
     /// Returns the name of the selected encoding.
@@ -226,7 +275,11 @@ impl TiktokenEstimator {
 
 impl TokenEstimator for TiktokenEstimator {
     fn estimate_message(&self, message: &Message) -> usize {
-        self.bpe.encode_ordinary(&message.content).len() + ROLE_OVERHEAD_TOKENS
+        estimate_parts(self, message)
+    }
+
+    fn estimate_image(&self, _image: &Image) -> usize {
+        self.image_tokens
     }
 
     fn estimate_string(&self, text: &str) -> usize {
@@ -474,7 +527,7 @@ impl ContextWindow {
             if self.estimate_run_tokens(&messages) <= budget {
                 break;
             }
-            messages[index].content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.to_string();
+            messages[index].content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
         }
 
         (self.estimate_run_tokens(&messages) <= budget).then_some(messages)
@@ -682,7 +735,7 @@ mod tests {
     fn msg(role: MessageRole, content: &str) -> Message {
         Message {
             role,
-            content: content.to_string(),
+            content: content.into(),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -808,7 +861,7 @@ mod tests {
 
         let fitted = tight_window(120, TruncationStrategy::KeepRecent).fit_messages(&messages);
 
-        assert!(fitted.iter().all(|m| m.content.len() < 4000));
+        assert!(fitted.iter().all(|m| m.content.text_len() < 4000));
         assert!(tool_pairing_is_intact(&fitted));
     }
 
@@ -1077,9 +1130,9 @@ mod tests {
         let context = window.build_context("You are helpful.", &memories, &[]);
 
         assert_eq!(context.len(), 1); // Just system
-        assert!(context[0].content.contains("Relevant Context"));
-        assert!(context[0].content.contains("User likes blue"));
-        assert!(context[0].content.contains("User is from Seattle"));
+        assert!(context[0].text().contains("Relevant Context"));
+        assert!(context[0].text().contains("User likes blue"));
+        assert!(context[0].text().contains("User is from Seattle"));
     }
 
     #[test]

@@ -14,6 +14,13 @@ use std::sync::Arc;
 pub const SUPPORTED_IMAGE_MEDIA_TYPES: [&str; 4] =
     ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
+/// What one image is counted as when estimating the size of a request.
+///
+/// A real count needs the image's dimensions and the model. This is the cost
+/// of a large image on most Claude models, which resize to about 1,560
+/// tokens; the highest-resolution models can spend up to three times that.
+pub const DEFAULT_IMAGE_TOKENS: usize = 1600;
+
 // =============================================================================
 // Content
 // =============================================================================
@@ -169,6 +176,29 @@ impl Content {
         })
     }
 
+    /// The content as one borrowed string, when it is text and nothing else.
+    ///
+    /// `None` when there is an image. Text-only content is always a single
+    /// piece (adjacent text is merged as it is added), so this never has to
+    /// allocate; empty content is the empty string.
+    ///
+    /// ```
+    /// use acton_llm::{Content, Image};
+    ///
+    /// assert_eq!(Content::from("hello").as_text(), Some("hello"));
+    /// assert_eq!(Content::new().as_text(), Some(""));
+    /// let with_image = Content::from("look").image(Image::from_url("https://example.com/a.png"));
+    /// assert_eq!(with_image.as_text(), None);
+    /// ```
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self.0.as_slice() {
+            [] => Some(""),
+            [ContentPart::Text(text)] => Some(text),
+            _ => None,
+        }
+    }
+
     /// The text, without the images.
     ///
     /// Pieces of text that an image separates are joined with a newline.
@@ -191,6 +221,26 @@ impl Content {
             joined.push_str(text);
         }
         Cow::Owned(joined)
+    }
+
+    /// The content as text for a person or a transcript: the text, with a
+    /// short note such as `[image: image/png, 412 KB]` where each image is.
+    ///
+    /// Never includes image data. Borrows when there is no image.
+    #[must_use]
+    pub fn to_transcript(&self) -> Cow<'_, str> {
+        if !self.has_images() {
+            return self.to_text();
+        }
+        let described: Vec<Cow<'_, str>> = self
+            .0
+            .iter()
+            .map(|part| match part {
+                ContentPart::Text(text) => Cow::Borrowed(text.as_str()),
+                ContentPart::Image(image) => Cow::Owned(image.placeholder()),
+            })
+            .collect();
+        Cow::Owned(described.join("\n"))
     }
 
     /// The length of the text in bytes, without the images.
@@ -794,6 +844,11 @@ mod tests {
         assert_eq!(content.to_string(), "before\nafter");
         assert_eq!(content.text_len(), 11);
         assert_eq!(content.images().count(), 1);
+        assert_eq!(
+            content.to_transcript(),
+            "before\n[image: image/png, 1 KB]\nafter"
+        );
+        assert_eq!(Content::from("plain").to_transcript(), "plain");
     }
 
     #[test]
