@@ -49,12 +49,7 @@ impl Brief {
     }
 }
 
-/// What has been spent, and the cap it counts against when there is one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Spend {
-    pub spent_microusd: u64,
-    pub cap_microusd: Option<u64>,
-}
+pub(crate) use crate::accounting::SpendSoFar as Spend;
 
 impl Spend {
     /// `$0.31 of $5`, or `$0.31` without a cap.

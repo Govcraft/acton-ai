@@ -24,6 +24,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(400);
 
 /// What the session actor was sent, in the order it handled it.
+// One of each is made per message, in a test: their sizes do not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Seen {
     Token(TurnId, String),
@@ -93,9 +95,7 @@ async fn session(
             turn_id, outcome, ..
         } = ctx.message()
         {
-            actor
-                .model
-                .saw(Seen::Finished(turn_id.clone(), outcome.clone()));
+            actor.model.saw(Seen::Finished(turn_id.clone(), *outcome));
         }
     });
     actor.handle().subscribe::<TurnLifecycle>().await;
@@ -155,7 +155,7 @@ fn slow_answer() -> Round {
 }
 
 fn roles(history: &[Message]) -> Vec<MessageRole> {
-    history.iter().map(|message| message.role.clone()).collect()
+    history.iter().map(|message| message.role).collect()
 }
 
 fn was_cancelled(result: &Result<CollectedResponse, ActonAIError>) -> bool {

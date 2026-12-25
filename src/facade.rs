@@ -658,8 +658,19 @@ impl ActonAI {
     }
 
     /// What each provider's tokens cost, as configured.
-    pub(crate) fn pricing(&self) -> &PricingTable {
+    ///
+    /// Fixed at launch. A provider with no entry has no price: its usage is
+    /// counted in tokens, and no cost can be shown for it.
+    #[must_use]
+    pub fn pricing(&self) -> &PricingTable {
         &self.inner.pricing
+    }
+
+    /// Whether the provider `name` has a price, so that what it costs can
+    /// be shown and counted against a cap.
+    #[must_use]
+    pub fn is_priced(&self, name: &str) -> bool {
+        self.inner.pricing.get(name).is_some()
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -1092,6 +1103,10 @@ impl ActonAI {
     ///
     /// ```rust,ignore
     /// let usage = ai.usage().await?;
+    /// // Spent so far, and the cap it counts against when there is one.
+    /// if let Some(spend) = usage.spend() {
+    ///     println!("${:.2} of {:?}", spend.spent_usd(), spend.cap_usd());
+    /// }
     /// println!("{} requests, {} tokens", usage.requests, usage.totals.total_tokens());
     /// if let Some(usd) = usage.total_usd() {
     ///     println!("about ${usd:.4}");
