@@ -175,11 +175,14 @@ async def test_the_run_ends_with_the_status_acton_ai_ended_with(
         tmp_path, f'cat > "{logs}/stdin.txt"; echo answer; echo trouble >&2; exit {status}'
     )
     monkeypatch.setattr(ActonAI, "BINARY", str(program))
+    monkeypatch.setattr(ActonAI, "INSTRUCTION", str(tmp_path / "instruction.txt"))
     container = Container()
     await agent(tmp_path).run("the task", container, AgentContext())
+    # What Harbor uploaded is put where the command reads it.
+    (tmp_path / "instruction.txt").write_bytes(container.uploads[ActonAI.INSTRUCTION])
     command = container.commands[-1].command.replace("/logs/agent", str(logs))
 
-    ran = in_a_shell(command, shell, {"ACTON_HARBOR_INSTRUCTION": "the task"})
+    ran = in_a_shell(command, shell)
 
     assert ran.returncode == status, ran
     # Harbor still gets everything the run printed, and so does the log.
@@ -270,7 +273,10 @@ async def test_the_task_reaches_the_job_on_stdin_and_never_as_shell(tmp_path, mo
     run = container.commands[-1]
     assert instruction not in run.command
     assert "rm -rf" not in run.command
-    assert run.env["ACTON_HARBOR_INSTRUCTION"] == instruction
+    assert container.uploads[ActonAI.INSTRUCTION] == instruction.encode()
+    assert f"< {ActonAI.INSTRUCTION} " in run.command
+    # Not in the environment either, where its length would be limited.
+    assert instruction not in run.env.values()
     assert run.env["ANTHROPIC_API_KEY"] == "sk-secret"
     assert "--approval auto" in run.command
     assert "run-job harbor" in run.command
@@ -281,6 +287,40 @@ async def test_the_task_reaches_the_job_on_stdin_and_never_as_shell(tmp_path, mo
     assert f"chmod a+r {logs / 'run.json'} {logs / 'trajectory.json'}" in run.command
     # And nothing after the run replaces its status.
     assert run.command.endswith('exit "$status"')
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+async def test_an_instruction_too_long_for_the_environment_still_arrives(
+    tmp_path, monkeypatch, shell
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    program = fake_acton_ai(tmp_path, f'cat > "{logs}/stdin.txt"')
+    monkeypatch.setattr(ActonAI, "BINARY", str(program))
+    monkeypatch.setattr(ActonAI, "INSTRUCTION", str(tmp_path / "instruction.txt"))
+    # Linux refuses to start a program given one argument or variable of
+    # 128 KiB or more. This is four times that, with text a shell would act on.
+    instruction = "Read `the spec` and $HOME; then: " + "é" * 300_000 + "\nthe end\n"
+    container = Container()
+    await agent(tmp_path).run(instruction, container, AgentContext())
+    (tmp_path / "instruction.txt").write_bytes(container.uploads[ActonAI.INSTRUCTION])
+    command = container.commands[-1].command.replace("/logs/agent", str(logs))
+
+    ran = in_a_shell(command, shell)
+
+    assert ran.returncode == 0, ran.stderr[:500]
+    assert (logs / "stdin.txt").read_text(encoding="utf-8") == instruction
+
+
+def test_a_reply_limit_reaches_the_provider_settings(tmp_path):
+    config = tomllib.loads(agent(tmp_path, max_tokens="16000").render_config())
+    assert config["providers"]["harbor"]["max_tokens"] == 16000
+    # Without the option, acton-ai's own default applies.
+    unset = tomllib.loads(agent(tmp_path).render_config())
+    assert "max_tokens" not in unset["providers"]["harbor"]
+    with pytest.raises(ValueError, match="max_tokens must be at least 1"):
+        agent(tmp_path, max_tokens="0")
 
 
 async def test_a_missing_key_is_reported_before_anything_runs(tmp_path, monkeypatch):

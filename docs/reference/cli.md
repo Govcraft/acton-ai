@@ -294,7 +294,12 @@ checks, for what those can't judge. It reads the answer on stdin and finds the
 case as JSON in `ACTON_EVAL_CASE`, its id in `ACTON_EVAL_CASE_ID`, the trial
 number in `ACTON_EVAL_TRIAL` and, with `--out`, the trial's run record in
 `ACTON_EVAL_RECORD`. Exit code 0 passes the answer. Anything else fails it,
-and the first line the command printed is the reason.
+and the first line the command printed is the reason. A grader that takes
+longer than `--grader-timeout SECONDS` over one answer, 120 by default, is
+stopped and the answer fails.
+
+A case with no checks under `expect` is refused unless there is a grader,
+because any answer would pass it.
 
 `--trials N` runs every case N times, which tells a case that fails now and
 then from one that always does. `--concurrency N` runs N trials at once. A
@@ -342,6 +347,12 @@ What fails the command:
 - With `--fail-under RATE`, a pass rate under that fraction.
 - With `--baseline`, a pass rate that fell by more than `--max-drop`, which
   defaults to 0. `--max-drop 0.05` allows five points.
+
+An outage is not a regression. When the bar is missed and the trials that
+failed at the provider could account for all of it, the command exits with
+code 5, as a single run does when its provider fails, and the results have
+`"undecided": true` under `verdict`. Run it again. It exits with code 8 only
+when the bar is still missed with those trials counted as passes.
 
 A failed evaluation exits with code 8 after the results are printed and
 written, so a CI step needs no parsing:
@@ -478,7 +489,7 @@ the agent failed from one that never got a fair try.
 | 2 | | The command line was not understood. |
 | 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
 | 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
-| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. |
+| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures could account for it. |
 | 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
 | 7 | `no_answer` | The model finished without the structured answer the job asked for. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |

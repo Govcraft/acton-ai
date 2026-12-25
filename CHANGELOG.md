@@ -18,6 +18,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the pass rate is under `--fail-under` or fell more than `--max-drop`
   from the baseline. See
   [Evaluate a job](docs/reference/cli.md#evaluate-a-job).
+- `eval` tells an outage from worse answers. When the bar is missed and the
+  trials that failed at the provider could account for all of it, the command
+  exits with code 5, `provider`, and `verdict.undecided` is true in the
+  results. It exits 8 only when the bar is still missed with those trials
+  counted as passes.
+- `eval` refuses a dataset with a case that has no checks under `expect`
+  when there is no `--grader`, since any answer would pass it.
+- `eval --grader-timeout SECONDS` stops a grader that takes longer over one
+  answer and fails that answer. The default is 120.
+- The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
+  instruction to the run as a file, so an instruction of any length works.
 - [`acton-ai-testkit`](crates/acton-ai-testkit) tests an agent without a live
   model. A local server answers with the rounds you script, including tool
   calls, token usage, rate limits and broken streams, and records every

@@ -93,6 +93,8 @@ class ActonAI(BaseInstalledAgent):
       the provider's usual one.
     - ``max_tool_rounds``: how many times the model may ask for tools before
       the run stops. Default 100.
+    - ``max_tokens``: the most tokens the model may write in one reply.
+      Default: acton-ai's own, 4096.
     - ``system_prompt``: replaces the default system prompt.
     - ``workspace``: the directory the file tools are confined to. Default:
       the task's working directory. Shell commands are not confined.
@@ -110,6 +112,8 @@ class ActonAI(BaseInstalledAgent):
     """Where the program is installed in the container."""
     CONFIG: ClassVar[str] = "/installed-agent/acton-ai.toml"
     """Where the run's config is written in the container."""
+    INSTRUCTION: ClassVar[str] = "/installed-agent/instruction.txt"
+    """Where the task's instruction is written in the container."""
 
     def __init__(
         self,
@@ -119,6 +123,7 @@ class ActonAI(BaseInstalledAgent):
         api_base: str | None = None,
         api_key_env: str | None = None,
         max_tool_rounds: int | str = 100,
+        max_tokens: int | str | None = None,
         system_prompt: str | None = None,
         workspace: str | None = None,
         input_price: float | str | None = None,
@@ -136,6 +141,9 @@ class ActonAI(BaseInstalledAgent):
         self._max_tool_rounds = int(max_tool_rounds)
         if self._max_tool_rounds < 1:
             raise ValueError("max_tool_rounds must be at least 1")
+        self._max_tokens = int(max_tokens) if max_tokens not in (None, "") else None
+        if self._max_tokens is not None and self._max_tokens < 1:
+            raise ValueError("max_tokens must be at least 1")
         self._system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self._workspace = workspace
         self._prices = self._read_prices(
@@ -291,6 +299,8 @@ class ActonAI(BaseInstalledAgent):
             lines.append(f"api_key_env = {toml_string(key_env)}")
         if self._api_base:
             lines.append(f"base_url = {toml_string(self._api_base)}")
+        if self._max_tokens is not None:
+            lines.append(f"max_tokens = {self._max_tokens}")
         if self._prices:
             lines += ["", "[providers.harbor.pricing]"]
             lines += [f"{name} = {price!r}" for name, price in self._prices.items()]
@@ -330,15 +340,21 @@ class ActonAI(BaseInstalledAgent):
     ) -> None:
         logs = self.environment_logs_dir
         workspace = shlex.quote(self._workspace) if self._workspace else '"$PWD"'
-        # The instruction travels in the environment and reaches the job on
-        # stdin, so nothing in it is ever read as shell.
-        env = {**self._model_env(), "ACTON_HARBOR_INSTRUCTION": instruction}
+        env = self._model_env()
+        # The instruction travels as a file and reaches the job on stdin, so
+        # nothing in it is ever read as shell, and its length is not held to
+        # what one environment variable or command line may carry.
+        await self._upload_config_text(
+            environment,
+            content=instruction,
+            remote_path=self.INSTRUCTION,
+            filename="instruction.txt",
+        )
         record, trajectory = logs / "run.json", logs / "trajectory.json"
         output = logs / "acton-ai.txt"
         await self.exec_as_agent(
             environment,
             command=(
-                'printf %s "$ACTON_HARBOR_INSTRUCTION" | '
                 f"{self.BINARY} --config {self.CONFIG} --approval auto "
                 f"--workspace {workspace} "
                 "run-job harbor "
@@ -347,7 +363,7 @@ class ActonAI(BaseInstalledAgent):
                 # Kept before anything else runs: it is the run's own status
                 # that this command ends with, so Harbor sees a run that
                 # failed as one that failed.
-                f"> {output} 2>&1; status=$?; "
+                f"< {self.INSTRUCTION} > {output} 2>&1; status=$?; "
                 f"cat {output}; "
                 # acton-ai writes both files for their owner only. Harbor
                 # collects them as whoever runs it outside the container.

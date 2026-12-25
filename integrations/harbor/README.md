@@ -60,6 +60,7 @@ Each is passed as `--ak name=value`.
 | `api_base` | none | The model endpoint, for a provider other than Anthropic, OpenAI or a local Ollama. |
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
 | `max_tool_rounds` | `100` | How many times the model may ask for tools before the run stops. |
+| `max_tokens` | acton-ai's own, 4096 | The most tokens the model may write in one reply. Raise it for a model that writes long files in one go. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
 | `workspace` | the task's working directory | The directory acton-ai's file tools are confined to. Shell commands are not confined. |
 | `input_price`, `output_price` | none | What the model costs, in dollars per million tokens. With both, the run's cost is in the trajectory and Harbor reports it. Without them no cost is reported. |
@@ -73,12 +74,16 @@ the latest release is installed.
 Inside the container the adapter runs:
 
 ```sh
-printf %s "$INSTRUCTION" | acton-ai --config /installed-agent/acton-ai.toml \
+acton-ai --config /installed-agent/acton-ai.toml \
     --approval auto --workspace "$PWD" \
     run-job harbor \
     --record /logs/agent/run.json \
-    --trajectory /logs/agent/trajectory.json
+    --trajectory /logs/agent/trajectory.json \
+    < /installed-agent/instruction.txt
 ```
+
+The task's instruction is uploaded as a file and read on stdin. Nothing in it
+is read as shell, and it can be any length.
 
 The command ends with acton-ai's own exit status, so Harbor records a run
 that failed as failed and still scores what it left behind. A run that failed
@@ -97,6 +102,11 @@ task's time limit leaves them as they stood, with `meta.status` still
 
 ## Requirements and limits
 
+- **Not yet run end to end.** The adapter is tested against Harbor 0.31.0's
+  own classes and models with a stand-in container. No `harbor run` in Docker
+  against a live model has been done with it yet, so expect rough edges on a
+  first real run and please report them.
+
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
 - Release binaries are built for Linux on x86-64 and arm64 and need glibc
@@ -105,6 +115,10 @@ task's time limit leaves them as they stood, with `meta.status` still
   start: setup stops and shows the loader's message. Pass a build made for
   that image with `binary_path`.
 - The trajectory is ATIF 1.8. Images in messages are not part of it yet.
+- Harbor's [changelog](https://docs.harborframework.com/changelog) for 0.30.0
+  says ATIF v2 becomes its default on April 1, 2027. acton-ai writes 1.8
+  only. Whether this adapter works unchanged after that date has not been
+  checked, so plan on a v2 trajectory before then.
 
 ## Develop
 
