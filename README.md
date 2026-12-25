@@ -105,6 +105,7 @@ devices/agent/run.sh native
 | Connect an MCP server | [MCP tools and event subscriptions](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/mcp.md) |
 | Restrict tools and record approvals | [Tool policies and audit logs](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/tools.md) |
 | Set spending limits and configure failover | [Providers and budgets](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md) |
+| Survive a crash in the middle of a task | [Crash recovery example](https://github.com/Govcraft/acton-ai/blob/main/examples/crash_recovery.rs), which needs no model |
 | Inspect a running agent or drain requests | [Runtime operations](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/operations.md) |
 | Test an agent without a live model | [Testing guide](https://govcraft.github.io/acton-ai/docs/testing) |
 | Coordinate agents with different tools | [Multi-agent example](https://github.com/Govcraft/acton-ai/blob/main/examples/multi_agent.rs) |
