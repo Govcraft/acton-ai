@@ -596,7 +596,7 @@ fn print_history(messages: &[Message], theme: &Theme) {
             dim = theme.dim_open,
             reset = theme.dim_close,
             role = msg.role,
-            text = preview(&msg.content, 400),
+            text = preview(&msg.content.to_transcript(), 400),
         );
     }
 }

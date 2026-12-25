@@ -3,6 +3,7 @@
 
 pub mod breaker;
 mod config;
+mod content;
 mod error;
 mod extra_body;
 mod messages;
@@ -13,6 +14,10 @@ pub use config::{
     ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
     DEFAULT_FAILURE_THRESHOLD,
 };
+pub use content::{
+    sniff_media_type, validate_images, Content, ContentPart, Image, ImageDetail, ImageSource,
+    DEFAULT_IMAGE_TOKENS, SUPPORTED_IMAGE_MEDIA_TYPES,
+};
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
 pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
@@ -20,7 +25,7 @@ pub use sanitize::sanitize_history;
 
 #[cfg(feature = "transport")]
 mod anthropic;
-#[cfg(feature = "transport")]
+#[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "transport")]
 mod openai;
@@ -29,8 +34,13 @@ mod sse;
 
 #[cfg(feature = "transport")]
 pub use anthropic::AnthropicClient;
-#[cfg(feature = "transport")]
-pub use client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+/// The attribute an implementation of [`LLMClient`] is written with,
+/// re-exported so a custom client does not need its own dependency on
+/// `async-trait`.
+#[cfg(feature = "client")]
+pub use async_trait::async_trait;
+#[cfg(feature = "client")]
+pub use client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 #[cfg(feature = "transport")]
 pub use openai::OpenAIClient;
 #[cfg(feature = "transport")]
@@ -47,7 +57,9 @@ use std::sync::Arc;
 ///
 /// # Errors
 ///
-/// Returns an [`LLMError`] if the HTTP client cannot be initialized.
+/// Returns an [`LLMError`] if the HTTP client cannot be initialized, or if
+/// the configuration is for a [`ProviderType::Custom`] client, which only
+/// the application can supply.
 #[cfg(feature = "transport")]
 pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMError> {
     match &config.provider_type {
@@ -57,6 +69,10 @@ pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMEr
         ProviderType::OpenAI { base_url } => {
             OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
         }
+        ProviderType::Custom => Err(LLMError::invalid_config(
+            "provider_type",
+            "a custom provider has no built-in client; supply your own LLMClient",
+        )),
     }
 }
 

@@ -635,7 +635,8 @@ impl TurnMachine {
             if let Some(correction) = tool_call_correction(&reason) {
                 if walk.corrections < MAX_CORRECTION_ROUNDS {
                     walk.corrections += 1;
-                    if self.messages.last().map(|m| m.content.as_str()) != Some(correction.as_str())
+                    if self.messages.last().map(Message::text).as_deref()
+                        != Some(correction.as_str())
                     {
                         self.messages.push(Message::user(correction));
                     }
@@ -1109,7 +1110,7 @@ mod tests {
             Message::assistant_with_tools("looking", vec![first, second])
         );
         assert_eq!(messages[2], Message::tool("1", "\"a\""));
-        assert!(messages[3].content.starts_with("Error: "));
+        assert!(messages[3].text().starts_with("Error: "));
 
         let response = completed(machine.step(answer("done"))).response;
         assert_eq!(response.tool_calls.len(), 2);
@@ -1182,7 +1183,7 @@ mod tests {
                 panic!("a correction needs no delay");
             };
             assert_eq!(messages.len(), 2, "the same feedback is not repeated");
-            assert!(messages[1].content.contains("'nope'"));
+            assert!(messages[1].text().contains("'nope'"));
         }
     }
 
@@ -1336,7 +1337,10 @@ mod tests {
         machine.step(ran(3, &call("4", "write"), json!(4)));
 
         let messages = admit(&mut machine);
-        let results: Vec<&str> = messages[2..].iter().map(|m| m.content.as_str()).collect();
+        let results: Vec<String> = messages[2..]
+            .iter()
+            .map(|m| m.text().into_owned())
+            .collect();
         assert_eq!(results[0], "kept");
         assert!(results[1].contains("NOT re-run"), "{}", results[1]);
         assert_eq!(results[2..], ["3", "4"]);

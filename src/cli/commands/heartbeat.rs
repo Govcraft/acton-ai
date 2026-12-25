@@ -176,7 +176,7 @@ fn format_history_context(messages: &[crate::messages::Message]) -> String {
             crate::messages::MessageRole::Assistant => "assistant",
             crate::messages::MessageRole::Tool => "tool",
         };
-        context.push_str(&format!("[{role}]: {}\n", msg.content));
+        context.push_str(&format!("[{role}]: {}\n", msg.content.to_transcript()));
     }
     context
 }
@@ -312,13 +312,13 @@ mod tests {
         let messages = vec![
             Message {
                 role: MessageRole::User,
-                content: "hello".to_string(),
+                content: "hello".into(),
                 tool_calls: None,
                 tool_call_id: None,
             },
             Message {
                 role: MessageRole::Assistant,
-                content: "hi there".to_string(),
+                content: "hi there".into(),
                 tool_calls: None,
                 tool_call_id: None,
             },
@@ -334,7 +334,7 @@ mod tests {
         let messages: Vec<Message> = (0..30)
             .map(|i| Message {
                 role: MessageRole::User,
-                content: format!("message {i}"),
+                content: format!("message {i}").into(),
                 tool_calls: None,
                 tool_call_id: None,
             })

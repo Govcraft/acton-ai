@@ -3,8 +3,9 @@
 //! HTTP client for communicating with OpenAI-compatible APIs including
 //! OpenAI, Ollama, vLLM, LocalAI, and other compatible endpoints.
 
-use crate::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
-use crate::config::{ProviderConfig, SamplingParams};
+use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+use crate::config::ProviderConfig;
+use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -146,12 +147,73 @@ impl OpenAIUsage {
 struct OpenAIMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<OpenAIContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<OpenAIToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
 }
+
+/// Message content: a plain string, or parts when there is an image.
+///
+/// Text alone is always sent as a string. Many compatible servers accept
+/// nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum OpenAIContent {
+    Text(String),
+    Parts(Vec<OpenAIPart>),
+}
+
+/// One part of a message that carries an image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenAIPart {
+    Text { text: String },
+    ImageUrl { image_url: OpenAIImageUrl },
+}
+
+/// An image as an address: its own, or a `data:` URI of its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OpenAIImageUrl {
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'static str>,
+}
+
+impl OpenAIContent {
+    fn text(content: &Content) -> Self {
+        Self::Text(content.to_text().into_owned())
+    }
+
+    fn of(content: &Content) -> Self {
+        if content.has_images() {
+            Self::Parts(content.parts().iter().filter_map(part).collect())
+        } else {
+            Self::text(content)
+        }
+    }
+}
+
+fn part(part: &ContentPart) -> Option<OpenAIPart> {
+    match part {
+        ContentPart::Text(text) if text.trim().is_empty() => None,
+        ContentPart::Text(text) => Some(OpenAIPart::Text { text: text.clone() }),
+        ContentPart::Image(image) => Some(image_part(image)),
+    }
+}
+
+fn image_part(image: &Image) -> OpenAIPart {
+    OpenAIPart::ImageUrl {
+        image_url: OpenAIImageUrl {
+            url: image.to_url().into_owned(),
+            detail: image.detail.map(ImageDetail::as_str),
+        },
+    }
+}
+
+/// What a tool message says when its result was an image and nothing else.
+const IMAGE_ONLY_TOOL_RESULT: &str = "The tool returned an image. It follows in the next message.";
 
 /// A tool definition in OpenAI format.
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +347,19 @@ struct OpenAIErrorDetail {
     message: String,
 }
 
+/// Sends the images a round's tools returned as one user message.
+fn flush_tool_images(messages: &mut Vec<OpenAIMessage>, images: &mut Vec<OpenAIPart>) {
+    if images.is_empty() {
+        return;
+    }
+    messages.push(OpenAIMessage {
+        role: "user".to_string(),
+        content: Some(OpenAIContent::Parts(std::mem::take(images))),
+        tool_calls: None,
+        tool_call_id: None,
+    });
+}
+
 /// Accumulator for building tool calls from streaming deltas.
 #[derive(Debug, Clone, Default)]
 struct ToolCallAccumulator {
@@ -398,19 +473,29 @@ impl OpenAIClient {
     /// [`crate::sanitize_history`]) so that no `tool` message arrives without the
     /// `tool_call_id` this format requires, and no `tool_calls` array is left
     /// without its answering messages.
+    ///
+    /// A tool message takes text only in this format. An image a tool
+    /// returned is sent in a user message placed after the last result of
+    /// that round, where the model sees it before it answers.
     fn convert_messages(&self, messages: &[Message]) -> Vec<OpenAIMessage> {
-        crate::sanitize::sanitize_history(messages)
-            .iter()
-            .map(|msg| match msg.role {
+        let mut converted = Vec::with_capacity(messages.len());
+        // Images from the tool results of the round being converted.
+        let mut tool_images: Vec<OpenAIPart> = Vec::new();
+
+        for msg in &crate::sanitize::sanitize_history(messages) {
+            if msg.role != MessageRole::Tool {
+                flush_tool_images(&mut converted, &mut tool_images);
+            }
+            converted.push(match msg.role {
                 MessageRole::System => OpenAIMessage {
                     role: "system".to_string(),
-                    content: Some(msg.content.clone()),
+                    content: Some(OpenAIContent::text(&msg.content)),
                     tool_calls: None,
                     tool_call_id: None,
                 },
                 MessageRole::User => OpenAIMessage {
                     role: "user".to_string(),
-                    content: Some(msg.content.clone()),
+                    content: Some(OpenAIContent::of(&msg.content)),
                     tool_calls: None,
                     tool_call_id: None,
                 },
@@ -433,20 +518,40 @@ impl OpenAIClient {
                         content: if msg.content.is_empty() {
                             None
                         } else {
-                            Some(msg.content.clone())
+                            Some(OpenAIContent::text(&msg.content))
                         },
                         tool_calls,
                         tool_call_id: None,
                     }
                 }
-                MessageRole::Tool => OpenAIMessage {
-                    role: "tool".to_string(),
-                    content: Some(msg.content.clone()),
-                    tool_calls: None,
-                    tool_call_id: msg.tool_call_id.clone(),
-                },
-            })
-            .collect()
+                MessageRole::Tool => {
+                    let mut images = msg.content.images().peekable();
+                    if images.peek().is_some() {
+                        tool_images.push(OpenAIPart::Text {
+                            text: format!(
+                                "Image returned by tool call {}:",
+                                msg.tool_call_id.as_deref().unwrap_or_default()
+                            ),
+                        });
+                        tool_images.extend(images.map(image_part));
+                    }
+                    let text = msg.content.to_text();
+                    OpenAIMessage {
+                        role: "tool".to_string(),
+                        content: Some(OpenAIContent::Text(if text.trim().is_empty() {
+                            IMAGE_ONLY_TOOL_RESULT.to_string()
+                        } else {
+                            text.into_owned()
+                        })),
+                        tool_calls: None,
+                        tool_call_id: msg.tool_call_id.clone(),
+                    }
+                }
+            });
+        }
+        flush_tool_images(&mut converted, &mut tool_images);
+
+        converted
     }
 
     /// Converts tool definitions to OpenAI API format.
@@ -496,13 +601,18 @@ impl OpenAIClient {
     /// Both response modes use the same sampling and tool settings.
     fn chat_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
         stream: bool,
-    ) -> ChatCompletionRequest {
-        ChatCompletionRequest {
+    ) -> Result<ChatCompletionRequest, LLMError> {
+        let ClientRequest {
+            messages,
+            tools,
+            sampling,
+            tool_choice,
+            ..
+        } = request;
+        crate::validate_images(messages)?;
+        Ok(ChatCompletionRequest {
             response_format: sampling.and_then(|s| s.response_format.clone()),
             reasoning_effort: sampling.and_then(|s| s.reasoning_effort),
             model: self.model.clone(),
@@ -524,7 +634,7 @@ impl OpenAIClient {
             seed: sampling.and_then(|s| s.seed),
             stop: sampling.and_then(|s| s.stop_sequences.clone()),
             extra_body: self.extra_body.for_request(sampling),
-        }
+        })
     }
 
     /// Builds the request with optional authorization header.
@@ -623,12 +733,9 @@ impl OpenAIClient {
 impl LLMClient for OpenAIClient {
     async fn send_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
-        let request_body = self.chat_request(messages, tools, sampling, tool_choice, false);
+        let request_body = self.chat_request(request, false)?;
         let request = self.build_request(&request_body)?;
 
         let response = request
@@ -696,14 +803,11 @@ impl LLMClient for OpenAIClient {
 
     async fn send_streaming_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
         use std::collections::{BTreeMap, VecDeque};
 
-        let request_body = self.chat_request(messages, tools, sampling, tool_choice, true);
+        let request_body = self.chat_request(request, true)?;
         let request = self.build_request(&request_body)?;
 
         let response = request
@@ -975,13 +1079,17 @@ mod tests {
     }
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
-        let request = create_test_client().chat_request(&[], None, None, choice, false);
-        serde_json::to_value(&request).unwrap()
+        let mut request = ClientRequest::new(&[]);
+        request.tool_choice = choice;
+        let body = create_test_client().chat_request(request, false).unwrap();
+        serde_json::to_value(&body).unwrap()
     }
 
     #[test]
     fn reasoning_effort_serializes_on_wire_only_when_set() {
-        let mut request = create_test_client().chat_request(&[], None, None, None, false);
+        let mut request = create_test_client()
+            .chat_request(ClientRequest::new(&[]), false)
+            .unwrap();
         assert!(serde_json::to_value(&request)
             .unwrap()
             .get("reasoning_effort")
@@ -1050,6 +1158,10 @@ mod tests {
         );
     }
 
+    fn text(text: &str) -> OpenAIContent {
+        OpenAIContent::Text(text.to_string())
+    }
+
     fn create_test_client() -> OpenAIClient {
         let config = ProviderConfig::ollama("llama3.2");
         OpenAIClient::for_ollama(&config).unwrap()
@@ -1097,7 +1209,7 @@ mod tests {
 
         assert_eq!(api_messages.len(), 1);
         assert_eq!(api_messages[0].role, "user");
-        assert_eq!(api_messages[0].content, Some("Hello!".to_string()));
+        assert_eq!(api_messages[0].content, Some(text("Hello!")));
     }
 
     #[test]
@@ -1108,10 +1220,7 @@ mod tests {
 
         assert_eq!(api_messages.len(), 1);
         assert_eq!(api_messages[0].role, "system");
-        assert_eq!(
-            api_messages[0].content,
-            Some("You are helpful.".to_string())
-        );
+        assert_eq!(api_messages[0].content, Some(text("You are helpful.")));
     }
 
     #[test]
@@ -1122,7 +1231,7 @@ mod tests {
 
         assert_eq!(api_messages.len(), 1);
         assert_eq!(api_messages[0].role, "assistant");
-        assert_eq!(api_messages[0].content, Some("I can help.".to_string()));
+        assert_eq!(api_messages[0].content, Some(text("I can help.")));
     }
 
     #[test]
@@ -1172,10 +1281,7 @@ mod tests {
         assert_eq!(api_messages.len(), 3);
         assert_eq!(api_messages[2].role, "tool");
         assert_eq!(api_messages[2].tool_call_id, Some("tc_123".to_string()));
-        assert_eq!(
-            api_messages[2].content,
-            Some("Search results...".to_string())
-        );
+        assert_eq!(api_messages[2].content, Some(text("Search results...")));
     }
 
     #[test]
@@ -1187,7 +1293,7 @@ mod tests {
             Message::user("search"),
             Message {
                 role: MessageRole::Tool,
-                content: "results".to_string(),
+                content: "results".into(),
                 tool_calls: None,
                 tool_call_id: None,
             },

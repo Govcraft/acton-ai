@@ -281,6 +281,7 @@ async fn a_crash_after_dispatch_retries_only_a_declared_idempotent_host_tool() {
         assert_eq!(
             resumed.history()[2]
                 .content
+                .to_text()
                 .contains("Whether it completed is unknown"),
             !safe
         );
@@ -349,6 +350,7 @@ async fn host_caps_survive_a_restart_and_block_a_second_execution() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(resumed.history()[3]
         .content
+        .to_text()
         .contains("at most 1 time(s) per turn"));
     ai.shutdown().await.unwrap();
 }
@@ -379,7 +381,7 @@ async fn a_paused_runtime_cannot_be_used_to_start_new_inference_or_tool_work() {
     ai.resume();
     let result = drive(&mut host, Request::Report(call, Outcome::Refused)).await;
     assert_eq!(result.reply(), Reply::NextRound);
-    assert!(host.history()[2].content.contains("refused"));
+    assert!(host.history()[2].text().contains("refused"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     ai.shutdown().await.unwrap();
 }
@@ -464,7 +466,7 @@ async fn host_hooks_cannot_expand_the_device_approval() {
     let reply = drive(&mut host, Request::Delegate(call)).await;
     assert_eq!(reply.reply(), Reply::NextRound);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(host.history()[2].content.contains("rewritten arguments"));
+    assert!(host.history()[2].text().contains("rewritten arguments"));
     ai.shutdown().await.unwrap();
 }
 
@@ -638,6 +640,7 @@ async fn dropping_a_delegation_cancels_its_actor_and_recovers_conservatively() {
     assert_eq!(result.reply(), Reply::NextRound);
     assert!(host.history()[2]
         .content
+        .to_text()
         .contains("Whether it completed is unknown"));
     ai.shutdown().await.unwrap();
 }
@@ -676,7 +679,7 @@ async fn declining_a_repeatable_local_retry_reports_uncertainty_without_inventin
         drive(&mut host, request(&device)).await.reply(),
         Reply::Answer
     );
-    let result = &host.history()[2].content;
+    let result = host.history()[2].text();
     assert!(result.contains("Whether it completed is unknown"));
     assert!(!result.contains("idempotent"));
     ai.shutdown().await.unwrap();

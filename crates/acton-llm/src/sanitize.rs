@@ -16,6 +16,7 @@
 //! Every pass is a pure `Vec<Message> -> Vec<Message>` function, so each is
 //! testable in isolation and the pipeline order is explicit.
 
+use crate::content::ContentPart;
 use crate::messages::{Message, MessageRole};
 use std::collections::HashSet;
 
@@ -67,14 +68,14 @@ fn drop_unidentified_tool_results(mut messages: Vec<Message>) -> Vec<Message> {
 /// calls are the payload, and the clients omit the empty text block.
 fn normalize_empty(mut messages: Vec<Message>) -> Vec<Message> {
     for msg in &mut messages {
-        if msg.role == MessageRole::Tool && msg.content.trim().is_empty() {
-            msg.content = EMPTY_TOOL_RESULT.to_string();
+        if msg.role == MessageRole::Tool && msg.content.is_blank() {
+            msg.content = EMPTY_TOOL_RESULT.into();
         }
     }
     messages.retain(|msg| {
         msg.role == MessageRole::Tool
             || msg.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-            || !msg.content.trim().is_empty()
+            || !msg.content.is_blank()
     });
     messages
 }
@@ -192,10 +193,14 @@ fn merge_adjacent_same_role(messages: Vec<Message>) -> Vec<Message> {
             let Some(last) = acc.last_mut() else {
                 unreachable!("mergeable implies a last element")
             };
-            if !last.content.is_empty() && !msg.content.is_empty() {
-                last.content.push_str("\n\n");
+            // A blank line between two runs of text, as when both were
+            // strings. Next to an image there is nothing to separate.
+            let text_meets_text = matches!(last.content.parts().last(), Some(ContentPart::Text(_)))
+                && matches!(msg.content.parts().first(), Some(ContentPart::Text(_)));
+            if text_meets_text {
+                last.content.push_text("\n\n");
             }
-            last.content.push_str(&msg.content);
+            last.content.append(msg.content);
             last.tool_calls = msg.tool_calls;
         } else {
             acc.push(msg);
@@ -215,6 +220,28 @@ mod tests {
             name: "search".to_string(),
             arguments: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn an_image_counts_as_content_and_survives_a_merge() {
+        use crate::content::{Content, Image};
+
+        let image = Image::from_url("https://example.com/a.png");
+        let messages = vec![
+            Message::user(image.clone()),
+            Message::user("What is this?"),
+            Message::user("Be brief."),
+        ];
+
+        let sanitized = sanitize_history(&messages);
+
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(
+            sanitized[0].content,
+            Content::new()
+                .image(image)
+                .text("What is this?\n\nBe brief.")
+        );
     }
 
     #[test]
@@ -310,7 +337,7 @@ mod tests {
     fn tool_result_without_id_is_dropped() {
         let orphan = Message {
             role: MessageRole::Tool,
-            content: "results".to_string(),
+            content: "results".into(),
             tool_calls: None,
             tool_call_id: None,
         };

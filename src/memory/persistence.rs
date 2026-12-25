@@ -10,7 +10,7 @@ use crate::checkpoint::{
 use crate::clock::EventTime;
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Content, Message, MessageRole};
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use libsql::{Connection, Database};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,16 @@ use std::path::Path;
 /// Version 3 added the nullable `sessions.metadata` column. A database
 /// written at version 2 is upgraded in place by [`initialize_schema`], which
 /// adds the column when it is missing and leaves everything else untouched.
-pub const SCHEMA_VERSION: u32 = 3;
+///
+/// Version 4 added the nullable `messages.content_parts` column, which holds
+/// a message's ordered text and image parts as JSON when the message carries
+/// an image. Text-only messages leave it `NULL`, so a database written by an
+/// older version reads back unchanged and an older reader still finds every
+/// message's text in `content`.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The column a message with images keeps its ordered parts in.
+const MESSAGE_PARTS_COLUMN: &str = "content_parts";
 
 /// The column an embedder keeps its own per-session state in.
 ///
@@ -50,7 +59,8 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     tool_calls TEXT,
     tool_call_id TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    content_parts TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
@@ -249,6 +259,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     // each guarded by a look at what the table actually has. Idempotent:
     // a database already at the current version is not touched.
     ensure_session_metadata_column(conn).await?;
+    ensure_message_parts_column(conn).await?;
 
     // Set schema version
     conn.execute(
@@ -280,6 +291,30 @@ async fn ensure_session_metadata_column(conn: &Connection) -> Result<(), Persist
     tracing::info!(
         column = SESSION_METADATA_COLUMN,
         "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// Adds `messages.content_parts` to a database created before schema
+/// version 4.
+///
+/// A no-op when the column is already there.
+async fn ensure_message_parts_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "messages").await?;
+    if has_column(&columns, MESSAGE_PARTS_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE messages ADD COLUMN {MESSAGE_PARTS_COLUMN} TEXT"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = MESSAGE_PARTS_COLUMN,
+        "upgraded the messages table to schema version {SCHEMA_VERSION}"
     );
     Ok(())
 }
@@ -370,16 +405,28 @@ pub async fn save_message(
         .transpose()
         .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
 
+    // `content` always holds the message's text, so anything that reads the
+    // table as text (an older version, a SQL query) keeps working. The
+    // ordered parts are written beside it only when there is an image to
+    // keep; a text-only row is the same row it always was.
+    let content_parts = message
+        .content
+        .has_images()
+        .then(|| serde_json::to_string(&message.content))
+        .transpose()
+        .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
+
     conn.execute(
-        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, content_parts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         libsql::params![
             msg_id.to_string(),
             conversation_id.to_string(),
             message.role.to_string(),
-            message.content.clone(),
+            message.content.to_text().into_owned(),
             tool_calls,
             message.tool_call_id.clone(),
+            content_parts,
         ],
     )
     .await
@@ -412,7 +459,7 @@ pub async fn load_conversation_messages(
 ) -> Result<Vec<Message>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT role, content, tool_calls, tool_call_id FROM messages
+            "SELECT role, content, tool_calls, tool_call_id, content_parts FROM messages
              WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
             [conversation_id.to_string()],
         )
@@ -439,11 +486,20 @@ pub async fn load_conversation_messages(
             .get(3)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
+        let content_parts: Option<String> = row
+            .get(4)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+
         let role = parse_message_role(&role_str)?;
         let tool_calls = tool_calls_json
             .map(|json| serde_json::from_str(&json))
             .transpose()
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        let content = match content_parts {
+            Some(json) => serde_json::from_str::<Content>(&json)
+                .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?,
+            None => Content::from(content),
+        };
 
         messages.push(Message {
             role,
@@ -2092,5 +2148,123 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(snapshot.agent_id, deserialized.agent_id);
         assert_eq!(snapshot.system_prompt, deserialized.system_prompt);
         assert_eq!(snapshot.conversation.len(), deserialized.conversation.len());
+    }
+
+    fn png() -> crate::messages::Image {
+        crate::messages::Image::from_bytes(
+            "image/png",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+    }
+
+    /// The `content_parts` column of every message row, oldest first.
+    async fn stored_parts(conn: &Connection) -> Vec<(String, Option<String>)> {
+        let mut rows = conn
+            .query(
+                "SELECT content, content_parts FROM messages ORDER BY rowid ASC",
+                (),
+            )
+            .await
+            .expect("the rows read");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.expect("the rows read") {
+            out.push((
+                row.get(0).expect("content is text"),
+                row.get(1).expect("content_parts is text or null"),
+            ));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_message_with_an_image_comes_back_with_its_parts_in_order() {
+        let conn = fresh_connection().await;
+        let conversation = create_conversation(&conn, &AgentId::new())
+            .await
+            .expect("creating succeeds");
+
+        let plain = Message::user("just text");
+        let pictured = Message::user(Content::from("before").image(png()).text("after").image(
+            crate::messages::Image::from_url("https://example.com/a.png"),
+        ));
+        let answer = Message::assistant("a square");
+        for message in [&plain, &pictured, &answer] {
+            save_message(&conn, &conversation, message)
+                .await
+                .expect("saving succeeds");
+        }
+
+        let loaded = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("loading succeeds");
+        assert_eq!(loaded, vec![plain, pictured, answer]);
+
+        // A text-only message is the row it always was: its text in
+        // `content` and nothing beside it. Only the message with images
+        // fills the new column, and its `content` still holds the text for
+        // anything that reads the table as text.
+        let rows = stored_parts(&conn).await;
+        assert_eq!(rows[0], ("just text".to_string(), None));
+        assert_eq!(rows[1].0, "before\nafter");
+        assert!(rows[1]
+            .1
+            .as_deref()
+            .is_some_and(|json| json.contains("image/png")));
+        assert_eq!(rows[2], ("a square".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn a_session_written_before_images_existed_opens_and_takes_images() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        // The messages table here is the one every version up to 0.42
+        // created: no `content_parts` column.
+        conn.execute_batch(V2_SESSIONS)
+            .await
+            .expect("the old schema applies");
+        let conversation = ConversationId::new();
+        conn.execute_batch(&format!(
+            "INSERT INTO conversations (id, agent_id) VALUES ('{conversation}', 'a');
+             INSERT INTO messages (id, conversation_id, role, content)
+                 VALUES ('m1', '{conversation}', 'user', 'an old question');
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls)
+                 VALUES ('m2', '{conversation}', 'assistant', 'an old answer', NULL);"
+        ))
+        .await
+        .expect("old rows insert");
+        assert!(!has_column(
+            &table_columns(&conn, "messages").await.unwrap(),
+            MESSAGE_PARTS_COLUMN
+        ));
+
+        initialize_schema(&conn).await.expect("the upgrade applies");
+        // Applying it again changes nothing.
+        initialize_schema(&conn)
+            .await
+            .expect("the upgrade is idempotent");
+        assert_eq!(schema_version(&conn).await, SCHEMA_VERSION);
+
+        let old = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("old rows load");
+        assert_eq!(
+            old,
+            vec![
+                Message::user("an old question"),
+                Message::assistant("an old answer")
+            ]
+        );
+
+        let pictured = Message::user(Content::from("and this picture?").image(png()));
+        save_message(&conn, &conversation, &pictured)
+            .await
+            .expect("the upgraded table takes an image");
+        let all = load_conversation_messages(&conn, &conversation)
+            .await
+            .expect("everything loads");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2], pictured);
     }
 }

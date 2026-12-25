@@ -30,7 +30,9 @@ use super::tool_call::{
     self, Answer as CallAnswer, Claim, Claimed, Release, ToolCallAdmitted, ToolCallFinished,
     ToolOutcome, ToolStep,
 };
-use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
+use super::{
+    byte_count, content_bytes, outcome_for, turn_content, PromptBuilder, TurnAuditContext,
+};
 use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
 use crate::error::ActonAIError;
@@ -899,7 +901,7 @@ impl Identity {
                 // announced the turn to its own client beforehand sees that
                 // exact id on every event.
                 turn_id: prompt.turn_id.clone().unwrap_or_default(),
-                prompt_size_bytes: byte_count(turn_user_content(
+                prompt_size_bytes: content_bytes(turn_content(
                     prompt.conversation_history.as_deref(),
                     &prompt.user_content,
                 )),

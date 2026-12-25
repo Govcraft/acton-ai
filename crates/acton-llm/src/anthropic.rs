@@ -3,8 +3,9 @@
 //! HTTP client for communicating with the Anthropic Claude API,
 //! including streaming SSE response handling.
 
-use crate::client::{LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 use crate::config::{ProviderConfig, SamplingParams};
+use crate::content::{Content, ContentPart, ImageSource};
 use crate::error::LLMError;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -80,8 +81,60 @@ enum ContentBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ToolResultContent,
     },
+    #[serde(rename = "image")]
+    Image { source: ApiImageSource },
+}
+
+/// What a tool returned: a string, or text and image blocks when the result
+/// carries an image.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ToolResultContent {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
+}
+
+/// Where an image block's data comes from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ApiImageSource {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
+/// One block per part, in order. The API rejects an empty text block, so
+/// text that is only whitespace is left out.
+fn content_blocks(content: &Content) -> Vec<ContentBlock> {
+    content
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(text) if text.trim().is_empty() => None,
+            ContentPart::Text(text) => Some(ContentBlock::Text { text: text.clone() }),
+            ContentPart::Image(image) => Some(ContentBlock::Image {
+                source: match &image.source {
+                    ImageSource::Base64 { media_type, data } => ApiImageSource::Base64 {
+                        media_type: media_type.clone(),
+                        data: data.to_string(),
+                    },
+                    ImageSource::Url(url) => ApiImageSource::Url { url: url.clone() },
+                    // `ImageSource` is non-exhaustive for callers, not here.
+                },
+            }),
+            // `ContentPart` is non-exhaustive for callers, not here.
+        })
+        .collect()
+}
+
+/// Text stays the plain string it always was. Blocks are for images.
+fn user_content(content: &Content) -> ApiContent {
+    if content.has_images() {
+        ApiContent::Blocks(content_blocks(content))
+    } else {
+        ApiContent::Text(content.to_text().into_owned())
+    }
 }
 
 /// Tool definition in the API format.
@@ -358,6 +411,7 @@ impl AnthropicClient {
         tool_choice: Option<&ToolChoice>,
         stream: bool,
     ) -> Result<reqwest::Response, LLMError> {
+        crate::validate_images(messages)?;
         let (system, api_messages) = self.convert_messages(messages);
 
         let request_body = MessagesRequest {
@@ -477,23 +531,19 @@ impl AnthropicClient {
         for msg in &messages {
             match msg.role {
                 MessageRole::System => {
-                    system = Some(msg.content.clone());
+                    system = Some(msg.content.to_text().into_owned());
                 }
                 MessageRole::User => {
-                    push_or_coalesce(
-                        &mut api_messages,
-                        "user",
-                        ApiContent::Text(msg.content.clone()),
-                    );
+                    push_or_coalesce(&mut api_messages, "user", user_content(&msg.content));
                 }
                 MessageRole::Assistant => {
                     let content = if let Some(tool_calls) = &msg.tool_calls {
                         let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
                         // An empty text block is rejected outright, and a
                         // tool call with no preamble text is the common case.
-                        if !msg.content.trim().is_empty() {
+                        if !msg.content.is_blank() {
                             blocks.push(ContentBlock::Text {
-                                text: msg.content.clone(),
+                                text: msg.content.to_text().into_owned(),
                             });
                         }
                         blocks.extend(tool_calls.iter().map(|tc| ContentBlock::ToolUse {
@@ -503,7 +553,7 @@ impl AnthropicClient {
                         }));
                         ApiContent::Blocks(blocks)
                     } else {
-                        ApiContent::Text(msg.content.clone())
+                        ApiContent::Text(msg.content.to_text().into_owned())
                     };
 
                     push_or_coalesce(&mut api_messages, "assistant", content);
@@ -515,7 +565,11 @@ impl AnthropicClient {
                             "user",
                             ApiContent::Blocks(vec![ContentBlock::ToolResult {
                                 tool_use_id: tool_call_id.clone(),
-                                content: msg.content.clone(),
+                                content: if msg.content.has_images() {
+                                    ToolResultContent::Blocks(content_blocks(&msg.content))
+                                } else {
+                                    ToolResultContent::Text(msg.content.to_text().into_owned())
+                                },
                             }]),
                         );
                     }
@@ -722,36 +776,39 @@ impl AnthropicClient {
 impl LLMClient for AnthropicClient {
     async fn send_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
         let response = self
-            .send_messages(messages, tools, sampling, tool_choice)
+            .send_messages(
+                request.messages,
+                request.tools,
+                request.sampling,
+                request.tool_choice,
+            )
             .await?;
-        Ok(LLMClientResponse {
-            content: extract_text_content(&response),
-            reasoning: extract_reasoning(&response),
-            tool_calls: extract_tool_calls(&response),
-            stop_reason: response
-                .stop_reason
-                .as_ref()
-                .map(|s| parse_stop_reason(s))
-                .unwrap_or(StopReason::EndTurn),
-            usage: response.usage.to_usage(),
-        })
+        let stop_reason = response
+            .stop_reason
+            .as_ref()
+            .map(|s| parse_stop_reason(s))
+            .unwrap_or(StopReason::EndTurn);
+        let mut reply = LLMClientResponse::new(extract_text_content(&response), stop_reason)
+            .with_tool_calls(extract_tool_calls(&response))
+            .with_usage(response.usage.to_usage());
+        reply.reasoning = extract_reasoning(&response);
+        Ok(reply)
     }
 
     async fn send_streaming_request(
         &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-        sampling: Option<&SamplingParams>,
-        tool_choice: Option<&ToolChoice>,
+        request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
         let stream = self
-            .send_messages_streaming(messages, tools, sampling, tool_choice)
+            .send_messages_streaming(
+                request.messages,
+                request.tools,
+                request.sampling,
+                request.tool_choice,
+            )
             .await?;
         Ok(Box::pin(convert_anthropic_stream(stream)))
     }

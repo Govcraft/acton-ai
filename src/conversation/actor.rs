@@ -14,7 +14,7 @@ use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::memory::ContextWindow;
-use crate::messages::Message;
+use crate::messages::{Content, Message};
 use crate::prompt::{BackgroundTurn, PromptBuilder, SharedToolSpec};
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
@@ -37,7 +37,9 @@ pub(super) enum Operation {
 
 #[derive(Clone, Debug)]
 pub(super) struct SendTurn {
-    pub(super) content: String,
+    /// The user's message: text, and any images sent with it. Image data
+    /// is shared, so cloning this message does not copy it.
+    pub(super) content: Content,
     pub(super) token_target: Option<ActorHandle>,
     /// Where the answer goes. Closed once the caller stops waiting.
     pub(super) caller: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,

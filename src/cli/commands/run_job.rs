@@ -46,6 +46,12 @@ pub struct RunJobArgs {
     #[arg(long)]
     pub max_rounds: Option<usize>,
 
+    /// Image file to send with the job's message (repeatable). JPEG, PNG,
+    /// GIF or WebP. The model has to accept images. A run record keeps the
+    /// images, so the run can be read back exactly.
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
+
     /// Validate the result against a JSON Schema file, replacing the job's
     /// answer mode. Relative flag paths use the current directory. Print
     /// the checked JSON directly or in the value field with --json.
@@ -262,6 +268,8 @@ pub async fn execute<'a>(
     } else {
         return Err(CliError::no_input());
     };
+    // Read before anything is launched: a mistyped path should cost nothing.
+    let user_content = super::message_with_images(&message, &args.images)?;
 
     // Select the provider once for the completion limit, context and prompt.
     let effective_provider = provider_override.or(job.provider.as_deref());
@@ -301,7 +309,7 @@ pub async fn execute<'a>(
     let system_prompt = rt.system_prompt(&system_prompt);
     let mut prompt = rt
         .ai
-        .prompt(&message)
+        .prompt(user_content.clone())
         .system(&system_prompt)
         .context_sources(rt.context_sources());
     if !sampling.is_empty() {
@@ -405,7 +413,7 @@ pub async fn execute<'a>(
                 structured: structured.as_ref(),
                 args,
                 output,
-                message: &message,
+                message: &user_content,
                 system_prompt: &system_prompt,
                 record: record.as_deref(),
                 record_error: record_error.as_deref(),
@@ -465,8 +473,8 @@ struct Finished<'a> {
     structured: Option<&'a Structured>,
     args: &'a RunJobArgs,
     output: &'a OutputWriter,
-    /// The rendered prompt, kept for the session.
-    message: &'a str,
+    /// The rendered prompt and any images sent with it, kept for the session.
+    message: &'a crate::messages::Content,
     system_prompt: &'a str,
     /// Where the run's record was written, when it kept one.
     record: Option<&'a Path>,
@@ -524,7 +532,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
             .await?
         };
 
-        let user_msg = crate::messages::Message::user(message);
+        let user_msg = crate::messages::Message::user(message.clone());
         let assistant_msg = crate::messages::Message::assistant(&response.text);
         crate::memory::persistence::save_message(&conn, &conversation_id, &user_msg).await?;
         // Compaction summaries are stored where they happened, so the

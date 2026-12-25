@@ -4,6 +4,7 @@ export const navigation = [
     links: [
       { title: 'Getting Started', href: '/' },
       { title: 'Installation', href: '/docs/installation' },
+      { title: 'Upgrading to 0.43', href: '/docs/upgrading-to-0-43' },
       { title: 'Upgrading to 0.42', href: '/docs/upgrading-to-0-42' },
       { title: 'Upgrading to 0.40', href: '/docs/upgrading-to-0-40' },
       { title: 'Upgrading to 0.39', href: '/docs/upgrading-to-0-39' },
@@ -35,6 +36,7 @@ export const navigation = [
         title: 'Conversation Management',
         href: '/docs/conversation-management',
       },
+      { title: 'Custom Model Clients', href: '/docs/custom-model-clients' },
       { title: 'Error Handling', href: '/docs/error-handling' },
       { title: 'Testing Your Agents', href: '/docs/testing' },
     ],
