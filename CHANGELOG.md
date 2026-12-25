@@ -178,6 +178,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A file search no longer holds up a run for minutes. `glob` and `grep` walked
+  everything under their directory on one thread with no time limit, so one
+  search started in a home directory took over four minutes. Both now walk
+  with several threads. They leave out what
+  `.gitignore` excludes, following each nested repository's own rules, and
+  directories tagged as caches, such as Cargo's `target`. They stop after 20
+  seconds and return what they found. The result says when files were left out
+  or time ran out, and the model can set `include_ignored` to search ignored
+  files.
+- Ctrl+C stops a running `glob` or `grep`. The prompt came back before, but
+  the search carried on reading the disk behind it.
+- `grep` honours braces in its `glob` argument. The tool offered
+  `*.{ts,tsx}` as an example, and that pattern matched nothing. A pattern with
+  a slash, such as `src/**/*.rs`, now matches the path below the search
+  directory, and an invalid pattern is an error.
+- `**` in a `glob` pattern no longer goes through links to directories. Name
+  the link in the pattern, as in `link/**/*.rs`, to search behind it.
+- A tool call that is cut off, as when a reply reaches its token limit, no
+  longer ends the run. The model is told what happened and gets another round.
+- A note acton-ai adds during a run, such as the one about a rejected tool
+  call, no longer takes the place of the user's request when the history is
+  trimmed.
 - Several commands started at the same moment no longer fail with
   "database is locked". Every connection to the session database now waits
   its turn for up to 30 seconds, the schema is set up in one transaction, and

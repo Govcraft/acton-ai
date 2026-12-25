@@ -76,6 +76,7 @@ mod glob;
 mod grep;
 mod list_directory;
 mod read_file;
+mod search;
 mod update_plan;
 mod web_fetch;
 mod write_file;

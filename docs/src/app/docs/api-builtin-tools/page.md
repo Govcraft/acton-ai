@@ -299,6 +299,10 @@ Finds files matching a glob pattern.
     "path": {
       "type": "string",
       "description": "Base directory to search in (default: current working directory)"
+    },
+    "include_ignored": {
+      "type": "boolean",
+      "description": "Also search files that .gitignore excludes, and cache directories (default: false)"
     }
   },
   "required": ["pattern"]
@@ -310,6 +314,9 @@ Finds files matching a glob pattern.
 **Behavior:**
 - Supports recursive patterns with `**`.
 - Returns up to 1000 matching paths.
+- `**` does not go through links to directories. Name the link in the pattern to search behind it.
+- Leaves out files that `.gitignore` excludes, by each nested repository's own rules, and directories with a `CACHEDIR.TAG`, such as Cargo's `target`. The result then has `ignored_files_skipped: true`. Set `include_ignored` to search them, or name an ignored directory in `path`.
+- Stops after 20 seconds and returns what it found, with `truncated: true` and `timed_out: true`.
 - Results are sorted alphabetically.
 - If `path` is provided, it must be absolute, or relative to the directory the tool is confined to.
 
@@ -335,7 +342,7 @@ Searches file contents using regex patterns.
     },
     "glob": {
       "type": "string",
-      "description": "File pattern to filter files (e.g., '*.rs', '*.{ts,tsx}')"
+      "description": "Which files to search, by name (e.g., '*.rs', '*.{ts,tsx}') or, with a slash, by path below the search directory (e.g., 'src/**/*.rs')"
     },
     "context_lines": {
       "type": "integer",
@@ -346,6 +353,10 @@ Searches file contents using regex patterns.
     "ignore_case": {
       "type": "boolean",
       "description": "Case insensitive search (default: false)"
+    },
+    "include_ignored": {
+      "type": "boolean",
+      "description": "Also search files that .gitignore excludes, and cache directories (default: false)"
     }
   },
   "required": ["pattern"]
@@ -357,6 +368,8 @@ Searches file contents using regex patterns.
 **Behavior:**
 - Uses Rust's `regex` crate for pattern matching.
 - Returns up to 500 matches.
+- Leaves out files that `.gitignore` excludes, by each nested repository's own rules, and directories with a `CACHEDIR.TAG`, such as Cargo's `target`. The result then has `ignored_files_skipped: true`. Set `include_ignored` to search them, or name an ignored directory in `path`.
+- Stops after 20 seconds and returns what it found, with `truncated: true` and `timed_out: true`.
 - Skips hidden files and everything under a hidden directory (names starting with `.`), binary files, and files larger than 10MB.
 - When searching a directory, walks the tree recursively.
 - Context lines (before/after) are included when `context_lines > 0`.
