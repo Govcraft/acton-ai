@@ -160,7 +160,8 @@ impl CliRuntime {
         // project: tools confined to the workspace, shell commands and file
         // writes in a sandbox that starts there, and approval before anything
         // that can change something. See `cli::trust`.
-        let sandboxed_by_default = config.sandbox.is_none();
+        let sandboxed_by_default =
+            config.sandbox.is_none() && crate::cli::trust::SANDBOX_BY_DEFAULT;
         let approvals = trust.approvals(
             config
                 .tool_policy
