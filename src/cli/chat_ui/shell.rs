@@ -9,6 +9,13 @@
 //! for the colours the command asked for and nothing else it sent a
 //! terminal.
 //!
+//! Output is paced by the screen. The shell sends the screen one batch of
+//! lines and holds the next until the screen says the first is shown, and
+//! the command is read no further while many lines wait. A command that
+//! prints without end is then slowed to what the terminal shows, a key
+//! such as Esc is never far behind in the screen's mailbox, and what waits
+//! in memory stays small.
+//!
 //! The command is the person's own. It runs as them in the chat's working
 //! directory, outside the sandbox and without the approvals a call from the
 //! model goes through. Nothing but what the person entered in the input box
@@ -43,17 +50,34 @@ pub(crate) const MARK: char = '!';
 pub(crate) const NOTE_OPENING: &str = "[I ran this command in my terminal myself. It is here so \
      you know what happened; it asks nothing of you.]";
 
-/// The most the model is given of the start of a command's output, in
-/// bytes of whole lines. The start is where a command says what it is
-/// doing.
-const NOTE_HEAD: usize = 2_000;
+/// The most the model is given of a command's output, in bytes of whole
+/// lines, however large its window is.
+const NOTE_MOST: usize = 10_000;
 
-/// The most the model is given of the end of the output, where a build or
-/// a test run says how it went.
-const NOTE_TAIL: usize = 8_000;
+/// The least the model is given of it, however small its window is: enough
+/// for the lines that say how a build or a test run went.
+const NOTE_LEAST: usize = 1_000;
+
+/// The part of the model's window one command's output may take: one in
+/// this many. A note stays in the conversation, so what it takes it takes
+/// from every later turn.
+const NOTE_SHARE: usize = 16;
+
+/// Bytes of a command's output counted to one token. Paths, numbers and
+/// symbols come to more tokens than prose of the same length does.
+const NOTE_BYTES_A_TOKEN: usize = 3;
+
+/// The part of the note given to the start of the output, where a command
+/// says what it is doing: one in this many. The rest goes to the end,
+/// where it says how it went.
+const NOTE_HEAD_PART: usize = 5;
 
 /// The most of one line the model is given.
 const NOTE_LINE: usize = 1_000;
+
+/// How many lines may wait for the screen before the command is read no
+/// further.
+const WAITING_MOST: usize = 1_000;
 
 /// How much is read from a command at a time.
 const CHUNK: usize = 8 * 1024;
@@ -80,6 +104,17 @@ const TAKEOVERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
 /// The programs asked for paging, which wait for keys the chat keeps.
 #[cfg(unix)]
 const PAGERS: [&str; 4] = ["PAGER", "GIT_PAGER", "MANPAGER", "SYSTEMD_PAGER"];
+
+/// How many bytes of one command's output the model is given, when the
+/// messages of a request may hold `window` tokens. A model whose window is
+/// not known is given the most.
+pub(crate) fn note_room(window: Option<usize>) -> usize {
+    window.map_or(NOTE_MOST, |tokens| {
+        (tokens / NOTE_SHARE)
+            .saturating_mul(NOTE_BYTES_A_TOKEN)
+            .clamp(NOTE_LEAST, NOTE_MOST)
+    })
+}
 
 /// The command in what was entered, when it is one.
 pub(crate) fn command_in(entered: &str) -> Option<&str> {
@@ -155,6 +190,8 @@ pub(crate) struct RunCommand {
     pub command: String,
     /// The room its output has on the screen, in columns and rows.
     pub room: (u16, u16),
+    /// How many bytes of its output the model is given: see [`note_room`].
+    pub note_room: usize,
     /// Where its end is reported.
     pub caller: mpsc::Sender<Finished>,
 }
@@ -171,9 +208,11 @@ pub(crate) struct CommandBegan {
     pub command: String,
 }
 
-/// To the screen: the command printed something.
+/// To the screen: the command printed something. The screen answers with
+/// [`OutputShown`] once it has shown it.
 #[acton_message]
 pub(crate) struct CommandPrinted {
+    pub id: CommandId,
     /// The lines that ended, in order.
     pub lines: Vec<Line>,
     /// The line it is still writing, as it stands.
@@ -185,6 +224,13 @@ pub(crate) struct CommandPrinted {
 pub(crate) struct CommandEnded {
     pub ending: Ending,
     pub shared: Shared,
+}
+
+/// From the screen: what it was last sent of this command's output is on
+/// the terminal.
+#[acton_message]
+pub(crate) struct OutputShown {
+    pub id: CommandId,
 }
 
 /// From the task that follows the command: bytes it printed.
@@ -205,8 +251,9 @@ struct Exited {
 /// The shell: the one owner of the person's running command.
 #[acton_actor]
 struct Shell {
-    /// Where what the command prints is shown.
-    screen: Option<ActorHandle>,
+    /// Where what the command prints is shown. What the screen answers
+    /// comes back to the shell.
+    screen: Option<OutboundEnvelope>,
     /// Where commands start: the chat's working directory.
     dir: Option<PathBuf>,
     running: Option<Running>,
@@ -221,9 +268,93 @@ struct Running {
     reader: Reader,
     transcript: Transcript,
     takeover: Takeover,
+    pace: Pace,
+    /// Tells the task that follows the command to read on.
+    read_on: mpsc::Sender<()>,
     /// The task that follows the command. Letting go of it stops the
     /// command and everything it started.
     _following: BackgroundTurn,
+}
+
+impl Running {
+    /// Carries out what [`Pace`] decided: lets the command be read on, and
+    /// returns what the screen is sent now.
+    fn carry_out(&self, step: Step) -> Option<CommandPrinted> {
+        if step.read_on {
+            // One read is asked for at a time, so there is room. When the
+            // task has gone there is nothing left to read.
+            let _ = self.read_on.try_send(());
+        }
+        step.send.map(|(lines, partial)| CommandPrinted {
+            id: self.id.clone(),
+            lines,
+            partial,
+        })
+    }
+}
+
+/// What the screen is sent of a command's output, and when.
+///
+/// The screen is sent one batch at a time and says when it has shown it.
+/// Lines that end meanwhile wait here, and while [`WAITING_MOST`] of them
+/// do the command is not read.
+#[derive(Debug, Default)]
+struct Pace {
+    /// Lines that ended and the screen has not been sent.
+    waiting: Vec<Line>,
+    /// The line the command is still writing, as it stands.
+    partial: Option<Line>,
+    /// Whether the screen has yet to be sent what is held here.
+    unsent: bool,
+    /// Whether the screen has yet to say it showed what it was last sent.
+    showing: bool,
+    /// Whether the task that follows the command waits to read on.
+    held: bool,
+}
+
+/// What to do after output arrived or the screen showed some.
+#[derive(Debug, Default, PartialEq)]
+struct Step {
+    /// What the screen is sent now.
+    send: Option<(Vec<Line>, Option<Line>)>,
+    /// Whether the command may be read on.
+    read_on: bool,
+}
+
+impl Pace {
+    /// The command printed `lines` and is writing `partial`.
+    fn printed(&mut self, lines: Vec<Line>, partial: Option<Line>) -> Step {
+        self.waiting.extend(lines);
+        self.partial = partial;
+        self.unsent = true;
+        self.held = true;
+        self.step()
+    }
+
+    /// The screen has shown what it was last sent.
+    fn shown(&mut self) -> Step {
+        self.showing = false;
+        self.step()
+    }
+
+    fn step(&mut self) -> Step {
+        let send = (self.unsent && !self.showing).then(|| {
+            self.unsent = false;
+            self.showing = true;
+            (std::mem::take(&mut self.waiting), self.partial.clone())
+        });
+        let read_on = self.held && self.waiting.len() < WAITING_MOST;
+        if read_on {
+            self.held = false;
+        }
+        Step { send, read_on }
+    }
+
+    /// The lines the screen has not been sent, now that the command is
+    /// over.
+    fn rest(&mut self) -> Vec<Line> {
+        std::mem::take(&mut self.waiting)
+    }
 }
 
 impl Shell {
@@ -236,14 +367,16 @@ impl Shell {
         };
         // What a program wrote on its way to taking the screen over is
         // addressed to a terminal and reads as nothing.
-        let last: Vec<Line> = if ending == Ending::NeedsTerminal {
-            Vec::new()
+        let unended = if ending == Ending::NeedsTerminal {
+            None
         } else {
-            running.reader.finish().into_iter().collect()
+            running.reader.finish()
         };
-        for line in &last {
+        if let Some(line) = &unended {
             running.transcript.push(&line.text());
         }
+        let mut last = running.pace.rest();
+        last.extend(unended);
         let finished = Finished {
             note: note(&running.command, &running.transcript, &ending),
             command: running.command.clone(),
@@ -252,12 +385,14 @@ impl Shell {
         let shared = running.transcript.shared();
         let caller = running.caller.clone();
         let screen = self.screen.clone();
+        let id = running.id.clone();
         // Here the command stops, if it has not ended by itself.
         drop(running);
         Reply::pending(async move {
             if let Some(screen) = screen {
                 if !last.is_empty() {
                     let printed = CommandPrinted {
+                        id,
                         lines: last,
                         partial: None,
                     };
@@ -272,7 +407,11 @@ impl Shell {
 }
 
 /// Reports a command that never ran.
-fn refused(screen: Option<ActorHandle>, run: RunCommand, reason: String) -> BoxFuture<'static, ()> {
+fn refused(
+    screen: Option<OutboundEnvelope>,
+    run: RunCommand,
+    reason: String,
+) -> BoxFuture<'static, ()> {
     let ending = Ending::Failed(reason);
     let finished = Finished {
         note: note(&run.command, &Transcript::default(), &ending),
@@ -296,7 +435,7 @@ pub(crate) async fn start(
     dir: Option<PathBuf>,
 ) -> ActorHandle {
     let mut shell = runtime.new_actor::<Shell>();
-    shell.model.screen = Some(screen.clone());
+    shell.model.screen = Some(shell.handle().create_envelope(Some(screen.reply_address())));
     shell.model.dir = dir;
 
     shell.mutate_on::<RunCommand>(|actor, ctx| {
@@ -310,9 +449,16 @@ pub(crate) async fn start(
             Ok(started) => started,
             Err(error) => return refused(screen, run, error.to_string()),
         };
+        let (read_on, may_read) = mpsc::channel(1);
         let following = BackgroundTurn::start(
             actor.handle(),
-            follow(command, output, actor.handle().clone(), run.id.clone()),
+            follow(
+                command,
+                output,
+                may_read,
+                actor.handle().clone(),
+                run.id.clone(),
+            ),
         );
         let began = CommandBegan {
             command: run.command.clone(),
@@ -322,8 +468,10 @@ pub(crate) async fn start(
             command: run.command,
             caller: run.caller,
             reader: Reader::default(),
-            transcript: Transcript::default(),
+            transcript: Transcript::sized(run.note_room),
             takeover: Takeover::default(),
+            pace: Pace::default(),
+            read_on,
             _following: following,
         });
         Reply::pending(async move {
@@ -352,9 +500,32 @@ pub(crate) async fn start(
         for line in &lines {
             running.transcript.push(&line.text());
         }
+        let step = running.pace.printed(lines, partial);
+        let send = running.carry_out(step);
         Reply::pending(async move {
-            if let Some(screen) = screen {
-                screen.send(CommandPrinted { lines, partial }).await;
+            if let (Some(screen), Some(printed)) = (screen, send) {
+                screen.send(printed).await;
+            }
+        })
+    });
+
+    shell.mutate_on::<OutputShown>(|actor, ctx| {
+        let shown = ctx.message();
+        let screen = actor.model.screen.clone();
+        // The last of a command that is over needs nothing after it.
+        let Some(running) = actor
+            .model
+            .running
+            .as_mut()
+            .filter(|running| running.id == shown.id)
+        else {
+            return Reply::ready();
+        };
+        let step = running.pace.shown();
+        let send = running.carry_out(step);
+        Reply::pending(async move {
+            if let (Some(screen), Some(printed)) = (screen, send) {
+                screen.send(printed).await;
             }
         })
     });
@@ -391,25 +562,36 @@ fn is_running(shell: &Shell, id: &CommandId) -> bool {
 /// Follows a command to its end: sends `owner` what it prints as it prints
 /// it, and returns the message that says how it ended.
 ///
+/// After each read it waits for `may_read` before the next, so the command
+/// is read no faster than `owner` asks. A command that is not read waits
+/// to write, which is what slows one that prints without end.
+///
 /// Dropping this stops the command, because the command is dropped with it.
 async fn follow(
     command: RunningCommand,
     mut output: Output,
+    mut may_read: mpsc::Receiver<()>,
     owner: ActorHandle,
     id: CommandId,
 ) -> Exited {
     let mut open = true;
+    let mut asked = true;
     let status = {
         let finish = command.finish();
         tokio::pin!(finish);
         loop {
-            // Neither comes first: output that never stops, as from
+            // None comes first: output that never stops, as from
             // something left in the background, must not hide the end.
             tokio::select! {
-                chunk = output.next(), if open => match chunk {
-                    Some(bytes) => owner.send(Printed { id: id.clone(), bytes }).await,
+                chunk = output.next(), if open && asked => match chunk {
+                    Some(bytes) => {
+                        owner.send(Printed { id: id.clone(), bytes }).await;
+                        asked = false;
+                    }
                     None => open = false,
                 },
+                // Closed only when the shell has let the command go.
+                _ = may_read.recv(), if !asked => asked = true,
                 status = &mut finish => break status,
             }
         }
@@ -734,8 +916,14 @@ impl Reader {
 
 /// What the model is given of a command's output: its start and its end,
 /// each within a size, and a count of what is left out between them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Transcript {
+    /// The most the start may hold, in bytes.
+    head_most: usize,
+    /// The most the end may hold.
+    tail_most: usize,
+    /// The most of one line that is kept.
+    line_most: usize,
     head: Vec<String>,
     head_bytes: usize,
     head_full: bool,
@@ -745,11 +933,36 @@ struct Transcript {
     left_out: usize,
 }
 
+impl Default for Transcript {
+    fn default() -> Self {
+        Self::sized(NOTE_MOST)
+    }
+}
+
 impl Transcript {
+    /// A record that gives the model `room` bytes of the output: see
+    /// [`note_room`].
+    fn sized(room: usize) -> Self {
+        let room = room.clamp(NOTE_LEAST, NOTE_MOST);
+        let head_most = room / NOTE_HEAD_PART;
+        Self {
+            head_most,
+            tail_most: room - head_most,
+            line_most: NOTE_LINE.min(room / 4),
+            head: Vec::new(),
+            head_bytes: 0,
+            head_full: false,
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            lines: 0,
+            left_out: 0,
+        }
+    }
+
     fn push(&mut self, line: &str) {
         self.lines += 1;
-        let line = clipped(line.trim_end());
-        if !self.head_full && self.head_bytes + line.len() <= NOTE_HEAD {
+        let line = clipped(line.trim_end(), self.line_most);
+        if !self.head_full && self.head_bytes + line.len() <= self.head_most {
             self.head_bytes += line.len() + 1;
             self.head.push(line);
             return;
@@ -757,7 +970,7 @@ impl Transcript {
         self.head_full = true;
         self.tail_bytes += line.len() + 1;
         self.tail.push_back(line);
-        while self.tail_bytes > NOTE_TAIL && self.tail.len() > 1 {
+        while self.tail_bytes > self.tail_most && self.tail.len() > 1 {
             if let Some(dropped) = self.tail.pop_front() {
                 self.tail_bytes -= dropped.len() + 1;
                 self.left_out += 1;
@@ -790,12 +1003,12 @@ impl Transcript {
     }
 }
 
-/// A line cut to what the model is given of one.
-fn clipped(line: &str) -> String {
-    if line.len() <= NOTE_LINE {
+/// A line cut to `most` bytes, which is what the model is given of one.
+fn clipped(line: &str, most: usize) -> String {
+    if line.len() <= most {
         return line.to_string();
     }
-    let mut end = NOTE_LINE;
+    let mut end = most;
     while !line.is_char_boundary(end) {
         end -= 1;
     }
@@ -942,7 +1155,7 @@ mod tests {
             transcript.push(&format!("line {n:04} {}", "x".repeat(40)));
         }
         let text = transcript.text();
-        assert!(text.len() <= NOTE_HEAD + NOTE_TAIL + 100, "{}", text.len());
+        assert!(text.len() <= NOTE_MOST + 100, "{}", text.len());
         assert!(text.starts_with("line 0000"), "{text}");
         assert!(text.ends_with(&format!("line 4999 {}", "x".repeat(40))));
         let shared = transcript.shared();
@@ -950,6 +1163,86 @@ mod tests {
         assert!(text.contains(&format!("[... {} lines left out ...]", shared.left_out)));
         let given = text.lines().count() - 1;
         assert_eq!(given + shared.left_out, 5_000);
+    }
+
+    #[test]
+    fn a_small_window_is_given_less_of_the_output_and_still_its_end() {
+        // Sixteen commands at their largest would fill the window.
+        assert_eq!(note_room(None), NOTE_MOST);
+        assert_eq!(note_room(Some(200_000)), NOTE_MOST);
+        assert_eq!(note_room(Some(32_000)), 6_000);
+        assert_eq!(note_room(Some(4_000)), NOTE_LEAST);
+        assert_eq!(note_room(Some(0)), NOTE_LEAST);
+
+        let mut transcript = Transcript::sized(note_room(Some(8_000)));
+        for n in 0..5_000 {
+            transcript.push(&format!("line {n:04} {}", "x".repeat(40)));
+        }
+        transcript.push(&"y".repeat(5_000));
+        transcript.push("test result: FAILED. 1 failed");
+        let text = transcript.text();
+        assert!(text.len() <= 1_500 + 100, "{}", text.len());
+        assert!(text.starts_with("line 0000"), "{text}");
+        assert!(text.ends_with("test result: FAILED. 1 failed"), "{text}");
+        // One long line cannot take the whole of a small note.
+        assert!(text.contains(&format!("{} [... line cut ...]", "y".repeat(375))));
+        assert!(!text.contains(&"y".repeat(376)));
+    }
+
+    fn lines(count: usize) -> Vec<Line> {
+        (0..count).map(|n| Line::plain(format!("{n}"))).collect()
+    }
+
+    #[test]
+    fn the_screen_is_sent_one_batch_at_a_time() {
+        let mut pace = Pace::default();
+        // The first goes straight on, and the command is read on.
+        let step = pace.printed(lines(2), None);
+        assert_eq!(step.send, Some((lines(2), None)));
+        assert!(step.read_on);
+        // What is printed before the screen has shown that waits.
+        let step = pace.printed(lines(3), Some(Line::plain("40%")));
+        assert_eq!(step.send, None);
+        assert!(step.read_on);
+        let step = pace.printed(lines(1), Some(Line::plain("80%")));
+        assert_eq!(step.send, None);
+        // Then it goes on together, with the line as it stands by now.
+        let step = pace.shown();
+        let mut waited = lines(3);
+        waited.extend(lines(1));
+        assert_eq!(step.send, Some((waited, Some(Line::plain("80%")))));
+        // Nothing new: nothing is sent, and nothing is owed.
+        assert_eq!(pace.shown(), Step::default());
+        assert!(pace.rest().is_empty());
+    }
+
+    #[test]
+    fn a_line_being_written_is_shown_when_nothing_else_is_new() {
+        let mut pace = Pace::default();
+        pace.printed(lines(1), None);
+        pace.shown();
+        let step = pace.printed(Vec::new(), Some(Line::plain("linking")));
+        assert_eq!(step.send, Some((Vec::new(), Some(Line::plain("linking")))));
+    }
+
+    #[test]
+    fn a_command_is_not_read_while_many_lines_wait_for_the_screen() {
+        let mut pace = Pace::default();
+        assert!(pace.printed(lines(10), None).read_on);
+        // The screen is busy with those. A flood arrives behind them.
+        let step = pace.printed(lines(WAITING_MOST), None);
+        assert_eq!(step.send, None);
+        assert!(!step.read_on, "the command waits to be read");
+        // Once the screen has shown what it had, the flood goes to it and
+        // the command is read again, once.
+        let step = pace.shown();
+        assert_eq!(step.send.map(|(lines, _)| lines.len()), Some(WAITING_MOST));
+        assert!(step.read_on);
+        // What waits when the command ends is not lost.
+        assert_eq!(pace.printed(lines(4), None).send, None);
+        assert_eq!(pace.rest().len(), 4);
+        // The screen's word for the flood asks for no second read.
+        assert!(!pace.shown().read_on);
     }
 
     #[test]
@@ -984,6 +1277,8 @@ mod tests {
         #[acton_actor]
         struct Watcher {
             seen: Option<mpsc::UnboundedSender<String>>,
+            /// Whether it never says it has shown what it was sent.
+            busy: bool,
         }
 
         impl Watcher {
@@ -996,19 +1291,31 @@ mod tests {
 
         async fn watcher(
             runtime: &mut ActorRuntime,
+            busy: bool,
         ) -> (ActorHandle, mpsc::UnboundedReceiver<String>) {
             let (seen, saw) = mpsc::unbounded_channel();
             let mut watcher = runtime.new_actor::<Watcher>();
             watcher.model.seen = Some(seen);
+            watcher.model.busy = busy;
             watcher.mutate_on_sync::<CommandBegan>(|actor, ctx| {
                 actor.model.saw(format!("began {}", ctx.message().command));
             });
-            watcher.mutate_on_sync::<CommandPrinted>(|actor, ctx| {
-                for line in &ctx.message().lines {
+            watcher.mutate_on::<CommandPrinted>(|actor, ctx| {
+                let printed = ctx.message();
+                for line in &printed.lines {
                     actor.model.saw(format!("line {}", line.text()));
                 }
+                // A screen that is busy says nothing yet.
+                if actor.model.busy {
+                    return Reply::ready();
+                }
+                let reply = ctx.reply_envelope();
+                let id = printed.id.clone();
+                Reply::pending(async move { reply.send(OutputShown { id }).await })
             });
-            watcher.mutate_on_sync::<CommandEnded>(|actor, _ctx| {
+            watcher.mutate_on_sync::<CommandEnded>(|actor, ctx| {
+                let read = ctx.message().shared.lines;
+                actor.model.saw(format!("read {read}"));
                 actor.model.saw("ended".to_string());
             });
             (watcher.start().await, saw)
@@ -1021,7 +1328,13 @@ mod tests {
         }
 
         async fn started(runtime: &mut ActorRuntime) -> Started {
-            let (screen, saw) = watcher(runtime).await;
+            started_with(runtime, false).await
+        }
+
+        /// As [`started`], with a screen that never says it has shown
+        /// what it was sent when `busy`.
+        async fn started_with(runtime: &mut ActorRuntime, busy: bool) -> Started {
+            let (screen, saw) = watcher(runtime, busy).await;
             let dir = tempfile::tempdir().expect("a directory");
             let shell = start(runtime, &screen, Some(dir.path().to_path_buf())).await;
             Started { shell, saw, dir }
@@ -1035,6 +1348,7 @@ mod tests {
                     id: id.clone(),
                     command: command.to_string(),
                     room: (80, 24),
+                    note_room: NOTE_MOST,
                     caller,
                 })
                 .await;
@@ -1116,6 +1430,62 @@ mod tests {
                 "{}",
                 finished.note
             );
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn a_long_output_reaches_the_screen_whole_and_in_order() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            let mut started = started(&mut runtime).await;
+
+            let (_id, mut finished) = run(&started.shell, "seq 1 20000").await;
+            let finished = finished.recv().await.expect("an outcome");
+            assert_eq!(finished.ending, Ending::Exited(Some(0)));
+
+            let mut next = 1;
+            while let Some(what) = started.saw.recv().await {
+                if what == "ended" {
+                    break;
+                }
+                if let Some(line) = what.strip_prefix("line ") {
+                    assert_eq!(line, next.to_string());
+                    next += 1;
+                }
+            }
+            assert_eq!(next, 20_001);
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn output_without_end_is_read_no_faster_than_the_screen_shows_it() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            // The screen takes the first of it and is then busy for good.
+            let mut started = started_with(&mut runtime, true).await;
+
+            let (id, mut finished) = run(&started.shell, "yes").await;
+            while let Some(what) = started.saw.recv().await {
+                if what == "line y" {
+                    break;
+                }
+            }
+            started.shell.send(StopCommand { id }).await;
+            let finished = finished.recv().await.expect("an outcome");
+            assert_eq!(finished.ending, Ending::Stopped);
+
+            // What the screen was sent first, then at most what may wait
+            // and the read that passed it. However long the command ran,
+            // no more of it was taken in.
+            let mut read = None;
+            while let Some(what) = started.saw.recv().await {
+                if what == "ended" {
+                    break;
+                }
+                if let Some(count) = what.strip_prefix("read ") {
+                    read = count.parse::<usize>().ok();
+                }
+            }
+            let read = read.expect("how much was read");
+            assert!(read <= WAITING_MOST + CHUNK, "{read} lines were read");
             runtime.shutdown_all().await.expect("a clean shutdown");
         }
 

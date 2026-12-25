@@ -29,6 +29,7 @@ use crate::cli::error::CliError;
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::memory::ContextWindow;
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
     PlanUpdated, TurnLifecycle,
@@ -38,7 +39,8 @@ use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::shell::{
-    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, RunCommand, StopCommand,
+    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, OutputShown, RunCommand,
+    StopCommand,
 };
 use super::text::{Line, Tone};
 use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
@@ -372,6 +374,7 @@ pub(super) async fn run(
         conv,
         screen: &screen,
         shell: &shell,
+        note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
         persist,
     };
     let result = chat.run(&mut heard).await;
@@ -497,10 +500,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .command_began(&ctx.message().command, now);
         actor.model.settle();
     });
-    screen.mutate_on_sync::<CommandPrinted>(|actor, ctx| {
-        let CommandPrinted { lines, partial } = ctx.message().clone();
+    screen.mutate_on::<CommandPrinted>(|actor, ctx| {
+        let CommandPrinted { id, lines, partial } = ctx.message().clone();
         actor.model.screen.command_printed(lines, partial);
         actor.model.settle();
+        // The shell sends no more of the output until it hears that this
+        // is shown. A command that prints without end is then read no
+        // faster than the terminal takes it, and a key is never far behind
+        // its output in this mailbox.
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(OutputShown { id }).await })
     });
     screen.mutate_on_sync::<CommandEnded>(|actor, ctx| {
         let now = actor.model.clock.now();
@@ -635,6 +644,8 @@ struct Chat<'a> {
     screen: &'a ActorHandle,
     /// Runs the commands the person enters with `!`.
     shell: &'a ActorHandle,
+    /// How many bytes of one command's output the model is given.
+    note_room: usize,
     persist: Option<PersistCtx<'a>>,
 }
 
@@ -743,6 +754,7 @@ impl Chat<'_> {
                 id: id.clone(),
                 command: command.to_string(),
                 room: room_for_output(),
+                note_room: self.note_room,
                 caller,
             })
             .await;
