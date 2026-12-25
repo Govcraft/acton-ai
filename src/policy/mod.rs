@@ -384,6 +384,8 @@ mod tests {
             tool_call_id: "toolu_01".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            agent: None,
+            delegated_by: None,
         }
     }
 

@@ -1,0 +1,52 @@
+//! Where a turn came from.
+//!
+//! Most turns come from a caller: an application, a conversation, the CLI.
+//! Some are run by an [`Agent`](crate::agent::Agent), and some of those were
+//! asked for by another turn through a
+//! [`Delegate`](crate::agent::Delegate). The turn carries that with it, so
+//! the approval hook, the audit trail and the run record can say whose work
+//! a call was.
+
+use crate::policy::TurnCounts;
+use crate::types::TurnId;
+use acton_reactive::prelude::*;
+
+/// Who runs a turn, and on whose behalf.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Origin {
+    /// The agent running the turn. `None` for a turn no agent runs.
+    pub(crate) agent: Option<String>,
+    /// The call that asked for the turn. `None` unless it was delegated.
+    pub(crate) delegation: Option<Delegation>,
+}
+
+impl Origin {
+    /// How many delegations lie between this turn and the one a caller
+    /// started. Zero for that turn itself.
+    pub(crate) fn depth(&self) -> usize {
+        self.delegation
+            .as_ref()
+            .map_or(0, |delegation| delegation.depth)
+    }
+
+    /// The turn that delegated this one.
+    pub(crate) fn delegated_by(&self) -> Option<&TurnId> {
+        self.delegation.as_ref().map(|delegation| &delegation.by)
+    }
+}
+
+/// The tool call a delegated turn answers to.
+#[derive(Debug, Clone)]
+pub(crate) struct Delegation {
+    /// The turn that made the call.
+    pub(crate) by: TurnId,
+    /// The delegated turn's depth: one when a caller's own turn delegated it.
+    pub(crate) depth: usize,
+    /// The call itself, which is an actor. It hears what the delegated turn
+    /// spends against the caps of the tool policy, and when one of its tools
+    /// waits on an approval.
+    pub(crate) call: ActorHandle,
+    /// What the delegating turn and everything above it had used when the
+    /// call was made, this call included.
+    pub(crate) counts: TurnCounts,
+}

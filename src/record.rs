@@ -38,7 +38,9 @@ use crate::llm::SamplingParams;
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::prompt::Origin;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,8 +64,10 @@ struct Recording {
     started: Instant,
     started_at: String,
     pricing: PricingTable,
-    /// The messages of the request before this one, to tell what is new.
-    context: Vec<Message>,
+    /// The messages of each turn's last request, to tell what is new in its
+    /// next one. A run has more than one turn when an agent was delegated
+    /// part of it.
+    contexts: HashMap<String, Vec<Message>>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
@@ -85,7 +89,7 @@ impl RunRecorder {
                 started: Instant::now(),
                 started_at: now(),
                 pricing: PricingTable::new(),
-                context: Vec::new(),
+                contexts: HashMap::new(),
                 tools: Vec::new(),
                 sampling: None,
                 rounds: Vec::new(),
@@ -126,8 +130,17 @@ impl RunRecorder {
             .iter()
             .any(|round| round.cost.is_none() && !round.usage.is_empty());
 
-        let mut messages = recording.context.clone();
-        if let Some(last) = recording.rounds.last() {
+        // The conversation is the caller's own. What an agent was delegated
+        // is in the rounds, and reads there as its own conversation.
+        let last = recording
+            .rounds
+            .iter()
+            .rfind(|round| round.delegated_by.is_none());
+        let mut messages = last
+            .and_then(|round| recording.contexts.get(&round.turn_id))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(last) = last {
             if last.error.is_none() && (!last.text.is_empty() || !last.tool_calls.is_empty()) {
                 let mut reply = Message::assistant(&last.text);
                 if !last.tool_calls.is_empty() {
@@ -161,10 +174,11 @@ impl RunRecorder {
         provider: &str,
         dispatch: usize,
         request: &LLMRequest,
+        origin: &Origin,
     ) -> usize {
         let mut recording = self.lock();
-        let carried = recording
-            .context
+        let context = recording.contexts.remove(turn_id).unwrap_or_default();
+        let carried = context
             .iter()
             .zip(&request.messages)
             .take_while(|(before, now)| before == now)
@@ -173,13 +187,11 @@ impl RunRecorder {
         // compaction rewrote shares a prefix with the old one and nothing
         // more, and recording that prefix as "carried" would suggest the rest
         // was still there.
-        let carried = if carried == recording.context.len() {
-            carried
-        } else {
-            0
-        };
+        let carried = if carried == context.len() { carried } else { 0 };
         let added = request.messages[carried..].to_vec();
-        recording.context.clone_from(&request.messages);
+        recording
+            .contexts
+            .insert(turn_id.to_string(), request.messages.clone());
 
         for tool in request.tools.iter().flatten() {
             if !recording.tools.iter().any(|known| known.name == tool.name) {
@@ -194,6 +206,8 @@ impl RunRecorder {
         recording.rounds.push(RoundRecord {
             index,
             turn_id: turn_id.to_string(),
+            agent: origin.agent.clone(),
+            delegated_by: origin.delegated_by().map(ToString::to_string),
             correlation_id: request.correlation_id.to_string(),
             provider: provider.to_string(),
             model: String::new(),
@@ -275,6 +289,8 @@ impl RunRecorder {
             - chrono::Duration::from_std(call.elapsed).unwrap_or_else(|_| chrono::Duration::zero());
         recording.tool_calls.push(ToolCallRecord {
             turn_id: call.turn_id.to_string(),
+            agent: call.origin.agent.clone(),
+            delegated_by: call.origin.delegated_by().map(ToString::to_string),
             round,
             id: call.call.id.clone(),
             name: call.call.name.clone(),
@@ -323,6 +339,7 @@ pub(crate) struct ToolCallEnd<'a> {
     pub(crate) decided_by: String,
     pub(crate) elapsed: Duration,
     pub(crate) result: ToolResult,
+    pub(crate) origin: &'a Origin,
 }
 
 /// Everything a run did, in the order it did it.
@@ -363,7 +380,8 @@ pub struct RunRecord {
     /// reading a run from top to bottom.
     pub messages: Vec<Message>,
     /// One entry per request sent to a provider, retries and failovers
-    /// included.
+    /// included. Requests an agent made for a task it was delegated are
+    /// here too, each naming the turn that delegated it.
     pub rounds: Vec<RoundRecord>,
     /// One entry per tool call the model made, in the order they finished.
     pub tool_calls: Vec<ToolCallRecord>,
@@ -372,10 +390,14 @@ pub struct RunRecord {
 impl RunRecord {
     /// The reply the run ended on, or an empty string when the last request
     /// failed or the run never sent one.
+    ///
+    /// The run's own reply: what an agent answered to a task it was
+    /// delegated is a tool result, not this.
     #[must_use]
     pub fn final_text(&self) -> &str {
         self.rounds
-            .last()
+            .iter()
+            .rfind(|round| round.delegated_by.is_none())
             .filter(|round| round.error.is_none())
             .map_or("", |round| round.text.as_str())
     }
@@ -384,8 +406,12 @@ impl RunRecord {
     /// before it. `None` when there is no such round.
     #[must_use]
     pub fn request_messages(&self, index: usize) -> Option<Vec<Message>> {
+        let turn = &self.rounds.get(index)?.turn_id;
         let mut context: Vec<Message> = Vec::new();
-        for round in self.rounds.get(..=index)? {
+        // Each turn carries its own messages forward, and the requests of a
+        // delegated turn sit between those of the turn that waits for it.
+        let same_turn = |round: &&RoundRecord| round.turn_id == *turn;
+        for round in self.rounds.get(..=index)?.iter().filter(same_turn) {
             context.truncate(round.messages_carried);
             context.extend(round.messages_added.iter().cloned());
         }
@@ -400,6 +426,14 @@ pub struct RoundRecord {
     pub index: usize,
     /// The turn the request belongs to.
     pub turn_id: String,
+    /// The agent that ran the turn, by the name in its config. Absent when
+    /// no agent did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent. Absent for the run's
+    /// own turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     /// The request's own identity. Tool calls name it to say which round
     /// asked for them.
     pub correlation_id: String,
@@ -463,6 +497,14 @@ pub enum ToolResult {
 pub struct ToolCallRecord {
     /// The turn the call belongs to.
     pub turn_id: String,
+    /// The agent that ran the turn, by the name in its config. Absent when
+    /// no agent did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The turn that delegated this one to the agent. Absent for the run's
+    /// own turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     /// The index of the round that asked for the call.
     pub round: Option<usize>,
     /// The provider's id for the call.
@@ -546,9 +588,11 @@ mod tests {
         second.push(Message::assistant("a"));
         second.push(Message::user("again"));
 
-        let one = recorder.round_started("turn", "p", 1, &request(first.clone()));
+        let one =
+            recorder.round_started("turn", "p", 1, &request(first.clone()), &Origin::default());
         answer(&recorder, one, "a", Usage::default());
-        let two = recorder.round_started("turn", "p", 2, &request(second.clone()));
+        let two =
+            recorder.round_started("turn", "p", 2, &request(second.clone()), &Origin::default());
         answer(&recorder, two, "b", Usage::default());
 
         let record = recorder.snapshot();
@@ -579,9 +623,15 @@ mod tests {
             Message::user("three"),
         ];
 
-        let one = recorder.round_started("turn", "p", 1, &request(long));
+        let one = recorder.round_started("turn", "p", 1, &request(long), &Origin::default());
         answer(&recorder, one, "x", Usage::default());
-        let two = recorder.round_started("turn", "p", 2, &request(compacted.clone()));
+        let two = recorder.round_started(
+            "turn",
+            "p",
+            2,
+            &request(compacted.clone()),
+            &Origin::default(),
+        );
         answer(&recorder, two, "y", Usage::default());
 
         let record = recorder.snapshot();
@@ -594,7 +644,13 @@ mod tests {
     fn a_retry_of_the_same_request_adds_nothing() {
         let recorder = RunRecorder::new();
         let messages = vec![Message::user("u")];
-        let one = recorder.round_started("turn", "p", 1, &request(messages.clone()));
+        let one = recorder.round_started(
+            "turn",
+            "p",
+            1,
+            &request(messages.clone()),
+            &Origin::default(),
+        );
         recorder.round_finished(
             one,
             Duration::from_millis(1),
@@ -603,7 +659,7 @@ mod tests {
                 error: "connection reset".to_string(),
             },
         );
-        let two = recorder.round_started("turn", "p", 2, &request(messages));
+        let two = recorder.round_started("turn", "p", 2, &request(messages), &Origin::default());
         answer(&recorder, two, "ok", Usage::default());
 
         let record = recorder.snapshot();
@@ -620,7 +676,13 @@ mod tests {
         pricing.insert("priced", ModelPricing::from_dollars_per_mtok(1.0, 2.0));
         let recorder = RunRecorder::new().with_pricing(pricing);
 
-        let one = recorder.round_started("turn", "priced", 1, &request(vec![Message::user("u")]));
+        let one = recorder.round_started(
+            "turn",
+            "priced",
+            1,
+            &request(vec![Message::user("u")]),
+            &Origin::default(),
+        );
         answer(&recorder, one, "a", tokens(1_000_000, 500_000));
         let priced = recorder.snapshot();
         assert_eq!(priced.cost.expect("priced").total_microusd, 2_000_000);
@@ -628,7 +690,13 @@ mod tests {
 
         // One round on a provider nobody priced: the total would be wrong,
         // so there is no total.
-        let two = recorder.round_started("turn", "free", 2, &request(vec![Message::user("u")]));
+        let two = recorder.round_started(
+            "turn",
+            "free",
+            2,
+            &request(vec![Message::user("u")]),
+            &Origin::default(),
+        );
         answer(&recorder, two, "b", tokens(10, 10));
         let mixed = recorder.snapshot();
         assert!(mixed.rounds[0].cost.is_some());
@@ -642,7 +710,7 @@ mod tests {
         let recorder = RunRecorder::new();
         let asked = request(vec![Message::user("u")]);
         let correlation = asked.correlation_id.to_string();
-        let one = recorder.round_started("turn", "p", 1, &asked);
+        let one = recorder.round_started("turn", "p", 1, &asked, &Origin::default());
         answer(&recorder, one, "", Usage::default());
 
         let call = ToolCall {
@@ -661,6 +729,7 @@ mod tests {
                 decided_by: "callback".to_string(),
                 elapsed: Duration::from_millis(40),
                 result: ToolResult::Ok(serde_json::json!({ "exit_code": 0 })),
+                origin: &Origin::default(),
             });
         }
 

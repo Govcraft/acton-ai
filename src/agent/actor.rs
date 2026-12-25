@@ -10,9 +10,18 @@
 //!                          │  CancelPrompt         ↑
 //!                          └───────────────────────┘
 //! ```
+//!
+//! Tasks are separate from that. Another agent's model may call this one
+//! through a [`Delegate`], and each such task runs as a turn of its own, from
+//! a clean context, whatever the agent's own prompt is doing. Several may run
+//! at once. The agent keeps one entry per task and answers the tool call that
+//! sent it when the task's turn ends.
 
 use crate::agent::delegation::DelegationTracker;
-use crate::agent::{AgentConfig, AgentState};
+use crate::agent::{
+    task_result, AddDelegate, AgentConfig, AgentState, CancelTask, Delegate, DelegateAdded,
+    RunTask, TaskAnswer,
+};
 use crate::error::{ActonAIError, AgentError, AgentErrorKind};
 use crate::facade::ActonAI;
 use crate::messages::{
@@ -20,11 +29,12 @@ use crate::messages::{
     IncomingAgentMessage, IncomingTask, Message, StopReason, TaskAccepted, TaskCompleted,
     TaskFailed, TurnLifecycle, UserPrompt,
 };
-use crate::prompt::BackgroundTurn;
+use crate::prompt::{BackgroundTurn, Origin, PromptBuilder};
 use crate::stream::CollectedResponse;
-use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
+use crate::types::{AgentId, ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
+use std::collections::HashMap;
 
 /// An AI agent with its own conversation, tools and state.
 ///
@@ -54,6 +64,10 @@ pub struct Agent {
     conversation: Vec<Message>,
     state: AgentState,
     running: Option<Running>,
+    /// The agents this one may call.
+    delegates: Vec<Delegate>,
+    /// The tasks being run for others, each a turn of its own.
+    tasks: HashMap<TaskId, Task>,
     /// Tracker for delegated tasks (both outgoing and incoming)
     delegation_tracker: DelegationTracker,
 }
@@ -87,6 +101,38 @@ struct TurnEnded {
     result: Result<CollectedResponse, ActonAIError>,
 }
 
+/// A task being run for someone else.
+#[derive(Debug)]
+struct Task {
+    asker: Asker,
+    /// Set for a task that came with a deadline of its own.
+    deadline: Option<ScheduledSend>,
+    /// Stops the task's turn if the task is dropped first.
+    _turn: BackgroundTurn,
+}
+
+/// Who hears how a task ended.
+#[derive(Debug)]
+enum Asker {
+    /// The tool call that sent a [`RunTask`].
+    Call(OutboundEnvelope),
+    /// Whoever listens on the broker, for an [`IncomingTask`].
+    Everyone,
+}
+
+/// A task's turn is over.
+#[acton_message]
+struct TaskEnded {
+    task_id: TaskId,
+    result: Result<CollectedResponse, ActonAIError>,
+}
+
+/// An [`IncomingTask`] has had the time its sender gave it.
+#[acton_message]
+struct TaskOverdue {
+    task_id: TaskId,
+}
+
 impl Agent {
     /// Creates an agent that runs its turns on `runtime`.
     ///
@@ -97,9 +143,13 @@ impl Agent {
     /// agent can use no others. Approval policy, budgets and the audit trail
     /// cover its turns as they do any other prompt.
     ///
+    /// [`AgentConfig::delegates`] are the other agents it may call. Each is one
+    /// more tool to this agent's model.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the runtime does not have one of the tools named.
+    /// Returns an error if the runtime does not have one of the tools named,
+    /// or if a delegate has the name of a tool or of another delegate.
     pub fn create(
         runtime: &ActonAI,
         config: AgentConfig,
@@ -115,8 +165,20 @@ impl Agent {
             ));
         }
 
+        let mut taken: Vec<&str> = config.tools.iter().map(String::as_str).collect();
+        for delegate in &config.delegates {
+            if taken.contains(&delegate.name()) {
+                return Err(ActonAIError::configuration(
+                    "agent.delegates",
+                    name_taken(delegate.name()),
+                ));
+            }
+            taken.push(delegate.name());
+        }
+
         let mut actors = runtime.runtime().clone();
         let mut agent = actors.new_actor::<Agent>();
+        agent.model.delegates.clone_from(&config.delegates);
         agent.model.setup = Some(Setup {
             id: config.agent_id(),
             config,
@@ -145,6 +207,23 @@ impl Agent {
             .as_ref()
             .map(|setup| setup.id.clone())
             .unwrap_or_default()
+    }
+
+    /// A turn over `messages` with everything this agent may use.
+    fn turn(&self, setup: &Setup, messages: Vec<Message>, origin: Origin) -> PromptBuilder {
+        let mut turn = setup
+            .runtime
+            .continue_with_only(messages, &setup.config.tools)
+            .conversation_id(setup.conversation_id.clone())
+            .origin(origin);
+        for delegate in &self.delegates {
+            turn = turn.with_delegate(delegate.clone());
+        }
+        if setup.config.system_prompt.is_empty() {
+            turn
+        } else {
+            turn.system(&setup.config.system_prompt)
+        }
     }
 
     fn remember(&mut self, message: Message) {
@@ -190,6 +269,20 @@ impl Agent {
     }
 }
 
+impl Setup {
+    /// What the audit trail and the approval hook call this agent.
+    fn name(&self) -> String {
+        self.config
+            .name
+            .clone()
+            .unwrap_or_else(|| self.id.to_string())
+    }
+}
+
+fn name_taken(name: &str) -> String {
+    format!("the agent already has a tool or a delegate named '{name}'")
+}
+
 /// Drops the oldest messages beyond `limit`.
 fn keep_recent(conversation: &mut Vec<Message>, limit: usize) {
     let excess = conversation.len().saturating_sub(limit);
@@ -210,13 +303,26 @@ fn configure_handlers(agent: &mut ManagedActor<Idle, Agent>) {
             conversation_length = actor.model.conversation.len(),
             "Agent stopping"
         );
-        match &actor.model.running {
-            Some(running) => {
-                let error = AgentError::stopping(Some(actor.model.id()));
-                running.answer(Err(error))
+        // Nobody who is waiting on this agent is left waiting.
+        let prompt = actor.model.running.as_ref().map(|running| {
+            let error = AgentError::stopping(Some(actor.model.id()));
+            running.answer(Err(error))
+        });
+        let tasks: Vec<_> = actor
+            .model
+            .tasks
+            .iter()
+            .map(|(task_id, task)| {
+                let error = "the agent stopped before it finished the task".to_string();
+                task.asker.tell(actor.broker(), task_id.clone(), Err(error))
+            })
+            .collect();
+        Reply::pending(async move {
+            if let Some(prompt) = prompt {
+                prompt.await;
             }
-            None => Reply::ready(),
-        }
+            futures::future::join_all(tasks).await;
+        })
     });
 
     agent.mutate_on::<UserPrompt>(|actor, ctx| {
@@ -275,14 +381,14 @@ fn begin(
     actor.model.remember(Message::user(content));
 
     let turn_id = TurnId::new();
-    let mut turn = setup
-        .runtime
-        .continue_with_only(actor.model.conversation.clone(), &setup.config.tools)
-        .conversation_id(setup.conversation_id)
+    let origin = Origin {
+        agent: Some(setup.name()),
+        delegation: None,
+    };
+    let turn = actor
+        .model
+        .turn(&setup, actor.model.conversation.clone(), origin)
         .turn_id(turn_id.clone());
-    if !setup.config.system_prompt.is_empty() {
-        turn = turn.system(setup.config.system_prompt);
-    }
     let reported_as = turn_id.clone();
     let turn = BackgroundTurn::start(actor.handle(), async move {
         TurnEnded {
@@ -366,9 +472,9 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
         Reply::ready()
     });
 
-    // Handle incoming task delegations
+    // Run a task another actor delegated by message, and say how it went.
     builder.mutate_on::<IncomingTask>(|actor, envelope| {
-        let msg = envelope.message();
+        let msg = envelope.message().clone();
 
         tracing::info!(
             agent_id = %actor.model.id(),
@@ -378,23 +484,102 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             "Received delegated task"
         );
 
-        // Track the incoming task
-        actor.model.delegation_tracker.track_incoming(
-            msg.task_id.clone(),
-            msg.from.clone(),
-            msg.task_type.clone(),
-        );
+        let tracker = &mut actor.model.delegation_tracker;
+        tracker.track_incoming(msg.task_id.clone(), msg.from, msg.task_type.clone());
+        tracker.accept_incoming(&msg.task_id);
 
-        // Auto-accept the task and broadcast TaskAccepted
-        actor.model.delegation_tracker.accept_incoming(&msg.task_id);
+        let origin = actor.model.setup.as_ref().map(|setup| Origin {
+            agent: Some(setup.name()),
+            delegation: None,
+        });
+        let deadline = msg.deadline.map(|limit| {
+            let task_id = msg.task_id.clone();
+            actor.handle().send_after(TaskOverdue { task_id }, limit)
+        });
+        start_task(
+            actor,
+            msg.task_id.clone(),
+            task_text(&msg.task_type, &msg.payload),
+            origin.unwrap_or_default(),
+            None,
+            Asker::Everyone,
+            deadline,
+        );
 
         let broker = actor.broker().clone();
         let agent_id = actor.model.id();
-        let task_id = msg.task_id.clone();
-
+        let task_id = msg.task_id;
         Reply::pending(async move {
             broker.broadcast(TaskAccepted { task_id, agent_id }).await;
         })
+    });
+
+    // Run a task another agent's model asked for through a `Delegate`.
+    builder.mutate_on::<RunTask>(|actor, ctx| {
+        let order = ctx.message().clone();
+        let name = actor
+            .model
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.config.name.clone())
+            .unwrap_or(order.called_as);
+        let origin = Origin {
+            agent: Some(name),
+            delegation: Some(order.delegation),
+        };
+        start_task(
+            actor,
+            order.task_id,
+            order.task,
+            origin,
+            order.recorder,
+            Asker::Call(ctx.reply_envelope()),
+            None,
+        );
+        Reply::ready()
+    });
+    // Dropping the task stops its turn, and the tools the turn was running.
+    builder.mutate_on_sync::<CancelTask>(|actor, ctx| {
+        actor.model.tasks.remove(&ctx.message().task_id);
+    });
+    builder.mutate_on::<TaskEnded>(|actor, ctx| {
+        let TaskEnded { task_id, result } = ctx.message().clone();
+        let result = result.map_err(|error| error.to_string());
+        end_task(actor, task_id, result)
+    });
+    builder.mutate_on::<TaskOverdue>(|actor, ctx| {
+        let task_id = ctx.message().task_id.clone();
+        let error = "the task ran out of the time it was given".to_string();
+        end_task(actor, task_id, Err(error))
+    });
+
+    builder.mutate_on::<AddDelegate>(|actor, ctx| {
+        let delegate = ctx.message().delegate.clone();
+        let agent = &mut actor.model;
+        let taken = agent
+            .delegates
+            .iter()
+            .any(|known| known.name() == delegate.name())
+            || agent.setup.as_ref().is_some_and(|setup| {
+                setup
+                    .config
+                    .tools
+                    .iter()
+                    .any(|tool| tool == delegate.name())
+            });
+        let result = if taken {
+            let reason = name_taken(delegate.name());
+            Err(AgentError::invalid_config(
+                Some(agent.id()),
+                "delegates",
+                reason,
+            ))
+        } else {
+            agent.delegates.push(delegate);
+            Ok(())
+        };
+        let asker = ctx.reply_envelope();
+        Reply::pending(async move { asker.send(DelegateAdded { result }).await })
     });
 
     // Handle task acceptance notifications
@@ -455,6 +640,108 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
 
         Reply::ready()
     });
+}
+
+/// Starts a turn for `task`, from a clean context.
+///
+/// The agent's own conversation is not part of it: a task sees the system
+/// prompt and what it was asked, so the same task is the same input however
+/// many came before it and whatever else is running.
+fn start_task(
+    actor: &mut ManagedActor<Started, Agent>,
+    task_id: TaskId,
+    task: String,
+    origin: Origin,
+    recorder: Option<crate::record::RunRecorder>,
+    asker: Asker,
+    deadline: Option<ScheduledSend>,
+) {
+    let Some(setup) = actor.model.setup.clone() else {
+        return;
+    };
+    let mut turn = actor.model.turn(&setup, vec![Message::user(task)], origin);
+    if let Some(recorder) = &recorder {
+        turn = turn.record(recorder);
+    }
+    let reported_as = task_id.clone();
+    let turn = BackgroundTurn::start(actor.handle(), async move {
+        TaskEnded {
+            result: turn.collect_caught().await,
+            task_id: reported_as,
+        }
+    });
+    let task = Task {
+        asker,
+        deadline,
+        _turn: turn,
+    };
+    actor.model.tasks.insert(task_id, task);
+}
+
+/// Lets go of a task and tells its asker how it went.
+///
+/// Does nothing for a task that is already over: one that was cancelled or
+/// ran out of time may still have been about to report.
+fn end_task(
+    actor: &mut ManagedActor<Started, Agent>,
+    task_id: TaskId,
+    result: Result<CollectedResponse, String>,
+) -> BoxFuture<'static, ()> {
+    let Some(task) = actor.model.tasks.remove(&task_id) else {
+        return Reply::ready();
+    };
+    if let Some(deadline) = &task.deadline {
+        deadline.cancel();
+    }
+    if matches!(task.asker, Asker::Everyone) {
+        actor.model.delegation_tracker.remove_incoming(&task_id);
+    }
+    if let Err(error) = &result {
+        tracing::warn!(agent_id = %actor.model.id(), %task_id, %error, "A delegated task failed");
+    }
+    Box::pin(task.asker.tell(actor.broker(), task_id, result))
+}
+
+impl Asker {
+    fn tell(
+        &self,
+        broker: &BrokerRef,
+        task_id: TaskId,
+        result: Result<CollectedResponse, String>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (asker, broker) = (self.envelope(), broker.clone());
+        async move {
+            match (asker, result) {
+                (Some(call), result) => call.send(TaskAnswer { task_id, result }).await,
+                (None, Ok(response)) => {
+                    let result = task_result(&response);
+                    broker.broadcast(TaskCompleted { task_id, result }).await;
+                }
+                (None, Err(error)) => broker.broadcast(TaskFailed { task_id, error }).await,
+            }
+        }
+    }
+
+    fn envelope(&self) -> Option<OutboundEnvelope> {
+        match self {
+            Self::Call(envelope) => Some(envelope.clone()),
+            Self::Everyone => None,
+        }
+    }
+}
+
+/// What an [`IncomingTask`] asks for, as the agent's model reads it.
+fn task_text(task_type: &str, payload: &serde_json::Value) -> String {
+    let detail = match payload {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if detail.is_empty() {
+        task_type.to_string()
+    } else {
+        format!("{task_type}\n\n{detail}")
+    }
 }
 
 #[cfg(test)]

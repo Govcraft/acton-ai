@@ -25,6 +25,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new `acton_ai::record` module.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
+- One agent can call another as a tool. A `Delegate` offers an `Agent` to a
+  model, which calls it with a task; the agent runs the task as a turn of its
+  own and its answer is the tool's result. Give one to an agent with
+  `AgentConfig::with_delegate`, or to a prompt or conversation with
+  `with_delegate`. The tool policy, the approval hook, the budget and the
+  audit trail cover the agent's work, and a per-turn cap counts the caller
+  and the agent together. Each delegate has a time limit and a depth limit.
+- An agent runs an `IncomingTask` and broadcasts `TaskCompleted` or
+  `TaskFailed`. It used to accept the task and do nothing.
+- Audit entries and run records name the agent whose turn they belong to and
+  the turn that delegated it, in `agent` and `delegated_by`. Both are left
+  out when empty, so existing trails still verify.
+- `AddDelegate` gives a running agent another agent to call, for agents that
+  call each other.
 
 ### Changed
 
@@ -43,6 +57,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- **Breaking:** `ToolInvocation`, which the approval hook receives, has two new
+  fields, `agent` and `delegated_by`. Code that builds one by hand must set
+  them; a hook that only reads it is unaffected.
+- **Breaking:** `AgentConfig` has a new field, `delegates`. Build a config
+  with `AgentConfig::new` rather than a struct literal.
+- **Breaking:** `AuditEntry` has two new optional fields, `agent` and
+  `delegated_by`.
+- `examples/multi_agent.rs` now delegates between agents. It used to chain
+  three prompts.
 
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its

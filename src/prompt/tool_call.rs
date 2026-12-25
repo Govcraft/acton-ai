@@ -18,7 +18,8 @@
 
 use super::caller::{Line, PanicPayload};
 use super::turn::Parcel;
-use super::ToolExecutorFn;
+use super::{Delegation, Origin, ToolExecutorFn};
+use crate::agent::{task_result, CancelTask, Delegate as AgentDelegate, RunTask, TaskAnswer};
 use crate::audit::{AuditConfig, AuditDecision, AuditOutcome};
 use crate::messages::{LLMStreamToolResult, ToolCall, TurnLifecycle};
 use crate::policy::{Decider, DenialReason, GateOutcome, ToolPolicy, TurnCounts};
@@ -26,7 +27,7 @@ use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::{ToolSpan, TurnSpan};
 use crate::tools::ToolError;
-use crate::types::{ConversationId, CorrelationId, TurnId};
+use crate::types::{ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -48,6 +49,31 @@ const SUMMARY_LIMIT: usize = 200;
 pub(super) struct ToolCallAdmitted {
     /// The turn's own number for this call.
     pub(super) number: u64,
+}
+
+/// A turn this call's turn delegated has run a tool.
+///
+/// The call that delegated it passes the news on, so the turn counts the
+/// tool toward the caps of the tool policy.
+#[acton_message]
+pub(super) struct ToolCounted {
+    pub(super) tool: String,
+}
+
+/// From a turn this call delegated: one of its tools got past its gate.
+#[acton_message]
+struct Counted {
+    tool: String,
+}
+
+/// From a turn this call delegated: one of its tools started or stopped
+/// waiting on an approval hook.
+///
+/// A person may be the one deciding, so the wait does not count toward the
+/// time the task is given.
+#[acton_message]
+struct Deliberating {
+    waiting: bool,
 }
 
 /// What a tool call tells the turn that asked for it.
@@ -206,7 +232,11 @@ struct Reported(Parcel<Report>);
 
 /// The tool has had all the time it gets.
 #[acton_message]
-struct Overdue;
+struct Overdue {
+    /// Which arming of the deadline this is. A deadline that was put off
+    /// while an approval was pending may still arrive, and is ignored.
+    alarm: u64,
+}
 
 /// What a piece of work came to, or the panic that ended it.
 enum Report {
@@ -241,8 +271,33 @@ struct Run {
     stage: Stage,
     work: Option<runtime::task::JoinHandle<()>>,
     deadline: Option<ScheduledSend>,
+    clock: Clock,
+    /// The task an agent is running for this call.
+    task: Option<OpenTask>,
 }
 
+/// A task that has been sent to an agent and not answered.
+struct OpenTask {
+    id: TaskId,
+    agent: ActorHandle,
+}
+
+/// The time a call has left.
+///
+/// It runs only while nothing below the call waits on an approval. For an
+/// ordinary tool that is always; for a task an agent runs, each of the
+/// agent's tools that asks a hook stops it until the hook answers.
+#[derive(Default)]
+struct Clock {
+    /// `None` when the call may take as long as it likes.
+    left: Option<Duration>,
+    /// When the time last started to run.
+    running_since: Option<Instant>,
+    /// How many approvals are pending below this call.
+    waiting: usize,
+    /// Numbers each arming of the deadline.
+    alarm: u64,
+}
 impl Run {
     fn stop_work(&mut self) {
         if let Some(work) = self.work.take() {
@@ -280,7 +335,22 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
             reported(actor, report);
         }
     });
-    call.mutate_on_sync::<Overdue>(|actor, _| overdue(actor));
+    call.mutate_on_sync::<Overdue>(|actor, ctx| overdue(actor, ctx.message().alarm));
+    call.mutate_on_sync::<TaskAnswer>(|actor, ctx| task_answered(actor, ctx.message()));
+    call.mutate_on::<Counted>(|actor, ctx| counted(actor, &ctx.message().tool));
+    call.mutate_on::<Deliberating>(|actor, ctx| deliberating(actor, ctx.message().waiting));
+    // However the call ends, an agent still working for it is told to stop.
+    call.before_stop(|actor| {
+        let open = actor.model.run.as_ref().and_then(|run| run.task.as_ref());
+        let stopping: BoxFuture<'static, ()> = match open {
+            Some(OpenTask { id, agent }) => {
+                let (agent, task_id) = (agent.clone(), id.clone());
+                Reply::pending(async move { agent.send(CancelTask { task_id }).await })
+            }
+            None => Reply::ready(),
+        };
+        stopping
+    });
 }
 
 fn stop(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
@@ -306,6 +376,8 @@ fn begin(actor: &mut ManagedActor<Started, ToolCaller>, assignment: Assignment) 
         stage: Stage::Deciding,
         work: None,
         deadline: None,
+        clock: Clock::default(),
+        task: None,
     });
     launch(actor, async move {
         Report::Decided(caught(step.decide()).await)
@@ -395,33 +467,205 @@ fn execute(
     arguments: serde_json::Value,
     decided_by: Decider,
 ) {
-    let call = actor.handle().clone();
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
     let step = Arc::clone(&run.step);
     run.stage = Stage::Running(step.admit(&arguments, decided_by));
-    // The deadline is a message rather than a wrapper around the tool: a tool
-    // that blocks its thread cannot be stopped, but its turn still gets an
-    // answer.
-    run.deadline = step.timeout.map(|limit| call.send_after(Overdue, limit));
+    run.clock.left = step.timeout;
     let (recipient, number) = (run.recipient.clone(), run.number);
-    launch(actor, async move {
-        if let Recipient::Turn(turn) = recipient {
-            turn.send(ToolCallAdmitted { number }).await;
+    start_clock(actor);
+
+    let delegate = step.tool.as_ref().and_then(|tool| tool.executor.delegate());
+    match delegate {
+        Some(delegate) => hand_over(actor, &step, delegate, &arguments),
+        None => launch(actor, async move {
+            step.admitted(&recipient, number).await;
+            Report::Returned(caught(step.execute(arguments)).await)
+        }),
+    }
+}
+
+/// Sends the call's task to the agent it names.
+///
+/// The answer arrives as a [`TaskAnswer`]. Until then the call is as free as
+/// it is while a tool runs: its deadline can pass, and its turn can let go.
+fn hand_over(
+    actor: &mut ManagedActor<Started, ToolCaller>,
+    step: &Arc<ToolStep>,
+    delegate: &AgentDelegate,
+    arguments: &serde_json::Value,
+) {
+    let task = match delegate.task_in(arguments) {
+        Ok(task) => task,
+        Err(error) => return conclude(actor, Err(error), None),
+    };
+    let depth = step.origin.depth() + 1;
+    if depth > delegate.depth_limit() {
+        let reason = format!(
+            "this would be {depth} agents deep and at most {} are allowed. \
+             Do the work yourself, or answer with what you have",
+            delegate.depth_limit(),
+        );
+        let error = ToolError::execution_failed(&step.call.name, reason);
+        return conclude(actor, Err(error), None);
+    }
+
+    let call = actor.handle().clone();
+    let task_id = TaskId::new();
+    // What the agent's turn starts from: everything used above it, and this
+    // call, which the turn is about to count.
+    let mut counts = step.counts.clone();
+    counts.record(&step.call.name);
+    let order = RunTask {
+        task_id: task_id.clone(),
+        task,
+        called_as: step.call.name.clone(),
+        delegation: Delegation {
+            by: step.turn_id.clone(),
+            depth,
+            call: call.clone(),
+            counts,
+        },
+        recorder: step.recorder.clone(),
+    };
+    // Addressed from this call, so the agent's reply comes to its mailbox.
+    let outbound = call.create_envelope(Some(delegate.agent().reply_address()));
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.task = Some(OpenTask {
+        id: task_id.clone(),
+        agent: delegate.agent().clone(),
+    });
+    let (recipient, number) = (run.recipient.clone(), run.number);
+    let step = Arc::clone(step);
+    spawn(actor, async move {
+        step.admitted(&recipient, number).await;
+        if outbound.try_send(order).await.is_err() {
+            let result = Err("the agent is not running".to_string());
+            call.send(TaskAnswer { task_id, result }).await;
         }
-        Report::Returned(caught(step.execute(arguments)).await)
+        // Held open so the turn letting go still reaches the call.
+        std::future::pending::<()>().await;
     });
 }
 
+/// Concludes the call with what the agent made of its task.
+fn task_answered(actor: &mut ManagedActor<Started, ToolCaller>, answer: &TaskAnswer) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    if run.task.as_ref().map(|task| &task.id) != Some(&answer.task_id) {
+        return;
+    }
+    run.task = None;
+    let result = match &answer.result {
+        Ok(response) => Ok(task_result(response)),
+        Err(reason) => Err(ToolError::execution_failed(&run.step.call.name, reason)),
+    };
+    conclude(actor, result, None);
+}
+
+/// Passes on what a delegated turn used, to this call's turn and to
+/// whichever call delegated that.
+fn counted(actor: &mut ManagedActor<Started, ToolCaller>, tool: &str) -> BoxFuture<'static, ()> {
+    let Some(run) = actor.model.run.as_ref() else {
+        return Reply::ready();
+    };
+    let (recipient, step, tool) = (
+        run.recipient.clone(),
+        Arc::clone(&run.step),
+        tool.to_string(),
+    );
+    Reply::pending(async move {
+        if let Recipient::Turn(turn) = recipient {
+            turn.send(ToolCounted { tool: tool.clone() }).await;
+        }
+        if let Some(above) = &step.origin.delegation {
+            above.call.send(Counted { tool }).await;
+        }
+    })
+}
+
+/// Stops or restarts the clock as approvals below this call come and go,
+/// and tells the call above, whose clock they hold up too.
+fn deliberating(
+    actor: &mut ManagedActor<Started, ToolCaller>,
+    waiting: bool,
+) -> BoxFuture<'static, ()> {
+    let Some(run) = actor.model.run.as_mut() else {
+        return Reply::ready();
+    };
+    if waiting {
+        run.clock.waiting += 1;
+        stop_clock(run);
+    } else {
+        run.clock.waiting = run.clock.waiting.saturating_sub(1);
+        start_clock(actor);
+    }
+    let above = actor
+        .model
+        .run
+        .as_ref()
+        .and_then(|run| run.step.origin.delegation.clone());
+    match above {
+        Some(above) => Reply::pending(async move {
+            above.call.send(Deliberating { waiting }).await;
+        }),
+        None => Reply::ready(),
+    }
+}
+
+/// Lets the call's time run, if it is running a tool and nothing below it
+/// waits on an approval.
+///
+/// The deadline is a message rather than a wrapper around the tool: a tool
+/// that blocks its thread cannot be stopped, but its turn still gets an
+/// answer.
+fn start_clock(actor: &mut ManagedActor<Started, ToolCaller>) {
+    let call = actor.handle().clone();
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    let idle = run.clock.running_since.is_none() && run.clock.waiting == 0;
+    if !idle || !matches!(run.stage, Stage::Running(_)) {
+        return;
+    }
+    run.clock.running_since = Some(Instant::now());
+    run.clock.alarm += 1;
+    let alarm = run.clock.alarm;
+    run.deadline = run
+        .clock
+        .left
+        .map(|left| call.send_after(Overdue { alarm }, left));
+}
+
+/// Holds the call's time where it is.
+fn stop_clock(run: &mut Run) {
+    let Some(since) = run.clock.running_since.take() else {
+        return;
+    };
+    run.clock.left = run
+        .clock
+        .left
+        .map(|left| left.saturating_sub(since.elapsed()));
+    if let Some(deadline) = run.deadline.take() {
+        deadline.cancel();
+    }
+}
+
 /// Gives up on a tool that has run out of time.
-fn overdue(actor: &mut ManagedActor<Started, ToolCaller>) {
+fn overdue(actor: &mut ManagedActor<Started, ToolCaller>, alarm: u64) {
     let Some(run) = actor.model.run.as_ref() else {
         return;
     };
     let (Stage::Running(_), Some(limit)) = (&run.stage, run.step.timeout) else {
         return;
     };
+    if alarm != run.clock.alarm || run.clock.running_since.is_none() {
+        return;
+    }
     let error = ToolError::timeout(&run.step.call.name, limit);
     conclude(actor, Err(error), None);
 }
@@ -563,6 +807,8 @@ pub(super) struct ToolStep {
     pub(super) started: Instant,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// The agent running the turn and the call that delegated it, if any.
+    pub(super) origin: Origin,
 }
 
 /// The part of a tool a single call needs.
@@ -607,6 +853,18 @@ impl ToolStep {
             return GateOutcome::Deny { reason, decided_by };
         }
         self.consult_policy().await
+    }
+
+    /// Tells the turn the call got past its gate, and the call that delegated
+    /// the turn, if one did.
+    async fn admitted(&self, recipient: &Recipient, number: u64) {
+        if let Recipient::Turn(turn) = recipient {
+            turn.send(ToolCallAdmitted { number }).await;
+        }
+        if let Some(above) = &self.origin.delegation {
+            let tool = self.call.name.clone();
+            above.call.send(Counted { tool }).await;
+        }
     }
 
     /// Opens the observation bracket for one call.
@@ -712,18 +970,32 @@ impl ToolStep {
             };
         };
 
-        policy
-            .decide(
-                crate::policy::ToolInvocation {
-                    tool_name: self.call.name.clone(),
-                    arguments: self.call.arguments.clone(),
-                    tool_call_id: self.call.id.clone(),
-                    correlation_id: self.correlation_id.clone(),
-                    turn_id: self.turn_id.clone(),
-                },
-                &self.counts,
-            )
-            .await
+        let invocation = crate::policy::ToolInvocation {
+            tool_name: self.call.name.clone(),
+            arguments: self.call.arguments.clone(),
+            tool_call_id: self.call.id.clone(),
+            correlation_id: self.correlation_id.clone(),
+            turn_id: self.turn_id.clone(),
+            agent: self.origin.agent.clone(),
+            delegated_by: self.origin.delegated_by().cloned(),
+        };
+
+        // A hook may take as long as a person does, and that is not time the
+        // task this turn was delegated spent working. The call waiting for
+        // the task is told before and after, whatever the hook does.
+        let asks = matches!(
+            policy.classify(&self.call.name, &self.counts),
+            crate::policy::ToolClassification::NeedsApproval
+        );
+        let above = self.origin.delegation.as_ref().filter(|_| asks);
+        if let Some(above) = above {
+            above.call.send(Deliberating { waiting: true }).await;
+        }
+        let outcome = caught(policy.decide(invocation, &self.counts)).await;
+        if let Some(above) = above {
+            above.call.send(Deliberating { waiting: false }).await;
+        }
+        outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
 
     /// Handles a call the gate refused.
@@ -943,6 +1215,7 @@ impl ToolStep {
             decided_by: decided_by.to_string(),
             elapsed: self.started.elapsed(),
             result,
+            origin: &self.origin,
         });
     }
 
@@ -982,6 +1255,8 @@ impl ToolStep {
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             response_size_bytes,
             resumed: self.resumed,
+            agent: self.origin.agent.clone(),
+            delegated_by: self.origin.delegated_by().cloned(),
         };
 
         if !config.is_strict() {
@@ -1150,6 +1425,7 @@ mod tests {
             resumed: false,
             started: Instant::now(),
             recorder: None,
+            origin: Origin::default(),
         }
     }
 

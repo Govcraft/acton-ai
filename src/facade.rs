@@ -759,6 +759,8 @@ impl ActonAI {
                 .to_string(),
             usage: crate::messages::Usage::default(),
             context_sources: Vec::new(),
+            agent: None,
+            delegated_by: None,
         };
 
         audit

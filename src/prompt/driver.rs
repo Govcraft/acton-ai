@@ -8,7 +8,7 @@ use super::caller::Line;
 use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
-use super::{check_budget, CompactionGate, RoundResult, ToolSpec};
+use super::{check_budget, CompactionGate, Origin, RoundResult, ToolSpec};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -59,6 +59,8 @@ pub(super) struct TurnDriver {
     pub(super) resumed: bool,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// The agent running the turn and the call that delegated it, if any.
+    pub(super) origin: Origin,
 }
 
 /// What came of a command.
@@ -246,7 +248,13 @@ impl TurnDriver {
         };
 
         let recorded = self.recorder.as_ref().map(|recorder| {
-            recorder.round_started(&self.turn_id.to_string(), name, dispatch, &request)
+            recorder.round_started(
+                &self.turn_id.to_string(),
+                name,
+                dispatch,
+                &request,
+                &self.origin,
+            )
         });
 
         let started = std::time::Instant::now();
@@ -315,10 +323,16 @@ impl TurnDriver {
                 executor: Arc::clone(&spec.executor),
                 idempotent: spec.definition.idempotent,
             });
+        // An agent's own limit stands in for the general one: a task is a
+        // whole turn, not one operation.
+        let timeout = match tool.as_ref().and_then(|tool| tool.executor.delegate()) {
+            Some(delegate) => delegate.time_limit(),
+            None => self.tool_timeout,
+        };
         ToolStep {
             call,
             tool,
-            timeout: self.tool_timeout,
+            timeout,
             broadcaster: self.candidates[0].1.clone(),
             span: self.turn.clone(),
             turn_id: self.turn_id.clone(),
@@ -331,6 +345,7 @@ impl TurnDriver {
             resumed: self.resumed,
             started: Instant::now(),
             recorder: self.recorder.clone(),
+            origin: self.origin.clone(),
         }
     }
 }

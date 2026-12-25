@@ -2,6 +2,7 @@
 //!
 //! Defines configuration options for creating and customizing agents.
 
+use crate::agent::Delegate;
 use crate::types::AgentId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -41,6 +42,13 @@ pub struct AgentConfig {
     /// hands out.
     #[serde(default)]
     pub skill_paths: Vec<PathBuf>,
+    /// Other agents this one may call as tools.
+    ///
+    /// Each is offered to this agent's model next to its [`tools`](Self::tools).
+    /// A delegate names a running agent, so it is not part of the config's
+    /// serialized form: add delegates after loading one.
+    #[serde(skip)]
+    pub delegates: Vec<Delegate>,
 }
 
 impl AgentConfig {
@@ -68,6 +76,7 @@ impl AgentConfig {
             enable_streaming: true,
             tools: Vec::new(),
             skill_paths: Vec::new(),
+            delegates: Vec::new(),
         }
     }
 
@@ -207,6 +216,23 @@ impl AgentConfig {
     #[must_use]
     pub fn with_skill_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.skill_paths.push(path.into());
+        self
+    }
+
+    /// Lets this agent call another agent as a tool.
+    ///
+    /// The other agent runs each task as a turn of its own and answers with
+    /// its result. See [`Delegate`] for what covers that work.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let lead = AgentConfig::new("You answer questions. Use your specialists.")
+    ///     .with_delegate(Delegate::new("researcher", "Finds facts on the web.", &researcher));
+    /// ```
+    #[must_use]
+    pub fn with_delegate(mut self, delegate: Delegate) -> Self {
+        self.delegates.push(delegate);
         self
     }
 

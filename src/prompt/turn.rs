@@ -27,7 +27,8 @@ use super::caller::{Answer, Line, PanicPayload};
 use super::driver::{Done, TurnDriver};
 use super::machine::{Completion, Event, Next, Notice, TurnMachine};
 use super::tool_call::{
-    self, Answer as CallAnswer, ToolCallAdmitted, ToolCallFinished, ToolOutcome, ToolStep,
+    self, Answer as CallAnswer, ToolCallAdmitted, ToolCallFinished, ToolCounted, ToolOutcome,
+    ToolStep,
 };
 use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
 use crate::audit::TurnAuditOutcome;
@@ -313,6 +314,9 @@ struct Run {
     called: u64,
     /// What calls reported while the turn was busy, oldest first.
     news: VecDeque<News>,
+    /// Tools that turns delegated by this one have run, not yet added to
+    /// the counts the tool policy caps.
+    counted: Vec<String>,
     /// Watches for the caller hanging up.
     caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
@@ -405,6 +409,7 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
             call_finished(actor, message.number, answer);
         }
     });
+    turn.mutate_on_sync::<ToolCounted>(|actor, ctx| counted(actor, &ctx.message().tool));
     turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
         let child = &ctx.message().child_id;
         release(actor.handle(), child);
@@ -457,7 +462,10 @@ fn begin(
     // Admission is checked before a provider is resolved and before anything
     // is sent. A refusal must cost nothing, or `pause` would be a way to
     // spend money slowly.
-    if !admission.admits() {
+    //
+    // A delegated turn is part of a turn that was admitted already. Pausing
+    // lets running turns finish, and this is one of them finishing.
+    if !admission.admits() && prompt.origin.delegation.is_none() {
         let turn = actor.handle().clone();
         return Reply::pending(async move {
             identity.refuse(admission).await;
@@ -486,6 +494,7 @@ fn begin(
         calls: Vec::new(),
         called: 0,
         news: VecDeque::new(),
+        counted: Vec::new(),
         caller,
         closing: AtomicBool::new(false),
     });
@@ -613,6 +622,9 @@ fn advance(
         Ok(step) => step,
         Err(payload) => return close(actor, Ending::Panicked(payload), None),
     };
+    for tool in run.counted.drain(..) {
+        driver.counts.record(&tool);
+    }
 
     let notices = step.notices;
     match step.next {
@@ -789,6 +801,22 @@ fn catch_up(actor: &mut ManagedActor<Started, Turn, Supervising>) {
     }
 }
 
+/// Counts a tool that a turn delegated by this one has run.
+///
+/// The caps of the tool policy are per turn, and a delegated turn is part of
+/// the turn that asked for it. Its calls are counted here so the next call
+/// this turn makes is held to what both have used.
+fn counted(actor: &mut ManagedActor<Started, Turn, Supervising>, tool: &str) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    match &mut run.stage {
+        Stage::Calling(_, driver) | Stage::Resting(_, driver) => driver.counts.record(tool),
+        // The counts are away with the step being performed.
+        _ => run.counted.push(tool.to_string()),
+    }
+}
+
 /// Fails the turn if `child` is a call that has not finished.
 ///
 /// Whether the tool ran is unknown, so the model cannot be told either way. A
@@ -881,6 +909,7 @@ impl Identity {
                     .to_string(),
                 provider,
                 context_sources: prompt.context_sources.clone(),
+                origin: prompt.origin.clone(),
             },
             checkpoint: prompt.checkpoint.clone(),
             line,
