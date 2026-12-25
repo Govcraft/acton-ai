@@ -288,13 +288,20 @@ impl RunRecord {
 
     /// One request and what came of it.
     fn agent_step(&self, round: &RoundRecord) -> Step {
+        // Ids are the provider's, and some models repeat one within a
+        // reply or leave them all empty. The nth call with an id takes the
+        // nth result recorded under it, so no result stands in for another.
+        let mut taken: Vec<&str> = Vec::new();
         let results: Vec<ObservationResult> = round
             .tool_calls
             .iter()
             .filter_map(|call| {
+                let earlier = taken.iter().filter(|id| **id == call.id).count();
+                taken.push(&call.id);
                 self.tool_calls
                     .iter()
-                    .find(|done| done.round == Some(round.index) && done.id == call.id)
+                    .filter(|done| done.round == Some(round.index) && done.id == call.id)
+                    .nth(earlier)
             })
             .map(observed)
             .collect();
@@ -600,6 +607,33 @@ mod tests {
             vec![first, second],
             vec![ran(0, "call_1", ToolResult::Ok(json!("a.txt")))],
         )
+    }
+
+    #[test]
+    fn calls_that_share_an_id_each_keep_their_own_result() {
+        let mut first = round(0, 0, vec![Message::user("List both.")], "");
+        first.tool_calls = vec![bash("call_0"), bash("call_0"), bash("")];
+        let run = record(
+            vec![first],
+            vec![
+                ran(0, "call_0", ToolResult::Ok(json!("first"))),
+                ran(0, "", ToolResult::Ok(json!("third"))),
+                ran(0, "call_0", ToolResult::Error("second failed".to_string())),
+            ],
+        );
+
+        let trajectory = run.to_atif().expect("the run made requests");
+
+        let step = trajectory.steps.last().expect("the agent step");
+        let contents: Vec<&str> = step
+            .observation
+            .as_ref()
+            .expect("the results")
+            .results
+            .iter()
+            .filter_map(|result| result.content.as_deref())
+            .collect();
+        assert_eq!(contents, ["first", "second failed", "third"]);
     }
 
     #[test]

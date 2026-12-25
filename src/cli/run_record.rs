@@ -5,17 +5,22 @@
 //! fills in what only the CLI knows — which job ran, how it ended, and the
 //! provider, settings and configuration it ran under — so that the file on
 //! its own is enough to explain the run and to run it again.
+//!
+//! The files are written while the run goes as well as when it ends, by one
+//! actor that owns them, so a run that is killed leaves them as they stood.
 
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::config::CliFileConfig;
 use crate::messages::StopReason;
-use crate::record::{RunRecord, RunRecorder};
+use crate::record::{RecordChanged, RunRecord, RunRecorder};
 use crate::types::TurnId;
+use acton_reactive::prelude::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A record being kept for one run.
 pub(super) struct Recording {
@@ -23,14 +28,12 @@ pub(super) struct Recording {
     pub(super) recorder: RunRecorder,
     /// The run's identity, which is also its turn's.
     pub(super) id: TurnId,
-    /// Where the record goes, when it was asked for.
-    record: Option<PathBuf>,
-    /// Where the ATIF trajectory goes, when it was asked for.
-    trajectory: Option<PathBuf>,
+    /// The actor that owns the run's files.
+    keeper: ActorHandle,
 }
 
 /// The files a finished run left behind.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Written {
     /// The run record.
     pub(super) record: Option<PathBuf>,
@@ -50,6 +53,10 @@ impl Written {
             .collect()
     }
 }
+
+/// How long the final write may take before the command gives up on it.
+/// A record of a long run with large tool results is a large file.
+const LONGEST_FINAL_WRITE: Duration = Duration::from_secs(300);
 
 impl Recording {
     /// Starts a record when a flag or the config asks for one.
@@ -82,12 +89,32 @@ impl Recording {
                 target
             }
         });
+        let files = Files {
+            record,
+            trajectory: trajectory.map(Path::to_path_buf),
+            secrets: rt.secrets().to_vec(),
+        };
         Some(Self {
             recorder: rt.ai.record_run().await,
             id,
-            record,
-            trajectory: trajectory.map(Path::to_path_buf),
+            keeper: keeper(&mut rt.ai.runtime().clone(), files).await,
         })
+    }
+
+    /// Has the files written while the run goes, not only when it ends.
+    ///
+    /// From here on, each request, reply and tool call is followed by the
+    /// record so far being written to the files, described by `meta`. A run
+    /// that is killed, by a task timeout for instance, then leaves its
+    /// record and trajectory as they stood, with the status still `running`.
+    pub(super) async fn keep_as_it_goes(&self, meta: &RunMeta<'_>) {
+        match serde_json::to_value(meta) {
+            Ok(meta) => {
+                self.keeper.send(Describe { meta }).await;
+                self.recorder.watch(&self.keeper).await;
+            }
+            Err(error) => tracing::debug!(%error, "the running run could not be described"),
+        }
     }
 
     /// Takes the record, complete or not, and writes the files that were
@@ -96,52 +123,272 @@ impl Recording {
     /// A run that never reached a model has a record and no trajectory.
     pub(super) async fn finish(self, meta: &RunMeta<'_>) -> Result<Written, CliError> {
         let Self {
-            recorder,
-            record: record_path,
-            trajectory: trajectory_path,
-            ..
+            recorder, keeper, ..
         } = self;
-        let mut record: RunRecord = recorder.finish().await.map_err(|error| {
-            CliError::configuration(format!("could not read the run record: {error}"))
-        })?;
-        // The settings each request was sent with include the provider's
-        // own request fields, which is one more place a credential can sit.
-        let sent = record
-            .rounds
-            .iter_mut()
-            .filter_map(|round| round.sampling.as_mut())
-            .chain(record.sampling.as_mut());
-        for sampling in sent {
-            sampling.extra_body =
-                crate::cli::commands::config::scrub_extra_body(&sampling.extra_body);
+        // Every change the recorder passed on is in the keeper's mailbox by
+        // the time this returns, so the final record below is handled last.
+        let taken = recorder.finish().await;
+        let kept = match taken {
+            Err(error) => Err(CliError::configuration(format!(
+                "could not read the run record: {error}"
+            ))),
+            Ok(mut record) => match serde_json::to_value(meta) {
+                Err(error) => Err(CliError::configuration(format!(
+                    "could not describe the run: {error}"
+                ))),
+                Ok(meta) => {
+                    record.meta = meta;
+                    match keeper
+                        .ask_with_timeout(Keep { record }, LONGEST_FINAL_WRITE)
+                        .await
+                    {
+                        Ok(Kept { written }) => written.map_err(CliError::configuration),
+                        Err(error) => Err(CliError::configuration(format!(
+                            "could not write the run record: {error}"
+                        ))),
+                    }
+                }
+            },
+        };
+        if let Err(error) = keeper.stop().await {
+            tracing::debug!(%error, "the record keeper did not stop cleanly");
         }
-        record.meta = serde_json::to_value(meta).map_err(|error| {
-            CliError::configuration(format!("could not describe the run: {error}"))
-        })?;
-
-        let mut written = Written::default();
-        if let Some(path) = record_path {
-            write_whole(&path, "run record", &record)?;
-            written.record = Some(path);
-        }
-        if let (Some(path), Some(trajectory)) = (trajectory_path, record.to_atif()) {
-            write_whole(&path, "trajectory", &trajectory)?;
-            written.trajectory = Some(path);
-        }
-        Ok(written)
+        kept
     }
+}
+
+/// Where a run's files go, and what must not go into them.
+#[derive(Debug, Clone, Default)]
+struct Files {
+    record: Option<PathBuf>,
+    trajectory: Option<PathBuf>,
+    /// The API keys the run's providers are called with. A shell command
+    /// can print one, and its output is part of the record.
+    secrets: Vec<String>,
+}
+
+/// The owner of a run's files. Nothing else writes them.
+///
+/// One write is in progress at a time, off the mailbox. A record that
+/// arrives during a write waits, and a newer one replaces it: only the
+/// latest is worth writing, and a long run's record is large. The final
+/// record replaces whatever is waiting and is always written.
+#[acton_actor]
+struct Keeper {
+    files: Files,
+    /// What is known of the run while it is still going.
+    meta: serde_json::Value,
+    /// The newest record that has not been written.
+    waiting: Option<RunRecord>,
+    /// The final record, once the run has ended.
+    last: Option<RunRecord>,
+    /// Who is waiting to hear where the final record went.
+    asked: Option<OutboundEnvelope>,
+    /// Whether a write is in progress.
+    writing: bool,
+}
+
+/// What the keeper writes next.
+#[derive(Debug, PartialEq)]
+struct Write {
+    record: RunRecord,
+    /// Whether this is the run's final record.
+    last: bool,
+}
+
+impl Keeper {
+    /// A record arrived while the run is still going.
+    fn changed(&mut self, mut record: RunRecord) {
+        // Nothing follows the final record.
+        if self.last.is_none() && self.asked.is_none() {
+            record.meta = self.meta.clone();
+            self.waiting = Some(record);
+        }
+    }
+
+    /// The run ended with this record.
+    fn ended(&mut self, record: RunRecord) {
+        self.waiting = None;
+        self.last = Some(record);
+    }
+
+    /// Takes the next record to write, unless a write is in progress or
+    /// there is nothing to write.
+    fn next(&mut self) -> Option<Write> {
+        if self.writing {
+            return None;
+        }
+        let write = match self.last.take() {
+            Some(record) => Write { record, last: true },
+            None => Write {
+                record: self.waiting.take()?,
+                last: false,
+            },
+        };
+        self.writing = true;
+        Some(write)
+    }
+}
+
+/// Describes the run whose record is being kept.
+#[acton_message]
+struct Describe {
+    meta: serde_json::Value,
+}
+
+/// The run's final record, to be written.
+#[acton_message]
+struct Keep {
+    record: RunRecord,
+}
+
+impl Request for Keep {
+    type Response = Kept;
+}
+
+/// Where the final record went, or why it could not be written.
+#[acton_message]
+struct Kept {
+    written: Result<Written, String>,
+}
+
+/// A write ended.
+#[acton_message]
+struct Wrote {
+    written: Result<Written, String>,
+    last: bool,
+}
+
+/// Starts the actor that owns a run's files.
+async fn keeper(runtime: &mut ActorRuntime, files: Files) -> ActorHandle {
+    let mut keeper = runtime.new_actor::<Keeper>();
+    keeper.model.files = files;
+
+    keeper.mutate_on_sync::<Describe>(|actor, ctx| {
+        actor.model.meta.clone_from(&ctx.message().meta);
+    });
+    keeper.mutate_on_sync::<RecordChanged>(|actor, ctx| {
+        actor.model.changed(ctx.message().record.clone());
+        write_next(actor);
+    });
+    keeper.mutate_on_sync::<Keep>(|actor, ctx| {
+        actor.model.asked = Some(ctx.reply_envelope());
+        actor.model.ended(ctx.message().record.clone());
+        write_next(actor);
+    });
+    keeper.mutate_on::<Wrote>(|actor, ctx| {
+        let Wrote { written, last } = ctx.message().clone();
+        actor.model.writing = false;
+        let asked = if last { actor.model.asked.take() } else { None };
+        if let (false, Err(error)) = (last, &written) {
+            // The final write reports its own failure. One on the way is
+            // worth a line and no more: the next change tries again.
+            tracing::debug!(%error, "the run's files could not be written as it goes");
+        }
+        write_next(actor);
+        Reply::pending(async move {
+            if let Some(asked) = asked {
+                asked.send(Kept { written }).await;
+            }
+        })
+    });
+
+    keeper.start().await
+}
+
+/// Starts the next write, if there is one and none is in progress.
+///
+/// The write runs off the mailbox, on a thread that may block, and reports
+/// back with a [`Wrote`].
+fn write_next(actor: &mut ManagedActor<Started, Keeper>) {
+    let Some(Write { record, last }) = actor.model.next() else {
+        return;
+    };
+    let files = actor.model.files.clone();
+    let keeper = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        let written = tokio::task::spawn_blocking(move || write_files(&files, record))
+            .await
+            .unwrap_or_else(|error| Err(format!("the write did not finish: {error}")));
+        keeper.send(Wrote { written, last }).await;
+    });
+}
+
+/// Writes the files that were asked for and says where they went.
+fn write_files(files: &Files, mut record: RunRecord) -> Result<Written, String> {
+    // The settings each request was sent with include the provider's own
+    // request fields, which is one more place a credential can sit.
+    let sent = record
+        .rounds
+        .iter_mut()
+        .filter_map(|round| round.sampling.as_mut())
+        .chain(record.sampling.as_mut());
+    for sampling in sent {
+        sampling.extra_body = crate::cli::commands::config::scrub_extra_body(&sampling.extra_body);
+    }
+
+    let mut written = Written::default();
+    if let Some(path) = &files.record {
+        write_whole(path, "run record", &record, &files.secrets)
+            .map_err(|error| error.to_string())?;
+        written.record = Some(path.clone());
+    }
+    if let (Some(path), Some(trajectory)) = (&files.trajectory, record.to_atif()) {
+        write_whole(path, "trajectory", &trajectory, &files.secrets)
+            .map_err(|error| error.to_string())?;
+        written.trajectory = Some(path.clone());
+    }
+    Ok(written)
+}
+
+/// Replaces every occurrence of a secret in a JSON document with
+/// `[redacted]`.
+///
+/// The record keeps tool results as the model received them, and a command
+/// such as `env` can print the very key the run is using. The search is for
+/// the secret as JSON writes it inside a string, so the document stays
+/// valid. A secret too short to be one is left alone: replacing every `x`
+/// would say more about the key than the key does.
+fn without_secrets(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
+    const SHORTEST: usize = 8;
+
+    for secret in secrets.iter().filter(|secret| secret.len() >= SHORTEST) {
+        let Ok(quoted) = serde_json::to_string(secret) else {
+            continue;
+        };
+        let needle = &quoted.as_bytes()[1..quoted.len() - 1];
+        let mut cleaned = Vec::with_capacity(body.len());
+        let mut rest = body.as_slice();
+        while let Some(at) = rest
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            cleaned.extend_from_slice(&rest[..at]);
+            cleaned.extend_from_slice(crate::cli::redact::REDACTED.as_bytes());
+            rest = &rest[at + needle.len()..];
+        }
+        cleaned.extend_from_slice(rest);
+        body = cleaned;
+    }
+    body
 }
 
 /// Writes `value` as pretty JSON, whole or not at all: beside its final
 /// name first, then moved into place, so a reader never finds half a file.
-fn write_whole(path: &Path, what: &str, value: &impl Serialize) -> Result<(), CliError> {
+fn write_whole(
+    path: &Path,
+    what: &str,
+    value: &impl Serialize,
+    secrets: &[String],
+) -> Result<(), CliError> {
     let failed = |error: &dyn std::fmt::Display| {
         CliError::configuration(format!(
             "could not write the {what} to '{}': {error}",
             path.display()
         ))
     };
-    let mut body = serde_json::to_vec_pretty(value).map_err(|error| failed(&error))?;
+    let body = serde_json::to_vec_pretty(value).map_err(|error| failed(&error))?;
+    let mut body = without_secrets(body, secrets);
     body.push(b'\n');
 
     let directory = match path.parent() {
@@ -240,6 +487,9 @@ pub(super) struct RunMeta<'a> {
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RunStatus {
+    /// The run had not ended when the file was written. A file that still
+    /// says so is of a run that was killed.
+    Running,
     Completed,
     Failed,
 }
@@ -340,6 +590,99 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty record, told apart from others by its duration.
+    fn record(duration_ms: u64) -> RunRecord {
+        RunRecord {
+            schema_version: crate::record::RUN_RECORD_SCHEMA_VERSION,
+            started_at: "2026-01-02T03:04:05.000Z".to_string(),
+            finished_at: "2026-01-02T03:04:06.000Z".to_string(),
+            duration_ms,
+            meta: serde_json::Value::Null,
+            usage: crate::messages::Usage::default(),
+            cost: None,
+            tools: Vec::new(),
+            sampling: None,
+            messages: Vec::new(),
+            rounds: Vec::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_keeper_writes_one_record_at_a_time_and_only_the_newest() {
+        let mut keeper = Keeper {
+            meta: serde_json::json!({ "status": "running" }),
+            ..Keeper::default()
+        };
+        assert_eq!(keeper.next(), None, "nothing to write yet");
+
+        keeper.changed(record(1));
+        let first = keeper.next().expect("the first record is written at once");
+        assert_eq!(first.record.duration_ms, 1);
+        assert_eq!(first.record.meta["status"], "running");
+        assert!(!first.last);
+
+        // Two more arrive while that write is in progress.
+        keeper.changed(record(2));
+        keeper.changed(record(3));
+        assert_eq!(keeper.next(), None, "one write at a time");
+
+        keeper.writing = false;
+        let second = keeper.next().expect("the newest is next");
+        assert_eq!(second.record.duration_ms, 3, "the one between is skipped");
+        keeper.writing = false;
+        assert_eq!(keeper.next(), None);
+    }
+
+    #[test]
+    fn the_final_record_replaces_what_was_waiting_and_nothing_follows_it() {
+        let mut keeper = Keeper::default();
+        keeper.changed(record(1));
+        keeper.next().expect("a write begins");
+        keeper.changed(record(2));
+
+        let mut last = record(9);
+        last.meta = serde_json::json!({ "status": "completed" });
+        keeper.ended(last);
+        // A change that was already on its way arrives after the end.
+        keeper.changed(record(3));
+        assert_eq!(keeper.next(), None, "the write in progress ends first");
+
+        keeper.writing = false;
+        let written = keeper.next().expect("the final record");
+        assert!(written.last);
+        assert_eq!(written.record.duration_ms, 9);
+        assert_eq!(written.record.meta["status"], "completed");
+        keeper.writing = false;
+        assert_eq!(
+            keeper.next(),
+            None,
+            "the late change is not written over it"
+        );
+    }
+
+    #[test]
+    fn a_secret_is_replaced_wherever_it_stands_and_the_json_stays_whole() {
+        let secrets = vec![
+            "sk-live-0123456789".to_string(),
+            "p\"w\\d-with-quotes".to_string(),
+            "short".to_string(),
+        ];
+        let document = serde_json::json!({
+            "stdout": "KEY=sk-live-0123456789\nagain sk-live-0123456789",
+            "other": "p\"w\\d-with-quotes",
+            "kept": "a short word",
+        });
+        let body = serde_json::to_vec_pretty(&document).expect("json");
+
+        let cleaned = without_secrets(body, &secrets);
+
+        let read: serde_json::Value = serde_json::from_slice(&cleaned).expect("still JSON");
+        assert_eq!(read["stdout"], "KEY=[redacted]\nagain [redacted]");
+        assert_eq!(read["other"], "[redacted]");
+        assert_eq!(read["kept"], "a short word");
+    }
 
     #[test]
     fn a_directory_is_one_that_exists_or_is_written_with_a_trailing_slash() {

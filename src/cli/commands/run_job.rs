@@ -333,14 +333,42 @@ pub async fn execute<'a>(
         &rt,
     )
     .await;
+    let max_tool_rounds = prompt.current_max_tool_rounds();
+    // What the record says of the run, at whatever point it is written.
+    let describe = |id: &crate::types::TurnId, ended: Ended| RunMeta {
+        id: id.to_string(),
+        acton_ai_version: env!("CARGO_PKG_VERSION"),
+        command: "run-job",
+        job: &args.name,
+        status: ended.status,
+        error: ended.error,
+        stop_reason: ended.stop_reason,
+        answer: ended.answer,
+        provider: ProviderMeta::of(&rt, effective_provider),
+        settings: Settings::of(&rt, &trust, max_tool_rounds),
+        input: Input {
+            params: args
+                .params
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect(),
+            stdin: stdin_input.as_deref(),
+        },
+        config: ConfigMeta::of(&rt, config_file.as_deref()),
+        platform: Platform::current(),
+    };
     if let Some(recording) = &recording {
         // The run takes its turn's id, so the record, the audit trail and
         // the lifecycle events all name the run the same way.
         prompt = prompt
             .record(&recording.recorder)
             .turn_id(recording.id.clone());
+        // Written as the run goes: a run that is killed, by a task timeout
+        // for instance, is the one whose record is wanted most.
+        recording
+            .keep_as_it_goes(&describe(&recording.id, Ended::not_yet()))
+            .await;
     }
-    let max_tool_rounds = prompt.current_max_tool_rounds();
 
     let ran = run(prompt, answer).await;
 
@@ -349,37 +377,21 @@ pub async fn execute<'a>(
     let recorded = match recording {
         None => None,
         Some(recording) => {
-            let (status, error, stop_reason, answer) = match &ran {
-                Ok((response, structured)) => (
-                    RunStatus::Completed,
-                    None,
-                    Some(response.stop_reason),
-                    serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
-                ),
-                Err(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
-            };
-            let meta = RunMeta {
-                id: recording.id.to_string(),
-                acton_ai_version: env!("CARGO_PKG_VERSION"),
-                command: "run-job",
-                job: &args.name,
-                status,
-                error,
-                stop_reason,
-                answer,
-                provider: ProviderMeta::of(&rt, effective_provider),
-                settings: Settings::of(&rt, &trust, max_tool_rounds),
-                input: Input {
-                    params: args
-                        .params
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str()))
-                        .collect(),
-                    stdin: stdin_input.as_deref(),
+            let ended = match &ran {
+                Ok((response, structured)) => Ended {
+                    status: RunStatus::Completed,
+                    error: None,
+                    stop_reason: Some(response.stop_reason),
+                    answer: serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
                 },
-                config: ConfigMeta::of(&rt, config_file.as_deref()),
-                platform: Platform::current(),
+                Err(error) => Ended {
+                    status: RunStatus::Failed,
+                    error: Some(error.to_string()),
+                    stop_reason: None,
+                    answer: None,
+                },
             };
+            let meta = describe(&recording.id, ended);
             Some(recording.finish(&meta).await)
         }
     };
@@ -432,6 +444,26 @@ pub async fn execute<'a>(
     // A failed extraction still needs to drain the runtime. Keep the
     // original diagnostic if shutdown also fails.
     result.and(rt.shutdown().await)
+}
+
+/// How far a run has got, for its record.
+struct Ended {
+    status: RunStatus,
+    error: Option<String>,
+    stop_reason: Option<crate::messages::StopReason>,
+    answer: Option<serde_json::Value>,
+}
+
+impl Ended {
+    /// The run is still going.
+    const fn not_yet() -> Self {
+        Self {
+            status: RunStatus::Running,
+            error: None,
+            stop_reason: None,
+            answer: None,
+        }
+    }
 }
 
 /// A validated answer, when the job asked for one.
