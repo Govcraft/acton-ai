@@ -15,6 +15,7 @@ use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use libsql::{Connection, Database};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// Database schema version for migrations.
 ///
@@ -240,7 +241,82 @@ pub async fn open_database(config: &PersistenceConfig) -> Result<Database, Persi
     Ok(db)
 }
 
+/// How long a connection waits for another process to finish with the
+/// database before it gives up.
+///
+/// Several runs started together, as an eval does, all open the same file.
+/// SQLite lets one of them write at a time, and without a wait the others
+/// fail at once with "database is locked". Each write here is short, so the
+/// wait is long only when something is wrong.
+pub const BUSY_WAIT: Duration = Duration::from_secs(30);
+
+/// Opens the database and returns a connection that is ready to use: it
+/// waits its turn when another process is writing, and the schema is there.
+///
+/// This is the way to open the database. The handle is returned with the
+/// connection because an in-memory database lives only as long as it does.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened, or
+/// [`PersistenceErrorKind::Busy`](super::error::PersistenceErrorKind::Busy)
+/// if another process kept it busy for longer than [`BUSY_WAIT`].
+pub async fn connect(
+    config: &PersistenceConfig,
+) -> Result<(Database, Connection), PersistenceError> {
+    let db = open_database(config).await?;
+    let conn = db
+        .connect()
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+    conn.busy_timeout(BUSY_WAIT)
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+    initialize_schema(&conn).await?;
+    Ok((db, conn))
+}
+
+/// Whether SQLite refused because another connection holds the lock.
+fn is_busy(error: &libsql::Error) -> bool {
+    /// `SQLITE_BUSY` and `SQLITE_LOCKED`, the primary result codes. The
+    /// extended codes carry them in the low byte.
+    const BUSY: i32 = 5;
+    const LOCKED: i32 = 6;
+    matches!(error, libsql::Error::SqliteFailure(code, _) if matches!(code & 0xff, BUSY | LOCKED))
+}
+
+/// Names a failure to set the schema up: a busy database as busy, and
+/// anything else as the schema failure it is.
+fn schema_error(error: &libsql::Error) -> PersistenceError {
+    if is_busy(error) {
+        PersistenceError::busy("set up the database", BUSY_WAIT.as_secs())
+    } else {
+        PersistenceError::schema_init(error.to_string())
+    }
+}
+
+/// Whether this build has already set the schema up in this database.
+///
+/// A read, so a process starting against a database that is ready takes no
+/// write lock and holds nobody up. A database with no version table yet is
+/// simply not ready.
+async fn schema_is_current(conn: &Connection) -> bool {
+    let Ok(mut rows) = conn
+        .query(
+            "SELECT 1 FROM schema_version WHERE version = ?1",
+            [SCHEMA_VERSION],
+        )
+        .await
+    else {
+        return false;
+    };
+    matches!(rows.next().await, Ok(Some(_)))
+}
+
 /// Initializes the database schema.
+///
+/// Does nothing to a database this build has already set up. Otherwise the
+/// whole setup is one transaction that takes the write lock before it looks
+/// at anything, so of several processes starting together one does the work
+/// and the others find it done.
 ///
 /// # Arguments
 ///
@@ -250,26 +326,37 @@ pub async fn open_database(config: &PersistenceConfig) -> Result<Database, Persi
 ///
 /// Returns an error if the schema cannot be created.
 pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError> {
-    conn.execute_batch(CREATE_SCHEMA)
+    if schema_is_current(conn).await {
+        return Ok(());
+    }
+
+    let setup = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await
-        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+        .map_err(|e| schema_error(&e))?;
+
+    setup
+        .execute_batch(CREATE_SCHEMA)
+        .await
+        .map_err(|e| schema_error(&e))?;
 
     // `CREATE TABLE IF NOT EXISTS` leaves a table written by an older schema
     // exactly as it was, so columns added since are applied one by one,
     // each guarded by a look at what the table actually has. Idempotent:
     // a database already at the current version is not touched.
-    ensure_session_metadata_column(conn).await?;
-    ensure_message_parts_column(conn).await?;
+    ensure_session_metadata_column(&setup).await?;
+    ensure_message_parts_column(&setup).await?;
 
     // Set schema version
-    conn.execute(
-        "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
-        [SCHEMA_VERSION],
-    )
-    .await
-    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+    setup
+        .execute(
+            "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
+            [SCHEMA_VERSION],
+        )
+        .await
+        .map_err(|e| schema_error(&e))?;
 
-    Ok(())
+    setup.commit().await.map_err(|e| schema_error(&e))
 }
 
 /// Adds `sessions.metadata` to a database created before schema version 3.
@@ -1883,6 +1970,50 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn a_locked_database_is_reported_as_busy_and_not_as_damaged() {
+        // 5 is SQLITE_BUSY, 517 is SQLITE_BUSY_SNAPSHOT, 6 is SQLITE_LOCKED.
+        for code in [5, 517, 6] {
+            let refused = libsql::Error::SqliteFailure(code, "database is locked".to_string());
+            let error = schema_error(&refused);
+
+            assert!(error.is_busy(), "code {code}: {error}");
+            let said = error.to_string();
+            assert!(!said.contains("corrupt"), "{said}");
+            assert!(said.contains("run the command again"), "{said}");
+        }
+    }
+
+    #[test]
+    fn any_other_schema_failure_keeps_its_own_words() {
+        let refused = libsql::Error::SqliteFailure(1, "near \"TABEL\": syntax error".to_string());
+        let error = schema_error(&refused);
+
+        assert!(!error.is_busy());
+        assert!(error.to_string().contains("syntax error"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_database_this_build_set_up_is_recognised_without_writing_to_it() {
+        let conn = fresh_connection().await;
+        assert!(schema_is_current(&conn).await);
+
+        // Setting it up again is a read and nothing else.
+        let before = conn.total_changes();
+        initialize_schema(&conn).await.expect("nothing to do");
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[tokio::test]
+    async fn a_new_database_is_not_taken_for_one_that_is_set_up() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+
+        assert!(!schema_is_current(&conn).await);
     }
 
     /// A connection over a fresh in-memory database with the current schema.

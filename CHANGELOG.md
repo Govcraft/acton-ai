@@ -165,6 +165,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Several commands started at the same moment no longer fail with
+  "database is locked". Every connection to the session database now waits
+  its turn for up to 30 seconds, the schema is set up in one transaction, and
+  a database that is already set up is opened without writing to it. A
+  database another process kept busy for longer is reported as busy, and no
+  longer as possibly corrupted.
+- A run that went well no longer ends with `Message delivery failed` on
+  stderr. The turn supervisor could send itself a message after its mailbox
+  had closed.
+- In the interactive chat, text pasted with line breaks is one message. It
+  was sent line by line, each line as its own message. Alt+Enter and Ctrl+J
+  start a new line, and Tab completes a slash command.
+- In the interactive chat, a turn that fails at the provider is reported and
+  the session stays open; `/retry` sends the message again. It used to end
+  the session.
+- The "truncated conversation history" warning is only logged when the
+  history has outgrown the context window. It also fired when a cancelled
+  turn's unanswered question was left out of a request.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a

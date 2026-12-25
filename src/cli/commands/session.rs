@@ -6,8 +6,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::ConfigSource;
 use crate::memory::persistence::{
-    self, initialize_schema, list_sessions, load_conversation_messages, open_database,
-    resolve_session, SessionInfo,
+    self, list_sessions, load_conversation_messages, resolve_session, SessionInfo,
 };
 use crate::memory::PersistenceConfig;
 use crate::messages::Message;
@@ -88,11 +87,7 @@ pub async fn execute<'a>(
 /// Open a database connection without bootstrapping the full LLM runtime.
 async fn open_session_db(db_path: &str) -> Result<Connection, CliError> {
     let config = PersistenceConfig::new(db_path);
-    let db = open_database(&config).await?;
-    let conn = db
-        .connect()
-        .map_err(|e| CliError::configuration(format!("failed to connect to database: {e}")))?;
-    initialize_schema(&conn).await?;
+    let (_db, conn) = persistence::connect(&config).await?;
     Ok(conn)
 }
 
