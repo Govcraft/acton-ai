@@ -42,7 +42,8 @@ impl RoundHost {
             let span = TurnSpan::start(self.runtime.default_provider_name(), false);
             let mut prompt = PromptBuilder::new(self.runtime.clone(), String::new())
                 .with_tool_specs(self.registry.tools.clone());
-            let (line, listener) = caller::connect(StreamCallbacks::default(), &mut prompt.tools);
+            let (line, listener) =
+                caller::connect(id.clone(), StreamCallbacks::default(), &mut prompt.tools);
             // This path consumes complete rounds and has no token callbacks.
             drop(listener);
             let Prepared::Ready(_, mut driver) = prompt.prepare(line, span, id).await? else {

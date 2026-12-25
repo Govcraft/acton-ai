@@ -43,6 +43,7 @@ use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
 };
+use crate::conversation::TurnEnded;
 use crate::error::ActonAIError;
 use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
@@ -55,13 +56,17 @@ use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
+use caller::Listener;
+use futures::FutureExt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
+use tracing::Instrument;
 
 mod background;
 mod caller;
@@ -444,6 +449,9 @@ struct StreamCallbacks {
     on_token: Option<SyncWrapper<TokenCallback>>,
     on_end: Option<SyncWrapper<EndCallback>>,
     token_target: Option<ActorHandle>,
+    /// The actor the turn reports to: sent every token, and the reason to
+    /// stop once it has gone.
+    report_to: Option<ActorHandle>,
 }
 
 /// A fluent builder for constructing and sending LLM prompts.
@@ -1243,6 +1251,25 @@ impl PromptBuilder {
         self
     }
 
+    /// Names the actor this turn reports to.
+    ///
+    /// The actor is sent a [`StreamToken`] for each token, so give it a
+    /// handler for that if it shows the answer as it grows. With
+    /// [`start`](Self::start) it is also sent the [`TurnEnded`] that
+    /// carries the result.
+    ///
+    /// The turn is for that actor. If it has stopped by the time a token is
+    /// due, the turn is cancelled rather than left to run unseen. A turn
+    /// that is in the middle of a tool call notices at its next token.
+    ///
+    /// [`StreamToken`]: crate::conversation::StreamToken
+    /// [`TurnEnded`]: crate::conversation::TurnEnded
+    #[must_use]
+    pub fn report_to(mut self, handle: &ActorHandle) -> Self {
+        self.callbacks.report_to = Some(handle.clone());
+        self
+    }
+
     /// Names the conversation this turn belongs to.
     ///
     /// Recorded on every audit entry the turn produces, so a reader of the
@@ -1608,12 +1635,86 @@ impl PromptBuilder {
     /// Returns the collected response plus, when the builder is in
     /// extraction mode, the validated answer or proposed operation.
     /// [`AnswerSpec`] keeps the turn independent of the target Rust type.
-    async fn run_turn(mut self) -> Result<Answer, ActonAIError> {
+    async fn run_turn(self) -> Result<Answer, ActonAIError> {
+        self.hand_over().await?.listen().await
+    }
+
+    /// Gives the turn to the supervisor and returns the caller's end of it.
+    ///
+    /// The supervisor knows the turn by its id once this returns, so a
+    /// [`CancelTurn`](crate::messages::CancelTurn) sent afterwards finds it.
+    async fn hand_over(mut self) -> Result<Listener, ActonAIError> {
+        let turn_id = self.turn_id.get_or_insert_with(TurnId::new).clone();
         let callbacks = std::mem::take(&mut self.callbacks);
-        let (line, listener) = caller::connect(callbacks, &mut self.tools);
+        let (line, listener) = caller::connect(turn_id, callbacks, &mut self.tools);
         let turns = self.runtime.inner.turns.clone();
         turn::start_turn(&turns, self, line).await?;
-        listener.listen().await
+        Ok(listener)
+    }
+
+    /// Starts the turn and returns its id at once, leaving the turn to
+    /// report to the actor named with [`report_to`](Self::report_to).
+    ///
+    /// For an actor, which cannot wait for an answer inside a handler. The
+    /// turn sends that actor a [`StreamToken`] for each token and one
+    /// [`TurnEnded`] when it is over, after the last token. To stop it,
+    /// broadcast [`CancelTurn`](crate::messages::CancelTurn) with the id, or
+    /// call [`ActonAI::cancel_turn`]. A cancel sent any time after this
+    /// returns reaches the turn, however little of it has started.
+    ///
+    /// Callbacks set on this builder still run, on a task of the runtime's.
+    /// A panic in one, or in a tool, is reported as a failed turn.
+    ///
+    /// ```rust,ignore
+    /// let turn_id = runtime
+    ///     .prompt("Summarize the log.")
+    ///     .report_to(&session)
+    ///     .start()
+    ///     .await?;
+    /// // Later, from any handler:
+    /// runtime.cancel_turn(&turn_id).await;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no actor was named with `report_to`, or if the
+    /// runtime has been shut down. The turn has not started then, and no
+    /// [`TurnEnded`] follows.
+    ///
+    /// [`StreamToken`]: crate::conversation::StreamToken
+    /// [`TurnEnded`]: crate::conversation::TurnEnded
+    pub async fn start(mut self) -> Result<TurnId, ActonAIError> {
+        let Some(receiver) = self.callbacks.report_to.clone() else {
+            return Err(ActonAIError::configuration(
+                "report_to",
+                "a started turn needs an actor to report to: call report_to before start",
+            ));
+        };
+        if self.runtime.is_shutdown() {
+            return Err(ActonAIError::runtime_shutdown());
+        }
+        let turn_id = self.turn_id.get_or_insert_with(TurnId::new).clone();
+        let turns = self.runtime.inner.turns.clone();
+        let listener = self.hand_over().await?;
+
+        let ended = turn_id.clone();
+        let report = async move {
+            let result = AssertUnwindSafe(listener.listen())
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|payload| {
+                    let message = tool_call::panic_message(&payload);
+                    Err(ActonAIError::prompt_failed(format!(
+                        "the turn panicked: {message}"
+                    )))
+                })
+                .map(|(response, _)| response);
+            receiver.send(TurnEnded::new(ended, result)).await;
+        };
+        // Tracked by the supervisor, which ends every turn before it stops,
+        // so this never outlives the runtime.
+        turns.tracker().spawn(report.in_current_span());
+        Ok(turn_id)
     }
 
     /// Resolves everything the turn needs, up to its first request.
@@ -2380,6 +2481,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::StreamError { .. } => "stream_error",
         Kind::ProviderError { .. } => "provider_error",
         Kind::RuntimeShutdown => "runtime_shutdown",
+        Kind::TurnCancelled => "turn_cancelled",
         Kind::Mcp { .. } => "mcp",
         Kind::Extraction { .. } => "extraction",
         Kind::AllProvidersFailed { .. } => "all_providers_failed",

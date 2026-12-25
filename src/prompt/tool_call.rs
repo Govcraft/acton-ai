@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     fn step(broadcaster: ActorHandle, tool: Option<Tool>) -> ToolStep {
-        let (line, _listener) = caller::connect(StreamCallbacks::default(), &mut []);
+        let (line, _listener) = caller::connect(TurnId::new(), StreamCallbacks::default(), &mut []);
         ToolStep {
             call: ToolCall {
                 id: "call_1".to_string(),

@@ -156,7 +156,7 @@ pub mod prelude {
         PricingFileConfig, RateLimitFileConfig, ToolPolicyFileConfig,
     };
     pub use crate::conversation::{
-        ChatConfig, Conversation, ConversationBuilder, StreamToken, TurnOptions,
+        ChatConfig, Conversation, ConversationBuilder, StreamToken, TurnEnded, TurnOptions,
         DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};

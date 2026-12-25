@@ -708,6 +708,25 @@ impl ActonAI {
         self.inner.audit_config.as_ref()
     }
 
+    /// Stops the turn `turn_id`, wherever it runs in this runtime.
+    ///
+    /// This only broadcasts [`CancelTurn`](crate::messages::CancelTurn), so
+    /// an actor may broadcast that itself instead. It returns once the
+    /// request is on its way, not once the turn has stopped: the turn's
+    /// caller hears of that as an error whose
+    /// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true, in a
+    /// [`TurnEnded`](crate::conversation::TurnEnded) when the turn reports
+    /// to an actor.
+    ///
+    /// A turn that has already ended is left as it ended.
+    pub async fn cancel_turn(&self, turn_id: &crate::types::TurnId) {
+        self.inner
+            .runtime
+            .broker()
+            .broadcast(crate::messages::CancelTurn::new(turn_id.clone()))
+            .await;
+    }
+
     /// Where the audit trail's hash chain currently ends.
     ///
     /// Doubles as a barrier: mailboxes are FIFO, so a reply proves every

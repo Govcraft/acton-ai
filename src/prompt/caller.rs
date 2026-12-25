@@ -13,6 +13,7 @@ use crate::error::ActonAIError;
 use crate::messages::StopReason;
 use crate::stream::{CollectedResponse, StreamContext};
 use crate::tools::ToolError;
+use crate::types::TurnId;
 use acton_reactive::prelude::*;
 use std::any::Any;
 use std::collections::HashMap;
@@ -45,7 +46,7 @@ enum Update {
 }
 
 /// The turn's end.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Line {
     updates: mpsc::UnboundedSender<Update>,
     wants_tokens: bool,
@@ -134,12 +135,18 @@ impl Line {
 /// The caller's end.
 pub(super) struct Listener {
     updates: mpsc::UnboundedReceiver<Update>,
+    /// Named on every token an actor is sent.
+    turn_id: TurnId,
     callbacks: StreamCallbacks,
     tool_callbacks: HashMap<String, SyncWrapper<ToolResultCallback>>,
 }
 
 /// Opens a line, taking the caller's callbacks off what the turn will run.
-pub(super) fn connect(callbacks: StreamCallbacks, tools: &mut [ToolSpec]) -> (Line, Listener) {
+pub(super) fn connect(
+    turn_id: TurnId,
+    callbacks: StreamCallbacks,
+    tools: &mut [ToolSpec],
+) -> (Line, Listener) {
     let mut tool_callbacks = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     for tool in tools {
@@ -156,11 +163,14 @@ pub(super) fn connect(callbacks: StreamCallbacks, tools: &mut [ToolSpec]) -> (Li
     let (sender, updates) = mpsc::unbounded_channel();
     let line = Line {
         updates: sender,
-        wants_tokens: callbacks.on_token.is_some() || callbacks.token_target.is_some(),
+        wants_tokens: callbacks.on_token.is_some()
+            || callbacks.token_target.is_some()
+            || callbacks.report_to.is_some(),
         watched_tools: tool_callbacks.keys().cloned().collect(),
     };
     let listener = Listener {
         updates,
+        turn_id,
         callbacks,
         tool_callbacks,
     };
@@ -186,7 +196,23 @@ impl Listener {
                         callback.get_mut()(&text);
                     }
                     if let Some(target) = &self.callbacks.token_target {
-                        target.send(StreamToken { text }).await;
+                        target
+                            .send(StreamToken::new(self.turn_id.clone(), text.as_str()))
+                            .await;
+                    }
+                    if let Some(receiver) = &self.callbacks.report_to {
+                        let token = StreamToken::new(self.turn_id.clone(), text);
+                        // An actor that has stopped will never see the
+                        // answer, so nobody is left to spend money for.
+                        // Returning hangs up, which ends the turn.
+                        if receiver
+                            .create_envelope(None)
+                            .try_send(token)
+                            .await
+                            .is_err()
+                        {
+                            return Err(ActonAIError::turn_cancelled());
+                        }
                     }
                 }
                 Update::RoundEnded {
@@ -221,7 +247,7 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CorrelationId, TurnId};
+    use crate::types::CorrelationId;
     use std::sync::Mutex;
     use tokio::time::{timeout, Duration};
 
@@ -242,7 +268,7 @@ mod tests {
             }))),
             ..StreamCallbacks::default()
         };
-        let (line, listener) = connect(callbacks, &mut []);
+        let (line, listener) = connect(TurnId::new(), callbacks, &mut []);
 
         line.token("hello".to_string());
         let round_ended = line.round_ended(context(), StopReason::EndTurn);
@@ -262,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_listener_closes_the_line_and_releases_the_turn() {
-        let (line, listener) = connect(StreamCallbacks::default(), &mut []);
+        let (line, listener) = connect(TurnId::new(), StreamCallbacks::default(), &mut []);
         assert!(!line.is_closed());
 
         drop(listener);
@@ -277,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_dropped_without_an_answer_reads_as_a_shutdown() {
-        let (line, listener) = connect(StreamCallbacks::default(), &mut []);
+        let (line, listener) = connect(TurnId::new(), StreamCallbacks::default(), &mut []);
         drop(line);
 
         let error = listener.listen().await.unwrap_err();
