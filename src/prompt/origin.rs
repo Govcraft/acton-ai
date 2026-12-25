@@ -42,11 +42,15 @@ pub(crate) struct Delegation {
     pub(crate) by: TurnId,
     /// The delegated turn's depth: one when a caller's own turn delegated it.
     pub(crate) depth: usize,
-    /// The call itself, which is an actor. It hears what the delegated turn
-    /// spends against the caps of the tool policy, and when one of its tools
-    /// waits on an approval.
+    /// The call itself, which is an actor. It hears when one of the
+    /// delegated turn's tools waits on an approval.
     pub(crate) call: ActorHandle,
+    /// The turn that keeps the counts the tool policy caps, for itself and
+    /// every turn below it. `None` when no turn above does, and then the
+    /// delegated turn keeps them.
+    pub(crate) keeper: Option<ActorHandle>,
     /// What the delegating turn and everything above it had used when the
-    /// call was made, this call included.
+    /// call was made, this call included. Where the delegated turn's counts
+    /// start when it keeps them itself.
     pub(crate) counts: TurnCounts,
 }

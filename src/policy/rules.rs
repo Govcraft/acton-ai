@@ -194,6 +194,14 @@ impl TurnCounts {
         let slot = self.0.entry(tool_name.to_string()).or_insert(0);
         *slot = slot.saturating_add(1);
     }
+
+    /// Takes back one invocation of `tool_name`, for a call that was counted
+    /// and then did not run.
+    pub(crate) fn forget(&mut self, tool_name: &str) {
+        if let Some(slot) = self.0.get_mut(tool_name) {
+            *slot = slot.saturating_sub(1);
+        }
+    }
 }
 
 /// Matches a tool name against a policy pattern.

@@ -27,8 +27,8 @@ use super::caller::{Answer, Line, PanicPayload};
 use super::driver::{Done, TurnDriver};
 use super::machine::{Completion, Event, Next, Notice, TurnMachine};
 use super::tool_call::{
-    self, Answer as CallAnswer, ToolCallAdmitted, ToolCallFinished, ToolCounted, ToolOutcome,
-    ToolStep,
+    self, Answer as CallAnswer, Claim, Claimed, Release, ToolCallAdmitted, ToolCallFinished,
+    ToolOutcome, ToolStep,
 };
 use super::{byte_count, outcome_for, turn_user_content, PromptBuilder, TurnAuditContext};
 use crate::audit::TurnAuditOutcome;
@@ -36,6 +36,7 @@ use crate::checkpoint::CheckpointSink;
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
 use crate::messages::{TurnLifecycle, TurnOutcome, Usage};
+use crate::policy::TurnCounts;
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
@@ -225,7 +226,6 @@ enum Report {
 enum News {
     Admitted {
         position: usize,
-        tool: String,
     },
     Finished {
         position: usize,
@@ -295,7 +295,6 @@ struct OpenCall {
     number: u64,
     /// Where it stands in its round.
     position: usize,
-    tool: String,
     call: tool_call::Call,
 }
 
@@ -314,9 +313,10 @@ struct Run {
     called: u64,
     /// What calls reported while the turn was busy, oldest first.
     news: VecDeque<News>,
-    /// Tools that turns delegated by this one have run, not yet added to
-    /// the counts the tool policy caps.
-    counted: Vec<String>,
+    /// How many times each tool has been called, for the caps of the tool
+    /// policy. Kept here for this turn and for every turn delegated below
+    /// it: each call claims its place by message before its gate decides.
+    counts: TurnCounts,
     /// Watches for the caller hanging up.
     caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
@@ -409,7 +409,22 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
             call_finished(actor, message.number, answer);
         }
     });
-    turn.mutate_on_sync::<ToolCounted>(|actor, ctx| counted(actor, &ctx.message().tool));
+    turn.mutate_on::<Claim>(|actor, ctx| {
+        let Some(run) = actor.model.run.as_mut() else {
+            return Reply::ready();
+        };
+        // The call decides against what was used before it, and is counted
+        // from now, so the next claim sees it whichever turn it comes from.
+        let counts = run.counts.clone();
+        run.counts.record(&ctx.message().tool);
+        let call = ctx.reply_envelope();
+        Reply::pending(async move { call.send(Claimed { counts }).await })
+    });
+    turn.mutate_on_sync::<Release>(|actor, ctx| {
+        if let Some(run) = actor.model.run.as_mut() {
+            run.counts.forget(&ctx.message().tool);
+        }
+    });
     turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
         let child = &ctx.message().child_id;
         release(actor.handle(), child);
@@ -494,7 +509,7 @@ fn begin(
         calls: Vec::new(),
         called: 0,
         news: VecDeque::new(),
-        counted: Vec::new(),
+        counts: TurnCounts::new(),
         caller,
         closing: AtomicBool::new(false),
     });
@@ -583,6 +598,9 @@ fn reported(actor: &mut ManagedActor<Started, Turn, Supervising>, report: Report
             close(actor, Ending::Answered(answer), None);
         }
         Report::Prepared(Ok(Prepared::Ready(machine, driver))) => {
+            // Where a delegated turn starts when no turn above keeps the
+            // counts for it.
+            run.counts.clone_from(&driver.counts);
             advance(actor, machine, driver, Event::Started);
         }
         Report::Prepared(Err(error)) => close(actor, Ending::Failed(error), None),
@@ -622,9 +640,6 @@ fn advance(
         Ok(step) => step,
         Err(payload) => return close(actor, Ending::Panicked(payload), None),
     };
-    for tool in run.counted.drain(..) {
-        driver.counts.record(&tool);
-    }
 
     let notices = step.notices;
     match step.next {
@@ -696,22 +711,28 @@ fn call(
     machine: Box<TurnMachine>,
     driver: Box<TurnDriver>,
     position: usize,
-    step: ToolStep,
+    mut step: ToolStep,
 ) {
+    // The turn at the top of the delegations keeps the counts, and this one
+    // does when nothing delegated it.
+    let above = step.origin.delegation.as_ref();
+    step.keeper = match above {
+        Some(above) => above.keeper.clone(),
+        None => None,
+    }
+    .or_else(|| Some(actor.handle().clone()));
     let Some(run) = actor.model.run.as_mut() else {
         return;
     };
     run.stage = Stage::Calling(machine, driver);
     run.called += 1;
     let (number, log) = (run.called, run.identity.log.clone());
-    let tool = step.call.name.clone();
     match tool_call::start(actor, number, step, log) {
         Ok(call) => {
             if let Some(run) = actor.model.run.as_mut() {
                 run.calls.push(OpenCall {
                     number,
                     position,
-                    tool,
                     call,
                 });
             }
@@ -734,7 +755,6 @@ fn call_admitted(actor: &mut ManagedActor<Started, Turn, Supervising>, number: u
     if let Some(open) = run.calls.iter().find(|open| open.number == number) {
         run.news.push_back(News::Admitted {
             position: open.position,
-            tool: open.tool.clone(),
         });
         catch_up(actor);
     }
@@ -775,17 +795,12 @@ fn catch_up(actor: &mut ManagedActor<Started, Turn, Supervising>) {
         if run.identity.line.is_closed() {
             return close(actor, Ending::Interrupted, None);
         }
-        let Stage::Calling(machine, mut driver) = std::mem::replace(&mut run.stage, Stage::Closing)
+        let Stage::Calling(machine, driver) = std::mem::replace(&mut run.stage, Stage::Closing)
         else {
             return;
         };
         let event = match news {
-            News::Admitted { position, tool } => {
-                // Only once a call is admitted, so a refusal does not consume
-                // the very budget it was refused against.
-                driver.counts.record(&tool);
-                Event::ToolAdmitted { position }
-            }
+            News::Admitted { position } => Event::ToolAdmitted { position },
             News::Finished {
                 position,
                 outcome,
@@ -798,22 +813,6 @@ fn catch_up(actor: &mut ManagedActor<Started, Turn, Supervising>) {
             News::Panicked(payload) => return close(actor, Ending::Panicked(payload), None),
         };
         advance(actor, machine, driver, event);
-    }
-}
-
-/// Counts a tool that a turn delegated by this one has run.
-///
-/// The caps of the tool policy are per turn, and a delegated turn is part of
-/// the turn that asked for it. Its calls are counted here so the next call
-/// this turn makes is held to what both have used.
-fn counted(actor: &mut ManagedActor<Started, Turn, Supervising>, tool: &str) {
-    let Some(run) = actor.model.run.as_mut() else {
-        return;
-    };
-    match &mut run.stage {
-        Stage::Calling(_, driver) | Stage::Resting(_, driver) => driver.counts.record(tool),
-        // The counts are away with the step being performed.
-        _ => run.counted.push(tool.to_string()),
     }
 }
 

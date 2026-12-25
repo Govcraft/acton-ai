@@ -36,10 +36,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own and its answer is the tool's result. Give one to an agent with
   `AgentConfig::with_delegate`, or to a prompt or conversation with
   `with_delegate`. The tool policy, the approval hook, the budget and the
-  audit trail cover the agent's work, and a per-turn cap counts the caller
-  and the agent together. Each delegate has a time limit and a depth limit.
-- An agent runs an `IncomingTask` and broadcasts `TaskCompleted` or
-  `TaskFailed`. It used to accept the task and do nothing.
+  audit trail cover the agent's work. A per-turn cap counts the caller and
+  every agent below it together, agents working side by side included. Each
+  delegate has a time limit and a depth limit.
 - Audit entries and run records name the agent whose turn they belong to and
   the turn that delegated it, in `agent` and `delegated_by`. Both are left
   out when empty, so existing trails still verify.
@@ -68,8 +67,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them; a hook that only reads it is unaffected.
 - **Breaking:** `AgentConfig` has a new field, `delegates`. Build a config
   with `AgentConfig::new` rather than a struct literal.
-- **Breaking:** `AuditEntry` has two new optional fields, `agent` and
-  `delegated_by`.
+- **Breaking:** `AuditEntry`, `InvocationRecord` and `TurnRecord` in
+  `acton_ai::audit` each have two new fields, `agent` and `delegated_by`.
+  Code that builds one by hand must set them, to `None` for a turn no agent
+  ran.
+- **Behavior change:** An agent now runs an `IncomingTask`. It used to mark
+  the task accepted and do nothing. Each task is a model turn, which costs
+  what a prompt costs, uses the agent's tools, and ends in a `TaskCompleted`
+  or `TaskFailed` broadcast. An agent that is stopping refuses the task with
+  `TaskFailed`, and a task with the id of one still running is ignored.
 - `examples/multi_agent.rs` now delegates between agents. It used to chain
   three prompts.
 

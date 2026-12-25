@@ -12,9 +12,10 @@ use acton_ai::prelude::*;
 use mock_llm::{provider_toml, runtime_pointed_at, tool_named, MockServer, Round};
 use serde_json::{json, Value};
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::timeout;
 
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -882,6 +883,122 @@ async fn a_run_record_holds_the_delegated_work_and_links_it_to_the_caller() {
 
 // =============================================================================
 // Tasks sent as messages
+#[tokio::test]
+async fn agents_working_side_by_side_share_one_cap() {
+    // Each agent asks for `count` twice. The first of each is held until
+    // both agents have asked, so the two turns overlap.
+    let twice =
+        || Round::tool_call("a", "count", json!({})).with_tool_call("b", "count", json!({}));
+    let server = MockServer::start(vec![
+        task("call_1", "first", "count twice").with_tool_call(
+            "call_2",
+            "second",
+            json!({ "task": "count twice" }),
+        ),
+        twice(),
+        twice(),
+        Round::text("counted"),
+        Round::text("counted"),
+        Round::text("done"),
+    ])
+    .await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let (counting, held) = (Arc::clone(&ran), Arc::clone(&gate));
+    let policy = ToolPolicy::new().cap_per_turn("count", 2);
+    let ai = launch(
+        builder(&server, &Hang::default())
+            .with_tool(definition("count"), move |_args| {
+                let (ran, gate) = (Arc::clone(&counting), Arc::clone(&held));
+                async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    let _open = gate.acquire().await;
+                    Ok(json!("counted"))
+                }
+            })
+            .tool_policy(policy),
+    )
+    .await;
+    let first = agent(&ai, "first", &["count"], vec![]).await;
+    let second = agent(&ai, "second", &["count"], vec![]).await;
+
+    let prompt = ai
+        .prompt("go")
+        .with_delegate(delegate("first", &first).parallel())
+        .with_delegate(delegate("second", &second).parallel());
+    let answer = tokio::spawn(prompt.collect());
+    soon("both agents asking", async {
+        while server.request_count() < 3 || ran.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    gate.add_permits(8);
+    soon("the answer", answer)
+        .await
+        .expect("no panic")
+        .expect("an answer");
+
+    // Four were asked for across the two turns, and the cap is two.
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+    let refused = server
+        .requests()
+        .iter()
+        .flat_map(|request| mock_llm::tool_results(request))
+        .filter(|result| result.contains("was not executed"))
+        .count();
+    assert_eq!(refused, 2);
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_wait_that_is_torn_down_gives_the_callers_above_their_clocks_back() {
+    let server = MockServer::start(vec![
+        task("call_1", "writer", "write it"),
+        task("call_2", "critic", "check it"),
+        Round::tool_call("call_3", "echo", json!({})),
+        Round::tool_call("call_4", "hang", json!({})),
+        Round::text("done"),
+    ])
+    .await;
+    let asked = Arc::new(Notify::new());
+    let hook_asked = Arc::clone(&asked);
+    let ai = launch(builder(&server, &Hang::default()).on_tool_approval(
+        move |invocation: ToolInvocation| {
+            let asked = Arc::clone(&hook_asked);
+            async move {
+                // Nobody ever answers for the critic's tool.
+                if invocation.tool_name == "echo" {
+                    asked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                ApprovalDecision::Approve
+            }
+        },
+    ))
+    .await;
+    let critic = agent(&ai, "critic", &["echo"], vec![]).await;
+    let writer = agent(&ai, "writer", &["hang"], vec![delegate("critic", &critic)]).await;
+    let limited = delegate("writer", &writer).timeout(Duration::from_millis(300));
+
+    let prompt = ai.prompt("go").with_delegate(limited);
+    let answer = tokio::spawn(prompt.collect());
+    // The writer's clock is stopped while the critic's tool waits. The
+    // critic goes away with the wait still open.
+    soon("the hook being asked", asked.notified()).await;
+    critic.stop().await.expect("the critic stops");
+
+    // The writer carries on into a tool that never returns, and its limit
+    // has to be what ends that.
+    let response = soon("the writer running out of time", answer)
+        .await
+        .expect("no panic")
+        .expect("an answer");
+    let error = response.tool_calls[0].result.clone().unwrap_err();
+    assert!(error.contains("timed out"), "error = {error}");
+    ai.shutdown().await.expect("shutdown");
+}
+
 // =============================================================================
 
 /// What a listener on the broker heard about a task.
@@ -967,4 +1084,41 @@ async fn a_task_sent_as_a_message_fails_out_loud_when_its_deadline_passes() {
     assert!(error.contains("ran out of the time"), "error = {error}");
     soon("the tool being let go", hang.dropped.notified()).await;
     ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_second_task_with_the_id_of_a_running_one_is_ignored() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "hang", json!({})),
+        Round::text("another"),
+    ])
+    .await;
+    let hang = Hang::default();
+    let ai = launch(builder(&server, &hang)).await;
+    let mut heard = listener(&ai).await;
+    let reviewer = agent(&ai, "reviewer", &["hang"], vec![]).await;
+
+    let sent = IncomingTask::new(AgentId::new(), "review", Value::Null);
+    reviewer.send(sent.clone()).await;
+    assert_eq!(hear(&mut heard).await, Heard::Accepted);
+    soon("the tool starting", hang.entered.notified()).await;
+
+    // The same task again, then a different one. Only the different one
+    // starts, and the first is still running.
+    reviewer.send(sent).await;
+    reviewer
+        .send(IncomingTask::new(AgentId::new(), "other", Value::Null))
+        .await;
+    assert_eq!(hear(&mut heard).await, Heard::Accepted);
+    assert_eq!(
+        hear(&mut heard).await,
+        Heard::Completed(json!({"answer": "another", "truncated": false}))
+    );
+    assert_eq!(server.request_count(), 2);
+    ai.shutdown().await.expect("shutdown");
+    soon(
+        "the first task's tool being let go",
+        hang.dropped.notified(),
+    )
+    .await;
 }

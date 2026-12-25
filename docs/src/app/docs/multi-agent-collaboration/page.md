@@ -259,7 +259,7 @@ A task is an ordinary turn, so everything that governs a turn governs it.
 |---|---|
 | Tools | The agent uses only the tools in its own `AgentConfig`. It may have tools its caller lacks. |
 | Approval | Each of the agent's tool calls passes the runtime's `ToolPolicy` and approval hook. `ToolInvocation::agent` names the agent, and `delegated_by` the turn that called it. |
-| Per-turn caps | A `cap_per_turn` counts the caller and every agent below it together. Delegating does not reset a cap. |
+| Per-turn caps | A `cap_per_turn` counts the caller and every agent below it together, including agents that work at the same time. Delegating does not reset a cap. A call that is waiting on an approval holds its place until it is decided. |
 | Spending | The budget is checked before each of the agent's requests. Its usage is in the runtime's totals. |
 | Failure | The caller's model gets a tool error with the reason, and its turn carries on. |
 | Timeout | `Delegate::timeout`, ten minutes by default, replaces the caller's `tool_timeout` for the call. Time the agent's tools spend waiting on an approval hook does not count. When time is up, the agent's turn and its tools stop. |

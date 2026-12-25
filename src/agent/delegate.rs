@@ -38,6 +38,12 @@ pub const DEFAULT_DELEGATION_DEPTH: usize = 3;
 /// hook, its requests count against the same budget, and its turn and tool
 /// calls are written to the same audit trail.
 ///
+/// That holds when the agent was created on the caller's runtime, which is
+/// the supported arrangement. An agent runs every turn on the
+/// [`ActonAI`](crate::ActonAI) it was created with, so an agent from another
+/// runtime answers to that runtime's policy, budget and audit trail, not the
+/// caller's. Nothing checks this for you.
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -98,6 +104,11 @@ impl Delegate {
     /// agent. Time the agent's tools spend waiting on an approval hook does
     /// not count. When the time is up, the agent's turn and its tools stop,
     /// and the calling model is told.
+    ///
+    /// Keep a limit unless something else bounds the call. An agent that
+    /// stops answers every task it has, but one that is torn down without
+    /// the chance to, as on a forced shutdown, answers nothing, and then the
+    /// limit is what ends the call.
     #[must_use]
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = limit;

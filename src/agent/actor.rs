@@ -35,6 +35,7 @@ use crate::types::{AgentId, ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An AI agent with its own conversation, tools and state.
 ///
@@ -68,6 +69,9 @@ pub struct Agent {
     delegates: Vec<Delegate>,
     /// The tasks being run for others, each a turn of its own.
     tasks: HashMap<TaskId, Task>,
+    /// Set once the agent has begun to stop. Messages already queued are
+    /// still handled after that, and a task among them must not start.
+    stopping: AtomicBool,
     /// Tracker for delegated tasks (both outgoing and incoming)
     delegation_tracker: DelegationTracker,
 }
@@ -226,6 +230,16 @@ impl Agent {
         }
     }
 
+    /// Why the agent cannot take a task now, if it cannot.
+    fn refusal(&self) -> Option<String> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Some("the agent is stopping and takes no new tasks".to_string());
+        }
+        self.setup
+            .is_none()
+            .then(|| "the agent was not made with Agent::create and cannot run a task".to_string())
+    }
+
     fn remember(&mut self, message: Message) {
         self.conversation.push(message);
         if let Some(setup) = &self.setup {
@@ -303,6 +317,8 @@ fn configure_handlers(agent: &mut ManagedActor<Idle, Agent>) {
             conversation_length = actor.model.conversation.len(),
             "Agent stopping"
         );
+        // What is still queued is handled after this, and is refused.
+        actor.model.stopping.store(true, Ordering::SeqCst);
         // Nobody who is waiting on this agent is left waiting.
         let prompt = actor.model.running.as_ref().map(|running| {
             let error = AgentError::stopping(Some(actor.model.id()));
@@ -484,6 +500,23 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             "Received delegated task"
         );
 
+        // The first task of an id is the one that runs. A second would take
+        // its place in the table and leave it running with nobody to tell.
+        if actor.model.tasks.contains_key(&msg.task_id) {
+            tracing::warn!(
+                agent_id = %actor.model.id(),
+                task_id = %msg.task_id,
+                "Ignored a task with the id of one that is still running"
+            );
+            return Reply::ready();
+        }
+        if let Some(error) = actor.model.refusal() {
+            let (broker, task_id) = (actor.broker().clone(), msg.task_id);
+            return Reply::pending(async move {
+                broker.broadcast(TaskFailed { task_id, error }).await;
+            });
+        }
+
         let tracker = &mut actor.model.delegation_tracker;
         tracker.track_incoming(msg.task_id.clone(), msg.from, msg.task_type.clone());
         tracker.accept_incoming(&msg.task_id);
@@ -517,6 +550,19 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
     // Run a task another agent's model asked for through a `Delegate`.
     builder.mutate_on::<RunTask>(|actor, ctx| {
         let order = ctx.message().clone();
+        let running = actor.model.tasks.contains_key(&order.task_id);
+        let refusal = if running {
+            Some("the agent is already running a task with this id".to_string())
+        } else {
+            actor.model.refusal()
+        };
+        if let Some(error) = refusal {
+            let (call, task_id) = (ctx.reply_envelope(), order.task_id);
+            return Reply::pending(async move {
+                let result = Err(error);
+                call.send(TaskAnswer { task_id, result }).await;
+            });
+        }
         let name = actor
             .model
             .setup
@@ -758,6 +804,59 @@ mod tests {
 
         let kept: Vec<_> = conversation.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(kept, ["2", "3"]);
+    }
+
+    #[derive(Debug, Default)]
+    struct Caller;
+
+    /// A graceful stop runs `before_stop` and then handles what was already
+    /// queued. A task in that queue would start a turn after everyone
+    /// waiting had been answered, and its caller would hear nothing.
+    #[tokio::test]
+    async fn a_task_that_reaches_a_stopping_agent_is_answered_and_does_not_run() {
+        let ai = ActonAI::builder()
+            .app_name("stopping-agent")
+            .ollama("no-model")
+            .launch()
+            .await
+            .expect("launch");
+        let (heard, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut caller = ai.runtime().clone().new_actor::<Caller>();
+        caller.mutate_on_sync::<TaskAnswer>(move |_actor, ctx| {
+            let _ = heard.send(ctx.message().result.clone());
+        });
+        let caller = caller.start().await;
+
+        let agent = Agent::create(&ai, AgentConfig::new("You help.")).expect("an agent");
+        // Where `before_stop` leaves the agent, with its mailbox still open.
+        agent.model.stopping.store(true, Ordering::SeqCst);
+        let agent = agent.start().await;
+
+        let order = RunTask {
+            task_id: TaskId::new(),
+            task: "anything".to_string(),
+            called_as: "helper".to_string(),
+            delegation: crate::prompt::Delegation {
+                by: TurnId::new(),
+                depth: 1,
+                call: caller.clone(),
+                keeper: None,
+                counts: crate::policy::TurnCounts::new(),
+            },
+            recorder: None,
+        };
+        caller
+            .create_envelope(Some(agent.reply_address()))
+            .send(order)
+            .await;
+
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv())
+            .await
+            .expect("the caller must be answered")
+            .expect("the caller is alive");
+        let error = answer.expect_err("a stopping agent runs nothing");
+        assert!(error.contains("stopping"), "error = {error}");
+        ai.shutdown().await.expect("shutdown");
     }
 
     #[test]

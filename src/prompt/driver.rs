@@ -348,6 +348,7 @@ impl TurnDriver {
             line: self.line.clone(),
             policy: self.policy.clone(),
             counts: self.counts.clone(),
+            keeper: None,
             audit: self.audit.clone(),
             resumed: self.resumed,
             started: Instant::now(),
