@@ -405,7 +405,10 @@ mod tests {
         std::os::unix::fs::symlink(&outside, workspace.join("linked-dir")).unwrap();
         let tool = GlobTool::new().with_root(workspace);
 
-        let result = tool.execute(json!({ "pattern": "**/*.txt" })).await.unwrap();
+        let result = tool
+            .execute(json!({ "pattern": "**/*.txt" }))
+            .await
+            .unwrap();
 
         let matches = result["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 1, "{matches:?}");
