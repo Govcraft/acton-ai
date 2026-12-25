@@ -10,6 +10,7 @@ pub mod banner;
 mod composer;
 mod editor;
 mod live;
+mod markdown;
 mod painter;
 mod question;
 pub mod render;

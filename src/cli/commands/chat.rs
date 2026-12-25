@@ -65,10 +65,12 @@ pub struct ChatArgs {
     #[arg(long = "skill-dir", short = 's', value_name = "PATH")]
     pub skill_dirs: Vec<PathBuf>,
 
-    /// Render assistant responses as formatted markdown (bold, code blocks,
-    /// lists, headings). Disables token streaming — the full response is
-    /// buffered, then rendered at once. Falls back to plain text when stdout
-    /// is piped or NO_COLOR is set.
+    /// Render assistant responses as formatted markdown at the line prompt
+    /// (`TERM=dumb` or `ACTON_AI_CHAT_UI=classic`). Disables token streaming
+    /// there: the full response is buffered, then rendered at once. Falls
+    /// back to plain text when stdout is piped or NO_COLOR is set. The
+    /// interactive chat with the input box formats answers as they stream
+    /// and does not need this flag.
     #[arg(long)]
     pub render: bool,
 }

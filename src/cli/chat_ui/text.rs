@@ -27,6 +27,10 @@ pub(crate) enum Tone {
     Bad,
     /// Something is in progress or waiting for the person.
     Busy,
+    /// Text the writer stressed lightly.
+    Emph,
+    /// Text that stands for an address.
+    Link,
 }
 
 /// A run of text in one tone.
@@ -87,13 +91,8 @@ impl Line {
     }
 
     /// Cuts the line into rows no wider than `width`, breaking between
-    /// words where it can.
-    pub(crate) fn wrap(&self, width: usize) -> Vec<Line> {
-        self.wrap_with_indent(width, 0)
-    }
-
-    /// As [`wrap`](Self::wrap), with every row after the first indented, so
-    /// a wrapped list item or tool line stays visibly one thing.
+    /// words where it can. Every row after the first is indented, so a
+    /// wrapped list item or tool line stays visibly one thing.
     pub(crate) fn wrap_with_indent(&self, width: usize, indent: usize) -> Vec<Line> {
         let width = width.max(1);
         // An indent that leaves no room for text is not worth keeping.
@@ -254,11 +253,6 @@ pub(crate) fn printable(text: &str) -> String {
     out
 }
 
-/// As [`printable`], for text of several lines: the line breaks are kept.
-pub(crate) fn printable_lines(text: &str) -> String {
-    text.lines().map(printable).collect::<Vec<_>>().join("\n")
-}
-
 /// Shortens `text` to at most `max` columns, ending in an ellipsis when
 /// something was cut. What comes back is printable.
 pub(crate) fn truncate(text: &str, max: usize) -> String {
@@ -310,17 +304,10 @@ mod tests {
     use super::*;
 
     fn rows(line: &Line, width: usize) -> Vec<String> {
-        line.wrap(width).iter().map(Line::text).collect()
-    }
-
-    #[test]
-    fn printable_lines_keeps_the_breaks_and_drops_escape_sequences() {
-        let cleaned = printable_lines("# Title\r\n\x1b]0;owned\x07text\n\tcode\x1b[2J");
-        assert_eq!(
-            cleaned,
-            "# Title\n\u{fffd}]0;owned\u{fffd}text\n    code\u{fffd}[2J"
-        );
-        assert!(!cleaned.contains('\x1b'));
+        line.wrap_with_indent(width, 0)
+            .iter()
+            .map(Line::text)
+            .collect()
     }
 
     #[test]
@@ -342,7 +329,7 @@ mod tests {
     fn no_row_is_wider_than_the_terminal() {
         let line = Line::plain("a".repeat(50)).with(Tone::Dim, " and 東京東京東京東京東京 too");
         for width in [1, 2, 7, 10, 33] {
-            for row in line.wrap(width) {
+            for row in line.wrap_with_indent(width, 0) {
                 assert!(row.width() <= width.max(2), "{width}: {:?}", row.text());
             }
         }
@@ -359,7 +346,7 @@ mod tests {
     #[test]
     fn tones_survive_wrapping() {
         let line = Line::of(Tone::Strong, "bash").with(Tone::Dim, " cargo test --workspace");
-        let wrapped = line.wrap(12);
+        let wrapped = line.wrap_with_indent(12, 0);
         assert_eq!(wrapped[0].0[0].tone, Tone::Strong);
         assert_eq!(wrapped[1].0[0].tone, Tone::Dim);
     }
