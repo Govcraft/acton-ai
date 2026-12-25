@@ -2,6 +2,7 @@
 
 use super::results::{percent, points, CaseResult, Comparison, Results};
 use super::trial::seconds;
+use crate::accounting::pricing::Usd;
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -71,7 +72,7 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
         summary.input_tokens, summary.output_tokens
     );
     if let Some(cost) = summary.cost_usd {
-        let _ = write!(text, ", cost ${cost:.4}");
+        let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
     }
     let _ = writeln!(
         text,
@@ -279,6 +280,16 @@ mod tests {
              \x20 the dataset file has changed since the baseline\n\
              results: out/results.json\n"
         );
+    }
+
+    #[test]
+    fn a_cost_under_a_ten_thousandth_of_a_dollar_is_not_shown_as_free() {
+        let mut results = results();
+        results.summary.cost_usd = Some(0.000_012);
+
+        let text = render(&results, None);
+
+        assert!(text.contains(", cost $0.000012, "), "{text}");
     }
 
     #[test]

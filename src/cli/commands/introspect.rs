@@ -350,6 +350,8 @@ fn write_status_plain(
     output: &OutputWriter,
     report: &crate::introspection::StatusReport,
 ) -> Result<(), CliError> {
+    use crate::accounting::pricing::Usd;
+
     output.write_line(&format!(
         "{} (pid {}, acton-ai {}), up {}",
         report.app_name,
@@ -418,20 +420,20 @@ fn write_status_plain(
             usage.requests, usage.input_tokens, usage.output_tokens,
         ))?;
         match usage.total_cost_usd {
-            Some(cost) => output.write_line(&format!("  cost: ${cost:.4}"))?,
+            Some(cost) => output.write_line(&format!("  cost: {}", Usd::from_dollars(cost)))?,
             // Never "$0.00": unpriced is not free, it is unknown, and the
             // difference matters to whoever is watching the bill.
             None => output.write_line("  cost: unpriced (no [pricing] configured)")?,
         }
         if let Some(budget) = &usage.budget {
-            let spent = budget.total_spent_microusd as f64 / 1_000_000.0;
+            let spent = Usd::from_microusd(budget.total_spent_microusd);
             match budget.total_limit_microusd {
                 Some(limit) => output.write_line(&format!(
-                    "  budget: ${spent:.4} of ${:.4}{}",
-                    limit as f64 / 1_000_000.0,
+                    "  budget: {spent} of {}{}",
+                    Usd::from_microusd(limit),
                     if budget.exceeded { "  [EXCEEDED]" } else { "" },
                 ))?,
-                None => output.write_line(&format!("  budget: ${spent:.4} spent"))?,
+                None => output.write_line(&format!("  budget: {spent} spent"))?,
             }
         }
     }
