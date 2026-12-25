@@ -213,6 +213,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names the step to do next, the one in progress or else the first pending
   one, instead of `"recorded"` again. A plan with a new step, status or note
   is recorded as before. `Plan::next_open()` returns that step.
+- `edit_file` answers an edit it cannot make with what the file holds. When
+  `old_string` is not in the file, the error quotes the lines that differ
+  from it only in whitespace, or says that `new_string` is already there, or
+  quotes the closest lines, each with line numbers. When `old_string` and
+  `new_string` are the same, it says that nothing would change and whether
+  the file already has that text. When `old_string` is found more than once,
+  it names the lines. A `replace_all` that changed whole words in some places
+  and parts of longer words in others still makes the edit, and adds a
+  `warning` to its result naming those words. In live benchmark runs a model
+  sent one edit whose text was not in the file six times, and one whose old
+  and new text were the same seven times.
 - The CLI exits with the new code 9, `no_progress`, when a run is stopped for
   repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
   so a script can tell a run that was lost from one that was still working
