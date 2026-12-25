@@ -37,6 +37,9 @@ rustup target add x86_64-unknown-linux-musl
 cargo build -p acton-ai --release --target x86_64-unknown-linux-musl
 ```
 
+On an arm64 machine use `aarch64-unknown-linux-musl`, and first run
+`export CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics`.
+
 The model is written `provider/model`. `anthropic/...`, `openai/...` and
 `ollama/...` use acton-ai's built-in providers. For any other
 OpenAI-compatible endpoint, give its address and the variable that holds its

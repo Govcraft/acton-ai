@@ -66,12 +66,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang musl-tools
 
-      - name: Let the static arm64 binary run on kernels with 64 KB pages
+      - name: Set up jemalloc for static arm64 Linux
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        # jemalloc fixes the largest page size it supports when it is built,
-        # and takes the build machine's, 4 KB, unless told otherwise. It
-        # stops at startup on a kernel with larger pages.
-        run: echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
+        # Page size: jemalloc fixes the largest one it supports when it is
+        # built, and takes the build machine's, 4 KB, unless told otherwise.
+        # It stops at startup on a kernel with larger pages.
+        #
+        # Atomics: GCC calls helpers that need a function musl's shared
+        # library does not export, so jemalloc's configure script fails to
+        # link its test and concludes there are none. The flag writes the
+        # operations inline.
+        run: |
+          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
+          echo "CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics" >> "$GITHUB_ENV"
 
       - name: Build release binary
         run: cargo build -p acton-ai --release --target ${{ matrix.target }}
