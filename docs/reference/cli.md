@@ -396,8 +396,11 @@ configuration stay in the record. In the input, values marked as credentials
 are replaced with `[redacted]`:
 
 - the API keys of the providers in your configuration, wherever they appear
-- a value after `Bearer` or `Basic`, and one that begins like a well-known
-  key, such as `sk-`, `ghp_` or a JSON Web Token
+- a value after `Bearer` or `Basic` that does not read as a word (it has a
+  digit, `=`, `+`, `/` or capitals part of the way through) or that follows
+  `Authorization`, so "a basic question" stays as written
+- a value that begins like a well-known key, such as `sk-`, `ghp_` or a
+  JSON Web Token
 - `NAME=VALUE`, `"name": "value"` and a parameter with a name like a
   credential, and `name: value` for names such as `password` or `x-api-key`
 - the user, password and credential parameters of a URL

@@ -320,11 +320,26 @@ const SECRET_LABELS: [&str; 5] = [
     "cookie",
 ];
 
+/// Whether a value reads as an ordinary word: letters only, all in one
+/// case or with a capital at the front. A credential has a digit in it, or
+/// `=`, `+` or `/`, or capitals part of the way through.
+fn reads_as_a_word(value: &str) -> bool {
+    let letter = |c: char| c.is_alphabetic() || c == '-';
+    let Some(first) = value.chars().next().filter(|c| c.is_alphabetic()) else {
+        return false;
+    };
+    let rest = &value[first.len_utf8()..];
+    value.chars().all(letter)
+        && (rest.chars().all(|c| c.is_lowercase() || c == '-')
+            || value.chars().all(|c| c.is_uppercase() || c == '-'))
+}
+
 /// Removes credentials from text a person or a program wrote, and leaves
 /// the rest exactly as it was.
 ///
 /// Removed: each of `known` wherever it appears, a value after `Bearer` or
-/// `Basic`, a value that begins the way a well-known credential does,
+/// `Basic` unless it reads as a word and no `Authorization` label comes
+/// first, a value that begins the way a well-known credential does,
 /// `NAME=VALUE` and `"name": "value"` with a name like a credential,
 /// `name: value` where the name is unmistakable, and the credentials a URL
 /// carries. A value that only looks generated is kept and counted: in a
@@ -337,7 +352,8 @@ pub(super) fn prose(text: &str, known: &[String]) -> Prose {
     use std::sync::LazyLock;
 
     static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{8,})").expect("a valid pattern")
+        Regex::new(r"(?i)\b(authorization\s*[:=]\s*)?((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{8,})")
+            .expect("a valid pattern")
     });
     static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"("([^"\\]{1,64})"\s*:\s*")([^"\\]+)(")"#).expect("a valid pattern")
@@ -356,11 +372,18 @@ pub(super) fn prose(text: &str, known: &[String]) -> Prose {
         cleaned = cleaned.replace(secret.as_str(), REDACTED);
     }
     let cleaned = SCHEME.replace_all(&cleaned, |found: &Captures<'_>| {
-        removed += 1;
         // A full stop after the value ends the sentence, not the value.
-        let value = &found[2];
-        let stop = &value[value.trim_end_matches('.').len()..];
-        format!("{}{REDACTED}{stop}", &found[1])
+        let value = found[3].trim_end_matches('.');
+        // "A basic question" and "bearer instruments" are English. What
+        // follows the word is a credential when a header says so, or when
+        // it does not read as a word.
+        if found.get(1).is_none() && reads_as_a_word(value) {
+            return found[0].to_string();
+        }
+        removed += 1;
+        let label = found.get(1).map_or("", |label| label.as_str());
+        let stop = &found[3][value.len()..];
+        format!("{label}{}{REDACTED}{stop}", &found[2])
     });
     let cleaned = QUOTED.replace_all(&cleaned, |found: &Captures<'_>| {
         if is_secret_name(&found[2]) && &found[3] != REDACTED {
@@ -467,6 +490,14 @@ mod tests {
                 "curl -H 'Authorization: Bearer [redacted]' https://api.example.com/v1",
             ),
             (
+                "Authorization: Basic dXNlcjpwYXNzd29yZA== and authorization: bearer plainlookingword",
+                "Authorization: Basic [redacted] and authorization: bearer [redacted]",
+            ),
+            (
+                "It sent Bearer AbCdEfGhIjKlMnOp, then basic dXNlcjpwYXNz.",
+                "It sent Bearer [redacted], then basic [redacted].",
+            ),
+            (
                 "It says 401 for Bearer abc123def456ghi789. Then it stops.",
                 "It says 401 for Bearer [redacted]. Then it stops.",
             ),
@@ -498,6 +529,9 @@ mod tests {
     #[test]
     fn prose_that_only_mentions_credentials_is_left_as_written() {
         for written in [
+            "I have a basic question about billing.",
+            "Basic understanding of bearer instruments is assumed. BASIC PROGRAMMING too.",
+            "The bearer certificates-of-deposit desk said so.",
             "The key: understanding recursion. What is a token: a unit of text?",
             "Reset my password please, the auth page says max_tokens=100.",
             "Why does https://shop.example.com/orders/1234?page=2 time out?",
