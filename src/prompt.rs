@@ -2332,6 +2332,20 @@ impl CompactionGate {
             "compacted conversation history to stay within the context window",
         );
 
+        use crate::memory::EarlierBriefingFate as Fate;
+        match plan.earlier_briefing_after(&summary) {
+            Fate::None | Fate::Kept | Fate::Rewritten => {}
+            Fate::KeptBesideALossyRewrite => tracing::warn!(
+                "the model was asked to fold the earlier summary into a new one and left \
+                 most of its names and figures out; kept the earlier summary beside it",
+            ),
+            Fate::LostToALossyRewrite => tracing::warn!(
+                "the earlier summary had grown past half the context window, and the one \
+                 that replaced it left most of its names and figures out; some earlier \
+                 findings are no longer in the conversation",
+            ),
+        }
+
         let record = crate::memory::CompactionRecord {
             summary: plan.briefing(&summary),
             outcome,

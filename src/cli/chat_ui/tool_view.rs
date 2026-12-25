@@ -18,7 +18,8 @@ use super::text::{count, truncate, Line, Tone};
 
 /// The most rows of a diff shown under an edit.
 const DIFF_ROWS: usize = 16;
-/// The most rows of a command's output shown under it.
+/// The most rows of a command's output shown under it. The model is told
+/// this number, in [`super::SCREEN_NOTE`]: it is what the person sees.
 const OUTPUT_ROWS: usize = 5;
 /// The most characters of the reason a call failed.
 const REASON_CHARS: usize = 400;
@@ -637,5 +638,13 @@ mod tests {
         assert!(view.failed);
         assert_eq!(view.body[0].text(), "path is outside the project");
         assert_eq!(view.body[0].0[0].tone, Tone::Bad);
+    }
+    #[test]
+    fn the_model_is_told_how_much_of_a_commands_output_the_person_sees() {
+        let told = format!("more than {OUTPUT_ROWS} lines");
+        assert!(
+            crate::cli::chat_ui::SCREEN_NOTE.contains(&told),
+            "the note to the model must say {told:?}"
+        );
     }
 }

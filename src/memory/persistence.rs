@@ -597,6 +597,92 @@ pub async fn save_compaction(
     .await
 }
 
+/// What one turn of a session leaves to save, in the order it happened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionTurn {
+    /// The session the turn belongs to. Its last-active time moves with the
+    /// turn.
+    pub session: String,
+    /// The conversation behind the session.
+    pub conversation_id: ConversationId,
+    /// What was sent: the user's message.
+    pub asked: Vec<Message>,
+    /// The summaries the turn made, as the
+    /// [`Conversation`](crate::conversation::Conversation) handed them back.
+    pub compactions: Vec<crate::memory::CompactionRecord>,
+    /// What came back. Empty for a turn that was stopped or failed before
+    /// it answered.
+    pub answered: Vec<Message>,
+}
+
+impl SessionTurn {
+    /// How many rows saving the turn adds.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.asked.len() + self.compactions.len() + self.answered.len()
+    }
+}
+
+/// Saves one turn of a session, whole or not at all, and marks the session
+/// active at `now`.
+///
+/// The rows go in as [`save_message`] and [`save_compaction`] would write
+/// them one by one: what was sent, then each summary with the number of
+/// earlier messages it replaced, then the answer. That order, and those
+/// counts, are what make [`load_conversation_history`] return the session
+/// as it was left. Here they are one transaction, so a turn cut short by a
+/// crash or a full disk leaves no question without its summary or answer,
+/// and another process reading the session never sees half a turn.
+///
+/// Returns the number of rows added.
+///
+/// # Errors
+///
+/// A busy error when another process holds the database for longer than
+/// [`BUSY_WAIT`], and otherwise the failure of the first row that could not
+/// be written. Nothing of the turn is kept in either case.
+pub async fn save_session_turn(
+    conn: &Connection,
+    turn: &SessionTurn,
+    now: EventTime,
+) -> Result<usize, PersistenceError> {
+    const OPERATION: &str = "save_session_turn";
+    let failed = |e: libsql::Error| {
+        if is_busy(&e) {
+            PersistenceError::busy("save the turn", BUSY_WAIT.as_secs())
+        } else {
+            PersistenceError::transaction_failed(format!("{OPERATION}: {e}"))
+        }
+    };
+
+    // The write lock is taken before the first row, so the wait for another
+    // process happens once, here, and not part-way through the turn.
+    let work = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(failed)?;
+
+    for message in &turn.asked {
+        insert_message(&work, &turn.conversation_id, message, None).await?;
+    }
+    for record in &turn.compactions {
+        insert_message(
+            &work,
+            &turn.conversation_id,
+            &record.as_message(),
+            Some(record.elided_prefix_len),
+        )
+        .await?;
+    }
+    for message in &turn.answered {
+        insert_message(&work, &turn.conversation_id, message, None).await?;
+    }
+    touch_session(&work, &turn.session, now).await?;
+
+    work.commit().await.map_err(failed)?;
+    Ok(turn.rows())
+}
+
 async fn insert_message(
     conn: &Connection,
     conversation_id: &ConversationId,
@@ -2746,6 +2832,173 @@ CREATE TABLE IF NOT EXISTS sessions (
             .await
             .expect("re-initializing an upgraded database succeeds");
         assert_eq!(table_columns(&conn, "sessions").await.unwrap(), columns);
+    }
+
+    /// A turn of the session `name`: a question, the summaries it made and
+    /// an answer.
+    fn turn(
+        name: &str,
+        conversation_id: &ConversationId,
+        asked: &str,
+        summaries: &[(&str, usize)],
+        answered: Option<&str>,
+    ) -> SessionTurn {
+        SessionTurn {
+            session: name.to_string(),
+            conversation_id: conversation_id.clone(),
+            asked: vec![Message::user(asked)],
+            compactions: summaries
+                .iter()
+                .map(|(summary, elided)| crate::memory::CompactionRecord {
+                    summary: (*summary).to_string(),
+                    outcome: crate::memory::CompactionOutcome {
+                        messages_before: elided + 1,
+                        messages_after: 1,
+                        tokens_before: 100,
+                        tokens_after: 10,
+                        messages_elided: *elided,
+                    },
+                    elided_prefix_len: *elided,
+                })
+                .collect(),
+            answered: answered.map(Message::assistant).into_iter().collect(),
+        }
+    }
+
+    async fn texts(conn: &Connection, conversation_id: &ConversationId) -> Vec<String> {
+        load_conversation_messages(conn, conversation_id)
+            .await
+            .expect("the messages load")
+            .iter()
+            .map(|message| message.text().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_saved_in_the_order_it_happened_and_marks_the_session_active() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .unwrap();
+
+        let first = turn("api", &conversation, "one?", &[], Some("one."));
+        let rows = save_session_turn(&conn, &first, at("2026-12-25T10:00:00Z"))
+            .await
+            .expect("the turn is saved");
+        assert_eq!(rows, 2);
+        // The second turn summarized everything before its own question.
+        let second = turn(
+            "api",
+            &conversation,
+            "two?",
+            &[("what came before", 3)],
+            Some("two."),
+        );
+        let rows = save_session_turn(&conn, &second, at("2026-12-25T11:30:00Z"))
+            .await
+            .expect("the turn is saved");
+        assert_eq!(rows, 3);
+
+        // Every row is there, the summary between the question and its
+        // answer, which is where it happened.
+        let saved = texts(&conn, &conversation).await;
+        assert_eq!(saved.len(), 5);
+        assert_eq!(saved[..3], ["one?", "one.", "two?"]);
+        assert!(saved[3].contains("what came before"), "{}", saved[3]);
+        assert_eq!(saved[4], "two.");
+        // Read back to continue, the summary stands in for the three
+        // messages it covers.
+        let resumed = load_conversation_history(&conn, &conversation)
+            .await
+            .unwrap();
+        assert_eq!(resumed.len(), 2);
+        assert!(resumed[0].text().contains("what came before"));
+        assert_eq!(resumed[1].text(), "two.");
+
+        let session = resolve_session(&conn, "api").await.unwrap().unwrap();
+        assert_eq!(session.last_active, "2026-12-25 11:30:00");
+        assert_eq!(session.message_count, 5);
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_before_its_answer_saves_what_was_sent() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .unwrap();
+
+        let stopped = turn("api", &conversation, "one?", &[], None);
+        let rows = save_session_turn(&conn, &stopped, at("2026-12-25T10:00:00Z"))
+            .await
+            .expect("the turn is saved");
+
+        assert_eq!(rows, 1);
+        assert_eq!(texts(&conn, &conversation).await, ["one?"]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_cannot_be_saved_whole_is_not_saved_at_all() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .unwrap();
+        save_session_turn(
+            &conn,
+            &turn("api", &conversation, "one?", &[], Some("one.")),
+            at("2026-12-25T10:00:00Z"),
+        )
+        .await
+        .unwrap();
+        // The database refuses the answer of the next turn, after it has
+        // taken the question and the summary.
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_answers BEFORE INSERT ON messages
+             WHEN NEW.role = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'no room for an answer'); END;",
+        )
+        .await
+        .unwrap();
+
+        let refused = save_session_turn(
+            &conn,
+            &turn(
+                "api",
+                &conversation,
+                "two?",
+                &[("what came before", 3)],
+                Some("two."),
+            ),
+            at("2026-12-25T11:30:00Z"),
+        )
+        .await
+        .expect_err("the turn cannot be saved");
+        assert!(
+            refused.to_string().contains("no room for an answer"),
+            "{refused}"
+        );
+
+        // Not the question, not the summary, and the session was not
+        // touched: it reads back as the first turn left it.
+        assert_eq!(texts(&conn, &conversation).await, ["one?", "one."]);
+        let session = resolve_session(&conn, "api").await.unwrap().unwrap();
+        assert_eq!(session.last_active, "2026-12-25 10:00:00");
+
+        // The connection is not left inside the failed transaction: once
+        // the database takes answers again, the same turn saves.
+        conn.execute("DROP TRIGGER refuse_answers", ())
+            .await
+            .unwrap();
+        save_session_turn(
+            &conn,
+            &turn("api", &conversation, "two?", &[], Some("two.")),
+            at("2026-12-25T11:31:00Z"),
+        )
+        .await
+        .expect("the turn saves once the database takes it");
+        assert_eq!(
+            texts(&conn, &conversation).await,
+            ["one?", "one.", "two?", "two."]
+        );
     }
 
     #[test]

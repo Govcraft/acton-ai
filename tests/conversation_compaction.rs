@@ -32,7 +32,7 @@ use acton_ai::memory::persistence::{
 };
 use acton_ai::memory::{
     CompactionConfig, ContextWindow, ContextWindowConfig, PersistenceConfig, TruncationStrategy,
-    COMPACTION_NOTICE, COMPACTION_PROMPT,
+    BRIEFING_CONTINUES, COMPACTION_CONTINUES_PROMPT, COMPACTION_NOTICE, COMPACTION_PROMPT,
 };
 use acton_ai::prelude::*;
 use acton_ai::types::AgentId;
@@ -204,6 +204,61 @@ async fn a_long_conversation_pays_for_each_summary_once() {
     // The model was sent the whole of that on the last turn, and no more.
     let last_request = client.asked().pop().expect("a request");
     assert!(!text_of(&last_request).contains("ANSWER-01"));
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_later_summary_does_not_lose_what_an_earlier_one_held() {
+    // The model here writes each summary about what it was just shown and
+    // repeats nothing of the summary before it, as a small model does. A
+    // later summary used to take the earlier one's place, so all but the
+    // last were gone, and with them whatever only they held.
+    let client = Arc::new(Talker::default());
+    let ai = runtime_with(client.clone(), "conversation-compaction-carried").await;
+    let conv = ai.conversation().build().await;
+
+    for turn in 1..=TURNS {
+        conv.send(question(turn)).await.expect("the turn answers");
+    }
+    let requests = client.summaries();
+    assert!(requests.len() >= 3, "{} summaries", requests.len());
+
+    // Every summary is still in the conversation, word for word and in the
+    // order they were written.
+    let history = conv.history();
+    let briefing = history[0].content.to_text().into_owned();
+    let mut from = 0;
+    for nth in 1..=requests.len() {
+        let summary = format!("SUMMARY-{nth:02}: they talked.");
+        let at = briefing[from..]
+            .find(&summary)
+            .unwrap_or_else(|| panic!("{summary} is gone from: {briefing}"));
+        from += at + summary.len();
+    }
+    assert_eq!(briefing.matches(COMPACTION_NOTICE).count(), 1);
+    assert_eq!(
+        briefing.matches(BRIEFING_CONTINUES).count(),
+        requests.len() - 1
+    );
+
+    // The first summary was asked for as before. Each later one was shown
+    // the earlier ones whole and told that they stay.
+    assert!(!requests[0].contains(COMPACTION_CONTINUES_PROMPT));
+    for (nth, request) in requests.iter().enumerate().skip(1) {
+        assert!(request.contains(COMPACTION_CONTINUES_PROMPT), "{nth}");
+        for earlier in 1..=nth {
+            assert_eq!(
+                request
+                    .matches(&format!("SUMMARY-{earlier:02}: they talked."))
+                    .count(),
+                1,
+                "request {nth} holds summary {earlier} once"
+            );
+        }
+        // It is handed over as a briefing, not as something the user said.
+        assert!(!request.contains(COMPACTION_NOTICE), "{nth}");
+    }
 
     ai.shutdown().await.expect("clean shutdown");
 }
