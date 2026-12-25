@@ -442,7 +442,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
     });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
-        actor.model.screen.withdrawn(ctx.message().ticket);
+        let now = actor.model.clock.now();
+        actor.model.screen.withdrawn(ctx.message().ticket, now);
         Reply::pending(answer(actor.model.settle()))
     });
 }

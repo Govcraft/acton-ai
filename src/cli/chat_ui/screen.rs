@@ -204,6 +204,9 @@ pub(crate) struct Screen {
     composer: Composer,
     /// Messages entered while the loop was busy, oldest first.
     queued: VecDeque<String>,
+    /// Whether the queue is held back because the last turn failed. With a
+    /// provider that is down, each queued message would fail in its turn.
+    held: bool,
     /// Whether the loop is working on a message or command.
     busy: bool,
     turn: Option<Turn>,
@@ -246,6 +249,7 @@ impl Screen {
             facts,
             composer: Composer::with_history(history),
             queued: VecDeque::new(),
+            held: false,
             busy: false,
             turn: None,
             muted: false,
@@ -299,9 +303,13 @@ impl Screen {
     // The loop
     // ---------------------------------------------------------------------
 
-    /// The loop is ready for the next message. A queued one goes now.
+    /// The loop is ready for the next message. A queued one goes now,
+    /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
+        if self.held {
+            return;
+        }
         if let Some(next) = self.queued.pop_front() {
             self.submit(next);
         }
@@ -353,6 +361,9 @@ impl Screen {
         if ended == Ended::Stopped {
             self.muted = true;
         }
+        // A turn that worked, or one the person stopped, lets the queue go
+        // on. One that failed holds it.
+        self.held = ended == Ended::Failed;
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -540,7 +551,7 @@ impl Screen {
     }
 
     /// The call a question was about has been abandoned.
-    pub(crate) fn withdrawn(&mut self, ticket: u64) {
+    pub(crate) fn withdrawn(&mut self, ticket: u64, now: Instant) {
         let Some(at) = self
             .asking
             .iter()
@@ -553,10 +564,26 @@ impl Screen {
             ticket,
             answer: Answer::No,
         });
+        if at == 0 {
+            // The question changed under the person's hand. A key on its
+            // way to the one that left must not answer the one that took
+            // its place, so that one waits as long as it would for someone
+            // in the middle of typing.
+            self.next_question(now, true);
+        }
     }
 
-    /// Answers the question on top. The next one's own wait for quiet starts
-    /// now, when it reaches the top.
+    /// Another question has reached the top. Its own wait for quiet starts
+    /// now, and nothing chosen for the one before it carries over.
+    fn next_question(&mut self, now: Instant, unexpected: bool) {
+        if let Some(next) = self.asking.front_mut() {
+            next.asked = now;
+            next.typing = unexpected;
+            next.chosen = None;
+        }
+    }
+
+    /// Answers the question on top.
     fn answer(&mut self, answer: Answer, now: Instant) {
         let Some(asking) = self.asking.pop_front() else {
             return;
@@ -582,11 +609,7 @@ impl Screen {
         {
             tool.began = now;
         }
-        if let Some(next) = self.asking.front_mut() {
-            next.asked = now;
-            next.typing = false;
-            next.chosen = None;
-        }
+        self.next_question(now, false);
     }
 
     // ---------------------------------------------------------------------
@@ -642,9 +665,18 @@ impl Screen {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         if let Some(asking) = self.asking.front_mut() {
-            if asking.chosen.take().is_some() {
-                // A key right behind the answer: they were typing, not
-                // answering. From here the question waits for them to stop.
+            if let Some((answer, _)) = asking.chosen.take() {
+                // Enter after the choice confirms it, as it would at most
+                // prompts. Not when it came in one read with other keys:
+                // that is pasted text, not a person confirming.
+                let plain = !(control || alt || shift);
+                if key.code == KeyCode::Enter && plain && !self.burst {
+                    self.answer(answer, at);
+                    return;
+                }
+                // Any other key right behind the answer: they were typing,
+                // not answering. From here the question waits for them to
+                // stop.
                 asking.typing = true;
                 asking.asked = at;
                 return;
@@ -773,6 +805,13 @@ impl Screen {
             return;
         }
         let Some(text) = self.composer.take() else {
+            // Enter on an empty box lets a held queue go.
+            if self.held && !self.busy {
+                if let Some(next) = self.queued.pop_front() {
+                    self.held = false;
+                    self.submit(next);
+                }
+            }
             return;
         };
         self.effects.push(Effect::Remember(text.clone()));
@@ -937,10 +976,12 @@ impl Screen {
         rows.push(Line::new());
 
         if !self.queued.is_empty() {
-            rows.push(Line::dim(truncate(
-                "  queued · sends when this is done · ↑ takes the last one back",
-                room,
-            )));
+            let what = if self.held && !self.busy {
+                "  not sent, the last turn failed · enter sends · ↑ takes the last one back"
+            } else {
+                "  queued · sends when this is done · ↑ takes the last one back"
+            };
+            rows.push(Line::dim(truncate(what, room)));
             for message in &self.queued {
                 let first = message.lines().next().unwrap_or_default();
                 rows.push(
@@ -1107,7 +1148,8 @@ impl Screen {
         // time and the reminders about keys go when there is no room.
         let full = self.turn_status(turn, now, true);
         let keys = Line::dim("enter queues · alt+enter new line");
-        if full.width() + 2 + keys.width() <= room {
+        // The box takes no keys while a question is up.
+        if self.asking.is_empty() && full.width() + 2 + keys.width() <= room {
             spread(full, keys, room)
         } else if full.width() <= room {
             full
@@ -1191,7 +1233,13 @@ impl Screen {
                 format!(" · turn {}", elapsed(turn_for.as_secs())),
             );
         }
-        row.push(Tone::Dim, " · esc to stop");
+        // With a question up, Esc answers it and the turn goes on.
+        let esc = if self.asking.is_empty() {
+            " · esc to stop"
+        } else {
+            " · esc says no"
+        };
+        row.push(Tone::Dim, esc);
         row
     }
 }
@@ -1811,7 +1859,7 @@ mod tests {
         let mut screen = screen();
         screen.asked(7, &invocation("bash"), start);
         screen.take_effects();
-        screen.withdrawn(7);
+        screen.withdrawn(7, start);
         assert_eq!(
             screen.take_effects(),
             [Effect::Answer {
@@ -1820,8 +1868,216 @@ mod tests {
             }]
         );
         assert!(screen.frame(start).caret.is_some());
-        screen.withdrawn(7);
+        screen.withdrawn(7, start);
         assert!(screen.take_effects().is_empty(), "only answered once");
+    }
+
+    #[test]
+    fn a_key_meant_for_a_question_that_left_does_not_answer_the_next_one() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.asked(8, &invocation("write_file"), start);
+        screen.take_effects();
+
+        // The first question goes just as they press y for it.
+        let gone = start + Duration::from_secs(5);
+        screen.withdrawn(7, gone);
+        screen.take_effects();
+        screen.key(press(KeyCode::Char('y')), gone + Duration::from_millis(300));
+        settle(&mut screen, gone + Duration::from_secs(3));
+        assert!(
+            screen.take_effects().is_empty(),
+            "the y was for the question that left"
+        );
+
+        // Once they have had time to read the new one, a key answers it.
+        screen.key(press(KeyCode::Char('y')), gone + Duration::from_secs(4));
+        settle(&mut screen, gone + Duration::from_secs(5));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 8,
+            answer: Answer::Yes
+        }));
+    }
+
+    #[test]
+    fn a_choice_made_for_a_question_that_left_is_dropped() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.asked(8, &invocation("write_file"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(5);
+        screen.key(press(KeyCode::Char('a')), pressed);
+        screen.withdrawn(7, pressed);
+        screen.take_effects();
+        settle(&mut screen, pressed + Duration::from_secs(3));
+        assert!(screen.take_effects().is_empty());
+        assert!(screen.is_asking());
+    }
+
+    #[test]
+    fn enter_after_a_choice_confirms_it_at_once() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('y')), pressed);
+        assert!(screen.take_effects().is_empty(), "not before the pause");
+        screen.key(press(KeyCode::Enter), pressed + Duration::from_millis(120));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Yes
+        }));
+        assert!(!screen.is_asking());
+    }
+
+    #[test]
+    fn enter_alone_answers_nothing() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        screen.key(press(KeyCode::Enter), start + Duration::from_secs(2));
+        settle(&mut screen, start + Duration::from_secs(4));
+        assert!(screen.take_effects().is_empty());
+    }
+
+    #[test]
+    fn enter_that_arrives_with_other_keys_does_not_confirm() {
+        // A choice is waiting out its pause when pasted text arrives on a
+        // terminal that does not mark pastes: its line break is not a person
+        // confirming.
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('a')), pressed);
+        let pasted = pressed + Duration::from_millis(200);
+        screen.input(&[
+            (Event::Key(press(KeyCode::Enter)), pasted),
+            (Event::Key(press(KeyCode::Char('r'))), pasted),
+            (Event::Key(press(KeyCode::Char('m'))), pasted),
+        ]);
+        settle(&mut screen, pasted + Duration::from_secs(3));
+        assert!(screen.take_effects().is_empty());
+        assert!(screen.is_asking());
+    }
+
+    #[test]
+    fn the_status_row_says_what_esc_does_while_a_question_is_up() {
+        let start = Instant::now();
+        let mut screen = Screen::new(
+            100,
+            24,
+            Facts {
+                model: "qwen3".to_string(),
+                safety: "sandbox on".to_string(),
+                context_window: None,
+            },
+            Vec::new(),
+        );
+        screen.turn_began(start);
+        assert!(status(&screen, start).contains("esc to stop"));
+        assert!(status(&screen, start).contains("enter queues"));
+
+        screen.asked(7, &invocation("bash"), start);
+        let row = status(&screen, start + Duration::from_secs(3));
+        assert!(row.contains("Waiting for your answer"), "{row}");
+        assert!(row.contains("esc says no"), "{row}");
+        assert!(!row.contains("esc to stop"), "{row}");
+        assert!(!row.contains("enter queues"), "{row}");
+    }
+
+    #[test]
+    fn a_failed_turn_holds_the_queue_until_the_person_lets_it_go() {
+        let now = Instant::now();
+        let mut screen = screen();
+        type_text(&mut screen, "first", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.turn_began(now);
+        type_text(&mut screen, "second", now);
+        screen.key(press(KeyCode::Enter), now);
+        type_text(&mut screen, "third", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.take_effects();
+
+        // The provider is down: the turn fails.
+        screen.turn_over(Ended::Failed, now);
+        screen.ready();
+        let effects = screen.take_effects();
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Submit(_))),
+            "a queued message is not sent into the same failure"
+        );
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter().any(|row| row.contains("the last turn failed")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "  │ second"));
+
+        // A command that runs no turn does not let it go either.
+        screen.ready();
+        assert!(screen.take_effects().is_empty());
+
+        // Enter on the empty box sends the next one. The rest follow when
+        // that turn works.
+        screen.key(press(KeyCode::Enter), now);
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::Submit("second".to_string())));
+        assert!(!effects.contains(&Effect::Submit("third".to_string())));
+        screen.turn_began(now);
+        screen.turn_over(Ended::Completed, now);
+        screen.ready();
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("third".to_string())));
+    }
+
+    #[test]
+    fn a_retry_that_works_lets_the_queue_go() {
+        let now = Instant::now();
+        let mut screen = screen();
+        type_text(&mut screen, "first", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.turn_began(now);
+        type_text(&mut screen, "second", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.turn_over(Ended::Failed, now);
+        screen.ready();
+        screen.take_effects();
+
+        type_text(&mut screen, "/retry", now);
+        screen.key(press(KeyCode::Enter), now);
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("/retry".to_string())));
+        screen.turn_began(now);
+        screen.turn_over(Ended::Completed, now);
+        screen.ready();
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("second".to_string())));
+    }
+
+    #[test]
+    fn a_stopped_turn_does_not_hold_the_queue() {
+        let now = Instant::now();
+        let mut screen = screen();
+        type_text(&mut screen, "first", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.turn_began(now);
+        type_text(&mut screen, "second", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.take_effects();
+        screen.turn_over(Ended::Stopped, now);
+        screen.ready();
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("second".to_string())));
     }
 
     #[test]

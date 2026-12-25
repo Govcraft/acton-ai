@@ -31,7 +31,11 @@ pub fn render_to_stdout(markdown: &str) {
 
 /// Markdown as styled text for a terminal `width` columns wide, for a
 /// caller that does its own writing. Plain when colours are off.
+///
+/// The text is a model's, so control characters are taken out of it first:
+/// the only escape sequences in what comes back are the renderer's own.
 pub(super) fn render_to_string(markdown: &str) -> String {
+    let markdown = &super::text::printable_lines(markdown);
     if !OutputWriter::use_colors() {
         return markdown.to_string();
     }

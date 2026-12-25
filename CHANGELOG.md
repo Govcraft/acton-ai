@@ -354,7 +354,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - An approval question is answered with one key from the same screen. The
     key counts only when the keyboard was quiet before it and stays quiet
     after it, so a message being typed as the question appears does not
-    answer it. "Always" waits a second before it counts.
+    answer it. "Always" waits a second before it counts. Enter after the
+    key confirms it at once.
+  - When a turn fails, messages still queued are not sent into the same
+    failure. They wait until a turn works or you press Enter on the empty
+    box.
   - Log lines no longer print into the chat. They go to
     `<data dir>/acton-ai/logs/chat.log`, and the chat says on its way out
     when there were any.

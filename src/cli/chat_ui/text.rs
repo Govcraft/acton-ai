@@ -254,6 +254,11 @@ pub(crate) fn printable(text: &str) -> String {
     out
 }
 
+/// As [`printable`], for text of several lines: the line breaks are kept.
+pub(crate) fn printable_lines(text: &str) -> String {
+    text.lines().map(printable).collect::<Vec<_>>().join("\n")
+}
+
 /// Shortens `text` to at most `max` columns, ending in an ellipsis when
 /// something was cut. What comes back is printable.
 pub(crate) fn truncate(text: &str, max: usize) -> String {
@@ -306,6 +311,16 @@ mod tests {
 
     fn rows(line: &Line, width: usize) -> Vec<String> {
         line.wrap(width).iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn printable_lines_keeps_the_breaks_and_drops_escape_sequences() {
+        let cleaned = printable_lines("# Title\r\n\x1b]0;owned\x07text\n\tcode\x1b[2J");
+        assert_eq!(
+            cleaned,
+            "# Title\n\u{fffd}]0;owned\u{fffd}text\n    code\u{fffd}[2J"
+        );
+        assert!(!cleaned.contains('\x1b'));
     }
 
     #[test]
