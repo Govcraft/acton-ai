@@ -50,6 +50,32 @@ and replaces it with `[redacted]` if it turns up in either output file
 anyway. A process in the container can still read the key from acton-ai's
 own environment under `/proc`, so use a key you would give the task.
 
+### A model server on your own machine
+
+Inside a task's container, `localhost` is the container. To let the run reach
+a model server that listens on the host's loopback address, put the container
+on the host's network with a small compose file:
+
+```yaml
+# host-net.yaml
+services:
+  main:
+    network_mode: host
+```
+
+```sh
+export LOCAL_KEY=unused       # any value, if the server asks for no key
+harbor run -d terminal-bench@2.0 \
+    --agent acton_ai_harbor:ActonAI \
+    -m local/my-model \
+    --ak api_base=http://127.0.0.1:8080/v1 \
+    --ak api_key_env=LOCAL_KEY \
+    --extra-docker-compose host-net.yaml
+```
+
+The container can then reach everything else on the host's loopback address
+too, so do this only with tasks you trust.
+
 ## Options
 
 Each is passed as `--ak name=value`.
@@ -102,11 +128,11 @@ task's time limit leaves them as they stood, with `meta.status` still
 
 ## Requirements and limits
 
-- **Not yet run end to end.** The adapter is tested against Harbor 0.31.0's
-  own classes and models with a stand-in container. No `harbor run` in Docker
-  against a live model has been done with it yet, so expect rough edges on a
-  first real run and please report them.
-
+- Run end to end with Harbor 0.31.0 on rootless Podman's Docker-compatible
+  socket, against a local model: a small task of our own and Terminal-Bench
+  2.0 tasks, plus a run with the provider down and one stopped at the time
+  limit. Docker's own daemon and hosted providers have not been tried yet.
+  Please report any rough edges.
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
 - Release binaries are built for Linux on x86-64 and arm64 and need glibc
