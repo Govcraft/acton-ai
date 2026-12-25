@@ -343,10 +343,15 @@ struct Taken {
     took_all: bool,
 }
 
-/// The position of the newest user message among `runs`.
-fn newest_user_run(runs: &[&[Message]]) -> Option<usize> {
-    runs.iter()
-        .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
+/// The position among `runs` of the message that must be kept: `request` when
+/// it is there, and the newest user message otherwise.
+fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Option<usize> {
+    request
+        .and_then(|request| runs.iter().rposition(|run| run.contains(request)))
+        .or_else(|| {
+            runs.iter()
+                .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
+        })
 }
 
 /// Splits a history into runs that must not be broken apart.
@@ -479,6 +484,15 @@ impl ContextWindow {
     /// on one.
     #[must_use]
     pub fn fit_messages(&self, messages: &[Message]) -> Vec<Message> {
+        self.fit_turn(messages, None)
+    }
+
+    /// Fits a history like [`fit_messages`](Self::fit_messages), keeping
+    /// `request` in place of the newest user message.
+    ///
+    /// The prompt loop writes user messages of its own, such as a note about
+    /// a rejected tool call. The newest one is then not what the user asked.
+    pub(crate) fn fit_turn(&self, messages: &[Message], request: Option<&Message>) -> Vec<Message> {
         let available = self.available_tokens();
         let total = self.estimate_total_tokens(messages);
 
@@ -486,11 +500,15 @@ impl ContextWindow {
             messages.to_vec()
         } else {
             match self.config.truncation_strategy {
-                TruncationStrategy::KeepRecent => self.truncate_keep_recent(messages, available),
-                TruncationStrategy::KeepSystemAndRecent => {
-                    self.truncate_keep_system_and_recent(messages, available)
+                TruncationStrategy::KeepRecent => {
+                    self.truncate_keep_recent(messages, request, available)
                 }
-                TruncationStrategy::KeepEnds => self.truncate_keep_ends(messages, available),
+                TruncationStrategy::KeepSystemAndRecent => {
+                    self.truncate_keep_system_and_recent(messages, request, available)
+                }
+                TruncationStrategy::KeepEnds => {
+                    self.truncate_keep_ends(messages, request, available)
+                }
             }
         };
 
@@ -503,18 +521,19 @@ impl ContextWindow {
         run.iter().map(|msg| self.estimate_tokens(msg)).sum()
     }
 
-    /// Takes the newest user message, and whole exchanges from the end of
-    /// `runs` while they fit beside it.
+    /// Takes the request being worked on (see [`request_run`]), and whole
+    /// exchanges from the end of `runs` while they fit beside it.
     ///
     /// Exchanges from before that message are taken only when everything
     /// after it was, so what is left out is always one contiguous stretch.
     fn take_recent_exchanges(
         &self,
         runs: &[&[Message]],
+        request: Option<&Message>,
         available: usize,
         already_used: usize,
     ) -> Vec<Message> {
-        let Some(question) = newest_user_run(runs) else {
+        let Some(question) = request_run(runs, request) else {
             return self
                 .take_from_end(runs, available, already_used, true)
                 .messages;
@@ -626,14 +645,20 @@ impl ContextWindow {
     }
 
     /// Truncation strategy: keep most recent messages.
-    fn truncate_keep_recent(&self, messages: &[Message], available: usize) -> Vec<Message> {
-        self.take_recent_exchanges(&exchanges(messages), available, 0)
+    fn truncate_keep_recent(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+        available: usize,
+    ) -> Vec<Message> {
+        self.take_recent_exchanges(&exchanges(messages), request, available, 0)
     }
 
     /// Truncation strategy: keep system message + recent messages.
     fn truncate_keep_system_and_recent(
         &self,
         messages: &[Message],
+        request: Option<&Message>,
         available: usize,
     ) -> Vec<Message> {
         if messages.is_empty() {
@@ -657,6 +682,7 @@ impl ContextWindow {
         let remaining_start = if result.is_empty() { 0 } else { 1 };
         result.extend(self.take_recent_exchanges(
             &exchanges(&messages[remaining_start..]),
+            request,
             available,
             total,
         ));
@@ -664,7 +690,12 @@ impl ContextWindow {
     }
 
     /// Truncation strategy: keep first and last messages.
-    fn truncate_keep_ends(&self, messages: &[Message], available: usize) -> Vec<Message> {
+    fn truncate_keep_ends(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+        available: usize,
+    ) -> Vec<Message> {
         if messages.is_empty() {
             return Vec::new();
         }
@@ -674,23 +705,23 @@ impl ContextWindow {
             return Vec::new();
         };
         let Some(last) = rest.last() else {
-            return self.truncate_keep_recent(messages, available);
+            return self.truncate_keep_recent(messages, request, available);
         };
 
         // What has to be sent whatever else is dropped: both ends, and the
-        // newest user message when it is neither of them.
-        let question = newest_user_run(rest).filter(|&index| index + 1 < rest.len());
+        // request when it is neither of them.
+        let question = request_run(rest, request).filter(|&index| index + 1 < rest.len());
         let first_tokens = self.estimate_run_tokens(first);
         let required = first_tokens
             + self.estimate_run_tokens(last)
             + question.map_or(0, |index| self.estimate_run_tokens(rest[index]));
         if required > available {
             // Can't even fit those, fall back to recent
-            return self.truncate_keep_recent(messages, available);
+            return self.truncate_keep_recent(messages, request, available);
         }
 
         let mut result = first.to_vec();
-        result.extend(self.take_recent_exchanges(rest, available, first_tokens));
+        result.extend(self.take_recent_exchanges(rest, request, available, first_tokens));
         result
     }
 
@@ -1289,6 +1320,29 @@ mod tests {
             assert_eq!(tasks, 1, "{strategy:?}: {fitted:#?}");
             assert_eq!(fitted.last(), messages.last(), "{strategy:?}");
             assert!(fitted.len() > 4, "{strategy:?} kept too little");
+            assert!(window.estimate_total_tokens(&fitted) <= 400, "{strategy:?}");
+            assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
+        }
+    }
+
+    /// The prompt loop adds user messages too, and they must not take the
+    /// place of the one the user wrote.
+    #[test]
+    fn a_reminder_from_the_loop_does_not_replace_the_request() {
+        let request = msg(MessageRole::User, "THE TASK");
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(400, strategy);
+            let mut messages = long_run(40);
+            messages.push(msg(MessageRole::User, "Correct that call."));
+            messages.extend(tool_exchange("after", 200).split_off(1));
+
+            let fitted = window.fit_turn(&messages, Some(&request));
+            assert!(fitted.contains(&request), "{strategy:?}: {fitted:#?}");
+            assert!(fitted.iter().any(|m| m.text() == "Correct that call."));
             assert!(window.estimate_total_tokens(&fitted) <= 400, "{strategy:?}");
             assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
         }

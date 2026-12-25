@@ -119,10 +119,14 @@ pub enum LLMErrorKind {
 /// what the model wrote, not because the provider is struggling — so they
 /// must not trip the circuit breaker, and the useful retry is one that
 /// feeds the diagnostic back to the model, not a blind re-dispatch.
+///
+/// The same goes for the clients' own errors about arguments that do not
+/// parse, which is what a call cut off by the reply's token limit becomes.
 pub fn describes_model_tool_fault(message: &str) -> bool {
     message.contains("not in request.tools")
         || message.contains("Tool call validation failed")
         || message.contains("Failed to parse tool call arguments")
+        || message.contains("unparseable arguments")
 }
 
 impl LLMError {

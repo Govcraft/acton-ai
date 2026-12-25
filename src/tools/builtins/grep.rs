@@ -2,13 +2,14 @@
 //!
 //! Searches file contents with regex support.
 
+use super::search::{walk, Limits, Omitted, Scope, INCLUDE_IGNORED};
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 /// Grep content search tool executor.
 ///
@@ -41,6 +42,9 @@ struct GrepArgs {
     /// Case insensitive search
     #[serde(default)]
     ignore_case: Option<bool>,
+    /// Search ignored files too
+    #[serde(default)]
+    include_ignored: Option<bool>,
 }
 
 /// A single match result.
@@ -103,7 +107,7 @@ impl GrepTool {
             idempotent: true,
             parallel: true,
             name: "grep".to_string(),
-            description: "Search file contents using regex patterns. Returns matching lines with optional context.".to_string(),
+            description: "Search file contents using regex patterns. Returns matching lines with optional context. Skips hidden files and files that .gitignore excludes. Stops after 20 seconds, so search the smallest directory that fits.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -117,7 +121,7 @@ impl GrepTool {
                     },
                     "glob": {
                         "type": "string",
-                        "description": "File pattern to filter files (e.g., '*.rs', '*.{ts,tsx}')"
+                        "description": "Which files to search, by name (e.g., '*.rs', '*.{ts,tsx}') or, with a slash, by path below the search directory (e.g., 'src/**/*.rs')"
                     },
                     "context_lines": {
                         "type": "integer",
@@ -128,30 +132,15 @@ impl GrepTool {
                     "ignore_case": {
                         "type": "boolean",
                         "description": "Case insensitive search (default: false)"
+                    },
+                    "include_ignored": {
+                        "type": "boolean",
+                        "description": INCLUDE_IGNORED
                     }
                 },
                 "required": ["pattern"]
             }),
         })
-    }
-
-    /// Checks if a filename matches a glob-like pattern.
-    fn matches_glob(filename: &str, pattern: &str) -> bool {
-        // Simple glob matching for common patterns
-        if let Some(ext) = pattern.strip_prefix("*.") {
-            filename.ends_with(&format!(".{ext}"))
-        } else if pattern.contains('*') {
-            // Convert simple glob to regex
-            let regex_pattern = pattern
-                .replace('.', "\\.")
-                .replace('*', ".*")
-                .replace('?', ".");
-            Regex::new(&format!("^{regex_pattern}$"))
-                .map(|re| re.is_match(filename))
-                .unwrap_or(false)
-        } else {
-            filename == pattern
-        }
     }
 
     /// Searches a single file for matches.
@@ -198,14 +187,119 @@ impl GrepTool {
 
         Ok(matches)
     }
+
+    /// Searches one file, or every file under a directory.
+    fn search(
+        search_path: &Path,
+        regex: &Regex,
+        filter: Option<&FileFilter>,
+        context_lines: usize,
+        include_ignored: bool,
+        validator: &PathValidator,
+        limits: &Limits,
+    ) -> Value {
+        let mut matches = Vec::new();
+        let mut files_searched = 0;
+        let mut truncated = false;
+        let mut omitted = Omitted::default();
+
+        if search_path.is_file() {
+            if let Ok(found) = Self::search_file(search_path, regex, context_lines) {
+                matches = found;
+                files_searched = 1;
+            }
+        } else {
+            // Hidden directories are not entered: a file under `.git` is as
+            // hidden as one named `.env`.
+            let scope = Scope {
+                start: search_path,
+                depth: None,
+                follow_links: false,
+                hidden: false,
+                ignored: include_ignored,
+            };
+            let files;
+            (files, omitted) = walk(&scope, limits, |entry| {
+                !entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && filter.is_none_or(|filter| filter.covers(search_path, entry.path()))
+            });
+            for file in &files {
+                if limits.reached() {
+                    omitted.ran_out_of_time = true;
+                    break;
+                }
+                if !Self::is_searchable(file, validator) {
+                    continue;
+                }
+                files_searched += 1;
+                let found = Self::search_file(file, regex, context_lines).unwrap_or_default();
+                let room = MAX_MATCHES - matches.len();
+                truncated = found.len() > room;
+                matches.extend(found.into_iter().take(room));
+                if truncated {
+                    break;
+                }
+            }
+        }
+
+        let mut result = json!({
+            "matches": matches,
+            "count": matches.len(),
+            "files_searched": files_searched,
+            "truncated": truncated,
+        });
+        omitted.describe_in(&mut result);
+        result
+    }
+
+    /// Whether a path is a text file this search may read.
+    fn is_searchable(path: &Path, validator: &PathValidator) -> bool {
+        path.is_file()
+            // Every file is checked, not only the place the walk began. A
+            // symlink inside the boundary can point anywhere, and reading
+            // through it would read its target.
+            && validator.validate(path).is_ok()
+            && std::fs::metadata(path).is_ok_and(|metadata| metadata.len() <= MAX_FILE_SIZE)
+            && std::fs::read(path).is_ok_and(|content| !looks_binary(&content))
+    }
 }
 
-/// Whether a walked entry's own name marks it as hidden.
-fn is_hidden(entry: &walkdir::DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_str()
-        .is_some_and(|name| name.starts_with('.'))
+/// A quick guess from the start of a file: text has few null bytes.
+fn looks_binary(content: &[u8]) -> bool {
+    let sample = &content[..content.len().min(8192)];
+    let nulls = sample.iter().filter(|&&byte| byte == 0).count();
+    nulls > sample.len() / 10
+}
+
+/// Which files a search covers, from the `glob` argument.
+#[derive(Debug)]
+struct FileFilter {
+    glob: GlobMatcher,
+    /// A pattern with a slash is about the path below the search directory,
+    /// one without is about the file's name wherever it is.
+    whole_path: bool,
+}
+
+impl FileFilter {
+    fn new(pattern: &str) -> Result<Self, ToolError> {
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| ToolError::validation_failed("grep", format!("invalid glob: {e}")))?;
+        Ok(Self {
+            glob: glob.compile_matcher(),
+            whole_path: pattern.contains('/'),
+        })
+    }
+
+    fn covers(&self, start: &Path, file: &Path) -> bool {
+        let subject = if self.whole_path {
+            file.strip_prefix(start).ok()
+        } else {
+            file.file_name().map(Path::new)
+        };
+        subject.is_some_and(|subject| self.glob.is_match(subject))
+    }
 }
 
 impl ToolExecutorTrait for GrepTool {
@@ -255,91 +349,23 @@ impl ToolExecutorTrait for GrepTool {
             };
 
             let context_lines = args.context_lines.unwrap_or(0).min(10);
-            let glob_pattern = args.glob.as_deref();
+            let filter = args.glob.as_deref().map(FileFilter::new).transpose()?;
+            let include_ignored = args.include_ignored.unwrap_or(false);
 
-            let mut all_matches = Vec::new();
-            let mut files_searched = 0;
-            let mut truncated = false;
-
-            // Search single file or directory
-            if search_path.is_file() {
-                if let Ok(matches) = Self::search_file(&search_path, &regex, context_lines) {
-                    all_matches.extend(matches);
-                    files_searched = 1;
-                }
-            } else {
-                // Walk directory. Hidden directories are not entered: a
-                // file under `.git` is as hidden as one named `.env`.
-                for entry in WalkDir::new(&search_path)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry))
-                    .filter_map(Result::ok)
-                {
-                    if all_matches.len() >= MAX_MATCHES {
-                        truncated = true;
-                        break;
-                    }
-
-                    let path = entry.path();
-
-                    // Skip directories
-                    if !path.is_file() {
-                        continue;
-                    }
-
-                    // Every file is checked, not only the place the walk
-                    // began. A symlink inside the boundary can point
-                    // anywhere, and reading through it would read its
-                    // target.
-                    if validator.validate(path).is_err() {
-                        continue;
-                    }
-
-                    // Apply glob filter
-                    if let Some(glob) = glob_pattern {
-                        let filename = entry.file_name().to_string_lossy();
-                        if !Self::matches_glob(&filename, glob) {
-                            continue;
-                        }
-                    }
-
-                    // Skip large files
-                    if let Ok(metadata) = entry.metadata() {
-                        if metadata.len() > MAX_FILE_SIZE {
-                            continue;
-                        }
-                    }
-
-                    // Skip binary files (quick heuristic)
-                    if let Ok(content) = std::fs::read(path) {
-                        let sample_size = content.len().min(8192);
-                        let null_count = content[..sample_size].iter().filter(|&&b| b == 0).count();
-                        if null_count > sample_size / 10 {
-                            continue;
-                        }
-                    }
-
-                    if let Ok(matches) = Self::search_file(path, &regex, context_lines) {
-                        let remaining = MAX_MATCHES - all_matches.len();
-                        if matches.len() > remaining {
-                            all_matches.extend(matches.into_iter().take(remaining));
-                            truncated = true;
-                            break;
-                        }
-                        all_matches.extend(matches);
-                    }
-                    files_searched += 1;
-                }
-            }
-
-            Ok(json!({
-                "matches": all_matches,
-                "count": all_matches.len(),
-                "files_searched": files_searched,
-                "truncated": truncated,
-                "pattern": args.pattern
-            }))
+            super::search::run("grep", move |limits| {
+                let mut result = Self::search(
+                    &search_path,
+                    &regex,
+                    filter.as_ref(),
+                    context_lines,
+                    include_ignored,
+                    &validator,
+                    limits,
+                );
+                result["pattern"] = json!(args.pattern);
+                result
+            })
+            .await
         })
     }
 
@@ -563,15 +589,46 @@ mod tests {
     }
 
     #[test]
-    fn matches_glob_extension() {
-        assert!(GrepTool::matches_glob("file.rs", "*.rs"));
-        assert!(!GrepTool::matches_glob("file.txt", "*.rs"));
+    fn a_glob_picks_files_by_name_or_by_path() {
+        let start = Path::new("work");
+        let covers = |glob: &str, file: &str| {
+            FileFilter::new(glob)
+                .unwrap()
+                .covers(start, &start.join(file))
+        };
+        assert!(covers("*.rs", "src/main.rs"));
+        assert!(!covers("*.rs", "src/main.txt"));
+        assert!(covers("Cargo.toml", "crates/a/Cargo.toml"));
+        assert!(!covers("Cargo.toml", "Cargo.lock"));
+        // The tool's own description offers braces.
+        assert!(covers("*.{ts,tsx}", "app/page.tsx"));
+        assert!(!covers("*.{ts,tsx}", "app/page.js"));
+        assert!(covers("src/**/*.rs", "src/cli/run.rs"));
+        assert!(!covers("src/**/*.rs", "tests/run.rs"));
+        assert!(covers("**/*.rs", "main.rs"));
     }
 
-    #[test]
-    fn matches_glob_exact() {
-        assert!(GrepTool::matches_glob("Cargo.toml", "Cargo.toml"));
-        assert!(!GrepTool::matches_glob("other.toml", "Cargo.toml"));
+    #[tokio::test]
+    async fn grep_says_when_it_left_ignored_files_out() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.path().join("run.log"), "needle").unwrap();
+        let search = |include_ignored: bool| {
+            GrepTool::new().execute(json!({
+                "pattern": "needle",
+                "path": dir.path().to_str().unwrap(),
+                "include_ignored": include_ignored,
+            }))
+        };
+
+        let result = search(false).await.unwrap();
+        assert_eq!(result["count"], 0);
+        assert_eq!(result["ignored_files_skipped"], true);
+
+        let result = search(true).await.unwrap();
+        assert_eq!(result["count"], 1);
+        assert!(result["ignored_files_skipped"].is_null());
     }
 
     #[test]

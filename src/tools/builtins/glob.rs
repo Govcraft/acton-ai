@@ -2,9 +2,10 @@
 //!
 //! Finds files matching a glob pattern.
 
+use super::search::{walk, Limits, Scope, INCLUDE_IGNORED};
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
-use glob::glob as glob_match;
+use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
@@ -31,6 +32,9 @@ struct GlobArgs {
     /// Base directory (default: current working directory)
     #[serde(default)]
     path: Option<String>,
+    /// List ignored files too
+    #[serde(default)]
+    include_ignored: Option<bool>,
 }
 
 /// Maximum number of results to return.
@@ -73,7 +77,7 @@ impl GlobTool {
             idempotent: true,
             parallel: true,
             name: "glob".to_string(),
-            description: "Find files matching a glob pattern (e.g., **/*.rs). Returns up to 1000 matching paths.".to_string(),
+            description: "Find files matching a glob pattern (e.g., **/*.rs). Returns up to 1000 matching paths. Skips files that .gitignore excludes. Stops after 20 seconds, so search the smallest directory that fits.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -84,12 +88,97 @@ impl GlobTool {
                     "path": {
                         "type": "string",
                         "description": "Base directory to search in (default: current working directory)"
+                    },
+                    "include_ignored": {
+                        "type": "boolean",
+                        "description": INCLUDE_IGNORED
                     }
                 },
                 "required": ["pattern"]
             }),
         })
     }
+}
+
+/// Where the matches of a pattern can be, so a search reads no more than that.
+#[derive(Debug, PartialEq, Eq)]
+struct Reach {
+    /// The leading directories the pattern spells out.
+    start: PathBuf,
+    /// How far below `start` a match can be, unless `**` leaves that open.
+    depth: Option<usize>,
+}
+
+impl Reach {
+    fn of(pattern: &str) -> Self {
+        let parts: Vec<_> = Path::new(pattern).components().collect();
+        let is_plain = |part: &Component<'_>| {
+            !part
+                .as_os_str()
+                .to_string_lossy()
+                .contains(['*', '?', '[', ']'])
+        };
+        let named = parts.iter().take_while(|part| is_plain(part)).count();
+        let open = parts.iter().any(|part| part.as_os_str() == "**");
+        Self {
+            start: parts[..named].iter().collect(),
+            depth: (!open).then_some(parts.len() - named),
+        }
+    }
+}
+
+/// Finds what matches `pattern` under `base`.
+fn find(
+    base: &Path,
+    pattern: &Pattern,
+    ignored: bool,
+    validator: &PathValidator,
+    limits: &Limits,
+) -> Value {
+    let reach = Reach::of(pattern.as_str());
+    // `*` stays within one directory, and only `**` crosses them.
+    let options = MatchOptions {
+        require_literal_separator: true,
+        ..MatchOptions::new()
+    };
+    // A pattern that ends in `**` means the directories themselves.
+    let only_directories = Path::new(pattern.as_str()).ends_with("**");
+
+    let scope = Scope {
+        start: &base.join(&reach.start),
+        depth: reach.depth,
+        // Only where the depth is bounded, so a link back up the tree cannot
+        // make the search endless.
+        follow_links: reach.depth.is_some(),
+        hidden: true,
+        ignored,
+    };
+
+    let (paths, omitted) = walk(&scope, limits, |entry| {
+        let path = entry.path();
+        path.strip_prefix(base).is_ok_and(|relative| {
+            // The base itself is not something found in it.
+            !relative.as_os_str().is_empty() && pattern.matches_path_with(relative, options)
+        }) && (!only_directories || path.is_dir())
+            // A match is reported only if the tool may touch it. A pattern
+            // can reach through a symlink to somewhere else, or into a
+            // directory the validator denies.
+            && validator.validate(path).is_ok()
+    });
+    let truncated = paths.len() > MAX_RESULTS;
+    let matches: Vec<_> = paths
+        .iter()
+        .take(MAX_RESULTS)
+        .map(|path| path.to_string_lossy())
+        .collect();
+
+    let mut result = json!({
+        "matches": matches,
+        "count": matches.len(),
+        "truncated": truncated,
+    });
+    omitted.describe_in(&mut result);
+    result
 }
 
 impl ToolExecutorTrait for GlobTool {
@@ -144,50 +233,18 @@ impl ToolExecutorTrait for GlobTool {
                 ));
             }
 
-            // Construct the full pattern
-            let full_pattern = base_path.join(&args.pattern);
-            let pattern_str = full_pattern.to_string_lossy();
-
-            // Execute glob
-            let paths = glob_match(&pattern_str).map_err(|e| {
+            let pattern = Pattern::new(&args.pattern).map_err(|e| {
                 ToolError::validation_failed("glob", format!("invalid glob pattern: {e}"))
             })?;
 
-            let mut matches: Vec<String> = Vec::new();
-            let mut truncated = false;
-
-            for entry in paths {
-                if matches.len() >= MAX_RESULTS {
-                    truncated = true;
-                    break;
-                }
-
-                match entry {
-                    // A match is reported only if the tool may touch it.
-                    // A pattern can reach through a symlink to somewhere
-                    // else, or into a directory the validator denies.
-                    Ok(path) => {
-                        if validator.validate(&path).is_ok() {
-                            matches.push(path.to_string_lossy().to_string());
-                        }
-                    }
-                    Err(e) => {
-                        // Log but continue on permission errors, etc.
-                        tracing::debug!("glob entry error: {e}");
-                    }
-                }
-            }
-
-            // Sort results for deterministic output
-            matches.sort();
-
-            Ok(json!({
-                "matches": matches,
-                "count": matches.len(),
-                "truncated": truncated,
-                "pattern": args.pattern,
-                "base_path": base_path.to_string_lossy()
-            }))
+            super::search::run("glob", move |limits| {
+                let ignored = args.include_ignored.unwrap_or(false);
+                let mut result = find(&base_path, &pattern, ignored, &validator, limits);
+                result["pattern"] = json!(args.pattern);
+                result["base_path"] = json!(base_path.to_string_lossy());
+                result
+            })
+            .await
         })
     }
 
@@ -272,6 +329,97 @@ mod tests {
 
         assert!(match_strs.iter().any(|m| m.ends_with("top.txt")));
         assert!(match_strs.iter().any(|m| m.ends_with("nested.txt")));
+    }
+
+    /// The tool used the `glob` crate's own walk before, which cannot be
+    /// stopped. These are the shapes where the two could differ.
+    #[tokio::test]
+    async fn the_walk_agrees_with_the_glob_crate() {
+        let dir = TempDir::new().unwrap();
+        for path in [
+            "top.rs",
+            ".hidden.rs",
+            "a/one.rs",
+            "a/b/two.rs",
+            "a/b/c/three.txt",
+            "a/.config/settings",
+            "d/b/four.rs",
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("link")).unwrap();
+
+        // The tool resolves the directory it searches and the crate does not.
+        // On macOS and Windows those are two names for a temporary directory,
+        // so what is compared is the path below it.
+        let resolved = dir.path().canonicalize().unwrap();
+        for pattern in [
+            "*",
+            "*.rs",
+            "**/*.rs",
+            "**/*",
+            "**",
+            "a/**",
+            "a/**/*.rs",
+            "a/*.rs",
+            "*/b/*.rs",
+            "*/*.rs",
+            "a/b/two.rs",
+            "a/missing.rs",
+            "missing/*.rs",
+            "**/b/*",
+            "**/b/**/*.txt",
+            "[ad]/b/*.rs",
+            "to?.rs",
+            "link/*.rs",
+            "link/**/*.rs",
+            "*/one.rs",
+        ] {
+            let mut expected: Vec<PathBuf> =
+                glob::glob(&dir.path().join(pattern).to_string_lossy())
+                    .unwrap()
+                    .flatten()
+                    .map(|path| path.strip_prefix(dir.path()).unwrap().to_path_buf())
+                    // The one intended difference: `**` stays out of links, so a
+                    // file is listed once and a search stays in its directory.
+                    .filter(|path| {
+                        let is_link = path.as_path() == Path::new("link");
+                        !pattern.starts_with("**") || is_link || !path.starts_with("link")
+                    })
+                    .collect();
+            expected.sort();
+            let result = GlobTool::new()
+                .execute(json!({
+                    "pattern": pattern,
+                    "path": dir.path().to_str().unwrap(),
+                    "include_ignored": true,
+                }))
+                .await
+                .unwrap();
+            let found: Vec<PathBuf> = result["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| Path::new(path.as_str().unwrap()))
+                .map(|path| path.strip_prefix(&resolved).unwrap().to_path_buf())
+                .collect();
+            assert_eq!(found, expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_limits_where_the_walk_goes() {
+        let reach = |start: &str, depth| Reach {
+            start: PathBuf::from(start),
+            depth,
+        };
+        assert_eq!(Reach::of("*.rs"), reach("", Some(1)));
+        assert_eq!(Reach::of("src/*/x.rs"), reach("src", Some(2)));
+        assert_eq!(Reach::of("src/cli/**/*.rs"), reach("src/cli", None));
+        assert_eq!(Reach::of("src/main.rs"), reach("src/main.rs", Some(0)));
     }
 
     #[tokio::test]
