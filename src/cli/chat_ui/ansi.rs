@@ -26,6 +26,11 @@ impl Shown {
     pub(crate) fn line(&mut self, raw: &str, base: Tone) -> Line {
         let mut line = Line::new();
         let mut run = String::new();
+        // Whether the command has gone back to the start of the line. What
+        // it writes next goes over what is there, as a progress bar does,
+        // and what it wrote last is what a terminal would be showing. A
+        // return with no text after it changes nothing a person can see.
+        let mut returned = false;
         let mut chars = raw.chars();
         while let Some(c) = chars.next() {
             match c {
@@ -34,16 +39,15 @@ impl Shown {
                     line.push(tone, std::mem::take(&mut run));
                     self.sequence(c, &mut chars);
                 }
-                // The command went back to the start of the line and wrote
-                // over it, as a progress bar does. What it wrote last is
-                // what a terminal would be showing.
-                '\r' => {
-                    run.clear();
-                    line = Line::new();
+                '\r' => returned = true,
+                c if c.is_control() && c != '\t' => {}
+                c => {
+                    if std::mem::take(&mut returned) {
+                        run.clear();
+                        line = Line::new();
+                    }
+                    run.push(c);
                 }
-                '\t' => run.push('\t'),
-                c if c.is_control() => {}
-                c => run.push(c),
             }
         }
         line.push(self.tone(base), run);
@@ -352,6 +356,15 @@ mod tests {
     fn a_line_written_over_shows_what_was_written_last() {
         let line = Shown::default().line(" 10%\r 50%\r\u{1b}[32m100%\u{1b}[0m", Tone::Dim);
         assert_eq!(spans(&line), [(ink(2), "100%")]);
+    }
+
+    #[test]
+    fn a_return_with_nothing_written_after_it_leaves_the_line_as_it_is() {
+        let mut shown = Shown::default();
+        let line = shown.line("\u{1b}[32mdone\r\u{1b}[0m", Tone::Dim);
+        assert_eq!(spans(&line), [(ink(2), "done")]);
+        let line = shown.line("kept\r\u{1b}[K\r", Tone::Dim);
+        assert_eq!(spans(&line), [(Tone::Dim, "kept")]);
     }
 
     #[test]

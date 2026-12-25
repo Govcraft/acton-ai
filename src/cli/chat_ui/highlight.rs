@@ -679,13 +679,18 @@ impl Reader {
     /// Whether what is left of an unfinished line is the first part of a
     /// mark that begins a comment.
     fn may_begin_a_comment(&self) -> bool {
-        let left: String = self.chars[self.at..].iter().collect();
         let language = self.language;
+        let left = &self.chars[self.at..];
         language
             .line_comments
             .iter()
             .chain(language.block_comment.iter().map(|(open, _)| open))
-            .any(|mark| mark.len() > left.len() && mark.starts_with(&left))
+            // Only a mark longer than what is left can still be arriving,
+            // so a long line is never compared past a mark's length.
+            .any(|mark| {
+                let mut mark = mark.chars();
+                left.iter().all(|c| mark.next() == Some(*c)) && mark.next().is_some()
+            })
     }
 
     fn find(&self, mark: &str) -> Option<usize> {
@@ -878,6 +883,17 @@ mod tests {
         assert_eq!(spans(&code.line("-old")), [(Tone::Bad, "-old")]);
         assert_eq!(spans(&code.line("+new")), [(Tone::Good, "+new")]);
         assert_eq!(spans(&code.line(" same")), [(Tone::Plain, " same")]);
+    }
+
+    #[test]
+    fn a_mark_that_may_be_arriving_is_told_by_its_first_characters_only() {
+        let code = Code::of("rust").expect("rust");
+        // One slash may become `//` or `/*`, and waits.
+        assert_eq!(code.preview("a /").text(), "a ");
+        assert_eq!(code.preview("a / b ").text(), "a / b ");
+        // A long line is shown whole: nothing in it is mistaken for a mark.
+        let long = format!("{} ", "x = y / z;".repeat(2_000));
+        assert_eq!(code.preview(&long).text(), long);
     }
 
     #[test]
