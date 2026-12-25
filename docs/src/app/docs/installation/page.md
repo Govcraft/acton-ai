@@ -15,6 +15,21 @@ cargo install acton-ai --version 0.42.0
 acton-ai --version
 ```
 
+### Download a Linux binary
+
+From version 0.43.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
+
+```bash
+version=0.43.0
+name="acton-ai-${version}-$(uname -m)-unknown-linux-musl"
+curl -fsSL "https://github.com/Govcraft/acton-ai/releases/download/v${version}/${name}.tar.gz" | tar -xz
+"./${name}/acton-ai" --version
+```
+
+- The archives named `linux-gnu` need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13.
+- The `bash` tool runs commands with `bash`. Alpine images don't include it, so add it there with `apk add bash`.
+- The static binaries look up host names through DNS and `/etc/hosts` only. A name that your system finds another way, such as a `.local` name, needs an entry in `/etc/hosts` or the `linux-gnu` binary.
+
 ## Install the CLI skill
 
 The [Acton AI skill](https://github.com/Govcraft/acton-ai/tree/main/skills/acton-ai) teaches a coding agent to run jobs, choose providers and check results. Each [platform archive](https://github.com/Govcraft/acton-ai/releases) includes the skill beside the CLI. Keep the references and starter files with `SKILL.md`.

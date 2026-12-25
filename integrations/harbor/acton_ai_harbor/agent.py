@@ -206,20 +206,20 @@ class ActonAI(BaseInstalledAgent):
     def _probe_command(self) -> str:
         """Checks that the installed program starts and can do what is asked.
 
-        A release binary is linked against the C library of the machine it
-        was built on. In an image with an older one it does not start at
-        all, and the loader's message is the only thing that says why, so it
-        is shown, with what to do about it. Only a program that starts is
-        then asked whether it can write a trajectory, which is what Harbor
-        reads.
+        A downloaded release is static and starts in any image. A build
+        passed as ``binary_path`` may be linked against the C library of the
+        machine it was made on. In an image with an older one it does not
+        start at all, and the loader's message is the only thing that says
+        why, so it is shown, with what to do about it. Only a program that
+        starts is then asked whether it can write a trajectory, which is
+        what Harbor reads.
         """
         return (
             f"started=$({self.BINARY} --version 2>&1) || {{ "
             'echo "acton-ai does not start in this image: $started" >&2; '
-            "echo \"The release binaries need glibc 2.39 or newer, as in Ubuntu 24.04 "
-            "and Debian 13. This image has: $(ldd --version 2>&1 | head -n 1)\" >&2; "
-            "echo 'Use a newer base image, or pass a build made for this image "
-            "with --ak binary_path=...' >&2; "
+            "echo 'A build passed as binary_path must be made for this image. One for "
+            "x86_64-unknown-linux-musl or aarch64-unknown-linux-musl starts in any "
+            "image of that architecture.' >&2; "
             "exit 1; }; "
             f"{self.BINARY} run-job --help | grep -q -- --trajectory || "
             '{ echo "$started cannot write a trajectory; install a newer '
@@ -227,7 +227,11 @@ class ActonAI(BaseInstalledAgent):
         )
 
     def _download_command(self) -> str:
-        """Fetches the release for this machine and puts its binary on PATH."""
+        """Fetches the release for this machine and puts its binary on PATH.
+
+        The static build is the one that starts in every image, whatever C
+        library the image has.
+        """
         if self._version:
             version = shlex.quote(self._version.removeprefix("v"))
             resolve = f"version={version}; "
@@ -245,9 +249,12 @@ class ActonAI(BaseInstalledAgent):
             "*) echo \"acton-ai has no release for $(uname -m)\" >&2; exit 1 ;; "
             "esac; "
             f"{resolve}"
-            'name="acton-ai-${version}-${arch}-unknown-linux-gnu"; '
+            'name="acton-ai-${version}-${arch}-unknown-linux-musl"; '
             'work="$(mktemp -d)"; '
-            f'curl -fsSL "{RELEASES}/download/v${{version}}/${{name}}.tar.gz" | tar -xz -C "$work"; '
+            f'curl -fsSL -o "$work/release.tar.gz" "{RELEASES}/download/v${{version}}/${{name}}.tar.gz" '
+            '|| { echo "could not download $name. The first release with a static Linux '
+            'build is 0.43.0; before it, pass a build with --ak binary_path=..." >&2; exit 1; }; '
+            'tar -xzf "$work/release.tar.gz" -C "$work"; '
             f'install -m 0755 "$work/$name/acton-ai" {self.BINARY}; '
             'rm -rf "$work"'
         )

@@ -112,7 +112,7 @@ async-trait = "0.1.89"
 
 # Configuration
 toml = "0.8"
-libsql = { version = "0.9", default-features = false, features = ["core"] }
+libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
 chrono = "0.4.43"
 
@@ -193,6 +193,10 @@ required-features = ["derive"]
 [[test]]
 name = "telemetry"
 required-features = ["otel"]
+
+[target.'cfg(target_env = "musl")'.dependencies]
+# The CLI's allocator in the static Linux build; see src/main.rs.
+tikv-jemallocator = { version = "0.6", default-features = false }
 
 [target."cfg(unix)".dependencies]
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
