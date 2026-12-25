@@ -227,6 +227,24 @@ To see what was chosen, read the `context window resolved` log line at launch, o
 
 The default token estimator is `tiktoken-rs`: `o200k_base` for GPT-4o / o-series models, `cl100k_base` for GPT-4 / GPT-3.5, and `cl100k_base` as a fallback for Anthropic and Ollama models (accurate ±10% — sufficient for budgeting).
 
+### What a larger window costs
+
+Every request carries as much history as fits in the window. With a model that holds a million tokens, a long run of tool calls keeps all of its tool output and sends it again on every round, so each request is far larger than it was when the window was 8192 for every model, and it is billed that way. Providers that cache a repeated prompt charge less for the part they have seen, and not every provider does.
+
+Two settings bound it:
+
+```toml
+[providers.claude]
+type = "anthropic"
+model = "claude-opus-5-6"
+context_window_tokens = 200000   # send at most this much, whatever the model holds
+
+[budget]
+total_usd = 5.00                 # stop the run when it has spent this
+```
+
+A smaller window drops the oldest tool output sooner. A budget lets the run use the whole window and stops it at a figure you chose; it needs a price for each provider under `[providers.<name>.pricing]`.
+
 ### Configuring via TOML
 
 ```toml

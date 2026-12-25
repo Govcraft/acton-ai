@@ -374,7 +374,9 @@ model = "claude-sonnet-4-20250514"
 context_window_tokens = 200000
 ```
 
-When set, this value wins over the global `[context] max_tokens` and over anything the runtime finds. Leave it off to use the model's real window. See [Conversation management → Context window management](/docs/conversation-management#context-window-management) for full details on truncation strategy, token estimation, and opt-out.
+When set, this value wins over the global `[context] max_tokens` and over anything the runtime finds. Leave it off to use the model's real window.
+
+A larger window means larger requests: a long run on a one-million-token model sends far more tokens per request than it did under the old 8192 default. See [What a larger window costs](/docs/conversation-management#what-a-larger-window-costs) for how to cap it. See [Conversation management → Context window management](/docs/conversation-management#context-window-management) for full details on truncation strategy, token estimation, and opt-out.
 
 ## Rate limiting configuration
 
