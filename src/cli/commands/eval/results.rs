@@ -38,8 +38,16 @@ pub(super) struct TrialResult {
     pub(super) record: Option<String>,
     /// How long the run took.
     pub(super) duration_ms: u64,
-    /// Tokens sent, over every request of the run.
+    /// Uncached input tokens, over every request of the run. Input served
+    /// from or written to a prompt cache is counted in the two fields below
+    /// instead, as the run record counts it.
     pub(super) input_tokens: u64,
+    /// Input tokens the provider served from its prompt cache.
+    #[serde(default)]
+    pub(super) cache_read_tokens: u64,
+    /// Input tokens the provider wrote to its prompt cache.
+    #[serde(default)]
+    pub(super) cache_creation_tokens: u64,
     /// Tokens received.
     pub(super) output_tokens: u64,
     /// What the run cost, when every request could be priced.
@@ -112,7 +120,12 @@ pub(super) struct Summary {
     /// The standard error of `pass_rate`, taking each case as one
     /// observation. Absent with fewer than two cases.
     pub(super) pass_rate_stderr: Option<f64>,
+    /// Uncached input tokens over every trial.
     pub(super) input_tokens: u64,
+    /// Input tokens served from a prompt cache over every trial.
+    pub(super) cache_read_tokens: u64,
+    /// Input tokens written to a prompt cache over every trial.
+    pub(super) cache_creation_tokens: u64,
     pub(super) output_tokens: u64,
     /// What every trial cost together. Absent when any could not be priced.
     pub(super) cost_usd: Option<f64>,
@@ -147,6 +160,8 @@ impl Summary {
             pass_rate: mean(&rates),
             pass_rate_stderr: standard_error(&rates),
             input_tokens: trials().map(|trial| trial.input_tokens).sum(),
+            cache_read_tokens: trials().map(|trial| trial.cache_read_tokens).sum(),
+            cache_creation_tokens: trials().map(|trial| trial.cache_creation_tokens).sum(),
             output_tokens: trials().map(|trial| trial.output_tokens).sum(),
             cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
             duration_ms: Spread::of(&durations),
@@ -520,6 +535,8 @@ mod tests {
             record: None,
             duration_ms: 100 * u64::try_from(number).expect("a small number"),
             input_tokens: 10,
+            cache_read_tokens: 30,
+            cache_creation_tokens: 3,
             output_tokens: 5,
             cost_microusd: Some(2_000),
             tool_calls: Vec::new(),
@@ -690,6 +707,8 @@ mod tests {
         // Two cases at 1.0 and 0.5: deviation 0.3536, over the root of two.
         assert!(close(summary.pass_rate_stderr.expect("two cases"), 0.25));
         assert_eq!(summary.input_tokens, 80);
+        assert_eq!(summary.cache_read_tokens, 240);
+        assert_eq!(summary.cache_creation_tokens, 24);
         assert_eq!(summary.output_tokens, 40);
         assert!(close(
             summary.cost_usd.expect("every trial is priced"),
@@ -703,6 +722,33 @@ mod tests {
                 p95: 400
             }
         );
+    }
+
+    #[test]
+    fn a_trial_keeps_the_cached_input_it_was_given() {
+        let json = serde_json::to_value(trial(1, true)).expect("a trial serializes");
+
+        assert_eq!(json["input_tokens"], 10);
+        assert_eq!(json["cache_read_tokens"], 30);
+        assert_eq!(json["cache_creation_tokens"], 3);
+    }
+
+    #[test]
+    fn a_trial_written_before_cache_counts_reads_back_with_none_cached() {
+        let older = serde_json::json!({
+            "trial": 1,
+            "passed": true,
+            "duration_ms": 100,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_microusd": null,
+        });
+
+        let read: TrialResult = serde_json::from_value(older).expect("an older trial reads");
+
+        assert_eq!(read.input_tokens, 10);
+        assert_eq!(read.cache_read_tokens, 0);
+        assert_eq!(read.cache_creation_tokens, 0);
     }
 
     #[test]

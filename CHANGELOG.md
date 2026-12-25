@@ -35,6 +35,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answer and fails that answer. The default is 120.
 - The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
   instruction to the run as a file, so an instruction of any length works.
+- The Harbor adapter tells the run how much context the model has, from
+  LiteLLM's table of models, or `--ak context_window=N`. Every run used
+  acton-ai's 8192-token default before, so a longer task lost its tool output
+  whatever the model.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom
@@ -167,6 +171,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on any distribution, Alpine and empty container images included. The
   `-gnu` binaries are still built, and need glibc 2.39 or newer. The Harbor
   adapter installs the static ones.
+- `acton_inference_accounting::pricing::Usd`, also at
+  `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
+  dollars. Amounts from $0.0001 up show four places and smaller ones show
+  six, so only zero is shown as `$0.0000`.
 
 ### Fixed
 
@@ -191,6 +199,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Closing a session, checkpoint, memory or accounting database closed the same
   SQLite connection twice, the second time on memory already freed. The bug
   was in libsql 0.9 and is fixed in 0.10.0, which acton-ai now uses.
+- A long run no longer loses its own task. Once tool calls filled the context
+  window, trimming dropped the user's request and the system prompt as the
+  oldest messages, and the model carried on without either. The newest user
+  message is now always kept, and the default strategy is
+  `keep-system-and-recent`, which keeps the system prompt too.
+- The context estimate counts the name and arguments of tool calls. A model
+  that wrote files sent twice its context budget without any trimming, since
+  only the text of each message was counted.
+- `eval` keeps cached input. Each trial and the summary in `results.json`
+  now carry `cache_read_tokens` and `cache_creation_tokens` beside
+  `input_tokens`, which counts uncached input only, and the tokens line
+  names them when there were any. A provider that cached most of the prompt
+  made a run look far smaller than it was.
+- A cost or budget under $0.0001 is shown to six places. `eval`, `status`,
+  the budget errors and budget warnings printed it as `$0.0000`, which reads
+  as free.
+- The multi-agent example fetches population figures from the World Bank.
+  The restcountries.com v3.1 API it used has been retired and answers every
+  request with an error. Its token counts, and the one in the multi-agent
+  guide, now include cached input.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a

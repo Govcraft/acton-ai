@@ -81,6 +81,79 @@ pub fn microusd_to_usd(microusd: u64) -> f64 {
     microusd as f64 / MICRO_USD_PER_USD as f64
 }
 
+/// Micro-USD below which four decimal places would round a cost to zero.
+const SMALLEST_FOUR_PLACE_MICROUSD: u64 = 100;
+
+/// Micro-USD in one ten-thousandth of a dollar, the last of four places.
+const MICROUSD_PER_FOUR_PLACE_UNIT: u128 = 100;
+
+/// Ten-thousandths of a dollar in one dollar.
+const FOUR_PLACE_UNITS_PER_USD: u128 = 10_000;
+
+/// An amount of money in integer micro-USD that displays as dollars.
+///
+/// Amounts of $0.0001 or more show four decimal places, rounded half up.
+/// Smaller amounts show all six, so a cost that is not zero is never shown
+/// as `$0.0000`. Only zero shows as zero.
+///
+/// ```
+/// use acton_inference_accounting::pricing::Usd;
+///
+/// assert_eq!(Usd::from_microusd(0).to_string(), "$0.0000");
+/// assert_eq!(Usd::from_microusd(12).to_string(), "$0.000012");
+/// assert_eq!(Usd::from_microusd(1_500).to_string(), "$0.0015");
+/// assert_eq!(Usd::from_microusd(5_000_000).to_string(), "$5.0000");
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Usd(u64);
+
+impl Usd {
+    /// An amount given in micro-USD.
+    #[must_use]
+    pub const fn from_microusd(microusd: u64) -> Self {
+        Self(microusd)
+    }
+
+    /// An amount given in dollars, rounded to the nearest micro-USD.
+    ///
+    /// Negative or non-finite input becomes zero, as in
+    /// [`dollars_to_microusd`].
+    #[must_use]
+    pub fn from_dollars(dollars: f64) -> Self {
+        Self(dollars_to_microusd(dollars))
+    }
+
+    /// The amount in micro-USD.
+    #[must_use]
+    pub const fn microusd(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for Usd {
+    /// Treats the value as micro-USD.
+    fn from(microusd: u64) -> Self {
+        Self::from_microusd(microusd)
+    }
+}
+
+impl std::fmt::Display for Usd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 != 0 && self.0 < SMALLEST_FOUR_PLACE_MICROUSD {
+            return write!(f, "$0.{:06}", self.0);
+        }
+        // u128, so rounding u64::MAX up cannot overflow.
+        let units =
+            (u128::from(self.0) + MICROUSD_PER_FOUR_PLACE_UNIT / 2) / MICROUSD_PER_FOUR_PLACE_UNIT;
+        write!(
+            f,
+            "${}.{:04}",
+            units / FOUR_PLACE_UNITS_PER_USD,
+            units % FOUR_PLACE_UNITS_PER_USD
+        )
+    }
+}
+
 /// What one model costs, in integer micro-USD per million tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -406,6 +479,65 @@ mod tests {
         };
 
         assert!((cost.total_usd() - 1.2345).abs() < f64::EPSILON);
+    }
+
+    fn shown(microusd: u64) -> String {
+        Usd::from_microusd(microusd).to_string()
+    }
+
+    #[test]
+    fn zero_shows_as_zero_to_four_places() {
+        assert_eq!(shown(0), "$0.0000");
+        assert_eq!(Usd::default().to_string(), "$0.0000");
+    }
+
+    #[test]
+    fn amounts_under_a_ten_thousandth_of_a_dollar_show_every_place() {
+        assert_eq!(shown(1), "$0.000001");
+        assert_eq!(shown(12), "$0.000012");
+        assert_eq!(shown(50), "$0.000050");
+        assert_eq!(shown(99), "$0.000099");
+    }
+
+    #[test]
+    fn amounts_from_a_ten_thousandth_up_show_four_places() {
+        assert_eq!(shown(100), "$0.0001");
+        assert_eq!(shown(1_500), "$0.0015");
+        assert_eq!(shown(6_000), "$0.0060");
+        assert_eq!(shown(1_234_500), "$1.2345");
+        assert_eq!(shown(5_000_000), "$5.0000");
+    }
+
+    #[test]
+    fn four_places_round_half_up() {
+        assert_eq!(shown(149), "$0.0001");
+        assert_eq!(shown(150), "$0.0002");
+        assert_eq!(shown(9_999_950), "$10.0000");
+    }
+
+    #[test]
+    fn no_amount_above_zero_shows_as_zero() {
+        for microusd in 1..=1_000 {
+            assert_ne!(shown(microusd), "$0.0000", "{microusd} micro-USD");
+        }
+    }
+
+    #[test]
+    fn the_largest_amount_shows_without_overflow() {
+        assert_eq!(shown(u64::MAX), "$18446744073709.5516");
+    }
+
+    #[test]
+    fn dollars_become_the_nearest_microusd() {
+        assert_eq!(Usd::from_dollars(0.0015).microusd(), 1_500);
+        assert_eq!(Usd::from_dollars(0.000_012).to_string(), "$0.000012");
+        assert_eq!(Usd::from_dollars(-1.0), Usd::default());
+        assert_eq!(Usd::from_dollars(f64::NAN), Usd::default());
+    }
+
+    #[test]
+    fn a_bare_number_is_microusd() {
+        assert_eq!(Usd::from(2_500).microusd(), 2_500);
     }
 
     #[test]

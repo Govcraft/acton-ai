@@ -189,7 +189,7 @@ timeout_secs = 300
 # [context]
 # max_tokens = 8192
 # reserved_for_response = 1024
-# strategy = "keep-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
+# strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
 #
 # # Summarize older history instead of failing at the provider. Off by default.
 # auto_compact = true

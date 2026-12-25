@@ -199,7 +199,9 @@ let response = conv.send("Tell me more about its memory model.").await?;
 
 Every turn of a `Conversation` sends the **entire accumulated history** to the LLM. Without bounds, a long-lived session eventually exceeds the provider's context window and fails at the model boundary, and token cost per turn grows linearly with session length.
 
-By default, acton-ai truncates the history on each turn to fit a configurable token budget using the `KeepRecent` strategy — the newest user message is always kept; older turns are dropped until everything fits. The system prompt is carried out-of-band by the prompt builder and is never subject to truncation.
+By default, acton-ai truncates the history to fit a configurable token budget using the `KeepSystemAndRecent` strategy: the system prompt and the newest user message are kept, and older exchanges are dropped until everything fits. It checks at the start of a turn and before every round inside one, so a long run of tool calls loses its oldest rounds and never the request it is answering. `KeepRecent` keeps the newest user message too, but drops the system prompt once the history outgrows the budget.
+
+The estimate counts text, images, and the name and arguments of each tool call. It does not count the tool definitions sent with every request, so leave room for them when you set the budget.
 
 ### Default budget
 
@@ -227,7 +229,7 @@ context_window_tokens = 200000   # Claude's native limit
 [context]
 max_tokens = 8192                # fallback when provider doesn't set it
 reserved_for_response = 1024
-strategy = "keep-recent"         # "keep-recent" | "keep-system-and-recent" | "keep-ends"
+strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
 ```
 
 ### Overriding or opting out in code
@@ -285,9 +287,9 @@ WARN acton_ai::conversation: truncated conversation history to fit context windo
 
 ## Auto-compaction
 
-Truncation runs **between** turns. It does nothing **inside** one, and inside one is where a history most easily runs away: a turn that works through tools appends an assistant turn and every tool result on each round, with nothing bounding the result. A long tool loop eventually exceeds the provider's window and fails mid-turn, after the earlier rounds are already paid for.
+A history most easily runs away **inside** a turn: a turn that works through tools appends an assistant turn and every tool result on each round. Truncation keeps such a turn within the budget by dropping its oldest rounds, and the model loses what it learned in them.
 
-Auto-compaction bounds that. When the running history crosses a fraction of the available budget, the prompt loop — between rounds, never while a tool exchange is in flight — sends the older history back to the **same provider** with a fixed summarization prompt, and splices the model's own summary in where the elided messages were, keeping the last few exchanges verbatim:
+Auto-compaction summarizes them instead. When the running history crosses a fraction of the available budget, the prompt loop — between rounds, never while a tool exchange is in flight — sends the older history back to the **same provider** with a fixed summarization prompt, and splices the model's own summary in where the elided messages were, keeping the last few exchanges verbatim:
 
 ```text
 [system]   kept as-is, never elided
@@ -296,7 +298,7 @@ Auto-compaction bounds that. When the running history crosses a fraction of the 
 [ ... ]    the last N exchanges, verbatim
 ```
 
-This is deliberately different from truncation. Dropping the oldest exchanges silently erases the user's original request and the model has no way to know: it answers a question it can no longer see. The summary tells the model what it forgot — and because the model that will continue the conversation is the one that wrote it, the summary keeps what *it* considers load-bearing.
+This is deliberately different from truncation. Dropping the oldest exchanges silently erases what the model already found out, and it has no way to know. The summary tells the model what it forgot — and because the model that will continue the conversation is the one that wrote it, the summary keeps what *it* considers load-bearing.
 
 The summarization is a paid request like any other round: it goes to the same provider, under the same budget caps, and its usage folds into the turn's totals. If it fails — provider error, empty reply, budget refusal — the turn proceeds with its full history and takes its chances, which is strictly better than proceeding with a hole where its history used to be; a failed attempt also stops compaction for the rest of that turn rather than paying for a doomed retry every round.
 

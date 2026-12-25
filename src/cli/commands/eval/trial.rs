@@ -160,6 +160,8 @@ impl Work {
             record: None,
             duration_ms,
             input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),
@@ -168,6 +170,8 @@ impl Work {
             Ok((written, record)) => {
                 result.record = written.record.and(record_name);
                 result.input_tokens = record.usage.input_tokens;
+                result.cache_read_tokens = record.usage.cache_read_tokens;
+                result.cache_creation_tokens = record.usage.cache_creation_tokens;
                 result.output_tokens = record.usage.output_tokens;
                 result.cost_microusd = record.cost.as_ref().map(|cost| cost.total_microusd);
                 result.tool_calls = record
@@ -255,6 +259,8 @@ fn unfinished(trial: Trial, error: &CliError, started: Instant) -> Scored {
             record: None,
             duration_ms: millis(started),
             input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),

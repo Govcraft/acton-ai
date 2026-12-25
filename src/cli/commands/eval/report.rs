@@ -1,7 +1,8 @@
 //! The evaluation as a person reads it at a terminal.
 
-use super::results::{percent, points, CaseResult, Comparison, Results};
+use super::results::{percent, points, CaseResult, Comparison, Results, Summary};
 use super::trial::seconds;
+use crate::accounting::pricing::Usd;
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -65,13 +66,9 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
             summary.errors
         );
     }
-    let _ = write!(
-        text,
-        "tokens {} in, {} out",
-        summary.input_tokens, summary.output_tokens
-    );
+    text.push_str(&tokens(summary));
     if let Some(cost) = summary.cost_usd {
-        let _ = write!(text, ", cost ${cost:.4}");
+        let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
     }
     let _ = writeln!(
         text,
@@ -86,6 +83,22 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
     if let Some(file) = results_file {
         let _ = writeln!(text, "results: {file}");
     }
+    text
+}
+
+/// The tokens every trial used, named as `results.json` names them.
+/// A prompt cache's reads and writes appear only when there were any.
+fn tokens(summary: &Summary) -> String {
+    let mut text = format!("tokens {} in", summary.input_tokens);
+    for (count, label) in [
+        (summary.cache_read_tokens, "cache read"),
+        (summary.cache_creation_tokens, "cache write"),
+    ] {
+        if count > 0 {
+            let _ = write!(text, ", {count} {label}");
+        }
+    }
+    let _ = write!(text, ", {} out", summary.output_tokens);
     text
 }
 
@@ -175,6 +188,8 @@ mod tests {
             record: None,
             duration_ms: 1200,
             input_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             output_tokens: 20,
             cost_microusd: Some(1_500),
             tool_calls: Vec::new(),
@@ -279,6 +294,36 @@ mod tests {
              \x20 the dataset file has changed since the baseline\n\
              results: out/results.json\n"
         );
+    }
+
+    #[test]
+    fn cached_input_is_counted_beside_uncached_input() {
+        let mut summary = results().summary;
+        summary.cache_read_tokens = 1_200;
+        summary.cache_creation_tokens = 300;
+
+        assert_eq!(
+            tokens(&summary),
+            "tokens 400 in, 1200 cache read, 300 cache write, 80 out"
+        );
+    }
+
+    #[test]
+    fn only_the_cache_traffic_there_was_is_named() {
+        let mut summary = results().summary;
+        summary.cache_read_tokens = 1_200;
+
+        assert_eq!(tokens(&summary), "tokens 400 in, 1200 cache read, 80 out");
+    }
+
+    #[test]
+    fn a_cost_under_a_ten_thousandth_of_a_dollar_is_not_shown_as_free() {
+        let mut results = results();
+        results.summary.cost_usd = Some(0.000_012);
+
+        let text = render(&results, None);
+
+        assert!(text.contains(", cost $0.000012, "), "{text}");
     }
 
     #[test]

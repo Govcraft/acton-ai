@@ -13,5 +13,5 @@ pub use budget::{
 pub use ledger::{LedgerError, SpendHold, SpendLedger, SpendRecord};
 pub use pricing::{
     dollars_per_mtok_to_microusd, dollars_to_microusd, microusd_to_usd, CostBreakdown,
-    ModelPricing, PricingTable,
+    ModelPricing, PricingTable, Usd,
 };

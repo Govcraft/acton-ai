@@ -19,6 +19,7 @@ import shlex
 from pathlib import Path
 from typing import Any, ClassVar, override
 
+import litellm
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
@@ -47,6 +48,12 @@ PROVIDERS: dict[str, tuple[str, str | None]] = {
     "ollama": ("ollama", None),
 }
 
+# The context window assumed for a model LiteLLM does not know. acton-ai's own
+# default is 8192, which is spent after a few tool calls: from then on tool
+# output is dropped and the model works blind, which only shows as a low
+# score. A guess that is too large is refused by the provider and is seen.
+UNKNOWN_MODEL_CONTEXT = 128_000
+
 # The exit code acton-ai gives a run its provider failed.
 PROVIDER_FAILED = 5
 
@@ -58,6 +65,15 @@ PRICES: dict[str, str] = {
     "cache_read_price": "cache_read_per_mtok",
     "cache_write_price": "cache_creation_per_mtok",
 }
+
+
+def known_context_window(model_name: str) -> int | None:
+    """The most input tokens the model takes, if LiteLLM knows the model."""
+    try:
+        tokens = litellm.get_model_info(model_name).get("max_input_tokens")
+    except Exception:  # LiteLLM raises a plain one for a model it does not know.
+        return None
+    return tokens or None
 
 
 def toml_string(text: str) -> str:
@@ -95,6 +111,11 @@ class ActonAI(BaseInstalledAgent):
       the run stops. Default 100.
     - ``max_tokens``: the most tokens the model may write in one reply.
       Default: acton-ai's own, 4096.
+    - ``context_window``: how many tokens the model's context holds. Older
+      messages and tool output are dropped to stay under it. Default: the
+      model's size in LiteLLM's table, or 128000 for a model it does not
+      list. For ``ollama/...`` the default is acton-ai's own, 8192, because
+      an Ollama server cuts a longer prompt short without an error.
     - ``system_prompt``: replaces the default system prompt.
     - ``workspace``: the directory the file tools are confined to. Default:
       the task's working directory. Shell commands are not confined.
@@ -124,6 +145,7 @@ class ActonAI(BaseInstalledAgent):
         api_key_env: str | None = None,
         max_tool_rounds: int | str = 100,
         max_tokens: int | str | None = None,
+        context_window: int | str | None = None,
         system_prompt: str | None = None,
         workspace: str | None = None,
         input_price: float | str | None = None,
@@ -144,6 +166,11 @@ class ActonAI(BaseInstalledAgent):
         self._max_tokens = int(max_tokens) if max_tokens not in (None, "") else None
         if self._max_tokens is not None and self._max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
+        self._context_window = (
+            int(context_window) if context_window not in (None, "") else None
+        )
+        if self._context_window is not None and self._context_window < 1:
+            raise ValueError("context_window must be at least 1")
         self._system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self._workspace = workspace
         self._prices = self._read_prices(
@@ -290,6 +317,14 @@ class ActonAI(BaseInstalledAgent):
         kind, key_env = PROVIDERS[prefix]
         return kind, model, self._api_key_env or key_env
 
+    def _context_window_tokens(self, kind: str) -> int | None:
+        """The context size to configure, or None for acton-ai's default."""
+        if self._context_window is not None:
+            return self._context_window
+        if kind == "ollama":
+            return None
+        return known_context_window(self.model_name or "") or UNKNOWN_MODEL_CONTEXT
+
     def render_config(self) -> str:
         """The acton-ai config for this run. Holds no secrets: the API key is
         named by its variable and read from the environment."""
@@ -308,6 +343,9 @@ class ActonAI(BaseInstalledAgent):
             lines.append(f"base_url = {toml_string(self._api_base)}")
         if self._max_tokens is not None:
             lines.append(f"max_tokens = {self._max_tokens}")
+        context_window = self._context_window_tokens(kind)
+        if context_window is not None:
+            lines.append(f"context_window_tokens = {context_window}")
         if self._prices:
             lines += ["", "[providers.harbor.pricing]"]
             lines += [f"{name} = {price!r}" for name, price in self._prices.items()]

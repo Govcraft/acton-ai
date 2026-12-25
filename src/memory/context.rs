@@ -38,11 +38,16 @@ use std::sync::Arc;
 // =============================================================================
 
 /// Strategies for truncating context when it exceeds the window.
+///
+/// Whatever the strategy, the newest user message is kept: it is the request
+/// being worked on, and a long run of tool calls after it must not push it
+/// out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TruncationStrategy {
     /// Keep the most recent messages, drop oldest.
     ///
-    /// Best for conversations where recent context is most important.
+    /// A system message at the start is dropped like any other. Use
+    /// [`KeepSystemAndRecent`](Self::KeepSystemAndRecent) to keep it.
     #[default]
     KeepRecent,
 
@@ -142,7 +147,9 @@ pub trait TokenEstimator: std::fmt::Debug + Send + Sync {
     /// Estimates tokens for a single message, including role framing overhead.
     ///
     /// Count the text with [`estimate_string`](Self::estimate_string) and
-    /// each image with [`estimate_image`](Self::estimate_image). Never count
+    /// each image with [`estimate_image`](Self::estimate_image). Count the
+    /// name and arguments of each tool call too: a call that writes a file
+    /// carries the whole file, and it is sent again every round. Never count
     /// the length of an image's data: a one-megabyte image is well over a
     /// million characters and costs a model a few thousand tokens at most.
     fn estimate_message(&self, message: &Message) -> usize;
@@ -187,14 +194,24 @@ impl CharRatioEstimator {
     }
 }
 
-/// Tokens for a message: its text, its images and the role framing.
+/// Tokens for a message: its text, its images, its tool calls and the role
+/// framing.
 fn estimate_parts(estimator: &(impl TokenEstimator + ?Sized), message: &Message) -> usize {
     let images: usize = message
         .content
         .images()
         .map(|image| estimator.estimate_image(image))
         .sum();
-    estimator.estimate_string(&message.content.to_text()) + images + ROLE_OVERHEAD_TOKENS
+    let calls: usize = message
+        .tool_calls
+        .iter()
+        .flatten()
+        .map(|call| {
+            estimator.estimate_string(&call.name)
+                + estimator.estimate_string(&call.arguments.to_string())
+        })
+        .sum();
+    estimator.estimate_string(&message.content.to_text()) + images + calls + ROLE_OVERHEAD_TOKENS
 }
 
 impl Default for CharRatioEstimator {
@@ -317,6 +334,21 @@ pub(crate) const OVERSIZED_TOOL_RESULT_PLACEHOLDER: &str =
     "[tool output exceeded the available model context and was dropped; \
      re-run the tool with a narrower query if the output is still needed]";
 
+/// The exchanges kept from the end of a history.
+struct Taken {
+    messages: Vec<Message>,
+    /// Estimated tokens spent, including what was already used before.
+    total: usize,
+    /// Whether nothing was left out.
+    took_all: bool,
+}
+
+/// The position of the newest user message among `runs`.
+fn newest_user_run(runs: &[&[Message]]) -> Option<usize> {
+    runs.iter()
+        .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
+}
+
 /// Splits a history into runs that must not be broken apart.
 ///
 /// An assistant turn carrying tool calls forms one run with the tool results
@@ -437,6 +469,10 @@ impl ContextWindow {
     /// outright — a `tool_use` with no `tool_result`, or the reverse — and
     /// that rejection persists for every later turn, not just this one.
     ///
+    /// The newest user message is always kept. In a long run of tool calls it
+    /// is also one of the oldest messages, so dropping by age alone would
+    /// leave the model working on a request it can no longer see.
+    ///
     /// The result is passed through the same structural repair the clients
     /// apply, which enforces the remaining wire invariant a window cannot see:
     /// a history has to open on a user turn, and keeping the tail rarely lands
@@ -467,61 +503,97 @@ impl ContextWindow {
         run.iter().map(|msg| self.estimate_tokens(msg)).sum()
     }
 
-    /// Takes whole exchanges from the end of `messages` while they fit.
+    /// Takes the newest user message, and whole exchanges from the end of
+    /// `runs` while they fit beside it.
+    ///
+    /// Exchanges from before that message are taken only when everything
+    /// after it was, so what is left out is always one contiguous stretch.
+    fn take_recent_exchanges(
+        &self,
+        runs: &[&[Message]],
+        available: usize,
+        already_used: usize,
+    ) -> Vec<Message> {
+        let Some(question) = newest_user_run(runs) else {
+            return self
+                .take_from_end(runs, available, already_used, true)
+                .messages;
+        };
+        let (older, rest) = runs.split_at(question);
+        let (asked, newer) = rest.split_at(1);
+
+        let used = already_used + self.estimate_run_tokens(asked[0]);
+        let newer = self.take_from_end(newer, available, used, true);
+        let mut result = if newer.took_all {
+            self.take_from_end(older, available, newer.total, false)
+                .messages
+        } else {
+            Vec::new()
+        };
+        result.extend_from_slice(asked[0]);
+        result.extend(newer.messages);
+        result
+    }
+
+    /// Takes whole exchanges from the end of `runs` while they fit.
     ///
     /// An exchange too large to fit whole is not dropped outright: when its
     /// bulk is tool results, those are replaced — largest first — with
     /// [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until the exchange fits, keeping
     /// the call/result pairing the providers require. Only when an exchange
-    /// cannot fit even emptied of tool output does taking stop. The newest
-    /// exchange is the exception: it is always kept, over budget or not,
-    /// because a request without the question in it is worse than one the
-    /// provider may refuse for size. Without this,
+    /// cannot fit even emptied of tool output does taking stop. With
+    /// `keep_newest`, the last exchange is the exception: it is always kept,
+    /// over budget or not, because a request without the latest step in it is
+    /// worse than one the provider may refuse for size. Without this,
     /// one giant tool result either emptied the history (estimated honestly)
     /// or oversized the request (estimated low) — both of which end the
     /// conversation rather than the one tool round.
-    fn take_recent_exchanges(
+    fn take_from_end(
         &self,
-        messages: &[Message],
+        runs: &[&[Message]],
         available: usize,
         already_used: usize,
-    ) -> Vec<Message> {
-        let mut result: Vec<Message> = Vec::new();
-        let mut total = already_used;
+        keep_newest: bool,
+    ) -> Taken {
+        let mut taken = Taken {
+            messages: Vec::new(),
+            total: already_used,
+            took_all: true,
+        };
 
-        for run in exchanges(messages).into_iter().rev() {
+        for run in runs.iter().rev() {
             let tokens = self.estimate_run_tokens(run);
-            if total + tokens <= available {
-                result.splice(0..0, run.iter().cloned());
-                total += tokens;
+            if taken.total + tokens <= available {
+                taken.messages.splice(0..0, run.iter().cloned());
+                taken.total += tokens;
                 continue;
             }
-            let budget = available.saturating_sub(total);
+            let budget = available.saturating_sub(taken.total);
             if let Some(rewritten) = self.rewrite_run_to_fit(run, budget) {
-                total += self.estimate_run_tokens(&rewritten);
-                result.splice(0..0, rewritten);
+                taken.total += self.estimate_run_tokens(&rewritten);
+                taken.messages.splice(0..0, rewritten);
                 continue;
             }
-            // The newest exchange is the question being asked. Dropping it
-            // would send the model a conversation with nothing to answer
-            // and hand the caller whatever came back as if it were a reply.
-            // The estimate is only an estimate (a flat figure per image, a
-            // character ratio for text), so the exchange goes out as it is
-            // and the provider, which knows the real size, has the last
+            // Dropping the newest exchange would hide the latest step from
+            // the model. The estimate is only an estimate (a flat figure per
+            // image, a character ratio for text), so the exchange goes out as
+            // it is and the provider, which knows the real size, has the last
             // word. Everything older has already been left out.
-            if result.is_empty() {
+            if keep_newest && taken.messages.is_empty() {
                 tracing::warn!(
                     estimated_tokens = tokens,
                     available_tokens = budget,
                     "the newest exchange exceeds the context budget by estimate; sending it \
-                     anyway rather than an empty conversation"
+                     anyway rather than leaving it out"
                 );
-                result.extend(run.iter().cloned());
+                taken.messages.extend(run.iter().cloned());
+                taken.total += tokens;
             }
+            taken.took_all = false;
             break;
         }
 
-        result
+        taken
     }
 
     /// Shrinks one exchange by replacing tool results with a placeholder,
@@ -555,7 +627,7 @@ impl ContextWindow {
 
     /// Truncation strategy: keep most recent messages.
     fn truncate_keep_recent(&self, messages: &[Message], available: usize) -> Vec<Message> {
-        self.take_recent_exchanges(messages, available, 0)
+        self.take_recent_exchanges(&exchanges(messages), available, 0)
     }
 
     /// Truncation strategy: keep system message + recent messages.
@@ -583,7 +655,11 @@ impl ContextWindow {
 
         // Add recent messages that fit
         let remaining_start = if result.is_empty() { 0 } else { 1 };
-        result.extend(self.take_recent_exchanges(&messages[remaining_start..], available, total));
+        result.extend(self.take_recent_exchanges(
+            &exchanges(&messages[remaining_start..]),
+            available,
+            total,
+        ));
         result
     }
 
@@ -594,44 +670,27 @@ impl ContextWindow {
         }
 
         let runs = exchanges(messages);
-        let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        let Some((first, rest)) = runs.split_first() else {
             return Vec::new();
         };
-
-        if runs.len() == 1 {
-            let tokens = self.estimate_run_tokens(first);
-            if tokens <= available {
-                return first.to_vec();
-            }
+        let Some(last) = rest.last() else {
             return self.truncate_keep_recent(messages, available);
-        }
+        };
 
+        // What has to be sent whatever else is dropped: both ends, and the
+        // newest user message when it is neither of them.
+        let question = newest_user_run(rest).filter(|&index| index + 1 < rest.len());
         let first_tokens = self.estimate_run_tokens(first);
-        let last_tokens = self.estimate_run_tokens(last);
-
-        if first_tokens + last_tokens > available {
-            // Can't even fit first and last, fall back to recent
+        let required = first_tokens
+            + self.estimate_run_tokens(last)
+            + question.map_or(0, |index| self.estimate_run_tokens(rest[index]));
+        if required > available {
+            // Can't even fit those, fall back to recent
             return self.truncate_keep_recent(messages, available);
         }
 
-        // Start with first and last
         let mut result = first.to_vec();
-        let mut current_tokens = first_tokens + last_tokens;
-
-        // Try to add exchanges from the end (before the last one)
-        let mut middle_to_add: Vec<Message> = Vec::new();
-        for run in runs[1..runs.len() - 1].iter().rev() {
-            let tokens = self.estimate_run_tokens(run);
-            if current_tokens + tokens > available {
-                break;
-            }
-            middle_to_add.splice(0..0, run.iter().cloned());
-            current_tokens += tokens;
-        }
-
-        result.extend(middle_to_add);
-        result.extend(last.iter().cloned());
-
+        result.extend(self.take_recent_exchanges(rest, available, first_tokens));
         result
     }
 
@@ -1061,6 +1120,25 @@ mod tests {
         assert_eq!(tokens, 29);
     }
 
+    /// Found on a live run: a model that wrote files sent 17k tokens under an
+    /// 8k window, because only the text of a message was counted.
+    #[test]
+    fn a_tool_call_counts_its_name_and_arguments() {
+        let window = ContextWindow::default();
+        let written = "x".repeat(4_000);
+        let call = Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "tc_1".to_string(),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({ "path": "a.txt", "content": written }),
+            }],
+        );
+
+        let tokens = window.estimate_tokens(&call);
+        assert!((1_000..1_100).contains(&tokens), "estimated {tokens}");
+    }
+
     #[test]
     fn estimate_total_tokens() {
         let window = ContextWindow::default();
@@ -1166,7 +1244,7 @@ mod tests {
         // Middle = 200*0.25 + 4 = 54 tokens (won't fit)
         let messages = vec![
             msg(MessageRole::System, "start"),
-            msg(MessageRole::User, &"a".repeat(200)), // Too big for remaining space
+            msg(MessageRole::Assistant, &"a".repeat(200)), // Too big for remaining space
             msg(MessageRole::Assistant, "end"),
         ];
 
@@ -1176,6 +1254,61 @@ mod tests {
         assert_eq!(fitted.len(), 2);
         assert_eq!(fitted[0].content, "start");
         assert_eq!(fitted[1].content, "end");
+    }
+
+    /// One request, then `rounds` rounds of tool calls answering it.
+    fn long_run(rounds: usize) -> Vec<Message> {
+        let mut messages = vec![
+            msg(MessageRole::System, "be careful"),
+            msg(MessageRole::User, "an earlier question"),
+            msg(MessageRole::Assistant, "an earlier answer"),
+            msg(MessageRole::User, "THE TASK"),
+        ];
+        for round in 0..rounds {
+            // An exchange without its user turn: the model just carries on.
+            messages.extend(tool_exchange(&round.to_string(), 200).split_off(1));
+        }
+        messages
+    }
+
+    /// Found on a live run: once the tool calls filled the window, the task
+    /// itself was dropped as the oldest message, and the model carried on
+    /// without knowing what it was doing.
+    #[test]
+    fn a_long_run_of_tool_calls_never_pushes_out_the_request() {
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(400, strategy);
+            let messages = long_run(40);
+            let fitted = window.fit_messages(&messages);
+
+            let tasks = fitted.iter().filter(|m| m.text() == "THE TASK").count();
+            assert_eq!(tasks, 1, "{strategy:?}: {fitted:#?}");
+            assert_eq!(fitted.last(), messages.last(), "{strategy:?}");
+            assert!(fitted.len() > 4, "{strategy:?} kept too little");
+            assert!(window.estimate_total_tokens(&fitted) <= 400, "{strategy:?}");
+            assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
+        }
+    }
+
+    /// Fitting runs before every round, on what the last fitting left.
+    #[test]
+    fn the_request_survives_being_fitted_every_round() {
+        let window = tight_window(400, TruncationStrategy::KeepSystemAndRecent);
+        let mut history = long_run(0);
+        for round in 0..60 {
+            history.extend(tool_exchange(&round.to_string(), 200).split_off(1));
+            history = window.fit_messages(&history);
+            assert_eq!(history[0].text(), "be careful", "round {round}");
+            assert!(
+                history.iter().any(|m| m.text() == "THE TASK"),
+                "round {round}: {history:#?}"
+            );
+            assert!(tool_pairing_is_intact(&history), "round {round}");
+        }
     }
 
     #[test]
