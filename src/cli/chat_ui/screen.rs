@@ -3660,15 +3660,20 @@ mod tests {
         let now = Instant::now();
         let mut screen = screen();
         screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
         screen.key(control('o'), now);
         assert!(screen.cover().is_none());
-        assert!(shown(&screen, now)
-            .iter()
-            .any(|row| row.contains("your own commands are already shown in full")));
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Nothing to open: your own commands are already shown")),
+            "{rows:?}"
+        );
 
         // Once the model's command has left something to open, it opens.
         let mut screen = after_a_command(30, now);
         screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
         screen.key(control('o'), now);
         assert!(screen.cover().is_some());
     }
