@@ -286,9 +286,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Each tool call is one line, shown while it runs and printed with its
     outcome when it ends. A finished turn ends with its tool calls, time and
     tokens.
-  - An approval question is answered with a key from the same screen. A key
-    only counts once the keyboard has been quiet, for a second if you were
-    typing, and never when several keys arrive together.
+  - An approval question is answered with one key from the same screen. The
+    key counts only when the keyboard was quiet before it and stays quiet
+    after it, so a message being typed as the question appears does not
+    answer it. "Always" waits a second before it counts.
   - Log lines no longer print into the chat. They go to
     `<data dir>/acton-ai/logs/chat.log`, and the chat says on its way out
     when there were any.

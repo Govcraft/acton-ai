@@ -32,6 +32,22 @@ const QUIET: Duration = Duration::from_millis(150);
 /// `a` of a half-written message must not approve a tool.
 const QUIET_WHILE_TYPING: Duration = Duration::from_secs(1);
 
+/// How often the screen is told that time has passed.
+pub(crate) const TICK: Duration = Duration::from_millis(100);
+
+/// How many ticks have to pass with no key after an answer before it
+/// counts. Someone answering presses one key and waits; someone typing a
+/// message that happens to start with `y` or `n` presses the next key.
+///
+/// Counted in ticks handled, not read off a clock: a key and a tick are
+/// handled in the order they were sent, so a key pressed in that time is
+/// always seen first, however far behind the screen is running.
+const SETTLE_TICKS: u32 = 4;
+
+/// The same for "always", which cannot be taken back and is one letter of
+/// many ordinary words.
+const SETTLE_ALWAYS_TICKS: u32 = 10;
+
 /// How recent a keystroke has to be for the person to count as typing.
 const TYPING: Duration = Duration::from_secs(2);
 
@@ -155,6 +171,9 @@ struct Asking {
     asked: Instant,
     /// Whether the person was typing when the question appeared.
     typing: bool,
+    /// The answer a key gave, and how many ticks have passed since with no
+    /// other key, until that is enough for it to count.
+    chosen: Option<(Answer, u32)>,
 }
 
 impl Asking {
@@ -516,6 +535,7 @@ impl Screen {
             tool: invocation.tool_name.replace('\n', " "),
             asked: now,
             typing,
+            chosen: None,
         });
     }
 
@@ -565,6 +585,7 @@ impl Screen {
         if let Some(next) = self.asking.front_mut() {
             next.asked = now;
             next.typing = false;
+            next.chosen = None;
         }
     }
 
@@ -620,7 +641,14 @@ impl Screen {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        if let Some(asking) = self.asking.front() {
+        if let Some(asking) = self.asking.front_mut() {
+            if asking.chosen.take().is_some() {
+                // A key right behind the answer: they were typing, not
+                // answering. From here the question waits for them to stop.
+                asking.typing = true;
+                asking.asked = at;
+                return;
+            }
             if self.burst || !asking.counts(at, previous) {
                 return;
             }
@@ -633,7 +661,7 @@ impl Screen {
                 _ => None,
             };
             if let Some(answer) = answer {
-                self.answer(answer, at);
+                asking.chosen = Some((answer, 0));
             }
             return;
         }
@@ -691,7 +719,20 @@ impl Screen {
         if expired {
             self.notice = None;
         }
-        expired || self.turn.is_some()
+        let settled = self.asking.front_mut().and_then(|asking| {
+            let (answer, ticks) = asking.chosen.as_mut()?;
+            *ticks += 1;
+            let enough = if *answer == Answer::Always {
+                SETTLE_ALWAYS_TICKS
+            } else {
+                SETTLE_TICKS
+            };
+            (*ticks >= enough).then_some(*answer)
+        });
+        if let Some(answer) = settled {
+            self.answer(answer, now);
+        }
+        expired || self.turn.is_some() || settled.is_some()
     }
 
     fn control_c(&mut self, at: Instant) {
@@ -919,19 +960,35 @@ impl Screen {
                 " always   "
             };
             let name_room = room.saturating_sub(10 + 8 + always.len() + 14).max(8);
-            rows.push(
-                Line::plain("  ")
-                    .with(Tone::Busy, "?")
-                    .with(Tone::Plain, " Allow ")
-                    .with(Tone::Strong, truncate(&asking.tool, name_room))
-                    .with(Tone::Plain, "?   ")
-                    .with(Tone::Accent, "y")
-                    .with(Tone::Plain, " yes   ")
-                    .with(Tone::Accent, "a")
-                    .with(Tone::Plain, always)
-                    .with(Tone::Accent, "n")
-                    .with(Tone::Plain, " no"),
-            );
+            if let Some((answer, _)) = asking.chosen {
+                let said = match answer {
+                    Answer::Yes => "yes",
+                    Answer::Always => "always this session",
+                    Answer::No => "no",
+                };
+                rows.push(
+                    Line::plain("  ")
+                        .with(Tone::Busy, "?")
+                        .with(Tone::Plain, " Allow ")
+                        .with(Tone::Strong, truncate(&asking.tool, name_room))
+                        .with(Tone::Plain, "?   ")
+                        .with(Tone::Accent, said),
+                );
+            } else {
+                rows.push(
+                    Line::plain("  ")
+                        .with(Tone::Busy, "?")
+                        .with(Tone::Plain, " Allow ")
+                        .with(Tone::Strong, truncate(&asking.tool, name_room))
+                        .with(Tone::Plain, "?   ")
+                        .with(Tone::Accent, "y")
+                        .with(Tone::Plain, " yes   ")
+                        .with(Tone::Accent, "a")
+                        .with(Tone::Plain, always)
+                        .with(Tone::Accent, "n")
+                        .with(Tone::Plain, " no"),
+                );
+            }
         }
         if let Some((notice, _)) = &self.notice {
             rows.push(Line::of(
@@ -978,7 +1035,9 @@ impl Screen {
     fn input_rows(&self, room: usize) -> (Vec<Line>, (usize, usize)) {
         let inner = room.saturating_sub(2).max(1);
         if self.composer.is_empty() {
-            let hint = if self.busy {
+            let hint = if !self.asking.is_empty() {
+                "Answer the question above with y, a or n"
+            } else if self.busy {
                 "Type the next message; Enter queues it"
             } else {
                 "Message the model, or / for commands"
@@ -1198,6 +1257,13 @@ mod tests {
     fn type_text(screen: &mut Screen, text: &str, at: Instant) {
         for c in text.chars() {
             screen.key(press(KeyCode::Char(c)), at);
+        }
+    }
+
+    /// Lets enough time pass, with no key pressed, for an answer to count.
+    fn settle(screen: &mut Screen, now: Instant) {
+        for _ in 0..SETTLE_ALWAYS_TICKS {
+            screen.tick(now);
         }
     }
 
@@ -1559,6 +1625,12 @@ mod tests {
         assert!(screen.frame(start).caret.is_none());
 
         screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(1));
+        assert!(
+            screen.take_effects().is_empty(),
+            "not until the keyboard has stayed silent"
+        );
+        assert!(shown(&screen, start).iter().any(|row| row.ends_with("yes")));
+        settle(&mut screen, start + Duration::from_millis(1500));
         let effects = screen.take_effects();
         assert!(effects.contains(&Effect::Answer {
             ticket: 7,
@@ -1589,6 +1661,7 @@ mod tests {
             press(KeyCode::Char('n')),
             start + Duration::from_millis(600),
         );
+        settle(&mut screen, start + Duration::from_millis(1100));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
             answer: Answer::No
@@ -1616,9 +1689,60 @@ mod tests {
             Event::Key(press(KeyCode::Char('n'))),
             late + Duration::from_secs(2),
         )]);
+        settle(&mut screen, late + Duration::from_secs(3));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
             answer: Answer::No
+        }));
+    }
+
+    #[test]
+    fn a_message_begun_while_a_question_is_up_does_not_answer_it() {
+        // The question has been up a while. They start typing "also run"
+        // without having seen it.
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let began = start + Duration::from_secs(5);
+        for (index, c) in "also run".chars().enumerate() {
+            let at = began + Duration::from_millis(180 * index as u64);
+            screen.key(press(KeyCode::Char(c)), at);
+            screen.tick(at + Duration::from_millis(100));
+        }
+        settle(&mut screen, began + Duration::from_secs(10));
+        assert!(
+            screen.take_effects().is_empty(),
+            "the first letter of \"also\" did not approve the tool"
+        );
+
+        // They look up, stop, and answer.
+        screen.key(press(KeyCode::Char('n')), began + Duration::from_secs(12));
+        settle(&mut screen, began + Duration::from_secs(13));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::No
+        }));
+    }
+
+    #[test]
+    fn always_takes_longer_to_count_than_yes_or_no() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        let pressed = start + Duration::from_secs(2);
+        screen.key(press(KeyCode::Char('a')), pressed);
+        for _ in 0..SETTLE_TICKS + 1 {
+            screen.tick(pressed);
+        }
+        assert!(screen.take_effects().is_empty(), "long enough for a yes");
+        for _ in 0..SETTLE_ALWAYS_TICKS {
+            screen.tick(pressed);
+        }
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Always
         }));
     }
 
@@ -1658,6 +1782,7 @@ mod tests {
 
         // They stop, read the question, and answer it.
         screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(3));
+        settle(&mut screen, start + Duration::from_secs(4));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
             answer: Answer::Yes

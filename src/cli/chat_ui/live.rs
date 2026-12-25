@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::Stdout;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::*;
@@ -34,12 +35,9 @@ use crate::messages::{
 
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
-use super::screen::{Effect, Ended, Facts, Screen};
+use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::text::{Line, Tone};
 use super::{flush_new_messages, persist_compactions, question, slash, PersistCtx, RunOptions};
-
-/// How often the spinner and the times on the status row move.
-const TICK: Duration = Duration::from_millis(100);
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -70,6 +68,9 @@ struct LiveScreen {
     /// Closes when the chat is over, which ends the tasks that watch for
     /// keys and for abandoned calls.
     closed: Option<watch::Receiver<()>>,
+    /// What time it is. The times on the status row and the waits around an
+    /// approval question are read from here, so a test can move them.
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for LiveScreen {
@@ -81,6 +82,7 @@ impl Default for LiveScreen {
             history: None,
             asked: HashMap::new(),
             closed: None,
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -111,7 +113,7 @@ impl LiveScreen {
                 }
             }
         }
-        self.painter.paint(&self.screen.frame(Instant::now()));
+        self.painter.paint(&self.screen.frame(self.clock.now()));
         self.painter.flush();
         answers
     }
@@ -337,10 +339,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         actor.model.signal(Signal::Quit);
     });
-    screen.mutate_on_sync::<Tick>(|actor, _ctx| {
-        if actor.model.screen.tick(Instant::now()) {
-            actor.model.settle();
-        }
+    screen.mutate_on::<Tick>(|actor, _ctx| {
+        let now = actor.model.clock.now();
+        let answers = if actor.model.screen.tick(now) {
+            actor.model.settle()
+        } else {
+            Vec::new()
+        };
+        Reply::pending(answer(answers))
     });
 
     screen.mutate_on_sync::<Ready>(|actor, _ctx| {
@@ -348,14 +354,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.settle();
     });
     screen.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
-        actor.model.screen.turn_began(Instant::now());
+        actor.model.screen.turn_began(actor.model.clock.now());
         actor.model.settle();
     });
     screen.mutate_on::<TurnOver>(|actor, ctx| {
         actor
             .model
             .screen
-            .turn_over(ctx.message().ended, Instant::now());
+            .turn_over(ctx.message().ended, actor.model.clock.now());
         actor.model.settle();
         let reply = ctx.reply_envelope();
         Reply::pending(async move { reply.send(Settled).await })
@@ -376,7 +382,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
 
     screen.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
-        actor.model.screen.round_began(Instant::now());
+        actor.model.screen.round_began(actor.model.clock.now());
         actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
@@ -389,14 +395,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor
             .model
             .screen
-            .token(&ctx.message().text, Instant::now());
+            .token(&ctx.message().text, actor.model.clock.now());
         actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamToolCall>(|actor, ctx| {
         actor
             .model
             .screen
-            .tool_called(&ctx.message().tool_call, Instant::now());
+            .tool_called(&ctx.message().tool_call, actor.model.clock.now());
         actor.model.settle();
     });
     screen.mutate_on_sync::<LLMStreamToolResult>(|actor, ctx| {
@@ -406,7 +412,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             &result.tool_name,
             result.success,
             &result.summary,
-            Instant::now(),
+            actor.model.clock.now(),
         );
         actor.model.settle();
     });
@@ -431,7 +437,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor
             .model
             .screen
-            .asked(ticket, &invocation, Instant::now());
+            .asked(ticket, &invocation, actor.model.clock.now());
         actor.model.settle();
         watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
     });
@@ -753,11 +759,21 @@ mod tests {
     /// A screen actor on a real runtime, drawing to the test's own stdout,
     /// with the loop's end of the channel in hand.
     async fn started(runtime: &mut ActorRuntime) -> (ActorHandle, mpsc::Receiver<Signal>) {
+        let (screen, heard, _clock) = started_with_clock(runtime).await;
+        (screen, heard)
+    }
+
+    /// As [`started`], with the clock the screen reads in hand.
+    async fn started_with_clock(
+        runtime: &mut ActorRuntime,
+    ) -> (ActorHandle, mpsc::Receiver<Signal>, ManualClock) {
         let (signals, heard) = mpsc::channel(SIGNALS);
+        let clock = ManualClock::new();
         let mut screen = runtime.new_actor::<LiveScreen>();
         screen.model.signals = Some(signals);
+        screen.model.clock = Arc::new(clock.clone());
         handle_messages(&mut screen);
-        (screen.start().await, heard)
+        (screen.start().await, heard, clock)
     }
 
     fn key(code: KeyCode, at: Instant) -> Input {
@@ -838,6 +854,36 @@ mod tests {
         question: Question,
     }
 
+    /// Lets a second pass on the screen with no key pressed.
+    async fn pass_time(screen: &ActorHandle) {
+        for _ in 0..10 {
+            screen.send(Tick).await;
+        }
+    }
+
+    /// Asked of the desk: has everything it was sent been passed on?
+    #[acton_message]
+    struct Passed;
+
+    #[acton_message]
+    struct PassedOn;
+
+    impl Request for Passed {
+        type Response = PassedOn;
+    }
+
+    /// Returns once a question sent to the desk is on the screen: the desk
+    /// has passed it on, and the screen has handled what it was sent.
+    async fn shown(desk: &ActorHandle, screen: &ActorHandle) {
+        desk.ask(Passed).await.expect("the desk answers");
+        screen
+            .ask(TurnOver {
+                ended: Ended::Completed,
+            })
+            .await
+            .expect("the screen answers");
+    }
+
     async fn desk(
         runtime: &mut ActorRuntime,
         screen: &ActorHandle,
@@ -858,6 +904,10 @@ mod tests {
                     envelope.send(question).await;
                 }
             })
+        });
+        desk.mutate_on::<Passed>(|_actor, ctx| {
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(PassedOn).await })
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
             let answers = actor.model.answers.clone();
@@ -892,37 +942,59 @@ mod tests {
     #[tokio::test]
     async fn a_key_pressed_after_the_question_answers_whoever_asked() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, _heard) = started(&mut runtime).await;
+        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
         let (desk, mut answered) = desk(&mut runtime, &screen).await;
 
         let (question, hold) = question(7);
         desk.send(Ask { question }).await;
-        // A query, so the question is on screen before the key is sent.
-        screen
-            .ask(TurnOver {
-                ended: Ended::Completed,
-            })
-            .await
-            .expect("the screen answers");
+        shown(&desk, &screen).await;
         // Typed ahead, read before the question was shown: not an answer.
         screen
             .send(key(
                 KeyCode::Char('a'),
-                Instant::now() - Duration::from_secs(5),
+                clock.now() - Duration::from_secs(5),
             ))
             .await;
-        screen
-            .send(key(
-                KeyCode::Char('y'),
-                Instant::now() + Duration::from_secs(5),
-            ))
-            .await;
+        // Read, and answered with one key.
+        clock.advance(Duration::from_secs(2));
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        // The key counts once time has passed with no other key.
+        pass_time(&screen).await;
 
         let answer = answered.recv().await.expect("an answer");
         assert_eq!(answer.ticket, 7);
         assert_eq!(answer.answer, Answer::Yes);
         // The call is over, which ends the task watching for it to be
         // abandoned.
+        drop(hold);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_key_followed_by_more_typing_is_not_an_answer() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
+        let (desk, mut answered) = desk(&mut runtime, &screen).await;
+
+        let (question, hold) = question(8);
+        desk.send(Ask { question }).await;
+        shown(&desk, &screen).await;
+        // "also", begun without seeing the question.
+        clock.advance(Duration::from_secs(2));
+        for c in "also".chars() {
+            screen.send(key(KeyCode::Char(c), clock.now())).await;
+            clock.advance(Duration::from_millis(150));
+            screen.send(Tick).await;
+        }
+        pass_time(&screen).await;
+        // Then the answer they meant.
+        clock.advance(Duration::from_secs(5));
+        screen.send(key(KeyCode::Char('n'), clock.now())).await;
+        pass_time(&screen).await;
+
+        let answer = answered.recv().await.expect("an answer");
+        assert_eq!(answer.ticket, 8);
+        assert_eq!(answer.answer, Answer::No, "not the `a` of \"also\"");
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
@@ -935,12 +1007,7 @@ mod tests {
 
         let (question, hold) = question(9);
         desk.send(Ask { question }).await;
-        screen
-            .ask(TurnOver {
-                ended: Ended::Completed,
-            })
-            .await
-            .expect("the screen answers");
+        shown(&desk, &screen).await;
         drop(hold);
 
         let answer = answered.recv().await.expect("an answer");
