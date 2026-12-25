@@ -218,9 +218,9 @@ impl Budget {
     /// known. A request the provider refused costs nothing.
     ///
     /// The cap then covers everything in the file. It does not reset on its
-    /// own: to start a new period, point at a new file. One process should
-    /// use a file at a time; two at once each count only their own spending
-    /// on top of what the file held when they started.
+    /// own: to start a new period, point at a new file. One process uses
+    /// a file at a time: a second one that names the same file fails to
+    /// launch while the first is running.
     ///
     /// If the file cannot be opened the launch fails. If a write to it
     /// fails later, no further requests are sent.

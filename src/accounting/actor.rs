@@ -22,8 +22,11 @@
 //! A budget that names a ledger file changes where spend comes from. The
 //! accountant then owns a double-entry ledger, rebuilt at launch from the
 //! file, and reads spend from it. A separate journal actor owns the file.
-//! The accountant sends it records and holds and never waits for it; the
-//! journal answers with messages.
+//! The accountant sends it records and holds in batches, one batch at a
+//! time, and the journal answers each batch with a message. What the
+//! accountant decides while a batch is being written waits in the
+//! accountant's own queue, so the accountant never waits for the journal
+//! and never for room in its mailbox.
 //!
 //! - [`ReserveBudget`] sets an estimate of a request's worst case aside. It
 //!   is a mutation, so two requests cannot both be allowed against the same
@@ -44,13 +47,13 @@ use crate::accounting::budget::{
     self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
     ReleaseBudget, ReserveBudget, Spend,
 };
-use crate::accounting::journal::{AppendSpend, DropHold, HoldStored, PlaceHold, SpendNotStored};
+use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
 use crate::accounting::pricing::{CostBreakdown, PricingTable};
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -178,9 +181,32 @@ pub(crate) struct DurableLedger {
     /// when the provider says how the request ended, because a request that
     /// was cut short can cost more than it reported.
     reported: HashMap<String, SpendRecord>,
+    /// Writes decided and not yet sent to the journal, oldest first.
+    outbox: VecDeque<JournalWrite>,
+    /// Whether a batch is with the journal and not yet answered. While one
+    /// is, new writes wait in `outbox`.
+    awaiting_journal: bool,
 }
 
 impl DurableLedger {
+    /// Queues a write, if there is one, and returns the next batch for the
+    /// journal with the address to send it to.
+    ///
+    /// Returns nothing while an earlier batch is unanswered: the write stays
+    /// queued and goes out when [`BatchWritten`] arrives. One batch at a
+    /// time is what keeps the journal's mailbox from ever filling, so the
+    /// accountant never waits for room in it.
+    fn dispatch(&mut self, write: Option<JournalWrite>) -> Option<(MessageAddress, WriteBatch)> {
+        self.outbox.extend(write);
+        if self.awaiting_journal || self.outbox.is_empty() {
+            return None;
+        }
+        let count = self.outbox.len().min(BATCH_LIMIT);
+        let writes = self.outbox.drain(..count).collect();
+        self.awaiting_journal = true;
+        Some((self.journal.reply_address(), WriteBatch { writes }))
+    }
+
     /// Rebuilds the ledger from the records a journal held when it was
     /// opened.
     ///
@@ -221,6 +247,8 @@ impl DurableLedger {
             failure: None,
             output_limits: HashMap::new(),
             waiting: HashMap::new(),
+            outbox: VecDeque::new(),
+            awaiting_journal: false,
             reported: HashMap::new(),
         })
     }
@@ -247,15 +275,6 @@ impl DurableLedger {
         self.output_limits = limits;
         self
     }
-}
-
-/// Something for the journal to do.
-#[derive(Debug, Clone, PartialEq)]
-enum JournalWrite {
-    /// Store a cost, which also removes its hold.
-    Append(SpendRecord),
-    /// Remove a hold that cost nothing.
-    Drop(String),
 }
 
 /// State owned by the cost accountant.
@@ -670,17 +689,15 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<UsageReport>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, record) = actor.model.record_and_detect(envelope.message(), now_ms);
-        // Addressed so that a failed write comes back to this actor as a
-        // message. The accountant never waits for the journal.
-        let to_journal = record
-            .zip(actor.model.ledger.as_ref())
-            .map(|(record, ledger)| {
-                (
-                    envelope.new_envelope(&ledger.journal.reply_address()),
-                    record,
-                )
-            });
-        if events.is_empty() && to_journal.is_none() {
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(record.map(JournalWrite::Append)))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        if events.is_empty() && batch.is_none() {
             return Reply::ready();
         }
 
@@ -688,8 +705,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         // `Fn`, so it cannot hold a borrow of the model across the await.
         let broker = actor.broker().clone();
         Reply::pending(async move {
-            if let Some((journal, record)) = to_journal {
-                journal.send(AppendSpend { record }).await;
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
             }
             for event in events {
                 tracing::warn!(%event, "budget event");
@@ -703,58 +720,26 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<RoundSettled>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, write) = actor.model.settle(envelope.message(), now_ms);
-        let to_journal = write
-            .zip(actor.model.ledger.as_ref())
-            .map(|(write, ledger)| {
-                (
-                    envelope.new_envelope(&ledger.journal.reply_address()),
-                    write,
-                )
-            });
-        if events.is_empty() && to_journal.is_none() {
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(write))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        if events.is_empty() && batch.is_none() {
             return Reply::ready();
         }
         let broker = actor.broker().clone();
         Reply::pending(async move {
-            match to_journal {
-                Some((journal, JournalWrite::Append(record))) => {
-                    journal.send(AppendSpend { record }).await;
-                }
-                Some((journal, JournalWrite::Drop(key))) => {
-                    journal.send(DropHold { key }).await;
-                }
-                None => {}
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
             }
             for event in events {
                 tracing::warn!(%event, "budget event");
                 broker.broadcast(event).await;
             }
-        })
-    });
-
-    // The journal could not write a record or a hold. From here on the file
-    // is behind what was really spent, so the accountant stops allowing
-    // requests. A request waiting on that hold is refused now.
-    builder.mutate_on::<SpendNotStored>(|actor, envelope| {
-        let lost = envelope.message();
-        let Some(ledger) = actor.model.ledger.as_mut() else {
-            return Reply::ready();
-        };
-        let reason = ledger
-            .failure
-            .get_or_insert_with(|| {
-                format!("record '{}' was not written: {}", lost.key, lost.reason)
-            })
-            .clone();
-        let Some(waiting) = ledger.waiting.remove(&lost.key) else {
-            return Reply::ready();
-        };
-        let refusal = BudgetDecision::LedgerUnavailable {
-            ledger: ledger.path.display().to_string(),
-            reason,
-        };
-        Reply::pending(async move {
-            waiting.send(refusal).await;
         })
     });
 
@@ -766,28 +751,75 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         let reply = envelope.reply_envelope();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (decision, hold) = actor.model.reserve(envelope.message(), now_ms);
-        let stored = hold.zip(actor.model.ledger.as_mut()).map(|(hold, ledger)| {
+        let answer_now = hold.is_none();
+        if let Some((hold, ledger)) = hold.as_ref().zip(actor.model.ledger.as_mut()) {
             ledger.waiting.insert(hold.key.clone(), reply.clone());
-            (envelope.new_envelope(&ledger.journal.reply_address()), hold)
-        });
+        }
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(hold.map(JournalWrite::Hold)))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
         Reply::pending(async move {
-            match stored {
-                Some((journal, hold)) => journal.send(PlaceHold { hold }).await,
-                None => reply.send(decision).await,
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+            if answer_now {
+                reply.send(decision).await;
             }
         })
     });
 
-    // The hold is on disk, so the request it covers may go.
-    builder.mutate_on::<HoldStored>(|actor, envelope| {
-        let waiting = actor
+    // The journal has finished a batch. Requests whose hold is on disk may
+    // go; a request whose hold could not be written is refused, and from
+    // then on the file is behind what was really spent, so the accountant
+    // stops allowing requests. Whatever was decided in the meantime goes
+    // out as the next batch.
+    builder.mutate_on::<BatchWritten>(|actor, envelope| {
+        let written = envelope.message();
+        let Some(ledger) = actor.model.ledger.as_mut() else {
+            return Reply::ready();
+        };
+        ledger.awaiting_journal = false;
+
+        let mut answers = Vec::new();
+        for (key, reason) in &written.failed {
+            let reason = ledger
+                .failure
+                .get_or_insert_with(|| format!("record '{key}' was not written: {reason}"))
+                .clone();
+            if let Some(waiting) = ledger.waiting.remove(key) {
+                let refusal = BudgetDecision::LedgerUnavailable {
+                    ledger: ledger.path.display().to_string(),
+                    reason,
+                };
+                answers.push((waiting, refusal));
+            }
+        }
+        for key in &written.holds_stored {
+            if let Some(waiting) = ledger.waiting.remove(key) {
+                answers.push((waiting, BudgetDecision::Allowed));
+            }
+        }
+
+        let batch = actor
             .model
             .ledger
             .as_mut()
-            .and_then(|ledger| ledger.waiting.remove(&envelope.message().key));
+            .and_then(|ledger| ledger.dispatch(None))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
         Reply::pending(async move {
-            if let Some(waiting) = waiting {
-                waiting.send(BudgetDecision::Allowed).await;
+            // The journal goes back to work before the callers are answered.
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+            for (waiting, decision) in answers {
+                waiting.send(decision).await;
             }
         })
     });
@@ -798,17 +830,39 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<ReleaseBudget>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let key = envelope.message().key.clone();
-        let dropped = actor.model.ledger.as_mut().and_then(|ledger| {
+        let released = actor.model.ledger.as_mut().and_then(|ledger| {
             ledger.waiting.remove(&key);
             ledger.reported.remove(&key);
-            ledger
-                .book
-                .release(&key, now_ms)
-                .map(|_| envelope.new_envelope(&ledger.journal.reply_address()))
+            ledger.book.release(&key, now_ms)
+        });
+        let batch = actor
+            .model
+            .ledger
+            .as_mut()
+            .and_then(|ledger| ledger.dispatch(released.map(|_| JournalWrite::Drop(key))))
+            // Addressed so that the journal's answer comes back here as a
+            // message.
+            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(async move {
+            if let Some((journal, batch)) = batch {
+                journal.send(batch).await;
+            }
+        })
+    });
+
+    // A graceful stop sends the journal whatever is still queued, so the
+    // file is not left behind by a stop that came during a burst. The
+    // journal drains its mailbox before it stops.
+    builder.before_stop(|actor| {
+        let last = actor.model.ledger.as_ref().and_then(|ledger| {
+            (!ledger.outbox.is_empty()).then(|| {
+                let writes = ledger.outbox.iter().cloned().collect();
+                (ledger.journal.clone(), WriteBatch { writes })
+            })
         });
         Reply::pending(async move {
-            if let Some(journal) = dropped {
-                journal.send(DropHold { key }).await;
+            if let Some((journal, batch)) = last {
+                journal.send(batch).await;
             }
         })
     });
@@ -2003,5 +2057,127 @@ mod tests {
             input_tokens: 1,
             ..request(key)
         }
+    }
+
+    /// Reserves and settles `rounds` requests from each of `callers` tasks
+    /// at once, and returns how many requests were settled as a cost.
+    ///
+    /// Every third request ends without being served, so its hold is
+    /// dropped; the others end unknown and are charged.
+    async fn burst(accountant: &ActorHandle, callers: usize, rounds: usize) -> usize {
+        let tasks: Vec<_> = (0..callers)
+            .map(|caller| {
+                let accountant = accountant.clone();
+                tokio::spawn(async move {
+                    let mut charged = 0;
+                    for round in 0..rounds {
+                        let id = CorrelationId::new();
+                        let decision = accountant
+                            .ask(request_named(&id.to_string()))
+                            .await
+                            .expect("the accountant answers");
+                        assert_eq!(decision, BudgetDecision::Allowed);
+                        let outcome = if (caller + round) % 3 == 0 {
+                            RoundOutcome::NotServed
+                        } else {
+                            charged += 1;
+                            RoundOutcome::Unknown
+                        };
+                        accountant
+                            .send(RoundSettled {
+                                correlation_id: id,
+                                outcome,
+                            })
+                            .await;
+                    }
+                    charged
+                })
+            })
+            .collect();
+        let mut charged = 0;
+        for task in tasks {
+            charged += task.await.expect("no caller panicked");
+        }
+        charged
+    }
+
+    /// Far more requests at once than either mailbox holds. Before the
+    /// accountant sent one batch at a time, it and the journal could each
+    /// end up waiting for room in the other's mailbox, and neither answered
+    /// again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifteen_hundred_requests_at_once_are_all_answered_and_all_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
+            .await
+            .with_output_limits(limits());
+        let budget = crate::accounting::Budget::usd(100_000.0)
+            .to_config()
+            .unwrap();
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut app,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+        )
+        .await;
+
+        let charged = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            burst(&accountant, 1_500, 2),
+        )
+        .await
+        .expect("the accountant and the journal stopped answering");
+
+        // Nothing was dropped on the way to the file: stopping sends what is
+        // still queued, and the file then holds one record for each request
+        // that was charged. A lost settlement would leave a hold, which
+        // opening the file turns into one record too many.
+        app.shutdown_all().await.unwrap();
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(charged, 2_000);
+        assert_eq!(reopened.records.len(), charged);
+    }
+
+    #[test]
+    fn writes_decided_while_the_journal_is_busy_go_out_together_and_in_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = ActonApp::launch_async().await;
+            let mut ledger = ledger_at(
+                &mut app,
+                &dir.path().join("spend.db"),
+                &claude_pricing(),
+                false,
+            )
+            .await;
+            let drop_of = |key: &str| Some(JournalWrite::Drop(key.to_owned()));
+
+            let (_, first) = ledger
+                .dispatch(drop_of("a"))
+                .expect("nothing is outstanding");
+            assert_eq!(first.writes, [JournalWrite::Drop("a".to_owned())]);
+
+            // The journal has not answered, so these wait.
+            assert!(ledger.dispatch(drop_of("b")).is_none());
+            assert!(ledger.dispatch(drop_of("c")).is_none());
+            assert!(ledger.dispatch(None).is_none());
+
+            // The answer arrives.
+            ledger.awaiting_journal = false;
+            let (_, second) = ledger.dispatch(None).expect("two writes are queued");
+            assert_eq!(
+                second.writes,
+                [
+                    JournalWrite::Drop("b".to_owned()),
+                    JournalWrite::Drop("c".to_owned())
+                ]
+            );
+            assert!(ledger.dispatch(None).is_none(), "nothing is left to send");
+            app.shutdown_all().await.unwrap();
+        });
     }
 }

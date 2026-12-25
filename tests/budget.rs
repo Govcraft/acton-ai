@@ -488,25 +488,37 @@ async fn an_answer_that_reports_no_usage_is_charged_its_whole_hold() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
-/// A server that accepts connections and never answers.
-async fn silent_server() -> (String, tokio::task::JoinHandle<()>) {
+/// A server that accepts connections and never answers. It says so on the
+/// channel each time a request has started to arrive.
+async fn silent_server() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncReadExt;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
     let url = format!("http://{}/v1", listener.local_addr().expect("an address"));
+    let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         let mut open = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut first = [0_u8; 1];
+            if matches!(socket.read(&mut first).await, Ok(1)) {
+                let _ = arrived.send(());
+            }
             open.push(socket);
         }
     });
-    (url, task)
+    (url, arrivals, task)
 }
 
 #[tokio::test]
 async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let (url, server) = silent_server().await;
+    let (url, mut arrivals, server) = silent_server().await;
     let toml = format!(
         "[providers.claude]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"{url}\"\n\
          {PRICING}{}",
@@ -514,13 +526,17 @@ async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
     );
     let ai = runtime_from_toml(&toml, "budget-ledger-cancelled").await;
 
-    // The caller gives up while the request is on the wire.
-    let gave_up = tokio::time::timeout(
-        std::time::Duration::from_millis(300),
-        ai.prompt("go").collect(),
-    )
-    .await;
-    assert!(gave_up.is_err(), "the server never answers");
+    // The caller gives up while the request is on the wire: not after a
+    // guessed delay, but once the server has seen the request arrive.
+    let gave_up = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            answer = ai.prompt("go").collect() => Some(answer),
+            _ = arrivals.recv() => None,
+        }
+    })
+    .await
+    .expect("the request never reached the server");
+    assert!(gave_up.is_none(), "the server never answers");
 
     // The provider was told to stop and said how the request ended. It was
     // sent, so its whole hold is charged; nothing stays held. Whoever opens

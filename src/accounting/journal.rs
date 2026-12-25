@@ -4,13 +4,26 @@
 //!
 //! The file has one writer. The [`CostAccountant`](super::CostAccountant)
 //! decides what was spent and tells this actor; this actor owns the database
-//! connection and does the writing. The accountant never waits for it. A
-//! write that fails comes back to the accountant as a [`SpendNotStored`]
-//! message, which is how the accountant learns the file can no longer be
-//! trusted.
+//! connection and does the writing.
 //!
-//! Writes are handled one at a time with `mutate_on`, so rows reach the file
-//! in the order the accountant posted them.
+//! # How the two actors talk
+//!
+//! The accountant sends a [`WriteBatch`] and this actor answers each one
+//! with a [`BatchWritten`], which names the holds now on disk and any write
+//! that failed. A failed write is how the accountant learns the file can no
+//! longer be trusted.
+//!
+//! The accountant has at most one batch outstanding. What it decides while
+//! that batch is being written waits in its own queue and goes out as the
+//! next batch when the answer arrives. So this actor's mailbox never holds
+//! more than one message, a send to it never waits for room, and the
+//! accountant is never stuck behind the file: the two cannot end up each
+//! waiting for space in the other's mailbox, however many requests arrive at
+//! once. It also means a burst of requests is written with one disk flush
+//! per batch instead of one per request.
+//!
+//! Batches are handled one at a time with `mutate_on`, so rows reach the
+//! file in the order the accountant decided them.
 //!
 //! # What the file holds
 //!
@@ -33,41 +46,52 @@ use std::path::{Path, PathBuf};
 /// The layout this build writes. Stored in the file as `user_version`.
 const SCHEMA_VERSION: i64 = 1;
 
-/// Asks the journal to store one record.
-#[acton_message]
-pub(crate) struct AppendSpend {
-    /// The record to store.
-    pub(crate) record: SpendRecord,
+/// The most writes sent to the journal as one message.
+///
+/// A batch is one transaction, so this bounds how long a commit takes and
+/// how long the requests waiting on its holds wait.
+pub(crate) const BATCH_LIMIT: usize = 256;
+
+/// One thing for the journal to do.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum JournalWrite {
+    /// Store a cost, which also removes its hold.
+    Append(SpendRecord),
+    /// Store a hold. The request it covers waits until this is on disk.
+    Hold(SpendHold),
+    /// Remove a hold that cost nothing.
+    Drop(String),
 }
 
-/// Asks the journal to store a hold, and to answer when it is on disk.
-#[acton_message]
-pub(crate) struct PlaceHold {
-    /// The hold to store.
-    pub(crate) hold: SpendHold,
+impl JournalWrite {
+    /// The key of the request this write is about.
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Append(record) => &record.key,
+            Self::Hold(hold) => &hold.key,
+            Self::Drop(key) => key,
+        }
+    }
 }
 
-/// Tells the accountant a hold is on disk.
+/// Asks the journal to carry out some writes, in order, and to answer with
+/// one [`BatchWritten`] when it has.
+///
+/// The accountant sends one of these at a time and sends the next only when
+/// the answer to the last has arrived. See the module docs for why.
 #[acton_message]
-pub(crate) struct HoldStored {
-    /// The key of the hold.
-    pub(crate) key: String,
+pub(crate) struct WriteBatch {
+    /// The writes, oldest first.
+    pub(crate) writes: Vec<JournalWrite>,
 }
 
-/// Asks the journal to remove a hold whose request was never served.
+/// The journal's answer to one [`WriteBatch`].
 #[acton_message]
-pub(crate) struct DropHold {
-    /// The key of the hold.
-    pub(crate) key: String,
-}
-
-/// Tells the accountant a record or a hold could not be written.
-#[acton_message]
-pub(crate) struct SpendNotStored {
-    /// The key of the record that was lost.
-    pub(crate) key: String,
-    /// What the database said.
-    pub(crate) reason: String,
+pub(crate) struct BatchWritten {
+    /// The keys of the holds that are now on disk.
+    pub(crate) holds_stored: Vec<String>,
+    /// The writes that could not be made, as key and what the database said.
+    pub(crate) failed: Vec<(String, String)>,
 }
 
 /// An open journal and everything it held when it was opened.
@@ -186,86 +210,48 @@ impl SpendJournal {
         builder.model.connection = Some(journal.connection);
         builder.model.path = journal.path;
 
-        // One write at a time, in arrival order. The reply goes to whoever
-        // sent the record, and only when the write failed: a stored row
-        // needs no answer.
-        builder.mutate_on::<AppendSpend>(|actor, envelope| {
+        // One batch at a time, in arrival order, and exactly one answer per
+        // batch: the accountant sends its next batch when it has that answer.
+        builder.mutate_on::<WriteBatch>(|actor, envelope| {
             let reply = envelope.reply_envelope();
-            let record = envelope.message().record.clone();
+            let writes = envelope.message().writes.clone();
             let connection = actor.model.connection.clone();
             let path = actor.model.path.clone();
             Reply::pending(async move {
-                let outcome = match connection {
-                    Some(connection) => append(&connection, &record)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Err("the journal has no open connection".to_owned()),
+                let failed = match connection {
+                    Some(connection) => write_batch(&connection, &writes).await,
+                    None => writes
+                        .iter()
+                        .map(|write| {
+                            (
+                                write.key().to_owned(),
+                                "the journal has no open connection".to_owned(),
+                            )
+                        })
+                        .collect(),
                 };
-                if let Err(reason) = outcome {
+                for (key, reason) in &failed {
                     tracing::error!(
                         ledger = %path.display(),
-                        key = %record.key,
+                        %key,
                         %reason,
-                        "a spend record could not be written"
+                        "a spend record or a hold could not be written"
                     );
-                    reply
-                        .send(SpendNotStored {
-                            key: record.key,
-                            reason,
-                        })
-                        .await;
                 }
-            })
-        });
-
-        // A hold is answered both ways: the accountant lets the request go
-        // only once it knows the hold is on disk.
-        builder.mutate_on::<PlaceHold>(|actor, envelope| {
-            let reply = envelope.reply_envelope();
-            let hold = envelope.message().hold.clone();
-            let connection = actor.model.connection.clone();
-            let path = actor.model.path.clone();
-            Reply::pending(async move {
-                let outcome = match connection {
-                    Some(connection) => place(&connection, &hold).await,
-                    None => Err("the journal has no open connection".to_owned()),
-                };
-                match outcome {
-                    Ok(()) => reply.send(HoldStored { key: hold.key }).await,
-                    Err(reason) => {
-                        tracing::error!(
-                            ledger = %path.display(),
-                            key = %hold.key,
-                            %reason,
-                            "a hold could not be written"
-                        );
-                        reply
-                            .send(SpendNotStored {
-                                key: hold.key,
-                                reason,
-                            })
-                            .await;
-                    }
-                }
-            })
-        });
-
-        builder.mutate_on::<DropHold>(|actor, envelope| {
-            let reply = envelope.reply_envelope();
-            let key = envelope.message().key.clone();
-            let connection = actor.model.connection.clone();
-            Reply::pending(async move {
-                let outcome = match connection {
-                    Some(connection) => connection
-                        .execute("DELETE FROM holds WHERE key = ?1", [key.as_str()])
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                    None => Err("the journal has no open connection".to_owned()),
-                };
-                if let Err(reason) = outcome {
-                    reply.send(SpendNotStored { key, reason }).await;
-                }
+                let holds_stored = writes
+                    .iter()
+                    .filter_map(|write| match write {
+                        JournalWrite::Hold(hold) => Some(hold.key.clone()),
+                        _ => None,
+                    })
+                    .filter(|key| !failed.iter().any(|(lost, _)| lost == key))
+                    .collect();
+                reply
+                    .send(BatchWritten {
+                        holds_stored,
+                        failed,
+                    })
+                    .await;
             })
         });
 
@@ -278,7 +264,9 @@ impl SpendJournal {
 /// The lock is advisory and is released when the returned file is dropped
 /// or the process ends, however it ends.
 fn claim(path: &Path) -> Result<std::fs::File, String> {
-    let mut name = path.as_os_str().to_owned();
+    // The lock belongs to the file, not to the name it was reached by, so a
+    // symbolic link to a ledger shares the lock of the ledger itself.
+    let mut name = resolved(path).into_os_string();
     name.push(".lock");
     let lock_path = PathBuf::from(name);
     let file = std::fs::OpenOptions::new()
@@ -303,6 +291,25 @@ fn claim(path: &Path) -> Result<std::fs::File, String> {
             "its lock file {} could not be locked: {error}",
             lock_path.display()
         )),
+    }
+}
+
+/// The path with symbolic links followed, as far as that can be told.
+///
+/// The file may not exist yet, in which case its directory is resolved and
+/// the file name kept. A path that cannot be resolved at all is used as
+/// given: the open that follows reports what is wrong with it.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (parent.canonicalize(), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -427,6 +434,57 @@ async fn settle_abandoned_holds(connection: &Connection) -> Result<u64, String> 
     Ok(settled)
 }
 
+/// Carries out a batch and returns the writes that failed.
+///
+/// The whole batch is one transaction, so it reaches the disk with one
+/// flush however many requests it covers. If that fails, each write is tried
+/// again by itself, so one bad write does not lose the others.
+async fn write_batch(connection: &Connection, writes: &[JournalWrite]) -> Vec<(String, String)> {
+    if write_together(connection, writes).await.is_ok() {
+        return Vec::new();
+    }
+    let mut failed = Vec::new();
+    for write in writes {
+        let outcome = match write {
+            JournalWrite::Append(record) => append(connection, record).await,
+            JournalWrite::Hold(hold) => place(connection, hold).await,
+            JournalWrite::Drop(key) => drop_hold(connection, key).await,
+        };
+        if let Err(reason) = outcome {
+            failed.push((write.key().to_owned(), reason));
+        }
+    }
+    failed
+}
+
+/// Carries out every write in one transaction, or none of them.
+async fn write_together(connection: &Connection, writes: &[JournalWrite]) -> Result<(), String> {
+    let transaction = connection
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    for write in writes {
+        match write {
+            JournalWrite::Append(record) => append_rows(&transaction, record).await?,
+            JournalWrite::Hold(hold) => place(&transaction, hold).await?,
+            JournalWrite::Drop(key) => drop_hold(&transaction, key).await?,
+        }
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Removes a hold that cost nothing.
+async fn drop_hold(connection: &Connection, key: &str) -> Result<(), String> {
+    connection
+        .execute("DELETE FROM holds WHERE key = ?1", [key])
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Stores one hold. A key that is already held is left as it is.
 async fn place(connection: &Connection, hold: &SpendHold) -> Result<(), String> {
     let bound = i64::try_from(hold.bound_microusd)
@@ -451,6 +509,19 @@ async fn place(connection: &Connection, hold: &SpendHold) -> Result<(), String> 
 /// Stores one record and removes the hold it settles, together. A key that
 /// is already stored is left as it is.
 async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), String> {
+    let transaction = connection
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    append_rows(&transaction, record).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The two statements that store a record, inside the caller's transaction.
+async fn append_rows(connection: &Connection, record: &SpendRecord) -> Result<(), String> {
     let usage = serde_json::to_string(&record.usage).map_err(|error| error.to_string())?;
     let cost = record
         .cost_microusd
@@ -458,11 +529,7 @@ async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), Str
             i64::try_from(cost).map_err(|_| format!("a cost of {cost} micro-USD does not fit"))
         })
         .transpose()?;
-    let transaction = connection
-        .transaction()
-        .await
-        .map_err(|error| error.to_string())?;
-    transaction
+    connection
         .execute(
             "INSERT OR IGNORE INTO spend
                 (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold)
@@ -479,12 +546,8 @@ async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), Str
         )
         .await
         .map_err(|error| error.to_string())?;
-    transaction
+    connection
         .execute("DELETE FROM holds WHERE key = ?1", [record.key.as_str()])
-        .await
-        .map_err(|error| error.to_string())?;
-    transaction
-        .commit()
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -615,6 +678,80 @@ mod tests {
 
         drop(first);
         SpendJournal::open(&path).await.expect("free again");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_use_is_refused_through_a_symbolic_link_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let first = SpendJournal::open(&path).await.unwrap();
+
+        // By a link to the file, and by a link to its directory.
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let through_dir = other.path().join("there");
+        std::os::unix::fs::symlink(dir.path(), &through_dir).unwrap();
+
+        for same_file in [link, through_dir.join("spend.db")] {
+            let error = SpendJournal::open(&same_file)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("another process is using it"), "{error}");
+        }
+
+        drop(first);
+        SpendJournal::open(&dir.path().join("link.db"))
+            .await
+            .expect("free again");
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_stored_whole_and_one_bad_write_does_not_lose_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let journal = SpendJournal::open(&path).await.unwrap();
+
+        let failed = write_batch(
+            &journal.connection,
+            &[
+                JournalWrite::Hold(hold("a", 900)),
+                JournalWrite::Hold(hold("b", 900)),
+                JournalWrite::Append(record("a", Some(7))),
+                JournalWrite::Drop("b".to_owned()),
+                JournalWrite::Hold(hold("c", 900)),
+            ],
+        )
+        .await;
+        assert!(failed.is_empty(), "{failed:?}");
+
+        // A cost too large for the file fails; its neighbours are stored.
+        let failed = write_batch(
+            &journal.connection,
+            &[
+                JournalWrite::Append(record("d", Some(1))),
+                JournalWrite::Append(record("too-big", Some(u64::MAX))),
+                JournalWrite::Append(record("e", Some(2))),
+            ],
+        )
+        .await;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "too-big");
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.records,
+            [
+                record("a", Some(7)),
+                record("d", Some(1)),
+                record("e", Some(2)),
+                hold("c", 900).settled_in_full(),
+            ]
+        );
     }
 
     #[tokio::test]
