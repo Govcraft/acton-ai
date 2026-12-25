@@ -715,6 +715,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `OpenProjectSession` asks the `MemoryStore` actor for a project's chat and
   creates it the first time. Requests that arrive together, from one process
   or several, are answered with the same session.
+- `chat` saves a turn whole or not at all. The message that was sent, the
+  summaries the turn made and the answer used to be written one row at a
+  time on the command's own database connection, so a crash or a full disk
+  part-way could leave a question in the session without its answer. They
+  are now one request to the `MemoryStore` actor and one transaction there,
+  and the session is read back through the same actor when a chat starts.
+  For embedders, `SaveSessionTurn` saves a `SessionTurn` this way and
+  `LoadConversationHistory` returns a conversation as it was left, with each
+  summary in place of the messages it covers; `persistence::save_session_turn`
+  is the same write for code that holds a connection.
 
 ## 0.42.0 - 2026-12-21
 

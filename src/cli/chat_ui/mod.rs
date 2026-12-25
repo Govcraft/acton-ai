@@ -29,14 +29,13 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 use indicatif::ProgressBar;
-use libsql::Connection;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::cli::approval::{Answered, Approvals, Question};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::persistence;
+use crate::memory::SessionTurn;
 use crate::messages::{
     LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
 };
@@ -124,15 +123,16 @@ impl Request for TurnOver {
     type Response = Settled;
 }
 
-/// Per-session persistence handles passed to [`run`]. When present, each turn
-/// is flushed to the database as it completes so a Ctrl+C or crash loses at
-/// most the in-flight turn.
+/// Where a chat's turns are saved, passed to [`run`]. When present, each
+/// turn is saved as it completes so a Ctrl+C or crash loses at most the
+/// in-flight turn.
 pub struct PersistCtx<'a> {
-    pub conn: &'a Connection,
+    /// The actor that owns the session database for this run. A turn is
+    /// one request to it, and it stamps the session's last-active time from
+    /// the runtime's own timeline.
+    pub store: &'a ActorHandle,
     pub conversation_id: &'a ConversationId,
     pub session_name: &'a str,
-    /// Where `last_active` is read from — the runtime's own timeline.
-    pub time: &'a crate::clock::TimeSource,
 }
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -623,7 +623,9 @@ enum TurnSelectResult {
 /// In that order, which is the order they happened in. Each summary is
 /// saved with the number of earlier messages it replaced, so the session
 /// reads back as the conversation held it: see
-/// [`persistence::load_conversation_history`].
+/// [`persistence::load_conversation_history`]. The turn is one request to
+/// the store actor and one transaction there: it is saved whole or not at
+/// all.
 ///
 /// A turn with no summary added messages at the end of the history, from
 /// `cursor` on. A turn with one left the history shorter than it found it,
@@ -649,28 +651,17 @@ async fn flush_new_messages(
         return Ok(());
     }
     let (asked, answered) = history[from..].split_at(1);
-    save_messages(ctx, asked).await?;
-    for record in records {
-        persistence::save_compaction(ctx.conn, ctx.conversation_id, record)
-            .await
-            .map_err(|e| {
-                ActonAIError::prompt_failed(format!("failed to save compaction summary: {e}"))
-            })?;
-    }
-    save_messages(ctx, answered).await?;
-    persistence::touch_session(ctx.conn, ctx.session_name, ctx.time.now())
+    let turn = SessionTurn {
+        session: ctx.session_name.to_string(),
+        conversation_id: ctx.conversation_id.clone(),
+        asked: asked.to_vec(),
+        compactions: records.to_vec(),
+        answered: answered.to_vec(),
+    };
+    crate::cli::chat_session::save_turn(ctx.store, turn)
         .await
-        .map_err(|e| ActonAIError::prompt_failed(format!("failed to touch session: {e}")))?;
+        .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
     *cursor = history.len();
-    Ok(())
-}
-
-async fn save_messages(ctx: &PersistCtx<'_>, messages: &[Message]) -> Result<(), ActonAIError> {
-    for msg in messages {
-        persistence::save_message(ctx.conn, ctx.conversation_id, msg)
-            .await
-            .map_err(|e| ActonAIError::prompt_failed(format!("failed to save message: {e}")))?;
-    }
     Ok(())
 }
 
@@ -705,8 +696,8 @@ mod tests {
     use super::*;
     use crate::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
     use crate::memory::{
-        CompactionConfig, ContextWindow, ContextWindowConfig, PersistenceConfig, COMPACTION_NOTICE,
-        COMPACTION_PROMPT,
+        CompactionConfig, ContextWindow, ContextWindowConfig, CreateSession, InitMemoryStore,
+        LoadConversation, MemoryStore, PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
     };
     use crate::messages::StopReason;
 
@@ -761,19 +752,36 @@ mod tests {
             .expect("a runtime with a supplied client must launch");
         let conv = ai.conversation().build().await;
 
-        let (_db, conn) = persistence::connect(&PersistenceConfig::in_memory())
+        // The store actor owns the database, as it does under `chat`:
+        // everything below is asked of it.
+        let store = MemoryStore::spawn_with_time_source(
+            &mut ai.runtime().clone(),
+            ai.time_source().clone(),
+        )
+        .await;
+        store
+            .ask(InitMemoryStore {
+                config: PersistenceConfig::in_memory(),
+            })
             .await
+            .expect("the store answers")
+            .result
             .expect("an in-memory database opens");
-        persistence::initialize_schema(&conn).await.expect("schema");
-        let agent = crate::types::AgentId::new();
-        let conversation_id = persistence::create_session(&conn, "main", &agent, None, None)
+        let conversation_id = store
+            .ask(CreateSession {
+                name: "main".to_string(),
+                agent_id: crate::types::AgentId::new(),
+                system_prompt: None,
+                metadata: None,
+            })
             .await
+            .expect("the store answers")
+            .result
             .expect("a session");
         let persist = Some(PersistCtx {
-            conn: &conn,
+            store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
-            time: ai.time_source(),
         });
 
         let mut cursor = conv.len();
@@ -786,7 +794,7 @@ mod tests {
                 .await
                 .expect("the turn is saved");
 
-            let resumed = persistence::load_conversation_history(&conn, &conversation_id)
+            let resumed = crate::cli::chat_session::history(&store, &conversation_id)
                 .await
                 .expect("loads");
             assert_eq!(resumed, conv.history(), "after turn {turn}");
@@ -795,8 +803,13 @@ mod tests {
 
         // Each question and each answer is there once, in order, with the
         // summaries between a question and its answer.
-        let saved = persistence::load_conversation_messages(&conn, &conversation_id)
+        let saved = store
+            .ask(LoadConversation {
+                conversation_id: conversation_id.clone(),
+            })
             .await
+            .expect("the store answers")
+            .result
             .expect("loads");
         assert_eq!(saved.len(), 60 + summaries);
         let questions: Vec<String> = saved

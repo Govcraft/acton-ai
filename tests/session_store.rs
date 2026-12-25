@@ -19,11 +19,12 @@ use acton_ai::checkpoint::{
     CheckpointConfig, CheckpointRecord, CheckpointStatus, ResumePolicy, TurnFingerprint, TurnInputs,
 };
 use acton_ai::memory::{
-    CheckpointClaims, CheckpointLoaded, CreateSession, DeleteSession, InitMemoryStore,
-    ListCheckpointClaims, ListConversations, ListSessions, LoadCheckpoint, LoadConversation,
-    MemoryStore, NewProjectSession, OpenProjectSession, OperationCompleted, PersistenceConfig,
-    ProjectSession, ResolveSession, SaveMessage, SessionCreated, SessionInfo, SessionList,
-    SessionResolved, TouchSession, UpdateSessionMetadata,
+    CheckpointClaims, CheckpointLoaded, CompactionOutcome, CompactionRecord, CreateSession,
+    DeleteSession, InitMemoryStore, ListCheckpointClaims, ListConversations, ListSessions,
+    LoadCheckpoint, LoadConversation, LoadConversationHistory, MemoryStore, NewProjectSession,
+    OpenProjectSession, OperationCompleted, PersistenceConfig, ProjectSession, ResolveSession,
+    SaveMessage, SaveSessionTurn, SessionCreated, SessionInfo, SessionList, SessionResolved,
+    SessionTurn, TouchSession, UpdateSessionMetadata,
 };
 use acton_ai::prelude::*;
 use acton_ai::types::{CheckpointId, ConversationId};
@@ -410,6 +411,161 @@ async fn touching_and_deleting_a_session_through_the_store() {
     .expect("a repeated delete succeeds");
 
     runtime.shutdown_all().await.expect("shutdown must succeed");
+}
+
+// =============================================================================
+// A session's turns
+// =============================================================================
+
+fn turn(conversation_id: &ConversationId, number: usize) -> SessionTurn {
+    SessionTurn {
+        session: "api".to_string(),
+        conversation_id: conversation_id.clone(),
+        asked: vec![Message::user(format!("ask {number:02}"))],
+        compactions: Vec::new(),
+        answered: vec![Message::assistant(format!("answer {number:02}"))],
+    }
+}
+
+async fn history(store: &ActorHandle, conversation_id: &ConversationId) -> Vec<String> {
+    store
+        .ask_with_timeout(
+            LoadConversationHistory {
+                conversation_id: conversation_id.clone(),
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer a history load")
+        .result
+        .expect("loading a history must not fail")
+        .iter()
+        .map(|message| message.text().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn turns_sent_to_the_store_are_saved_in_order_and_a_load_after_them_has_them_all() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let conversation_id = create(&store, "api", None).await;
+
+    // Sent, not asked: nothing here waits for one turn to be saved before
+    // the next is sent, or before the history is asked for. The store's
+    // mailbox is what keeps them in order.
+    for number in 1..=20 {
+        store
+            .send(SaveSessionTurn {
+                turn: turn(&conversation_id, number),
+            })
+            .await;
+    }
+    let loaded = history(&store, &conversation_id).await;
+
+    let expected: Vec<String> = (1..=20)
+        .flat_map(|number| [format!("ask {number:02}"), format!("answer {number:02}")])
+        .collect();
+    assert_eq!(loaded, expected);
+    let session = resolve(&store, "api").await.expect("the session is there");
+    assert_eq!(session.message_count, 40);
+
+    runtime.shutdown_all().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_saved_turn_reads_back_with_its_summary_in_place_of_what_it_covers() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let conversation_id = create(&store, "api", None).await;
+    for number in 1..=2 {
+        let saved = store
+            .ask_with_timeout(
+                SaveSessionTurn {
+                    turn: turn(&conversation_id, number),
+                },
+                REPLY_DEADLINE,
+            )
+            .await
+            .expect("the store must answer a save");
+        assert_eq!(saved.result.expect("the turn is saved"), 2);
+    }
+
+    // The third turn summarized the two before it and its own question.
+    let mut third = turn(&conversation_id, 3);
+    third.compactions = vec![CompactionRecord {
+        summary: "two questions were asked and answered".to_string(),
+        outcome: CompactionOutcome {
+            messages_before: 5,
+            messages_after: 1,
+            tokens_before: 400,
+            tokens_after: 40,
+            messages_elided: 5,
+        },
+        elided_prefix_len: 5,
+    }];
+    let saved = store
+        .ask_with_timeout(SaveSessionTurn { turn: third }, REPLY_DEADLINE)
+        .await
+        .expect("the store must answer a save");
+    assert_eq!(saved.result.expect("the turn is saved"), 3);
+
+    let resumed = history(&store, &conversation_id).await;
+    assert_eq!(resumed.len(), 2, "{resumed:?}");
+    assert!(resumed[0].contains("two questions were asked and answered"));
+    assert_eq!(resumed[1], "answer 03");
+    // Nothing was removed: every message ever saved is still there.
+    let all = store
+        .ask_with_timeout(
+            LoadConversation {
+                conversation_id: conversation_id.clone(),
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer a load")
+        .result
+        .expect("loading must not fail");
+    assert_eq!(all.len(), 7);
+
+    runtime.shutdown_all().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_store_that_is_not_ready_answers_a_turn_and_a_history_with_why() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = MemoryStore::spawn(&mut runtime).await;
+    let conversation_id = ConversationId::new();
+
+    let saved = store
+        .ask_with_timeout(
+            SaveSessionTurn {
+                turn: turn(&conversation_id, 1),
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer a save it cannot do");
+    assert!(saved
+        .result
+        .expect_err("no database yet")
+        .is_not_initialized());
+
+    let loaded = store
+        .ask_with_timeout(
+            LoadConversationHistory {
+                conversation_id: conversation_id.clone(),
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer a load it cannot do");
+    assert_eq!(loaded.conversation_id, conversation_id);
+    assert!(loaded
+        .result
+        .expect_err("no database yet")
+        .is_not_initialized());
+
+    runtime.shutdown_all().await.expect("clean shutdown");
 }
 
 // =============================================================================

@@ -25,6 +25,7 @@ use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
 use crate::memory::persistence::{
     self, AgentStateSnapshot, NewProjectSession, PersistenceConfig, ProjectSession, SessionInfo,
+    SessionTurn,
 };
 use crate::messages::Message;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
@@ -111,6 +112,51 @@ pub struct ConversationLoaded {
 
 impl Request for LoadConversation {
     type Response = ConversationLoaded;
+}
+
+/// Request to save one turn of a session: what was sent, the summaries the
+/// turn made and what came back, in that order and all together.
+///
+/// The session's last-active time moves to when the store handles the
+/// request. A turn that cannot be saved whole is not saved at all.
+#[acton_message]
+pub struct SaveSessionTurn {
+    /// The turn.
+    pub turn: SessionTurn,
+}
+
+/// Reply to [`SaveSessionTurn`].
+#[acton_message]
+pub struct SessionTurnSaved {
+    /// How many rows the turn added, or why none of it was saved.
+    pub result: Result<usize, PersistenceError>,
+}
+
+impl Request for SaveSessionTurn {
+    type Response = SessionTurnSaved;
+}
+
+/// Request for a conversation as it stood when it was last saved, to
+/// continue it: each summary stands in for the messages it covers.
+///
+/// [`LoadConversation`] answers with every message ever saved instead.
+#[acton_message]
+pub struct LoadConversationHistory {
+    /// The conversation to load.
+    pub conversation_id: ConversationId,
+}
+
+/// Reply to [`LoadConversationHistory`].
+#[acton_message]
+pub struct ConversationHistoryLoaded {
+    /// The conversation that was requested.
+    pub conversation_id: ConversationId,
+    /// The history to continue from, or why it could not be loaded.
+    pub result: Result<Vec<Message>, PersistenceError>,
+}
+
+impl Request for LoadConversationHistory {
+    type Response = ConversationHistoryLoaded;
 }
 
 /// Request to get an agent's latest conversation.
@@ -1098,6 +1144,31 @@ fn configure_conversation_write_handlers(builder: &mut ManagedActor<Idle, Memory
         })
     });
 
+    // One turn, one transaction, in its place in the mailbox: the turn after
+    // it is saved after it, and a load sent after it finds all of it.
+    builder.mutate_on::<SaveSessionTurn>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let turn = envelope.message().turn.clone();
+        let now = actor.model.time.now();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, SessionTurnSaved { result: Err(e) }),
+        };
+        let counters = actor.model.metrics.counters.clone();
+
+        Reply::pending(async move {
+            let result = persistence::save_session_turn(&conn, &turn, now).await;
+            log_failure("save_session_turn", &result);
+            if let Ok(rows) = &result {
+                counters
+                    .messages_saved
+                    .fetch_add(u64::try_from(*rows).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
+            reply.send(SessionTurnSaved { result }).await;
+        })
+    });
+
     builder.mutate_on::<DeleteConversation>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let conversation_id = envelope.message().conversation_id.clone();
@@ -1137,6 +1208,42 @@ fn configure_conversation_write_handlers(builder: &mut ManagedActor<Idle, Memory
 
 /// Configures the conversation handlers that only read.
 fn configure_conversation_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.act_on::<LoadConversationHistory>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let conversation_id = envelope.message().conversation_id.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => {
+                return reply_now(
+                    reply,
+                    ConversationHistoryLoaded {
+                        conversation_id,
+                        result: Err(e),
+                    },
+                );
+            }
+        };
+
+        actor
+            .model
+            .metrics
+            .counters
+            .conversations_loaded
+            .fetch_add(1, Ordering::Relaxed);
+
+        Reply::pending(async move {
+            let result = persistence::load_conversation_history(&conn, &conversation_id).await;
+            log_failure("load_conversation_history", &result);
+            reply
+                .send(ConversationHistoryLoaded {
+                    conversation_id,
+                    result,
+                })
+                .await;
+        })
+    });
+
     builder.act_on::<LoadConversation>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let conversation_id = envelope.message().conversation_id.clone();

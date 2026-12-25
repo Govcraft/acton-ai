@@ -14,7 +14,7 @@ use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
-use crate::memory::persistence;
+use crate::memory::SessionTurn;
 use crate::messages::Message;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -180,12 +180,9 @@ pub async fn execute<'a>(
     let (session_name, conversation_id, system_prompt) =
         (opened.name, opened.conversation_id, opened.system_prompt);
 
-    let conn = rt.connection().await?;
-
-    // Load conversation history
     // What the session held when it was left: a summary stands in for the
     // messages it covers, as it did then.
-    let history = persistence::load_conversation_history(&conn, &conversation_id).await?;
+    let history = chat_session::history(&store, &conversation_id).await?;
 
     // The CLI flag wins, followed by any prompt persisted
     // on the session, then the configured or library default.
@@ -255,17 +252,21 @@ pub async fn execute<'a>(
             let response = conv.send(content.clone()).await?;
 
             // Persist user message, any compaction summaries the turn
-            // produced, and the assistant response. Storing the summary rows
-            // keeps the session transparent: a stored conversation records
-            // that — and what — the model was told it forgot.
-            let user_msg = Message::user(content);
-            let assistant_msg = Message::assistant(&response.text);
-            persistence::save_message(&conn, &conversation_id, &user_msg).await?;
-            for record in &response.compactions {
-                persistence::save_compaction(&conn, &conversation_id, record).await?;
-            }
-            persistence::save_message(&conn, &conversation_id, &assistant_msg).await?;
-            persistence::touch_session(&conn, &session_name, rt.ai.now()).await?;
+            // produced, and the assistant response, as one turn: all of it
+            // is saved or none of it. Storing the summary rows keeps the
+            // session transparent: a stored conversation records that — and
+            // what — the model was told it forgot.
+            chat_session::save_turn(
+                &store,
+                SessionTurn {
+                    session: session_name.clone(),
+                    conversation_id: conversation_id.clone(),
+                    asked: vec![Message::user(content)],
+                    compactions: response.compactions.clone(),
+                    answered: vec![Message::assistant(&response.text)],
+                },
+            )
+            .await?;
 
             // Output
             match output.mode() {
@@ -315,10 +316,9 @@ pub async fn execute<'a>(
             // messages) is flushed inside the REPL. A Ctrl+C or crash
             // therefore loses at most the current in-flight turn.
             let persist = crate::cli::chat_ui::PersistCtx {
-                conn: &conn,
+                store: &store,
                 conversation_id: &conversation_id,
                 session_name: &session_name,
-                time: rt.ai.time_source(),
             };
 
             let started_at = std::time::Instant::now();
@@ -339,11 +339,11 @@ pub async fn execute<'a>(
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
 
-            // The REPL flushes every turn as it completes, so by the time we
-            // land here the DB is already up to date. `touch_session` is
-            // idempotent and cheap — call it once more to bump the
+            // The REPL saves every turn as it completes, so by the time we
+            // land here the DB is already up to date. Marking the session
+            // active is idempotent and cheap — do it once more to bump the
             // last-used timestamp on clean exit.
-            persistence::touch_session(&conn, &session_name, rt.ai.now()).await?;
+            chat_session::touch(&store, &session_name).await?;
             let history_len = conv.history().len();
 
             if run_result.is_ok() {
