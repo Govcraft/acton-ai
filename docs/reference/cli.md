@@ -189,9 +189,16 @@ prompt the same way: start a recorder with `ai.record_run().await`, pass it to
 each prompt with `.record(&recorder)`, and take the record with
 `recorder.finish().await`.
 
-The record keeps the messages and tool results exactly as they were sent,
-without redaction. Handle the file as you would the conversation itself. On
-Linux and macOS only your account can read it.
+The record keeps the messages and tool results as they were sent, with one
+exception: the API keys the run's own providers are called with are replaced
+with `[redacted]` wherever they appear, in the record and in a trajectory. A
+shell command doesn't inherit those keys either. Nothing else is redacted, so
+handle the file as you would the conversation itself. On Linux and macOS only
+your account can read it.
+
+The file is written while the run goes, after every request, reply and tool
+call, and once more when the run ends. A run that is killed leaves the file
+as it stood, with `meta.status` still `running`.
 
 Credentials in the configuration are replaced with `[redacted]`: API keys,
 MCP server environment values, telemetry headers, the user and password in a
@@ -203,6 +210,36 @@ mostly letters and digits mixed together is removed wherever it stands, which
 also removes UUIDs and commit hashes. A short or word-like secret with
 nothing to mark it, such as a bare word in `args`, can't be recognised. Pass
 those through `env`.
+
+## Run in an eval harness
+
+`run-job --trajectory FILE`, or `ACTON_TRAJECTORY`, writes the run as an
+[ATIF](https://harborframework.com/docs/agents/trajectory-format) trajectory,
+the format [Harbor](https://harborframework.com) and the tools around it read.
+It works with or without `--record`, and it is written when the run fails
+too, unless the run never reached a model. Like the record, it is written
+while the run goes, so a run the harness stops at its time limit still leaves
+its steps and token counts.
+
+```bash
+printf '%s' "$TASK" |
+  acton-ai --approval auto run-job solve --trajectory logs/trajectory.json
+```
+
+Each request is one agent step with its tool calls, their results, and its
+tokens and cost. What ATIF has no field for is kept under `extra`: the
+provider, the stop reason, timing, who decided each tool call, and the
+settings the run used. A library caller gets the same thing from
+`RunRecord::to_atif()`.
+
+To run acton-ai on Harbor's benchmarks, use the adapter in
+[`integrations/harbor`](../../integrations/harbor/README.md):
+
+```bash
+harbor run -d terminal-bench@2.0 \
+    --agent-import-path acton_ai_harbor:ActonAI \
+    -m anthropic/claude-opus-5-6
+```
 
 ## Let the model propose an action
 

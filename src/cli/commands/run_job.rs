@@ -7,7 +7,7 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::{
-    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
+    ConfigMeta, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings, Written,
 };
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
@@ -73,6 +73,12 @@ pub struct RunJobArgs {
     /// Overrides `[cli] record`.
     #[arg(long, value_name = "PATH", env = "ACTON_RECORD")]
     pub record: Option<PathBuf>,
+
+    /// Write the run as an ATIF trajectory, the format eval harnesses such
+    /// as Harbor read. Written when the run fails too, unless it never
+    /// reached a model.
+    #[arg(long, value_name = "FILE", env = "ACTON_TRAJECTORY")]
+    pub trajectory: Option<PathBuf>,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -95,6 +101,9 @@ struct JobResponse<'a> {
     /// Where the run's record was written, when one was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<&'a Path>,
+    /// Where the run's ATIF trajectory was written, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trajectory: Option<&'a Path>,
     /// Why the record that was asked for could not be written.
     #[serde(skip_serializing_if = "Option::is_none")]
     record_error: Option<&'a str>,
@@ -348,20 +357,49 @@ pub async fn execute<'a>(
 
     let recording = Recording::plan(
         args.record.as_deref(),
+        args.trajectory.as_deref(),
         rt.effective_config().cli.as_ref(),
         &config_dir,
         &args.name,
         &rt,
     )
     .await;
+    let max_tool_rounds = prompt.current_max_tool_rounds();
+    // What the record says of the run, at whatever point it is written.
+    let describe = |id: &crate::types::TurnId, ended: Ended| RunMeta {
+        id: id.to_string(),
+        acton_ai_version: env!("CARGO_PKG_VERSION"),
+        command: "run-job",
+        job: &args.name,
+        status: ended.status,
+        error: ended.error,
+        stop_reason: ended.stop_reason,
+        answer: ended.answer,
+        provider: ProviderMeta::of(&rt, effective_provider),
+        settings: Settings::of(&rt, &trust, max_tool_rounds),
+        input: Input {
+            params: args
+                .params
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect(),
+            stdin: stdin_input.as_deref(),
+        },
+        config: ConfigMeta::of(&rt, config_file.as_deref()),
+        platform: Platform::current(),
+    };
     if let Some(recording) = &recording {
         // The run takes its turn's id, so the record, the audit trail and
         // the lifecycle events all name the run the same way.
         prompt = prompt
             .record(&recording.recorder)
             .turn_id(recording.id.clone());
+        // Written as the run goes: a run that is killed, by a task timeout
+        // for instance, is the one whose record is wanted most.
+        recording
+            .keep_as_it_goes(&describe(&recording.id, Ended::not_yet()))
+            .await;
     }
-    let max_tool_rounds = prompt.current_max_tool_rounds();
 
     let ran = run(prompt, answer).await;
 
@@ -370,37 +408,21 @@ pub async fn execute<'a>(
     let recorded = match recording {
         None => None,
         Some(recording) => {
-            let (status, error, stop_reason, answer) = match &ran {
-                Ok((response, structured)) => (
-                    RunStatus::Completed,
-                    None,
-                    Some(response.stop_reason),
-                    serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
-                ),
-                Err(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
-            };
-            let meta = RunMeta {
-                id: recording.id.to_string(),
-                acton_ai_version: env!("CARGO_PKG_VERSION"),
-                command: "run-job",
-                job: &args.name,
-                status,
-                error,
-                stop_reason,
-                answer,
-                provider: ProviderMeta::of(&rt, effective_provider),
-                settings: Settings::of(&rt, &trust, max_tool_rounds),
-                input: Input {
-                    params: args
-                        .params
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str()))
-                        .collect(),
-                    stdin: stdin_input.as_deref(),
+            let ended = match &ran {
+                Ok((response, structured)) => Ended {
+                    status: RunStatus::Completed,
+                    error: None,
+                    stop_reason: Some(response.stop_reason),
+                    answer: serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
                 },
-                config: ConfigMeta::of(&rt, config_file.as_deref()),
-                platform: Platform::current(),
+                Err(error) => Ended {
+                    status: RunStatus::Failed,
+                    error: Some(error.to_string()),
+                    stop_reason: None,
+                    answer: None,
+                },
             };
+            let meta = describe(&recording.id, ended);
             Some(recording.finish(&meta).await)
         }
     };
@@ -410,8 +432,10 @@ pub async fn execute<'a>(
             // The run's own failure is the one to exit with. Say where its
             // record went, or that there is none.
             match written {
-                Some(Ok(path)) => {
-                    let _ = output.status(&format!("record: {}", path.display()));
+                Some(Ok(written)) => {
+                    for line in written.lines() {
+                        let _ = output.status(&line);
+                    }
                 }
                 Some(Err(unwritten)) => {
                     let _ = output.error(&unwritten.to_string());
@@ -424,10 +448,10 @@ pub async fn execute<'a>(
             // The answer was paid for, so it is printed whatever became of
             // the record. A record that could not be written still fails
             // the command, after the answer is out.
-            let (record, unwritten) = match written {
-                Some(Ok(path)) => (Some(path), None),
-                Some(Err(unwritten)) => (None, Some(unwritten)),
-                None => (None, None),
+            let (written, unwritten) = match written {
+                Some(Ok(written)) => (written, None),
+                Some(Err(unwritten)) => (Written::default(), Some(unwritten)),
+                None => (Written::default(), None),
             };
             let record_error = unwritten.as_ref().map(ToString::to_string);
             let reported = report(Finished {
@@ -438,7 +462,7 @@ pub async fn execute<'a>(
                 output,
                 message: &user_content,
                 system_prompt: &system_prompt,
-                record: record.as_deref(),
+                written: &written,
                 record_error: record_error.as_deref(),
             })
             .await;
@@ -451,6 +475,26 @@ pub async fn execute<'a>(
     // A failed extraction still needs to drain the runtime. Keep the
     // original diagnostic if shutdown also fails.
     result.and(rt.shutdown().await)
+}
+
+/// How far a run has got, for its record.
+struct Ended {
+    status: RunStatus,
+    error: Option<String>,
+    stop_reason: Option<crate::messages::StopReason>,
+    answer: Option<serde_json::Value>,
+}
+
+impl Ended {
+    /// The run is still going.
+    const fn not_yet() -> Self {
+        Self {
+            status: RunStatus::Running,
+            error: None,
+            stop_reason: None,
+            answer: None,
+        }
+    }
 }
 
 /// A validated answer, when the job asked for one.
@@ -542,8 +586,8 @@ struct Finished<'a> {
     /// The rendered prompt and any images sent with it, kept for the session.
     message: &'a crate::messages::Content,
     system_prompt: &'a str,
-    /// Where the run's record was written, when it kept one.
-    record: Option<&'a Path>,
+    /// The files the run left behind, when it kept a record.
+    written: &'a Written,
     /// Why the record that was asked for could not be written.
     record_error: Option<&'a str>,
 }
@@ -562,7 +606,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         output,
         message,
         system_prompt,
-        record,
+        written,
         record_error,
     } = finished;
     let unkept = match session {
@@ -578,15 +622,18 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
                 job,
                 answer: Answer::of(response, structured),
                 token_count: response.token_count,
-                record,
+                record: written.record.as_deref(),
+                trajectory: written.trajectory.as_deref(),
                 record_error,
                 session_error: session_error.as_deref(),
             })?;
         }
         OutputMode::Plain => {
             output.write_line(&response.text)?;
-            if let Some(path) = record.filter(|_| !output.is_quiet()) {
-                output.status(&format!("record: {}", path.display()))?;
+            if !output.is_quiet() {
+                for line in written.lines() {
+                    output.status(&line)?;
+                }
             }
         }
     }

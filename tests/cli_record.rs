@@ -4,6 +4,7 @@
 mod mock_llm;
 
 use acton_ai::prelude::*;
+use acton_ai::record::atif::{StepSource, Trajectory, ATIF_SCHEMA_VERSION};
 use acton_ai::record::{RunRecord, ToolDecision, ToolResult};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -50,6 +51,7 @@ async fn acton(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
         .env_remove("ACTON_RECORD")
+        .env_remove("ACTON_TRAJECTORY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env("HOME", dir)
@@ -307,6 +309,71 @@ fn files_in(dir: &Path) -> Vec<String> {
     names
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trajectory_is_written_for_an_eval_harness() {
+    let server = MockServer::start(shell_then_done()).await;
+    let dir = project(&server, "");
+    // No --record: the trajectory can be asked for on its own.
+    let output = acton(
+        dir.path(),
+        &[
+            "--json",
+            "run-job",
+            "work",
+            "--param",
+            "who=ops",
+            "--trajectory",
+            "logs/trajectory.json",
+        ],
+        "the report",
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("json on stdout");
+    assert_eq!(answer["trajectory"], "logs/trajectory.json");
+    assert_eq!(answer.get("record"), None);
+
+    let text = std::fs::read_to_string(dir.path().join("logs/trajectory.json"))
+        .expect("the trajectory exists");
+    let trajectory: Trajectory = serde_json::from_str(&text).expect("the file is a trajectory");
+    assert_eq!(trajectory.schema_version, ATIF_SCHEMA_VERSION);
+    assert_eq!(trajectory.agent.name, "acton-ai");
+    assert_eq!(trajectory.agent.model_name.as_deref(), Some("scripted"));
+
+    // System prompt, the job's message, the tool round, the answer.
+    let sources: Vec<StepSource> = trajectory.steps.iter().map(|step| step.source).collect();
+    assert_eq!(
+        sources,
+        [
+            StepSource::System,
+            StepSource::User,
+            StepSource::Agent,
+            StepSource::Agent
+        ]
+    );
+    let tool_round = &trajectory.steps[2];
+    let call = &tool_round.tool_calls.as_ref().expect("the call")[0];
+    assert_eq!(call.function_name, "bash");
+    let result = &tool_round.observation.as_ref().expect("a result").results[0];
+    assert_eq!(
+        result.source_call_id.as_deref(),
+        Some(call.tool_call_id.as_str())
+    );
+    assert_eq!(trajectory.steps[3].message, "all done");
+
+    // Tokens and cost add up across both requests, at the configured price.
+    let totals = trajectory.final_metrics.as_ref().expect("totals");
+    assert_eq!(totals.total_prompt_tokens, Some(3000));
+    assert_eq!(totals.total_completion_tokens, Some(150));
+    let cost = totals.total_cost_usd.expect("the provider is priced");
+    assert!((cost - 0.0075).abs() < 1e-9, "{cost}");
+
+    // The settings the run used travel with it, without the API key.
+    assert!(text.contains("\"acton_ai\""), "{text}");
+    assert!(!text.contains("sk-not-for-the-record"));
+}
+
 #[tokio::test]
 async fn a_library_prompt_records_without_the_cli() {
     let server = MockServer::start(vec![Round::text("hello").with_usage(10, 2)]).await;
@@ -469,6 +536,195 @@ async fn credentials_in_the_config_stay_out_of_the_record() {
         assert!(!text.contains(secret), "{secret} is in the record");
     }
     assert!(text.contains("u-kept"), "plain fields are kept");
+}
+
+#[cfg(unix)]
+/// A project whose provider reads its key from `RUN_GATEWAY_KEY`, with the
+/// sandbox off, as it is inside an eval harness's own container.
+fn unsandboxed_project(server: &MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        r#"
+        [providers.local]
+        type = "openai-compatible"
+        model = "scripted"
+        base_url = "{}"
+        api_key_env = "RUN_GATEWAY_KEY"
+
+        [sandbox]
+        enabled = false
+
+        [jobs.work]
+        system_prompt = "Do the work."
+        message_template = "Go."
+        tools = ["bash"]
+        "#,
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+#[cfg(unix)]
+const GATEWAY_KEY: &str = "gw-live-0123456789abcdef";
+
+#[cfg(unix)]
+fn unsandboxed(dir: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+    command
+        .current_dir(dir)
+        .args(args)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ACTON_RECORD")
+        .env_remove("ACTON_TRAJECTORY")
+        .env("RUN_GATEWAY_KEY", GATEWAY_KEY)
+        .env("ALSO_THE_KEY", GATEWAY_KEY)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_provider_key_reaches_neither_a_shell_command_nor_the_files() {
+    let server = MockServer::start(vec![
+        // What a model does when a task tells it to look around, and then
+        // what one does when it has learned the key some other way.
+        Round::tool_call(
+            "call_1",
+            "bash",
+            json!({ "command": "echo \"named=[${RUN_GATEWAY_KEY-unset}] other=[${ALSO_THE_KEY-unset}] home=[${HOME:+set}]\"" }),
+        )
+        .with_tool_call(
+            "call_2",
+            "bash",
+            json!({ "command": format!("echo found {GATEWAY_KEY} in a file") }),
+        ),
+        Round::text("done"),
+    ])
+    .await;
+    let dir = unsandboxed_project(&server);
+
+    let output = unsandboxed(
+        dir.path(),
+        &[
+            "run-job",
+            "work",
+            "--record",
+            "run.json",
+            "--trajectory",
+            "trajectory.json",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .output()
+    .await
+    .expect("the binary runs");
+    assert!(output.status.success(), "{output:?}");
+
+    // The command ran without the key under either name it was exported
+    // by, and with the rest of its environment.
+    let record = read(&dir.path().join("run.json"));
+    let ToolResult::Ok(first) = &record.tool_calls[0].result else {
+        panic!("the command ran: {:?}", record.tool_calls[0]);
+    };
+    assert_eq!(
+        first["stdout"].as_str().map(str::trim),
+        Some("named=[unset] other=[unset] home=[set]"),
+        "{first}"
+    );
+
+    // And a key that reached the conversation anyway is in neither file.
+    for file in ["run.json", "trajectory.json"] {
+        let text = std::fs::read_to_string(dir.path().join(file)).expect("the file exists");
+        assert!(!text.contains(GATEWAY_KEY), "{file} holds the key");
+        assert!(
+            text.contains("found [redacted] in a file"),
+            "{file}: {text}"
+        );
+        let _: Value = serde_json::from_str(&text).expect("the file is still JSON");
+    }
+}
+
+#[cfg(unix)]
+/// Waits for `ready` to hold of the record at `path`, which is being
+/// written by a run that is still going.
+async fn record_once(path: &Path, ready: impl Fn(&RunRecord) -> bool) -> RunRecord {
+    let reading = async {
+        loop {
+            let found = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<RunRecord>(&text).ok())
+                .filter(&ready);
+            if let Some(record) = found {
+                return record;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), reading)
+        .await
+        .expect("the record is written while the run goes")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_that_is_killed_leaves_its_record_and_trajectory() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "bash", json!({ "command": "echo first" }))
+            .with_usage(1000, 100),
+        // The run is killed while this one is still going.
+        Round::tool_call("call_2", "bash", json!({ "command": "sleep 20" })).with_usage(2000, 50),
+    ])
+    .await;
+    let dir = unsandboxed_project(&server);
+    let mut run = unsandboxed(
+        dir.path(),
+        &[
+            "run-job",
+            "work",
+            "--record",
+            "run.json",
+            "--trajectory",
+            "trajectory.json",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("the binary starts");
+
+    // The second reply has arrived and its command is running.
+    let record_path = dir.path().join("run.json");
+    record_once(&record_path, |record| {
+        record.rounds.len() == 2 && !record.rounds[1].tool_calls.is_empty()
+    })
+    .await;
+    // No warning and no chance to tidy up, as a task timeout gives none.
+    run.kill().await.expect("the run is killed");
+
+    let record = read(&record_path);
+    assert_eq!(record.meta["status"], "running");
+    assert_eq!(record.meta["job"], "work");
+    assert_eq!(record.rounds.len(), 2);
+    assert_eq!(record.tool_calls.len(), 1, "the first command had finished");
+    assert_eq!(record.tool_calls[0].id, "call_1");
+    assert_eq!(record.rounds[1].tool_calls[0].id, "call_2");
+    assert_eq!(record.usage.input_tokens, 3000);
+
+    // What an eval harness reads for tokens after its timeout.
+    let trajectory: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("trajectory.json")).expect("a trajectory"),
+    )
+    .expect("the trajectory is whole JSON");
+    assert_eq!(trajectory["final_metrics"]["total_prompt_tokens"], 3000);
+    assert_eq!(trajectory["final_metrics"]["total_completion_tokens"], 150);
+    assert_eq!(trajectory["extra"]["acton_ai"]["meta"]["status"], "running");
 }
 
 // =============================================================================

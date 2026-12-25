@@ -24,6 +24,11 @@
 //! each request and each tool call as a message, so the record is written
 //! in one place, in order, however many tool calls run at once.
 //!
+//! A run that is killed never reaches `finish`. To have its record anyway,
+//! give the recorder an actor to tell with [`RunRecorder::watch`]: it is
+//! sent the record as a [`RecordChanged`] after every request, reply and
+//! tool call, and can keep the latest on disk.
+//!
 //! # What is in it, and what that means for where it goes
 //!
 //! The record holds the messages exactly as they were sent: the system
@@ -34,6 +39,8 @@
 //!
 //! API keys are never part of a request the loop builds, so they are not in
 //! the record.
+
+pub mod atif;
 
 use crate::accounting::{CostBreakdown, PricingTable};
 use crate::error::ActonAIError;
@@ -78,14 +85,25 @@ impl ActonAI {
         let mut recording = runtime.new_actor::<Recording>();
         recording.model.pricing = self.pricing().clone();
 
-        recording.mutate_on_sync::<RoundStarted>(|actor, ctx| {
+        // Each change is passed on to the watcher from inside its handler,
+        // so the watcher receives the changes in the order they were made.
+        recording.mutate_on::<RoundStarted>(|actor, ctx| {
             actor.model.round_started(ctx.message());
+            let changed = actor.model.changed();
+            Reply::pending(async move { tell(changed).await })
         });
-        recording.mutate_on_sync::<RoundFinished>(|actor, ctx| {
+        recording.mutate_on::<RoundFinished>(|actor, ctx| {
             actor.model.round_finished(ctx.message());
+            let changed = actor.model.changed();
+            Reply::pending(async move { tell(changed).await })
         });
-        recording.mutate_on_sync::<ToolCallFinished>(|actor, ctx| {
+        recording.mutate_on::<ToolCallFinished>(|actor, ctx| {
             actor.model.tool_call_finished(ctx.message());
+            let changed = actor.model.changed();
+            Reply::pending(async move { tell(changed).await })
+        });
+        recording.mutate_on_sync::<Watch>(|actor, ctx| {
+            actor.model.watcher = Some(ctx.message().watcher.clone());
         });
         // Asked through the same ordered path as the changes, so the answer
         // holds everything sent before the question.
@@ -116,6 +134,26 @@ impl RunRecorder {
                 format!("the run recorder is no longer running: {error}"),
             )
         })
+    }
+
+    /// Has `watcher` told each time the record changes.
+    ///
+    /// From here on the recorder sends `watcher` a [`RecordChanged`] after
+    /// every request it is told of, every reply and every tool call, in the
+    /// order they happened. That is how a run that may be killed leaves a
+    /// record behind: the watcher keeps the latest one somewhere that
+    /// outlives the process.
+    ///
+    /// Everything sent before [`finish`](Self::finish) returns has reached
+    /// the watcher's mailbox by then, so a watcher that is then given the
+    /// final record handles it last. One watcher at a time: a second call
+    /// replaces the first.
+    pub async fn watch(&self, watcher: &ActorHandle) {
+        self.actor
+            .send(Watch {
+                watcher: watcher.clone(),
+            })
+            .await;
     }
 
     /// Takes the record and stops recording.
@@ -231,6 +269,31 @@ pub(crate) struct ToolCallFinished {
     pub(crate) result: ToolResult,
 }
 
+/// The record as it stands after a change. Sent to the actor a recorder
+/// was told to keep informed with [`RunRecorder::watch`].
+///
+/// The record is whole each time, not a difference: the one that arrived
+/// last replaces the ones before it. Its `meta` is empty, as it is on a
+/// [`snapshot`](RunRecorder::snapshot).
+#[acton_message]
+pub struct RecordChanged {
+    /// The record so far.
+    pub record: RunRecord,
+}
+
+/// Names the actor to tell of each change.
+#[acton_message]
+struct Watch {
+    watcher: ActorHandle,
+}
+
+/// Sends a change to the watcher, when there is one.
+async fn tell(changed: Option<(ActorHandle, RecordChanged)>) {
+    if let Some((watcher, changed)) = changed {
+        watcher.send(changed).await;
+    }
+}
+
 /// Asks for the record so far.
 #[acton_message]
 struct GetRunRecord;
@@ -253,6 +316,8 @@ struct Recording {
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
     tool_calls: Vec<ToolCallRecord>,
+    /// Who is told of each change, if anyone.
+    watcher: Option<ActorHandle>,
 }
 
 impl Default for Recording {
@@ -266,11 +331,25 @@ impl Default for Recording {
             sampling: None,
             rounds: Vec::new(),
             tool_calls: Vec::new(),
+            watcher: None,
         }
     }
 }
 
 impl Recording {
+    /// The watcher and what to tell it, when anyone is watching. Nothing
+    /// is copied when nobody is.
+    fn changed(&self) -> Option<(ActorHandle, RecordChanged)> {
+        self.watcher.clone().map(|watcher| {
+            (
+                watcher,
+                RecordChanged {
+                    record: self.snapshot(),
+                },
+            )
+        })
+    }
+
     fn round_started(&mut self, started: &RoundStarted) {
         let context = self.contexts.remove(&started.turn_id).unwrap_or_default();
         let carried = context

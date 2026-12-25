@@ -86,6 +86,8 @@ echo "BX-42 arrived today. We put all 30 units in aisle 4, bin 12." | acton-ai r
 
 Add `--record runs/` to keep a complete record of a run as JSON: every request and reply, every tool call and whether it was approved, tokens, cost, timing, and the configuration in force. See [record a run](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#record-a-run).
 
+Add `--trajectory FILE` to write the run as an ATIF trajectory for an eval harness. The [Harbor adapter](https://github.com/Govcraft/acton-ai/tree/main/integrations/harbor) runs acton-ai on Harbor benchmarks such as Terminal-Bench.
+
 ## Run the agent loop on an ESP32
 
 The `no_std` [acton-ai-core](https://github.com/Govcraft/acton-ai/tree/main/crates/acton-ai-core) crate lets a microcontroller approve, refuse, or delegate tool calls and decide when to stop. The host keeps the conversation, model credentials, and full tool arguments.

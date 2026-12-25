@@ -59,6 +59,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ActonAI::record_run` and `PromptBuilder::record` write the same record
   for a library caller. The recorder is an actor that owns the record. See
   the new `acton_ai::record` module.
+- `run-job --trajectory FILE` writes the run as an ATIF 1.8 trajectory, the
+  format Harbor reads, and `RunRecord::to_atif` does the same for a library
+  caller. `RunJobArgs::trajectory` is the new field behind the flag.
+- [`integrations/harbor`](integrations/harbor) runs acton-ai as an agent in
+  Harbor: `harbor run --agent acton_ai_harbor:ActonAI`.
+- `run-job` writes its record and trajectory while the run goes, after every
+  request, reply and tool call. A run that is killed, by a task timeout for
+  instance, leaves both files as they stood, with `meta.status` set to
+  `running`. `RunRecorder::watch` gives a library caller the same: the actor
+  it names is sent a `RecordChanged` after every change.
+- `BashTool::without_env` keeps named environment variables out of the
+  commands the tool runs.
 - A filesystem tool that is confined to a directory reads a relative path as
   relative to that directory.
 - `acton_ai::clock` makes time an input. A `TimeSource` is the wall clock or
@@ -129,6 +141,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `.git`. `glob` followed an absolute pattern or one with `..` out of it.
 - `write_file` refuses a symlink whose target does not exist. It created the
   target wherever the link pointed.
+- A shell command the model runs no longer inherits the API keys the runtime
+  calls its providers with. With the sandbox off, `env` printed them into the
+  conversation. The CLI also replaces those keys with `[redacted]` wherever
+  they appear in a run record or trajectory.
+- A trajectory keeps every tool result when a model gives two calls in one
+  reply the same id. The first result was shown for both.
 - On Linux a sandboxed command can no longer truncate a file outside its
   directories, or move one across them. The kernel rules asked for the first
   version of Landlock only.

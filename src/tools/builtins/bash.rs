@@ -26,6 +26,8 @@ pub struct BashTool {
     /// `None` runs them wherever the host process is, which is right for a
     /// single-workspace CLI and wrong for a daemon serving several.
     root: Option<PathBuf>,
+    /// Environment variables a command does not inherit.
+    withheld_env: Vec<String>,
 }
 
 impl Default for BashTool {
@@ -34,6 +36,7 @@ impl Default for BashTool {
             default_timeout: 120,
             max_timeout: 600,
             root: None,
+            withheld_env: Vec::new(),
         }
     }
 }
@@ -75,6 +78,18 @@ impl BashTool {
         self.root.as_deref()
     }
 
+    /// Keeps the named environment variables out of every command.
+    ///
+    /// A command the model writes inherits the host process's environment,
+    /// and `env` prints it. This is for the variables the host needs and
+    /// the command does not, such as the API key the model is called with.
+    /// A runtime does this by itself for its own providers' keys.
+    #[must_use]
+    pub fn without_env(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.withheld_env.extend(names.into_iter().map(Into::into));
+        self
+    }
+
     /// Creates a new bash tool with custom timeout settings.
     #[must_use]
     pub fn with_timeouts(default_timeout: u64, max_timeout: u64) -> Self {
@@ -82,6 +97,7 @@ impl BashTool {
             default_timeout,
             max_timeout,
             root: None,
+            withheld_env: Vec::new(),
         }
     }
 
@@ -143,6 +159,7 @@ impl ToolExecutorTrait for BashTool {
         let default_timeout = self.default_timeout;
         let max_timeout = self.max_timeout;
         let root = self.root.clone();
+        let withheld_env = self.withheld_env.clone();
         let validator = super::scoped_validator(self.root.as_ref());
 
         Box::pin(async move {
@@ -205,6 +222,9 @@ impl ToolExecutorTrait for BashTool {
 
             if let Some(ref cwd) = working_dir {
                 cmd.current_dir(cwd);
+            }
+            for name in &withheld_env {
+                cmd.env_remove(name);
             }
 
             // Spawn the process
@@ -326,6 +346,27 @@ mod tests {
         assert!(result["success"].as_bool().unwrap());
         assert_eq!(result["exit_code"], 0);
         assert!(result["stdout"].as_str().unwrap().contains("hello world"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_does_not_pass_on_a_withheld_variable() {
+        // PATH is set in every environment the tests run in, so nothing has
+        // to be added to this process's own environment to have one to
+        // withhold.
+        let tool = BashTool::new().without_env(["PATH"]);
+        let result = tool
+            .execute(json!({
+                "command": "/usr/bin/env | /usr/bin/grep -c '^PATH=' || true; echo \"home=${HOME:+set}\""
+            }))
+            .await
+            .unwrap();
+
+        let stdout = result["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("0\n"), "PATH was passed on: {stdout}");
+        // bash gives itself a default PATH variable but does not export it,
+        // and the rest of the environment is untouched.
+        assert!(stdout.contains("home=set"), "{stdout}");
     }
 
     #[cfg(unix)]

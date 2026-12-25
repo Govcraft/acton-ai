@@ -18,3 +18,7 @@
 /target/
 Cargo.lock
 acton-ai.toml
+
+# Python (integrations)
+__pycache__/
+*.egg-info/
