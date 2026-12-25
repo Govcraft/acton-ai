@@ -357,25 +357,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A line that names a command to run next, such as "Resume with:" when a
-  chat ends, names the program its user types when a launcher starts the
-  binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
-  script named `acton-ai-dev` that runs a binary called `acton-ai` was told
-  to resume with `acton-ai`, which is another install.
-- The note a first project chat prints about the earlier shared chat points
-  at the session of no project that was used last, whatever it is called.
-  It only looked for `main`, so someone who had set `default_session` and
-  removed it was told nothing. With several such sessions it names the
-  latest and says how to list the rest.
-- The memory tools tell the model two things a live model got wrong. A
-  habit or preference the user states, such as "I always test with cargo
-  nextest here", is worth saving. A correction replaces the whole fact, so
-  it has to keep every part that still holds, and one fact holds one thing.
-  The cost of memory per request is unchanged.
-- The approval question for `memory_forget` and `memory_update` shows what
-  the fact says now. It showed only the id the model gave, which does not
-  tell a person what they are agreeing to remove or replace.
-
 - Stopping a shell command stops everything it started. A turn stopped with
   Esc or Ctrl+C, a command out of time and a dropped `execute` future ended
   only the process they had started, with and without the sandbox. The
@@ -497,6 +478,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In the interactive chat, a turn that fails at the provider is reported and
   the session stays open; `/retry` sends the message again. It used to end
   the session.
+- A line that names a command to run next, such as "Resume with:" when a
+  chat ends, names the program its user types when a launcher starts the
+  binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
+  script named `acton-ai-dev` that runs a binary called `acton-ai` was told
+  to resume with `acton-ai`, which is another install.
+- The note a first project chat prints about the earlier shared chat points
+  at the session of no project that was used last, whatever it is called.
+  It only looked for `main`, so someone who had set `default_session` and
+  removed it was told nothing. With several such sessions it names the
+  latest and says how to list the rest.
+- The memory tools tell the model two things a live model got wrong. A
+  habit or preference the user states, such as "I always test with cargo
+  nextest here", is worth saving. A correction replaces the whole fact, so
+  it has to keep every part that still holds, and one fact holds one thing.
+  The cost of memory per request is unchanged.
+- The approval question for `memory_forget` and `memory_update` shows what
+  the fact says now. It showed only the id the model gave, which does not
+  tell a person what they are agreeing to remove or replace.
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
