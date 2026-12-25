@@ -134,6 +134,8 @@ pub(crate) enum Heard {
     Models(Vec<Listed>),
     /// Nothing that reads as a list of models.
     Nothing,
+    /// Nothing at all: no server took the request.
+    Unreachable,
     /// That it answers only to a key.
     WantsKey,
 }
@@ -159,8 +161,10 @@ pub(crate) enum Lookup {
 enum Step {
     /// Which provider. `note` says why the last choice went nowhere.
     Provider { at: usize, note: Option<String> },
-    /// The address of a server of their own.
-    Address { text: String },
+    /// The address of a server of their own. Nothing typed yet shows an
+    /// example, which Enter takes. `note` says what was wrong with the
+    /// last address.
+    Address { text: String, note: Option<String> },
     /// A server is being asked for its models.
     Looking { what: Lookup },
     /// Which of a provider's models.
@@ -231,9 +235,20 @@ impl Setup {
     pub(crate) fn listed(&mut self, what: &Lookup, heard: impl Into<Heard>) {
         let heard = heard.into();
         let wants_key = heard == Heard::WantsKey;
+        if let (Heard::Unreachable, Lookup::Server { address }) = (&heard, what) {
+            // The address is theirs to correct, where they typed it.
+            self.step = Step::Address {
+                text: address.clone(),
+                note: Some(format!(
+                    "No server answers at {address}. Check the address and that the server \
+                     is running, then press Enter to try again."
+                )),
+            };
+            return;
+        }
         let models = match heard {
             Heard::Models(models) => Some(models),
-            Heard::Nothing | Heard::WantsKey => None,
+            Heard::Nothing | Heard::Unreachable | Heard::WantsKey => None,
         };
         // The person may have gone back and asked for something else since.
         if !matches!(&self.step, Step::Looking { what: asked } if asked == what) {
@@ -315,12 +330,12 @@ impl Setup {
             KeyCode::Down | KeyCode::Tab => self.step_by(true),
             KeyCode::Enter => self.enter(),
             KeyCode::Backspace => {
-                if let Step::Address { text } | Step::Named { text, .. } = &mut self.step {
+                if let Step::Address { text, .. } | Step::Named { text, .. } = &mut self.step {
                     text.pop();
                 }
             }
             KeyCode::Char(c) if !control => match &mut self.step {
-                Step::Address { text } | Step::Named { text, .. } => {
+                Step::Address { text, .. } | Step::Named { text, .. } => {
                     if !c.is_control() {
                         text.push(c);
                     }
@@ -338,8 +353,10 @@ impl Setup {
 
     /// Text pasted into a field.
     pub(crate) fn paste(&mut self, pasted: &str) {
-        if let Step::Address { text } | Step::Named { text, .. } = &mut self.step {
-            text.extend(pasted.chars().filter(|c| !c.is_control()));
+        if let Step::Address { text, .. } | Step::Named { text, .. } = &mut self.step {
+            // A pasted line often ends in a line break and starts with a
+            // space; neither is part of what was meant.
+            text.extend(pasted.trim().chars().filter(|c| !c.is_control()));
         }
     }
 
@@ -374,6 +391,7 @@ impl Setup {
             } => {
                 self.step = Step::Address {
                     text: address.clone(),
+                    note: None,
                 };
             }
             _ => {
@@ -386,10 +404,20 @@ impl Setup {
         let step = self.step.clone();
         match step {
             Step::Provider { at, .. } => self.provider_chosen(at),
-            Step::Address { text } => {
-                let address = text.trim().trim_end_matches('/').to_string();
-                if !address.is_empty() {
-                    self.look(Lookup::Server { address });
+            Step::Address { text, .. } => {
+                // Nothing typed takes the example that is shown.
+                let typed = match text.trim() {
+                    "" => USUAL_SERVER,
+                    typed => typed,
+                };
+                match server_address(typed) {
+                    Ok(address) => self.look(Lookup::Server { address }),
+                    Err(wrong) => {
+                        self.step = Step::Address {
+                            text,
+                            note: Some(wrong),
+                        };
+                    }
                 }
             }
             Step::Looking { .. } => {}
@@ -494,7 +522,8 @@ impl Setup {
             }
             _ => {
                 self.step = Step::Address {
-                    text: USUAL_SERVER.to_string(),
+                    text: String::new(),
+                    note: None,
                 };
             }
         }
@@ -588,15 +617,31 @@ impl Setup {
                 }
                 rows.push(keys("leave"));
             }
-            Step::Address { text } => {
+            Step::Address { text, note } => {
                 rows.push(title("Where is the server?".to_string()));
                 rows.extend(said(
                     "Its address with the path of its API, as an OpenAI client would be given.",
                 ));
                 rows.push(Line::new());
-                caret = Some(field(&mut rows, text));
+                let at = field(&mut rows, text);
+                caret = Some(at);
+                if text.is_empty() {
+                    // An example, where the typing will go. It is not in
+                    // the box: the first character typed takes its place.
+                    if let Some(row) = rows.last_mut() {
+                        row.push(Tone::Dim, USUAL_SERVER);
+                    }
+                }
                 rows.push(Line::new());
-                rows.push(Line::dim("  enter continue · esc back"));
+                if let Some(note) = note {
+                    rows.extend(said(note));
+                    rows.push(Line::new());
+                }
+                rows.push(Line::dim(if text.is_empty() {
+                    "  type or paste an address · enter takes the one shown · esc back"
+                } else {
+                    "  enter continue · esc back"
+                }));
             }
             Step::Looking { what } => {
                 let (asking, address) = match what {
@@ -680,6 +725,29 @@ impl Setup {
         }
         Frame { rows, caret }
     }
+}
+
+/// The address of a server as it is written down, or what is wrong with
+/// what was typed: one `http` or `https` address with a host.
+fn server_address(typed: &str) -> Result<String, String> {
+    let typed = typed.trim().trim_end_matches('/');
+    let wrong = |why: &str| Err(format!("{why} An address looks like {USUAL_SERVER}."));
+    if typed.chars().any(char::is_whitespace) {
+        return wrong("An address has no spaces in it.");
+    }
+    if typed.matches("://").count() > 1 {
+        return wrong("That reads as more than one address.");
+    }
+    let Ok(parsed) = url::Url::parse(typed) else {
+        return wrong("That is not an address a server can be reached at.");
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return wrong("The address has to start with http:// or https://.");
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return wrong("The address names no server.");
+    }
+    Ok(typed.to_string())
 }
 
 /// A size on disk in the unit a person would say it in.
@@ -766,7 +834,7 @@ async fn server_models(address: &str) -> Heard {
         return Heard::Nothing;
     };
     let Ok(answer) = client.get(format!("{address}/models")).send().await else {
-        return Heard::Nothing;
+        return Heard::Unreachable;
     };
     if wants_key(answer.status().as_u16()) {
         return Heard::WantsKey;
@@ -1257,11 +1325,11 @@ mod tests {
         let mut setup = Setup::new(nothing());
         setup.key(key(KeyCode::Up));
         setup.key(key(KeyCode::Enter));
+        // The example is shown where the typing goes, and is not in the box.
         assert_eq!(rows(&setup)[3], format!("  › {USUAL_SERVER}"));
-        for _ in 0..USUAL_SERVER.len() {
-            setup.key(key(KeyCode::Backspace));
-        }
-        setup.paste("http://127.0.0.1:18892/v1/\n");
+        assert_eq!(setup.frame(100, 30).caret, Some((3, 4)));
+        setup.paste(" http://127.0.0.1:18892/v1/\n");
+        assert_eq!(rows(&setup)[3], "  › http://127.0.0.1:18892/v1/");
         setup.key(key(KeyCode::Enter));
         let asked = setup.take_lookup().expect("the server is asked");
         assert_eq!(
@@ -1482,5 +1550,90 @@ mod tests {
             .map(|model| model.name)
             .collect();
         assert_eq!(names, ["fine-model"]);
+    }
+    fn at_the_address(setup: &mut Setup) {
+        setup.key(key(KeyCode::Up));
+        setup.key(key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn enter_on_an_untouched_address_takes_the_example() {
+        let mut setup = Setup::new(nothing());
+        at_the_address(&mut setup);
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(
+            setup.take_lookup(),
+            Some(Lookup::Server {
+                address: USUAL_SERVER.to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn typing_an_address_replaces_the_example() {
+        let mut setup = Setup::new(nothing());
+        at_the_address(&mut setup);
+        typed(&mut setup, "http://box:9000/v1");
+        assert_eq!(rows(&setup)[3], "  › http://box:9000/v1");
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(
+            setup.take_lookup(),
+            Some(Lookup::Server {
+                address: "http://box:9000/v1".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn an_address_that_is_not_one_is_said_so_where_it_was_typed() {
+        for wrong in [
+            "http://localhost:8080/v1http://127.0.0.1:18931/v1",
+            "localhost:8080/v1",
+            "ftp://box/v1",
+            "http://",
+            "http://a b/v1",
+            "box",
+        ] {
+            let mut setup = Setup::new(nothing());
+            at_the_address(&mut setup);
+            typed(&mut setup, wrong);
+            setup.key(key(KeyCode::Enter));
+            assert_eq!(setup.take_lookup(), None, "{wrong}");
+            let shown = rows(&setup);
+            assert_eq!(shown[0], "  Where is the server?", "{wrong}");
+            assert_eq!(shown[3], format!("  › {wrong}"), "what was typed stays");
+            assert!(
+                shown[5].contains("An address looks like"),
+                "{wrong}: {shown:?}"
+            );
+        }
+        assert_eq!(
+            server_address(" https://box.example/api/v1/ "),
+            Ok("https://box.example/api/v1".to_string())
+        );
+        assert_eq!(
+            server_address("http://[::1]:8080/v1"),
+            Ok("http://[::1]:8080/v1".to_string())
+        );
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_is_said_so_at_its_address() {
+        let mut setup = Setup::new(nothing());
+        at_the_address(&mut setup);
+        typed(&mut setup, "http://127.0.0.1:1/v1");
+        setup.key(key(KeyCode::Enter));
+        let asked = setup.take_lookup().expect("asked");
+        setup.listed(&asked, Heard::Unreachable);
+        let shown = rows(&setup);
+        assert_eq!(shown[0], "  Where is the server?");
+        assert_eq!(shown[3], "  › http://127.0.0.1:1/v1");
+        assert!(
+            shown[5].starts_with("  No server answers at http://127.0.0.1:1/v1."),
+            "{shown:?}"
+        );
+        // Enter tries the same address again.
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(setup.take_lookup(), Some(asked));
     }
 }
