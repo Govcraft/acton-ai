@@ -774,3 +774,48 @@ async fn an_image_attached_before_the_history_is_set_is_not_lost() {
     assert_eq!(question.content.images().collect::<Vec<_>>(), vec![&png()]);
     ai.shutdown().await.unwrap();
 }
+
+// =============================================================================
+// Tools that return images
+// =============================================================================
+
+#[tokio::test]
+async fn an_image_a_tool_returns_reaches_the_client_as_an_image() {
+    use acton_ai::tools::ToolOutput;
+
+    let client = ScriptedClient::new([
+        calls("call-1", "screenshot", json!({})),
+        answer("a login page"),
+    ]);
+    let ai = ActonAI::builder()
+        .app_name("custom-client-tool-image")
+        .provider_client("mine", config(), client.clone())
+        .with_tool(
+            ToolDefinition::new(
+                "screenshot",
+                "Takes a screenshot.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            |_args| async move { Ok(ToolOutput::text("the page").image(png()).into()) },
+        )
+        .launch()
+        .await
+        .expect("the runtime must launch");
+
+    let response = ai.prompt("what is on screen?").collect().await.unwrap();
+    assert_eq!(response.text, "a login page");
+
+    let seen = client.seen();
+    let result = seen[1]
+        .messages
+        .last()
+        .expect("the second request has messages");
+    assert_eq!(result.role, MessageRole::Tool);
+    assert_eq!(result.tool_call_id.as_deref(), Some("call-1"));
+    assert_eq!(result.text(), "the page");
+    assert_eq!(result.content.images().collect::<Vec<_>>(), vec![&png()]);
+
+    // The caller still sees the result the tool returned, as JSON.
+    assert_eq!(response.tool_calls.len(), 1);
+    ai.shutdown().await.unwrap();
+}

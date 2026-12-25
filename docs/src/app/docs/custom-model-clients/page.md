@@ -126,7 +126,8 @@ Each provider is an actor, and the actor owns its client. `provider_client` hand
 - The provider calls your client from a task it tracks, not from inside a message handler. A slow model does not block the provider, and several requests can be in flight at once, so `send_request` takes `&self` and must be safe to call concurrently.
 - When a turn is cancelled or dropped, or the runtime shuts down, the provider drops the future your client returned. Write the client so that being dropped at any `.await` is safe: hold no lock across an await, and release what you acquired in `Drop`.
 - The provider calls `send_streaming_request` unless the configuration says `without_streaming()`, in which case it calls `send_request`.
-- A panic in your client fails that request like any other error: it counts toward the circuit breaker and the next provider in a failover chain is tried. The caller is not left waiting.
+- A panic in your client fails that request with `LLMErrorKind::ClientPanicked`: it counts toward the circuit breaker and the next provider in a failover chain is tried. The caller is not left waiting. A budget treats the cost of that request as unknown and not as zero, because the client may have sent it before the panic.
+- A tool result can hold images. Your client receives them as image parts of the `tool` message. See [Returning images from a tool](/docs/tools-and-streaming#returning-images-from-a-tool).
 - Images are checked before your client is called. A request with an inline image that is not JPEG, PNG, GIF or WebP is refused with the reason and never reaches you.
 - Keep your own clone of the `Arc` if you want to inspect the client afterwards, as a test double does.
 

@@ -109,7 +109,10 @@ fn joined_text(content: &[ContentBlock]) -> Option<String> {
 /// 2. `structured_content` present — used verbatim.
 /// 3. every block is text — the texts joined with newlines, as a JSON string.
 /// 4. otherwise — the content array serialized as-is, so images and embedded
-///    resources reach the model rather than being dropped.
+///    resources reach the model rather than being dropped. An image block
+///    in that array is shown to the model as an image when the tool message
+///    is built (see [`crate::tools::output`]); the other blocks reach it as
+///    text.
 ///
 /// # Errors
 ///
@@ -496,6 +499,26 @@ mod tests {
         assert_eq!(array.len(), 2);
         assert_eq!(array[0]["type"], json!("text"));
         assert_eq!(array[1]["type"], json!("image"));
+    }
+
+    #[test]
+    fn an_image_from_a_server_reaches_the_model_as_an_image() {
+        let result = CallToolResult::success(vec![
+            text_block("caption"),
+            ContentBlock::image("aGk=", "image/png"),
+        ]);
+        let value = call_result_to_value("mcp__browser__screenshot", result).unwrap();
+
+        // The value is stored as a string and read back when the message
+        // for the model is built.
+        let message =
+            crate::tools::output::tool_message("call-1", &serde_json::to_string(&value).unwrap());
+
+        assert_eq!(message.text(), "caption");
+        let images: Vec<_> = message.content.images().collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].media_type(), Some("image/png"));
+        assert_eq!(images[0].to_url(), "data:image/png;base64,aGk=");
     }
 
     #[test]

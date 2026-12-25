@@ -1183,10 +1183,8 @@ async fn await_http<T>(
         ))),
         result = operation => match result {
             Ok(result) => result.map_err(Halted::Failed),
-            Err(panic) => Err(Halted::Failed(LLMError::api_error(
-                500,
-                format!("the model client panicked: {}", panic_message(&*panic)),
-                None,
+            Err(panic) => Err(Halted::Failed(LLMError::client_panicked(
+                panic_message(&*panic),
             ))),
         },
     }
@@ -1209,7 +1207,8 @@ async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outc
 /// An error the provider answered with cost nothing, and neither did a
 /// connection that could not be made, because then nothing was sent. A
 /// timeout or a connection lost after the request went out says nothing
-/// either way: the provider may have received it and worked on it.
+/// either way: the provider may have received it and worked on it. So does
+/// a client that panicked, which may have sent the request first.
 fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
     if error.never_sent() {
         return RoundOutcome::NotServed;
@@ -2035,5 +2034,20 @@ mod tests {
             .shutdown_all()
             .await
             .expect("runtime should shut down cleanly");
+    }
+
+    #[test]
+    fn a_panicked_client_leaves_the_cost_of_its_request_unknown() {
+        // The client may have sent the request before it panicked, so the
+        // books must not call it free.
+        assert_eq!(
+            outcome_of_failure(&LLMError::client_panicked("a bug")),
+            RoundOutcome::Unknown
+        );
+        // An error the provider answered with still cost nothing.
+        assert_eq!(
+            outcome_of_failure(&LLMError::api_error(500, "down", None)),
+            RoundOutcome::NotServed
+        );
     }
 }

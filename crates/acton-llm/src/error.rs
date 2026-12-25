@@ -61,6 +61,16 @@ pub enum LLMErrorKind {
         /// Description of the streaming error
         message: String,
     },
+    /// The client panicked while working on the request.
+    ///
+    /// Reported by a runtime that catches the panic. How far the request got
+    /// is not known: the client may have sent it, and the model may have
+    /// worked on it, before the panic. Not retried, since a bug in the
+    /// client fails the same way again.
+    ClientPanicked {
+        /// What the panic said, when it said it in words
+        message: String,
+    },
     /// JSON parsing error
     ParseError {
         /// Description of the parse error
@@ -191,6 +201,14 @@ impl LLMError {
     #[must_use]
     pub fn stream_error(message: impl Into<String>) -> Self {
         Self::new(LLMErrorKind::StreamError {
+            message: message.into(),
+        })
+    }
+
+    /// Creates the error for a client that panicked mid-request.
+    #[must_use]
+    pub fn client_panicked(message: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::ClientPanicked {
             message: message.into(),
         })
     }
@@ -343,6 +361,13 @@ impl fmt::Display for LLMError {
             }
             LLMErrorKind::StreamError { message } => {
                 write!(f, "streaming error: {}", message)
+            }
+            LLMErrorKind::ClientPanicked { message } => {
+                write!(
+                    f,
+                    "the model client panicked: {}; this is a bug in the client",
+                    message
+                )
             }
             LLMErrorKind::ParseError { message } => {
                 write!(f, "failed to parse API response: {}", message)
@@ -522,5 +547,18 @@ mod tests {
         // A failure after the connection was made says nothing either way.
         assert!(!LLMError::network("connection reset").never_sent());
         assert!(!LLMError::timeout(Duration::from_secs(1)).never_sent());
+    }
+
+    #[test]
+    fn a_client_panic_is_its_own_kind_and_says_nothing_about_delivery() {
+        let error = LLMError::client_panicked("index out of bounds");
+        assert!(matches!(error.kind, LLMErrorKind::ClientPanicked { .. }));
+        assert!(error.to_string().contains("index out of bounds"));
+        // The request may have gone out before the panic.
+        assert!(!error.never_sent());
+        // A bug fails the same way again.
+        assert!(!error.is_retriable());
+        assert!(!error.is_transient());
+        assert_eq!(error.retry_after(), None);
     }
 }
