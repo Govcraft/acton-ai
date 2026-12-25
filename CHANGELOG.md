@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `acton_llm::ResponsesClient` sends requests to OpenAI's Responses API on
+  the ChatGPT plan of a person who signed in with ChatGPT, which is OpenAI's
+  documented route for open-source apps that run on the person's own
+  machine. A paid or remotely hosted product is not covered by that route.
+  The client takes its access token for each request from an `AccessTokens`
+  source and asks for a replacement when a token is refused. It refuses, by
+  name, the sampling settings the route does not accept. New
+  `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
+  kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
+  in from the CLI is not part of this change.
+- `Message::reasoning_state` leaves room for reasoning a provider wants
+  handed back between the rounds of a turn. Nothing fills it in yet.
+
 - In the interactive chat, a line that starts with `!` runs a shell command
   as you: in your shell and the workspace, outside the sandbox and without
   the approval step, which are for the model's calls. Its output shows as it
