@@ -325,6 +325,19 @@ impl PathValidator {
             }
         }
 
+        // A symlink whose target does not exist yet looks like a file that
+        // is not there, and writing to it would create the target wherever
+        // the link points. Its parent says nothing about that place.
+        if path
+            .symlink_metadata()
+            .is_ok_and(|found| found.file_type().is_symlink())
+        {
+            return Err(PathValidationError::CanonicalizeError {
+                path: path.to_path_buf(),
+                reason: "it is a symbolic link to a file that does not exist".to_string(),
+            });
+        }
+
         // Get parent directory
         let parent = path
             .parent()
@@ -722,5 +735,25 @@ mod tests {
             result,
             Err(PathValidationError::OutsideAllowedRoots { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_parent_refuses_a_symlink_to_a_file_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = workspace.join("notes.txt");
+        std::os::unix::fs::symlink(outside.join("created-outside.txt"), &link).unwrap();
+        let validator = PathValidator::scoped(workspace);
+
+        let refused = validator.validate_parent(&link);
+
+        assert!(
+            matches!(refused, Err(PathValidationError::CanonicalizeError { .. })),
+            "{refused:?}"
+        );
     }
 }

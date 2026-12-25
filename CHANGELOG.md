@@ -12,25 +12,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls, token usage, rate limits and broken streams, and records every
   request the agent sent. See the
   [testing guide](https://govcraft.github.io/acton-ai/docs/testing).
-- `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
-  Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
-- The CLI adds the project's `AGENTS.md` files to the system prompt of every
-  chat and job. Set `agents_md = false` under `[cli]` to leave them out.
-- `--workspace DIR` chooses the directory the CLI's file and shell tools work
-  in. `ActonAIBuilder::workspace` does the same for a runtime, and
-  `ActonAI::workspace` reports it.
-- `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
-  when the model asks for a tool that can change something.
-- `[sandbox] enabled = false` turns the process sandbox off.
-- `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
-  of each run as JSON: every request and reply, every tool call and whether
-  it was approved, tokens, cost, timing, and the configuration in force. The
-  record is written when the run fails too.
-- `ActonAI::record_run` and `PromptBuilder::record` write the same record
-  for a library caller. The recorder is an actor that owns the record. See
-  the new `acton_ai::record` module.
-- A filesystem tool that is confined to a directory reads a relative path as
-  relative to that directory.
 - The [crash recovery example](examples/crash_recovery.rs) kills an agent
   mid-task, restarts it and checks the result: no finished tool call ran
   twice, the audit trail verifies, the spending cap counts what was spent
@@ -53,14 +34,70 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was sent and cancelled, cut off, or answered without usage is charged the
   whole hold, because what it cost is not known. A request the provider
   refused, or that could not connect at all, gives its hold back. A hold
-  left by a process that died is counted
-  in full on restart. Set `max_tokens` to what you expect to need: a large
+  left by a process that died is counted in full on restart. Set `max_tokens` to what you expect to need: a large
   limit makes every estimate large. The estimate is not a guarantee: a
   request can cost more than was set aside, and is then charged what it cost.
 - A ledger file belongs to one process at a time. A second runtime that names
   a file in use fails to launch.
 - Providers broadcast `RoundSettled` when a request is over, saying whether it
   was served, not served, or sent with an unknown outcome.
+- `acton-ai init` writes a starter `acton-ai.toml` for Anthropic, OpenAI or
+  Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
+- The CLI adds the project's `AGENTS.md` files to the system prompt of every
+  chat and job. Set `agents_md = false` under `[cli]` to leave them out.
+- `--workspace DIR` chooses the directory the CLI's file and shell tools work
+  in. `ActonAIBuilder::workspace` does the same for a runtime, and
+  `ActonAI::workspace` reports it.
+- `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
+  when the model asks for a tool that can change something.
+- `[sandbox] enabled = false` turns the process sandbox off.
+- `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
+  of each run as JSON: every request and reply, every tool call and whether
+  it was approved, tokens, cost, timing, and the configuration in force. A
+  run that starts and then fails leaves a record too. Only the file's owner
+  can read it.
+- `ActonAI::record_run` and `PromptBuilder::record` write the same record
+  for a library caller. The recorder is an actor that owns the record. See
+  the new `acton_ai::record` module.
+- A filesystem tool that is confined to a directory reads a relative path as
+  relative to that directory.
+- New public items in the CLI's Rust API: `cli::approval`, `cli::trust`,
+  `config::ApprovalMode`, `CliFileConfig::{approval, agents_md, record}`,
+  `SandboxFileConfig::enabled` with `is_enabled`,
+  `chat_ui::RunOptions::approvals`, `RunJobArgs::record`, and
+  `CliRuntime::{approvals, effective_config, system_prompt, context_sources}`.
+- Each round in a run record has a `sampling` field with the settings the
+  request was sent with.
+- `ActonAIErrorKind::ToolRoundsExceeded`, with
+  `ActonAIError::tool_rounds_exceeded` and `is_tool_rounds_exceeded`, for a
+  turn that used all its tool rounds.
+
+### Fixed
+
+- The audit trail starts on exFAT and FAT32, which have no hard links
+  ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
+  identity is still never written partially and never replaces another. On a
+  filesystem that can neither hard-link nor rename without replacing, such as
+  FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
+  caller holding the trail lock for the second promise. The runtime does.
+- `grep` and `glob` stay inside the directory they are confined to. `grep`
+  read through symlinks that pointed outside it and searched files under
+  `.git`. `glob` followed an absolute pattern or one with `..` out of it.
+- `write_file` refuses a symlink whose target does not exist. It created the
+  target wherever the link pointed.
+- On Linux a sandboxed command can no longer truncate a file outside its
+  directories, or move one across them. The kernel rules asked for the first
+  version of Landlock only.
+- `acton-ai config` and the run record remove credentials from URLs, MCP
+  server arguments and `extra_body` fields, as well as the fields they
+  already covered.
+- Tools reach the model in the same order on every run. Built-in, MCP and
+  skill tools were kept in unordered maps, so two runs with the same seed
+  sent different prompts and a provider's prompt cache could not hit. They
+  are now offered in name order.
+- A run record's `sampling` shows the settings set on the provider as well as
+  those set on the prompt. It was empty when the seed and temperature came
+  from the provider's config.
 
 ### Changed
 
@@ -71,14 +108,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sandbox by default, starting in the workspace. On Linux the kernel refuses
   writes outside it. Files a sandboxed command creates now stay in the
   workspace; they were previously lost with a throwaway directory. Commands
-  no longer see environment variables outside a short list, so they cannot
-  read provider API keys. Add a `[sandbox]` section to set your own limits.
+  no longer see environment variables outside a short list, so provider API
+  keys are not in their environment. Add a `[sandbox]` section to set your
+  own limits.
 - **Breaking:** The CLI asks before running `bash`, `write_file`, `edit_file`,
   `web_fetch` and any MCP or custom tool in an interactive chat. `run-job`,
   `heartbeat` and one-shot `chat` refuse those tools instead. To run them,
   list them in the job's `tools`, add an `allow` list under `[tool_policy]`,
   or pass `--approval auto`.
+- **Breaking:** `CliRuntime::new` and the `execute` functions of `chat`,
+  `run-job` and `heartbeat` take the run's trust settings as a new argument.
 - A CLI run with no provider configured now says to run `acton-ai init`.
+- The approval question shows every argument of the call by name. A value
+  too long to show keeps its start and its end and says how much is missing.
+- **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for
+  a wrong config or request, 5 for a provider failure, 6 for a run stopped at
+  its tool round limit or spending cap, and 7 for a job that got no
+  structured answer. These all exited with 1 before, which now means none of
+  the above.
+- With `--json`, a failed run prints one JSON object with an `error` on
+  stdout. It printed nothing there before.
+- **Breaking:** A turn that runs out of tool rounds fails with
+  `ActonAIErrorKind::ToolRoundsExceeded`, and a request the only provider
+  failed fails with `ActonAIErrorKind::ProviderError`. Both were
+  `PromptFailed`. The trace outcome for the first is `tool_rounds_exceeded`.
 
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its
@@ -90,15 +143,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking:** `BudgetDecision` has two new variants, `LedgerUnavailable`
   and `WouldExceed`; `ActonAIErrorKind` has a new variant,
   `BudgetWouldBeExceeded`; and `BudgetFileConfig` has a new field, `ledger`.
-
-### Fixed
-
-- The audit trail starts on exFAT and FAT32, which have no hard links
-  ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
-  identity is still never written partially and never replaces another. On a
-  filesystem that can neither hard-link nor rename without replacing, such as
-  FAT32 through an older FUSE driver, `acton_audit::write_trail_id` relies on the
-  caller holding the trail lock for the second promise. The runtime does.
 
 ## 0.42.0 - 2026-12-21
 

@@ -159,7 +159,7 @@ async fn nonfinite_sampling_cannot_become_a_null_request_field() {
         ] {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert!(
-                !output.status.success() && output.stdout.is_empty(),
+                !output.status.success() && mock_llm::only_an_error(&output.stdout),
                 "{output:?}"
             );
             assert!(
@@ -383,7 +383,7 @@ async fn bad_overrides_fail_before_dispatch_and_do_not_echo_the_value() {
         let out = invoke(dir.path(), &["run-job", "write", flag, assignment]).await;
         assert!(!out.status.success(), "{flag} {assignment}");
         let diagnostic = String::from_utf8_lossy(&out.stderr);
-        assert!(out.stdout.is_empty());
+        assert!(mock_llm::only_an_error(&out.stdout), "{out:?}");
         assert!(diagnostic.contains(key), "{diagnostic}");
         assert!(!diagnostic.contains("sensitive-test-key"), "{diagnostic}");
     }

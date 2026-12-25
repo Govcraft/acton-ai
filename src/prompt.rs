@@ -2024,6 +2024,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
     use crate::error::ActonAIErrorKind as Kind;
     match &error.kind {
         Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
+        Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         Kind::Configuration { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",

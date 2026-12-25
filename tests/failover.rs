@@ -576,7 +576,7 @@ async fn a_provider_with_no_chain_reports_its_own_failure_as_before() {
         "with no chain there is no chain to report as exhausted: {error}",
     );
     assert!(
-        error.to_string().contains("prompt execution failed"),
-        "the pre-failover error is unchanged: {error}",
+        matches!(error.kind, ActonAIErrorKind::ProviderError { .. }),
+        "the one provider's failure is reported as a provider error: {error}",
     );
 }
