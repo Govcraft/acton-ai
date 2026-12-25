@@ -368,20 +368,36 @@ async fn open(
             let mut http_config = StreamableHttpClientTransportConfig::with_uri(url.clone());
             http_config.auth_header = token;
             if events {
-                let http = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .build()
-                    .map_err(|_| {
-                        McpError::connect_failed(server, "could not create HTTP client")
-                    })?;
+                let builder = || {
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .retry(reqwest::retry::never())
+                };
+                let http = match builder().build() {
+                    Ok(http) => http,
+                    Err(_) => with_bundled_roots(builder())
+                        .build()
+                        .map_err(|_| no_http_client(server))?,
+                };
                 let transport = StreamableHttpClientTransport::with_client(
                     EventHttp(http),
                     http_config.reinit_on_expired_session(false),
                 );
                 return serve_events(server, client, transport).await;
             }
-            let transport = StreamableHttpClientTransport::from_config(http_config);
+            // The transport's own client panics where the system has no CA
+            // certificates, as in a slim container image, even for a server
+            // reached over plain HTTP. There it gets one that has some.
+            let transport = if reqwest::Client::builder().build().is_ok() {
+                StreamableHttpClientTransport::from_config(http_config)
+            } else {
+                let http = with_bundled_roots(reqwest::Client::builder())
+                    .pool_max_idle_per_host(0)
+                    .redirect(same_origin_redirects())
+                    .build()
+                    .map_err(|_| no_http_client(server))?;
+                StreamableHttpClientTransport::with_client(http, http_config)
+            };
 
             client
                 .serve(transport)
@@ -389,6 +405,41 @@ async fn open(
                 .map_err(|e| McpError::connect_failed(server, format!("{url}: {e}")))
         }
     }
+}
+
+fn no_http_client(server: &str) -> McpError {
+    McpError::connect_failed(server, "could not create HTTP client")
+}
+
+/// Adds Mozilla's root certificates, which the model clients always use, for
+/// a system that has none of its own.
+fn with_bundled_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(any(feature = "tls", feature = "tls-custom"))]
+    let builder = builder.tls_certs_merge(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
+    );
+    builder
+}
+
+/// The redirects the transport's own client follows: those that keep the
+/// method and body, and stay on the server the credentials are meant for.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_body = matches!(attempt.status().as_u16(), 307 | 308);
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if !keeps_body || !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 #[cfg(test)]
