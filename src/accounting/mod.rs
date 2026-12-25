@@ -69,7 +69,7 @@ pub(crate) use actor::{BudgetEventListener, DurableLedger};
 pub use actor::{CostAccountant, GetUsage, ModelUsage, ProviderUsage, UsageSnapshot};
 pub use budget::{
     Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    ScopeStatus, DEFAULT_WARN_AT_PERCENT,
+    ReleaseBudget, ReserveBudget, ScopeStatus, DEFAULT_WARN_AT_PERCENT,
 };
 pub(crate) use journal::SpendJournal;
 pub use pricing::{

@@ -336,6 +336,99 @@ async fn spending_kept_in_a_ledger_file_is_counted_by_the_next_runtime() {
 }
 
 #[tokio::test]
+async fn with_a_ledger_a_request_that_could_cross_the_cap_is_not_sent() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    // The first request spends $3.00 of $3.01. Without a ledger the second
+    // would be sent, because nothing is over the cap when it is checked,
+    // and would take spending to $6.00.
+    let server = MockServer::start(vec![
+        Round::text("one").with_usage(1_000_000, 0),
+        Round::text("never sent").with_usage(1_000_000, 0),
+    ])
+    .await;
+    let budget = format!(
+        "[budget]\ntotal_usd = 3.01\nledger = {:?}\n",
+        ledger.to_str().expect("a UTF-8 path")
+    );
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-hold").await;
+
+    ai.prompt("one")
+        .collect()
+        .await
+        .expect("fits under the cap");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("two")
+        .collect()
+        .await
+        .expect_err("the second request's worst case does not fit");
+
+    assert!(error.is_budget_exceeded());
+    let message = error.to_string();
+    assert!(message.contains("would be exceeded"), "{message}");
+    assert!(message.contains("$3.0100"), "{message}");
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the refused request sent nothing"
+    );
+    let spent = ai
+        .usage()
+        .await
+        .expect("usage")
+        .budget
+        .unwrap()
+        .total
+        .unwrap();
+    assert_eq!(
+        spent.spent_microusd, 3_000_000,
+        "spending stayed under the cap"
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_request_that_fails_gives_back_what_was_set_aside_for_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    // The cap has room for one request's worst case and not for two. Every
+    // attempt is a request of its own, so the later ones only go out if the
+    // failed ones gave their holds back.
+    let server = MockServer::start(vec![
+        Round::server_error(),
+        Round::server_error(),
+        Round::server_error(),
+        Round::server_error(),
+        Round::text("served").with_usage(10, 10),
+    ])
+    .await;
+    let budget = format!(
+        "[budget]\ntotal_usd = 0.10\nledger = {:?}\n",
+        ledger.to_str().expect("a UTF-8 path")
+    );
+    let ai = runtime_from_toml(&toml_with_budget(&server, &budget), "budget-ledger-release").await;
+
+    let mut served = None;
+    for _ in 0..5 {
+        match ai.prompt("try").collect().await {
+            Ok(response) => {
+                served = Some(response.text);
+                break;
+            }
+            Err(error) => assert!(
+                !error.is_budget_exceeded(),
+                "a failed request must not keep its hold: {error}"
+            ),
+        }
+    }
+
+    assert_eq!(served.as_deref(), Some("served"));
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn a_ledger_that_cannot_be_opened_fails_the_launch() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let ledger = dir.path().join("spend.db");

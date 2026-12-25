@@ -198,6 +198,12 @@ impl Budget {
     /// recorded, and a process that starts later counts what is already
     /// there. The file is created when it does not exist.
     ///
+    /// With a ledger the cap also cannot be crossed. Before a request is
+    /// sent, the most it can cost is set aside: its estimated input plus the
+    /// provider's whole `max_tokens` of output. A request whose worst case
+    /// does not fit is refused. A large `max_tokens` therefore makes every
+    /// request's worst case large; set it to what you expect to need.
+    ///
     /// The cap then covers everything in the file. It does not reset on its
     /// own: to start a new period, point at a new file. One process should
     /// use a file at a time; two at once each count only their own spending
@@ -277,4 +283,40 @@ impl CheckBudget {
 
 impl Request for CheckBudget {
     type Response = BudgetDecision;
+}
+
+/// Asks the accountant whether a request may go out and, when the budget
+/// keeps a ledger, to set the most it can cost aside.
+///
+/// Sent by the prompt loop for every dispatch, after [`CheckBudget`]. With
+/// a ledger, the answer arrives once the hold is on disk, and a request is
+/// refused with [`BudgetDecision::WouldExceed`] when its worst case does not
+/// fit under a cap. Without a ledger the answer is the same as
+/// [`CheckBudget`]'s.
+#[acton_message]
+pub struct ReserveBudget {
+    /// The configured provider name the request would go to.
+    pub provider: String,
+    /// The model it would go to.
+    pub model: String,
+    /// Identifies the request: its correlation id. The usage report with the
+    /// same id settles the hold.
+    pub key: String,
+    /// An estimate of the request's input tokens.
+    pub input_tokens: u64,
+}
+
+impl Request for ReserveBudget {
+    type Response = BudgetDecision;
+}
+
+/// Tells the accountant a request it set money aside for was never served.
+///
+/// A request that was served reports its usage, which settles the hold, so
+/// this is only for the ones that failed. Sending it for a hold that is
+/// already settled does nothing.
+#[acton_message]
+pub struct ReleaseBudget {
+    /// The key the hold was placed under.
+    pub key: String,
 }

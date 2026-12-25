@@ -33,8 +33,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   relative to that directory.
 - The [crash recovery example](examples/crash_recovery.rs) kills an agent
   mid-task, restarts it and checks the result: no finished tool call ran
-  twice, the audit trail verifies, and the spending cap counts what was spent
-  before the kill and refuses. It runs without a model.
+  twice, the audit trail verifies, the spending cap counts what was spent
+  before the kill, and spending never passes the cap. It runs without a model.
 - A budget can keep its spending in a file, so the cap survives a restart:
   `Budget::usd(5.00).ledger("spend.db")`, or `ledger = "spend.db"` under
   `[budget]`. Each request is posted to a double-entry ledger built on
@@ -43,6 +43,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   everything in the file and does not reset on its own. Without `ledger`,
   nothing changes. See `acton_inference_accounting::SpendLedger` for the
   ledger alone.
+- A budget with a ledger cannot be crossed. Before a request is sent, the
+  most it can cost is set aside: its estimated input plus the provider's
+  whole `max_tokens` of output. A request whose worst case does not fit under
+  a cap is refused with the new `BudgetWouldBeExceeded` error, for which
+  `is_budget_exceeded()` is also true. The real cost replaces the hold when
+  the request reports back, and a failed request gives its hold back. A hold
+  left by a process that died is counted at its full amount on restart. Set
+  `max_tokens` to what you expect to need: a large limit makes every
+  request's worst case large.
 
 ### Changed
 
@@ -69,8 +78,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SupervisorHandle`, and `spawn_mcp_server` takes one.
 - **Breaking:** The minimum Rust version of `acton-ai` and
   `acton-inference-accounting` is 1.91, up from 1.89.
-- **Breaking:** `BudgetDecision` has a new variant, `LedgerUnavailable`, and
-  `BudgetFileConfig` a new field, `ledger`.
+- **Breaking:** `BudgetDecision` has two new variants, `LedgerUnavailable`
+  and `WouldExceed`; `ActonAIErrorKind` has a new variant,
+  `BudgetWouldBeExceeded`; and `BudgetFileConfig` has a new field, `ledger`.
 
 ### Fixed
 

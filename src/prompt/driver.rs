@@ -8,7 +8,8 @@ use super::caller::Line;
 use super::collector::run_stream_round;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
-use super::{check_budget, CompactionGate, RoundResult, ToolSpec};
+use super::{check_budget, reserve_budget, CompactionGate, RoundResult, ToolSpec};
+use crate::accounting::ReleaseBudget;
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -230,20 +231,32 @@ impl TurnDriver {
         // Never reused: a retry or a second provider is a separate request.
         let correlation_id = CorrelationId::new();
         let agent_id = AgentId::new();
+        let request = LLMRequest {
+            correlation_id: correlation_id.clone(),
+            agent_id: agent_id.clone(),
+            messages,
+            tools: (!self.tool_definitions.is_empty()).then(|| self.tool_definitions.clone()),
+            sampling: self.sampling.clone(),
+            tool_choice,
+        };
+
+        // With a budget that keeps a ledger, the most this request can cost
+        // is set aside before it is sent. A refusal here costs nothing and
+        // is not a round: nothing has been sent or recorded.
+        if let Some(accountant) = &self.accountant {
+            if let Err(refused) =
+                reserve_budget(accountant, name, configured_model(), &request).await
+            {
+                return Event::Unserved(Unserved::Rejected(refused));
+            }
+        }
+
         let span = self.turn.round(
             name,
             &correlation_id.to_string(),
             &agent_id.to_string(),
             dispatch,
         );
-        let request = LLMRequest {
-            correlation_id: correlation_id.clone(),
-            agent_id,
-            messages,
-            tools: (!self.tool_definitions.is_empty()).then(|| self.tool_definitions.clone()),
-            sampling: self.sampling.clone(),
-            tool_choice,
-        };
 
         if let Some(recorder) = &self.recorder {
             recorder
@@ -284,6 +297,19 @@ impl TurnDriver {
         } else {
             metrics::OUTCOME_OK
         };
+        // A round that ended in an error may never have reported usage, and
+        // then nothing would settle what was set aside for it. Give it back.
+        // If the provider did report usage, the hold is already settled or
+        // will be replaced by the real cost, and this changes nothing.
+        if stop_reason == StopReason::Error {
+            if let Some(accountant) = &self.accountant {
+                accountant
+                    .send(ReleaseBudget {
+                        key: correlation_id.to_string(),
+                    })
+                    .await;
+            }
+        }
         metrics::record_request_duration(name, model, outcome, elapsed);
         span.finish(&usage, stop_reason, outcome, model);
         if let Some(recorder) = &self.recorder {

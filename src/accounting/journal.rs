@@ -17,8 +17,14 @@
 //! One row per model request: its key, provider, model, tokens, and what it
 //! cost at the rates in force when it was recorded. Rows are only ever
 //! added. The key is unique, so a request written twice is stored once.
+//!
+//! It also holds one row per open hold: money set aside for a request that
+//! has been sent and has not reported back. Storing a request's cost removes
+//! its hold in the same transaction. A hold still in the file when it is
+//! opened was left by a process that died, and is turned into a cost of its
+//! full amount there and then.
 
-use crate::accounting::ledger::SpendRecord;
+use crate::accounting::ledger::{SpendHold, SpendRecord};
 use crate::error::ActonAIError;
 use acton_reactive::prelude::*;
 use libsql::{Connection, Database};
@@ -34,7 +40,28 @@ pub(crate) struct AppendSpend {
     pub(crate) record: SpendRecord,
 }
 
-/// Tells the accountant a record could not be written.
+/// Asks the journal to store a hold, and to answer when it is on disk.
+#[acton_message]
+pub(crate) struct PlaceHold {
+    /// The hold to store.
+    pub(crate) hold: SpendHold,
+}
+
+/// Tells the accountant a hold is on disk.
+#[acton_message]
+pub(crate) struct HoldStored {
+    /// The key of the hold.
+    pub(crate) key: String,
+}
+
+/// Asks the journal to remove a hold whose request was never served.
+#[acton_message]
+pub(crate) struct DropHold {
+    /// The key of the hold.
+    pub(crate) key: String,
+}
+
+/// Tells the accountant a record or a hold could not be written.
 #[acton_message]
 pub(crate) struct SpendNotStored {
     /// The key of the record that was lost.
@@ -58,6 +85,10 @@ impl OpenJournal {
     pub(crate) async fn break_for_test(&self) {
         self.connection
             .execute("DROP TABLE spend", ())
+            .await
+            .expect("the table can be dropped");
+        self.connection
+            .execute("DROP TABLE holds", ())
             .await
             .expect("the table can be dropped");
     }
@@ -116,6 +147,16 @@ impl SpendJournal {
         initialize(&connection)
             .await
             .map_err(|error| failed("could not be prepared", &error))?;
+        let settled = settle_abandoned_holds(&connection)
+            .await
+            .map_err(|error| failed("could not be prepared", &error))?;
+        if settled > 0 {
+            tracing::warn!(
+                ledger = %path.display(),
+                holds = settled,
+                "holds left by a process that died were counted at their full amount"
+            );
+        }
         let records = read_all(&connection)
             .await
             .map_err(|error| failed("could not be read", &error))?;
@@ -167,6 +208,57 @@ impl SpendJournal {
             })
         });
 
+        // A hold is answered both ways: the accountant lets the request go
+        // only once it knows the hold is on disk.
+        builder.mutate_on::<PlaceHold>(|actor, envelope| {
+            let reply = envelope.reply_envelope();
+            let hold = envelope.message().hold.clone();
+            let connection = actor.model.connection.clone();
+            let path = actor.model.path.clone();
+            Reply::pending(async move {
+                let outcome = match connection {
+                    Some(connection) => place(&connection, &hold).await,
+                    None => Err("the journal has no open connection".to_owned()),
+                };
+                match outcome {
+                    Ok(()) => reply.send(HoldStored { key: hold.key }).await,
+                    Err(reason) => {
+                        tracing::error!(
+                            ledger = %path.display(),
+                            key = %hold.key,
+                            %reason,
+                            "a hold could not be written"
+                        );
+                        reply
+                            .send(SpendNotStored {
+                                key: hold.key,
+                                reason,
+                            })
+                            .await;
+                    }
+                }
+            })
+        });
+
+        builder.mutate_on::<DropHold>(|actor, envelope| {
+            let reply = envelope.reply_envelope();
+            let key = envelope.message().key.clone();
+            let connection = actor.model.connection.clone();
+            Reply::pending(async move {
+                let outcome = match connection {
+                    Some(connection) => connection
+                        .execute("DELETE FROM holds WHERE key = ?1", [key.as_str()])
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    None => Err("the journal has no open connection".to_owned()),
+                };
+                if let Err(reason) = outcome {
+                    reply.send(SpendNotStored { key, reason }).await;
+                }
+            })
+        });
+
         builder.start().await
     }
 }
@@ -196,7 +288,20 @@ async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
                 model TEXT NOT NULL,
                 usage TEXT NOT NULL,
                 cost_microusd INTEGER,
-                posted_at_ms INTEGER NOT NULL
+                posted_at_ms INTEGER NOT NULL,
+                unsettled_hold INTEGER NOT NULL DEFAULT 0
+            )",
+            (),
+        )
+        .await?;
+    connection
+        .execute(
+            "CREATE TABLE IF NOT EXISTS holds (
+                key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                bound_microusd INTEGER NOT NULL,
+                placed_at_ms INTEGER NOT NULL
             )",
             (),
         )
@@ -211,7 +316,7 @@ async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
 async fn read_all(connection: &Connection) -> Result<Vec<SpendRecord>, String> {
     let mut rows = connection
         .query(
-            "SELECT key, provider, model, usage, cost_microusd, posted_at_ms
+            "SELECT key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold
              FROM spend ORDER BY seq",
             (),
         )
@@ -236,13 +341,68 @@ async fn read_all(connection: &Connection) -> Result<Vec<SpendRecord>, String> {
                 })
                 .transpose()?,
             posted_at_ms: row.get::<i64>(5).map_err(read)?,
+            unsettled_hold: row.get::<i64>(6).map_err(read)? != 0,
             key,
         });
     }
     Ok(records)
 }
 
-/// Stores one record. A key that is already stored is left as it is.
+/// Turns every hold in the file into a cost of its full amount.
+///
+/// Run when the file is opened, when no request of this process is in
+/// flight, so every hold found belongs to a process that is gone. What its
+/// request really cost is unknown and is at most the hold.
+async fn settle_abandoned_holds(connection: &Connection) -> Result<u64, String> {
+    let usage = serde_json::to_string(&crate::messages::Usage::default())
+        .map_err(|error| error.to_string())?;
+    let transaction = connection
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    let settled = transaction
+        .execute(
+            "INSERT OR IGNORE INTO spend
+                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold)
+             SELECT key, provider, model, ?1, bound_microusd, placed_at_ms, 1 FROM holds",
+            [usage],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM holds", ())
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(settled)
+}
+
+/// Stores one hold. A key that is already held is left as it is.
+async fn place(connection: &Connection, hold: &SpendHold) -> Result<(), String> {
+    let bound = i64::try_from(hold.bound_microusd)
+        .map_err(|_| format!("a hold of {} micro-USD does not fit", hold.bound_microusd))?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO holds (key, provider, model, bound_microusd, placed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            libsql::params![
+                hold.key.as_str(),
+                hold.provider.as_str(),
+                hold.model.as_str(),
+                bound,
+                hold.placed_at_ms
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Stores one record and removes the hold it settles, together. A key that
+/// is already stored is left as it is.
 async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), String> {
     let usage = serde_json::to_string(&record.usage).map_err(|error| error.to_string())?;
     let cost = record
@@ -251,20 +411,33 @@ async fn append(connection: &Connection, record: &SpendRecord) -> Result<(), Str
             i64::try_from(cost).map_err(|_| format!("a cost of {cost} micro-USD does not fit"))
         })
         .transpose()?;
-    connection
+    let transaction = connection
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
         .execute(
             "INSERT OR IGNORE INTO spend
-                (key, provider, model, usage, cost_microusd, posted_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             libsql::params![
                 record.key.as_str(),
                 record.provider.as_str(),
                 record.model.as_str(),
                 usage,
                 cost,
-                record.posted_at_ms
+                record.posted_at_ms,
+                i64::from(record.unsettled_hold)
             ],
         )
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM holds WHERE key = ?1", [record.key.as_str()])
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .commit()
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -287,7 +460,52 @@ mod tests {
             },
             cost_microusd: cost,
             posted_at_ms: 1_798_156_800_000,
+            unsettled_hold: false,
         }
+    }
+
+    fn hold(key: &str, bound: u64) -> SpendHold {
+        SpendHold {
+            key: key.to_owned(),
+            provider: "claude".to_owned(),
+            model: "m".to_owned(),
+            bound_microusd: bound,
+            placed_at_ms: 1_798_156_800_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hold_left_in_the_file_comes_back_as_a_cost_of_its_full_amount() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let journal = SpendJournal::open(&path).await.unwrap();
+        place(&journal.connection, &hold("gone", 900))
+            .await
+            .unwrap();
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records, [hold("gone", 900).settled_in_full()]);
+        drop(reopened);
+
+        // Settled once: opening again finds a record and no hold.
+        let again = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(again.records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn storing_a_cost_removes_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let journal = SpendJournal::open(&path).await.unwrap();
+        place(&journal.connection, &hold("a", 900)).await.unwrap();
+        append(&journal.connection, &record("a", Some(7)))
+            .await
+            .unwrap();
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.records, [record("a", Some(7))]);
     }
 
     #[tokio::test]

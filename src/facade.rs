@@ -3195,6 +3195,14 @@ impl ActonAIBuilder {
         // first request is discovering it too late.
         let budget = self.resolve_budget()?;
         let budget_ledger = self.resolve_budget_ledger();
+        // The most output each provider may be asked for. With a ledger, the
+        // accountant sets a request's worst case aside before it is sent,
+        // and this is the output half of that worst case.
+        let output_limits: HashMap<String, u64> = self
+            .providers
+            .iter()
+            .map(|(name, config)| (name.clone(), u64::from(config.max_tokens)))
+            .collect();
         if let Some(ref budget) = budget {
             if !self.usage_tracking.unwrap_or(true) {
                 return Err(ActonAIError::configuration(
@@ -3434,7 +3442,7 @@ impl ActonAIBuilder {
                         writer,
                         path,
                     )?;
-                    Some(ledger)
+                    Some(ledger.with_output_limits(output_limits.clone()))
                 }
                 None => None,
             };

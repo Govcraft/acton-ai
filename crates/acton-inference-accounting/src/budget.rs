@@ -472,6 +472,20 @@ pub enum BudgetDecision {
         /// The providers whose usage could not be priced, sorted.
         providers: Vec<String>,
     },
+    /// Nothing is over its cap yet, but this request could take it over.
+    /// Returned when money is set aside per request; [`decide`] never
+    /// returns it.
+    WouldExceed {
+        /// Which ceiling the request could cross.
+        scope: BudgetScope,
+        /// The ceiling, in micro-USD.
+        limit_microusd: u64,
+        /// What is spent in that scope plus what is set aside for requests
+        /// in flight, in micro-USD.
+        committed_microusd: u64,
+        /// The most this request could cost, in micro-USD.
+        request_microusd: u64,
+    },
     /// The budget keeps a ledger file and a write to it failed, so spend
     /// would be forgotten by the next process. [`decide`] never returns
     /// this; whoever owns the file does.

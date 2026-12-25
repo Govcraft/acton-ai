@@ -21,6 +21,7 @@
 //!     usage: Usage::default(),
 //!     cost_microusd: Some(1_500),
 //!     posted_at_ms: 1_798_156_800_000,
+//!     unsettled_hold: false,
 //! };
 //!
 //! assert!(ledger.post(&record).unwrap());
@@ -44,6 +45,12 @@ const MICRO_USD: Currency = Currency::new(*b"USD", 6);
 /// Account code of what is owed to model providers.
 const PAYABLE_CODE: &str = "2000";
 
+/// Account code of money set aside for requests that are in flight.
+const RESERVED_CODE: &str = "1100";
+
+/// Account code of the other side of every hold.
+const HOLDS_CODE: &str = "2100";
+
 /// Prefix of the per-provider expense account codes.
 const EXPENSE_PREFIX: &str = "5000";
 
@@ -63,6 +70,47 @@ pub struct SpendRecord {
     pub cost_microusd: Option<u64>,
     /// When it was recorded, in milliseconds since the Unix epoch.
     pub posted_at_ms: i64,
+    /// `true` when this is a hold that was never settled, counted at its
+    /// full amount because the process that placed it died. The real cost
+    /// of that request is unknown and is at most this.
+    #[serde(default)]
+    pub unsettled_hold: bool,
+}
+
+/// Money set aside for a request before it is sent.
+///
+/// A hold is the most the request can cost. It counts against the cap until
+/// the request's real cost is posted with [`SpendLedger::post`] under the
+/// same key, or the hold is dropped with [`SpendLedger::release`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendHold {
+    /// Identifies the request. The record that settles it uses the same key.
+    pub key: String,
+    /// The configured provider name the request is going to.
+    pub provider: String,
+    /// The model it is going to.
+    pub model: String,
+    /// The most the request can cost, in micro-USD.
+    pub bound_microusd: u64,
+    /// When the hold was placed, in milliseconds since the Unix epoch.
+    pub placed_at_ms: i64,
+}
+
+impl SpendHold {
+    /// The record to post for a hold whose request never reported back:
+    /// the full amount, with no tokens.
+    #[must_use]
+    pub fn settled_in_full(&self) -> SpendRecord {
+        SpendRecord {
+            key: self.key.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            usage: Usage::default(),
+            cost_microusd: Some(self.bound_microusd),
+            posted_at_ms: self.placed_at_ms,
+            unsettled_hold: true,
+        }
+    }
 }
 
 /// Why a record could not be posted.
@@ -97,6 +145,10 @@ pub struct SpendLedger {
     keys: HashSet<String>,
     /// Providers that recorded tokens without a price.
     unpriced: BTreeSet<String>,
+    reserved: Account,
+    holds_payable: Account,
+    /// Holds that have been placed and not yet settled or released.
+    holds: BTreeMap<String, SpendHold>,
 }
 
 impl Default for SpendLedger {
@@ -119,7 +171,100 @@ impl SpendLedger {
             expense: BTreeMap::new(),
             keys: HashSet::new(),
             unpriced: BTreeSet::new(),
+            reserved: account(RESERVED_CODE, "Reserved for requests", AccountType::Asset),
+            holds_payable: account(HOLDS_CODE, "Holds", AccountType::Liability),
+            holds: BTreeMap::new(),
         }
+    }
+
+    /// Sets money aside for a request that is about to be sent. Returns
+    /// `false` when the key is already held or already posted, in which case
+    /// nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the date cannot be represented. The ledger is unchanged.
+    pub fn reserve(&mut self, hold: &SpendHold) -> Result<bool, LedgerError> {
+        if self.keys.contains(&hold.key) || self.holds.contains_key(&hold.key) {
+            return Ok(false);
+        }
+        self.move_hold(hold, hold.placed_at_ms, false)?;
+        self.holds.insert(hold.key.clone(), hold.clone());
+        Ok(true)
+    }
+
+    /// Drops a hold without posting a cost, for a request that was never
+    /// served. Returns the hold, or `None` when there was none.
+    pub fn release(&mut self, key: &str, at_ms: i64) -> Option<SpendHold> {
+        let hold = self.holds.remove(key)?;
+        // The hold went in on a date that could be represented; if `at_ms`
+        // cannot be, reverse it on the day it was placed.
+        if self.move_hold(&hold, at_ms, true).is_err() {
+            let _ = self.move_hold(&hold, hold.placed_at_ms, true);
+        }
+        Some(hold)
+    }
+
+    /// Every hold that is still open, in key order.
+    pub fn holds(&self) -> impl Iterator<Item = &SpendHold> {
+        self.holds.values()
+    }
+
+    /// What is set aside for one provider's open holds, in micro-USD.
+    #[must_use]
+    pub fn provider_held_microusd(&self, provider: &str) -> u64 {
+        self.holds
+            .values()
+            .filter(|hold| hold.provider == provider)
+            .fold(0_u64, |sum, hold| sum.saturating_add(hold.bound_microusd))
+    }
+
+    /// What is set aside for every open hold, in micro-USD. This is the
+    /// balance of the holds account.
+    #[must_use]
+    pub fn held_microusd(&self) -> u64 {
+        self.book
+            .balance_for(&self.holds_payable)
+            .ok()
+            .map_or(0, |balance| {
+                u64::try_from(balance.minor_units()).unwrap_or(u64::MAX)
+            })
+    }
+
+    /// Posts or reverses the transaction behind a hold.
+    fn move_hold(
+        &mut self,
+        hold: &SpendHold,
+        at_ms: i64,
+        reverse: bool,
+    ) -> Result<(), LedgerError> {
+        if hold.bound_microusd == 0 {
+            return Ok(());
+        }
+        let failed = |reason: String| LedgerError {
+            key: hold.key.clone(),
+            reason,
+        };
+        let date = chrono::DateTime::from_timestamp_millis(at_ms)
+            .map(|at| at.date_naive())
+            .ok_or_else(|| failed(format!("{at_ms} is not a time")))?;
+        let amount = Money::from_minor(i128::from(hold.bound_microusd), MICRO_USD);
+        let (debit, credit, what) = if reverse {
+            (&self.holds_payable, &self.reserved, "release hold")
+        } else {
+            (&self.reserved, &self.holds_payable, "hold")
+        };
+        let transaction =
+            JournalEntry::new(date, format!("{what}: {} {}", hold.provider, hold.model))
+                .with_metadata(hold.key.clone())
+                .debit(debit, amount)
+                .map_err(|error| failed(error.to_string()))?
+                .credit(credit, amount)
+                .map_err(|error| failed(error.to_string()))?
+                .post()
+                .map_err(|error| failed(error.to_string()))?;
+        self.book.post(transaction);
+        Ok(())
     }
 
     /// Rebuilds a ledger from stored records, in the order they were stored.
@@ -138,7 +283,8 @@ impl SpendLedger {
     }
 
     /// Posts one record. Returns `false` when its key was already recorded,
-    /// in which case nothing changes.
+    /// in which case nothing changes. A hold under the same key is settled:
+    /// the record's cost replaces it.
     ///
     /// A record with no cost and some tokens marks its provider as unpriced.
     /// A record that cost nothing is remembered and moves no money.
@@ -175,6 +321,8 @@ impl SpendLedger {
             }
         }
 
+        // The real cost is in, so the money set aside for it is freed.
+        self.release(&record.key, record.posted_at_ms);
         self.keys.insert(record.key.clone());
         Ok(true)
     }
@@ -294,7 +442,93 @@ mod tests {
             },
             cost_microusd: cost,
             posted_at_ms: 1_798_156_800_000,
+            unsettled_hold: false,
         }
+    }
+
+    fn hold(key: &str, provider: &str, bound: u64) -> SpendHold {
+        SpendHold {
+            key: key.to_owned(),
+            provider: provider.to_owned(),
+            model: "m".to_owned(),
+            bound_microusd: bound,
+            placed_at_ms: 1_798_156_800_000,
+        }
+    }
+
+    #[test]
+    fn a_hold_is_set_aside_and_is_not_spending() {
+        let mut ledger = SpendLedger::new();
+        assert!(ledger.reserve(&hold("a", "claude", 900)).unwrap());
+        assert!(ledger.reserve(&hold("b", "local", 100)).unwrap());
+
+        assert_eq!(ledger.held_microusd(), 1_000);
+        assert_eq!(ledger.provider_held_microusd("claude"), 900);
+        assert_eq!(ledger.total_microusd(), 0);
+        assert!(ledger.is_balanced());
+    }
+
+    #[test]
+    fn posting_the_real_cost_settles_the_hold() {
+        let mut ledger = SpendLedger::new();
+        ledger.reserve(&hold("a", "claude", 900)).unwrap();
+
+        assert!(ledger.post(&record("a", "claude", Some(250))).unwrap());
+
+        assert_eq!(ledger.held_microusd(), 0);
+        assert_eq!(ledger.holds().count(), 0);
+        assert_eq!(ledger.total_microusd(), 250);
+        assert!(ledger.is_balanced());
+    }
+
+    #[test]
+    fn a_released_hold_frees_the_money_and_costs_nothing() {
+        let mut ledger = SpendLedger::new();
+        ledger.reserve(&hold("a", "claude", 900)).unwrap();
+
+        assert_eq!(
+            ledger.release("a", 1_798_156_800_000),
+            Some(hold("a", "claude", 900))
+        );
+        assert_eq!(ledger.release("a", 1_798_156_800_000), None);
+
+        assert_eq!(ledger.held_microusd(), 0);
+        assert_eq!(ledger.total_microusd(), 0);
+        assert!(!ledger.contains("a"));
+    }
+
+    #[test]
+    fn a_key_cannot_be_held_twice_or_held_after_it_was_posted() {
+        let mut ledger = SpendLedger::new();
+        assert!(ledger.reserve(&hold("a", "claude", 900)).unwrap());
+        assert!(!ledger.reserve(&hold("a", "claude", 5)).unwrap());
+        ledger.post(&record("b", "claude", Some(1))).unwrap();
+        assert!(!ledger.reserve(&hold("b", "claude", 5)).unwrap());
+
+        assert_eq!(ledger.held_microusd(), 900);
+    }
+
+    #[test]
+    fn a_hold_settled_in_full_becomes_spending_of_its_whole_amount() {
+        let mut ledger = SpendLedger::new();
+        let abandoned = hold("a", "claude", 900);
+        ledger.reserve(&abandoned).unwrap();
+
+        let settled = abandoned.settled_in_full();
+        assert!(settled.unsettled_hold);
+        ledger.post(&settled).unwrap();
+
+        assert_eq!(ledger.held_microusd(), 0);
+        assert_eq!(ledger.provider_microusd("claude"), 900);
+    }
+
+    #[test]
+    fn a_hold_of_nothing_is_kept_without_moving_money() {
+        let mut ledger = SpendLedger::new();
+        assert!(ledger.reserve(&hold("a", "local", 0)).unwrap());
+
+        assert_eq!(ledger.holds().count(), 1);
+        assert_eq!(ledger.held_microusd(), 0);
     }
 
     #[test]

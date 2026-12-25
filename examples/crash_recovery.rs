@@ -10,7 +10,8 @@
 //! 3. The audit trail the two processes wrote is one chain, and it verifies.
 //! 4. The budget of the restarted process counts what the killed one spent.
 //!    The budget keeps a ledger file, and the restart reads it back.
-//! 5. Spending is refused at the cap.
+//! 5. A request that could take spending past the cap is refused before it
+//!    is sent, so spending never passes the cap.
 //!
 //! Each check prints `PASS` or `FAIL`, and the example exits with an error if
 //! any fails.
@@ -77,7 +78,10 @@ const DOLLARS_PER_MTOK: (f64, f64) = (3.0, 15.0);
 /// Far above what the task costs. The recovery runs must never reach it.
 const TASK_BUDGET_USD: f64 = 0.05;
 /// Below what the task costs. The budget run must be refused.
-const TIGHT_BUDGET_USD: f64 = 0.001;
+const TIGHT_BUDGET_USD: f64 = 0.0055;
+/// The most output a request may ask for. With the price of output, this is
+/// most of what the budget sets aside for each request before sending it.
+const MAX_OUTPUT_TOKENS: u32 = 256;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -296,16 +300,21 @@ fn budget_run(root: &Path, checks: &mut Checks) -> Result<(), Failure> {
     spawn_worker(&dir, "tight-budget")?.wait()?;
     let report = read_json(&dir.join("report.json"));
     checks.check(
-        "a request past the cap is refused before it is sent",
+        "a request that could pass the cap is refused before it is sent",
         report["refused"] == json!(true)
             && report["requests_after_refusal"] == report["requests_before_refusal"],
-        // The cap is checked before a request goes out, so the request that
-        // crosses it is paid for and the next one is refused.
         format!(
-            "refused after {} request(s) and ${:.6}; the request that crossed the cap was sent",
-            report["requests_before_refusal"],
-            report["spent_usd"].as_f64().unwrap_or(f64::NAN)
+            "refused after {} request(s)",
+            report["requests_before_refusal"]
         ),
+    );
+    // The budget sets the most a request can cost aside before sending it,
+    // so spending stops short of the cap instead of one request past it.
+    let spent = report["spent_usd"].as_f64().unwrap_or(f64::NAN);
+    checks.check(
+        "spending never passes the cap",
+        spent > 0.0 && spent <= TIGHT_BUDGET_USD,
+        format!("${spent:.6} spent against a ${TIGHT_BUDGET_USD} cap"),
     );
     Ok(())
 }
@@ -374,7 +383,10 @@ async fn worker(dir: &Path, kill_in: &str) -> Result<bool, Failure> {
 
     let mut builder = ActonAI::builder()
         .app_name("crash-recovery-example")
-        .provider(ProviderConfig::openai_compatible(model_url, "scripted"))
+        .provider(
+            ProviderConfig::openai_compatible(model_url, "scripted")
+                .with_max_tokens(MAX_OUTPUT_TOKENS),
+        )
         .pricing(
             DEFAULT_PROVIDER_NAME,
             ModelPricing::from_dollars_per_mtok(DOLLARS_PER_MTOK.0, DOLLARS_PER_MTOK.1),

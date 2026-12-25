@@ -298,6 +298,23 @@ pub enum ActonAIErrorKind {
         /// Spend in that scope when the request was refused, in micro-USD.
         spent_microusd: u64,
     },
+    /// The request could have taken spending past a cap, so it was refused
+    /// before it was sent.
+    ///
+    /// Only raised when the budget keeps a ledger, which sets the most a
+    /// request can cost aside before sending it. Nothing is over the cap
+    /// yet. [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    BudgetWouldBeExceeded {
+        /// Which ceiling the request could cross.
+        scope: BudgetScope,
+        /// The ceiling, in integer micro-USD.
+        limit_microusd: u64,
+        /// What is spent in that scope plus what is set aside for requests
+        /// that are in flight, in micro-USD.
+        committed_microusd: u64,
+        /// The most the refused request could have cost, in micro-USD.
+        request_microusd: u64,
+    },
     /// Every provider in a failover chain was unusable, so the round could
     /// not be dispatched anywhere.
     ///
@@ -544,7 +561,11 @@ impl ActonAIError {
     /// refused request.
     #[must_use]
     pub fn is_budget_exceeded(&self) -> bool {
-        matches!(self.kind, ActonAIErrorKind::BudgetExceeded { .. })
+        matches!(
+            self.kind,
+            ActonAIErrorKind::BudgetExceeded { .. }
+                | ActonAIErrorKind::BudgetWouldBeExceeded { .. }
+        )
     }
 
     /// Returns true if a failover chain was exhausted without a dispatch.
@@ -618,6 +639,23 @@ impl fmt::Display for ActonAIError {
                      ActonAIBuilder::budget(...) / .budget_usd(...), or the [budget] section of \
                      your config file",
                     crate::accounting::budget::usd(*spent_microusd),
+                    crate::accounting::budget::usd(*limit_microusd),
+                )
+            }
+            ActonAIErrorKind::BudgetWouldBeExceeded {
+                scope,
+                limit_microusd,
+                committed_microusd,
+                request_microusd,
+            } => {
+                write!(
+                    f,
+                    "budget would be exceeded for {scope}: ${:.4} is spent or set aside for \
+                     requests in flight, and this request could cost up to ${:.4}, against a \
+                     ${:.4} cap; the request was refused before it was sent. Raise the cap, or \
+                     lower the provider's max_tokens so a request's worst case is smaller",
+                    crate::accounting::budget::usd(*committed_microusd),
+                    crate::accounting::budget::usd(*request_microusd),
                     crate::accounting::budget::usd(*limit_microusd),
                 )
             }
