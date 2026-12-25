@@ -7,6 +7,7 @@ use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream,
 use crate::config::{ProviderConfig, SamplingParams};
 use crate::content::{Content, ContentPart, ImageSource};
 use crate::error::LLMError;
+use crate::limits::ModelLimits;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -400,6 +401,28 @@ impl AnthropicClient {
             .map_err(|e| LLMError::network(format!("failed to create HTTP client: {}", e)))?;
 
         Ok(Self { client, config })
+    }
+
+    /// Asks the Models API what the configured model can take.
+    ///
+    /// Any failure is an unknown size, never an error: the caller has other
+    /// ways to learn it and the model can be used without it.
+    async fn fetch_model_limits(&self) -> Option<ModelLimits> {
+        let url = format!("{}/v1/models/{}", self.config.base_url, self.config.model);
+        let response = self
+            .client
+            .get(url)
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", &self.config.api_version)
+            .timeout(crate::limits::PROBE_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = response.json().await.ok()?;
+        crate::limits::limits_from_anthropic_model(&body)
     }
 
     /// Build a single wire format for both response modes.
@@ -811,6 +834,10 @@ impl LLMClient for AnthropicClient {
             )
             .await?;
         Ok(Box::pin(convert_anthropic_stream(stream)))
+    }
+
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        self.fetch_model_limits().await
     }
 
     fn provider_name(&self) -> &'static str {

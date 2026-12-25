@@ -68,8 +68,8 @@ pub use compaction::{
 
 // Re-export context window types
 pub use context::{
-    CharRatioEstimator, ContextStats, ContextWindow, ContextWindowConfig, TiktokenEstimator,
-    TokenEstimator, TruncationStrategy,
+    CharRatioEstimator, ContextStats, ContextWindow, ContextWindowConfig, ContextWindowSource,
+    TiktokenEstimator, TokenEstimator, TruncationStrategy, EARLIER_REQUESTS_NOTICE,
 };
 
 // Re-export embedding types

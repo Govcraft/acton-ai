@@ -3,6 +3,7 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
+use crate::llm::describe::{DescribeModel, ModelDescription};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
@@ -11,7 +12,7 @@ use crate::messages::{
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
-    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
+    build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ModelLimits, ProviderConfig,
     SamplingParams,
 };
 use acton_reactive::prelude::*;
@@ -831,6 +832,49 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             reply_to.send(health).await;
         })
     });
+
+    // Ask the server what the model can take.
+    //
+    // Read-only, and the question itself runs on the tracker: a server slow
+    // to answer, or one loading a model in order to answer, must not hold up
+    // the requests queued behind this message.
+    builder.act_on_sync::<DescribeModel>(|actor, envelope| {
+        let client = actor.model.client.clone();
+        let fallback_client = actor.model.fallback_client.clone();
+        let reply_to = envelope.reply_envelope();
+        actor.handle().tracker().spawn(async move {
+            let (limits, fallback_limits) =
+                futures::join!(limits_of(client), limits_of(fallback_client));
+            reply_to
+                .send(ModelDescription {
+                    limits,
+                    fallback_limits,
+                })
+                .await;
+        });
+    });
+}
+
+/// What a client's server says its model can take.
+///
+/// A client that panics while asking is one that does not say: the size of
+/// a window is never worth the runtime that asked for it.
+async fn limits_of(client: Option<Arc<dyn LLMClient>>) -> Option<ModelLimits> {
+    let client = client?;
+    match std::panic::AssertUnwindSafe(client.model_limits())
+        .catch_unwind()
+        .await
+    {
+        Ok(limits) => limits,
+        Err(panic) => {
+            tracing::error!(
+                provider = client.provider_name(),
+                panic = panic_message(&*panic),
+                "the client panicked when asked for its model's limits",
+            );
+            None
+        }
+    }
 }
 
 /// Drains as many queued requests as the rate limiter currently permits.

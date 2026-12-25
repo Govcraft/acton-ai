@@ -870,6 +870,21 @@ impl ProviderConfig {
         self
     }
 
+    /// What the built-in table says `model` can take at this provider's
+    /// endpoint.
+    ///
+    /// `None` unless the endpoint is the model vendor's own API: see
+    /// [`catalog_limits`](crate::catalog_limits). A custom client has no
+    /// endpoint to go by.
+    #[must_use]
+    pub fn catalog_limits(&self, model: &str) -> Option<crate::ModelLimits> {
+        if matches!(self.provider_type, ProviderType::Custom) {
+            return None;
+        }
+        let host = crate::limits::host_of(&self.base_url)?;
+        crate::catalog_limits(&host, model)
+    }
+
     /// Returns the full API endpoint URL for messages.
     #[must_use]
     pub fn messages_endpoint(&self) -> String {

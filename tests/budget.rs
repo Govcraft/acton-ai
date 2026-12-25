@@ -520,8 +520,11 @@ async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let (url, mut arrivals, server) = silent_server().await;
     let toml = format!(
+        // The window is stated so that launch asks this server nothing: it
+        // would never answer, and the first request to arrive has to be the
+        // prompt.
         "[providers.claude]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"{url}\"\n\
-         {PRICING}{}",
+         context_window_tokens = 8192\n{PRICING}{}",
         ledger_budget(&dir, 1.0)
     );
     let ai = runtime_from_toml(&toml, "budget-ledger-cancelled").await;

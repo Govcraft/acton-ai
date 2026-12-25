@@ -2,6 +2,7 @@
 
 use crate::config::SamplingParams;
 use crate::error::LLMError;
+use crate::limits::ModelLimits;
 use crate::messages::{Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
 use async_trait::async_trait;
 use futures::Stream;
@@ -328,6 +329,19 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
         request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
         Ok(self.send_request(request).await?.into_stream())
+    }
+
+    /// Asks the server how much the model this client sends to can take.
+    ///
+    /// A runtime calls this once, when it starts, for a model whose size it
+    /// was not told, and bounds every request by the answer. `None` means
+    /// the server does not say, which is the default: a client for a model
+    /// with a fixed, known window should answer with it.
+    ///
+    /// For a local server the answer is the window the model is *loaded*
+    /// with, which is often far less than the model was trained with.
+    async fn model_limits(&self) -> Option<ModelLimits> {
+        None
     }
 
     /// Returns the name of this provider for logging/metrics.

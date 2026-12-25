@@ -39,6 +39,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   LiteLLM's table of models, or `--ak context_window=N`. Every run used
   acton-ai's 8192-token default before, so a longer task lost its tool output
   whatever the model.
+- The context window is sized to the model without any setting. It was 8192
+  tokens for every model, so `chat`, `run-job` and `eval` dropped tool output
+  after a few rounds whatever the model could hold. Models served by their
+  own vendor are sized from a built-in table. Any other model is sized by
+  asking its server once at launch: Ollama, llama.cpp, LM Studio, vLLM,
+  OpenRouter and Anthropic's Models API all report it. A local server's
+  configured context is used, not the model's trained size. A model nothing
+  is known about keeps 8192 tokens and logs a warning.
+  `context_window_tokens`, `[context] max_tokens` and
+  `ActonAIBuilder::context_window` still win over all of it.
+- Each provider has its own context window. `ActonAI::context_window_for`
+  and `ActonAI::context_window_source` report its size and where the size
+  came from. A request that fails over to a provider with a smaller window is
+  trimmed to fit that one.
+- `LLMClient::model_limits` lets a custom client report how much its model
+  takes, and `acton_llm::catalog_limits` looks a hosted model up in the
+  built-in table.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom
@@ -226,9 +243,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest messages, and the model carried on without either. The newest user
   message is now always kept, and the default strategy is
   `keep-system-and-recent`, which keeps the system prompt too.
+- A session no longer loses what it was first asked once you go on with a
+  short message such as "continue". Trimming kept only the newest user
+  message, so the request it referred to was dropped as the oldest. Your
+  earlier messages are now kept ahead of the model's turns and tool output,
+  in up to a quarter of the budget, under a line that tells the model the
+  replies between them were dropped.
 - The context estimate counts the name and arguments of tool calls. A model
   that wrote files sent twice its context budget without any trimming, since
   only the text of each message was counted.
+- The context estimate counts the tool definitions sent with every request.
+  They came out of the model's window and not out of the budget, so a run
+  with many tools could send more than the window held.
 - `eval` keeps cached input. Each trial and the summary in `results.json`
   now carry `cache_read_tokens` and `cache_creation_tokens` beside
   `input_tokens`, which counts uncached input only, and the tokens line
