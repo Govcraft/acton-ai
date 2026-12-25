@@ -72,8 +72,11 @@ pub(super) fn not_found(content: &str, old: &str, new: &str) -> String {
         );
     }
 
+    // A replacement that is part of the text it replaces is what an edit
+    // that removes something looks like: the lines kept are in the file
+    // whether or not the rest was removed, so finding them says nothing.
     let telling = new.trim();
-    if telling.chars().count() >= MIN_TELLING_CHARS {
+    if telling.chars().count() >= MIN_TELLING_CHARS && !old.contains(telling) {
         if let Some(at) = content.find(telling) {
             let line = line_at(content, at);
             return format!(
@@ -513,6 +516,25 @@ fn perimeter(width: u32, height: u32) -> u32 {
              already there, at line 2, so this edit looks already made. Do not send it \
              again. If the file still needs a change, read it around line 2 first."
         );
+    }
+
+    #[test]
+    fn an_edit_that_removes_text_is_not_called_already_made_for_the_text_it_keeps() {
+        // The edit keeps the first line and deletes the second, which it
+        // misspells. The line it keeps is in the file, and the line it meant
+        // to delete is still there too.
+        let answer = not_found(
+            FILE,
+            "    let total = width * height;\n    totl",
+            "    let total = width * height;",
+        );
+
+        assert!(!answer.contains("already"), "{answer}");
+        assert!(
+            answer.contains("The closest text is at lines 2 to 3"),
+            "{answer}"
+        );
+        assert!(answer.contains("   3\t    total"), "{answer}");
     }
 
     #[test]

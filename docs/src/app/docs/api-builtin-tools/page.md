@@ -252,7 +252,7 @@ Makes targeted string replacements in a file.
 - `old_string` and `new_string` must be different. If they are the same, the error says that nothing would change and whether the file already has that text, with its line.
 - An edit that cannot be made is answered with what the file holds, so the model has something to act on instead of sending the call again. When `old_string` is not in the file, the error is one of these, in this order:
   - the lines that have the same text with different whitespace (indentation, tabs, line endings), quoted with their numbers;
-  - word that `new_string` is already in the file, and at which line, so the edit looks already made (only for a `new_string` of 12 characters or more);
+  - word that `new_string` is already in the file, and at which line, so the edit looks already made (only for a `new_string` of 12 characters or more that is not itself part of `old_string`, as it is in an edit that removes text);
   - the closest lines the file has, quoted with their numbers;
   - word that nothing in the file is close.
   At most six lines are quoted, each cut at 160 characters.
