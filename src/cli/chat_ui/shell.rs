@@ -105,6 +105,53 @@ const TAKEOVERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
 #[cfg(unix)]
 const PAGERS: [&str; 4] = ["PAGER", "GIT_PAGER", "MANPAGER", "SYSTEMD_PAGER"];
 
+/// Where the person's command is handed to a shell that is told to set the
+/// pagers first.
+#[cfg(unix)]
+const COMMAND_VARIABLE: &str = "ACTON_AI_COMMAND";
+
+/// What such a shell is asked to run: the pagers set to `cat`, then the
+/// command as it was typed.
+///
+/// A shell's startup files run before anything it is asked to do. zsh reads
+/// `~/.zshenv` for every command, and an `export PAGER=less` there undoes a
+/// pager set in the environment the shell starts with. Set here, after
+/// those files, it holds. The command is not written into this line, where
+/// its quotes, comments and line breaks would have to be quoted again: the
+/// shell reads it from a variable and runs it whole.
+#[cfg(unix)]
+const SETS_PAGERS_THEN_RUNS: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
+     SYSTEMD_PAGER=cat; eval \"$ACTON_AI_COMMAND\"";
+
+/// The shells that read [`SETS_PAGERS_THEN_RUNS`] as meant. Any other is
+/// given the command alone, with the pagers set only in what it starts
+/// with.
+#[cfg(unix)]
+const READS_THAT: [&str; 8] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "ash"];
+
+/// The program that runs the person's commands.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Interpreter {
+    /// The program. The person's own shell when there is none.
+    program: Option<std::ffi::OsString>,
+    /// Variables it starts with, besides this process's own.
+    vars: Vec<(String, String)>,
+}
+
+impl Interpreter {
+    fn program(&self) -> std::ffi::OsString {
+        let (named, usual) = if cfg!(unix) {
+            ("SHELL", "/bin/sh")
+        } else {
+            ("COMSPEC", "cmd.exe")
+        };
+        self.program
+            .clone()
+            .or_else(|| std::env::var_os(named).filter(|shell| !shell.is_empty()))
+            .unwrap_or_else(|| usual.into())
+    }
+}
+
 /// How many bytes of one command's output the model is given, when the
 /// messages of a request may hold `window` tokens. A model whose window is
 /// not known is given the most.
@@ -256,6 +303,8 @@ struct Shell {
     screen: Option<OutboundEnvelope>,
     /// Where commands start: the chat's working directory.
     dir: Option<PathBuf>,
+    /// What runs them.
+    interpreter: Interpreter,
     running: Option<Running>,
 }
 
@@ -434,7 +483,19 @@ pub(crate) async fn start(
     screen: &ActorHandle,
     dir: Option<PathBuf>,
 ) -> ActorHandle {
+    start_with(runtime, screen, dir, Interpreter::default()).await
+}
+
+/// Starts the shell like [`start`], with `interpreter` running its
+/// commands.
+async fn start_with(
+    runtime: &mut ActorRuntime,
+    screen: &ActorHandle,
+    dir: Option<PathBuf>,
+    interpreter: Interpreter,
+) -> ActorHandle {
     let mut shell = runtime.new_actor::<Shell>();
+    shell.model.interpreter = interpreter;
     shell.model.screen = Some(shell.handle().create_envelope(Some(screen.reply_address())));
     shell.model.dir = dir;
 
@@ -445,7 +506,13 @@ pub(crate) async fn start(
         if actor.model.running.is_some() {
             return refused(screen, run, "another command is still running".to_string());
         }
-        let (command, output) = match launch(&run.command, actor.model.dir.as_deref(), run.room) {
+        let launched = launch(
+            &run.command,
+            &actor.model.interpreter,
+            actor.model.dir.as_deref(),
+            run.room,
+        );
+        let (command, output) = match launched {
             Ok(started) => started,
             Err(error) => return refused(screen, run, error.to_string()),
         };
@@ -714,10 +781,12 @@ impl Output {
 /// Starts `command` in the person's shell.
 fn launch(
     command: &str,
+    interpreter: &Interpreter,
     dir: Option<&Path>,
     room: (u16, u16),
 ) -> io::Result<(RunningCommand, Output)> {
-    let mut shell = shell_running(command);
+    let mut shell = shell_running(command, interpreter);
+    shell.envs(interpreter.vars.iter().map(|(name, value)| (name, value)));
     // Nobody can type to it: the keys are the chat's.
     shell.stdin(Stdio::null());
     if let Some(dir) = dir {
@@ -725,6 +794,8 @@ fn launch(
     }
     #[cfg(unix)]
     {
+        // For what the shell's startup files run, and for a shell that is
+        // not asked to set them itself.
         for pager in PAGERS {
             shell.env(pager, "cat");
         }
@@ -750,22 +821,28 @@ fn launch(
 
 /// The person's own shell, asked to run `command`.
 #[cfg(unix)]
-fn shell_running(command: &str) -> Command {
-    let shell = std::env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let mut shell = Command::new(shell);
-    shell.arg("-c").arg(command);
+fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
+    let program = interpreter.program();
+    let known = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| READS_THAT.contains(&name));
+    let mut shell = Command::new(program);
+    if known {
+        shell
+            .arg("-c")
+            .arg(SETS_PAGERS_THEN_RUNS)
+            .env(COMMAND_VARIABLE, command);
+    } else {
+        shell.arg("-c").arg(command);
+    }
     shell
 }
 
 /// The command interpreter, asked to run `command` as it was typed.
 #[cfg(windows)]
-fn shell_running(command: &str) -> Command {
-    let shell = std::env::var_os("COMSPEC")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "cmd.exe".into());
-    let mut shell = Command::new(shell);
+fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
+    let mut shell = Command::new(interpreter.program());
     // Passed as written. The usual quoting of arguments is not the
     // interpreter's own, and would change what the person typed.
     shell.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
@@ -1334,9 +1411,38 @@ mod tests {
         /// As [`started`], with a screen that never says it has shown
         /// what it was sent when `busy`.
         async fn started_with(runtime: &mut ActorRuntime, busy: bool) -> Started {
+            // A shell that reads no startup file for a command, so what
+            // this machine's own files set changes nothing here.
+            started_in(runtime, busy, interpreter("/bin/sh", &[])).await
+        }
+
+        fn interpreter(program: &str, vars: &[(&str, &str)]) -> Interpreter {
+            Interpreter {
+                program: Some(program.into()),
+                vars: vars
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            }
+        }
+
+        /// The shell `name` on this machine, when it is installed.
+        fn installed(name: &str) -> Option<String> {
+            ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+                .iter()
+                .map(|dir| format!("{dir}/{name}"))
+                .find(|path| Path::new(path).exists())
+        }
+
+        async fn started_in(
+            runtime: &mut ActorRuntime,
+            busy: bool,
+            interpreter: Interpreter,
+        ) -> Started {
             let (screen, saw) = watcher(runtime, busy).await;
             let dir = tempfile::tempdir().expect("a directory");
-            let shell = start(runtime, &screen, Some(dir.path().to_path_buf())).await;
+            let dir_path = Some(dir.path().to_path_buf());
+            let shell = start_with(runtime, &screen, dir_path, interpreter).await;
             Started { shell, saw, dir }
         }
 
@@ -1427,6 +1533,84 @@ mod tests {
             assert_eq!(finished.ending, Ending::Stopped);
             assert!(
                 finished.note.contains("started\n[I stopped it"),
+                "{}",
+                finished.note
+            );
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        /// What a command sees of the pagers and of itself, in each shell.
+        const AS_TYPED: &str = "echo \"two  spaces\" # and a comment\necho $PAGER-$GIT_PAGER-$MANPAGER-$SYSTEMD_PAGER\nexit 3";
+
+        #[tokio::test]
+        async fn a_pager_set_by_a_startup_file_does_not_outlast_the_chat_s_own() {
+            let Some(zsh) = installed("zsh") else {
+                eprintln!("skipped: zsh is not installed");
+                return;
+            };
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            // zsh reads this for every command, after it has started.
+            let home = tempfile::tempdir().expect("a directory");
+            std::fs::write(
+                home.path().join(".zshenv"),
+                "export PAGER=less GIT_PAGER=less MANPAGER=less SYSTEMD_PAGER=less\n",
+            )
+            .expect("a startup file");
+            let zdotdir = home.path().to_string_lossy().into_owned();
+            let started = started_in(
+                &mut runtime,
+                false,
+                interpreter(&zsh, &[("ZDOTDIR", &zdotdir)]),
+            )
+            .await;
+
+            let (_id, mut finished) = run(&started.shell, AS_TYPED).await;
+            let finished = finished.recv().await.expect("an outcome");
+
+            assert!(
+                finished.note.contains("\ncat-cat-cat-cat\n"),
+                "{}",
+                finished.note
+            );
+            // And the command ran as it was typed.
+            assert!(
+                finished.note.contains("\ntwo  spaces\n"),
+                "{}",
+                finished.note
+            );
+            assert_eq!(finished.ending, Ending::Exited(Some(3)));
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn each_known_shell_runs_the_command_as_typed_with_the_pagers_set() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            for name in ["sh", "bash", "zsh", "fish"] {
+                let Some(shell) = installed(name) else {
+                    eprintln!("skipped: {name} is not installed");
+                    continue;
+                };
+                let started = started_in(&mut runtime, false, interpreter(&shell, &[])).await;
+                let (_id, mut finished) = run(&started.shell, AS_TYPED).await;
+                let finished = finished.recv().await.expect("an outcome");
+                let note = &finished.note;
+                assert!(note.contains("\ncat-cat-cat-cat\n"), "{name}: {note}");
+                assert!(note.contains("\ntwo  spaces\n"), "{name}: {note}");
+                assert_eq!(finished.ending, Ending::Exited(Some(3)), "{name}");
+            }
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn a_shell_that_is_not_known_is_given_the_command_alone() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            // `echo` stands for a shell of another kind: it is asked to run
+            // `-c` and the command, and says so.
+            let started = started_in(&mut runtime, false, interpreter("/bin/echo", &[])).await;
+            let (_id, mut finished) = run(&started.shell, "ls 'a b'").await;
+            let finished = finished.recv().await.expect("an outcome");
+            assert!(
+                finished.note.contains("\n-c ls 'a b'\n"),
                 "{}",
                 finished.note
             );
