@@ -2,7 +2,7 @@
 //! supplies the snapshot and makes the dispatch decision. In-flight requests
 //! can still finish after a threshold is reached.
 
-use crate::pricing::{dollars_to_microusd, microusd_to_usd, PricingTable};
+use crate::pricing::{dollars_to_microusd, microusd_to_usd, PricingTable, Usd};
 use acton_llm::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -602,9 +602,9 @@ impl fmt::Display for BudgetEvent {
                 spent_microusd,
             } => write!(
                 f,
-                "{scope} budget at {percent_used}%: ${:.4} of ${:.4}",
-                microusd_to_usd(*spent_microusd),
-                microusd_to_usd(*limit_microusd)
+                "{scope} budget at {percent_used}%: {} of {}",
+                Usd::from_microusd(*spent_microusd),
+                Usd::from_microusd(*limit_microusd)
             ),
             Self::Exceeded {
                 scope,
@@ -612,9 +612,9 @@ impl fmt::Display for BudgetEvent {
                 spent_microusd,
             } => write!(
                 f,
-                "{scope} budget exceeded: ${:.4} of ${:.4}",
-                microusd_to_usd(*spent_microusd),
-                microusd_to_usd(*limit_microusd)
+                "{scope} budget exceeded: {} of {}",
+                Usd::from_microusd(*spent_microusd),
+                Usd::from_microusd(*limit_microusd)
             ),
         }
     }
@@ -1218,6 +1218,30 @@ mod tests {
         assert_eq!(
             BudgetScope::Provider("claude".to_string()).to_string(),
             "provider `claude`"
+        );
+    }
+
+    #[test]
+    fn budget_events_show_small_amounts_without_rounding_them_to_zero() {
+        let warned = BudgetEvent::ThresholdCrossed {
+            scope: BudgetScope::Total,
+            percent_used: 80,
+            limit_microusd: 50,
+            spent_microusd: 40,
+        };
+        let exceeded = BudgetEvent::Exceeded {
+            scope: BudgetScope::Total,
+            limit_microusd: 2_500_000,
+            spent_microusd: 2_500_150,
+        };
+
+        assert_eq!(
+            warned.to_string(),
+            "total budget at 80%: $0.000040 of $0.000050"
+        );
+        assert_eq!(
+            exceeded.to_string(),
+            "total budget exceeded: $2.5002 of $2.5000"
         );
     }
 }

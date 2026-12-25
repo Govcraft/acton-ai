@@ -80,8 +80,8 @@ use driver::TurnDriver;
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
-pub(crate) use turn::start_turns;
 use turn::Prepared;
+pub(crate) use turn::{quiesce, start_turns};
 
 /// Framework fallback for the agentic tool-call loop.
 ///

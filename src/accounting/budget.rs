@@ -31,7 +31,7 @@
 //! counting unpriced usage as `$0` — an explicit acceptance of a blind spot.
 
 use crate::error::ActonAIError;
-pub(crate) use acton_inference_accounting::budget::{crossings, decide, status, usd, Spend};
+pub(crate) use acton_inference_accounting::budget::{crossings, decide, status, Spend};
 use acton_inference_accounting::Budget as SpendingBudget;
 pub use acton_inference_accounting::{
     BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus,

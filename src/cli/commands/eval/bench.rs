@@ -180,6 +180,8 @@ fn lost(trial: Trial) -> Scored {
             record: None,
             duration_ms: 0,
             input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),

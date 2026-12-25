@@ -22,6 +22,7 @@
 //! cargo run --example budget
 //! ```
 
+use acton_ai::accounting::pricing::Usd;
 use acton_ai::prelude::*;
 
 #[tokio::main]
@@ -77,18 +78,18 @@ async fn main() -> Result<(), ActonAIError> {
     if let Some(budget) = &usage.budget {
         if let Some(total) = budget.total {
             println!(
-                "\ntotal: ${:.4} of ${:.4} ({}%), ${:.4} left",
-                total.spent_usd(),
-                total.limit_usd(),
+                "\ntotal: {} of {} ({}%), {} left",
+                Usd::from_microusd(total.spent_microusd),
+                Usd::from_microusd(total.limit_microusd),
                 total.percent_used(),
-                total.remaining_usd(),
+                Usd::from_microusd(total.remaining_microusd()),
             );
         }
         for (name, scope) in &budget.providers {
             println!(
-                "provider `{name}`: ${:.4} of ${:.4} ({}%)",
-                scope.spent_usd(),
-                scope.limit_usd(),
+                "provider `{name}`: {} of {} ({}%)",
+                Usd::from_microusd(scope.spent_microusd),
+                Usd::from_microusd(scope.limit_microusd),
                 scope.percent_used(),
             );
         }

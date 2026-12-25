@@ -60,6 +60,33 @@ and replaces it with `[redacted]` if it turns up in either output file
 anyway. A process in the container can still read the key from acton-ai's
 own environment under `/proc`, so use a key you would give the task.
 
+### A model server on your own machine
+
+Inside a task's container, `localhost` is the container. To let the run reach
+a model server that listens on the host's loopback address, put the container
+on the host's network with a small compose file:
+
+```yaml
+# host-net.yaml
+services:
+  main:
+    network_mode: host
+```
+
+```sh
+export LOCAL_KEY=unused       # any value, if the server asks for no key
+harbor run -d terminal-bench@2.0 \
+    --agent acton_ai_harbor:ActonAI \
+    -m local/my-model \
+    --ak api_base=http://127.0.0.1:8080/v1 \
+    --ak api_key_env=LOCAL_KEY \
+    --ak context_window=32768 \
+    --extra-docker-compose host-net.yaml
+```
+
+The container can then reach everything else on the host's loopback address
+too, so do this only with tasks you trust.
+
 ## Options
 
 Each is passed as `--ak name=value`.
@@ -71,6 +98,7 @@ Each is passed as `--ak name=value`.
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
 | `max_tool_rounds` | `100` | How many times the model may ask for tools before the run stops. |
 | `max_tokens` | acton-ai's own, 4096 | The most tokens the model may write in one reply. Raise it for a model that writes long files in one go. |
+| `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it, so set it for a model of your own. For `ollama/...` the default is acton-ai's own 8192, because an Ollama server cuts a longer prompt short without an error. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
 | `workspace` | the task's working directory | The directory acton-ai's file tools are confined to. Shell commands are not confined. |
 | `input_price`, `output_price` | none | What the model costs, in dollars per million tokens. With both, the run's cost is in the trajectory and Harbor reports it. Without them no cost is reported. |
@@ -112,11 +140,11 @@ task's time limit leaves them as they stood, with `meta.status` still
 
 ## Requirements and limits
 
-- **Not yet run end to end.** The adapter is tested against Harbor 0.31.0's
-  own classes and models with a stand-in container. No `harbor run` in Docker
-  against a live model has been done with it yet, so expect rough edges on a
-  first real run and please report them.
-
+- Run end to end with Harbor 0.31.0 on rootless Podman's Docker-compatible
+  socket, against a local model: a small task of our own and Terminal-Bench
+  2.0 tasks, plus a run with the provider down and one stopped at the time
+  limit. Docker's own daemon and hosted providers have not been tried yet.
+  Please report any rough edges.
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
 - The adapter installs the static Linux build, for x86-64 or arm64, which

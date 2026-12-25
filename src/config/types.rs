@@ -724,7 +724,7 @@ pub struct SkillsFileConfig {
 /// [context]
 /// max_tokens = 8192
 /// reserved_for_response = 1024
-/// strategy = "keep-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
+/// strategy = "keep-system-and-recent"   # "keep-recent" | "keep-system-and-recent" | "keep-ends"
 /// auto_compact = true        # summarize older history instead of truncating
 /// compact_threshold = 0.8    # trigger at 80% of the available budget
 /// keep_recent_turns = 3      # trailing exchanges kept verbatim

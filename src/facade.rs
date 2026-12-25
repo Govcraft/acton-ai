@@ -1691,6 +1691,10 @@ impl ActonAI {
         ) {
             crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
         }
+        // A turn that has just answered is still stopping, and the turn
+        // supervisor tidies up after it with a message to itself. That
+        // message must not find the supervisor's mailbox closed.
+        crate::prompt::quiesce(&self.inner.turns).await;
         let stopped = runtime
             .shutdown_all()
             .await
@@ -4835,9 +4839,7 @@ fn resolve_context_window(
     default_provider_model: &str,
     completion_tokens: Option<usize>,
 ) -> Option<crate::memory::ContextWindow> {
-    use crate::memory::{
-        ContextWindow, ContextWindowConfig, TiktokenEstimator, TokenEstimator, TruncationStrategy,
-    };
+    use crate::memory::{ContextWindow, ContextWindowConfig, TiktokenEstimator, TokenEstimator};
 
     if let Some(window) = override_window {
         return Some(window);
@@ -4865,7 +4867,7 @@ fn resolve_context_window(
     let strategy = context_config
         .and_then(|c| c.strategy.as_deref())
         .and_then(crate::config::parse_truncation_strategy)
-        .unwrap_or(TruncationStrategy::KeepRecent);
+        .unwrap_or(default_cfg.truncation_strategy);
 
     let config = ContextWindowConfig {
         max_tokens,
@@ -4935,6 +4937,31 @@ fn resolve_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system prompt says how the agent must behave, so history that
+    /// outgrows the window must not push it out unless the user chose that.
+    #[test]
+    fn an_unset_strategy_keeps_the_system_prompt() {
+        use crate::memory::TruncationStrategy;
+
+        let strategy = |config: Option<&crate::config::ContextFileConfig>| {
+            resolve_context_window(None, false, config, None, "test-model", None)
+                .map(|window| window.config().truncation_strategy)
+        };
+        assert_eq!(
+            strategy(None),
+            Some(TruncationStrategy::KeepSystemAndRecent)
+        );
+
+        let chosen = crate::config::ContextFileConfig {
+            strategy: Some("keep-recent".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            strategy(Some(&chosen)),
+            Some(TruncationStrategy::KeepRecent)
+        );
+    }
 
     #[test]
     fn the_variables_that_hold_a_provider_key_are_found_by_value() {

@@ -5,6 +5,7 @@
 //!
 //! No external error crates (anyhow, thiserror, eyre) are used.
 
+use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetScope;
 use crate::types::AgentId;
 use std::fmt;
@@ -683,12 +684,12 @@ impl fmt::Display for ActonAIError {
             } => {
                 write!(
                     f,
-                    "budget exceeded for {scope}: ${:.4} spent against a ${:.4} cap; the request \
+                    "budget exceeded for {scope}: {} spent against a {} cap; the request \
                      was refused before it was sent. Raise or remove the cap with \
                      ActonAIBuilder::budget(...) / .budget_usd(...), or the [budget] section of \
                      your config file",
-                    crate::accounting::budget::usd(*spent_microusd),
-                    crate::accounting::budget::usd(*limit_microusd),
+                    Usd::from_microusd(*spent_microusd),
+                    Usd::from_microusd(*limit_microusd),
                 )
             }
             ActonAIErrorKind::BudgetWouldBeExceeded {
@@ -699,13 +700,13 @@ impl fmt::Display for ActonAIError {
             } => {
                 write!(
                     f,
-                    "budget would be exceeded for {scope}: ${:.4} is spent or set aside for \
-                     requests in flight, and this request could cost up to ${:.4}, against a \
-                     ${:.4} cap; the request was refused before it was sent. Raise the cap, or \
+                    "budget would be exceeded for {scope}: {} is spent or set aside for \
+                     requests in flight, and this request could cost up to {}, against a \
+                     {} cap; the request was refused before it was sent. Raise the cap, or \
                      lower the provider's max_tokens so a request's worst case is smaller",
-                    crate::accounting::budget::usd(*committed_microusd),
-                    crate::accounting::budget::usd(*request_microusd),
-                    crate::accounting::budget::usd(*limit_microusd),
+                    Usd::from_microusd(*committed_microusd),
+                    Usd::from_microusd(*request_microusd),
+                    Usd::from_microusd(*limit_microusd),
                 )
             }
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
@@ -902,5 +903,21 @@ mod tests {
 
         let error3 = ActonAIError::prompt_failed("test");
         assert_ne!(error1, error3);
+    }
+
+    #[test]
+    fn a_refused_request_that_costs_a_fraction_of_a_cent_is_not_shown_as_free() {
+        let error = ActonAIError::new(ActonAIErrorKind::BudgetWouldBeExceeded {
+            scope: BudgetScope::Total,
+            limit_microusd: 10_000,
+            committed_microusd: 9_900,
+            request_microusd: 40,
+        });
+
+        let message = error.to_string();
+
+        assert!(message.contains("total: $0.0099 is spent"), "{message}");
+        assert!(message.contains("could cost up to $0.000040"), "{message}");
+        assert!(message.contains("against a $0.0100 cap"), "{message}");
     }
 }

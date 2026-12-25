@@ -257,9 +257,19 @@ impl Dialogue {
     }
 }
 
+/// Whether a history of `tokens` is more than the window has room for.
+pub(super) fn outgrew_window(cw: &ContextWindow, tokens: usize) -> bool {
+    tokens > cw.available_tokens()
+}
+
 /// Applies the optional context-window truncator to `history` before the LLM
-/// call. Emits a `warn!` when messages are actually dropped so operators can
-/// see truncation happening in `-v` output. Returns the history to send.
+/// call. Emits a `warn!` when messages are dropped to fit, so operators can
+/// see truncation happening. Returns the history to send.
+///
+/// Fitting also repairs the history, for instance by leaving out the
+/// question of a turn that was cancelled before it was answered. That is not
+/// truncation and is not reported as it: the warning is for a conversation
+/// that has outgrown the window.
 pub(super) fn fit_history_for_request(
     cw: &Option<ContextWindow>,
     history: Vec<Message>,
@@ -268,9 +278,9 @@ pub(super) fn fit_history_for_request(
         return history;
     };
     let before_len = history.len();
+    let before_tok = cw.estimate_total_tokens(&history);
     let fitted = cw.fit_messages(&history);
-    if fitted.len() < before_len {
-        let before_tok = cw.estimate_total_tokens(&history);
+    if outgrew_window(cw, before_tok) && fitted.len() < before_len {
         let after_tok = cw.estimate_total_tokens(&fitted);
         tracing::warn!(
             dropped_messages = before_len - fitted.len(),

@@ -35,6 +35,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answer and fails that answer. The default is 120.
 - The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
   instruction to the run as a file, so an instruction of any length works.
+- The Harbor adapter tells the run how much context the model has, from
+  LiteLLM's table of models, or `--ak context_window=N`. Every run used
+  acton-ai's 8192-token default before, so a longer task lost its tool output
+  whatever the model.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom
@@ -167,12 +171,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on any distribution, Alpine and empty container images included. The
   `-gnu` binaries are still built, and need glibc 2.39 or newer. The Harbor
   adapter installs the static ones.
+- `acton_inference_accounting::pricing::Usd`, also at
+  `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
+  dollars. Amounts from $0.0001 up show four places and smaller ones show
+  six, so only zero is shown as `$0.0000`.
 
 ### Fixed
 
+- Several commands started at the same moment no longer fail with
+  "database is locked". Every connection to the session database now waits
+  its turn for up to 30 seconds, the schema is set up in one transaction, and
+  a database that is already set up is opened without writing to it. A
+  database another process kept busy for longer is reported as busy, and no
+  longer as possibly corrupted.
+- A run that went well no longer ends with `Message delivery failed` on
+  stderr. The turn supervisor could send itself a message after its mailbox
+  had closed.
+- In the interactive chat, text pasted with line breaks is one message. It
+  was sent line by line, each line as its own message. Alt+Enter and Ctrl+J
+  start a new line, and Tab completes a slash command.
+- In the interactive chat, a turn that fails at the provider is reported and
+  the session stays open; `/retry` sends the message again. It used to end
+  the session.
+- The "truncated conversation history" warning is only logged when the
+  history has outgrown the context window. It also fired when a cancelled
+  turn's unanswered question was left out of a request.
 - Closing a session, checkpoint, memory or accounting database closed the same
   SQLite connection twice, the second time on memory already freed. The bug
   was in libsql 0.9 and is fixed in 0.10.0, which acton-ai now uses.
+- A long run no longer loses its own task. Once tool calls filled the context
+  window, trimming dropped the user's request and the system prompt as the
+  oldest messages, and the model carried on without either. The newest user
+  message is now always kept, and the default strategy is
+  `keep-system-and-recent`, which keeps the system prompt too.
+- The context estimate counts the name and arguments of tool calls. A model
+  that wrote files sent twice its context budget without any trimming, since
+  only the text of each message was counted.
+- `eval` keeps cached input. Each trial and the summary in `results.json`
+  now carry `cache_read_tokens` and `cache_creation_tokens` beside
+  `input_tokens`, which counts uncached input only, and the tokens line
+  names them when there were any. A provider that cached most of the prompt
+  made a run look far smaller than it was.
+- A cost or budget under $0.0001 is shown to six places. `eval`, `status`,
+  the budget errors and budget warnings printed it as `$0.0000`, which reads
+  as free.
+- The multi-agent example fetches population figures from the World Bank.
+  The restcountries.com v3.1 API it used has been retired and answers every
+  request with an error. Its token counts, and the one in the multi-agent
+  guide, now include cached input.
 - MCP servers reached by URL and telemetry export work on a system without CA
   certificates, such as a slim container image. They use Mozilla's
   certificates there, as the model clients do. Before, no such MCP server

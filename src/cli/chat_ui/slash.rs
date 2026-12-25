@@ -51,7 +51,38 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /history          list messages in the current session\n  \
      /retry            resend the previous user message\n  \
      /exit, /quit, /q  end the session\n\n\
-     Tip: press Ctrl+D at the prompt to exit.";
+     Keys:\n  \
+     Tab               complete a command\n  \
+     Alt+Enter, Ctrl+J start a new line in the message\n  \
+     Ctrl+C            stop the answer in progress\n  \
+     Ctrl+D            exit";
+
+/// The commands Tab offers, with what each does. One name per command: the
+/// aliases still work when typed, and offering them too would only make the
+/// list longer.
+pub const COMMANDS: [(&str, &str); 5] = [
+    ("/help", "show the commands and keys"),
+    ("/clear", "clear the conversation history"),
+    ("/history", "list messages in the current session"),
+    ("/retry", "resend the previous message"),
+    ("/exit", "end the session"),
+];
+
+/// The commands that complete what has been typed so far.
+///
+/// Only a line that is a single word starting with `/` is a command being
+/// typed. A message that mentions a path, such as `open /tmp/x`, and a
+/// command already followed by a space get no suggestions.
+pub fn completions(typed: &str) -> Vec<(&'static str, &'static str)> {
+    if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    COMMANDS
+        .iter()
+        .filter(|(name, _)| name.starts_with(typed))
+        .copied()
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -87,6 +118,38 @@ mod tests {
         // whether to consume the args.
         assert_eq!(parse("/clear --force"), SlashAction::Clear);
         assert_eq!(parse("/history 10"), SlashAction::History);
+    }
+
+    #[test]
+    fn a_partly_typed_command_completes_to_the_commands_it_starts() {
+        let names = |typed| -> Vec<&str> {
+            completions(typed)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names("/h"), ["/help", "/history"]);
+        assert_eq!(names("/hist"), ["/history"]);
+        assert_eq!(names("/").len(), COMMANDS.len());
+        assert!(names("/nope").is_empty());
+    }
+
+    #[test]
+    fn only_a_command_being_typed_gets_suggestions() {
+        assert!(completions("hello").is_empty());
+        assert!(completions("open /tmp/x").is_empty());
+        assert!(completions("/clear now").is_empty());
+        assert!(completions("").is_empty());
+    }
+
+    #[test]
+    fn every_offered_command_is_one_the_parser_knows() {
+        for (name, _) in COMMANDS {
+            assert!(
+                !matches!(parse(name), SlashAction::Unknown(_) | SlashAction::NotSlash),
+                "{name} is offered but not handled"
+            );
+        }
     }
 
     #[test]
