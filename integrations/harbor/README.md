@@ -28,7 +28,14 @@ harbor run -d terminal-bench@2.0 \
 
 The adapter needs an acton-ai that has `run-job --trajectory`, which is newer
 than release 0.42.0. Until a release has it, build acton-ai from this checkout
-for Linux and add `--ak binary_path=/path/to/acton-ai`.
+for Linux and add `--ak binary_path=/path/to/acton-ai`. A static build works in
+every task image:
+
+```sh
+sudo apt-get install -y clang musl-tools
+rustup target add x86_64-unknown-linux-musl
+cargo build -p acton-ai --release --target x86_64-unknown-linux-musl
+```
 
 The model is written `provider/model`. `anthropic/...`, `openai/...` and
 `ollama/...` use acton-ai's built-in providers. For any other
@@ -109,11 +116,11 @@ task's time limit leaves them as they stood, with `meta.status` still
 
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
-- Release binaries are built for Linux on x86-64 and arm64 and need glibc
-  2.39 or newer, as in Ubuntu 24.04 and Debian 13. In an older image, such as
-  Debian 12 or Ubuntu 22.04, or one based on Alpine, the binary does not
-  start: setup stops and shows the loader's message. Pass a build made for
-  that image with `binary_path`.
+- The adapter installs the static Linux build, for x86-64 or arm64, which
+  starts in any image, including Alpine and old Debian and Ubuntu ones. The
+  first release that has it is 0.43.0. A build you pass with `binary_path`
+  has to suit the image: build it for `x86_64-unknown-linux-musl` or
+  `aarch64-unknown-linux-musl` and it suits them all.
 - The trajectory is ATIF 1.8. Images in messages are not part of it yet.
 - Harbor's [changelog](https://docs.harborframework.com/changelog) for 0.30.0
   says ATIF v2 becomes its default on April 1, 2027. acton-ai writes 1.8

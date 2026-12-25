@@ -112,7 +112,7 @@ async-trait = "0.1.89"
 
 # Configuration
 toml = "0.8"
-libsql = { version = "0.9", default-features = false, features = ["core"] }
+libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
 chrono = "0.4.43"
 

@@ -109,14 +109,18 @@ jobs:
       - name: Run the adapter's tests
         run: python -m pytest -q
 
-  # Windows and macOS: compile + test on the two operating systems the Linux
+  # Windows, macOS and static Linux: compile + test on the targets the Linux
   # quick check cannot stand in for. Runs on every PR and on pushes to main, so
   # a change that only breaks there is caught before it merges.
   #
-  # One lane per operating system. The free plan runs at most five macOS jobs
+  # Static Linux (musl) is the binary a release offers for any distribution.
+  # Its C library and allocator are not the ones the quick check runs on: they
+  # crashed on a database connection closed twice, which glibc let pass.
+  #
+  # One macOS lane. The free plan runs at most five macOS jobs
   # at a time across the whole account, so a second macOS lane on every push to
   # every open PR would mostly add queueing. Intel macOS still runs on main.
-  windows-macos:
+  portable:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -128,6 +132,10 @@ jobs:
             runner: macos-15
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
     steps: &target-steps
       - uses: actions/checkout@v4
         with:
@@ -142,7 +150,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang musl-tools
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -163,6 +171,10 @@ jobs:
         # --no-fail-fast: a red lane should report every failure it has in
         # one run, not one per push.
         run: cargo nextest run --workspace --no-fail-fast --target ${{ matrix.target }}
+
+      - name: Check that the static binary runs on any distribution
+        if: endsWith(matrix.target, '-musl')
+        run: scripts/check-portable-binary.sh "target/${{ matrix.target }}/debug/acton-ai"
 
   # The rest of the cross-platform matrix: with the lanes above, compile + test
   # on every supported target. Only runs on push to main (expensive).
