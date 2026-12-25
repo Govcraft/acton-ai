@@ -2,20 +2,19 @@
 //!
 //! A command the model started runs in a process group of its own, so the
 //! terminal's signals do not reach it. A program that a signal simply ended
-//! would leave it running. Here the signal ends the program the ordinary
-//! way instead: the runtime is shut down, which drops what its tasks were
-//! waiting for, and with it every command.
+//! would leave it running. Here the signal lets the program end the ordinary
+//! way instead, through [`stop_commands`].
 
 use super::Cli;
 #[cfg(unix)]
 use super::{output::OutputWriter, Commands};
+#[cfg(unix)]
 use std::time::Duration;
 
-/// How long shutting the runtime down may take.
-///
-/// Tasks end at once. What can take longer is a thread blocked on something
-/// that cannot be interrupted, such as a read from the terminal.
-const SHUTDOWN_LIMIT: Duration = Duration::from_millis(500);
+/// How long the program may take to end after a signal. It ends at once
+/// unless the main thread is blocked, for example reading its input.
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_secs(1);
 
 /// Runs the command line and returns the exit code: the command's own, or
 /// 128 plus the signal's number if one ended it first.
@@ -33,9 +32,12 @@ pub async fn run(cli: Cli) -> i32 {
     super::run(cli).await
 }
 
-/// Shuts the runtime down, which stops the commands its tasks still run.
-pub fn shut_down(runtime: tokio::runtime::Runtime) {
-    runtime.shutdown_timeout(SHUTDOWN_LIMIT);
+/// Stops the commands that are still running, before the program exits.
+///
+/// A turn that was stopped has its commands stopped by the actors that run
+/// them, on threads that exiting does not wait for.
+pub fn stop_commands() {
+    acton_sandbox::stop_all();
 }
 
 /// The signal that ends this command.
@@ -66,7 +68,8 @@ fn listen(signal: tokio::signal::unix::SignalKind) -> Option<tokio::task::JoinHa
             return std::future::pending().await;
         }
         std::thread::spawn(move || {
-            std::thread::sleep(2 * SHUTDOWN_LIMIT);
+            std::thread::sleep(GRACE);
+            stop_commands();
             std::process::exit(code);
         });
         code

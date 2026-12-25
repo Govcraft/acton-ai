@@ -234,8 +234,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `chat` with exit code 130 and stops the command they were running.
   Closing the terminal does the same for the interactive chat. Without the
   sandbox a command now has a process group of its own, so a host that
-  embeds `BashTool` and is ended by a signal has to drop its runtime first,
-  as the CLI does, to stop a command that is running.
+  embeds `BashTool` and is ended by a signal has to call the new
+  `acton_sandbox::stop_all` before it exits, as the CLI does, to stop a
+  command that is running.
 - `bash` without the sandbox no longer hangs until its time limit when a
   command fills its error output before it closes its standard output.
 - A file search no longer holds up a run for minutes. `glob` and `grep` walked

@@ -27,8 +27,8 @@ use tokio::process::{Child, ChildStdin, Command};
 /// development server started with `&` is there to be used.
 #[derive(Debug)]
 pub struct RunningCommand {
-    /// What to stop. Taken once the command has been waited for.
-    tree: Option<tree::Tree>,
+    /// What to stop, until the command has been waited for.
+    entry: Option<running::Entry>,
     child: Child,
 }
 
@@ -37,11 +37,12 @@ impl RunningCommand {
     ///
     /// The group separates it from the terminal, so Ctrl+C there no longer
     /// reaches the command by itself. A host that ends on a signal has to
-    /// drop this value first.
+    /// call [`stop_all`] first.
     ///
     /// # Errors
     ///
-    /// Returns the error of starting the process.
+    /// Returns the error of starting the process, or
+    /// [`io::ErrorKind::Interrupted`] after [`stop_all`].
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         #[cfg(unix)]
         command.process_group(0);
@@ -55,13 +56,11 @@ impl RunningCommand {
     ///
     /// # Errors
     ///
-    /// Returns the error of starting the process.
+    /// Returns the error of starting the process, or
+    /// [`io::ErrorKind::Interrupted`] after [`stop_all`].
     pub fn spawn_in_callers_group(command: &mut Command) -> io::Result<Self> {
-        let child = command.kill_on_drop(true).spawn()?;
-        Ok(Self {
-            tree: tree::Tree::of(&child),
-            child,
-        })
+        let (child, entry) = running::start(command.kill_on_drop(true))?;
+        Ok(Self { entry, child })
     }
 
     /// Takes the command's standard input, if it was piped and not taken.
@@ -97,9 +96,10 @@ impl RunningCommand {
     pub async fn finish(mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait().await?;
         // The process id is free for reuse from here on. Nothing is awaited
-        // between the wait and this, so no drop can come in between.
-        if let Some(tree) = self.tree.take() {
-            tree.release();
+        // between the wait and this, so no drop can come in between, and
+        // `stop_all` would have to within a few instructions.
+        if let Some(entry) = self.entry.take() {
+            running::release(entry);
         }
         Ok(status)
     }
@@ -120,7 +120,93 @@ impl RunningCommand {
 
 impl Drop for RunningCommand {
     fn drop(&mut self) {
-        if let Some(tree) = self.tree.take() {
+        if let Some(entry) = self.entry.take() {
+            running::stop(entry);
+        }
+    }
+}
+
+/// Stops every [`RunningCommand`] of this process with everything it started,
+/// and lets no new one start.
+///
+/// For a program that is about to exit. Its commands belong to tasks on other
+/// threads, and exiting does not wait for those to drop them. What finished
+/// commands left running in the background is not touched. This waits for
+/// commands that are being started or stopped at the moment, nothing else.
+pub fn stop_all() {
+    running::close();
+}
+
+/// The commands this process is waiting for.
+///
+/// Each function holds the lock until it is done. The program may exit as
+/// soon as [`close`] returns, and by then a command must neither be starting
+/// unseen nor be halfway through being stopped on another thread.
+mod running {
+    use super::tree::Tree;
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use tokio::process::{Child, Command};
+
+    #[derive(Debug)]
+    pub(super) struct Entry(u64);
+
+    struct Running {
+        trees: BTreeMap<u64, Tree>,
+        added: u64,
+        closed: bool,
+    }
+
+    static RUNNING: Mutex<Running> = Mutex::new(Running {
+        trees: BTreeMap::new(),
+        added: 0,
+        closed: false,
+    });
+
+    fn running() -> MutexGuard<'static, Running> {
+        RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts a command and enters it, unless the program is ending.
+    pub(super) fn start(command: &mut Command) -> io::Result<(Child, Option<Entry>)> {
+        let mut running = running();
+        if running.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the program is ending",
+            ));
+        }
+        let child = command.spawn()?;
+        let entry = Tree::of(&child).map(|tree| {
+            running.added += 1;
+            let id = running.added;
+            running.trees.insert(id, tree);
+            Entry(id)
+        });
+        Ok((child, entry))
+    }
+
+    /// Stops a command, unless [`close`] did.
+    pub(super) fn stop(entry: Entry) {
+        let mut running = running();
+        if let Some(tree) = running.trees.remove(&entry.0) {
+            tree.stop();
+        }
+    }
+
+    /// Lets go of a command that has ended.
+    pub(super) fn release(entry: Entry) {
+        let mut running = running();
+        if let Some(tree) = running.trees.remove(&entry.0) {
+            tree.release();
+        }
+    }
+
+    pub(super) fn close() {
+        let mut running = running();
+        running.closed = true;
+        for tree in std::mem::take(&mut running.trees).into_values() {
             tree.stop();
         }
     }

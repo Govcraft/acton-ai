@@ -56,6 +56,6 @@ fn cli_main() {
         let cli = Cli::parse();
         acton_ai::cli::stopping::run(cli).await
     });
-    acton_ai::cli::stopping::shut_down(runtime);
+    acton_ai::cli::stopping::stop_commands();
     std::process::exit(exit_code);
 }
