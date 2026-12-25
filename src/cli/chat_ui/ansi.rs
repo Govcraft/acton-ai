@@ -15,7 +15,7 @@ use super::text::{Color, Line, Paint, Tone};
 
 /// Reads a command's output a line at a time. The look a command turned on
 /// in one line holds in the next until the command turns it off.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Shown {
     paint: Paint,
 }
