@@ -127,6 +127,23 @@ pub enum Outcome {
     Left,
 }
 
+/// What a server asked for its models said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// The models it holds.
+    Models(Vec<Listed>),
+    /// Nothing that reads as a list of models.
+    Nothing,
+    /// That it answers only to a key.
+    WantsKey,
+}
+
+impl From<Option<Vec<Listed>>> for Heard {
+    fn from(models: Option<Vec<Listed>>) -> Self {
+        models.map_or(Self::Nothing, Self::Models)
+    }
+}
+
 /// A server to ask for its models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Lookup {
@@ -211,7 +228,13 @@ impl Setup {
     }
 
     /// A server answered, or did not: `models` is what it listed.
-    pub(crate) fn listed(&mut self, what: &Lookup, models: Option<Vec<Listed>>) {
+    pub(crate) fn listed(&mut self, what: &Lookup, heard: impl Into<Heard>) {
+        let heard = heard.into();
+        let wants_key = heard == Heard::WantsKey;
+        let models = match heard {
+            Heard::Models(models) => Some(models),
+            Heard::Nothing | Heard::WantsKey => None,
+        };
         // The person may have gone back and asked for something else since.
         if !matches!(&self.step, Step::Looking { what: asked } if asked == what) {
             return;
@@ -259,6 +282,14 @@ impl Setup {
                         provider,
                         text: String::new(),
                         note: "The server lists no models. Type the name of the one to use.",
+                    },
+                    None if wants_key => Step::Named {
+                        provider,
+                        text: String::new(),
+                        note: "The server wants an API key, so it did not list its models. Type \
+                               the name of the one to use. The file this writes has no key: put \
+                               yours in an environment variable and name that variable as \
+                               `api_key_env` under [providers.server] before you chat.",
                     },
                     None => Step::Named {
                         provider,
@@ -385,7 +416,7 @@ impl Setup {
                 self.outcome = Some(Outcome::Chosen(Chosen {
                     provider,
                     model,
-                    everywhere: at == 1,
+                    everywhere: at == 0,
                 }));
             }
         }
@@ -624,16 +655,18 @@ impl Setup {
                 rows.push(title(format!("Keep {model} as the model for what?")));
                 rows.push(Line::new());
                 let home = self.found.home.as_deref().unwrap_or_default();
+                // Every project comes first: an answer kept for one folder is
+                // asked for again in the next.
                 rows.push(option(
                     *at == 0,
-                    "This folder",
-                    "writes ./acton-ai.toml",
+                    "Every project",
+                    &format!("writes {home}"),
                     16,
                 ));
                 rows.push(option(
                     *at == 1,
-                    "Every project",
-                    &format!("writes {home}"),
+                    "This folder",
+                    "writes ./acton-ai.toml",
                     16,
                 ));
                 rows.push(Line::new());
@@ -671,9 +704,15 @@ fn ollama_address(host: Option<&str>) -> String {
         .unwrap_or("localhost");
     let (scheme, rest) = host.split_once("://").unwrap_or(("http", host));
     let rest = rest.trim_end_matches('/');
-    // A server told to listen on every address is reached on this one.
-    let rest = match rest.strip_prefix("0.0.0.0") {
+    // A server told to listen on every address is reached on this one, and
+    // so is one given a port and no host.
+    let every = ["0.0.0.0", "[::]"]
+        .iter()
+        .find_map(|every| rest.strip_prefix(every))
+        .filter(|port| port.is_empty() || port.starts_with(':'));
+    let rest = match every {
         Some(port) => format!("localhost{port}"),
+        None if rest.is_empty() || rest.starts_with(':') => format!("localhost{rest}"),
         None => rest.to_string(),
     };
     if rest
@@ -722,15 +761,30 @@ async fn ollama_models(address: &str) -> Option<Vec<Listed>> {
 ///
 /// It is asked without a key. The key in the environment is OpenAI's, and
 /// an address someone typed is not sent it.
-async fn server_models(address: &str) -> Option<Vec<Listed>> {
-    let client = reqwest::Client::builder()
-        .timeout(SERVER_ANSWER)
-        .build()
-        .ok()?;
-    let answer = client.get(format!("{address}/models")).send().await.ok()?;
-    let answer: serde_json::Value = answer.error_for_status().ok()?.json().await.ok()?;
-    answer.get("data")?;
-    Some(models_in(&answer, "data", "id"))
+async fn server_models(address: &str) -> Heard {
+    let Ok(client) = reqwest::Client::builder().timeout(SERVER_ANSWER).build() else {
+        return Heard::Nothing;
+    };
+    let Ok(answer) = client.get(format!("{address}/models")).send().await else {
+        return Heard::Nothing;
+    };
+    if wants_key(answer.status().as_u16()) {
+        return Heard::WantsKey;
+    }
+    let Ok(answer) = answer.error_for_status() else {
+        return Heard::Nothing;
+    };
+    match answer.json::<serde_json::Value>().await {
+        Ok(answer) if answer.get("data").is_some() => {
+            Heard::Models(models_in(&answer, "data", "id"))
+        }
+        _ => Heard::Nothing,
+    }
+}
+
+/// Whether a status says the request lacked a key the server asks for.
+fn wants_key(status: u16) -> bool {
+    matches!(status, 401 | 403)
 }
 
 /// The models in a server's answer: the entries of `list`, each named by
@@ -746,13 +800,21 @@ fn models_in(answer: &serde_json::Value, list: &str, name: &str) -> Vec<Listed> 
                 .filter(|model| !embeds(model, name))
                 .filter_map(|model| {
                     Some(Listed {
-                        name: model.get(name)?.as_str()?.to_string(),
+                        name: plain_name(model.get(name)?.as_str()?)?,
                         bytes: model.get("size").and_then(serde_json::Value::as_u64),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A model's name as a server gave it, when it is one a person could have
+/// typed. A name is shown on the terminal and written to a file, and what
+/// a server sends is not trusted with either: one with a control character
+/// or a direction override in it is left out of the list.
+fn plain_name(name: &str) -> Option<String> {
+    (!name.trim().is_empty() && super::text::printable(name) == name).then(|| name.to_string())
 }
 
 /// Whether a server's entry is an embedding model, by the family Ollama
@@ -822,7 +884,7 @@ struct Draw;
 #[acton_message]
 struct Answered {
     what: Lookup,
-    models: Option<Vec<Listed>>,
+    heard: Heard,
 }
 
 /// Asks a server for its models off the mailbox: the wait for one that may
@@ -830,11 +892,11 @@ struct Answered {
 fn look(screen: &ActorHandle, what: Lookup) {
     let me = screen.clone();
     screen.tracker().spawn(async move {
-        let models = match &what {
-            Lookup::Ollama { address } => ollama_models(address).await,
+        let heard = match &what {
+            Lookup::Ollama { address } => ollama_models(address).await.into(),
             Lookup::Server { address } => server_models(address).await,
         };
-        me.send(Answered { what, models }).await;
+        me.send(Answered { what, heard }).await;
     });
 }
 
@@ -865,8 +927,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, SetupScreen>) {
         }
     });
     screen.mutate_on_sync::<Answered>(|actor, ctx| {
-        let Answered { what, models } = ctx.message().clone();
-        actor.model.setup.listed(&what, models);
+        let Answered { what, heard } = ctx.message().clone();
+        actor.model.setup.listed(&what, heard);
         actor.model.settle();
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
@@ -1002,8 +1064,8 @@ mod tests {
             [
                 "  Keep gemma4:26b as the model for what?",
                 "",
-                "  › This folder       writes ./acton-ai.toml",
-                "    Every project     writes ~/.config/acton-ai/config.toml",
+                "  › Every project     writes ~/.config/acton-ai/config.toml",
+                "    This folder       writes ./acton-ai.toml",
                 "",
                 "  ↑↓ choose · enter select · esc back",
             ]
@@ -1016,13 +1078,13 @@ mod tests {
                     address: "http://localhost:11434".to_string()
                 },
                 model: "gemma4:26b".to_string(),
-                everywhere: false,
+                everywhere: true,
             }))
         );
     }
 
     #[test]
-    fn the_choice_can_be_kept_for_every_project() {
+    fn the_choice_can_be_kept_for_one_folder() {
         let mut setup = Setup::new(local(&["qwen3:4b"]));
         setup.key(key(KeyCode::Enter));
         setup.key(key(KeyCode::Enter));
@@ -1031,7 +1093,7 @@ mod tests {
         assert!(matches!(
             setup.outcome(),
             Some(Outcome::Chosen(Chosen {
-                everywhere: true,
+                everywhere: false,
                 ..
             }))
         ));
@@ -1152,7 +1214,7 @@ mod tests {
             Some(&Outcome::Chosen(Chosen {
                 provider: Provider::Openai,
                 model: "gpt-y".to_string(),
-                everywhere: false,
+                everywhere: true,
             }))
         );
     }
@@ -1217,7 +1279,7 @@ mod tests {
                     address: "http://127.0.0.1:18892/v1".to_string()
                 },
                 model: "gemma-4-26b".to_string(),
-                everywhere: false,
+                everywhere: true,
             }))
         );
     }
@@ -1325,6 +1387,12 @@ mod tests {
             ollama_address(Some("0.0.0.0:8000")),
             "http://localhost:8000"
         );
+        assert_eq!(ollama_address(Some(":11500")), "http://localhost:11500");
+        assert_eq!(ollama_address(Some("[::]")), "http://localhost:11434");
+        assert_eq!(ollama_address(Some("[::]:8000")), "http://localhost:8000");
+        assert_eq!(ollama_address(Some("[::1]")), "http://[::1]:11434");
+        assert_eq!(ollama_address(Some("[::1]:8000")), "http://[::1]:8000");
+        assert_eq!(ollama_address(Some("http://")), "http://localhost:11434");
         assert_eq!(
             ollama_address(Some("https://box.example/")),
             "https://box.example:11434"
@@ -1365,5 +1433,35 @@ mod tests {
         assert_eq!(size(2_497_293_803), "2.5 GB");
         assert_eq!(size(640_000_000), "640 MB");
         assert_eq!(size(1), "1 MB");
+    }
+    #[test]
+    fn a_server_that_wants_a_key_says_so_and_names_the_setting() {
+        let mut setup = Setup::new(nothing());
+        setup.key(key(KeyCode::Up));
+        setup.key(key(KeyCode::Enter));
+        setup.key(key(KeyCode::Enter));
+        let asked = setup.take_lookup().expect("an address");
+        setup.listed(&asked, Heard::WantsKey);
+        let said = rows(&setup).join(" ");
+        assert!(said.contains("wants an API key"), "{said}");
+        assert!(said.contains("`api_key_env`"), "{said}");
+        assert!(wants_key(401) && wants_key(403));
+        assert!(!wants_key(404) && !wants_key(200));
+    }
+
+    #[test]
+    fn a_name_that_could_act_on_the_terminal_is_left_out_of_the_list() {
+        let answer = serde_json::json!({ "data": [
+            { "id": "fine-model" },
+            { "id": "bad\u{1b}[2Jmodel" },
+            { "id": "bad\rmodel" },
+            { "id": "bad\u{202e}model" },
+            { "id": "  " },
+        ]});
+        let names: Vec<String> = models_in(&answer, "data", "id")
+            .into_iter()
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(names, ["fine-model"]);
     }
 }
