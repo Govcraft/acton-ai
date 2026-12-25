@@ -62,6 +62,7 @@
 pub mod builtins;
 pub mod definition;
 pub mod error;
+pub mod output;
 pub mod plan;
 pub mod sandbox;
 pub mod security;
@@ -72,6 +73,7 @@ pub use crate::messages::ToolDefinition;
 pub use builtins::BuiltinExecutor;
 pub use definition::{BoxedToolExecutor, ToolConfig, ToolExecutionFuture, ToolExecutorTrait};
 pub use error::{ToolError, ToolErrorKind};
+pub use output::ToolOutput;
 pub use plan::{
     plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep, PlanStepStatus, PlanStepTitle,
     PlanTextError, RawPlanStep, UnknownPlanStepStatus, MAX_NOTE_CHARS, MAX_PLAN_STEPS,

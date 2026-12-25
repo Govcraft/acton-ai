@@ -323,5 +323,5 @@ pub(super) fn local_result(call: &ToolCall, outcome: Outcome) -> Message {
             call.name,
         ),
     };
-    Message::tool(&call.id, result)
+    crate::tools::output::tool_message(&call.id, &result)
 }

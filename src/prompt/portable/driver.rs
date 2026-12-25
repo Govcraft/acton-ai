@@ -158,7 +158,7 @@ impl RoundHost {
             Answer::Finished { outcome, .. } => {
                 let admitted = matches!(outcome, ToolOutcome::Ran(_));
                 Ok((
-                    Message::tool(proposal.id, outcome.as_tool_result()),
+                    crate::tools::output::tool_message(proposal.id, &outcome.as_tool_result()),
                     admitted,
                 ))
             }
