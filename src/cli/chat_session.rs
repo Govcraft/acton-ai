@@ -1,19 +1,23 @@
-//! Which session a `chat` invocation opens.
+//! Which session a `chat` invocation opens, and what it reads from and saves
+//! to it.
 //!
 //! A session named on the command line, in `ACTON_SESSION` or by `[cli]
 //! default_session` is opened by that name wherever the command runs. With
 //! none of those, the command opens the chat of the project it was started
 //! in, and creates it the first time.
 //!
-//! Every lookup and creation here is asked of the store actor, which owns the
-//! session database for the run. The command only decides what to ask for.
+//! Every lookup, creation, load and save here is asked of the store actor,
+//! which owns the session database for the run. The command only decides
+//! what to ask for.
 
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
-    CreateSession, ListSessions, NewProjectSession, OpenProjectSession, ResolveSession, SessionInfo,
+    CreateSession, ListSessions, LoadConversationHistory, NewProjectSession, OpenProjectSession,
+    ResolveSession, SaveSessionTurn, SessionInfo, SessionTurn, TouchSession,
 };
+use crate::messages::Message;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::time::Duration;
@@ -120,6 +124,63 @@ pub(crate) async fn list(store: &ActorHandle) -> Result<Vec<SessionInfo>, CliErr
         .await
         .map_err(|error| unanswered("list the sessions", &error))?;
     Ok(listed.result?)
+}
+
+/// The session's conversation as it was left, to continue it: each summary
+/// stands in for the messages it covers.
+///
+/// # Errors
+///
+/// When the store does not answer or cannot read the conversation.
+pub(crate) async fn history(
+    store: &ActorHandle,
+    conversation_id: &ConversationId,
+) -> Result<Vec<Message>, CliError> {
+    let loaded = store
+        .ask_with_timeout(
+            LoadConversationHistory {
+                conversation_id: conversation_id.clone(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("load the session", &error))?;
+    Ok(loaded.result?)
+}
+
+/// Saves one turn of a session: what was sent, the summaries the turn made
+/// and what came back, all together, and marks the session active.
+///
+/// # Errors
+///
+/// When the store does not answer or cannot save the turn. Nothing of the
+/// turn is kept then.
+pub(crate) async fn save_turn(store: &ActorHandle, turn: SessionTurn) -> Result<(), CliError> {
+    store
+        .ask_with_timeout(SaveSessionTurn { turn }, STORE_REPLY)
+        .await
+        .map_err(|error| unanswered("save the turn", &error))?
+        .result?;
+    Ok(())
+}
+
+/// Marks a session active now, on the runtime's own timeline.
+///
+/// # Errors
+///
+/// When the store does not answer or cannot write.
+pub(crate) async fn touch(store: &ActorHandle, name: &str) -> Result<(), CliError> {
+    store
+        .ask_with_timeout(
+            TouchSession {
+                name: name.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("mark the session active", &error))?
+        .result?;
+    Ok(())
 }
 
 /// Opens the session `choice` names, creating it where `choice` allows.

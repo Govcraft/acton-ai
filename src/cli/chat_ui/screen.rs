@@ -392,7 +392,8 @@ impl Screen {
     pub(crate) fn say(&mut self, lines: Vec<Line>) {
         self.flush_partial();
         for line in lines {
-            self.print(Block::Note, line, 2);
+            let hang = hang_of(&line);
+            self.print(Block::Note, line, hang);
         }
     }
 
@@ -1718,6 +1719,19 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
     parts.join(" · ")
 }
 
+/// How far the rows a said line wraps onto are set in: under its text,
+/// past its indent and past a mark such as `✗` when it begins with one.
+fn hang_of(line: &Line) -> usize {
+    let text = line.text();
+    let indent = text.chars().take_while(|c| *c == ' ').count();
+    let mut rest = text.chars().skip(indent);
+    let marked = matches!(
+        (rest.next(), rest.next()),
+        (Some(mark), Some(' ')) if !mark.is_alphanumeric()
+    );
+    (indent + if marked { 2 } else { 0 }).max(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,6 +1821,25 @@ mod tests {
             name: name.to_string(),
             arguments: serde_json::json!({ "command": "cargo test" }),
         }
+    }
+
+    #[test]
+    fn a_long_line_the_chat_says_wraps_under_its_own_text() {
+        let mut screen = screen();
+        let failed = Line::plain("  ")
+            .with(Tone::Bad, "✗ ")
+            .with(Tone::Strong, "the request failed ".repeat(12));
+        screen.say(vec![failed, Line::dim("    Your message is kept.")]);
+        let hangs: Vec<usize> = screen
+            .take_effects()
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Print { hang, .. } => Some(*hang),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hangs, [4, 4]);
+        assert_eq!(hang_of(&Line::plain("plain")), 2);
     }
 
     #[test]

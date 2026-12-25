@@ -298,6 +298,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by a line of `---`, so the next summary can keep the first and drop the
   oldest of the rest. They read back as one message before, and were dropped
   together once they outgrew their share.
+- A later summary no longer loses what an earlier one held. In a trial with
+  a small local model, a job that read 45 logs through four summaries wrote
+  5 rows: each summary took the place of the one before it, and the model
+  wrote up only what was new. An earlier summary now stays in the
+  conversation word for word, and the new one is added after it under
+  `memory::BRIEFING_CONTINUES`. The model is shown the earlier summary whole,
+  in a part of its own, where the 6,000-character limit on a transcript
+  entry no longer cuts it. Once the summaries take more than a third of the
+  budget the model is asked for one in their place, and the answer is taken
+  only when it holds at least half of their names and figures
+  (`memory::carries`). One that does not is added after them instead, until
+  they reach half the budget. `CompactionPlan::earlier_briefing_after` says
+  which of these a pass did.
 - A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
   401 and an error whose type is `invalid_request_error`, so it was logged
   as "invalid request ... check request parameters", and the run failed with
@@ -469,6 +482,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   may be told about a failed round, in the runtime's own words. It is set for
   a refused API key and `None` otherwise. Code that builds an `LLMStreamEnd`
   with a struct literal has to add it.
+- A failed request says why. `failure_reason` is now set for every kind of
+  failure a provider can answer with, and a run or a chat turn ends with it
+  where it used to end with "the request failed; see provider logs for
+  details": a model the provider does not know, access refused, an account
+  out of credit, a request larger than the model accepts, a request the
+  provider calls invalid, a rate limit that waiting did not clear, a provider
+  that cannot be reached or does not answer in time, a server error with its
+  HTTP status, an overloaded model, a connection lost mid-answer, a reply
+  that cannot be read, and a provider paused after repeated failures. The
+  words are the runtime's own. The server's reply is read only to tell a
+  request that is too large from one that is otherwise invalid, and goes to
+  the log, never into the reason.
+  - In the chat, a failure longer than one row wraps under its own text.
 - The interactive chat keeps its input box at the bottom of the terminal, with
   a status row under it. Output stays ordinary terminal scrollback.
   - The box is on the last rows of the window from the first moment and
@@ -516,11 +542,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     colour. Every colour is one of the terminal's own sixteen, so the theme
     decides how they look on a light or a dark background, and `NO_COLOR`
     turns them all off.
+  - Colour codes a model writes into its answer are shown as colours, in a
+    code block, a paragraph or a table cell, where they used to show as
+    stray characters. They are read as a command's output is: colours and
+    text styles only, written by the chat itself, and every other
+    instruction to the terminal is left out whole. A code still arriving is
+    held back until it is whole, a colour left on ends with its code block
+    or paragraph, and a block with colours of its own is not coloured by
+    language as well. A code written out as text, such as `\033[34m`, is
+    left as written. With `NO_COLOR` the codes are left out and the text
+    stays.
   - The chat starts on an empty window. What was on the screen is moved
     into the terminal's scrollback, not erased, and is a scroll away. Piped
     and `--json` runs and the line prompt are sent nothing.
   - The model is told, in an interactive chat on this screen only, that its
-    answers are formatted and that command output keeps its colours. The
+    answers are formatted, that command output keeps its colours, that the
+    person sees only the first and last lines of output longer than five
+    lines, and that colour codes in a code block are shown as colours. The
     note is added on each run and is not stored with the session, and a
     piped or `--json` run is sent the prompt unchanged.
   - The chat says so, once a turn, when the model's context is full and
@@ -708,6 +746,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `OpenProjectSession` asks the `MemoryStore` actor for a project's chat and
   creates it the first time. Requests that arrive together, from one process
   or several, are answered with the same session.
+- `chat` saves a turn whole or not at all. The message that was sent, the
+  summaries the turn made and the answer used to be written one row at a
+  time on the command's own database connection, so a crash or a full disk
+  part-way could leave a question in the session without its answer. They
+  are now one request to the `MemoryStore` actor and one transaction there,
+  and the session is read back through the same actor when a chat starts.
+  For embedders, `SaveSessionTurn` saves a `SessionTurn` this way and
+  `LoadConversationHistory` returns a conversation as it was left, with each
+  summary in place of the messages it covers; `persistence::save_session_turn`
+  is the same write for code that holds a connection.
 
 ## 0.42.0 - 2026-12-21
 

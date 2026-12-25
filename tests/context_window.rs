@@ -543,9 +543,10 @@ async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
     // One request and 45 file reads of about 2,000 tokens against a window
     // of 32,000 the server stated, with nothing set: the default. About
     // 22,000 tokens of history bring a summary due, so the run is summarized
-    // several times, each summary folding the one before it. The summaries
-    // say nothing of the task's particulars, so only the request itself,
-    // carried word for word, can hold them.
+    // several times. The summaries say nothing of the task's particulars, so
+    // only the request itself, carried word for word, can hold them. And a
+    // summary says nothing of the one before it, so only keeping that one
+    // word for word can hold what it said.
     let client = Arc::new(Forgetful {
         rounds: 45,
         limits: ModelLimits::new(32_000),
@@ -595,6 +596,7 @@ async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
     let requests = client.work.lock().unwrap().clone();
     assert_eq!(requests.len(), 46);
     let mut summarized = 0;
+    let mut briefings = 0;
     for (round, messages) in requests.iter().enumerate() {
         assert!(
             holds(messages, SYSTEM),
@@ -608,7 +610,13 @@ async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
         if holds(messages, COMPACTION_NOTICE) {
             summarized += 1;
             assert_eq!(occurrences(messages, COMPACTION_NOTICE), 1, "round {round}");
-            assert_eq!(occurrences(messages, VAGUE_SUMMARY), 1, "round {round}");
+            // Every summary so far is there, and none is ever dropped.
+            let held = occurrences(messages, VAGUE_SUMMARY);
+            assert!(
+                held == briefings || held == briefings + 1,
+                "round {round} holds {held} summaries after {briefings}"
+            );
+            briefings = held;
             assert_eq!(
                 occurrences(messages, KEPT_REQUESTS_NOTICE),
                 1,
@@ -627,6 +635,7 @@ async fn a_long_run_summarized_again_and_again_keeps_its_task_word_for_word() {
         }
     }
     assert!(summarized > 30, "{summarized} rounds ran on a summary");
+    assert_eq!(briefings, summaries, "the last round holds every summary");
 
     ai.shutdown().await.expect("clean shutdown");
 }
