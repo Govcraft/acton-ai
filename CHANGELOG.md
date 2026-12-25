@@ -219,6 +219,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The restcountries.com v3.1 API it used has been retired and answers every
   request with an error. Its token counts, and the one in the multi-agent
   guide, now include cached input.
+- MCP servers reached by URL and telemetry export work on a system without CA
+  certificates, such as a slim container image. They use Mozilla's
+  certificates there, as the model clients do. Before, no such MCP server
+  connected, and a run with telemetry on crashed at startup, both even over
+  plain HTTP.
 - The audit trail starts on exFAT and FAT32, which have no hard links
   ([#19](https://github.com/Govcraft/acton-ai/issues/19)). The trail's
   identity is still never written partially and never replaces another. On a
