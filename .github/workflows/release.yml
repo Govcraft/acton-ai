@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  # A rehearsal: builds, checks and packages every target, and publishes
+  # nothing. The jobs that publish run only for a tag. The archives are
+  # named after the branch and stay on the run's page.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -92,7 +96,10 @@ jobs:
         shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
-        run: echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        run: |
+          # A rehearsal's branch name can hold a slash.
+          version="${REF_NAME#v}"
+          echo "version=${version//\//-}" >> "$GITHUB_OUTPUT"
 
       - name: Package binary (tar.gz)
         if: matrix.archive_ext == 'tar.gz'
@@ -139,6 +146,7 @@ jobs:
 
   release:
     name: Create GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -178,6 +186,7 @@ jobs:
 
   aur:
     name: Update AUR package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: release
     runs-on: ubuntu-latest
     steps:
@@ -265,6 +274,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
