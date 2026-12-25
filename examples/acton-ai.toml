@@ -8,6 +8,9 @@ default_provider = "ollama"
 # the built-in fallback (10 rounds).
 # [defaults]
 # max_tool_rounds = 20
+# Stop a turn that makes the same tool calls and gets the same results this
+# many rounds in a row. The model is told first. 0 turns the check off.
+# max_repeated_rounds = 6
 # Stop a tool that runs longer than this. Unlimited unless set.
 # tool_timeout_secs = 300
 

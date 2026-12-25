@@ -123,6 +123,15 @@ To use your client as a provider, see [Custom Model Clients](/docs/custom-model-
 
 A tool result that is a list of content blocks with an image in it is now shown to the model as text and images. This is the shape MCP servers return, so a model that was sent a screenshot as base64 text now sees the screenshot. Nothing changes for results that are not in this shape. To return an image from your own tool, see [Returning images from a tool](/docs/tools-and-streaming#returning-images-from-a-tool).
 
+## Empty answers and turns that repeat themselves
+
+Two endings that used to pass for a finished or a long turn are now reported for what they are.
+
+- **An empty answer is a failure.** When the model ends its turn with no text and no tool call, it is asked to answer, up to twice. If it still says nothing, `collect()` returns an error for which `is_empty_answer()` is true, and the CLI exits with code 7. Before, `collect()` returned a response with an empty `text` and the CLI exited 0. If your code treats an empty `response.text` as "nothing to say", handle the error instead.
+- **A turn that repeats itself is stopped.** When a turn makes the same tool calls and gets the same results six rounds in a row, after the model has been told that nothing is changing, `collect()` returns an error for which `is_no_progress()` is true, and the CLI exits with the new code 9. Such a turn used to run to `max_tool_rounds`. Set the limit with `max_repeated_rounds` on the prompt, the runtime builder or under `[defaults]`; 0 turns the check off. See [When a turn repeats itself](/docs/tools-and-streaming#when-a-turn-repeats-itself).
+
+`ActonAIDefaults` has a new public field, `max_repeated_rounds`. Add it to any literal that lists every field.
+
 ## Smaller changes
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.

@@ -217,6 +217,9 @@ impl IntrospectionActor {
                 TurnLifecycle::ContextCompacted { .. } => {
                     actor.model.compactions = actor.model.compactions.saturating_add(1);
                 }
+                // Not counted: the turn is still running, and how it ends is
+                // told by its `TurnFinished`.
+                TurnLifecycle::RoundsRepeating { .. } => {}
             }
             Reply::ready()
         });

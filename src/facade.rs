@@ -195,6 +195,9 @@ pub(crate) struct ActonAIInner {
     /// Resolved at launch from the cascade:
     /// `DEFAULT_MAX_TOOL_ROUNDS → [defaults] TOML → builder override`.
     pub(crate) default_max_tool_rounds: usize,
+    /// How many rounds in a row a turn may repeat itself, seeded into every
+    /// new `PromptBuilder`. Zero is no limit.
+    pub(crate) default_max_repeated_rounds: usize,
     /// How long one tool call may run, seeded into every new `PromptBuilder`.
     pub(crate) default_tool_timeout: Option<Duration>,
     /// Default context window applied to every [`Conversation`](crate::conversation::Conversation).
@@ -580,6 +583,20 @@ impl ActonAI {
     #[must_use]
     pub fn default_max_tool_rounds(&self) -> usize {
         self.inner.default_max_tool_rounds
+    }
+
+    /// Returns how many rounds in a row a turn may repeat itself before it
+    /// is stopped, unless its prompt says otherwise. Zero means the check
+    /// is off.
+    ///
+    /// Resolved at launch from the cascade
+    /// [`DEFAULT_MAX_REPEATED_ROUNDS`](crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS)
+    /// → `[defaults]` TOML → [`ActonAIBuilder::max_repeated_rounds`]. See
+    /// [`PromptBuilder::max_repeated_rounds`](crate::prompt::PromptBuilder::max_repeated_rounds)
+    /// for what counts as a repeat.
+    #[must_use]
+    pub fn default_max_repeated_rounds(&self) -> usize {
+        self.inner.default_max_repeated_rounds
     }
 
     /// Returns how long one tool call may run unless its prompt says
@@ -1805,6 +1822,8 @@ pub struct ActonAIBuilder {
     /// in the TOML, else fall back to
     /// [`DEFAULT_MAX_TOOL_ROUNDS`](crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)".
     default_max_tool_rounds: Option<usize>,
+    /// How many rounds in a row a turn may repeat itself. Builder beats TOML.
+    default_max_repeated_rounds: Option<usize>,
     /// How long one tool call may run. Builder beats TOML.
     default_tool_timeout: Option<Duration>,
     /// Context-window settings loaded from `[context]` in the TOML via
@@ -2099,6 +2118,21 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.default_max_tool_rounds = Some(max);
+        self
+    }
+
+    /// Sets how many rounds in a row a turn may repeat itself before it is
+    /// stopped. Zero turns the check off.
+    ///
+    /// Takes precedence over `max_repeated_rounds` under `[defaults]` in a
+    /// config file, and
+    /// [`PromptBuilder::max_repeated_rounds`](crate::prompt::PromptBuilder::max_repeated_rounds)
+    /// overrides it for one prompt. That method says what counts as a
+    /// repeat. The default is
+    /// [`DEFAULT_MAX_REPEATED_ROUNDS`](crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS).
+    #[must_use]
+    pub fn max_repeated_rounds(mut self, max: usize) -> Self {
+        self.default_max_repeated_rounds = Some(max);
         self
     }
 
@@ -2881,6 +2915,9 @@ impl ActonAIBuilder {
         if let Some(defaults) = config.defaults {
             if self.default_max_tool_rounds.is_none() {
                 self.default_max_tool_rounds = defaults.max_tool_rounds;
+            }
+            if self.default_max_repeated_rounds.is_none() {
+                self.default_max_repeated_rounds = defaults.max_repeated_rounds;
             }
             if self.usage_tracking.is_none() {
                 self.usage_tracking = defaults.usage_tracking;
@@ -3748,6 +3785,9 @@ impl ActonAIBuilder {
         let default_max_tool_rounds = self
             .default_max_tool_rounds
             .unwrap_or(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS);
+        let default_max_repeated_rounds = self
+            .default_max_repeated_rounds
+            .unwrap_or(crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS);
 
         // Load the skill registry if any skill paths were staged. The paths
         // were pre-validated at the CLI boundary in most cases, but a stray
@@ -3984,6 +4024,7 @@ impl ActonAIBuilder {
                 workspace,
                 withheld_env,
                 default_max_tool_rounds,
+                default_max_repeated_rounds,
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 compaction,

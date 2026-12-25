@@ -429,6 +429,24 @@ runtime.prompt("Complex multi-step task")
     .await?;
 ```
 
+#### `max_repeated_rounds()`
+
+```rust
+pub fn max_repeated_rounds(self, max: usize) -> Self
+```
+
+Sets how many rounds in a row may repeat themselves before the turn is stopped. Default is **6**. Zero turns the check off.
+
+A round is a repeat when its tool calls and their arguments match a round from the last six and every result is the same as it was then. A new call or a new result sets the count back to zero. From the second repeat in a row the model is told in the result of the call. At `max` repeats, `collect()` returns an error for which `is_no_progress()` is true.
+
+```rust
+runtime.prompt("Wait for the deploy and report its status")
+    .use_builtins()
+    .max_repeated_rounds(20)
+    .collect()
+    .await?;
+```
+
 #### `tool_timeout()`
 
 ```rust

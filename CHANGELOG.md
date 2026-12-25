@@ -175,6 +175,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `acton_ai::accounting::pricing::Usd`, displays an amount of micro-USD as
   dollars. Amounts from $0.0001 up show four places and smaller ones show
   six, so only zero is shown as `$0.0000`.
+- A turn that repeats itself is stopped before it uses up its rounds. A round
+  counts as a repeat when it makes tool calls the turn made a few rounds ago
+  and every result is the same as it was then. On the second repeat in a row
+  the model is told, in the result of the call, that nothing is changing, and
+  on the sixth the turn ends with the new `ActonAIErrorKind::NoProgress`. A
+  round with a new call or a new result sets the count back to zero, so
+  checking on a build whose output moves, running the tests again after an
+  edit and reading a file again after it changed are never repeats. In live
+  benchmark runs a model made one refused edit 51 times, and wrote one file
+  about 90 times, until the run reached a limit. Set the limit with
+  `PromptBuilder::max_repeated_rounds`, `ActonAIBuilder::max_repeated_rounds`
+  or `max_repeated_rounds` under `[defaults]`; 0 turns the check off.
+  `TurnLifecycle::RoundsRepeating` is published each time the model is told.
+- The CLI exits with the new code 9, `no_progress`, when a run is stopped for
+  repeating itself, in `chat`, `run-job` and `eval`. It is apart from code 6
+  so a script can tell a run that was lost from one that was still working
+  at its round limit.
 
 ### Fixed
 
@@ -297,6 +314,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** An empty final answer no longer counts as a finished turn.
+  When the model ends its turn with no text and no tool call, it is asked to
+  answer, up to twice. If it still says nothing, the turn fails with the new
+  `ActonAIErrorKind::EmptyAnswer`, and the CLI exits with code 7,
+  `no_answer`. Such a run used to exit 0 with an empty line on stdout. A turn
+  that records a structured answer is not affected.
+- `ActonAIDefaults` has a new public field, `max_repeated_rounds`. Update
+  exhaustive Rust literals of it.
 - **Breaking:** The functions in `memory` that take a `libsql::Connection` or
   `libsql::Database` take the one from libsql 0.10. Update your own `libsql`
   dependency to 0.10 with this release.

@@ -7,6 +7,7 @@
 
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetScope;
+use crate::messages::StopReason;
 use crate::types::AgentId;
 use std::fmt;
 
@@ -326,6 +327,32 @@ pub enum ActonAIErrorKind {
         /// The number of rounds the turn was allowed.
         limit: usize,
     },
+    /// The turn was stopped because it kept repeating itself: the same tool
+    /// calls with the same arguments, and the same results every time.
+    ///
+    /// With the default limit the model had been told, in the results of
+    /// those calls, that nothing was changing, and carried on. Stopping here
+    /// saves the rounds the turn had left, which it would have spent the
+    /// same way. It is a result of the run, like
+    /// [`ToolRoundsExceeded`](Self::ToolRoundsExceeded), and not a fault in
+    /// what it ran on. Set the limit with
+    /// [`PromptBuilder::max_repeated_rounds`](crate::prompt::PromptBuilder::max_repeated_rounds).
+    NoProgress {
+        /// How many rounds in a row repeated an earlier one.
+        repeated_rounds: usize,
+    },
+    /// The model ended its turn with an empty reply, and did so again each
+    /// time it was asked to answer.
+    ///
+    /// Nothing failed on the way: the provider answered, with no text and no
+    /// tool call. A turn that says nothing has not answered, so it is not
+    /// reported as one that completed.
+    EmptyAnswer {
+        /// Why the provider said the last empty reply stopped.
+        stop_reason: StopReason,
+        /// How many times the model was asked to answer after an empty reply.
+        nudges: u32,
+    },
     /// Every provider in a failover chain was unusable, so the round could
     /// not be dispatched anywhere.
     ///
@@ -511,6 +538,39 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::ToolRoundsExceeded { limit })
     }
 
+    /// Creates the error for a turn stopped because it kept repeating itself.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::ActonAIError;
+    ///
+    /// let err = ActonAIError::no_progress(6);
+    ///
+    /// assert!(err.is_no_progress());
+    /// assert!(err.to_string().contains("6 rounds in a row"));
+    /// ```
+    #[must_use]
+    pub fn no_progress(repeated_rounds: usize) -> Self {
+        Self::new(ActonAIErrorKind::NoProgress { repeated_rounds })
+    }
+
+    /// Creates the error for a turn that ended with an empty reply.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::{ActonAIError, StopReason};
+    ///
+    /// let err = ActonAIError::empty_answer(StopReason::EndTurn, 2);
+    ///
+    /// assert!(err.is_empty_answer());
+    /// assert!(err.to_string().contains("empty reply"));
+    /// ```
+    #[must_use]
+    pub fn empty_answer(stop_reason: StopReason, nudges: u32) -> Self {
+        Self::new(ActonAIErrorKind::EmptyAnswer {
+            stop_reason,
+            nudges,
+        })
+    }
+
     /// Creates an all-providers-failed error from the attempts, in chain order.
     ///
     /// ```rust
@@ -618,6 +678,20 @@ impl ActonAIError {
         matches!(self.kind, ActonAIErrorKind::ToolRoundsExceeded { .. })
     }
 
+    /// Returns true if the turn was stopped because it kept repeating the
+    /// same tool calls with the same results.
+    #[must_use]
+    pub fn is_no_progress(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::NoProgress { .. })
+    }
+
+    /// Returns true if the model ended its turn with an empty reply, even
+    /// after being asked to answer.
+    #[must_use]
+    pub fn is_empty_answer(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::EmptyAnswer { .. })
+    }
+
     /// Returns true if a failover chain was exhausted without a dispatch.
     ///
     /// Only ever true when a chain is configured; a single-provider runtime
@@ -714,6 +788,36 @@ impl fmt::Display for ActonAIError {
                     f,
                     "prompt execution failed: exceeded maximum tool rounds ({limit})"
                 )
+            }
+            ActonAIErrorKind::NoProgress { repeated_rounds } => {
+                write!(
+                    f,
+                    "the run was stopped because it was making no progress: the model \
+                     repeated the same tool calls and got the same results \
+                     {repeated_rounds} rounds in a row"
+                )
+            }
+            ActonAIErrorKind::EmptyAnswer {
+                stop_reason,
+                nudges,
+            } => {
+                write!(f, "the model ended its turn with an empty reply")?;
+                match nudges {
+                    0 => {}
+                    1 => write!(f, ", and again after being asked to answer")?,
+                    n => write!(
+                        f,
+                        ", and again each of the {n} times it was asked to answer"
+                    )?,
+                }
+                if *stop_reason == StopReason::MaxTokens {
+                    write!(
+                        f,
+                        "; the reply reached its length limit before any answer was \
+                         written, so raise the provider's max_tokens"
+                    )?;
+                }
+                Ok(())
             }
             ActonAIErrorKind::TurnsNotAdmitted { state } => {
                 // Both routes back out are named, because whoever reads this
