@@ -212,7 +212,7 @@ fn resolve_socket_in(
             describe_config_source(config_path),
             dir.display(),
         ))),
-        _ => Err(CliError::configuration(format!(
+        _ => Err(CliError::request(format!(
             "{} introspection sockets are live in {}: {}. Each is a different \
              process, so pick one with --socket PATH rather than have this \
              command guess which to pause",
@@ -321,7 +321,7 @@ fn tick_outcome(ack: &crate::introspection::TickAck) -> Result<(), CliError> {
     if ack.is_recorded() {
         return Ok(());
     }
-    Err(CliError::configuration(format!(
+    Err(CliError::request(format!(
         "the process did not confirm the tick: {}",
         ack.error.as_deref().unwrap_or("no reason given")
     )))
@@ -416,8 +416,16 @@ fn write_status_plain(
         output.write_line("")?;
         output.write_line("Usage:")?;
         output.write_line(&format!(
-            "  {} request(s), {} in / {} out tokens",
-            usage.requests, usage.input_tokens, usage.output_tokens,
+            "  {}",
+            usage_line(
+                usage.requests,
+                InputTokens {
+                    uncached: usage.input_tokens,
+                    cache_read: usage.cache_read_tokens,
+                    cache_creation: usage.cache_creation_tokens,
+                },
+                usage.output_tokens,
+            )
         ))?;
         match usage.total_cost_usd {
             Some(cost) => output.write_line(&format!("  cost: {}", Usd::from_dollars(cost)))?,
@@ -439,6 +447,41 @@ fn write_status_plain(
     }
 
     Ok(())
+}
+
+/// Input tokens by how the provider counted them.
+#[cfg(any(all(feature = "ipc", unix), test))]
+#[derive(Debug, Clone, Copy)]
+struct InputTokens {
+    /// Input no prompt cache served or stored.
+    uncached: u64,
+    /// Input served from a prompt cache.
+    cache_read: u64,
+    /// Input written into a prompt cache.
+    cache_creation: u64,
+}
+
+/// The requests and tokens line of `status`.
+///
+/// `in` is uncached input, as everywhere else. Cache traffic is named
+/// beside it when there was any, in the words `eval` uses: a process whose
+/// provider caches the prompt would otherwise look as if it had sent a
+/// fraction of what it did.
+#[cfg(any(all(feature = "ipc", unix), test))]
+fn usage_line(requests: u64, input: InputTokens, output_tokens: u64) -> String {
+    use std::fmt::Write as _;
+
+    let mut line = format!("{requests} request(s), {} in", input.uncached);
+    for (count, label) in [
+        (input.cache_read, "cache read"),
+        (input.cache_creation, "cache write"),
+    ] {
+        if count > 0 {
+            let _ = write!(line, ", {count} {label}");
+        }
+    }
+    let _ = write!(line, " / {output_tokens} out tokens");
+    line
 }
 
 /// Renders seconds as something a human reads at a glance.
@@ -486,7 +529,7 @@ mod client {
     async fn connect(socket: &Path) -> Result<IpcClient, CliError> {
         IpcClient::connect(socket).await.map_err(|error| {
             if socket.exists() {
-                CliError::configuration(format!(
+                CliError::request(format!(
                     "the introspection socket at {} exists but is not answering ({error}). \
                      The process that created it has probably exited without cleaning up; \
                      a new run will replace the file",
@@ -505,7 +548,7 @@ mod client {
 
     /// Turns a remote `ask` failure into something actionable.
     fn remote_error(socket: &Path, command: &str, error: &impl std::fmt::Display) -> CliError {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "the process at {} did not answer `{command}` ({error}). If it is an older \
              build, it may not expose the introspection surface this client speaks \
              (schema version {SCHEMA_VERSION})",
@@ -612,7 +655,7 @@ mod client {
         loop {
             if let Some(deadline) = deadline {
                 if std::time::Instant::now() >= deadline {
-                    return Err(CliError::configuration(format!(
+                    return Err(CliError::request(format!(
                         "the process at {} still has {} turn(s) running after {timeout_secs}s. \
                          It is not admitting new ones, so waiting longer is safe — re-run with \
                          --timeout 0 to wait indefinitely, or leave it and let the turns finish",
@@ -654,7 +697,7 @@ mod stub {
 
     /// The one message every command in this module gives without `ipc`.
     fn unsupported(command: &str) -> CliError {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "`acton-ai {command}` talks to a running process over a Unix socket, but this \
              binary was built without the `ipc` feature (it is on by default), so it has no \
              client to talk with; rebuild with the `ipc` feature enabled"
@@ -728,6 +771,34 @@ fn tick_outcome(ack: &Unsupported) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usage_line_is_unchanged_when_no_prompt_cache_was_used() {
+        let input = InputTokens {
+            uncached: 1_000,
+            cache_read: 0,
+            cache_creation: 0,
+        };
+
+        assert_eq!(
+            usage_line(4, input, 250),
+            "4 request(s), 1000 in / 250 out tokens"
+        );
+    }
+
+    #[test]
+    fn the_usage_line_names_cached_input_beside_uncached_input() {
+        let input = InputTokens {
+            uncached: 1_000,
+            cache_read: 6_000,
+            cache_creation: 500,
+        };
+
+        assert_eq!(
+            usage_line(4, input, 250),
+            "4 request(s), 1000 in, 6000 cache read, 500 cache write / 250 out tokens"
+        );
+    }
 
     /// A config file with providers but no `[introspection]` section.
     fn config_without_introspection(dir: &Path) -> PathBuf {

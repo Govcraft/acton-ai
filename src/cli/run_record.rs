@@ -152,11 +152,11 @@ impl Recording {
         // the time this returns, so the final record below is handled last.
         let taken = recorder.finish().await;
         let kept = match taken {
-            Err(error) => Err(CliError::configuration(format!(
+            Err(error) => Err(CliError::request(format!(
                 "could not read the run record: {error}"
             ))),
             Ok(mut record) => match serde_json::to_value(meta) {
-                Err(error) => Err(CliError::configuration(format!(
+                Err(error) => Err(CliError::request(format!(
                     "could not describe the run: {error}"
                 ))),
                 Ok(meta) => {
@@ -175,8 +175,8 @@ impl Recording {
                     {
                         Ok(Kept { written }) => written
                             .map(|written| (written, record))
-                            .map_err(CliError::configuration),
-                        Err(error) => Err(CliError::configuration(format!(
+                            .map_err(CliError::request),
+                        Err(error) => Err(CliError::request(format!(
                             "could not write the run record: {error}"
                         ))),
                     }
@@ -421,7 +421,7 @@ pub(super) fn write_whole(
     secrets: &[String],
 ) -> Result<(), CliError> {
     let failed = |error: &dyn std::fmt::Display| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "could not write the {what} to '{}': {error}",
             path.display()
         ))

@@ -110,9 +110,22 @@ pub(super) fn args_preview(args: &serde_json::Value) -> String {
         None => return truncate(&args.to_string(), ARGS_PREVIEW_MAX),
     };
 
+    let text = |key: &str| object.get(key).and_then(|v| v.as_str());
+
+    // A search names what it looks for and, often, where. The pattern is
+    // the part the reader needs, so it leads and is never dropped for the
+    // path: `grep` and `glob` both take the two together.
+    if let (None, Some(pattern)) = (text("command"), text("pattern")) {
+        let preview = match text("path") {
+            Some(path) => format!("{pattern}  in {path}"),
+            None => pattern.to_string(),
+        };
+        return truncate(&preview, ARGS_PREVIEW_MAX);
+    }
+
     // Common single-field shortcuts — show just the salient value.
-    for key in ["command", "path", "pattern", "query", "expression", "url"] {
-        if let Some(value) = object.get(key).and_then(|v| v.as_str()) {
+    for key in ["command", "path", "query", "expression", "url"] {
+        if let Some(value) = text(key) {
             return truncate(value, ARGS_PREVIEW_MAX);
         }
     }
@@ -169,6 +182,39 @@ mod tests {
         assert_eq!(
             args_preview(&json!({ "path": "src/main.rs" })),
             "src/main.rs"
+        );
+    }
+
+    #[test]
+    fn preview_of_a_search_shows_the_pattern_and_where_it_looks() {
+        assert_eq!(
+            args_preview(&json!({ "pattern": "fn main", "path": "src" })),
+            "fn main  in src"
+        );
+        // The order the model wrote the arguments in makes no difference.
+        assert_eq!(
+            args_preview(&json!({ "path": "src", "glob": "*.rs", "pattern": "TODO" })),
+            "TODO  in src"
+        );
+    }
+
+    #[test]
+    fn preview_of_a_search_with_no_path_is_the_pattern_alone() {
+        assert_eq!(args_preview(&json!({ "pattern": "**/*.rs" })), "**/*.rs");
+    }
+
+    #[test]
+    fn preview_of_a_search_cannot_be_spoofed_through_either_field() {
+        let got = args_preview(&json!({ "pattern": "a\rb\u{1b}[2K", "path": "x\ny" }));
+        assert!(!got.contains('\r') && !got.contains('\u{1b}') && !got.contains('\n'));
+        assert_eq!(got, "a\u{fffd}b\u{fffd}[2K  in x y");
+    }
+
+    #[test]
+    fn preview_still_leads_with_a_command_that_has_a_pattern_beside_it() {
+        assert_eq!(
+            args_preview(&json!({ "command": "ls", "pattern": "x" })),
+            "ls"
         );
     }
 

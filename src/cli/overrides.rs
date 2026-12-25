@@ -159,7 +159,7 @@ impl<'a> ConfigSource<'a> {
     /// an invalid setting. Only read and validate the persistence table.
     pub(super) fn session_db(self) -> Result<String, CliError> {
         if !self.overrides.session_only() {
-            return Err(CliError::configuration(
+            return Err(CliError::request(
                 "session supports --set and --unset only for persistence.db_path",
             ));
         }

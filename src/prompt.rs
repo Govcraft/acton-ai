@@ -2549,6 +2549,9 @@ pub(crate) struct RoundResult {
     /// [`crate::messages::LLMStreamEnd::transient_error`]. The prompt loop keys its bounded
     /// re-dispatch off this, so a permanent failure is never retried.
     pub(crate) transient_error: Option<String>,
+    /// Why the round failed, in words for the caller; see
+    /// [`crate::messages::LLMStreamEnd::failure_reason`].
+    pub(crate) failure_reason: Option<String>,
 }
 
 #[cfg(test)]

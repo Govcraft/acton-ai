@@ -152,7 +152,7 @@ pub async fn execute<'a>(
         // A case that checks nothing passes whatever the model says, and a
         // pass rate with such cases in it reads better than it is.
         if let Some(case) = cases.iter().find(|case| case.expect.is_empty()) {
-            return Err(CliError::configuration(format!(
+            return Err(CliError::request(format!(
                 "dataset '{}': case '{}' has no checks under expect and there is no --grader, \
                  so any answer would pass it",
                 args.dataset.display(),
@@ -168,7 +168,7 @@ pub async fn execute<'a>(
     if let Some(out) = &args.out {
         let records = out.join(trial::RECORDS_DIR);
         std::fs::create_dir_all(&records).map_err(|error| {
-            CliError::configuration(format!("could not create '{}': {error}", records.display()))
+            CliError::request(format!("could not create '{}': {error}", records.display()))
         })?;
     }
 
@@ -316,20 +316,19 @@ pub async fn execute<'a>(
 /// Reads the dataset and says which file it was.
 fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliError> {
     let bytes = std::fs::read(path).map_err(|error| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "could not read the dataset '{}': {error}",
             path.display()
         ))
     })?;
     let text = std::str::from_utf8(&bytes).map_err(|error| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "dataset '{}' is not UTF-8 text: {error}",
             path.display()
         ))
     })?;
-    let cases = dataset::parse(text).map_err(|problem| {
-        CliError::configuration(format!("dataset '{}': {problem}", path.display()))
-    })?;
+    let cases = dataset::parse(text)
+        .map_err(|problem| CliError::request(format!("dataset '{}': {problem}", path.display())))?;
     let info = DatasetInfo {
         path: path.display().to_string(),
         blake3: blake3::hash(&bytes).to_hex().to_string(),
@@ -342,7 +341,7 @@ fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliErr
 /// this dataset.
 fn read_baseline(path: &Path, cases: &[dataset::Case]) -> Result<Baseline, CliError> {
     let unusable = |problem: &dyn std::fmt::Display| {
-        CliError::configuration(format!("baseline '{}': {problem}", path.display()))
+        CliError::request(format!("baseline '{}': {problem}", path.display()))
     };
     let text = std::fs::read_to_string(path).map_err(|error| unusable(&error))?;
     let baseline: Baseline = serde_json::from_str(&text)

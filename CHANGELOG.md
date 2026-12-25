@@ -220,6 +220,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A wrong API key is reported as one. OpenAI answers a wrong key with HTTP
+  401 and an error whose type is `invalid_request_error`, so it was logged
+  as "invalid request ... check request parameters", and the run failed with
+  "the request failed; see provider logs for details". Both built-in clients
+  now treat HTTP 401 as `LLMErrorKind::AuthenticationFailed` whatever the
+  body says, and the run fails with the provider named: `provider 'openai':
+  the API key was refused; check the key this provider is configured with`.
+  The key that was sent is taken out of the server's message before it is
+  logged.
+- `--json` output from `chat` and `run-job`, and `status`, count cached input.
+  They reported only `input_tokens`, which leaves out what the provider's
+  prompt cache served, so a turn that reused a long prompt looked as if it
+  had sent a fraction of it. `cache_read_tokens` and `cache_creation_tokens`
+  are now beside it, and the plain `status` line names them when they are
+  not zero.
+- An error about a flag or a file named on the command line no longer points
+  at the config file. `session delete` without `--force`, `case`, `eval` with
+  a dataset it cannot read, `init`, `audit` and others were reported as
+  `configuration error: ...` with a hint listing where `acton-ai.toml` is
+  looked for. They now say only what is wrong. The exit code, 4, and the
+  `configuration` kind in `--json` are unchanged. `session delete` without
+  `--force` prints one error, not two.
+- In `chat`, the line for a `grep` or `glob` call shows the pattern and then
+  the path. It showed only the path when one was given.
+- A command the CLI tells you to run next names the binary as it was
+  started. A copy installed as `acton-ai-dev` said `Resume with: acton-ai
+  chat --session ...` on leaving a chat, which is a different install with
+  its own sessions. The same goes for `Next:` after `init`, `Run it with:`
+  after `case`, and the hints on errors.
 - A file search no longer holds up a run for minutes. `glob` and `grep` walked
   everything under their directory on one thread with no time limit, so one
   search started in a home directory took over four minutes. Both now walk
@@ -348,6 +377,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `LLMStreamEnd` has a new field, `failure_reason`: what the caller of a turn
+  may be told about a failed round, in the runtime's own words. It is set for
+  a refused API key and `None` otherwise. Code that builds an `LLMStreamEnd`
+  with a struct literal has to add it.
 - The interactive chat keeps its input box at the bottom of the terminal, with
   a status row under it. Output stays ordinary terminal scrollback.
   - The box is on the last rows of the window from the first moment and

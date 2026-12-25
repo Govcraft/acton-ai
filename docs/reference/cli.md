@@ -146,8 +146,11 @@ With `--json`, single-shot chat and jobs report `schemaVersion: 2` and a
 final `stop_reason`. Check for `max_tokens` before forwarding prose. A
 schema job returns `value` in place of `text` and can finish with `tool_use`.
 Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
-and `reasoning_tokens` cover all rounds. The existing `tokenCount` (chat)
-and `token_count` (jobs) count streamed events.
+and `reasoning_tokens` cover all rounds. `input_tokens` is uncached input.
+Input the provider's prompt cache served or stored is counted apart from it,
+in `cache_read_tokens` and `cache_creation_tokens`, so the input a turn sent
+is the three together. The existing `tokenCount` (chat) and `token_count`
+(jobs) count streamed events.
 
 ## Record a run
 
@@ -564,6 +567,11 @@ response. The same message still goes to stderr.
 
 `hint` is added when there is a next step to suggest. A response has
 `stop_reason` and no `error`, so check for `error` first.
+
+A key the provider refused is named as that, with the provider it was sent
+to: `LLM provider error: provider 'openai': the API key was refused; check
+the key this provider is configured with`. The server's own message is in the
+log line above it. The key itself is never printed.
 
 ### A run that repeats itself
 

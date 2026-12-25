@@ -16,7 +16,15 @@ pub(super) struct ResponseMetadata {
     #[serde(rename = "schemaVersion")]
     schema_version: u32,
     stop_reason: StopReason,
+    /// Input the provider's prompt cache did not serve.
     input_tokens: u64,
+    /// Input served from the provider's prompt cache. It is not part of
+    /// `input_tokens`, so a turn that reused a long prompt shows most of
+    /// what it sent here.
+    cache_read_tokens: u64,
+    /// Input written into the provider's prompt cache, apart from
+    /// `input_tokens` as well.
+    cache_creation_tokens: u64,
     output_tokens: u64,
     reasoning_tokens: u64,
 }
@@ -27,6 +35,8 @@ impl From<&CollectedResponse> for ResponseMetadata {
             schema_version: 2,
             stop_reason: response.stop_reason,
             input_tokens: response.usage.input_tokens,
+            cache_read_tokens: response.usage.cache_read_tokens,
+            cache_creation_tokens: response.usage.cache_creation_tokens,
             output_tokens: response.usage.output_tokens,
             reasoning_tokens: response.usage.reasoning_tokens,
         }

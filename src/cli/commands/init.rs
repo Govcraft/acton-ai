@@ -38,7 +38,7 @@ impl InitProvider {
             "anthropic" => Ok(Self::Anthropic),
             "openai" => Ok(Self::Openai),
             "ollama" => Ok(Self::Ollama),
-            other => Err(CliError::configuration(format!(
+            other => Err(CliError::request(format!(
                 "init cannot write a config for provider '{other}'; use anthropic, openai or ollama"
             ))),
         }
@@ -99,7 +99,7 @@ pub fn execute(
                     output.write_line(&format!("Set {variable} before the first run."))?;
                 }
             }
-            output.write_line("Next: acton-ai chat")?;
+            output.write_line(&format!("Next: {} chat", crate::cli::program_name()))?;
         }
     }
     Ok(())
@@ -124,7 +124,7 @@ fn choose(
         None if is_set(ANTHROPIC_KEY) => InitProvider::Anthropic,
         None if is_set(OPENAI_KEY) => InitProvider::Openai,
         None => {
-            return Err(CliError::configuration(
+            return Err(CliError::request(
                 "no API key found in the environment to pick a provider from; \
                  pass --provider anthropic, openai or ollama",
             ))
@@ -134,12 +134,12 @@ fn choose(
         (Some(model), _) if !model.is_empty() => model.to_string(),
         (_, InitProvider::Anthropic) => DEFAULT_ANTHROPIC_MODEL.to_string(),
         (_, InitProvider::Openai) => {
-            return Err(CliError::configuration(
+            return Err(CliError::request(
                 "pass --model with the OpenAI model to use; init does not guess one",
             ))
         }
         (_, InitProvider::Ollama) => {
-            return Err(CliError::configuration(
+            return Err(CliError::request(
                 "pass --model with a model you have pulled; `ollama list` shows them",
             ))
         }
@@ -154,15 +154,13 @@ fn target_path(global: bool) -> Result<PathBuf, CliError> {
     config::xdg_config_dir()
         .map(|dir| dir.join("config.toml"))
         .ok_or_else(|| {
-            CliError::configuration(
-                "this platform has no user configuration directory for --global",
-            )
+            CliError::request("this platform has no user configuration directory for --global")
         })
 }
 
 fn write(path: &Path, contents: &str, force: bool) -> Result<(), CliError> {
     if path.exists() && !force {
-        return Err(CliError::configuration(format!(
+        return Err(CliError::request(format!(
             "{} already exists; pass --force to replace it",
             path.display()
         )));

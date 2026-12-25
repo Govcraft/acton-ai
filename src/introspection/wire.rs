@@ -308,8 +308,19 @@ pub struct McpServerStatus {
 /// Spend and token totals in a [`StatusReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
-    /// Input tokens billed across every provider.
+    /// Input tokens billed across every provider, not counting input a
+    /// prompt cache served or stored.
     pub input_tokens: u64,
+    /// Input tokens served from a prompt cache, across every provider.
+    ///
+    /// Apart from `input_tokens`, as in
+    /// [`Usage`](crate::messages::Usage). Read as `0` from a process built
+    /// before the field existed.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Input tokens written into a prompt cache, across every provider.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     /// Output tokens billed across every provider.
     pub output_tokens: u64,
     /// Provider requests counted.
@@ -371,6 +382,8 @@ mod tests {
             }],
             usage: Some(UsageSummary {
                 input_tokens: 1_000,
+                cache_read_tokens: 6_000,
+                cache_creation_tokens: 500,
                 output_tokens: 250,
                 requests: 4,
                 total_cost_usd: Some(0.0125),
@@ -388,6 +401,19 @@ mod tests {
         let json = serde_json::to_string(&report()).expect("serializes");
         let decoded: StatusReport = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded, report());
+    }
+
+    #[test]
+    fn usage_from_a_process_without_cache_counts_reads_as_no_cache_traffic() {
+        // A client newer than the process it asks: the summary on the wire
+        // has no cache fields, and that must not fail the whole report.
+        let older = r#"{"input_tokens":10,"output_tokens":2,"requests":1,"total_cost_usd":null,"budget":null}"#;
+
+        let usage: UsageSummary = serde_json::from_str(older).expect("deserializes");
+
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_creation_tokens, 0);
     }
 
     #[test]

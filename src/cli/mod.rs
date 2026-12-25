@@ -21,6 +21,47 @@ use output::{OutputMode, OutputWriter};
 pub use overrides::{ConfigOverrides, ConfigSource};
 use std::path::PathBuf;
 
+/// The name the binary is built and documented under.
+const DEFAULT_PROGRAM_NAME: &str = "acton-ai";
+
+/// The name this program was started under, for a line that tells the
+/// reader a command to run next.
+///
+/// A copy installed beside the released one, as `acton-ai-dev` say, has its
+/// own config and sessions. Telling its user to run `acton-ai chat` would
+/// send them to the other install.
+#[must_use]
+pub(crate) fn program_name() -> String {
+    invoked_as(std::env::args_os().next().as_deref())
+}
+
+/// The name to print for a program started as `arg0`.
+///
+/// The directory and a Windows `.exe` are dropped, since the name is only
+/// worth repeating when typing it again finds the same program. A name the
+/// reader could not type back as one word, or that could rewrite the line
+/// it is printed on, gives way to the default.
+fn invoked_as(arg0: Option<&std::ffi::OsStr>) -> String {
+    let name = arg0
+        .map(std::path::Path::new)
+        .and_then(std::path::Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .map(|name| {
+            let stem = name.len().saturating_sub(4);
+            match name.get(stem..) {
+                Some(extension) if extension.eq_ignore_ascii_case(".exe") => &name[..stem],
+                _ => name,
+            }
+        })
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        });
+    name.unwrap_or(DEFAULT_PROGRAM_NAME).to_string()
+}
+
 /// Acton-AI: An agentic AI framework built on the actor model.
 #[derive(Parser, Debug)]
 #[command(
@@ -217,7 +258,7 @@ pub async fn run(cli: Cli) -> i32 {
 
     let result = match &cli.command {
         Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_) | Commands::Tick(_) | Commands::Init(_)
-            if !cli.overrides.is_empty() => Err(error::CliError::configuration(
+            if !cli.overrides.is_empty() => Err(error::CliError::request(
                 "--set and --unset require a runtime, config or session command. Use --file for audit or --socket for runtime controls.",
             )),
         Commands::Init(args) => commands::init::execute(args, &output, provider),
@@ -277,6 +318,35 @@ pub async fn run(cli: Cli) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_is_named_as_it_was_started() {
+        use std::ffi::OsStr;
+        let cases = [
+            ("acton-ai", "acton-ai"),
+            ("acton-ai-dev", "acton-ai-dev"),
+            ("/home/me/.local/bin/acton-ai-dev", "acton-ai-dev"),
+            ("./target/release/acton-ai", "acton-ai"),
+            // A version in the name is not an extension to drop.
+            ("acton-ai-0.43", "acton-ai-0.43"),
+            ("acton-ai.exe", "acton-ai"),
+            ("acton-ai-dev.EXE", "acton-ai-dev"),
+        ];
+
+        for (arg0, name) in cases {
+            assert_eq!(invoked_as(Some(OsStr::new(arg0))), name, "{arg0}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_typed_back_gives_way_to_the_default() {
+        use std::ffi::OsStr;
+
+        assert_eq!(invoked_as(None), "acton-ai");
+        for arg0 in ["", "/", "my agent", "x\u{1b}[2Krm", "a;b", ".exe"] {
+            assert_eq!(invoked_as(Some(OsStr::new(arg0))), "acton-ai", "{arg0:?}");
+        }
+    }
     use clap::CommandFactory;
 
     #[test]

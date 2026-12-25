@@ -197,14 +197,14 @@ pub fn execute<'a>(
     config_path: impl Into<ConfigSource<'a>>,
 ) -> Result<(), CliError> {
     if args.expect.is_none() && !args.unchecked {
-        return Err(CliError::configuration(
+        return Err(CliError::request(
             "a case needs to say what a right answer is: pass --expect with the checks, such \
              as --expect '{\"contains\": \"5 days\"}', or --unchecked for a case that \
              `eval --grader` will judge",
         ));
     }
     let unusable = |problem: &dyn std::fmt::Display| {
-        CliError::configuration(format!("record '{}': {problem}", args.record.display()))
+        CliError::request(format!("record '{}': {problem}", args.record.display()))
     };
     let text = std::fs::read_to_string(&args.record).map_err(|error| unusable(&error))?;
     let record: Value = serde_json::from_str(&text)
@@ -225,11 +225,11 @@ pub fn execute<'a>(
     .map_err(|problem| unusable(&problem))?;
 
     let line = serde_json::to_string(&made.case)
-        .map_err(|error| CliError::configuration(format!("could not write the case: {error}")))?;
+        .map_err(|error| CliError::request(format!("could not write the case: {error}")))?;
     // Read back the way `eval` will read it, so a check that is misspelled
     // or a pattern that does not compile stops here.
     dataset::parse(&line).map_err(|problem| {
-        CliError::configuration(format!(
+        CliError::request(format!(
             "the case is not one `eval` can run: {}",
             problem.trim_start_matches("line 1: ")
         ))
@@ -265,7 +265,7 @@ fn provider_keys(source: ConfigSource<'_>) -> Vec<String> {
 /// dataset `eval` can read, under an id it does not already use.
 fn add(path: &Path, line: &str) -> Result<usize, CliError> {
     let unusable = |problem: &dyn std::fmt::Display| {
-        CliError::configuration(format!("dataset '{}': {problem}", path.display()))
+        CliError::request(format!("dataset '{}': {problem}", path.display()))
     };
     let before = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -295,10 +295,11 @@ fn notes(args: &CaseArgs, made: &Made, cases: Option<usize>) -> Vec<String> {
     let job = &made.case.meta.job;
     match (&args.dataset, cases) {
         (Some(path), Some(cases)) => notes.push(format!(
-            "added case '{}' to {} ({cases} in all). Run it with: acton-ai eval {job} \
+            "added case '{}' to {} ({cases} in all). Run it with: {} eval {job} \
              --dataset {}",
             made.case.id,
             path.display(),
+            crate::cli::program_name(),
             path.display()
         )),
         _ => notes.push(format!(

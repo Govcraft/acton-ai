@@ -619,6 +619,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         // full queue — so an immediate re-dispatch would be
                         // refused identically.
                         transient_error: None,
+                        failure_reason: None,
                     })
                     .await;
             })
@@ -1287,6 +1288,35 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         usage: Usage::default(),
         model,
         transient_error: None,
+        failure_reason: None,
+    }
+}
+
+/// [`failed_round`] for a request the client could not complete, saying why
+/// when the reason is one the caller can be told.
+fn failed_round_because(
+    correlation_id: CorrelationId,
+    model: String,
+    error: &LLMError,
+) -> LLMStreamEnd {
+    LLMStreamEnd {
+        failure_reason: failure_reason(error),
+        ..failed_round(correlation_id, model)
+    }
+}
+
+/// What the caller of a turn is told about a failed request.
+///
+/// Written here, never copied from the server: an error body can repeat
+/// part of the request, and a refused key is often echoed back in it. The
+/// server's own words go to the log. A failure with nothing to add to "the
+/// request failed" has no reason.
+fn failure_reason(error: &LLMError) -> Option<String> {
+    match error.kind {
+        acton_llm::LLMErrorKind::AuthenticationFailed { .. } => Some(
+            "the API key was refused; check the key this provider is configured with".to_string(),
+        ),
+        _ => None,
     }
 }
 
@@ -1358,6 +1388,8 @@ async fn process_streaming_request(
             // the terminal broadcast can say whether re-dispatching the
             // round is worth anything.
             let mut transient_error: Option<String> = None;
+            // What the caller may be told about a failure, if anything.
+            let mut told: Option<String> = None;
             let mut was_cancelled = false;
 
             // Taken once per round and cleared by the first token, which is
@@ -1461,6 +1493,7 @@ async fn process_streaming_request(
                         transient_error = (e.is_transient()
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
+                        told = failure_reason(&e);
                         stop_reason = StopReason::Error;
                         break;
                     }
@@ -1506,6 +1539,7 @@ async fn process_streaming_request(
                     usage,
                     model: ctx.model.clone(),
                     transient_error,
+                    failure_reason: told,
                 })
                 .await;
 
@@ -1557,7 +1591,11 @@ async fn process_streaming_request(
             if !will_retry {
                 settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
-                    .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
+                    .broadcast(failed_round_because(
+                        correlation_id.clone(),
+                        ctx.model.clone(),
+                        &e,
+                    ))
                     .await;
             }
         }
@@ -1611,6 +1649,7 @@ async fn process_non_streaming_request(
                     usage,
                     model: ctx.model.clone(),
                     transient_error: None,
+                    failure_reason: None,
                 })
                 .await;
         }
@@ -1635,7 +1674,11 @@ async fn process_non_streaming_request(
             if !will_retry {
                 settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
-                    .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
+                    .broadcast(failed_round_because(
+                        correlation_id.clone(),
+                        ctx.model.clone(),
+                        &e,
+                    ))
                     .await;
             }
         }
@@ -1670,6 +1713,39 @@ mod tests {
     fn config_with_request_budget(requests_per_minute: u32) -> ProviderConfig {
         ProviderConfig::new("test-key")
             .with_rate_limit(RateLimitConfig::new(requests_per_minute, 1_000_000))
+    }
+
+    #[test]
+    fn a_refused_key_is_the_one_failure_the_caller_is_told_about_in_words() {
+        let refused = LLMError::authentication_failed("Incorrect API key provided: sk-abc123");
+
+        let told = failure_reason(&refused).expect("a reason");
+
+        assert!(told.contains("the API key was refused"), "{told}");
+        // Our words, not the server's: nothing it sent is passed on.
+        assert!(!told.contains("sk-abc123"), "{told}");
+        assert!(!told.contains("Incorrect"), "{told}");
+
+        for other in [
+            LLMError::invalid_request("max_tokens is too large"),
+            LLMError::api_error(500, "boom", None),
+            LLMError::network("connection reset"),
+        ] {
+            assert_eq!(failure_reason(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_round_that_failed_carries_what_the_caller_may_be_told() {
+        let id = CorrelationId::new();
+        let refused = LLMError::authentication_failed("bad key");
+
+        let end = failed_round_because(id.clone(), "m".to_string(), &refused);
+
+        assert_eq!(end.stop_reason, StopReason::Error);
+        assert_eq!(end.transient_error, None, "a refused key is not sent again");
+        assert_eq!(end.failure_reason, failure_reason(&refused));
+        assert_eq!(failed_round(id, "m".to_string()).failure_reason, None);
     }
 
     #[test]

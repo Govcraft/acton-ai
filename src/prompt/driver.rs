@@ -325,7 +325,10 @@ impl TurnDriver {
                     tool_calls: round.tool_calls.clone(),
                     stop_reason: round.stop_reason,
                     usage: round.usage,
-                    error: round.transient_error.clone(),
+                    error: round
+                        .transient_error
+                        .clone()
+                        .or_else(|| round.failure_reason.clone()),
                 },
                 Err(error) => crate::record::RoundEnd::Failed {
                     error: error.to_string(),

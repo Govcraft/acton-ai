@@ -84,19 +84,19 @@ impl Trust {
         let requested = match &args.workspace {
             Some(path) => path.clone(),
             None => std::env::current_dir().map_err(|error| {
-                CliError::configuration(format!(
+                CliError::request(format!(
                     "cannot read the current directory to use as the workspace: {error}"
                 ))
             })?,
         };
         let workspace = requested.canonicalize().map_err(|error| {
-            CliError::configuration(format!(
+            CliError::request(format!(
                 "cannot use '{}' as the workspace: {error}",
                 requested.display()
             ))
         })?;
         if !workspace.is_dir() {
-            return Err(CliError::configuration(format!(
+            return Err(CliError::request(format!(
                 "workspace '{}' is not a directory",
                 workspace.display()
             )));

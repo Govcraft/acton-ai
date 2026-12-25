@@ -104,10 +104,19 @@ pub fn print_exit_summary(
     }
 
     eprintln!(
-        "\x1b[2mSession '{session}' saved ({history_len} messages, {dur}). \
-         Resume with: acton-ai chat --session {session}\x1b[0m",
-        dur = format_duration(elapsed),
+        "\x1b[2m{}\x1b[0m",
+        exit_summary(&crate::cli::program_name(), session, history_len, elapsed),
     );
+}
+
+/// The exit summary's words: what was saved, and the command that picks
+/// the session up again in the program that was just left.
+fn exit_summary(program: &str, session: &str, history_len: usize, elapsed: Duration) -> String {
+    format!(
+        "Session '{session}' saved ({history_len} messages, {dur}). \
+         Resume with: {program} chat --session {session}",
+        dur = format_duration(elapsed),
+    )
 }
 
 /// Human-friendly duration rendering for the exit summary.
@@ -125,6 +134,17 @@ fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exit_summary_names_the_program_that_was_running() {
+        let summary = exit_summary("acton-ai-dev", "work", 12, Duration::from_secs(95));
+
+        assert_eq!(
+            summary,
+            "Session 'work' saved (12 messages, 1m35s). \
+             Resume with: acton-ai-dev chat --session work"
+        );
+    }
 
     #[test]
     fn duration_under_a_minute_renders_seconds() {
