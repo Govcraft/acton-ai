@@ -1908,6 +1908,15 @@ pub struct CliFileConfig {
     /// Default: true
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
+
+    /// The most the records of every chat's turns may take together, in
+    /// mebibytes. Past it the oldest are removed, a turn at a time, after
+    /// each turn. A record of the conversation that is open is never
+    /// removed. `0` means no limit.
+    ///
+    /// Default: 1024
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_chat_max_mb: Option<u64>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

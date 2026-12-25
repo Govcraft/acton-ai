@@ -170,7 +170,7 @@ The sessions database moves to schema version 6 the first time 0.43 opens it, wi
 
 An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold more than the session database does: every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
 
-Nothing removes old records, so they take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. To keep none:
+Records take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, and the chat says how many went. A record of the conversation that is open is never removed. `record_chat_max_mb` under `[cli]` sets the limit in mebibytes, and `0` means no limit. To keep none:
 
 ```toml
 [cli]
@@ -210,7 +210,7 @@ Nothing needs to change. A program that reads run records finds two new keys und
 
 ## Smaller changes
 
-- `CliFileConfig` has a new public field, `record_chat`. Add it to any literal that lists every field.
+- `CliFileConfig` has two new public fields, `record_chat` and `record_chat_max_mb`. Add them to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.

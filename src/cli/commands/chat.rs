@@ -484,6 +484,24 @@ pub async fn execute<'a>(
                 session_name: &session_name,
             };
 
+            // Each turn is recorded as a run is, unless that is turned
+            // off: the record is what a receipt is read from. The oldest
+            // records go once together they take more than the limit.
+            let turns = rt.turns_directory(&conversation_id);
+            let record_chat = defaults.record_chat.unwrap_or(true);
+            let shelf = if record_chat {
+                crate::cli::run_record::ChatRecords::shelf_for(
+                    &rt,
+                    &turns,
+                    defaults
+                        .record_chat_max_mb
+                        .unwrap_or(crate::cli::turn_shelf::DEFAULT_LIMIT_MB),
+                )
+                .await
+            } else {
+                None
+            };
+
             let started_at = std::time::Instant::now();
             let run_options = crate::cli::chat_ui::RunOptions {
                 history_path,
@@ -509,18 +527,15 @@ pub async fn execute<'a>(
                     ),
                     workspace: Some(trust.workspace.clone()),
                 },
-                // Each turn is recorded as a run is, unless that is turned
-                // off: the record is what a receipt is read from.
-                records: defaults.record_chat.unwrap_or(true).then(|| {
-                    crate::cli::run_record::ChatRecords {
-                        rt: &rt,
-                        trust: &trust,
-                        directory: rt.turns_directory(&conversation_id),
-                        session: &session_name,
-                        config_file: config_file.as_deref(),
-                        // A chat has the tools to change what is saved.
-                        memory: memory.as_ref().map(|memory| memory.used(true)),
-                    }
+                records: record_chat.then(|| crate::cli::run_record::ChatRecords {
+                    rt: &rt,
+                    trust: &trust,
+                    directory: turns,
+                    session: &session_name,
+                    config_file: config_file.as_deref(),
+                    shelf,
+                    // A chat has the tools to change what is saved.
+                    memory: memory.as_ref().map(|memory| memory.used(true)),
                 }),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
