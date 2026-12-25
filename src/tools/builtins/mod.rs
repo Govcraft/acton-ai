@@ -69,6 +69,7 @@
 
 mod bash;
 mod calculate;
+mod edit_feedback;
 mod edit_file;
 mod expression;
 mod get_context_remaining;
