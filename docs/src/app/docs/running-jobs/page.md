@@ -79,6 +79,16 @@ Use TOML booleans, numbers, arrays and inline tables. Plain strings work too. Qu
 
 `chat`, `run-job`, `heartbeat` and `config` load these edits. `session` accepts edits to `persistence.db_path`. Use `--file` for audit queries and `--socket` for runtime controls.
 
+## Send images with a job
+
+Add `--image PATH` to send an image with the job's message. Repeat it for more images. The files must be JPEG, PNG, GIF or WebP, and the model has to accept images. A path that cannot be read stops the job before any request is made.
+
+```sh
+acton-ai --config jobs.toml run-job describe --image chart.png < question.txt
+```
+
+A [record](#keep-a-record-of-each-attempt) of the run keeps the images, so the record alone shows what the model was sent.
+
 ## Keep a record of each attempt
 
 Add `--record runs/` to write everything an attempt did to a JSON file in `runs/`: each request and reply, each tool call and whether it was approved, tokens, cost, timing, and the configuration in force after `--set` and `--unset`. An attempt that starts and then fails leaves a record too. Set `record = "runs"` under `[cli]` to record every run.

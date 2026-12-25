@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// The type of LLM provider to use.
+///
+/// More kinds may be added, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ProviderType {
     /// Anthropic Claude API
     #[default]
@@ -17,6 +20,15 @@ pub enum ProviderType {
         /// Base URL for the API (e.g., "http://localhost:11434/v1" for Ollama)
         base_url: String,
     },
+    /// A client the application supplies itself, as an implementation of
+    /// [`LLMClient`](crate::LLMClient).
+    ///
+    /// The configuration then describes everything around the client (the
+    /// model name reported in usage and records, rate limits, retries, the
+    /// circuit breaker, failover) while the client decides how a request
+    /// reaches a model. [`build_client`](crate::build_client) cannot build
+    /// one and says so.
+    Custom,
 }
 
 impl ProviderType {
@@ -486,6 +498,45 @@ impl ProviderConfig {
             api_version: "2023-06-01".to_string(),
             timeout: Duration::from_secs(120),
             rate_limit: RateLimitConfig::default(),
+            retry: RetryConfig::default(),
+            extra_body: ExtraBody::default(),
+            sampling: SamplingParams::default(),
+            streaming: default_streaming(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            failover: Vec::new(),
+            fallback_model: None,
+        }
+    }
+
+    /// Creates a configuration for a client the application supplies.
+    ///
+    /// Use it with a runtime that accepts an
+    /// [`LLMClient`](crate::LLMClient) of your own. There is no API key, no
+    /// base URL and no rate limit to start with; the model name is what
+    /// usage reports and run records will show, and what price tables are
+    /// looked up by.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use acton_llm::{ProviderConfig, ProviderType};
+    ///
+    /// let config = ProviderConfig::custom("my-model");
+    /// assert_eq!(config.provider_type, ProviderType::Custom);
+    /// assert_eq!(config.model, "my-model");
+    /// ```
+    #[must_use]
+    pub fn custom(model: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Custom,
+            openai_extensions: false,
+            api_key: String::new(),
+            model: model.into(),
+            max_tokens: 4096,
+            base_url: String::new(),
+            api_version: String::new(),
+            timeout: Duration::from_secs(300),
+            rate_limit: RateLimitConfig::unlimited(),
             retry: RetryConfig::default(),
             extra_body: ExtraBody::default(),
             sampling: SamplingParams::default(),

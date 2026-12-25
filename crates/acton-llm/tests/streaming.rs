@@ -1,6 +1,8 @@
 #![cfg(feature = "transport")]
 
-use acton_llm::{build_client, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason};
+use acton_llm::{
+    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason,
+};
 use axum::{routing::post, Router};
 use futures::TryStreamExt;
 use serde_json::json;
@@ -15,7 +17,7 @@ async fn events_from(body: String) -> Result<Vec<LLMStreamEvent>, LLMError> {
 
     let client = build_client(&ProviderConfig::ollama("local").with_base_url(url))?;
     let events = client
-        .send_streaming_request(&[Message::user("echo")], None, None, None)
+        .send_streaming_request(ClientRequest::new(&[Message::user("echo")]))
         .await?
         .try_collect()
         .await;

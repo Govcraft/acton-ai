@@ -2,7 +2,8 @@
 #![cfg(feature = "transport")]
 
 use acton_llm::{
-    build_client, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason, Usage,
+    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason,
+    Usage,
 };
 use axum::{response::IntoResponse, routing::post, Json, Router};
 use futures::StreamExt;
@@ -40,7 +41,7 @@ async fn check_both(
 ) -> Result<(), LLMError> {
     let client = build_client(&config)?;
     let messages = [Message::user("Hello")];
-    let reply = client.send_request(&messages, None, None, None).await?;
+    let reply = client.send_request(ClientRequest::new(&messages)).await?;
     assert_eq!(reply.content, "answer");
     assert_eq!(
         reply.reasoning,
@@ -50,7 +51,7 @@ async fn check_both(
     assert_eq!(reply.stop_reason, StopReason::EndTurn);
 
     let mut stream = client
-        .send_streaming_request(&messages, None, None, None)
+        .send_streaming_request(ClientRequest::new(&messages))
         .await?;
     let mut fragments = Vec::new();
     let mut answer = String::new();

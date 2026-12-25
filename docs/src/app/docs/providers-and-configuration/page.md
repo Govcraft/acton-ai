@@ -12,6 +12,7 @@ acton-ai supports multiple LLM providers and can be configured programmatically,
 | **OpenAI** (GPT) | `ProviderConfig::openai(key)` | Yes | Default model: `gpt-4o` |
 | **Ollama** (local) | `ProviderConfig::ollama(model)` | No | Default URL: `http://localhost:11434/v1` |
 | **OpenAI-compatible** | `ProviderConfig::openai_compatible(url, model)` | No | Works with vLLM, LocalAI, LiteLLM, etc. |
+| **Your own client** | `ProviderConfig::custom(model)` with `provider_client(..)` | No | Any `LLMClient` you implement. See [Custom Model Clients](/docs/custom-model-clients). |
 
 All providers use the same streaming and tool-calling interface. You can switch between them without changing your application code.
 
@@ -295,6 +296,65 @@ For a stream, collect `LLMStreamEvent::Reasoning { text }` fragments in order, s
 OpenAI-compatible servers can send `reasoning_content` or `reasoning`. The client takes the first nonempty value in that order. Anthropic can return `thinking` blocks. The client excludes signatures and redacted blocks. A provider may withhold reasoning even when it reports a token count.
 
 `Usage.reasoning_tokens` defaults to zero when the provider omits the breakdown. The count is already included in `output_tokens` and `total_tokens()`. Use the totals directly for cost accounting.
+
+## Sending images
+
+A message can carry images along with its text. Both built-in clients send them, and a [custom client](/docs/custom-model-clients) receives them as parts of the message.
+
+```rust
+use acton_ai::prelude::*;
+
+let response = runtime
+    .prompt("What does this chart show?")
+    .image(Image::from_file("chart.png")?)
+    .collect()
+    .await?;
+```
+
+Call `.image()` once per image. To place images between pieces of text, build the content yourself and pass it to `prompt()` or to a conversation:
+
+```rust
+let content = Content::from("Compare the first chart")
+    .image(Image::from_file("q1.png")?)
+    .text("with the second one.")
+    .image(Image::from_file("q2.png")?);
+
+let response = conversation.send(content).await?;
+```
+
+A conversation keeps images in its history, so later messages can refer to them, and each later request sends them again.
+
+### Where an image comes from
+
+| Constructor | Use it for |
+|---|---|
+| `Image::from_file(path)` | A file. The media type is read from the file's first bytes, not its name. |
+| `Image::from_bytes(media_type, &bytes)` | Bytes you already hold |
+| `Image::from_base64(media_type, data)` | Data that is already base64 |
+| `Image::from_url(url)` | An address the provider fetches itself |
+
+Inline images must be JPEG, PNG, GIF or WebP, for every provider including a custom client. A prompt with any other media type fails with an error that names the type, before anything is sent, and does not count against the provider's circuit breaker. A conversation does not keep a message that was refused this way. Anthropic and OpenAI fetch an image from a URL. Ollama and most local servers do not, so send those an inline image.
+
+`image.with_detail(ImageDetail::Low)` asks an OpenAI-compatible model to look less closely and spend fewer tokens. `ImageDetail::Original` keeps the image at its own dimensions on OpenAI models that support it. Anthropic ignores the setting.
+
+Images belong in user messages. A system or assistant message with an image is refused. Whether a model accepts images at all is up to the model: one that cannot see answers with the provider's own error.
+
+### From the command line
+
+`chat` and `run-job` take `--image PATH`, which can be repeated. The images are sent before the message text.
+
+```sh
+acton-ai chat --message "What is in this screenshot?" --image screen.png
+acton-ai run-job review --image before.png --image after.png --record runs/ < notes.txt
+```
+
+### Images and limits
+
+- **Context window.** The conversation's token estimate counts each image as 1,600 tokens, whatever its size. Providers charge by pixel dimensions, which the runtime does not read. The figure suits a typical image on older models and is low for large images on newer ones: Claude 4.7 and later can use up to 4,784 tokens for one image. Raise it with `CharRatioEstimator::default().with_image_tokens(n)` or `TiktokenEstimator::with_image_tokens` if you send large images to those models.
+- **The newest message is always sent.** When history is trimmed to fit, older exchanges are dropped first. The message being answered is sent even when its own estimate exceeds the budget, and the provider decides whether it is too large.
+- **Compaction.** When history is summarized, an image is described to the summarizer as a placeholder such as `[image: image/png, 412 KB]`. The summary does not contain the image.
+- **Storage.** Sessions, checkpoints and run records keep images inline, as base64. A run record with images can be read back exactly as it was sent, and is as large as its images.
+- **Checkpoints.** A turn's fingerprint covers its images, so resuming with a different image is refused as a different prompt.
 
 ## Context window size
 

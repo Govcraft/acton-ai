@@ -26,7 +26,7 @@ use crate::cli::output::OutputWriter;
 use crate::cli::trust::Trust;
 use crate::cli::ConfigSource;
 use crate::config;
-use crate::facade::ActonAI;
+use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence::{initialize_schema, open_database};
 use crate::memory::PersistenceConfig;
 use crate::tools::builtins::BuiltinTools;
@@ -101,12 +101,62 @@ impl CliRuntime {
 
     /// Launch with an optional list of the exact tool names a job requested.
     pub(super) async fn from_config(
+        config: config::ActonAIConfig,
+        config_path: Option<&PathBuf>,
+        provider_override: Option<&str>,
+        skill_paths: &[PathBuf],
+        tools: Option<&[&str]>,
+        trust: &Trust,
+    ) -> Result<Self, CliError> {
+        Self::from_config_with(
+            config,
+            config_path,
+            provider_override,
+            skill_paths,
+            tools,
+            trust,
+            |builder| builder,
+        )
+        .await
+    }
+
+    /// As [`new`](Self::new), with a last word on the builder before launch.
+    ///
+    /// `customize` runs after the config file, the provider override, and the
+    /// CLI's own settings are applied, so what it sets wins. `serve` uses it to
+    /// subscribe to ticks and to name the tick journal.
+    pub async fn with_builder<'a>(
+        config_path: impl Into<ConfigSource<'a>>,
+        provider_override: Option<&str>,
+        skill_paths: &[PathBuf],
+        trust: &crate::cli::trust::TrustArgs,
+        customize: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
+    ) -> Result<Self, CliError> {
+        let source = config_path.into();
+        let (config, _, _) = Self::load_config(source)?;
+        // Nobody is at the terminal for the commands that launch this way.
+        let trust = Trust::resolve(trust, config.cli.as_ref(), false)?;
+        Self::from_config_with(
+            config,
+            source.explicit,
+            provider_override,
+            skill_paths,
+            None,
+            &trust,
+            customize,
+        )
+        .await
+    }
+
+    /// The launch behind every constructor.
+    async fn from_config_with(
         mut config: config::ActonAIConfig,
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
         tools: Option<&[&str]>,
         trust: &Trust,
+        customize: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
     ) -> Result<Self, CliError> {
         if config.providers.is_empty() {
             crate::cli::first_run::provider_from_environment(&mut config)?;
@@ -208,6 +258,7 @@ impl CliRuntime {
         // has already run a tool has already changed the world. Nothing here
         // needs a socket — the gate is in-process state.
         builder = builder.drain_on_sigterm();
+        builder = customize(builder);
 
         let ai = builder.launch().await?;
 
