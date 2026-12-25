@@ -71,7 +71,17 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
 
     use landlock::{Access, AccessFs, Ruleset, RulesetAttr, RulesetStatus, ABI};
 
-    let abi = ABI::V1;
+    // The newest file rights this ruleset knows how to grant. The first
+    // version of landlock cannot refuse `truncate(2)` or a rename across
+    // directories, so pinning to it left a child able to empty a file it
+    // could not open. The landlock crate drops whatever the running kernel
+    // is too old to enforce, so asking for more than it has is safe: an
+    // older kernel gets the boundary it can give, never an error.
+    //
+    // Stops at V3 on purpose. Later versions add rights over network ports
+    // and device ioctls, which this ruleset neither grants nor means to
+    // refuse.
+    let abi = ABI::V3;
     let read_paths: &[&str] = &[
         "/usr",
         "/lib",
@@ -98,7 +108,9 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     let proc_paths: &[&str] = &["/proc"];
 
     let read_access = AccessFs::from_read(abi);
-    let device_access = AccessFs::ReadFile | AccessFs::WriteFile;
+    // `Truncate` because a shell opens `> /dev/null` with `O_TRUNC`, which a
+    // kernel that enforces the right would otherwise refuse.
+    let device_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
     let rw_access = AccessFs::from_all(abi);
 
     let mut ruleset = match Ruleset::default()
