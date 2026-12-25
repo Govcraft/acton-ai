@@ -384,6 +384,22 @@ A larger window takes more memory. Measured with `qwen3:4b` (Q4_K_M) on Ollama 0
 
 Settling the window loads the model, so the first launch waits as long as the model takes to load: once for the server's own size and once more when a larger one is asked for. The log says what the launch is waiting for after two seconds. Later launches find the model loaded and wait for nothing.
 
+The launch waits 75 seconds at most, or as long as `ActonAIBuilder::model_wait` says. If the server has not settled a window by then, the launch goes on with the 8192 tokens it assumes for a model it knows nothing about, says so, and asks the model for that size on every request. Whatever the server settles afterwards is not used until the next launch, so the history is never trimmed to one size while the model is loaded with another.
+
+An application that draws its own screen can take these messages in place of the log's warnings. `ActonAIBuilder::launch_reporter` hands it a `LaunchEvent::Waiting` once a provider's server has been waited on for two seconds, and a `LaunchEvent::Notice` for each thing there is to say about the window that was settled: a smaller one than asked for, one the server did not settle in time, or one too small to work in comfortably. Each carries a plain sentence to print. `ActonAI::launch_notices(provider)` returns the notices again later. With a reporter set, the log keeps the same words at debug level.
+
+```rust
+let ai = ActonAI::builder()
+    .app_name("chat")
+    .from_config()?
+    .launch_reporter(|event| match event {
+        LaunchEvent::Waiting { text, .. } | LaunchEvent::Notice { text, .. } => eprintln!("{text}"),
+        _ => {}
+    })
+    .launch()
+    .await?;
+```
+
 To see what was settled, read the `context window resolved` log line, or call `ActonAI::context_window_for(provider)`.
 
 ### What is sent
