@@ -70,6 +70,7 @@ harbor run -d terminal-bench@2.0 \
     -m local/my-model \
     --ak api_base=http://127.0.0.1:8080/v1 \
     --ak api_key_env=LOCAL_KEY \
+    --ak context_window=32768 \
     --extra-docker-compose host-net.yaml
 ```
 
@@ -87,6 +88,7 @@ Each is passed as `--ak name=value`.
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
 | `max_tool_rounds` | `100` | How many times the model may ask for tools before the run stops. |
 | `max_tokens` | acton-ai's own, 4096 | The most tokens the model may write in one reply. Raise it for a model that writes long files in one go. |
+| `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it, so set it for a model of your own. For `ollama/...` the default is acton-ai's own 8192, because an Ollama server cuts a longer prompt short without an error. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
 | `workspace` | the task's working directory | The directory acton-ai's file tools are confined to. Shell commands are not confined. |
 | `input_price`, `output_price` | none | What the model costs, in dollars per million tokens. With both, the run's cost is in the trajectory and Harbor reports it. Without them no cost is reported. |

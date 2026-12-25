@@ -35,6 +35,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answer and fails that answer. The default is 120.
 - The Harbor adapter takes `--ak max_tokens=N`, and passes the task's
   instruction to the run as a file, so an instruction of any length works.
+- The Harbor adapter tells the run how much context the model has, from
+  LiteLLM's table of models, or `--ak context_window=N`. Every run used
+  acton-ai's 8192-token default before, so a longer task lost its tool output
+  whatever the model.
 - A tool can return images to the model. Build the result with
   `tools::ToolOutput`. Images in an MCP tool's result reach the model as
   images; they were sent as base64 text. Both built-in clients and custom

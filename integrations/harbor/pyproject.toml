@@ -5,7 +5,7 @@ description = "Run acton-ai as an agent in Harbor"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
-dependencies = ["harbor>=0.31"]
+dependencies = ["harbor>=0.31", "litellm"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
