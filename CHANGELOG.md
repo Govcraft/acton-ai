@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file. The project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- The [crash recovery example](examples/crash_recovery.rs) kills an agent
+  mid-task, restarts it and checks the result: no finished tool call ran
+  twice, the audit trail verifies and the spending cap refuses. It runs
+  without a model, and it reports one limit: a budget is counted per process,
+  so a restart does not count what was spent before it.
+
 ## 0.42.0 - 2026-12-21
 
 ### Added
