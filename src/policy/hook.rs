@@ -33,6 +33,15 @@ pub struct ToolInvocation {
     pub correlation_id: CorrelationId,
     /// The turn the call belongs to.
     pub turn_id: TurnId,
+    /// The [`Agent`](crate::agent::Agent) whose turn is asking, by the name
+    /// in its config. `None` when no agent runs the turn.
+    pub agent: Option<String>,
+    /// The turn that delegated this one through a
+    /// [`Delegate`](crate::agent::Delegate). `None` for a turn a caller
+    /// started itself.
+    ///
+    /// A hook that asks a person can use it to say whose request led here.
+    pub delegated_by: Option<TurnId>,
 }
 
 /// What an approval hook decided.
@@ -115,6 +124,8 @@ mod tests {
             tool_call_id: "toolu_01".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            agent: None,
+            delegated_by: None,
         }
     }
 

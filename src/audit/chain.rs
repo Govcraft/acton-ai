@@ -69,6 +69,8 @@ mod tests {
             duration_ms: index,
             response_size_bytes: Some(4),
             resumed: false,
+            agent: None,
+            delegated_by: None,
         }
     }
 

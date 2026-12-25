@@ -177,8 +177,8 @@ pub mod prelude {
 
     // Low-level API (for advanced use cases)
     pub use crate::agent::{
-        Agent, AgentConfig, AgentState, DelegatedTask, DelegatedTaskState, DelegationTracker,
-        IncomingTaskInfo,
+        AddDelegate, Agent, AgentConfig, AgentState, Delegate, DelegateAdded, DelegatedTask,
+        DelegatedTaskState, DelegationTracker, IncomingTaskInfo,
     };
     pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
