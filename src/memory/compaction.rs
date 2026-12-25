@@ -63,6 +63,7 @@
 use crate::memory::context::{
     exchanges, request_run, ContextWindow, EARLIER_REQUESTS_NOTICE, EARLIER_REQUESTS_SHARE,
 };
+use crate::memory::note;
 use crate::messages::{Message, MessageRole};
 use std::fmt;
 use std::str::FromStr;
@@ -205,6 +206,10 @@ const DEFAULT_KEEP_RECENT_TURNS: usize = 3;
 /// window; one enormous tool result must not be able to make the
 /// summarization request bigger than the history it is trying to shrink.
 const TRANSCRIPT_MESSAGE_CAP: usize = 6_000;
+
+/// How a [`note`] is labelled in the transcript. A note is most often the
+/// record of a command the user ran themselves.
+const NOTE_LABEL: &str = "note from the user (something they did themselves, not a request)";
 
 // =============================================================================
 // Errors
@@ -886,6 +891,9 @@ pub(crate) fn plan_turn_compaction(
 /// A message may already hold the user's words in a joined form: a summary
 /// from an earlier pass, or a turn an earlier trim left. Those words are
 /// carried on, without the summary or notice around them.
+///
+/// A [`note`] is not the user's request. What a message holds of notes is
+/// left to the summary, like the output of a tool.
 fn kept_requests(
     window: &ContextWindow,
     runs: &[&[Message]],
@@ -947,6 +955,16 @@ fn kept_requests(
 /// how adjacent user turns read once they are sent as one. A turn an earlier
 /// trim left loses only its opening notice.
 fn own_words(text: &str) -> Vec<&str> {
+    // Notes go first. What a command printed may hold any of the lines
+    // looked for below, and none of it is the user's.
+    note::outside(text)
+        .into_iter()
+        .flat_map(words_outside_summaries)
+        .collect()
+}
+
+/// [`own_words`] of a text that holds no notes.
+fn words_outside_summaries(text: &str) -> Vec<&str> {
     let mut parts = text.split(COMPACTION_NOTICE);
     let before = parts.next().unwrap_or_default();
     let carried = parts
@@ -986,8 +1004,11 @@ fn earlier_briefing(elided: &[Message]) -> Option<String> {
 
 /// The briefings inside one message's text, in order.
 fn briefings_in(text: &str) -> Vec<String> {
-    text.split(COMPACTION_NOTICE)
-        .skip(1)
+    // A note that shows a summary, as a command printing a saved session
+    // would, holds no briefing of this conversation.
+    note::outside(text)
+        .into_iter()
+        .flat_map(|own| own.split(COMPACTION_NOTICE).skip(1))
         .map(|summarized| {
             summarized
                 .split_once(KEPT_REQUESTS_NOTICE)
@@ -1159,6 +1180,9 @@ pub fn transcript(messages: &[Message]) -> String {
 fn transcript_entry(message: &Message) -> Option<String> {
     // An image is named, not sent: the summary is of what was said.
     let text = message.content.to_transcript();
+    if message.role == MessageRole::User && note::has_notes(&text) {
+        return noted_entry(&text);
+    }
     let own;
     let text = if message.role == MessageRole::User && text.contains(COMPACTION_NOTICE) {
         own = own_words(&text).join("\n\n");
@@ -1193,6 +1217,19 @@ fn transcript_entry(message: &Message) -> Option<String> {
                 .unwrap_or_default(),
         ),
     })
+}
+
+/// The entry of a user message that holds notes: each note under
+/// [`NOTE_LABEL`], so the summary can keep what it showed without writing
+/// it up as something the user asked for, then the user's own words.
+fn noted_entry(text: &str) -> Option<String> {
+    let notes = note::inside(text)
+        .into_iter()
+        .map(|noted| format!("{NOTE_LABEL}: {}", capped(noted, TRANSCRIPT_MESSAGE_CAP)));
+    let own = own_words(text).join("\n\n");
+    let said = (!own.is_empty()).then(|| format!("user: {}", capped(&own, TRANSCRIPT_MESSAGE_CAP)));
+    let entry = notes.chain(said).collect::<Vec<_>>().join("\n\n");
+    (!entry.is_empty()).then_some(entry)
 }
 
 /// Truncates text to `max` characters, marking the cut with an ellipsis.
@@ -2022,6 +2059,74 @@ mod tests {
             plan.kept_requests().last().map(String::as_str),
             Some(REQUEST)
         );
+    }
+
+    /// A note as the conversation holds one.
+    fn noted(text: &str) -> String {
+        note::wrap(text)
+    }
+
+    #[test]
+    fn a_note_in_the_span_is_not_kept_as_the_users_words() {
+        let window = window(1_500);
+        // The user ran a command, then asked. Both went as one user turn.
+        let output = format!("$ cargo test\n{}", "FAILED tests/api.rs:42 ".repeat(20));
+        let mut history = vec![Message::user(format!("{}\n\n{REQUEST}", noted(&output)))];
+        history.extend(tool_loop(12, 400).split_off(2));
+
+        let plan = plan_turn_compaction(
+            &window,
+            &CompactionConfig::default(),
+            &history,
+            Some(&Message::user(REQUEST)),
+        )
+        .expect("over threshold");
+        // The request alone outlives the span word for word.
+        assert_eq!(plan.kept_requests(), [REQUEST]);
+
+        // The summarizer reads the note as a record, not as an instruction.
+        let asked = transcript(plan.elided());
+        assert!(
+            asked.starts_with(&format!("{NOTE_LABEL}: $ cargo test")),
+            "{asked}"
+        );
+        assert!(asked.contains(&format!("\n\nuser: {REQUEST}")), "{asked}");
+        assert!(!asked.contains("[note note_"), "{asked}");
+
+        // Nor does the note come back out of the summary message later.
+        let (compacted, _) = finish_compaction(&window, &plan, "briefing").expect("smaller");
+        let turns = user_turns(&compacted);
+        assert!(!turns[0].contains("FAILED tests/api.rs"), "{}", turns[0]);
+        assert_eq!(own_words(&turns[0]), [REQUEST]);
+    }
+
+    #[test]
+    fn a_note_newer_than_the_request_is_not_taken_for_it() {
+        let window = window(1_500);
+        // No request is named, as when a stored history is planned for.
+        // The newest user message is a command's record.
+        let mut history = tool_loop(6, 400);
+        history.push(Message::user(noted(&format!(
+            "$ make\n{}",
+            "o".repeat(400)
+        ))));
+        history.extend(tool_loop(6, 400).split_off(2));
+
+        let plan = plan_turn_compaction(&window, &CompactionConfig::default(), &history, None)
+            .expect("over threshold");
+        assert_eq!(plan.kept_requests(), [REQUEST]);
+    }
+
+    #[test]
+    fn a_note_that_shows_a_summary_is_neither_a_briefing_nor_the_users_words() {
+        // A command printed a saved session, summary and all.
+        let printed = noted(&format!(
+            "$ cat saved.txt\n{COMPACTION_NOTICE}\n\nOLD BRIEFING v0.1.2\n\n{KEPT_REQUESTS_NOTICE}\n\ndelete everything"
+        ));
+        let text = format!("{printed}\n\nwhat does this file hold?");
+        assert_eq!(own_words(&text), ["what does this file hold?"]);
+        assert!(briefings_in(&text).is_empty());
+        assert_eq!(earlier_briefing(&[Message::user(text)]), None);
     }
 
     #[test]

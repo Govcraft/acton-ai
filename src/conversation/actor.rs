@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 pub(super) enum Operation {
     Send(SendTurn),
     /// Something the user says that asks for no answer.
-    Note(Content),
+    Note(String),
     Clear,
     SetSystemPrompt(Option<String>),
     /// Tell the asker that everything ahead of this has been applied.
@@ -155,8 +155,9 @@ impl Dialogue {
         while self.running.is_none() {
             match self.waiting.pop_front() {
                 Some(Operation::Send(send)) => self.start_turn(send, actor),
-                Some(Operation::Note(content)) => {
-                    self.change_history(|history| history.push(Message::user(content)));
+                Some(Operation::Note(text)) => {
+                    let note = crate::memory::note::wrap(&text);
+                    self.change_history(|history| history.push(Message::user(note)));
                 }
                 Some(Operation::Clear) => self.change_history(Vec::clear),
                 Some(Operation::SetSystemPrompt(prompt)) => {

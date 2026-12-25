@@ -58,6 +58,7 @@ mod error;
 mod fact_store;
 mod fact_tools;
 pub mod facts;
+pub mod note;
 pub mod persistence;
 mod store;
 

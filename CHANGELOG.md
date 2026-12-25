@@ -20,6 +20,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model is given the start and the end of the output, at most a sixteenth of
   its context window. See
   [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
+- A note is told apart from a request when a history is trimmed or
+  summarized. `Conversation::note` now takes text and wraps it in two marked
+  lines that share an identifier (`memory::note`). A request sent with a note
+  is kept as the request alone, a message that is only notes is never kept as
+  an earlier request or taken for the turn's request, and the summarizer
+  reads a note under a label of its own. A note is cut to 16,000 bytes when
+  it is added.
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
   reads it with the next message.
