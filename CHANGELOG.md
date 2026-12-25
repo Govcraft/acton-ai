@@ -38,7 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Harbor adapter tells the run how much context the model has, from
   LiteLLM's table of models, or `--ak context_window=N`. Every run used
   acton-ai's 8192-token default before, so a longer task lost its tool output
-  whatever the model.
+  whatever the model. With `--ak api_base=...` it sets none, and acton-ai
+  asks that server what the model is loaded with.
 - The context window is sized to the model without any setting. It was 8192
   tokens for every model, so `chat`, `run-job` and `eval` dropped tool output
   after a few rounds whatever the model could hold. Models served by their

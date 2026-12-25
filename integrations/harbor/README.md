@@ -98,7 +98,7 @@ Each is passed as `--ak name=value`.
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
 | `max_tool_rounds` | `100` | How many times the model may ask for tools before the run stops. |
 | `max_tokens` | acton-ai's own, 4096 | The most tokens the model may write in one reply. Raise it for a model that writes long files in one go. |
-| `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it, so set it for a model of your own. For `ollama/...` the default is acton-ai's own 8192, because an Ollama server cuts a longer prompt short without an error. |
+| `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it. With `api_base` or `ollama/...` nothing is set: acton-ai asks the server what the model is loaded with, which llama.cpp, Ollama, LM Studio, vLLM and OpenRouter all report. A server that does not say leaves the run with 8192 tokens and a warning in its log, so set this for one. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
 | `workspace` | the task's working directory | The directory acton-ai's file tools are confined to. Shell commands are not confined. |
 | `input_price`, `output_price` | none | What the model costs, in dollars per million tokens. With both, the run's cost is in the trajectory and Harbor reports it. Without them no cost is reported. |
