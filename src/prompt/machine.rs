@@ -303,6 +303,9 @@ pub(super) enum Command {
         dispatch: usize,
         messages: Vec<Message>,
         tool_choice: Option<ToolChoice>,
+        /// The most the reply may take beside this prompt, where the
+        /// provider's window is known.
+        reply_limit: Option<usize>,
     },
     /// Let this much time pass.
     BackOff(Duration),
@@ -623,17 +626,27 @@ impl TurnMachine {
     /// gets a fitted copy. The turn's own history is left as it is: failing
     /// over must not decide what the turn remembers.
     fn messages_for(&self, candidate: usize) -> Vec<Message> {
-        let window = candidate
-            .checked_sub(1)
-            .and_then(|index| self.config.failover_windows.get(index))
-            .and_then(Option::as_ref);
-        match window {
+        match self.window_of(candidate) {
             Some(window)
-                if window.estimate_total_tokens(&self.messages) > window.available_tokens() =>
+                if candidate > 0
+                    && window.estimate_total_tokens(&self.messages) > window.available_tokens() =>
             {
                 window.fit_turn(&self.messages, self.request.as_ref())
             }
             _ => self.messages.clone(),
+        }
+    }
+
+    /// The window of the provider at `candidate`: the caller's own first,
+    /// then the failover chain's.
+    fn window_of(&self, candidate: usize) -> Option<&ContextWindow> {
+        match candidate.checked_sub(1) {
+            None => self.config.window.as_ref(),
+            Some(index) => self
+                .config
+                .failover_windows
+                .get(index)
+                .and_then(Option::as_ref),
         }
     }
 
@@ -647,10 +660,18 @@ impl TurnMachine {
         // Counted here so a turn refused by its budget reports only the
         // requests that went out.
         self.dispatches += 1;
+        let messages = self.messages_for(walk.candidate);
+        // The reply gets what this prompt leaves of the window. Early in a
+        // session that is the provider's whole limit; beside a full history
+        // it is the share the window keeps for it.
+        let reply_limit = self
+            .window_of(walk.candidate)
+            .map(|window| window.reply_room(&messages));
         let command = Command::Dispatch {
             candidate: walk.candidate,
             dispatch: self.dispatches,
-            messages: self.messages_for(walk.candidate),
+            messages,
+            reply_limit,
             // Constrained only while extracting: a plain prompt sends no
             // `tool_choice` at all.
             tool_choice: self
@@ -1309,6 +1330,65 @@ mod tests {
         let first = command(machine.step(Event::Started));
         assert!(matches!(first, Command::Admit { candidate: 0 }));
         machine
+    }
+
+    #[test]
+    fn a_round_asks_for_no_longer_a_reply_than_its_prompt_leaves() {
+        use crate::memory::ContextWindowConfig;
+        let window = |max_tokens: usize| {
+            ContextWindow::new(ContextWindowConfig {
+                max_tokens,
+                reserved_for_response: max_tokens / 4,
+                ..ContextWindowConfig::default()
+            })
+        };
+        let mut config = config();
+        config.providers.push("backup".to_string());
+        config.window = Some(window(8_000));
+        config.failover_windows = vec![Some(window(4_000))];
+        let question = seed().messages;
+        let mut machine = start(config);
+
+        // The caller's provider: the window less the question.
+        let step = machine.step(Event::Admitted);
+        let Command::Dispatch { reply_limit, .. } = command(step) else {
+            panic!("expected a dispatch");
+        };
+        assert_eq!(
+            reply_limit,
+            Some(8_000 - window(8_000).estimate_total_tokens(&question))
+        );
+
+        // A failover target is measured against its own, smaller window.
+        let step = machine.step(Event::Unserved(Unserved::Unavailable("down".to_string())));
+        assert!(matches!(command(step), Command::Admit { candidate: 1 }));
+        let step = machine.step(Event::Admitted);
+        let Command::Dispatch {
+            candidate,
+            reply_limit,
+            ..
+        } = command(step)
+        else {
+            panic!("expected a dispatch");
+        };
+        assert_eq!(candidate, 1);
+        assert_eq!(
+            reply_limit,
+            Some(4_000 - window(4_000).estimate_total_tokens(&question))
+        );
+    }
+
+    #[test]
+    fn a_turn_with_no_window_leaves_the_reply_limit_to_the_provider() {
+        let mut machine = start(config());
+        let step = machine.step(Event::Admitted);
+        assert!(matches!(
+            command(step),
+            Command::Dispatch {
+                reply_limit: None,
+                ..
+            }
+        ));
     }
 
     #[test]

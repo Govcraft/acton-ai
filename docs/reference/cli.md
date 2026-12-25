@@ -128,6 +128,28 @@ A record is the same [run record](#record-a-run) that `run-job --record` writes,
 
 `acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
 
+### Run a command yourself
+
+In the interactive chat, start a line with `!` to run a shell command yourself, without going through the model:
+
+```text
+!git status
+!cargo test -p my-crate
+```
+
+The input box changes its mark and colour while it holds a command, and the status row says who will read the output.
+
+- **It runs as you.** The command runs in your shell (`$SHELL`, or `cmd.exe` on Windows), in the workspace, with your environment. The sandbox and the approval step are for the model's calls and don't apply. Only what you enter in the input box runs this way. Text from the model, a tool or a stored session never does.
+- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given up to about 10,000 characters of the output, from its start and its end, without colour codes. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`.
+- **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
+- **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
+- **While the model is working**, Enter queues the command like a message, and it runs when the turn ends. Press Esc first to run it now.
+- **Each command starts in the workspace.** A `cd` or `export` lasts for its own line: write `!cd docs && ls`.
+- **Nothing can be typed to the command.** A program that asks for a password, or opens an editor or a pager, has no keyboard here. One that takes over the whole screen, such as `vim` or `less`, is stopped with a message. Pagers are turned off for the command (`PAGER=cat`, and the same for `git`, `man` and `systemd`), so `!git log` prints. Run interactive programs in a terminal of their own.
+- **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
+
+The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, doesn't run commands.
+
 ## Jobs
 
 In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.

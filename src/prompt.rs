@@ -2250,6 +2250,7 @@ impl CompactionGate {
             tools: None,
             sampling: None,
             tool_choice: None,
+            max_tokens: None,
         };
 
         // The summary is set aside for like any other request. Checking
@@ -2322,6 +2323,8 @@ impl CompactionGate {
             return pass;
         };
 
+        use crate::memory::EarlierBriefingFate as Fate;
+        let earlier_summary = plan.earlier_briefing_after(&summary);
         tracing::info!(
             messages_before = outcome.messages_before,
             messages_after = outcome.messages_after,
@@ -2329,11 +2332,11 @@ impl CompactionGate {
             tokens_before = outcome.tokens_before,
             tokens_after = outcome.tokens_after,
             max_tokens = self.window.config().max_tokens,
+            earlier_summary = earlier_summary.as_str(),
             "compacted conversation history to stay within the context window",
         );
 
-        use crate::memory::EarlierBriefingFate as Fate;
-        match plan.earlier_briefing_after(&summary) {
+        match earlier_summary {
             Fate::None | Fate::Kept | Fate::Rewritten => {}
             Fate::KeptBesideALossyRewrite => tracing::warn!(
                 "the model was asked to fold the earlier summary into a new one and left \

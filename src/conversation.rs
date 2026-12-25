@@ -540,6 +540,28 @@ impl Conversation {
             .unwrap_or_else(|| Err(ActonAIError::runtime_shutdown()))
     }
 
+    /// Adds a user message to the history without sending it.
+    ///
+    /// For something the model should know and is not asked about, such as
+    /// what the user did outside the conversation. No request is made. The
+    /// model reads the note with the next message that is sent, ahead of
+    /// it in the same user turn.
+    ///
+    /// Awaiting this call enqueues the note. Like [`clear`](Self::clear), it
+    /// is applied after a send already in flight and before anything sent
+    /// afterwards; use [`sync`](Self::sync) to observe it in
+    /// [`history`](Self::history).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// conv.note("I ran `cargo test` myself: 3 tests failed.").await;
+    /// let response = conv.send("Why would they fail?").await?;
+    /// ```
+    pub async fn note(&self, content: impl Into<Content>) {
+        self.handle.send(Operation::Note(content.into())).await;
+    }
+
     /// Returns a snapshot of the conversation history.
     ///
     /// This is useful for:

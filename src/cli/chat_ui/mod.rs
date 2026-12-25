@@ -18,6 +18,7 @@ mod question;
 mod receipt;
 pub mod render;
 mod screen;
+mod shell;
 pub mod slash;
 pub mod spinner;
 pub mod style;
@@ -418,6 +419,18 @@ pub async fn run(
             theme: &theme,
             render_markdown,
         };
+
+        // Running a command of the person's own needs the screen that
+        // shows it as it runs. Sent on as a message, it would only confuse.
+        if shell::command_in(trimmed).is_some() {
+            println!(
+                "{}(running a command with ! needs the chat's input box, which this terminal \
+                 does not get: the line prompt is used when TERM is dumb or \
+                 ACTON_AI_CHAT_UI=classic){}",
+                theme.dim_open, theme.dim_close
+            );
+            continue;
+        }
 
         match slash::parse(trimmed) {
             slash::SlashAction::NotSlash => {
