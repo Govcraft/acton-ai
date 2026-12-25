@@ -1455,7 +1455,12 @@ async fn process_streaming_request(
                         // truncated answer with no error, the history would
                         // record it as final, and — because the round looked
                         // successful — no failover would be attempted.
-                        transient_error = e.is_transient().then(|| e.to_string());
+                        // A tool call with broken arguments is worth another
+                        // round too: the model is told what was wrong.
+                        let reason = e.to_string();
+                        transient_error = (e.is_transient()
+                            || crate::llm::describes_model_tool_fault(&reason))
+                        .then_some(reason);
                         stop_reason = StopReason::Error;
                         break;
                     }

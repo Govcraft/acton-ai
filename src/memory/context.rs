@@ -369,16 +369,41 @@ const EARLIER_REQUESTS_SHARE: usize = 4;
 
 /// The user's earlier messages that a trim keeps.
 struct EarlierRequests {
-    /// For each run before the newest user message, whether it is kept.
+    /// For each run before the request, whether it is kept.
     kept: Vec<bool>,
     /// Estimated tokens of the kept runs.
     tokens: usize,
 }
 
-/// The position of the newest user message among `runs`.
-fn newest_user_run(runs: &[&[Message]]) -> Option<usize> {
-    runs.iter()
-        .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
+/// The position among `runs` of the message that must be kept: `request` when
+/// it is there, and the newest user message otherwise.
+fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Option<usize> {
+    request
+        .and_then(|request| {
+            runs.iter()
+                .rposition(|run| run.iter().any(|message| is_request(message, request)))
+        })
+        .or_else(|| {
+            runs.iter()
+                .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
+        })
+}
+
+/// Whether `message` is `request`, as asked or as an earlier trim left it.
+///
+/// A trim that keeps nothing between the user's earlier messages and the
+/// request sends them as one user turn: the notice, those messages, then the
+/// request, and after it any note the loop wrote next. That turn is the
+/// request from then on.
+fn is_request(message: &Message, request: &Message) -> bool {
+    if message == request {
+        return true;
+    }
+    let (text, asked) = (message.text(), request.text());
+    message.role == MessageRole::User
+        && !asked.is_empty()
+        && text.starts_with(EARLIER_REQUESTS_NOTICE)
+        && text.contains(asked.as_ref())
 }
 
 /// Splits a history into runs that must not be broken apart.
@@ -556,6 +581,15 @@ impl ContextWindow {
     /// on one.
     #[must_use]
     pub fn fit_messages(&self, messages: &[Message]) -> Vec<Message> {
+        self.fit_turn(messages, None)
+    }
+
+    /// Fits a history like [`fit_messages`](Self::fit_messages), keeping
+    /// `request` in place of the newest user message.
+    ///
+    /// The prompt loop writes user messages of its own, such as a note about
+    /// a rejected tool call. The newest one is then not what the user asked.
+    pub(crate) fn fit_turn(&self, messages: &[Message], request: Option<&Message>) -> Vec<Message> {
         let available = self.available_tokens();
         let total = self.estimate_total_tokens(messages);
 
@@ -563,11 +597,15 @@ impl ContextWindow {
             messages.to_vec()
         } else {
             match self.config.truncation_strategy {
-                TruncationStrategy::KeepRecent => self.truncate_keep_recent(messages, available),
-                TruncationStrategy::KeepSystemAndRecent => {
-                    self.truncate_keep_system_and_recent(messages, available)
+                TruncationStrategy::KeepRecent => {
+                    self.truncate_keep_recent(messages, request, available)
                 }
-                TruncationStrategy::KeepEnds => self.truncate_keep_ends(messages, available),
+                TruncationStrategy::KeepSystemAndRecent => {
+                    self.truncate_keep_system_and_recent(messages, request, available)
+                }
+                TruncationStrategy::KeepEnds => {
+                    self.truncate_keep_ends(messages, request, available)
+                }
             }
         };
 
@@ -580,8 +618,8 @@ impl ContextWindow {
         run.iter().map(|msg| self.estimate_tokens(msg)).sum()
     }
 
-    /// Takes the newest user message, and whole exchanges from the end of
-    /// `runs` while they fit beside it.
+    /// Takes the request being worked on (see [`request_run`]), and whole
+    /// exchanges from the end of `runs` while they fit beside it.
     ///
     /// Exchanges from before that message are taken only when everything
     /// after it was, and only back to the first that does not fit. What the
@@ -592,10 +630,11 @@ impl ContextWindow {
     fn take_recent_exchanges(
         &self,
         runs: &[&[Message]],
+        request: Option<&Message>,
         available: usize,
         already_used: usize,
     ) -> Vec<Message> {
-        let Some(question) = newest_user_run(runs) else {
+        let Some(question) = request_run(runs, request) else {
             return self.take_from_end(runs, available, already_used).messages;
         };
         let (older, rest) = runs.split_at(question);
@@ -775,14 +814,20 @@ impl ContextWindow {
     }
 
     /// Truncation strategy: keep most recent messages.
-    fn truncate_keep_recent(&self, messages: &[Message], available: usize) -> Vec<Message> {
-        self.take_recent_exchanges(&exchanges(messages), available, 0)
+    fn truncate_keep_recent(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+        available: usize,
+    ) -> Vec<Message> {
+        self.take_recent_exchanges(&exchanges(messages), request, available, 0)
     }
 
     /// Truncation strategy: keep system message + recent messages.
     fn truncate_keep_system_and_recent(
         &self,
         messages: &[Message],
+        request: Option<&Message>,
         available: usize,
     ) -> Vec<Message> {
         if messages.is_empty() {
@@ -806,6 +851,7 @@ impl ContextWindow {
         let remaining_start = if result.is_empty() { 0 } else { 1 };
         result.extend(self.take_recent_exchanges(
             &exchanges(&messages[remaining_start..]),
+            request,
             available,
             total,
         ));
@@ -813,7 +859,12 @@ impl ContextWindow {
     }
 
     /// Truncation strategy: keep first and last messages.
-    fn truncate_keep_ends(&self, messages: &[Message], available: usize) -> Vec<Message> {
+    fn truncate_keep_ends(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+        available: usize,
+    ) -> Vec<Message> {
         if messages.is_empty() {
             return Vec::new();
         }
@@ -823,23 +874,23 @@ impl ContextWindow {
             return Vec::new();
         };
         let Some(last) = rest.last() else {
-            return self.truncate_keep_recent(messages, available);
+            return self.truncate_keep_recent(messages, request, available);
         };
 
         // What has to be sent whatever else is dropped: both ends, and the
-        // newest user message when it is neither of them.
-        let question = newest_user_run(rest).filter(|&index| index + 1 < rest.len());
+        // request when it is neither of them.
+        let question = request_run(rest, request).filter(|&index| index + 1 < rest.len());
         let first_tokens = self.estimate_run_tokens(first);
         let required = first_tokens
             + self.estimate_run_tokens(last)
             + question.map_or(0, |index| self.estimate_run_tokens(rest[index]));
         if required > available {
             // Can't even fit those, fall back to recent
-            return self.truncate_keep_recent(messages, available);
+            return self.truncate_keep_recent(messages, request, available);
         }
 
         let mut result = first.to_vec();
-        result.extend(self.take_recent_exchanges(rest, available, first_tokens));
+        result.extend(self.take_recent_exchanges(rest, request, available, first_tokens));
         result
     }
 
@@ -1489,6 +1540,34 @@ mod tests {
         }
     }
 
+    /// The prompt loop adds user messages too, and they must not take the
+    /// place of the one the user wrote.
+    #[test]
+    fn a_reminder_from_the_loop_does_not_replace_the_request() {
+        let request = msg(MessageRole::User, "THE TASK");
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(400, strategy);
+            let mut messages = long_run(40);
+            messages.push(msg(MessageRole::User, "Correct that call."));
+            messages.extend(tool_exchange("after", 200).split_off(1));
+
+            let fitted = window.fit_turn(&messages, Some(&request));
+            // It shares a user turn with the earlier question once the
+            // answer between them is gone.
+            assert!(
+                fitted.iter().any(|m| is_request(m, &request)),
+                "{strategy:?}: {fitted:#?}"
+            );
+            assert!(fitted.iter().any(|m| m.text() == "Correct that call."));
+            assert!(window.estimate_total_tokens(&fitted) <= 400, "{strategy:?}");
+            assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
+        }
+    }
+
     /// Fitting runs before every round, on what the last fitting left.
     #[test]
     fn the_request_survives_being_fitted_every_round() {
@@ -1627,6 +1706,89 @@ mod tests {
         }
         assert_eq!(fitted.last(), messages.last());
         assert!(window.estimate_total_tokens(&fitted) <= 2_000);
+    }
+
+    /// Both at once: the turn answers "continue", the loop then adds a note
+    /// of its own, and the session's first request is older than either.
+    /// Fitted every round on what the last fitting left, as the loop does.
+    #[test]
+    fn a_reminder_after_a_follow_up_costs_neither_it_nor_the_original_request() {
+        let request = msg(MessageRole::User, "continue");
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(600, strategy);
+            let mut history = session_with_a_follow_up(20);
+            history.push(msg(MessageRole::User, "Correct that call."));
+            for round in 0..40 {
+                history.extend(tool_exchange(&format!("c{round}"), 200).split_off(1));
+                history = window.fit_turn(&history, Some(&request));
+
+                let said: Vec<_> = history
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .map(Message::text)
+                    .collect();
+                let asked = said.iter().find(|text| text.contains("continue"));
+                assert!(asked.is_some(), "{strategy:?} round {round}: {said:?}");
+                assert!(
+                    said.iter()
+                        .any(|text| text.contains("THE ORIGINAL REQUEST")),
+                    "{strategy:?} round {round}: {said:?}"
+                );
+                assert_eq!(notices(&history), 1, "{strategy:?} round {round}");
+                assert!(
+                    window.estimate_total_tokens(&history) <= 600,
+                    "{strategy:?} round {round}"
+                );
+                assert!(
+                    tool_pairing_is_intact(&history),
+                    "{strategy:?} round {round}"
+                );
+            }
+            // The loop's note is an ordinary message: it goes when its turn
+            // comes, and the request does not go with it.
+            assert!(
+                !history.iter().any(|m| m.text() == "Correct that call."),
+                "{strategy:?}: {history:#?}"
+            );
+        }
+    }
+
+    /// A trim can leave the request in one user turn with the earlier
+    /// messages. That turn is too large for the earlier messages' share, so
+    /// it has to be known as the request or a later note from the loop
+    /// would cost the turn both.
+    #[test]
+    fn a_request_joined_to_earlier_messages_is_still_the_request() {
+        let window = tight_window(600, TruncationStrategy::KeepSystemAndRecent);
+        let original = format!("THE ORIGINAL REQUEST {}", "o".repeat(300));
+        let request = msg(MessageRole::User, &format!("FOLLOW UP {}", "f".repeat(300)));
+        let mut history = vec![
+            msg(MessageRole::System, "be careful"),
+            msg(MessageRole::User, &original),
+            msg(MessageRole::Assistant, &"w".repeat(4_000)),
+            request.clone(),
+        ];
+        for round in 0..30 {
+            if round == 5 {
+                history.push(msg(MessageRole::User, "Correct that call."));
+            }
+            history.extend(tool_exchange(&round.to_string(), 200).split_off(1));
+            history = window.fit_turn(&history, Some(&request));
+            let asked = history.iter().find(|m| m.text().contains("FOLLOW UP"));
+            let asked = asked.unwrap_or_else(|| panic!("round {round}: {history:#?}"));
+            assert!(
+                asked.text().contains("THE ORIGINAL REQUEST"),
+                "round {round}"
+            );
+            assert!(
+                window.estimate_total_tokens(&history) <= 600,
+                "round {round}"
+            );
+        }
     }
 
     /// A request that is kept with its reply needs no notice: nothing was

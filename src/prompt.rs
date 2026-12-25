@@ -131,6 +131,19 @@ fn tool_call_correction(reason: &str) -> Option<String> {
     // The provider's diagnostic, minus the transport framing this side
     // wrapped around it on the way up.
     let detail = reason.rsplit("mid-stream: ").next().unwrap_or(reason);
+    let detail = detail
+        .strip_prefix("failed to parse API response: ")
+        .unwrap_or(detail);
+
+    // serde's words for text that ends too soon. "Send valid JSON" would only
+    // get the same long call again, cut off in the same place.
+    if detail.contains("EOF while parsing") {
+        return Some(format!(
+            "Your previous response was cut off in the middle of a tool call, so \
+             the call did not run: {detail}. The reply probably reached its \
+             length limit. Do the work in smaller steps, with a shorter call."
+        ));
+    }
 
     if detail.contains("not in request.tools") {
         // Groq's message quotes the offending name: "attempted to call tool
@@ -2600,6 +2613,16 @@ mod tests {
         let reason = "streaming error: provider reported an error mid-stream: \
                       Failed to parse tool call arguments as JSON";
         assert!(tool_call_correction(reason).is_some());
+    }
+
+    #[test]
+    fn a_call_that_was_cut_off_asks_for_a_shorter_one() {
+        let reason = "failed to parse API response: tool call `bash` supplied unparseable \
+                      arguments: EOF while parsing a string at line 1 column 9750";
+        let correction = tool_call_correction(reason).expect("a cut-off call must correct");
+        assert!(correction.contains("shorter call"), "{correction}");
+        assert!(correction.contains("`bash`"), "{correction}");
+        assert!(!correction.contains("API response"), "{correction}");
     }
 
     #[test]

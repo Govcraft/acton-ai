@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct ScriptedToolCall {
     id: String,
     name: String,
-    arguments: Value,
+    /// The JSON text that goes on the wire, which need not parse.
+    arguments: String,
 }
 
 impl ScriptedToolCall {
-    fn new(id: &str, name: &str, arguments: Value) -> Self {
+    fn new(id: &str, name: &str, arguments: String) -> Self {
         Self {
             id: id.to_string(),
             name: name.to_string(),
@@ -81,7 +82,19 @@ impl Round {
     /// schema, so a test can also script a call that is wrong.
     pub fn tool_call(id: &str, name: &str, arguments: Value) -> Self {
         Self {
-            tool_calls: vec![ScriptedToolCall::new(id, name, arguments)],
+            tool_calls: vec![ScriptedToolCall::new(id, name, arguments.to_string())],
+            ..Self::default()
+        }
+    }
+
+    /// A round whose tool call stops partway through its arguments, as one
+    /// does when the reply reaches its token limit.
+    ///
+    /// `arguments` is the text the model got out before it was cut off.
+    pub fn cut_off_tool_call(id: &str, name: &str, arguments: &str) -> Self {
+        Self {
+            tool_calls: vec![ScriptedToolCall::new(id, name, arguments.to_string())],
+            finish_reason: Some("length".to_string()),
             ..Self::default()
         }
     }
@@ -192,7 +205,7 @@ impl Round {
     #[must_use]
     pub fn with_tool_call(mut self, id: &str, name: &str, arguments: Value) -> Self {
         self.tool_calls
-            .push(ScriptedToolCall::new(id, name, arguments));
+            .push(ScriptedToolCall::new(id, name, arguments.to_string()));
         self
     }
 
@@ -256,7 +269,7 @@ impl Round {
                             "name": call.name,
                             // The client accumulates `arguments` as a string
                             // and parses it once the round finishes.
-                            "arguments": call.arguments.to_string(),
+                            "arguments": call.arguments,
                         },
                     }]},
                 }],
@@ -302,7 +315,7 @@ impl Round {
                 json!({
                     "id": call.id,
                     "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments.to_string()},
+                    "function": {"name": call.name, "arguments": call.arguments},
                 })
             })
             .collect();

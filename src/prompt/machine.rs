@@ -30,7 +30,7 @@ use crate::checkpoint::{
 use crate::error::{ActonAIError, ProviderAttempt};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
 use crate::memory::{CompactionRecord, ContextWindow};
-use crate::messages::{Message, StopReason, ToolCall, ToolChoice, Usage};
+use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{inject_context_state, GET_CONTEXT_REMAINING_TOOL};
 use crate::tools::plan::{plan_from_tool_result, Plan};
@@ -395,6 +395,9 @@ pub(super) struct TurnMachine {
     config: TurnConfig,
     phase: Phase,
     messages: Vec<Message>,
+    /// What the user asked, which trimming the history must not lose. The
+    /// loop adds user messages of its own, so the newest is not always it.
+    request: Option<Message>,
     /// Rounds begun, which is what `max_rounds` bounds.
     rounds: usize,
     /// Requests sent, retries and summaries included.
@@ -420,6 +423,11 @@ impl TurnMachine {
         Self {
             config,
             phase: Phase::Ready(seed.interrupted),
+            request: seed
+                .messages
+                .iter()
+                .rfind(|message| message.role == MessageRole::User)
+                .cloned(),
             messages: seed.messages,
             rounds: seed.rounds_completed,
             dispatches: 0,
@@ -530,7 +538,7 @@ impl TurnMachine {
         if estimated <= window.available_tokens() {
             return;
         }
-        let fitted = window.fit_messages(&self.messages);
+        let fitted = window.fit_turn(&self.messages, self.request.as_ref());
         tracing::warn!(
             estimated_tokens = estimated,
             available_tokens = window.available_tokens(),
@@ -555,7 +563,7 @@ impl TurnMachine {
             Some(window)
                 if window.estimate_total_tokens(&self.messages) > window.available_tokens() =>
             {
-                window.fit_messages(&self.messages)
+                window.fit_turn(&self.messages, self.request.as_ref())
             }
             _ => self.messages.clone(),
         }
