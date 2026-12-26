@@ -1073,7 +1073,7 @@ pub async fn run(found: Found) -> Result<Outcome, ActonAIError> {
             std::io::stdout(),
             (usize::from(width), usize::from(height)),
             rows_below_the_cursor(height).min(FRAME_ROWS),
-            crate::cli::output::OutputWriter::use_colors(),
+            crate::cli::output::OutputWriter::use_colors_on_stdout(),
         )
         .with_violet(super::painter::terminal_shows_256_colors()),
         width: usize::from(width),
