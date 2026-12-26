@@ -481,8 +481,10 @@ pub async fn run(
         } = ctx.message().clone();
         let reply = ctx.reply_envelope();
         Reply::pending(async move {
-            let answer = question::ask(&invocation, leash).await;
-            reply.send(Answered { ticket, answer }).await;
+            let (answer, words) = question::ask(&invocation, leash).await;
+            let mut answered = Answered::new(ticket, answer);
+            answered.words = words;
+            reply.send(answered).await;
         })
     });
 

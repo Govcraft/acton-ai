@@ -433,6 +433,9 @@ pub struct ToolEnded {
     /// A redactor goes by the names of keys, so it does not find a secret
     /// inside a text.
     pub output: Option<serde_json::Value>,
+    /// Why the call did not run, when the gate refused it. `None` for a
+    /// call that ran, whether or not it then failed.
+    pub refused: Option<crate::policy::Refused>,
 }
 
 /// A request of a turn that reports to an actor has begun: the provider

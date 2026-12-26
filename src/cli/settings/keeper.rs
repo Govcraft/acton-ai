@@ -1139,7 +1139,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         Reply::pending(async move { asked.send(question).await })
     });
     keeper.mutate_on::<Answered>(|actor, ctx| {
-        let Answered { ticket, answer } = ctx.message();
+        let Answered { ticket, answer, .. } = ctx.message();
         let Some(asked) = actor.model.asking.take_if(|asked| asked.ticket == *ticket) else {
             return Reply::ready();
         };
@@ -1265,6 +1265,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
+                crate::config::redact::Keys::default(),
             )
             .await;
         let reach = Reach {
@@ -1320,6 +1321,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
+                crate::config::redact::Keys::default(),
             )
             .await;
         let config = crate::config::from_str(&text).expect("a configuration");
@@ -1353,7 +1355,7 @@ pub(crate) mod tests {
             let open = actor.model.open.take();
             Reply::pending(async move {
                 if let Some((ticket, asker)) = open {
-                    asker.send(Answered { ticket, answer }).await;
+                    asker.send(Answered::new(ticket, answer)).await;
                 }
             })
         });
@@ -1771,6 +1773,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
+                crate::config::redact::Keys::default(),
             )
             .await;
         let reach = Reach {

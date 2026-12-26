@@ -190,9 +190,15 @@ impl LiveScreen {
                         }
                     }
                 }
-                Effect::Answer { ticket, answer } => {
+                Effect::Answer {
+                    ticket,
+                    answer,
+                    words,
+                } => {
                     if let Some(asker) = self.asked.remove(&ticket) {
-                        answers.push((asker, Answered { ticket, answer }));
+                        let mut answered = Answered::new(ticket, answer);
+                        answered.words = words;
+                        answers.push((asker, answered));
                     }
                 }
                 Effect::SaidOfFile { ticket, said } => {

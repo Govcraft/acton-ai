@@ -5446,7 +5446,7 @@ impl ActonAIBuilder {
         // anything can change a setting.
         if let Some(approvals) = &approvals {
             approvals
-                .open(&mut runtime, approval_mode, listed_tools)
+                .open(&mut runtime, approval_mode, listed_tools, keys.clone())
                 .await;
         }
         let clock = crate::clock::ClockActor::spawn(
