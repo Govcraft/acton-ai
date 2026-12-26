@@ -359,6 +359,8 @@ pub(crate) struct Screen {
     setup: Option<String>,
     /// What is said under the line on what the turn took.
     notes: Vec<Line>,
+    /// The web pages the turn that is ending drew on.
+    sources: Vec<Line>,
     effects: Vec<Effect>,
 }
 
@@ -407,6 +409,7 @@ impl Screen {
             viewer: None,
             setup: None,
             notes: Vec::new(),
+            sources: Vec::new(),
             effects: Vec::new(),
         }
     }
@@ -560,6 +563,12 @@ impl Screen {
         self.notes = lines;
     }
 
+    /// The web pages the turn that is ending drew on, shown above the
+    /// line on what it took. Told before [`turn_over`](Self::turn_over).
+    pub(crate) fn sourced(&mut self, lines: Vec<Line>) {
+        self.sources = lines;
+    }
+
     /// What the record of the turn that is ending adds to the line under
     /// it. Told before [`turn_over`](Self::turn_over).
     pub(crate) fn recorded(&mut self, brief: Brief) {
@@ -586,6 +595,7 @@ impl Screen {
         self.brief = None;
         self.failure.clear();
         self.notes.clear();
+        self.sources.clear();
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -635,6 +645,7 @@ impl Screen {
         }
         let brief = self.brief.take();
         let notes = std::mem::take(&mut self.notes);
+        let sources = std::mem::take(&mut self.sources);
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -657,6 +668,11 @@ impl Screen {
                 Some(summarize(&turn, &took, approved, brief.as_ref()))
             }
         };
+        // Under the answer and above what the turn took: where the answer
+        // came from is part of the answer.
+        for line in sources {
+            self.print(Block::Note, line, 20);
+        }
         if let Some(summary) = summary {
             // Set apart from the reason the turn failed, which is a note
             // like it and would otherwise run into it.
