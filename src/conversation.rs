@@ -1580,7 +1580,7 @@ impl ConversationBuilder {
         let window_is_own = self.context_window_override.is_some();
         let context_window = match self.context_window_override {
             Some(override_value) => override_value,
-            None => self.runtime.context_window().cloned(),
+            None => self.runtime.context_window(),
         };
 
         // Create watch channels with initial values

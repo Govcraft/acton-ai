@@ -534,7 +534,11 @@ pub(super) async fn run(
         suggestions: suggestions.as_ref(),
         screen: &screen,
         shell: &shell,
-        note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
+        note_room: shell::note_room(
+            ai.context_window()
+                .as_ref()
+                .map(ContextWindow::available_tokens),
+        ),
         persist,
         keeper: keeper.as_ref(),
         records,

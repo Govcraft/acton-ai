@@ -125,6 +125,12 @@ impl ToolExecutorTrait for SettingsTool {
     fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
         proposal_in(args).map_or(Ok(()), |asked| asked.map(|_| ()))
     }
+
+    /// A proposal waits for the person's key, for as long as they take.
+    /// A read is answered from memory and keeps the turn's limit.
+    fn waits_for_person(&self, args: &Value) -> bool {
+        proposal_in(args).is_some()
+    }
 }
 
 /// The proposal a call carries, when it carries one: the setting, the
@@ -304,7 +310,7 @@ mod tests {
         let Outcome::Pending(pending) = a_pending_change() else {
             panic!("a change that waits for its word");
         };
-        assert!(!held.to_string().contains(&pending.word), "{held}");
+        assert!(!held.to_string().contains(pending.word.as_str()), "{held}");
 
         let no = proposed(&Outcome::Refused("The person said no.".to_string()));
         assert_eq!(no["changed"], false);

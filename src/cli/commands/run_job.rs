@@ -519,7 +519,7 @@ impl JobPlan {
             let loaded = ProjectMemory::load(
                 &store,
                 &crate::cli::project::Project::containing(&trust.workspace),
-                window,
+                window.as_ref(),
             )
             .await;
             let stopped = store.stop().await;

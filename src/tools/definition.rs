@@ -131,6 +131,15 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     fn validate_args(&self, _args: &Value) -> Result<(), ToolError> {
         Ok(())
     }
+
+    /// Whether a call with these arguments puts a question to a person
+    /// and waits for their answer.
+    ///
+    /// A turn does not hold such a call to its time limit for tools,
+    /// which is for an operation that hangs. The default is `false`.
+    fn waits_for_person(&self, _args: &Value) -> bool {
+        false
+    }
 }
 
 /// A boxed tool executor for dynamic dispatch.

@@ -362,3 +362,74 @@ async fn an_applications_own_edit_file_gets_the_models_arguments_unchanged() {
     assert_eq!(*got.lock().expect("unpoisoned"), [sent.clone(), sent]);
     ai.shutdown().await.expect("shutdown");
 }
+
+/// Stands for a tool that asks a person something: it answers only after
+/// longer than the turn's limit for tools.
+#[derive(Debug)]
+struct AsksSomeone {
+    waits: bool,
+}
+
+impl ToolExecutorTrait for AsksSomeone {
+    fn execute(&self, _args: Value) -> acton_ai::tools::ToolExecutionFuture {
+        Box::pin(async {
+            // The time a person takes to read a question, which is the
+            // thing measured here against the limit.
+            tokio::time::sleep(LIMIT * 3).await;
+            Ok(json!("they said yes"))
+        })
+    }
+
+    fn waits_for_person(&self, _args: &Value) -> bool {
+        self.waits
+    }
+}
+
+async fn a_turn_that_asks(waits: bool, app_name: &str) -> (CollectedResponse, MockServer) {
+    let server = one_call_to("ask").await;
+    let ai = pointed_at(&server, app_name)
+        .tool_timeout(LIMIT)
+        .launch()
+        .await
+        .expect("launch");
+    let definition = ToolDefinition {
+        name: "ask".to_string(),
+        description: "Asks the person".to_string(),
+        input_schema: no_arguments(),
+        idempotent: false,
+        parallel: false,
+    };
+    let conversation = ai
+        .conversation()
+        .with_tool_executor(definition, AsksSomeone { waits })
+        .expect("a free name")
+        .build()
+        .await;
+    let reply = timeout(PATIENCE, conversation.send("go"))
+        .await
+        .expect("the turn ends")
+        .expect("the turn");
+    ai.shutdown().await.expect("shutdown");
+    (reply, server)
+}
+
+/// The limit on a tool is for an operation that hangs. A call that says
+/// it waits for a person is given the time the person takes.
+#[tokio::test]
+async fn a_call_that_waits_for_a_person_is_not_held_to_the_tool_limit() {
+    let (reply, server) = a_turn_that_asks(true, "call-asks").await;
+    assert_eq!(reply.text, "carried on");
+    assert!(
+        result_sent_to_the_model(&server).contains("they said yes"),
+        "{}",
+        result_sent_to_the_model(&server)
+    );
+
+    // The same tool without that word is stopped at the limit.
+    let (_reply, server) = a_turn_that_asks(false, "call-asks-not").await;
+    assert!(
+        result_sent_to_the_model(&server).contains("timed out"),
+        "{}",
+        result_sent_to_the_model(&server)
+    );
+}

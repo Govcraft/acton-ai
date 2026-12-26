@@ -3,6 +3,7 @@
 use super::catalog::{approval_shown, dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
+use crate::config::redact::Unprinted;
 use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
 
@@ -63,9 +64,9 @@ pub(crate) struct ProviderFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Loosening {
     /// What it means, a sentence a line.
-    pub(crate) means: Vec<String>,
+    pub(crate) means: Unprinted<Vec<String>>,
     /// The word a person types to go ahead.
-    pub(crate) word: String,
+    pub(crate) word: Unprinted<String>,
 }
 
 /// A change that has been checked and can be carried out.
@@ -497,8 +498,8 @@ impl Sheet {
             Keep::Saved => "For this session and, saved, for every new chat.".to_string(),
         });
         Some(Loosening {
-            means,
-            word: to.to_string(),
+            means: means.into(),
+            word: to.to_string().into(),
         })
     }
 
@@ -701,8 +702,8 @@ impl Sheet {
             _ => return None,
         };
         Some(Loosening {
-            means: means.into_iter().chain([kept]).collect(),
-            word: value.unwrap_or("none").to_string(),
+            means: means.into_iter().chain([kept]).collect::<Vec<_>>().into(),
+            word: value.unwrap_or("none").to_string().into(),
         })
     }
 }

@@ -736,7 +736,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                 print(settings_view::pending_lines(&pending));
                 println!(
                     "\n  Type {} and press Enter to confirm. Anything else leaves it as it is.",
-                    pending.word
+                    pending.word.as_str()
                 );
                 Some(pending)
             }
@@ -757,7 +757,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
 /// Carries out a change that waited for its word, when `typed` is that
 /// word, and drops it otherwise.
 async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) {
-    let lines = if typed == pending.word {
+    let lines = if typed == pending.word.as_str() {
         let ticket = pending.ticket.clone();
         match desk.keeper.ask(Confirm { ticket }).await {
             Ok(outcome) => settings_view::outcome_lines(&outcome),

@@ -95,6 +95,7 @@
 //! treated the same way. A key therefore cannot leave in a message.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -104,7 +105,7 @@ use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, S
 use super::loosening::{self, Loosens};
 use super::ActonAIConfig;
 use crate::config::config_file::{self, Edit, Saved, Turns};
-use crate::config::redact::is_secret_name;
+use crate::config::redact::{is_secret_name, Unprinted};
 use crate::types::SettingsTicket;
 
 /// Asks a runtime's configuration keeper for the settings it holds.
@@ -208,12 +209,23 @@ impl Request for ChangeSettings {
 /// The ticket is for the change as it was judged. When the settings or
 /// the file have changed since, the change is judged again and, where it
 /// still loosens something, held again under a new ticket.
-#[acton_message]
+///
+/// Printed with `{:?}` it shows its ticket and not what the person typed.
+// Not `#[acton_message]`: that derives `Debug`, which would print the word.
+#[derive(Clone)]
 pub struct ConfirmChange {
     /// The ticket the keeper gave the held change.
     pub ticket: SettingsTicket,
     /// The word the person typed.
     pub word: String,
+}
+
+impl fmt::Debug for ConfirmChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmChange")
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request for ConfirmChange {
@@ -297,7 +309,11 @@ pub enum Caller {
 }
 
 /// What became of a [`ChangeSettings`].
-#[acton_message]
+///
+/// Printed with `{:?}`, a held change shows its ticket and neither the
+/// word nor the sentences, so that no log line carries them.
+// Not `#[acton_message]`: that derives `Debug`, which would print the word.
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum SettingsOutcome {
     /// The change is made, and written if it was to be saved.
@@ -423,11 +439,28 @@ struct Judged {
     file: Option<String>,
 }
 
+impl fmt::Debug for SettingsOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed { revision, note } => f
+                .debug_struct("Changed")
+                .field("revision", revision)
+                .field("note", note)
+                .finish(),
+            Self::Refused { why } => f.debug_struct("Refused").field("why", why).finish(),
+            Self::Held { ticket, .. } => f
+                .debug_struct("Held")
+                .field("ticket", ticket)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// A change waiting for a person's word.
 #[derive(Debug)]
 struct HeldChange {
     ticket: SettingsTicket,
-    word: String,
+    word: Unprinted<String>,
     change: ChangeSettings,
     judged: Judged,
 }
@@ -548,7 +581,7 @@ impl ConfigKeeper {
             };
             match actor.model.held.take() {
                 Some(held) if held.ticket == confirm.ticket => {
-                    if held.word != confirm.word.trim() {
+                    if held.word.as_str() != confirm.word.trim() {
                         let outcome = refused("That is not the word. Nothing was changed.");
                         return answer(actor, reply, outcome, None);
                     }
@@ -1257,7 +1290,7 @@ fn hold(
     let ticket = SettingsTicket::new();
     actor.model.held = Some(HeldChange {
         ticket: ticket.clone(),
-        word: loosens.word.clone(),
+        word: loosens.word.clone().into(),
         change,
         judged,
     });
@@ -2601,6 +2634,42 @@ PATH = "/usr/bin"
             SettingsOutcome::Refused { why } => why,
             other => panic!("{said} from {by:?} is refused, not {other:?}"),
         }
+    }
+
+    /// The word a person types, and the sentences they are shown with
+    /// it, are in no `{:?}` of the messages that carry them. A log line
+    /// or a failed assertion would otherwise put them where a model
+    /// could read them.
+    #[test]
+    fn the_word_is_never_printed() {
+        let ticket = SettingsTicket::new();
+        let held = SettingsOutcome::Held {
+            ticket: ticket.clone(),
+            word: "xyzzy-word".to_string(),
+            means: vec!["xyzzy-sentence".to_string()],
+        };
+        let confirm = ConfirmChange {
+            ticket: ticket.clone(),
+            word: "xyzzy-typed".to_string(),
+        };
+        let kept = Unprinted("xyzzy-kept".to_string());
+        for printed in [
+            format!("{held:?}"),
+            format!("{held:#?}"),
+            format!("{confirm:?}"),
+            format!("{kept:?}"),
+            format!("{:?}", Some((ticket.clone(), kept.clone()))),
+        ] {
+            assert!(!printed.contains("xyzzy"), "{printed}");
+        }
+        // The ticket is what a log needs to follow a change.
+        assert!(format!("{held:?}").contains(&ticket.to_string()));
+        assert!(format!("{confirm:?}").contains(&ticket.to_string()));
+        // The other answers print whole.
+        let refused = SettingsOutcome::Refused {
+            why: "not this".to_string(),
+        };
+        assert!(format!("{refused:?}").contains("not this"));
     }
 
     /// The keeper takes no value its own list would not offer: a number

@@ -1422,8 +1422,8 @@ impl ActonAI {
     /// runtime. `None` indicates the runtime was launched with
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
-    pub fn context_window(&self) -> Option<&crate::memory::ContextWindow> {
-        self.inner.context_window.as_ref()
+    pub fn context_window(&self) -> Option<crate::memory::ContextWindow> {
+        self.inner.context_window.clone()
     }
 
     /// Returns the context window that bounds requests to `provider`.
@@ -1433,11 +1433,11 @@ impl ActonAI {
     /// runtime launched with
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
-    pub fn context_window_for(&self, provider: &str) -> Option<&crate::memory::ContextWindow> {
+    pub fn context_window_for(&self, provider: &str) -> Option<crate::memory::ContextWindow> {
         self.inner
             .context_windows
             .get(provider)
-            .map(|(window, _)| window)
+            .map(|(window, _)| window.clone())
     }
 
     /// Returns where the size of `provider`'s context window came from: a
@@ -1526,7 +1526,7 @@ impl ActonAI {
     /// `None` means its turns are not compacted. See
     /// [`compaction_for`](Self::compaction_for).
     #[must_use]
-    pub fn compaction(&self) -> Option<&crate::memory::CompactionConfig> {
+    pub fn compaction(&self) -> Option<crate::memory::CompactionConfig> {
         self.compaction_for(self.default_provider_name())
     }
 
@@ -1541,15 +1541,15 @@ impl ActonAI {
     /// default for an unknown model: measured against a window that small it
     /// would summarize every few rounds, and each summary is a paid request.
     #[must_use]
-    pub fn compaction_for(&self, provider: &str) -> Option<&crate::memory::CompactionConfig> {
+    pub fn compaction_for(&self, provider: &str) -> Option<crate::memory::CompactionConfig> {
         match &self.inner.compaction {
             CompactionPolicy::Off => None,
-            CompactionPolicy::On(config) => Some(config),
+            CompactionPolicy::On(config) => Some(*config),
             CompactionPolicy::WhereWindowAllows(config) => {
                 let (window, source) = self.inner.context_windows.get(provider)?;
                 let allows = *source != ContextWindowSource::Default
                     && window.config().max_tokens >= crate::memory::AUTO_COMPACT_MIN_WINDOW;
-                allows.then_some(config)
+                allows.then_some(*config)
             }
         }
     }
@@ -8373,7 +8373,7 @@ mod tests {
             .expect("launch");
 
         assert_eq!(
-            runtime.compaction().copied(),
+            runtime.compaction(),
             Some(crate::memory::CompactionConfig::default()),
         );
 
@@ -8411,18 +8411,18 @@ mod tests {
 
         let runtime = launch(ActonAI::builder()).await;
         let default = crate::memory::CompactionConfig::default();
-        assert_eq!(runtime.compaction_for("known"), Some(&default));
-        assert_eq!(runtime.compaction_for("floor"), Some(&default));
+        assert_eq!(runtime.compaction_for("known"), Some(default));
+        assert_eq!(runtime.compaction_for("floor"), Some(default));
         // Known, but a summary would come due every few rounds.
         assert_eq!(runtime.compaction_for("small"), None);
         assert_eq!(runtime.compaction_for("guessed"), None);
         assert_eq!(runtime.compaction_for("no-such-provider"), None);
-        assert_eq!(runtime.compaction(), Some(&default));
+        assert_eq!(runtime.compaction(), Some(default));
 
         // Asked for, it applies to all of them. Refused, to none.
         let on = launch(ActonAI::builder().compaction(default)).await;
-        assert_eq!(on.compaction_for("small"), Some(&default));
-        assert_eq!(on.compaction_for("guessed"), Some(&default));
+        assert_eq!(on.compaction_for("small"), Some(default));
+        assert_eq!(on.compaction_for("guessed"), Some(default));
         let off = launch(ActonAI::builder().without_compaction()).await;
         assert_eq!(off.compaction_for("known"), None);
     }
