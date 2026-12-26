@@ -35,6 +35,10 @@ pub enum SlashAction<'a> {
     /// `/again` — run the last turn several more times. Carries what
     /// follows the command: nothing, a number, or `go`.
     Again(&'a str),
+    /// `/login` — sign in with ChatGPT, for a provider on a ChatGPT plan.
+    Login,
+    /// `/logout` — sign out of ChatGPT on this machine.
+    Logout,
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -63,6 +67,8 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/case" => SlashAction::Case(rest),
         "/context" => SlashAction::Context(rest),
         "/again" => SlashAction::Again(rest),
+        "/login" => SlashAction::Login,
+        "/logout" => SlashAction::Logout,
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -93,6 +99,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /model NAME       move this session to it, from your next message\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
+     /login            sign in with ChatGPT to use your plan, without leaving\n  \
+     \x20                 the chat. Esc gives the sign-in up\n  \
+     /logout           sign out of ChatGPT on this machine and at OpenAI\n  \
      /case             keep the last turn as a test case: the model proposes\n  \
      \x20                 the check, and /case keep adds it to cases.jsonl\n  \
      /case {\"contains\": \"…\"}\n  \
@@ -126,6 +135,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/case", "keep the last turn as a test case"),
     ("/context", "show what the model no longer has"),
     ("/again", "run the last turn several more times"),
+    ("/login", "sign in with ChatGPT to use your plan"),
+    ("/logout", "sign out of ChatGPT on this machine"),
     ("/exit", "end the session"),
 ];
 
@@ -163,6 +174,8 @@ mod tests {
         assert_eq!(parse("/clear"), SlashAction::Clear);
         assert_eq!(parse("/history"), SlashAction::History);
         assert_eq!(parse("/retry"), SlashAction::Retry);
+        assert_eq!(parse("/login"), SlashAction::Login);
+        assert_eq!(parse("/logout"), SlashAction::Logout);
         assert_eq!(parse("/exit"), SlashAction::Exit);
         assert_eq!(parse("/quit"), SlashAction::Exit);
         assert_eq!(parse("/q"), SlashAction::Exit);

@@ -269,7 +269,7 @@ mod imp {
 
     /// Opens `url` in the person's browser. Whether it worked is not known
     /// for sure, so the address is always printed too.
-    fn open_browser(url: &str) -> bool {
+    pub(crate) fn open_browser(url: &str) -> bool {
         use std::process::{Command, Stdio};
         let mut command = if cfg!(target_os = "macos") {
             Command::new("open")
@@ -615,6 +615,9 @@ mod imp {
         Ok(())
     }
 }
+
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+pub(crate) use imp::open_browser;
 
 /// Runs `login`.
 pub async fn login(
