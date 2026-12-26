@@ -197,7 +197,7 @@ Each `SettingEntry` has:
 | `key` | The key in parts, as `SettingChange::set` and `unset` take it. |
 | `name`, `about`, `group` | What to call it, one sentence on what it does, and its heading: `Model`, `Safety`, `Context` or `Chat`. |
 | `value`, `shown` | The value in force as a `toml::Value`, and the same as text for a row. `value` is `None` when nothing sets it and the default has no spelling, and always for a key. |
-| `source` | Where the value came from: `File`, `ThisRun` for a change that was not saved, `Host` for what the program gave that the file does not hold, `Environment(name)`, `Because(why)` or `Default`. |
+| `source` | Where the value came from: `File`, `ThisRun` for a change that was not saved, `Host` for what the program gave that the file does not hold, `Conversation` in the list of one conversation, `Environment(name)`, `Because(why)` or `Default`. |
 | `kind` | What it takes: `Choice` of `SettingChoice { value, label, note }`, `Whole` or `Decimal` with `least` and `most`, `Dollars`, `Tokens`, `Text`, or `Fixed { why }` for one that is shown and not changed here. |
 | `when` | `AtOnce` when a running program can take the new value from `ConfigChanged`, `NextStart` when it is read at the start. |
 | `resets` | Whether the key can be taken out with `SettingChange::unset`, which puts the default back. |
@@ -212,6 +212,29 @@ Every provider in the configuration has its own entries: model, reasoning effort
 The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
 
 `settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
+
+#### What one conversation chose for itself
+
+`acton_ai::config::conversation::ConversationSettings` holds the provider, the reasoning effort and the temperature a person picked for one conversation, over the configuration. It is plain data for whoever owns the open conversation. The command line's chat uses it.
+
+```rust
+use acton_ai::config::conversation::{ConversationChoice, ConversationSettings};
+
+let mut chosen = ConversationSettings::read(stored_text.as_deref());
+let list = runtime.list_settings().await?;
+if chosen.choose(ConversationChoice::Temperature(Some(0.2)), &list)? {
+    // Keep `chosen.written()` with the session.
+}
+conversation.set_sampling(chosen.sampling()).await;
+```
+
+- `choose` holds a value to what the settings list says the setting takes. `None` goes back to the configuration.
+- `over(&list)` is the list as it stands for this conversation. Its own values have the source `SettingSource::Conversation`.
+- `asked_for(provider, sampling)` puts flags or other values for this opening on top. They are not kept.
+- `follow(choice)` is for a value that was saved to the file: the conversation sends it and keeps nothing of its own.
+- `opens_on(&runtime.providers())` says which provider answers when a saved conversation is opened again. It is `AskFirst` when the conversation's provider is gone, the conversation never left this machine or the person's own network, and the default provider would send it elsewhere. Send nothing until the person has named a provider.
+
+The approval mode is not among them. It belongs to the runtime.
 
 #### A settings tool for your application's model
 

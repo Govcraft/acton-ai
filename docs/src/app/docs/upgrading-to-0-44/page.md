@@ -156,6 +156,10 @@ New: `SessionTurn::starting_at` says how many messages the session holds before 
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. `Choosing`, and `Chooser`, the actor that holds one, keep the state of the choice for a front end that shows it step by step. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
 
+## Settings of one conversation
+
+New: `acton_ai::config::conversation::ConversationSettings` holds the provider, reasoning effort and temperature that a person chose for one conversation, reads and writes them as the text a saved session keeps, and says which provider answers when that session is opened again. Sessions saved by 0.43 are read as they are. A settings list made for one conversation can have the source `SettingSource::Conversation`. See [What one conversation chose for itself](/docs/api-acton-ai#what-one-conversation-chose-for-itself).
+
 ## Turns that report to an actor
 
 New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
