@@ -238,7 +238,7 @@ The approval mode is not among them. It belongs to the runtime.
 
 #### A settings tool for your application's model
 
-`acton_ai::config::tool::SettingsTool` gives a model one tool, `acton_settings`. Called with no arguments it answers with the file in use and every setting, with no credential. With an asker it also takes a proposal: one setting, one value, one reason. The proposal changes nothing. Your own actor, the asker, shows a person the question, and only their answer carries a change out, whatever the approval mode is.
+`acton_ai::config::tool::SettingsTool` gives a model one tool, `acton_settings`. Called with no arguments it answers with the file in use and every setting, with no credential. With an asker it also takes a proposal: one setting, one value, one reason. The proposal changes nothing. Your own actor, the asker, shows a person the question, and only their answer carries a change out, whatever the approval mode is. When a supervisor starts the asker again after it ends, give `asker(..)` its `SupervisedChild` in place of a handle, and the next question goes to the one that runs.
 
 ```rust
 use acton_ai::config::tool::{

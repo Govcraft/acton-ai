@@ -2,7 +2,7 @@
 //!
 //! Wraps the `agent-skills` crate to provide skill loading and querying.
 
-use super::types::{LoadedSkill, SkillInfo, SkillsError};
+use super::types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};
 use agent_skills::Skill;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,15 +15,15 @@ use std::path::Path;
 pub struct SkillRegistry {
     /// Skills indexed by name
     skills: BTreeMap<String, LoadedSkill>,
+    /// What was not loaded, and why.
+    skipped: Vec<SkippedSkill>,
 }
 
 impl SkillRegistry {
     /// Creates a new empty skill registry.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            skills: BTreeMap::new(),
-        }
+        Self::default()
     }
 
     /// Loads skills from the given paths.
@@ -41,28 +41,60 @@ impl SkillRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error if any path doesn't exist. Individual skill load
-    /// failures are logged but don't prevent other skills from loading.
+    /// Returns an error if any path doesn't exist. A single skill that does
+    /// not load doesn't prevent the others from loading: it is logged, and
+    /// [`skipped`](Self::skipped) lists it.
     pub async fn from_paths(paths: &[&Path]) -> Result<Self, SkillsError> {
         let mut registry = Self::new();
-
         for path in paths {
-            if !path.exists() {
-                return Err(SkillsError::PathNotFound {
-                    path: path.to_path_buf(),
-                });
-            }
+            registry.load_path(path).await?;
+        }
+        Ok(registry)
+    }
 
-            if path.is_file() {
-                if let Err(e) = registry.load_skill_file(path).await {
-                    tracing::warn!(path = %path.display(), error = %e, "Failed to load skill");
-                }
-            } else if path.is_dir() {
-                registry.load_skill_directory(path).await?;
+    /// Loads skills from those of the given paths that can be read.
+    ///
+    /// Like [`from_paths`](Self::from_paths), but a path that is missing or
+    /// can't be read is passed over too, and listed in
+    /// [`skipped`](Self::skipped).
+    pub async fn from_readable_paths(paths: &[&Path]) -> Self {
+        let mut registry = Self::new();
+        for path in paths {
+            if let Err(error) = registry.load_path(path).await {
+                registry.skipped.push(SkippedSkill::new(*path, error));
             }
         }
+        registry
+    }
 
-        Ok(registry)
+    /// The files and folders that were passed over, and why, in the order
+    /// they were found.
+    #[must_use]
+    pub fn skipped(&self) -> &[SkippedSkill] {
+        &self.skipped
+    }
+
+    /// Loads what is at one of the paths the registry was given.
+    async fn load_path(&mut self, path: &Path) -> Result<(), SkillsError> {
+        if !path.exists() {
+            return Err(SkillsError::PathNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        if path.is_file() {
+            self.load_or_skip(path).await;
+        } else if path.is_dir() {
+            self.load_skill_directory(path).await?;
+        }
+        Ok(())
+    }
+
+    /// Loads a single skill file, or notes why it could not be.
+    async fn load_or_skip(&mut self, path: &Path) {
+        if let Err(error) = self.load_skill_file(path).await {
+            tracing::warn!(path = %path.display(), %error, "Failed to load skill");
+            self.skipped.push(SkippedSkill::new(path, error));
+        }
     }
 
     /// Loads a single skill file.
@@ -114,9 +146,7 @@ impl SkillRegistry {
             .await
             .is_ok_and(|m| m.is_file())
         {
-            if let Err(e) = self.load_skill_file(&skill_md).await {
-                tracing::warn!(path = %skill_md.display(), error = %e, "Failed to load skill");
-            }
+            self.load_or_skip(&skill_md).await;
             return Ok(());
         }
 
@@ -147,11 +177,12 @@ impl SkillRegistry {
                     continue;
                 }
                 // Use Box::pin for recursive async call
-                Box::pin(self.load_skill_directory(&path)).await?;
-            } else if path.extension().is_some_and(|ext| ext == "md") {
-                if let Err(e) = self.load_skill_file(&path).await {
-                    tracing::warn!(path = %path.display(), error = %e, "Failed to load skill");
+                if let Err(error) = Box::pin(self.load_skill_directory(&path)).await {
+                    tracing::warn!(path = %path.display(), %error, "Failed to load skills");
+                    self.skipped.push(SkippedSkill::new(path, error));
                 }
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                self.load_or_skip(&path).await;
             }
         }
 
@@ -446,6 +477,39 @@ Email body content
             result.unwrap_err(),
             SkillsError::PathNotFound { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn what_was_passed_over_is_listed_with_the_reason() {
+        let dir = TempDir::new().unwrap();
+        let good = "---\nname: good\ndescription: Fine\n---\nBody\n";
+        create_test_skill(dir.path(), "good", good).await;
+        create_test_skill(dir.path(), "notes", "# Only notes").await;
+        let missing = dir.path().join("missing");
+
+        let strict = SkillRegistry::from_paths(&[dir.path()]).await.unwrap();
+        let [skipped] = strict.skipped() else {
+            panic!("one file is no skill: {:?}", strict.skipped());
+        };
+        assert!(skipped.path.starts_with(dir.path()));
+        assert!(matches!(skipped.error, SkillsError::InvalidFormat { .. }));
+
+        let paths = [missing.as_path(), dir.path()];
+        let readable = SkillRegistry::from_readable_paths(&paths).await;
+        assert_eq!(readable.len(), 1);
+        assert!(readable.get("good").is_some());
+        assert_eq!(
+            readable.skipped(),
+            [
+                SkippedSkill::new(
+                    &missing,
+                    SkillsError::PathNotFound {
+                        path: missing.clone()
+                    }
+                ),
+                skipped.clone(),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::mcp::actor::{CallMcpTool, McpCallOutcome};
 use crate::mcp::connector::detached;
+use crate::mcp::error::McpError;
 use crate::messages::ToolDefinition;
 use crate::tools::{
     BoxedToolExecutor, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait,
@@ -316,6 +317,8 @@ pub struct McpTools {
     executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
     origins: BTreeMap<String, McpOrigin>,
     servers: BTreeMap<String, SupervisedChild>,
+    /// The servers left out, and why.
+    failed: BTreeMap<String, McpError>,
     /// The actor that supervises the servers, once they are up.
     supervisor: Option<SupervisorHandle>,
 }
@@ -365,6 +368,21 @@ impl McpTools {
     /// Records the supervised actor owning one server's connection.
     pub fn add_server(&mut self, server_name: impl Into<String>, child: SupervisedChild) {
         self.servers.insert(server_name.into(), child);
+    }
+
+    /// Records that a server is left out.
+    pub(crate) fn add_failed(&mut self, server_name: impl Into<String>, error: McpError) {
+        self.failed.insert(server_name.into(), error);
+    }
+
+    /// The servers that were left out and why, in name order.
+    ///
+    /// Always empty for a runtime that did not
+    /// [start without what failed](crate::ActonAIBuilder::start_without_what_failed):
+    /// there the first of them fails the launch. A server listed here has no
+    /// actor and no tools, and is tried again at the next launch.
+    pub fn failed(&self) -> impl Iterator<Item = (&String, &McpError)> {
+        self.failed.iter()
     }
 
     /// Registers one discovered tool.
@@ -470,6 +488,15 @@ pub(crate) async fn stop_in_order<'a>(
     servers: impl IntoIterator<Item = &'a SupervisedChild>,
 ) {
     stop_in_order_within(STOP_LIMIT, supervisor, servers).await;
+}
+
+/// Stops one server through `supervisor`, which goes on supervising the
+/// others.
+pub(crate) async fn stop_one(supervisor: &SupervisorHandle, server: &SupervisedChild) {
+    let stopping = supervisor.unsupervise(server.ern());
+    if tokio::time::timeout(STOP_LIMIT, stopping).await.is_err() {
+        tracing::warn!("an MCP server that was left out did not stop in time");
+    }
 }
 
 /// [`stop_in_order`] with the limit given. The servers stop side by side,
