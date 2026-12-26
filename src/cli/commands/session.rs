@@ -3,6 +3,7 @@
 //! Subcommands for listing, inspecting, and deleting sessions.
 
 use crate::actor_host::ActorHost;
+use crate::cli::chat_records;
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
@@ -13,6 +14,7 @@ use crate::memory::persistence::{
 };
 use crate::memory::PersistenceConfig;
 use crate::messages::Message;
+use crate::types::ConversationId;
 use acton_reactive::prelude::ActorHandle;
 use libsql::Connection;
 use serde::Serialize;
@@ -224,8 +226,13 @@ async fn delete(
     }
     .await;
     let stopped = runtime.shutdown_all().await;
-    deleted?;
-    output.status(&format!("Deleted session '{name}'."))?;
+    let records = chat_records::remove(db_path, &deleted?).await?;
+    let and_records = match records {
+        0 => String::new(),
+        1 => " The record of its turn is deleted too.".to_string(),
+        n => format!(" The records of its {n} turns are deleted too."),
+    };
+    output.status(&format!("Deleted session '{name}'.{and_records}"))?;
     stopped.map_err(|error| {
         CliError::request(format!(
             "the session is deleted, but the session store did not stop cleanly: {error}"
@@ -234,19 +241,24 @@ async fn delete(
 }
 
 /// Has the store delete `name`, once it is known to exist and `force` says
-/// to go ahead.
-async fn delete_from(store: &ActorHandle, name: &str, force: bool) -> Result<(), CliError> {
-    if chat_session::find(store, name).await?.is_none() {
+/// to go ahead. Returns the conversation that is gone with it.
+async fn delete_from(
+    store: &ActorHandle,
+    name: &str,
+    force: bool,
+) -> Result<ConversationId, CliError> {
+    let Some(session) = chat_session::find(store, name).await? else {
         // An empty list of what there is: the hint still tells the person
         // how to list sessions.
         return Err(CliError::session_not_found(name, Vec::new()));
-    }
+    };
     if !force {
         return Err(CliError::request(format!(
             "refusing to delete session '{name}' without --force; pass --force to delete it"
         )));
     }
-    chat_session::delete(store, name).await
+    chat_session::delete(store, name).await?;
+    Ok(session.conversation_id)
 }
 
 /// Truncate a string for terminal display, appending "..." if truncated.

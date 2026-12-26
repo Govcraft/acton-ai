@@ -928,6 +928,7 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **A turn that is killed** leaves its record as far as it got, with the status `running`.
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
+- **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
 - **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
 
 ---
