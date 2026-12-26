@@ -2245,6 +2245,7 @@ pub struct ActonAIBuilder {
     /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
     /// its own.
     shared_spend: Option<(ActorHandle, Option<BudgetConfig>)>,
+    spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
     /// Callback registered with [`on_failover_event`](Self::on_failover_event).
@@ -2772,6 +2773,46 @@ impl ActonAIBuilder {
             .accountant
             .clone()
             .map(|accountant| (accountant, other.inner.budget.clone()));
+        self
+    }
+
+    /// Starts this runtime's caps from what earlier runtimes used.
+    ///
+    /// For an application that starts a runtime for each piece of work, one
+    /// after another, and wants one cap to hold across all of them without
+    /// a ledger file. Take the count from the runtime that stopped with
+    /// [`UsageSnapshot::to_carry`] and give it to the next:
+    ///
+    /// ```rust,ignore
+    /// let carried = first.usage().await?.to_carry();
+    /// first.shutdown().await?;
+    /// let second = ActonAI::builder()
+    ///     .from_config()?
+    ///     .spend_carried(carried)
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    ///
+    /// Every cap goes on from there: the total and each provider's in
+    /// dollars, and each provider's in tokens. The tokens carried are
+    /// priced with this runtime's rates, so both runtimes must name their
+    /// providers alike. What was carried shows in
+    /// [`UsageSnapshot::carried`] and in the budget's figures, and is no
+    /// part of this runtime's own totals.
+    ///
+    /// The count is carried in memory and is only as good as the hand-over:
+    /// the runtimes must run one after another, and a request still running
+    /// when the snapshot is taken is not in it. For runtimes side by side
+    /// use [`spend_on`](Self::spend_on).
+    ///
+    /// **With a ledger file, the ledger wins.** When the budget keeps a
+    /// ledger (`ledger = "..."` under `[budget]`), the file already holds
+    /// what earlier runtimes spent, so what is given here is left out and
+    /// a warning is logged. The same holds with `spend_on`, where another
+    /// runtime keeps the books. Nothing is ever counted twice.
+    #[must_use]
+    pub fn spend_carried(mut self, carried: crate::accounting::SpendCarried) -> Self {
+        self.spend_carried = carried;
         self
     }
 
@@ -4768,6 +4809,14 @@ impl ActonAIBuilder {
         // very totals it exists to keep.
         let pricing = self.pricing.clone();
         let mut spend_journal = None;
+        let spend_carried = std::mem::take(&mut self.spend_carried);
+        if !spend_carried.is_empty() && (shared_spend.is_some() || budget_ledger.is_some()) {
+            tracing::warn!(
+                "spend_carried is left out: the budget's ledger file or the runtime named \
+                 with spend_on already keeps the count, and counting it here as well would \
+                 count it twice"
+            );
+        }
         let accountant = if let Some((accountant, _)) = shared_spend {
             crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone()).await;
             Some(accountant)
@@ -4798,6 +4847,7 @@ impl ActonAIBuilder {
                 self.pricing,
                 budget.clone(),
                 ledger,
+                spend_carried,
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");

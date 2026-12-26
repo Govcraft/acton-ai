@@ -259,6 +259,10 @@ See the [budget example](../../examples/budget.rs) for per-provider limits and u
 
 A budget is counted in memory, so a restarted process starts from zero. Name a ledger file and spending is written to it and counted by the next process.
 
+An application that starts one runtime after another in the same process can hand the count on without a file: take `usage().await?.to_carry()` from the runtime that stopped and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
+
+A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. `usage()` says how many requests were counted that way in `estimated_requests`.
+
 ```toml
 [budget]
 total_usd = 5.00

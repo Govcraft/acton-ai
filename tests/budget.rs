@@ -858,6 +858,114 @@ async fn the_on_budget_event_callback_fires() {
 // A token cap: the cap for a provider with no price, such as a ChatGPT plan.
 
 #[tokio::test]
+async fn a_provider_that_reports_no_usage_still_fills_its_token_cap() {
+    // The rounds send no usage at all, as some compatible servers do when
+    // streaming. Each answer is counted by estimate, so the cap fills.
+    let answer = "x".repeat(300);
+    let server = MockServer::start(vec![Round::text(&answer), Round::text("never sent")]).await;
+    let toml = format!(
+        "{}[budget.provider_tokens]\nclaude = 100\n",
+        provider_toml("claude", &server, "sonnet-mock")
+    );
+    let ai = runtime_from_toml(&toml, "token-cap-no-usage").await;
+
+    ai.prompt("first")
+        .collect()
+        .await
+        .expect("under the cap when it is checked");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("second")
+        .collect()
+        .await
+        .expect_err("the estimate filled the cap");
+
+    assert!(
+        matches!(&error.kind, ActonAIErrorKind::TokenCapReached { .. }),
+        "{error:?}"
+    );
+    assert_eq!(server.request_count(), 1);
+    let usage = ai.usage().await.expect("usage");
+    assert_eq!(usage.estimated_requests, 1, "and it is marked as one");
+    assert_eq!(usage.providers["claude"].estimated_requests, 1);
+    assert!(
+        usage.providers["claude"].usage.output_tokens >= 100,
+        "300 bytes of answer are at least 100 tokens: {:?}",
+        usage.providers["claude"].usage
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_cap_goes_on_in_the_next_runtime_from_what_the_first_one_used() {
+    let server = MockServer::start(vec![
+        Round::text("first").with_usage(700, 100),
+        Round::text("second").with_usage(300, 100),
+        Round::text("never sent").with_usage(1, 1),
+    ])
+    .await;
+    let toml = format!(
+        "{}[budget.provider_tokens]\nclaude = 1000\n",
+        provider_toml("claude", &server, "sonnet-mock")
+    );
+
+    let first = runtime_from_toml(&toml, "carry-first").await;
+    first
+        .prompt("first")
+        .collect()
+        .await
+        .expect("under the cap");
+    flush_broadcasts(&first).await;
+    let carried = first.usage().await.expect("usage").to_carry();
+    first.shutdown().await.expect("clean shutdown");
+
+    let second = ActonAI::builder()
+        .app_name("carry-second")
+        .apply_config(acton_ai::config::from_str(&toml).expect("the config must parse"))
+        .expect("the config must apply")
+        .spend_carried(carried)
+        .launch()
+        .await
+        .expect("the runtime launches");
+
+    // 800 of 1,000 carried: one more request fits, and takes it to 1,200.
+    let standing = second
+        .usage()
+        .await
+        .expect("usage")
+        .budget
+        .expect("a budget");
+    assert_eq!(standing.provider_tokens["claude"].spent_tokens, 800);
+    second
+        .prompt("second")
+        .collect()
+        .await
+        .expect("still under");
+    flush_broadcasts(&second).await;
+    let error = second
+        .prompt("third")
+        .collect()
+        .await
+        .expect_err("the cap counts both runtimes");
+    assert!(
+        matches!(
+            &error.kind,
+            ActonAIErrorKind::TokenCapReached {
+                spent_tokens: 1_200,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let usage = second.usage().await.expect("usage");
+    assert_eq!(usage.requests, 1, "its own work only");
+    assert_eq!(usage.to_carry().providers["claude"].input_tokens, 1_000);
+
+    second.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn a_provider_with_no_price_is_stopped_by_its_token_cap() {
     // No pricing anywhere. The first answer uses 1,200 tokens of 1,000: it
     // completes, because the cap was clear when it was checked.
@@ -1094,16 +1202,16 @@ async fn unpriced_usage_reaching_the_accountant_refuses_the_next_request() {
 
     ai.runtime()
         .broker()
-        .broadcast(UsageReport {
-            provider: "rogue".to_string(),
-            model: "mystery".to_string(),
-            correlation_id: CorrelationId::new(),
-            agent_id: AgentId::new(),
-            usage: Usage {
+        .broadcast(UsageReport::new(
+            "rogue",
+            "mystery",
+            CorrelationId::new(),
+            AgentId::new(),
+            Usage {
                 input_tokens: 500,
                 ..Usage::default()
             },
-        })
+        ))
         .await;
     flush_broadcasts(&ai).await;
 

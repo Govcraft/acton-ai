@@ -2714,7 +2714,7 @@ pub(crate) async fn reserve_budget(
 /// travels. Ordinary text runs nearer four bytes a token and the JSON adds
 /// its own, so this overstates most requests. It is an estimate: text made
 /// mostly of digits, symbols or some scripts can run to more tokens.
-fn input_token_estimate(request: &LLMRequest) -> u64 {
+pub(crate) fn input_token_estimate(request: &LLMRequest) -> u64 {
     let messages = serde_json::to_vec(&request.messages).map_or(0, |json| json.len());
     let tools = request
         .tools
