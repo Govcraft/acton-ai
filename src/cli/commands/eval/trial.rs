@@ -5,9 +5,8 @@
 //! other run is.
 
 use super::bench::{Trial, Trials};
-use super::checks::{self, Observed};
-use super::dataset::{Case, Speaker};
 use super::results::{Scored, TrialError, TrialResult};
+use crate::case::{Case, Observed, Speaker};
 use crate::cli::commands::run_job::{JobPlan, Ran, Structured};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
@@ -229,14 +228,15 @@ impl Work {
         record_path: Option<&Path>,
     ) -> Vec<String> {
         let case = &self.cases[trial.case];
-        let mut failures = checks::failures(
-            &case.expect,
-            &Observed {
-                answer: &response.text,
-                value: structured.map(Structured::value),
-                tool_calls: &record.tool_calls,
-            },
-        );
+        let seen = Observed::new(&response.text)
+            .with_value(structured.map(Structured::value))
+            .with_tool_calls(&record.tool_calls);
+        let mut failures: Vec<String> = case
+            .expect
+            .failures(&seen)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         if let Some(grader) = &self.grader {
             let graded = grade(
                 grader,
@@ -317,7 +317,7 @@ struct Graded<'a> {
 async fn grade(grader: &Grader, graded: &Graded<'_>) -> Result<(), String> {
     let mut command = shell(&grader.command);
     command
-        .env("ACTON_EVAL_CASE", graded.case.written.to_string())
+        .env("ACTON_EVAL_CASE", graded.case.written().to_string())
         .env("ACTON_EVAL_CASE_ID", &graded.case.id)
         .env("ACTON_EVAL_TRIAL", graded.trial.to_string())
         .stdin(Stdio::piped())
@@ -387,12 +387,13 @@ fn shell(command_line: &str) -> tokio::process::Command {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::dataset;
     use super::*;
+    use crate::case::Dataset;
 
     fn case() -> Case {
-        dataset::parse(r#"{"id": "refund", "input": "x", "meta": {"wants": "days"}}"#)
+        Dataset::parse(r#"{"id": "refund", "input": "x", "meta": {"wants": "days"}}"#)
             .expect("the case reads")
+            .cases
             .remove(0)
     }
 
