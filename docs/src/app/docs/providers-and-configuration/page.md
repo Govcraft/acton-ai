@@ -609,6 +609,36 @@ base_url = "http://localhost:8080/v1"
 Use `api_key_env` to reference environment variables instead of storing keys in plain text. The config file should be safe to commit to version control.
 {% /callout %}
 
+### Writing a first file from your own app
+
+`acton_ai::first_model` holds what the CLI's first run is built on, for an app that wants to offer the same. It says what the machine has, asks a server for its models, and creates the file. The questions and their words are yours.
+
+```rust
+use acton_ai::first_model::{FirstModel, Notes, Starter};
+use acton_ai::prelude::*;
+use std::path::Path;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (_host, mut actors) = ActorHost::launch().await?;
+    let first = FirstModel::start(&mut actors).await;
+
+    let machine = first.look_around().await?;
+    let model = machine.ollama.as_ref().and_then(|models| models.first());
+    if let (Some(provider), Some(model)) = (machine.suggested(), model) {
+        let starter = Starter::new(provider, &model.name).ok_or("no model")?;
+        first.create(Path::new("my-app.toml"), &starter, Notes::default()).await?;
+    }
+    actors.shutdown_all().await?;
+    Ok(())
+}
+```
+
+- The file is created for its owner only, and a file that exists is never replaced: `create` returns `CreateError::AlreadyThere`.
+- No key passes through it. `Machine` says whether a variable is set in this process, a server is asked without a key, and the file names the variable a key is read from. An app started from a desktop menu often does not get the variables of your shell.
+- `ServerAddress::parse` refuses an address with a user name, a password or a query in it, because that is where a key would be.
+- An app that is itself an actor can send `LookAround`, `ListModels` and `CreateStarter` to `first.handle()` and get the replies in its own mailbox.
+
 ### Loading from a specific path
 
 ```rust

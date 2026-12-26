@@ -5,10 +5,13 @@
 //! contains a key: it names the environment variable to read one from.
 
 use crate::cli::error::CliError;
-use crate::cli::first_run::{is_set, ANTHROPIC_KEY, DEFAULT_ANTHROPIC_MODEL, OPENAI_KEY};
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::config;
+use crate::first_model::{
+    key_is_set, CreateError, Notes, Provider, Server, ServerAddress, Starter,
+};
 use serde::Serialize;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// A provider `init` knows how to write.
@@ -28,6 +31,16 @@ impl InitProvider {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
             Self::Ollama => "ollama",
+        }
+    }
+
+    /// The provider as the library knows it. Ollama is written with its
+    /// usual address, whatever this shell says about where it listens.
+    fn provider(self) -> Provider {
+        match self {
+            Self::Anthropic => Provider::Anthropic,
+            Self::Openai => Provider::Openai,
+            Self::Ollama => Provider::Server(Server::Ollama(ServerAddress::usual_ollama())),
         }
     }
 
@@ -78,9 +91,10 @@ pub fn execute(
     provider: Option<&str>,
 ) -> Result<(), CliError> {
     let provider = provider.map(InitProvider::parse).transpose()?;
-    let (provider, model) = choose(provider, args, is_set)?;
+    let (provider, model) = choose(provider, args, key_is_set)?;
+    let starter = starter(provider, &model)?;
     let path = target_path(args.global)?;
-    write(&path, &render(provider, &model), args.force)?;
+    write(&path, &starter, args.force)?;
 
     match output.mode() {
         OutputMode::Json => output.write_json(&InitReport {
@@ -94,8 +108,9 @@ pub fn execute(
                 path.display(),
                 provider.name()
             ))?;
-            if let Some(variable) = key_variable(provider) {
-                if !is_set(variable) {
+            let provider = provider.provider();
+            if let Some(variable) = provider.key_variable() {
+                if !key_is_set(&provider) {
                     output.write_line(&format!("Set {variable} before the first run."))?;
                 }
             }
@@ -105,24 +120,21 @@ pub fn execute(
     Ok(())
 }
 
-fn key_variable(provider: InitProvider) -> Option<&'static str> {
-    match provider {
-        InitProvider::Anthropic => Some(ANTHROPIC_KEY),
-        InitProvider::Openai => Some(OPENAI_KEY),
-        InitProvider::Ollama => None,
-    }
+fn starter(provider: InitProvider, model: &str) -> Result<Starter, CliError> {
+    Starter::new(provider.provider(), model)
+        .ok_or_else(|| CliError::request("pass --model with the name of a model"))
 }
 
 /// Settles the provider and model, with the environment passed in.
 fn choose(
     provider: Option<InitProvider>,
     args: &InitArgs,
-    is_set: impl Fn(&str) -> bool,
+    has_key: impl Fn(&Provider) -> bool,
 ) -> Result<(InitProvider, String), CliError> {
     let provider = match provider {
         Some(provider) => provider,
-        None if is_set(ANTHROPIC_KEY) => InitProvider::Anthropic,
-        None if is_set(OPENAI_KEY) => InitProvider::Openai,
+        None if has_key(&Provider::Anthropic) => InitProvider::Anthropic,
+        None if has_key(&Provider::Openai) => InitProvider::Openai,
         None => {
             return Err(CliError::request(
                 "no API key found in the environment to pick a provider from; \
@@ -132,7 +144,7 @@ fn choose(
     };
     let model = match (args.model.as_deref().map(str::trim), provider) {
         (Some(model), _) if !model.is_empty() => model.to_string(),
-        (_, InitProvider::Anthropic) => DEFAULT_ANTHROPIC_MODEL.to_string(),
+        (_, InitProvider::Anthropic) => Provider::Anthropic.known_models()[0].to_string(),
         (_, InitProvider::Openai) => {
             return Err(CliError::request(
                 "pass --model with the OpenAI model to use; init does not guess one",
@@ -160,102 +172,60 @@ pub(crate) fn target_path(global: bool) -> Result<PathBuf, CliError> {
         })
 }
 
-fn write(path: &Path, contents: &str, force: bool) -> Result<(), CliError> {
-    if path.exists() && !force {
-        return Err(CliError::request(format!(
-            "{} already exists; pass --force to replace it",
-            path.display()
-        )));
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, contents)?;
-    // Written here because the person asked for it, so it is theirs. A
-    // folder's file that was not agreed to would otherwise hold back the
-    // provider it was just given.
-    let _ = crate::config::project_config::remember(path, contents);
+fn write(path: &Path, starter: &Starter, force: bool) -> Result<(), CliError> {
+    let text = if force {
+        // The library only creates a file. Replacing one is what the
+        // person asked for by name here.
+        let text = starter.file_text(&notes()).map_err(not_written)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::owner_only::create_dir_all(parent)?;
+        }
+        let mut file = crate::owner_only::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(text.as_bytes())?;
+        text
+    } else {
+        starter.create(path, &notes()).map_err(not_written)?
+    };
+    agree(path, &text);
     Ok(())
 }
 
-/// What a starter configuration says about its one provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Starter {
-    /// The provider's name in the file.
-    pub name: &'static str,
-    /// Its `type`.
-    pub kind: &'static str,
-    pub model: String,
-    /// The environment variable its key is read from. The key itself never
-    /// goes into the file.
-    pub key_variable: Option<&'static str>,
-    /// Where the provider is, when that is not implied by its type.
-    pub base_url: Option<String>,
-    /// How long a request may take, for a local server that has to load
-    /// its model first.
-    pub timeout_secs: Option<u32>,
+/// Remembers a file as agreed to. It was written because the person asked
+/// for it, so it is theirs. A folder's file that was not agreed to would
+/// otherwise hold back the provider it was just given.
+pub(crate) fn agree(path: &Path, text: &str) {
+    let _ = crate::config::project_config::remember(path, text);
 }
 
-impl Starter {
-    fn of(provider: InitProvider, model: &str) -> Self {
-        let ollama = provider == InitProvider::Ollama;
-        Self {
-            name: provider.name(),
-            kind: provider.name(),
-            model: model.to_string(),
-            key_variable: key_variable(provider),
-            base_url: ollama.then(|| "http://localhost:11434".to_string()),
-            timeout_secs: ollama.then_some(300),
-        }
+/// Why a file was not written, with what to do about it.
+pub(crate) fn not_written(error: CreateError) -> CliError {
+    match error {
+        CreateError::AlreadyThere(path) => CliError::request(format!(
+            "{} already exists; pass --force to replace it",
+            path.display()
+        )),
+        other => CliError::request(other.to_string()),
     }
 }
 
-/// Writes a starter configuration for the folder the program runs in, or
-/// for every project of the person's. Returns where it was written.
-///
-/// # Errors
-///
-/// Fails when the file exists already, or cannot be written.
-pub(crate) fn write_starter(starter: &Starter, global: bool) -> Result<PathBuf, CliError> {
-    let path = target_path(global)?;
-    write(&path, &render_starter(starter), false)?;
-    Ok(path)
+/// What this program writes around the settings.
+pub(crate) fn notes() -> Notes {
+    Notes {
+        above: ABOVE.to_string(),
+        below: BELOW.to_string(),
+    }
 }
 
-/// The file `init` writes. Quoting goes through the TOML serializer so a
-/// model name cannot break out of its string.
-fn render(provider: InitProvider, model: &str) -> String {
-    render_starter(&Starter::of(provider, model))
-}
-
-pub(crate) fn render_starter(starter: &Starter) -> String {
-    let Starter { name, kind, .. } = starter;
-    let quoted = |text: &str| toml::Value::String(text.to_string());
-    let model = quoted(&starter.model);
-    let key_line = starter
-        .key_variable
-        .map(|variable| format!("api_key_env = \"{variable}\"\n"))
-        .unwrap_or_default();
-    let address_line = starter
-        .base_url
-        .as_deref()
-        .map(|address| format!("base_url = {}\n", quoted(address)))
-        .unwrap_or_default();
-    let timeout_line = starter
-        .timeout_secs
-        .map(|seconds| format!("timeout_secs = {seconds}\n"))
-        .unwrap_or_default();
-    format!(
-        r#"# Acton AI configuration, written by `acton-ai init`.
+const ABOVE: &str = "\
+# Acton AI configuration, written by `acton-ai init`.
 # `acton-ai config` shows the values in effect and where they came from.
+";
 
-default_provider = "{name}"
-
-[providers.{name}]
-type = "{kind}"
-model = {model}
-{key_line}{address_line}{timeout_line}
-# The CLI confines its file and shell tools to the directory it runs in, runs
+const BELOW: &str = r#"# The CLI confines its file and shell tools to the directory it runs in, runs
 # shell commands in a sandbox, and asks before a tool changes anything. A run
 # with nobody to ask refuses those tools unless they are approved here.
 #
@@ -278,9 +248,7 @@ model = {model}
 #
 # [sandbox]
 # enabled = false      # run shell commands without the sandbox
-"#
-    )
-}
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -296,10 +264,12 @@ mod tests {
 
     #[test]
     fn the_key_in_the_environment_picks_the_provider() {
-        let (provider, model) =
-            choose(None, &args(None), |name| name == ANTHROPIC_KEY).expect("anthropic");
+        let (provider, model) = choose(None, &args(None), |provider| {
+            *provider == Provider::Anthropic
+        })
+        .expect("anthropic");
         assert_eq!(provider, InitProvider::Anthropic);
-        assert_eq!(model, DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(model, Provider::Anthropic.known_models()[0]);
     }
 
     #[test]
@@ -335,29 +305,27 @@ mod tests {
     #[test]
     fn every_written_file_loads_and_holds_no_key() {
         for (provider, model) in [
-            (InitProvider::Anthropic, DEFAULT_ANTHROPIC_MODEL),
+            (
+                InitProvider::Anthropic,
+                Provider::Anthropic.known_models()[0],
+            ),
             (InitProvider::Openai, "a-model"),
             (InitProvider::Ollama, "qwen2.5:7b"),
         ] {
-            let text = render(provider, model);
+            let text = starter(provider, model)
+                .and_then(|starter| starter.file_text(&notes()).map_err(not_written))
+                .expect("a file");
             let loaded = config::from_str(&text).expect("the written file parses");
 
             assert_eq!(loaded.default_provider.as_deref(), Some(provider.name()));
             let entry = &loaded.providers[provider.name()];
             assert_eq!(entry.model, model);
             assert_eq!(entry.api_key, None);
-            assert_eq!(entry.api_key_env.as_deref(), key_variable(provider));
+            assert_eq!(
+                entry.api_key_env.as_deref(),
+                provider.provider().key_variable()
+            );
         }
-    }
-
-    #[test]
-    fn a_model_name_cannot_inject_configuration() {
-        let text = render(
-            InitProvider::Ollama,
-            "x\"\n[tool_policy]\nallow = [\"*\"]\n#",
-        );
-        let loaded = config::from_str(&text).expect("still one string");
-        assert!(loaded.tool_policy.is_none());
     }
 
     #[test]
@@ -366,11 +334,15 @@ mod tests {
         let path = dir.path().join("acton-ai.toml");
         std::fs::write(&path, "mine").expect("seed");
 
-        let error = write(&path, "new", false).expect_err("must not overwrite");
+        let new = starter(InitProvider::Openai, "a-model").expect("a starter");
+        let error = write(&path, &new, false).expect_err("must not overwrite");
         assert!(error.to_string().contains("--force"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "mine");
 
-        write(&path, "new", true).expect("forced");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "new");
+        write(&path, &new, true).expect("forced");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            new.file_text(&notes()).expect("a file")
+        );
     }
 }
