@@ -213,6 +213,42 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
 - `suggestions = false` under `[cli]` turns the proposals off. `/case` then takes only the checks you write.
 - The case holds what `acton-ai case` would put in it, with the same replacing of credentials and the same warnings about private data.
 
+### Run a turn again
+
+One answer is an anecdote. `/again 5` runs the conversation's last recorded turn five more times beside the chat and says how often it went the same way, in the words [`eval`](#evaluate-a-job) uses. Without a number it makes three runs.
+
+```text
+› /again 4
+  Turn …qxjbnk runs 4 more times, each run on its own copy of the files
+    files as they are now · a copy is removed when its run ends
+    files git ignores (dependencies, build output, .env) are not in a copy
+    tools run without asking: the sandbox refused a test write to your own files
+    a command can still reach the network · web_fetch needs [tool_policy]
+    no MCP server, skill, session or project memory
+    check: {"contains":"16 lines","tools_called":"bash"}
+    the turn cost $0.14, so 4 like it is about $0.57 · at most $4.85, what is left of your cap
+  Start with /again go · Ctrl+C stops the runs
+› /again go
+  Running, 3 at a time. Ctrl+C stops the runs.
+     1  ✓ passed                                      1 tool call · 4s · $0.14
+     2  ✓ passed                                      1 tool call · 4s · $0.14
+     3  ✗ the answer does not contain "16 lines"      1 tool call · 5s · $0.15
+     4  ✓ passed                                      1 tool call · 4s · $0.14
+  3 of 4 passed, pass rate 75.0% (standard error 21.7 points)
+  $0.57 · counted in what you have spent
+  records in ~/.local/share/acton-ai/again/turn_01mar6580se9bbqm1t3cqxjbnk
+```
+
+- **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
+- **Each run works on its own copy of the files**: a separate clone of the workspace's git repository in a temporary folder, with your uncommitted changes and untracked files laid over it, and no remote. Nothing a run does reaches your files, your branches or a server. The files are as they are now, not as they were when the turn began. Files git ignores are not copied, so a check that needs installed dependencies or a `.env` can fail in a copy for that reason alone. A copy is removed when its run ends, and when you stop the runs.
+- **A workspace that is not in a git repository** has no copy. Its runs work in place, and every tool call that could change something is refused.
+- **What a run is given**: the turn's message and the conversation before it, the chat's system prompt and built-in tools, and the provider the turn was answered by. No MCP server and no skill is started, because those act outside the copy and several runs would do a real thing several times; the screen names the tools the turn called that the runs do not have. A run does not search the web. It has no session and no project memory, and writes to neither.
+- **Approval**: nobody is asked during a run, so a tool call that could change something runs only when it is approved beforehand. Commands and the file tools are approved in a copy where the sandbox is proven to hold: before the runs start, a command in a run's own sandbox tries to write a file in your real workspace, and only its refusal counts. A sandbox that is configured but cannot enforce anything, as on macOS or with `hardening = "off"`, proves nothing, and neither does a probe that could not run. Without that proof, with the sandbox off, or outside a copy, such a call is refused. A `[tool_policy]` allow list, where you have one, decides instead, as it does for the chat. The chat's own `approval` setting and the folders under `[sandbox.paths] read_write` are not carried into the runs.
+- **The network is not confined.** The sandbox keeps a command away from your files, not from the network: a command in a run can still reach a server, and several runs would reach it several times. So runs whose commands go unasked are always described first and start with `/again go`, also for a model without a price, unless the chat itself is already set to make changes without asking. `web_fetch` can post to any address and is never approved this way: it runs only where `[tool_policy]` allows it.
+- **Cost**: the runs' requests are counted on the chat's own books, so a `[budget]` cap holds for the chat and every run together, and the status row shows them. A model with a price is described first and starts with `/again go`; the screen says what the turn cost and what is left of the cap. A model without a price runs one at a time, since a model on your machine answers one request at a time, and starts at once unless its commands would run unasked.
+- **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate.
+- Each run's record is kept in an `again/<turn id>/records` folder beside the turn records. These are not removed by the size limit on turn records.
+
 ### What the model no longer has
 
 `/context` shows what the last request of the last recorded turn carried, and leads with what the model was not sent. Three things take something from a model without your doing anything, and each has a row:

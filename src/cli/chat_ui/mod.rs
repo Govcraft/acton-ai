@@ -6,6 +6,7 @@
 //! loop for programmatic use; the CLI drives this richer path via the public
 //! [`Conversation::send_streaming`] API.
 
+mod again;
 mod ansi;
 pub mod banner;
 mod composer;
@@ -180,6 +181,21 @@ pub struct CaseDesk {
     pub keys: Vec<String>,
     /// Whether the model is asked to propose the check.
     pub suggest: bool,
+    /// What `/again` needs to start a runtime for each run. `None` when
+    /// the chat cannot make runs.
+    pub again: Option<std::sync::Arc<AgainDesk>>,
+}
+
+/// What a run beside the chat is launched from.
+#[derive(Debug, Clone)]
+pub struct AgainDesk {
+    /// The chat's configuration as it was read, credentials included: a
+    /// run reaches the same providers.
+    pub config: crate::config::ActonAIConfig,
+    /// The folder the configuration's relative paths are read from.
+    pub config_dir: PathBuf,
+    /// The file it was read from, when there was one.
+    pub config_file: Option<PathBuf>,
 }
 
 /// How the screen reaches the chat's settings.
@@ -627,6 +643,11 @@ pub async fn run(
             slash::SlashAction::Context(_) => println!(
                 "What the model was sent is read from a turn's record, and this prompt keeps \
                  none. The chat screen with the input box does."
+            ),
+            slash::SlashAction::Again(_) => println!(
+                "A turn is run again from the chat screen with the input box, which this \
+                 terminal does not have. `acton-ai case` and `acton-ai eval chat --trials N` \
+                 do the same from the shell."
             ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
