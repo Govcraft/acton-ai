@@ -56,6 +56,10 @@ const TAGS_PER_PAGE: usize = 100;
 /// the newest can be on any page; past this the answer says it was cut.
 const MAX_TAG_PAGES: usize = 10;
 
+/// How many stable versions of the project's own line a first page must
+/// hold, in falling order, for the list to be taken as newest first.
+const ENOUGH_IN_ORDER: usize = 10;
+
 /// How many tags are listed when the newest cannot be told.
 const MAX_UNCLEAR_TAGS: usize = 5;
 
@@ -496,6 +500,42 @@ fn newest_tag<'a>(tags: &'a [Tag], repository: &str) -> NewestTag<'a> {
     )
 }
 
+/// Whether a first page of tags is plainly newest first, so that the
+/// pages after it can only hold older versions.
+///
+/// GitHub promises no order, but a repository's tags often come highest
+/// version first, and reading all of python/cpython's takes seven requests
+/// of the sixty an hour. The page is trusted only on its own evidence: the
+/// stable versions of the project's own line fall from first to last
+/// without exception, and there are enough of them that this is no
+/// accident. Anything else, and every page is read.
+fn newest_first(page: &[Tag], repository: &str) -> bool {
+    let NewestTag::One(newest) = newest_tag(page, repository) else {
+        return false;
+    };
+    let Some(own) = stable_version(&newest.name).map(|(prefix, _)| line_of(prefix)) else {
+        return false;
+    };
+    let versions: Vec<Vec<u64>> = page
+        .iter()
+        .filter_map(|tag| stable_version(&tag.name))
+        .filter(|(prefix, _)| line_of(prefix) == own)
+        .map(|(_, version)| version)
+        .collect();
+    versions.len() >= ENOUGH_IN_ORDER && versions.windows(2).all(|pair| pair[0] > pair[1])
+}
+
+/// How much of a repository's list of tags was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagsRead {
+    /// Every tag.
+    All,
+    /// The first page, which was newest first.
+    Newest,
+    /// As many pages as are read, with more left.
+    Cut,
+}
+
 /// The page of a tag, for a person to open, when the tag's name can stand
 /// in an address as it is.
 fn tag_page(repository: &Repository, tag: &str) -> String {
@@ -515,17 +555,23 @@ fn tag_page(repository: &Repository, tag: &str) -> String {
 fn tags_result(
     asked: &Repository,
     tags: &[Tag],
-    cut: bool,
+    read: TagsRead,
     committed: Option<&str>,
     today: NaiveDate,
 ) -> Result<Value, String> {
-    let cut_note = if cut {
-        format!(
+    let cut_note = match read {
+        TagsRead::All => String::new(),
+        TagsRead::Newest => " GitHub listed the tags highest version first, so the older \
+                             ones were not read."
+            .to_string(),
+        TagsRead::Cut => format!(
             " Only the first {} tags were read, so a newer one may exist.",
             tags.len()
-        )
-    } else {
-        String::new()
+        ),
+    };
+    let among = match read {
+        TagsRead::Newest => "newest",
+        _ => "",
     };
     let mut result = json!({
         "repository": asked.to_string(),
@@ -547,9 +593,12 @@ fn tags_result(
             }
             result["note"] = json!(format!(
                 "{asked} publishes no releases on GitHub, so this is a tag, not a release: \
-                 the highest stable version among its {} tags. Pre-releases were left out.\
+                 the highest stable version among {} tags. Pre-releases were left out.\
                  {cut_note}{}",
-                tags.len(),
+                match among {
+                    "" => format!("its {}", tags.len()),
+                    among => format!("its {among} {}", tags.len()),
+                },
                 if committed.is_some() {
                     " `published` is the date of the tagged commit."
                 } else {
@@ -686,7 +735,7 @@ impl ToolExecutorTrait for LatestReleaseTool {
             // No release. Some projects only tag their versions, so the
             // tags are read, a page at a time until a page is not full.
             let mut tags: Vec<Tag> = Vec::new();
-            let mut cut = false;
+            let mut read = TagsRead::All;
             for page in 1..=MAX_TAG_PAGES {
                 let path = format!("{repository}/tags?per_page={TAGS_PER_PAGE}&page={page}");
                 let Answer::Found(body) = ask(&client, &base, &path, &asked, &time).await? else {
@@ -704,7 +753,13 @@ impl ToolExecutorTrait for LatestReleaseTool {
                 if !full {
                     break;
                 }
-                cut = page == MAX_TAG_PAGES;
+                if page == 1 && newest_first(&tags, &asked.name) {
+                    read = TagsRead::Newest;
+                    break;
+                }
+                if page == MAX_TAG_PAGES {
+                    read = TagsRead::Cut;
+                }
             }
             if tags.is_empty() {
                 return Err(failed(format!(
@@ -736,7 +791,7 @@ impl ToolExecutorTrait for LatestReleaseTool {
             };
 
             let mut result =
-                tags_result(&asked, &tags, cut, committed.as_deref(), today).map_err(failed)?;
+                tags_result(&asked, &tags, read, committed.as_deref(), today).map_err(failed)?;
             result["notice"] = json!(NOTICE_TAGS);
             Ok(result)
         })
@@ -1047,7 +1102,7 @@ mod tests {
         let result = tags_result(
             &asked,
             &listed,
-            false,
+            TagsRead::All,
             Some("2026-12-02T10:00:00Z"),
             day("2026-12-26"),
         )
@@ -1068,7 +1123,8 @@ mod tests {
         assert!(!note.contains("may exist"), "{note}");
 
         // Cut short, and with no date: both are said.
-        let result = tags_result(&asked, &listed, true, None, day("2026-12-26")).expect("a tag");
+        let result =
+            tags_result(&asked, &listed, TagsRead::Cut, None, day("2026-12-26")).expect("a tag");
         let note = result["note"].as_str().expect("a note");
         assert!(note.contains("Only the first 3 tags were read"), "{note}");
         assert!(result.get("published").is_none());
@@ -1076,11 +1132,75 @@ mod tests {
     }
 
     #[test]
+    fn a_first_page_is_newest_first_only_on_its_own_evidence() {
+        let named = |names: Vec<String>| -> Vec<Tag> {
+            names
+                .into_iter()
+                .map(|name| Tag { name, commit: None })
+                .collect()
+        };
+        // As python/cpython's came: pre-releases of the next version, then
+        // stable versions falling.
+        let mut falling = vec!["v3.16.0a2".to_string(), "v3.16.0a1".to_string()];
+        falling.extend((0..12).rev().map(|n| format!("v3.15.{n}")));
+        falling.push("v3.15.0rc1".to_string());
+        falling.extend((0..5).rev().map(|n| format!("v3.14.{n}")));
+        assert!(newest_first(&named(falling.clone()), "cpython"));
+
+        // One version out of place: not trusted.
+        let mut one_off = falling.clone();
+        one_off.push("v3.15.99".to_string());
+        assert!(!newest_first(&named(one_off), "cpython"));
+
+        // By letter, 3.9 comes before 3.15: not newest first.
+        let by_letter: Vec<String> = (0..10)
+            .rev()
+            .map(|n| format!("v3.9.{n}"))
+            .chain((0..10).rev().map(|n| format!("v3.15.{n}")))
+            .collect();
+        assert!(!newest_first(&named(by_letter), "cpython"));
+
+        // Too few to mean anything.
+        let few: Vec<String> = (0..9).rev().map(|n| format!("v1.{n}.0")).collect();
+        assert!(!newest_first(&named(few), "thing"));
+
+        // Lines that cannot be told apart: not trusted.
+        let unclear: Vec<String> = (0..12)
+            .rev()
+            .flat_map(|n| [format!("cli-1.{n}.0"), format!("server-1.{n}.0")])
+            .collect();
+        assert!(!newest_first(&named(unclear), "monorepo"));
+
+        // The project's own line falls; another line's order does not matter.
+        let own: Vec<String> = (0..12)
+            .rev()
+            .map(|n| format!("tokio-1.{n}.0"))
+            .chain((0..3).map(|n| format!("tokio-util-0.{n}.0")))
+            .collect();
+        assert!(newest_first(&named(own), "tokio"));
+    }
+
+    #[test]
+    fn a_tag_from_the_newest_page_says_the_older_ones_were_not_read() {
+        let asked = Repository::parse("python/cpython").expect("a repository");
+        let listed = tags(&["v3.15.3", "v3.15.2"]);
+
+        let result =
+            tags_result(&asked, &listed, TagsRead::Newest, None, day("2026-12-26")).expect("a tag");
+
+        let note = result["note"].as_str().expect("a note");
+        assert!(note.contains("among its newest 2 tags"), "{note}");
+        assert!(note.contains("highest version first"), "{note}");
+        assert!(!note.contains("may exist"), "{note}");
+    }
+
+    #[test]
     fn unclear_tags_are_listed_and_not_chosen_from() {
         let asked = Repository::parse("acme/monorepo").expect("a repository");
         let listed = tags(&["cli-2.1.0", "server-9.0.0", "cli-2.0.0"]);
 
-        let result = tags_result(&asked, &listed, false, None, day("2026-12-26")).expect("tags");
+        let result =
+            tags_result(&asked, &listed, TagsRead::All, None, day("2026-12-26")).expect("tags");
 
         assert_eq!(result["kind"], "tags");
         assert_eq!(result["tags"], json!(["cli-2.1.0", "server-9.0.0"]));
@@ -1090,7 +1210,13 @@ mod tests {
             .as_str()
             .is_some_and(|note| note.contains("Do not guess")));
 
-        let none = tags_result(&asked, &tags(&["nightly"]), false, None, day("2026-12-26"));
+        let none = tags_result(
+            &asked,
+            &tags(&["nightly"]),
+            TagsRead::All,
+            None,
+            day("2026-12-26"),
+        );
         assert!(none.is_err_and(|said| said.contains("none of its 1 tags names a stable version")));
     }
 }

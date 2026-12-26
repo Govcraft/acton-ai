@@ -407,3 +407,50 @@ async fn a_repository_with_neither_releases_nor_tags_says_so() {
     assert!(said.contains("no releases and no tags"), "{said}");
     assert!(said.contains("web_search"), "{said}");
 }
+
+/// A first page that is plainly newest first is enough: three requests
+/// instead of one for every hundred tags.
+#[tokio::test]
+async fn a_first_page_that_is_newest_first_ends_the_reading() {
+    let (base, asked) = github(|path| {
+        if path.ends_with("/tags?per_page=100&page=1") {
+            let names = ["v3.16.0a2".to_string(), "v3.16.0a1".to_string()]
+                .into_iter()
+                .chain(
+                    (0..98)
+                        .rev()
+                        .map(|n| format!("v3.{}.{}", n / 10 + 6, n % 10)),
+                );
+            (StatusCode::OK, tag_page(names))
+        } else if path.contains("/git/commits/") {
+            (
+                StatusCode::OK,
+                r#"{"committer":{"date":"2026-12-02T10:00:00Z"}}"#.to_string(),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"message":"Not Found"}"#.to_string(),
+            )
+        }
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "python/cpython" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v3.15.7");
+    let note = found["note"].as_str().expect("a note");
+    assert!(note.contains("among its newest 100 tags"), "{note}");
+    assert!(note.contains("older ones were not read"), "{note}");
+    assert_eq!(
+        paths(&asked),
+        [
+            "/repos/python/cpython/releases/latest",
+            "/repos/python/cpython/tags?per_page=100&page=1",
+            "/repos/python/cpython/git/commits/0123abcd",
+        ]
+    );
+}
