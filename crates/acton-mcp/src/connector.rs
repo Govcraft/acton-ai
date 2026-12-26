@@ -45,6 +45,13 @@ pub trait McpConnector: fmt::Debug + Send + Sync + 'static {
     fn events(&self) -> Option<&EventPlan> {
         None
     }
+
+    /// What to tell a person when the server will not start or its first
+    /// call fails, because of how this connector starts it: for one, that
+    /// it is started without an environment variable it may need.
+    fn start_hint(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Runs `fut` on its own task and yields its output through a oneshot channel.
@@ -86,6 +93,8 @@ pub enum TransportPlan {
         args: Vec<String>,
         /// Additional environment variables for the child.
         env: HashMap<String, String>,
+        /// Variables of this process the child is started without.
+        env_remove: Vec<String>,
         /// Working directory for the child.
         cwd: Option<PathBuf>,
     },
@@ -151,6 +160,7 @@ pub fn plan_transport(
             command: command.trim().to_string(),
             args: config.args.clone(),
             env: config.env.clone(),
+            env_remove: config.env_kept_from_child(),
             cwd: config.cwd.clone(),
         });
     }
@@ -242,6 +252,10 @@ impl McpConnector for ConfigConnector {
         &self.server_name
     }
 
+    fn start_hint(&self) -> Option<String> {
+        self.config.withheld_env_hint(&self.server_name)
+    }
+
     fn connect(&self) -> ConnectFuture {
         let server = self.server_name.clone();
         let client = self.client.clone();
@@ -251,7 +265,9 @@ impl McpConnector for ConfigConnector {
             .map(|plan| self.discover_events || plan.is_some())
             .map_err(Clone::clone);
         // Planned per attempt, not once at launch, so a reconnect picks up a
-        // token that was rotated in the environment since the last one.
+        // token that was rotated in the environment since the last one. The
+        // variables a child is started without come from the configuration
+        // this connector keeps, so a restarted server loses the same ones.
         let plan = plan_transport(&server, &self.config, |var| std::env::var(var).ok());
 
         Box::pin(async move {
@@ -322,6 +338,29 @@ async fn serve_events(
     })
 }
 
+/// The command that starts a stdio server: this process's environment
+/// without `env_remove`, then with `env` set.
+fn child_command(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    env_remove: &[String],
+    cwd: Option<&std::path::Path>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(args);
+    for name in env_remove {
+        cmd.env_remove(name);
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 /// Builds the transport described by `plan` and completes the MCP handshake.
 async fn open(
     server: &str,
@@ -334,16 +373,10 @@ async fn open(
             command,
             args,
             env,
+            env_remove,
             cwd,
         } => {
-            let mut cmd = tokio::process::Command::new(&command);
-            cmd.args(&args);
-            for (key, value) in &env {
-                cmd.env(key, value);
-            }
-            if let Some(dir) = &cwd {
-                cmd.current_dir(dir);
-            }
+            let mut cmd = child_command(&command, &args, &env, &env_remove, cwd.as_deref());
 
             if events {
                 cmd.kill_on_drop(true);
@@ -463,8 +496,10 @@ mod tests {
                 command,
                 args,
                 env,
+                env_remove,
                 cwd,
             } => {
+                assert!(env_remove.is_empty());
                 assert_eq!(command, "npx");
                 assert_eq!(args, vec!["-y".to_string(), "server".to_string()]);
                 assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
@@ -472,6 +507,51 @@ mod tests {
             }
             other => panic!("expected stdio, got {other:?}"),
         }
+    }
+
+    fn removed(config: &McpServerConfig) -> Vec<String> {
+        match plan_transport("fs", config, no_env).unwrap() {
+            TransportPlan::Stdio { env_remove, .. } => env_remove,
+            other => panic!("expected stdio, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_child_is_planned_without_the_withheld_variables_every_time() {
+        let config = McpServerConfig::stdio("server")
+            .with_withheld_env(["A_KEY", "B_KEY"])
+            .with_inherit_env(["B_KEY"]);
+        let connector = ConfigConnector::new("fs", config.clone());
+
+        // A restart plans again from the same configuration.
+        assert_eq!(removed(&config), ["A_KEY"]);
+        assert_eq!(removed(&connector.config), ["A_KEY"]);
+        assert_eq!(connector.start_hint(), config.withheld_env_hint("fs"));
+        assert!(connector.start_hint().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_starts_without_a_removed_variable_and_with_a_set_one() {
+        // Any variable this process has will do: the child must not see it.
+        let (name, _) = std::env::vars()
+            .find(|(name, value)| name != "PATH" && !value.is_empty())
+            .expect("the test process has an environment");
+        let script = format!("printf '%s|%s' \"${{{name}-unset}}\" \"$ACTON_MCP_SET\"");
+        let args = ["-c".to_string(), script];
+        let env = HashMap::from([("ACTON_MCP_SET".to_string(), "set".to_string())]);
+
+        let kept = child_command("/bin/sh", &args, &env, &[], None)
+            .output()
+            .await
+            .unwrap();
+        assert_ne!(String::from_utf8_lossy(&kept.stdout), "unset|set");
+
+        let removed = child_command("/bin/sh", &args, &env, &[name], None)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&removed.stdout), "unset|set");
     }
 
     #[test]

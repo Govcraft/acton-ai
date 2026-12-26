@@ -620,6 +620,17 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let Some(desk) = &actor.model.settings else {
             return;
         };
+        if changed.in_effect && changed.key == "default_provider" {
+            let model = changed.value.as_deref().and_then(|provider| {
+                let named = desk.models.iter().find(|(name, _)| name == provider);
+                named.map(|(_, model)| model.clone())
+            });
+            if let Some(model) = model {
+                actor.model.screen.model_changed(model);
+                actor.model.settle();
+            }
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
@@ -930,9 +941,9 @@ impl Chat<'_> {
                     self.say(history_lines(&self.conv.history())).await;
                     Next::Go
                 }
-                slash::SlashAction::Settings(arguments) => {
+                action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                     if self.has_settings {
-                        let arguments = arguments.to_string();
+                        let arguments = slash::settings_arguments(&action);
                         self.screen.send(Settings { arguments }).await;
                     } else {
                         self.say(vec![Line::dim("  This chat has no settings to show.")])

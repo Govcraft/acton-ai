@@ -275,13 +275,27 @@ Move with the arrow keys and press Enter to change the marked setting, or do it 
 /settings temperature 0.2       change one for this session
 /settings context 65536 --save  save one to the configuration file
 /settings effort default        go back to the default
+/model                          choose another of your configured models
+/model big                      move this session to it
 ```
 
 Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
 
 **This session or every chat.** A change is for the session it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. A session remembers the `effort` and `temperature` changed in it: close the chat, open the session again, and it runs with them, and `/settings` lists them as "this session". So two sessions open side by side can each keep their own. A flag on the command line still comes first, then what the session remembers, then the configuration file. `chat -m` on a session uses what it remembers too. `run-job` and `eval` never do: they run with what their command and the configuration say. A change to `approval` is never remembered. It lasts until the chat closes, and the next chat starts with the mode from its flag or the file. Saving a value takes the session's own away, so the session follows the file again. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
 
-**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. `default` drops the session's own value. In a chat whose configuration gives the provider an effort or a temperature, that takes the session back to the file's value, and the change says which. Such a chat cannot go below the file's value while it runs, because the provider sends it with every request that names no other: `/settings temperature default` says so when the session has no value of its own, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
+**Another model in the same chat.** `/model` lists the providers in your configuration with the model each serves, and `/model NAME` moves the chat to one from your next message. `NAME` is a provider's name, or its model's name when only one provider has that model. It is the `provider` setting, so `/settings provider NAME` does the same. The conversation so far goes along, the window and the summaries policy become the new provider's, and the status row names the new model. The session remembers the move: it reopens on that provider, says so under the banner, and `chat -m` on the session asks it too. `--provider` on the command line still wins for that run, and `--save` makes the provider the default for every new chat. A session whose provider is no longer in the configuration opens on the default and says so, on the status stream for `chat -m`. One case is refused instead: the session's provider was on this machine or your own network and the default is not. Nothing is sent, and the message asks you to name a provider with `--provider NAME`.
+
+Three things are said before a move is made, and the move then waits for you to type the provider's name:
+
+- Your next message would send the whole conversation to a server that is not on this machine or your own network, when until now it stayed there.
+- The new model has a smaller window than the chat has now, so a long conversation is summarised or cut to fit on your next message.
+- The session has a reasoning effort that the new provider is not sent. It is kept for a model that takes it.
+
+A move from one hosted service to another asks for nothing, and the line that reports it names the server the conversation is sent to from your next message.
+
+A switch is between `[providers.NAME]` entries. To use another model of the same service, give it an entry of its own.
+
+**What changes at once.** Four settings can change in a chat that is running: `approval`, from the next tool call, and `provider`, `effort` and `temperature`, from your next message. `default` drops the session's own value. In a chat whose configuration gives the provider an effort or a temperature, that takes the session back to the file's value, and the change says which. Such a chat cannot go below the file's value while it runs, because the provider sends it with every request that names no other: `/settings temperature default` says so when the session has no value of its own, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: a provider's model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
 
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
 
@@ -376,8 +390,9 @@ machine unasked; `deny = ["web_search"]` under `[tool_policy]` turns that
 off. `web_fetch` still asks.
 
 **The key.** A search key is treated like a provider's key: shell commands
-the model runs are not given the variable that holds it, a run record does
-not hold its value, and a search that carries it does not follow a redirect.
+the model runs and [MCP servers the runtime starts](mcp.md#what-a-local-server-is-given)
+are not given the variable that holds it, a run record does not hold its
+value, and a search that carries it does not follow a redirect.
 
 **Jobs and evals.** A job is not offered `web_search` unless its `tools`
 list names it, because what a search returns changes from day to day.

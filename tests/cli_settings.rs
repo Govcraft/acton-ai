@@ -45,6 +45,9 @@ async fn invoke(dir: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
         .args(args)
+        // The folder's file is this test's own. One step points it at a
+        // far address, which a project's file may not do unasked.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
         .env_remove("ANTHROPIC_API_KEY")
@@ -555,6 +558,115 @@ mod in_a_chat {
             with_temperature,
             "nothing was saved to the file"
         );
+    }
+
+    /// `/model` moves a running chat to another configured provider from
+    /// the next message, with the conversation so far, and the session
+    /// stays there: a later chat on the session asks the same provider.
+    /// The move is between two servers on this machine and to a larger
+    /// window, so nothing is asked first.
+    #[tokio::test]
+    async fn a_chat_moved_to_another_model_stays_on_it_when_reopened() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "from the first",
+                typed: &[b"/model larger\r"],
+            },
+            Step {
+                after: "local → second",
+                typed: &[b"two\r"],
+            },
+            Step {
+                after: "from the second",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let first = MockServer::start(vec![
+            Round::text("from the first"),
+            Round::text("from the first again"),
+        ])
+        .await;
+        let second = MockServer::start(vec![
+            Round::text("from the second"),
+            Round::text("from the second again"),
+        ])
+        .await;
+        let dir = project(&first);
+        let two = config(dir.path()).replace(
+            "[cli]",
+            &format!(
+                "[providers.second]\ntype = \"openai-compatible\"\nmodel = \"larger\"\n\
+                 base_url = \"{}\"\n\n[cli]",
+                second.base_url()
+            ),
+        );
+        std::fs::write(dir.path().join("acton-ai.toml"), &two).expect("config is written");
+
+        let drawn = played(dir.path(), STEPS).await;
+        let later = invoke(
+            dir.path(),
+            &["chat", "--session", "settings", "-m", "three"],
+        )
+        .await;
+        assert!(later.status.success(), "{later:?}");
+
+        assert_eq!(first.requests().len(), 1, "{drawn}");
+        let moved = second.requests();
+        assert_eq!(moved.len(), 2, "{drawn}");
+        assert_eq!(moved[0]["model"], "larger");
+        let said: Vec<&str> = moved[0]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert_eq!(
+            said,
+            ["one", "from the first", "two"],
+            "the conversation went along"
+        );
+        assert_eq!(config(dir.path()), two, "nothing was saved to the file");
+
+        // The provider the session is on is taken out of the configuration.
+        // The default is on this machine too, so the session goes there and
+        // says so, where a script's answer is not.
+        let one = two
+            .split("[providers.second]")
+            .next()
+            .expect("the start")
+            .to_string()
+            + "[cli]\napproval = \"ask\"\n";
+        std::fs::write(dir.path().join("acton-ai.toml"), &one).expect("config is written");
+        let back = invoke(dir.path(), &["chat", "--session", "settings", "-m", "four"]).await;
+        assert!(back.status.success(), "{back:?}");
+        let noted = String::from_utf8_lossy(&back.stderr);
+        assert!(
+            noted.contains("was on the provider 'second', which the configuration no longer has"),
+            "{noted}"
+        );
+        assert_eq!(first.requests().len(), 2);
+
+        // With a default that is somewhere else, a conversation that never
+        // left this machine is not sent there for want of being asked.
+        let hosted = one.replace(
+            &format!("base_url = \"{}\"", first.base_url()),
+            "base_url = \"https://api.example.invalid/v1\"\ncontext_window_tokens = 8192",
+        );
+        assert_ne!(hosted, one);
+        std::fs::write(dir.path().join("acton-ai.toml"), &hosted).expect("config is written");
+        let refused = invoke(dir.path(), &["chat", "--session", "settings", "-m", "five"]).await;
+        assert!(!refused.status.success(), "{refused:?}");
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            why.contains("api.example.invalid") && why.contains("Nothing was sent"),
+            "{why}"
+        );
+        assert_eq!(first.requests().len(), 2);
     }
 
     /// The word has to be typed. A paste that holds the word and its Enter

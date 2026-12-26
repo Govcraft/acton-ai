@@ -170,6 +170,7 @@ pub(crate) const CLASSES: &[(&str, Class)] = &[
     ("mcp_servers.*.events.*.webhook.listen", Judged),
     ("mcp_servers.*.events.*.webhook.ttl_ms", Judged),
     ("mcp_servers.*.events.*.webhook.url", Judged),
+    ("mcp_servers.*.inherit_env", Judged),
     ("mcp_servers.*.tool_timeout_secs", Judged),
     ("mcp_servers.*.url", Judged),
     ("persistence.db_path", Inside("keeps its database")),

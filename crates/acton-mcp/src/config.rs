@@ -19,6 +19,7 @@ use std::{
 /// command = "npx"
 /// args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
 /// env = { RUST_LOG = "info" }
+/// inherit_env = ["GITHUB_TOKEN"]
 /// tool_timeout_secs = 60
 /// enabled_tools = ["read_file", "list_directory"]
 ///
@@ -55,6 +56,23 @@ pub struct McpServerConfig {
     /// Extra environment variables for the spawned child process.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+
+    /// Names of environment variables the spawned child process is given
+    /// even when the embedding application withholds them.
+    ///
+    /// A child process starts with this process's environment. An
+    /// application can name variables that hold its own secrets with
+    /// [`with_withheld_env`](Self::with_withheld_env), and the child then
+    /// starts without them. A server that needs one of them says so here.
+    /// A variable set in `env` is always given, with the value set there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherit_env: Vec<String>,
+
+    /// Names of environment variables the embedding application does not
+    /// want a spawned child process to have. Set in code only, never read
+    /// from or written to a file. See [`inherit_env`](Self::inherit_env).
+    #[serde(skip)]
+    pub withheld_env: Vec<String>,
 
     /// Working directory for the spawned child process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +146,77 @@ impl McpServerConfig {
         self
     }
 
+    /// Names environment variables a stdio server is given even when the
+    /// application withholds them. See [`inherit_env`](Self::inherit_env).
+    #[must_use]
+    pub fn with_inherit_env<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.inherit_env.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Names environment variables a stdio server is started without,
+    /// unless [`inherit_env`](Self::inherit_env) or `env` names them too.
+    ///
+    /// This replaces the names given before. The same names apply every
+    /// time the server is started, a restart included.
+    #[must_use]
+    pub fn with_withheld_env<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.withheld_env = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The variables a stdio server is started without: the withheld ones
+    /// that neither [`inherit_env`](Self::inherit_env) nor `env` names.
+    /// In name order, each once. Empty for an HTTP server, which is not a
+    /// process of ours.
+    #[must_use]
+    pub fn env_kept_from_child(&self) -> Vec<String> {
+        if self.command.is_none() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .withheld_env
+            .iter()
+            .filter(|name| !self.inherit_env.contains(name) && !self.env.contains_key(*name))
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// One sentence that tells a person which variables `server` is
+    /// started without and the exact line that gives them back, or `None`
+    /// when it is started with everything.
+    #[must_use]
+    pub fn withheld_env_hint(&self, server: &str) -> Option<String> {
+        let kept = self.env_kept_from_child();
+        if kept.is_empty() {
+            return None;
+        }
+        let quoted: Vec<String> = kept.iter().map(|name| format!("\"{name}\"")).collect();
+        let (noun, verb, pronoun) = if kept.len() == 1 {
+            ("variable", "holds", "it")
+        } else {
+            ("variables", "hold", "them")
+        };
+        Some(format!(
+            "MCP server '{server}' is started without the environment {noun} {}, which {verb} \
+             a key this application uses. If the server needs {pronoun}, add \
+             `inherit_env = [{}]` under `[mcp_servers.{server}]`.",
+            kept.join(", "),
+            quoted.join(", "),
+        ))
+    }
+
     /// Sets the working directory for a stdio server.
     #[must_use]
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
@@ -174,5 +263,71 @@ impl McpServerConfig {
             self.tool_timeout_secs
                 .unwrap_or(DEFAULT_MCP_TOOL_TIMEOUT_SECS),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_withheld_variable_is_kept_from_a_child_unless_the_server_asks_for_it() {
+        let config = McpServerConfig::stdio("server")
+            .with_withheld_env(["B_KEY", "A_KEY", "SET_KEY", "ASKED_KEY", "A_KEY"])
+            .with_env_var("SET_KEY", "mine")
+            .with_inherit_env(["ASKED_KEY"]);
+
+        assert_eq!(config.env_kept_from_child(), ["A_KEY", "B_KEY"]);
+    }
+
+    #[test]
+    fn nothing_is_kept_from_an_http_server() {
+        let config = McpServerConfig::http("https://example.test/mcp").with_withheld_env(["A_KEY"]);
+
+        assert!(config.env_kept_from_child().is_empty());
+        assert_eq!(config.withheld_env_hint("remote"), None);
+    }
+
+    #[test]
+    fn the_hint_names_the_server_the_variable_and_the_line_to_add() {
+        let one = McpServerConfig::stdio("server").with_withheld_env(["A_KEY"]);
+        assert_eq!(
+            one.withheld_env_hint("files").as_deref(),
+            Some(
+                "MCP server 'files' is started without the environment variable A_KEY, which \
+                 holds a key this application uses. If the server needs it, add \
+                 `inherit_env = [\"A_KEY\"]` under `[mcp_servers.files]`."
+            )
+        );
+
+        let two = McpServerConfig::stdio("server").with_withheld_env(["A_KEY", "B_KEY"]);
+        let hint = two.withheld_env_hint("files").unwrap();
+        assert!(
+            hint.contains("variables A_KEY, B_KEY, which hold"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("`inherit_env = [\"A_KEY\", \"B_KEY\"]`"),
+            "{hint}"
+        );
+
+        let asked = one.with_inherit_env(["A_KEY"]);
+        assert_eq!(asked.withheld_env_hint("files"), None);
+    }
+
+    #[test]
+    fn inherit_env_is_read_from_a_file_and_the_withheld_names_never_are() {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "command": "server",
+            "inherit_env": ["A_KEY"],
+            "withheld_env": ["B_KEY"],
+        }))
+        .unwrap();
+        assert_eq!(config.inherit_env, ["A_KEY"]);
+        assert!(config.withheld_env.is_empty());
+
+        let written = serde_json::to_string(&config.with_withheld_env(["B_KEY"])).unwrap();
+        assert!(written.contains("inherit_env"), "{written}");
+        assert!(!written.contains("B_KEY"), "{written}");
     }
 }
