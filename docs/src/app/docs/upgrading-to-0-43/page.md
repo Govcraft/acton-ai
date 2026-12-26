@@ -90,7 +90,7 @@ let cli = CliFileConfig {
 };
 ```
 
-A literal that lists every field needs the new ones: `ActonAIConfig.web_search`; `ActonAIDefaults.max_repeated_rounds` and `date_in_prompt`; `AgentConfig.delegates`; `BudgetFileConfig.ledger` and `provider_tokens`; `CliFileConfig.agents_md`, `approval`, `record`, `memory`, `record_chat`, `record_chat_max_mb` and `suggestions`; `SandboxFileConfig.enabled`; `ProcessSandboxConfig.kept_out_paths`.
+A literal that lists every field needs the new ones: `ActonAIConfig.web_search`; `ActonAIDefaults.max_repeated_rounds` and `date_in_prompt`; `AgentConfig.delegates`; `BudgetFileConfig.ledger` and `provider_tokens`; `CliFileConfig.agents_md`, `approval`, `record`, `memory`, `record_chat`, `record_chat_max_mb` and `suggestions`; `ContextFileConfig.keep_tool_rounds` and `tool_history_tokens`; `SandboxFileConfig.enabled`; `ProcessSandboxConfig.kept_out_paths`.
 
 ## Read message text through `text()`
 
