@@ -257,6 +257,23 @@ async fn the_tool_is_offered_unless_it_is_switched_off_or_fetching_is_refused() 
         !offered(|builder| builder.tool_policy(ToolPolicy::new().deny(["latest_release"]))).await
     );
 
+    // An allow list decides by the tool's own name: one that names it
+    // keeps it though it leaves `web_fetch` out, and one that does not
+    // name it drops it.
+    assert!(
+        offered(|builder| builder.tool_policy(ToolPolicy::new().allow(["latest_release"]))).await
+    );
+    assert!(!offered(|builder| builder.tool_policy(ToolPolicy::new().allow(["web_fetch"]))).await);
+    // A deny of `web_fetch` wins over an allow that names the tool.
+    assert!(
+        !offered(|builder| builder.tool_policy(
+            ToolPolicy::new()
+                .allow(["latest_release"])
+                .deny(["web_fetch"])
+        ))
+        .await
+    );
+
     // Refusing search alone leaves it.
     assert!(offered(|builder| builder.tool_policy(ToolPolicy::new().deny(["web_search"]))).await);
 }

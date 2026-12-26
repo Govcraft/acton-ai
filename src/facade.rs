@@ -4630,11 +4630,13 @@ impl ActonAIBuilder {
             use crate::tools::builtins::LATEST_RELEASE_TOOL;
             // The release tool makes a request of its own, to GitHub. It
             // is left out where `[web_search]` turns it off and where the
-            // policy refuses `web_fetch`: someone who lets the model fetch
-            // nothing does not expect it to ask GitHub either.
+            // policy denies `web_fetch`: someone who lets the model fetch
+            // nothing does not expect it to ask GitHub either. An allow
+            // list that leaves `web_fetch` out denies nothing: it decides
+            // on this tool by this tool's own name.
             let fetch_refused = tool_policy
                 .as_ref()
-                .is_some_and(|policy| !policy.permits_name("web_fetch"));
+                .is_some_and(|policy| policy.denies_name("web_fetch"));
             if web_search.latest_release == Some(false) || fetch_refused {
                 builtins.remove(LATEST_RELEASE_TOOL);
             }

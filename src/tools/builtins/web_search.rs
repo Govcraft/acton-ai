@@ -801,7 +801,6 @@ impl ToolExecutorTrait for WebSearchTool {
     }
 }
 
-/// The notice that goes with these results.
 /// Added to the notice of a search for the newest version of something,
 /// when the release tool is offered.
 const RELEASE_TOOL_NOTICE: &str = " A search can be a release behind: for software on GitHub, \
@@ -815,6 +814,7 @@ fn asks_for_a_version(query: &str) -> bool {
         .any(|word| matches!(word, "version" | "release" | "released" | "changelog"))
 }
 
+/// The notice that goes with these results.
 fn notice_for(results: &[SearchResult]) -> String {
     let mut notice = RESULTS_NOTICE.to_string();
     if results.iter().any(|result| result.page.is_some()) {
