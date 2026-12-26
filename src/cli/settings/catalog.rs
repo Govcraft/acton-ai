@@ -57,6 +57,19 @@ pub(crate) struct Running {
     pub(crate) remembered: Remembered,
     /// The size of each provider's context window, where it is known.
     pub(crate) windows: Vec<(String, usize)>,
+    /// Whether someone is signed in with ChatGPT, in a chat one of whose
+    /// providers uses a ChatGPT plan. `None` in any other chat.
+    pub(crate) signed_in: Option<bool>,
+}
+
+/// What the list shows for the ChatGPT sign-in. Not who: the list is also
+/// read by the model, and an address is nothing to send it.
+pub(crate) fn sign_in_shown(signed_in: bool) -> String {
+    if signed_in {
+        "signed in".to_string()
+    } else {
+        "nobody is signed in".to_string()
+    }
 }
 
 /// What a chat was started with, kept so that its list can be made again
@@ -207,6 +220,11 @@ pub(crate) fn sheet(
     if let Some(running) = running {
         entries.insert(10, book.workspace(running));
         entries.insert(13, book.session(running));
+        // After the API key, which it stands in for on a plan. Placed
+        // last, so that the two positions above are still what they say.
+        if let Some(signed_in) = running.signed_in {
+            entries.insert(6, book.sign_in(signed_in));
+        }
     }
 
     let budget = config.budget.as_ref();
@@ -734,6 +752,28 @@ impl Book<'_> {
         }
     }
 
+    fn sign_in(&self, signed_in: bool) -> Entry {
+        Entry {
+            id: Id::SignIn,
+            group: Group::Model,
+            name: "ChatGPT sign-in",
+            word: "sign-in",
+            about: "Whether a provider that uses your ChatGPT plan can answer.",
+            value: None,
+            shown: sign_in_shown(signed_in),
+            source: Source::Because("this machine".to_string()),
+            kind: Kind::Fixed(
+                "Signing in is not a setting: /login signs you in with ChatGPT and /logout \
+                 signs you out, here in the chat."
+                    .to_string(),
+            ),
+            key: None,
+            when: When::AtOnce,
+            resets: false,
+            next: None,
+        }
+    }
+
     fn session(&self, running: &Running) -> Entry {
         Entry {
             id: Id::Session,
@@ -866,6 +906,7 @@ approval = "ask"
             session_source: Source::Because("this project".to_string()),
             remembered: Remembered::default(),
             windows: Vec::new(),
+            signed_in: None,
         }
     }
 
@@ -963,6 +1004,36 @@ approval = "ask"
             outside.entry(Id::Temperature).expect("listed").source,
             Source::File
         );
+    }
+
+    #[test]
+    fn the_sign_in_is_listed_only_for_a_chat_with_a_plan_and_names_nobody() {
+        // Not outside a chat, and not in a chat without a plan.
+        assert!(sheet_of(FILE, None).entry(Id::SignIn).is_none());
+        assert!(sheet_of(FILE, Some(&running())).entry(Id::SignIn).is_none());
+
+        let mut chat = running();
+        chat.signed_in = Some(true);
+        let sheet = sheet_of(FILE, Some(&chat));
+        let row = sheet.entry(Id::SignIn).expect("listed");
+        assert_eq!(row.shown, "signed in");
+        assert!(!row.changes());
+        assert!(matches!(&row.kind, Kind::Fixed(why) if why.contains("/logout")));
+        // The rows placed by position are where they were.
+        let order: Vec<Id> = sheet.entries.iter().map(|entry| entry.id).collect();
+        let plain: Vec<Id> = sheet_of(FILE, Some(&running()))
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        let without: Vec<Id> = order
+            .iter()
+            .copied()
+            .filter(|id| *id != Id::SignIn)
+            .collect();
+        assert_eq!(without, plain);
+        let at = order.iter().position(|id| *id == Id::SignIn).unwrap();
+        assert_eq!(order[at - 1], Id::ApiKey);
     }
 
     fn shown(sheet: &Sheet, id: Id) -> (String, String) {

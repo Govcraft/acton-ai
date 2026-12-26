@@ -218,7 +218,19 @@ fn estimate_parts(estimator: &(impl TokenEstimator + ?Sized), message: &Message)
                 + estimator.estimate_string(&call.arguments.to_string())
         })
         .sum();
-    estimator.estimate_string(&message.content.to_text()) + images + calls + ROLE_OVERHEAD_TOKENS
+    // Reasoning handed back to its provider is part of the request too.
+    // What it holds cannot be read, so its size as it is sent stands in.
+    let reasoning: usize = message
+        .reasoning_state
+        .iter()
+        .flat_map(|state| &state.items)
+        .map(|item| estimator.estimate_string(&item.to_string()))
+        .sum();
+    estimator.estimate_string(&message.content.to_text())
+        + images
+        + calls
+        + reasoning
+        + ROLE_OVERHEAD_TOKENS
 }
 
 impl Default for CharRatioEstimator {
@@ -2040,6 +2052,18 @@ mod tests {
 
         let tokens = window.estimate_tokens(&call);
         assert!((1_000..1_100).contains(&tokens), "estimated {tokens}");
+    }
+
+    #[test]
+    fn reasoning_handed_back_counts_toward_a_requests_size() {
+        let window = ContextWindow::default();
+        let plain = Message::assistant_with_tools("", Vec::new());
+        let item = serde_json::json!({"type": "reasoning", "encrypted_content": "x".repeat(4000)});
+        let with = plain
+            .clone()
+            .with_reasoning_state(acton_llm::ReasoningState::new("chatgpt", vec![item]));
+        let more = window.estimate_tokens(&with) - window.estimate_tokens(&plain);
+        assert!((1000..1100).contains(&more), "{more}");
     }
 
     #[test]
