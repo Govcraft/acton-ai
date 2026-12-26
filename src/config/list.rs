@@ -1129,7 +1129,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             name: "turn records",
             group: SettingGroup::Chat,
             about: "The most the records of every chat's turns may take together, in \
-                    mebibytes. Past it the oldest are removed, never those of a chat that is \
+                    MB. Past it the oldest are removed, never those of a chat that is \
                     open. 0 means no limit.",
             kind: SettingKind::Whole {
                 least: 0,

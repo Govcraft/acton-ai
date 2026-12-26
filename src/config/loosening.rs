@@ -12,7 +12,7 @@
 //! module compares a configuration before and after a change and reads
 //! that table for each key the change touched.
 
-use crate::config::loosening_words::Words;
+use crate::config::loosening_words::{told, Words};
 use crate::config::project_config::{is_section, looser_of, Looser};
 use crate::config::ActonAIConfig;
 use crate::providers::ProviderLocation;
@@ -238,7 +238,7 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
                 note(
                     &host,
                     &host,
-                    format!("The provider {name} sends its conversations"),
+                    format!("The provider {} sends its conversations", told(name)),
                 );
                 moved.push(name.clone());
             }
@@ -253,7 +253,10 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
             note(
                 &name,
                 &host,
-                format!("Conversations go to {name}, the default provider, which sends them"),
+                format!(
+                    "Conversations go to {}, the default provider, which sends them",
+                    told(&name)
+                ),
             );
         }
     }
@@ -270,7 +273,11 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
                 note(
                     other,
                     &host,
-                    format!("When {name} fails, {other} is asked, which sends the conversation"),
+                    format!(
+                        "When {} fails, {} is asked, which sends the conversation",
+                        told(name),
+                        told(other)
+                    ),
                 );
             }
         }
@@ -290,7 +297,7 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
             note(
                 named,
                 &host,
-                format!("The job {name} sends what it is given"),
+                format!("The job {} sends what it is given", told(name)),
             );
         }
     }

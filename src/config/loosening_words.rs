@@ -27,12 +27,12 @@ pub(crate) enum Unit {
     Dollars,
     Tokens,
     Milliseconds,
-    Mebibytes,
+    Megabytes,
     Times,
 }
 
 use Says::{Entries, Limit, This};
-use Unit::{Dollars, Mebibytes, Milliseconds, Times, Tokens};
+use Unit::{Dollars, Megabytes, Milliseconds, Times, Tokens};
 
 /// What is said for each key. `*` stands for a name the file chose.
 const WORDS: &[(&str, Says)] = &[
@@ -203,7 +203,7 @@ const WORDS: &[(&str, Says)] = &[
         "sandbox.limits.max_memory_mb",
         Limit(
             "The memory a command in the sandbox may use",
-            Mebibytes,
+            Megabytes,
             "is no longer set, so the built-in limit holds.",
         ),
     ),
@@ -290,7 +290,7 @@ impl Words {
 
     /// The sentence for the entries a list gains or loses.
     pub(crate) fn entries(&self, entries: &[&String]) -> String {
-        let entries: Vec<&str> = entries.iter().map(|one| one.as_str()).collect();
+        let entries: Vec<String> = entries.iter().map(|one| told(one)).collect();
         match self.says {
             Entries(before) => format!("{} {}.", self.filled(before), entries.join(", ")),
             _ => self.changed(),
@@ -327,12 +327,27 @@ impl Words {
             out.push_str(&rest[..at]);
             let place = rest.as_bytes()[at + 1];
             let name = self.names.get(usize::from(place.wrapping_sub(b'0')));
-            out.push_str(name.map_or("", String::as_str));
+            out.push_str(&name.map(|name| told(name)).unwrap_or_default());
             rest = &rest[at + 3..];
         }
         out.push_str(rest);
         out
     }
+}
+
+/// A name from the file as a sentence shows it. One that holds more than
+/// letters, digits and what a path is written with stands in quotation
+/// marks, so that it cannot be read as part of the sentence, and what a
+/// screen would not draw is shown as the approval question shows it.
+pub(crate) fn told(name: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/\\~.-_*:@+$".contains(c);
+    if !name.is_empty() && name.chars().all(plain) {
+        return name.to_string();
+    }
+    let seen = crate::approval::make_safe(name)
+        .replace('\n', "\u{FFFD}")
+        .replace('"', "\\\"");
+    format!("\"{seen}\"")
 }
 
 /// The names `key` has where `pattern` has a `*`, when it fits.
@@ -363,7 +378,7 @@ impl Unit {
             Self::Dollars => dollars(amount),
             Self::Tokens => format!("{} tokens", whole()),
             Self::Milliseconds => format!("{} seconds", number(amount / 1000.0)),
-            Self::Mebibytes => format!("{} MiB", whole()),
+            Self::Megabytes => format!("{} MB", whole()),
             Self::Times => format!("{} times", whole()),
         }
     }
@@ -465,6 +480,26 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_could_be_read_as_the_sentence_is_marked() {
+        for plain in ["~/.cache/uv", "C:\\work", "mcp__docs__*", "PATH", "größe"] {
+            assert_eq!(told(plain), plain);
+        }
+        assert_eq!(told("My files, old"), "\"My files, old\"");
+        assert_eq!(told("a\" and \"b"), "\"a\\\" and \\\"b\"");
+        assert_eq!(told("x\u{202E}y\nz"), "\"x\u{FFFD}y\u{FFFD}z\"");
+        assert_eq!(told(""), "\"\"");
+        let (one, other) = ("~/a, b".to_string(), "~/c".to_string());
+        assert_eq!(
+            Words::of(&key("sandbox.paths.read_write")).entries(&[&one, &other]),
+            "Commands in the sandbox may also read and change what is in: \"~/a, b\", ~/c."
+        );
+        let odd = ["budget", "providers", "is off. Nothing"].map(str::to_string);
+        assert!(Words::of(&odd)
+            .unlimited()
+            .starts_with("The spend cap on \"is off. Nothing\" is taken away"));
+    }
+
+    #[test]
     fn a_name_that_looks_like_a_place_is_left_as_it_is() {
         let odd = vec![
             "mcp_servers".to_string(),
@@ -474,7 +509,7 @@ mod tests {
         ];
         assert_eq!(
             Words::of(&odd).changed(),
-            "The program of the MCP server {1} is given another value for HOME."
+            "The program of the MCP server \"{1}\" is given another value for HOME."
         );
         assert_eq!(
             Words::of(&key("later.unknown")).changed(),
