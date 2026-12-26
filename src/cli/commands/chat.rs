@@ -481,50 +481,62 @@ pub async fn execute<'a>(
                     .turn_id(recording.id.clone());
             }
             let outcome = conv.send_with(content.clone(), options).await;
+            // The answer comes first: it is saved and printed before the
+            // record's last write, which can wait on a slow disk or on old
+            // records being cleared.
+            let shown: Result<(), CliError> = match &outcome {
+                Ok(response) => {
+                    // Persist user message, any compaction summaries the
+                    // turn produced, and the assistant response, as one
+                    // turn: all of it is saved or none of it. Storing the
+                    // summary rows keeps the session transparent: a stored
+                    // conversation records that — and what — the model was
+                    // told it forgot.
+                    let saved = chat_session::save_turn(
+                        &store,
+                        SessionTurn {
+                            session: session_name.clone(),
+                            conversation_id: conversation_id.clone(),
+                            asked: vec![Message::user(content)],
+                            compactions: response.compactions.clone(),
+                            answered: vec![Message::assistant(&response.text)],
+                        },
+                    )
+                    .await;
+                    match saved {
+                        Ok(()) => match output.mode() {
+                            OutputMode::Json => output
+                                .write_json(&ChatResponse {
+                                    metadata: ResponseMetadata::from(response),
+                                    session: session_name.clone(),
+                                    role: "assistant".to_string(),
+                                    text: response.text.clone(),
+                                    token_count: response.token_count,
+                                })
+                                .map_err(CliError::from),
+                            OutputMode::Plain => {
+                                output.write_line(&response.text).map_err(CliError::from)
+                            }
+                        },
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(_) => Ok(()),
+            };
             // A turn that failed is recorded too: it is the one somebody
-            // will want to read.
+            // will want to read. Nothing about the record fails the
+            // command: a note that cannot be written is dropped.
             if let (Some(records), Some(recording)) = (&records, recording) {
                 let said = records.finish(recording, &msg, &outcome).await;
                 if !output.is_quiet() {
                     for line in said {
-                        output.status(&line)?;
+                        let _ = output.status(&line);
                     }
                 }
             }
-            let response = outcome?;
-
-            // Persist user message, any compaction summaries the turn
-            // produced, and the assistant response, as one turn: all of it
-            // is saved or none of it. Storing the summary rows keeps the
-            // session transparent: a stored conversation records that — and
-            // what — the model was told it forgot.
-            chat_session::save_turn(
-                &store,
-                SessionTurn {
-                    session: session_name.clone(),
-                    conversation_id: conversation_id.clone(),
-                    asked: vec![Message::user(content)],
-                    compactions: response.compactions.clone(),
-                    answered: vec![Message::assistant(&response.text)],
-                },
-            )
-            .await?;
-
-            // Output
-            match output.mode() {
-                OutputMode::Json => {
-                    output.write_json(&ChatResponse {
-                        metadata: ResponseMetadata::from(&response),
-                        session: session_name,
-                        role: "assistant".to_string(),
-                        text: response.text,
-                        token_count: response.token_count,
-                    })?;
-                }
-                OutputMode::Plain => {
-                    output.write_line(&response.text)?;
-                }
-            }
+            // A failed turn ends the command with its own error.
+            outcome?;
+            shown?;
         }
         None => {
             // Interactive mode — only valid when stdin is a TTY
