@@ -104,12 +104,23 @@ pub struct UsageSnapshot {
     /// [`ActonAIBuilder::spend_carried`](crate::facade::ActonAIBuilder::spend_carried).
     ///
     /// It is counted in [`budget`](Self::budget) and in
-    /// [`spend`](Self::spend) against a cap, and is no part of `totals`,
-    /// `requests`, `cost` or `providers`, which are this runtime's own
-    /// work. Empty when nothing was carried, and when a ledger file keeps
+    /// [`spend`](Self::spend), with a cap and without one, and is no part
+    /// of `totals`, `requests`, `cost` or `providers`, which are this
+    /// runtime's own work. Empty when nothing was carried, and when a ledger file keeps
     /// the count.
     #[serde(default)]
     pub carried: SpendCarried,
+    /// What this runtime's requests and what was [`carried`](Self::carried)
+    /// cost together, in micro-USD, priced by the accountant with this
+    /// runtime's own rates: the figure a dollar cap is held against,
+    /// whether or not one is set. Providers without a price add nothing to
+    /// it and are named in [`unpriced`](Self::unpriced).
+    #[serde(default)]
+    pub counted_microusd: u64,
+    /// The providers whose counted tokens, this runtime's own or carried,
+    /// have no price here, in order of name.
+    #[serde(default)]
+    pub unpriced: Vec<String>,
 }
 
 /// What earlier runtimes used, to start the next one's caps from.
@@ -192,24 +203,39 @@ impl UsageSnapshot {
 
     /// What to show for "spent so far", as the chat's status row does.
     ///
-    /// Against a process-wide cap, it is what the cap counts, with the cap.
-    /// Without one, it is what the requests so far cost, once there are
-    /// any. `None` when there is nothing honest to show: no request yet and
-    /// no cap, or a provider that answered has no price.
+    /// It is what the runtime's caps count, with a cap and without one:
+    /// this runtime's own requests and what was
+    /// [`carried`](Self::carried) from earlier ones, priced together by
+    /// the accountant. An application that starts one runtime after
+    /// another and hands the count on therefore sees one figure that goes
+    /// on. Against a process-wide cap the cap comes with it.
+    ///
+    /// `None` when there is nothing honest to show: without a cap, no
+    /// request yet and nothing carried, or a provider that answered this
+    /// runtime has no price. Carried tokens of a provider without a price
+    /// are in no dollar figure; [`SpendSoFar::unpriced`] says so.
     #[must_use]
     pub fn spend(&self) -> Option<SpendSoFar> {
+        let estimated = self.estimated_requests > 0 || self.carried.estimated;
+        let unpriced = !self.unpriced.is_empty();
         if let Some(total) = self.budget.as_ref().and_then(|budget| budget.total) {
             return Some(SpendSoFar {
                 spent_microusd: total.spent_microusd,
                 cap_microusd: Some(total.limit_microusd),
-                estimated: self.estimated_requests > 0 || self.carried.estimated,
+                estimated,
+                unpriced,
             });
         }
-        let cost = self.cost.filter(|_| self.requests > 0)?;
+        // This runtime's own work has to be priced in full, as before.
+        self.cost?;
+        if self.requests == 0 && self.carried.is_empty() {
+            return None;
+        }
         Some(SpendSoFar {
-            spent_microusd: cost.total_microusd,
+            spent_microusd: self.counted_microusd,
             cap_microusd: None,
-            estimated: self.estimated_requests > 0,
+            estimated,
+            unpriced,
         })
     }
 }
@@ -228,6 +254,12 @@ pub struct SpendSoFar {
     /// provider reported no usage for a request. Show it as approximate.
     #[serde(default)]
     pub estimated: bool,
+    /// Whether tokens are counted that the figure leaves out, because
+    /// their provider has no price in this runtime: with nothing else
+    /// said, tokens carried from an earlier runtime. The figure is then
+    /// less than what was spent.
+    #[serde(default)]
+    pub unpriced: bool,
 }
 
 impl SpendSoFar {
@@ -686,6 +718,17 @@ impl CostAccountant {
         if let Some(ledger) = &self.ledger {
             return ledger.book.spend();
         }
+        self.counted()
+    }
+
+    /// This runtime's own usage and what was carried, priced together at
+    /// this runtime's rates.
+    ///
+    /// It is what a cap is held against when no ledger keeps the count,
+    /// and what a snapshot reports as spent whether or not a cap is set,
+    /// so the two cannot differ. With a ledger nothing is carried, and it
+    /// is this runtime's own work.
+    fn counted(&self) -> Spend {
         Spend::from_usage(
             &self.pricing,
             self.by_provider
@@ -904,6 +947,7 @@ impl CostAccountant {
             );
         }
 
+        let counted = self.counted();
         UsageSnapshot {
             totals: self.totals,
             requests: self.requests,
@@ -915,6 +959,8 @@ impl CostAccountant {
                 .map(|budget| budget::status(budget, &self.spend())),
             estimated_requests: self.estimated_requests,
             carried: self.carried.clone(),
+            counted_microusd: counted.total_microusd(),
+            unpriced: counted.unpriced().to_vec(),
         }
     }
 }
@@ -1611,6 +1657,122 @@ mod tests {
             snapshot.spend().map(|spend| spend.spent_microusd),
             Some(4_500_000)
         );
+    }
+
+    // ---- What is shown as spent, with a cap and without one ----
+
+    #[test]
+    fn without_a_cap_what_was_carried_is_in_the_spend_too() {
+        let mut accountant = CostAccountant {
+            pricing: claude_pricing(),
+            ..CostAccountant::default()
+        };
+        accountant.carried = carried("claude", 1_000_000);
+
+        // Nothing asked yet: the figure starts where the last runtime's ended.
+        let before = accountant.snapshot().spend().expect("what was carried");
+        assert_eq!(before.spent_microusd, 3_000_000);
+        assert_eq!(before.cap_microusd, None);
+        assert!(!before.unpriced);
+
+        accountant.record(&report("claude", "sonnet", 500_000, 0));
+        let snapshot = accountant.snapshot();
+        let after = snapshot.spend().expect("a figure");
+        assert_eq!(after.spent_microusd, 4_500_000, "carried and its own");
+        // What is the runtime's own stays its own.
+        assert_eq!(
+            snapshot.cost.map(|cost| cost.total_microusd),
+            Some(1_500_000)
+        );
+        assert_eq!(snapshot.totals.input_tokens, 500_000);
+        assert_eq!(snapshot.providers["claude"].usage.input_tokens, 500_000);
+    }
+
+    #[test]
+    fn the_spend_is_the_same_figure_with_a_cap_and_without_one() {
+        let work = |accountant: &mut CostAccountant| {
+            accountant.carried = carried("claude", 400_000);
+            accountant.record(&report("claude", "sonnet", 123_457, 891));
+        };
+        let mut capped = budgeted(claude_pricing(), crate::accounting::Budget::usd(10.00));
+        work(&mut capped);
+        let mut free = CostAccountant {
+            pricing: claude_pricing(),
+            ..CostAccountant::default()
+        };
+        work(&mut free);
+
+        let capped = capped.snapshot().spend().expect("a figure");
+        let free = free.snapshot().spend().expect("a figure");
+        assert_eq!(capped.spent_microusd, free.spent_microusd);
+        assert_eq!(capped.cap_microusd, Some(10_000_000));
+        assert_eq!(free.cap_microusd, None);
+    }
+
+    #[test]
+    fn carried_tokens_without_a_price_are_said_to_be_left_out() {
+        let mut accountant = CostAccountant {
+            pricing: claude_pricing(),
+            ..CostAccountant::default()
+        };
+        accountant.carried = carried("claude", 1_000_000).with_provider(
+            "plan",
+            Usage {
+                input_tokens: 9_000,
+                ..Usage::default()
+            },
+        );
+        accountant.record(&report("claude", "sonnet", 500_000, 0));
+
+        let snapshot = accountant.snapshot();
+        assert_eq!(snapshot.unpriced, vec!["plan".to_string()]);
+        let spend = snapshot.spend().expect("what has a price is shown");
+        assert_eq!(spend.spent_microusd, 4_500_000);
+        assert!(spend.unpriced, "and the figure says it is not everything");
+
+        // The same against a cap.
+        let mut capped = budgeted(
+            claude_pricing(),
+            crate::accounting::Budget::usd(10.00).allow_unpriced(),
+        );
+        capped.carried = accountant.carried.clone();
+        assert!(capped.snapshot().spend().expect("a cap").unpriced);
+    }
+
+    /// The chat carries nothing, so its status row reads as it always has:
+    /// nothing before the first request, then what the requests cost, and
+    /// nothing when a provider that answered has no price.
+    #[test]
+    fn with_nothing_carried_the_spend_is_what_the_requests_cost() {
+        let none = tallied(&[], claude_pricing());
+        assert_eq!(none.spend(), None, "no request and no cap");
+
+        let snapshot = tallied(
+            &[
+                report("claude", "sonnet", 123_457, 891),
+                report("claude", "haiku", 7, 3),
+            ],
+            claude_pricing(),
+        );
+        let cost = snapshot.cost.expect("every provider has a price");
+        assert_eq!(
+            snapshot.spend(),
+            Some(SpendSoFar {
+                spent_microusd: cost.total_microusd,
+                cap_microusd: None,
+                estimated: false,
+                unpriced: false,
+            })
+        );
+
+        let unpriced = tallied(
+            &[
+                report("claude", "sonnet", 100, 10),
+                report("local", "gemma", 70, 5),
+            ],
+            claude_pricing(),
+        );
+        assert_eq!(unpriced.spend(), None, "no honest total");
     }
 
     #[test]

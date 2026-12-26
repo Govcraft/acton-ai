@@ -640,12 +640,14 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
             estimated: false,
+            unpriced: false,
         };
         assert_eq!(capped.said(), "$0.31 of $5");
         let free = Spend {
             spent_microusd: 310_000,
             cap_microusd: None,
             estimated: false,
+            unpriced: false,
         };
         assert_eq!(free.said(), "$0.31");
     }
@@ -692,6 +694,7 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
             estimated: false,
+            unpriced: false,
         };
         let within = PathBuf::from("~")
             .join("data")
@@ -809,6 +812,8 @@ mod tests {
             budget: None,
             estimated_requests: 0,
             carried: crate::accounting::SpendCarried::default(),
+            counted_microusd: 0,
+            unpriced: Vec::new(),
         };
         usage.providers.insert(
             "plan".to_string(),

@@ -2560,6 +2560,7 @@ mod tests {
                     spent_microusd: 310_000,
                     cap_microusd: Some(5_000_000),
                     estimated: false,
+                    unpriced: false,
                 }),
                 plans: Plans::new(),
                 setup: Some("rtbpvd".to_string()),
