@@ -667,6 +667,7 @@ approval = "ask"
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
             remembered: crate::cli::settings::Remembered::default(),
+            windows: Vec::new(),
         };
         sheet(
             Launch {

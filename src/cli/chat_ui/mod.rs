@@ -177,13 +177,27 @@ pub struct SettingsDesk {
     pub(crate) keeper: ActorHandle,
     /// Whether commands run in the sandbox, for the status row.
     pub(crate) sandboxed: bool,
+    /// The model each configured provider serves, for the status row of a
+    /// chat that moves to another.
+    pub(crate) models: Vec<(String, String)>,
 }
 
 impl SettingsDesk {
     /// The settings kept by `keeper`.
     #[must_use]
     pub(crate) fn new(keeper: ActorHandle, sandboxed: bool) -> Self {
-        Self { keeper, sandboxed }
+        Self {
+            keeper,
+            sandboxed,
+            models: Vec::new(),
+        }
+    }
+
+    /// Names the model of each provider the chat can move to.
+    #[must_use]
+    pub(crate) fn with_models(mut self, models: Vec<(String, String)>) -> Self {
+        self.models = models;
+        self
     }
 }
 
@@ -556,9 +570,10 @@ pub async fn run(
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
-            slash::SlashAction::Settings(arguments) => {
+            action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
+                let arguments = slash::settings_arguments(&action);
                 awaiting_word = match &settings {
-                    Some(desk) => settings_at_the_prompt(desk, arguments).await,
+                    Some(desk) => settings_at_the_prompt(desk, &arguments).await,
                     None => {
                         println!("(this chat has no settings to show)");
                         None

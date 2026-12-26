@@ -39,6 +39,8 @@ pub(super) enum Operation {
     SetSystemPrompt(Option<String>),
     /// The sampling settings of every turn sent from here on.
     SetSampling(SamplingParams),
+    /// The provider every turn sent from here on goes to.
+    SetProvider(String),
     /// Tell the asker that everything ahead of this has been applied.
     Acknowledge(OutboundEnvelope),
 }
@@ -117,6 +119,12 @@ pub(super) struct Dialogue {
     pub(super) conversation_id: ConversationId,
     /// Applied to the history before each turn. `None` sends all of it.
     pub(super) context_window: Option<ContextWindow>,
+    /// Whether the window was given to this conversation by its builder.
+    /// One that was stays when the provider changes. One that came from
+    /// the runtime is the provider's, and changes with it.
+    pub(super) window_is_own: bool,
+    /// The provider the turns go to. `None` is the runtime's default.
+    pub(super) provider: Option<String>,
     /// The tools of this conversation alone, registered on every turn.
     pub(super) tools: Vec<SharedToolSpec>,
     /// The history itself. The conversation's handles read it from here.
@@ -230,6 +238,13 @@ impl Dialogue {
                     self.system_prompt.send_replace(prompt);
                 }
                 Some(Operation::SetSampling(sampling)) => self.sampling = sampling,
+                Some(Operation::SetProvider(name)) => {
+                    // Each provider has a window sized for its model.
+                    if !self.window_is_own {
+                        self.context_window = self.runtime.context_window_for(&name).cloned();
+                    }
+                    self.provider = Some(name);
+                }
                 Some(Operation::Acknowledge(asker)) => due.push(asker),
                 None => break,
             }
@@ -401,6 +416,9 @@ impl Dialogue {
             .conversation_id(self.conversation_id.clone())
             .with_tool_specs(self.tools.iter().map(SharedToolSpec::to_tool_spec));
 
+        if let Some(provider) = &self.provider {
+            prompt = prompt.provider(provider.clone());
+        }
         if let Some(system) = self.system_prompt.borrow().as_deref() {
             prompt = prompt.system(system);
         }
