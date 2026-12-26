@@ -307,46 +307,192 @@ async fn a_first_cap_set_while_running_counts_what_was_spent_before() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
-/// A cap in dollars cannot count a provider this run has no price for, so
-/// it is refused, whether the configuration knows the provider or not.
-#[tokio::test]
-async fn a_first_cap_that_could_not_hold_in_this_run_is_refused() {
-    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
-    let server = MockServer::start(vec![]).await;
-    let unpriced = provider_toml("claude", &server, "sonnet-mock");
-    let ai = runtime_from_toml(&unpriced, "budget-blind").await;
+/// Passes on every [`LimitsChanged`], which follows the change it is about.
+#[acton_actor]
+struct Listener {
+    heard: Option<mpsc::UnboundedSender<LimitsChanged>>,
+}
 
-    // Priced from the next start, as the file would be. This run has read
-    // its prices already.
+async fn hear_limits(ai: &ActonAI) -> (ActorHandle, mpsc::UnboundedReceiver<LimitsChanged>) {
+    let (heard, hears) = mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<Listener>();
+    listener.model.heard = Some(heard);
+    listener.mutate_on_sync::<LimitsChanged>(|actor, envelope| {
+        if let Some(heard) = &actor.model.heard {
+            let _ = heard.send(envelope.message().clone());
+        }
+    });
+    listener.handle().subscribe::<LimitsChanged>().await;
+    (listener.start().await, hears)
+}
+
+/// Sets a provider's price, a dollar for a million tokens of input times
+/// `input`, for this run, and a round limit that follows as well.
+fn a_price_of(input: f64) -> acton_ai::config::ChangeSettings {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange};
     let price = |field: &str, rate: f64| {
         SettingChange::set(["providers", "claude", "pricing", field], rate)
     };
-    let priced = ChangeSettings::for_this_run(
-        [price("input_per_mtok", 3.0), price("output_per_mtok", 15.0)],
+    ChangeSettings::for_this_run(
+        [
+            price("input_per_mtok", input),
+            price("output_per_mtok", 0.0),
+            SettingChange::set(["defaults", "max_tool_rounds"], 10 + input as i64),
+        ],
         Caller::Person,
-    );
-    let priced = ai.change_settings(priced).await.expect("answered");
+    )
+}
+
+/// A price that is set while the runtime runs counts at once, for the
+/// tokens used before it too, and a cap in dollars can then be set.
+#[tokio::test]
+async fn a_price_set_while_running_counts_what_was_used_before() {
+    use acton_ai::config::SettingsOutcome;
+    let server = MockServer::start(vec![
+        Round::text("first").with_usage(1_000_000, 0),
+        Round::text("second").with_usage(1_000_000, 0),
+    ])
+    .await;
+    let unpriced = provider_toml("claude", &server, "sonnet-mock");
+    let ai = runtime_from_toml(&unpriced, "budget-price").await;
+    let (listener, mut hears) = hear_limits(&ai).await;
+    ai.prompt("first").collect().await.expect("no cap");
+    flush_broadcasts(&ai).await;
+    assert!(ai.usage().await.expect("usage").cost.is_none());
+
+    // Nothing to count a cap in dollars with.
+    let blind = ai.change_settings(a_cap_of(9.0)).await.expect("answered");
+    let SettingsOutcome::Refused { why } = blind else {
+        panic!("the cap would not hold: {blind:?}");
+    };
+    assert!(why.contains("claude would have none"), "{why}");
+
+    let priced = ai.change_settings(a_price_of(3.0)).await.expect("answered");
     assert!(
         matches!(priced, SettingsOutcome::Changed { .. }),
         "{priced:?}"
     );
-    let refused = ai.change_settings(a_cap_of(2.0)).await.expect("answered");
-    let SettingsOutcome::Refused { why } = refused else {
-        panic!("the cap would not hold: {refused:?}");
-    };
-    assert!(why.contains("claude has no price in this run"), "{why}");
-    assert!(ai.usage().await.expect("usage").budget.is_none());
+    let heard = hears.recv().await.expect("the price changed");
+    assert_eq!(heard.prices, ["claude"]);
+    flush_broadcasts(&ai).await;
+    let cost = |usage: UsageSnapshot| usage.cost.expect("priced").total_microusd;
+    assert_eq!(cost(ai.usage().await.expect("usage")), 3_000_000);
 
-    // Held in tokens, it can be.
-    let held = ChangeSettings::for_this_run(
-        [
-            SettingChange::set(["budget", "provider_tokens", "claude"], 1_000),
-            SettingChange::set(["budget", "total_usd"], 2.0),
-        ],
-        Caller::Person,
+    let capped = ai.change_settings(a_cap_of(9.0)).await.expect("answered");
+    assert!(
+        matches!(capped, SettingsOutcome::Changed { .. }),
+        "{capped:?}"
     );
-    let held = ai.change_settings(held).await.expect("answered");
-    assert!(matches!(held, SettingsOutcome::Changed { .. }), "{held:?}");
+    flush_broadcasts(&ai).await;
+
+    // A run recorded from here on is priced with it as well, and keeps
+    // that when the price changes again.
+    let recorder = ai.record_run().await;
+    ai.prompt("second")
+        .record(&recorder)
+        .collect()
+        .await
+        .expect("below the cap");
+    flush_broadcasts(&ai).await;
+    let dearer = ai.change_settings(a_price_of(5.0)).await.expect("answered");
+    assert!(
+        matches!(dearer, SettingsOutcome::Changed { .. }),
+        "{dearer:?}"
+    );
+    flush_broadcasts(&ai).await;
+    let record = recorder.snapshot().await.expect("a record");
+    assert_eq!(record.cost.expect("priced").total_microusd, 3_000_000);
+    assert_eq!(cost(ai.usage().await.expect("usage")), 10_000_000);
+    assert!(ai.is_priced("claude"));
+
+    // Ten dollars at the new price, and the cap is nine.
+    let refused = ai
+        .prompt("third")
+        .collect()
+        .await
+        .expect_err("past the cap");
+    assert!(refused.to_string().contains("$9.00"), "{refused}");
+
+    // The price cannot be taken away from under the cap.
+    let gone = acton_ai::config::ChangeSettings::for_this_run(
+        [acton_ai::config::SettingChange::unset([
+            "providers",
+            "claude",
+            "pricing",
+        ])],
+        acton_ai::config::Caller::Person,
+    );
+    let kept = ai.change_settings(gone).await.expect("answered");
+    assert!(matches!(kept, SettingsOutcome::Refused { .. }), "{kept:?}");
+    listener.stop().await.expect("the listener stops");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A price or a cap that the program set is the program's: the
+/// configuration does not move it.
+#[tokio::test]
+async fn a_price_the_program_set_stays() {
+    use acton_ai::config::SettingsOutcome;
+    let server = MockServer::start(vec![]).await;
+    let toml = toml_with_budget(&server, "");
+    let launch = |builder: ActonAIBuilder| async {
+        builder
+            .app_name("budget-own-price")
+            .apply_config(acton_ai::config::from_str(&toml).expect("it parses"))
+            .expect("it applies")
+    };
+    let nine = ModelPricing::from_dollars_per_mtok(9.0, 9.0);
+    let own_price = launch(ActonAI::builder())
+        .await
+        .pricing("claude", nine)
+        .launch()
+        .await
+        .expect("launch");
+    let own_cap = launch(ActonAI::builder())
+        .await
+        .budget(Budget::usd(5.0))
+        .launch()
+        .await
+        .expect("launch");
+    let started = own_cap.pricing();
+    for ai in [&own_price, &own_cap] {
+        let (listener, mut hears) = hear_limits(ai).await;
+        let changed = ai.change_settings(a_price_of(4.0)).await.expect("answered");
+        assert!(
+            matches!(changed, SettingsOutcome::Changed { .. }),
+            "{changed:?}"
+        );
+        let heard = hears.recv().await.expect("the round limit changed");
+        assert!(heard.rounds && heard.prices.is_empty(), "{heard:?}");
+        listener.stop().await.expect("the listener stops");
+    }
+    assert_eq!(own_price.pricing().get("claude"), Some(&nine));
+    assert_eq!(own_cap.pricing().get("claude"), started.get("claude"));
+    own_price.shutdown().await.expect("clean shutdown");
+    own_cap.shutdown().await.expect("clean shutdown");
+}
+
+/// A provider that the program priced can be counted, although the
+/// configuration names it without a price.
+#[tokio::test]
+async fn a_first_cap_counts_with_a_price_the_program_set() {
+    use acton_ai::config::SettingsOutcome;
+    let server = MockServer::start(vec![]).await;
+    let unpriced = provider_toml("claude", &server, "sonnet-mock");
+    let ai = ActonAI::builder()
+        .app_name("budget-program-price")
+        .apply_config(acton_ai::config::from_str(&unpriced).expect("it parses"))
+        .expect("it applies")
+        .pricing("claude", ModelPricing::from_dollars_per_mtok(3.0, 15.0))
+        .launch()
+        .await
+        .expect("launch");
+    let capped = ai.change_settings(a_cap_of(2.0)).await.expect("answered");
+    assert!(
+        matches!(capped, SettingsOutcome::Changed { .. }),
+        "{capped:?}"
+    );
     ai.shutdown().await.expect("clean shutdown");
 }
 
