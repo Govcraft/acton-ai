@@ -679,6 +679,7 @@ pub async fn execute<'a>(
                             note: None,
                             position: None,
                         },
+                        &rt.record_secrets().await,
                     )
                     .await;
                     match saved {
