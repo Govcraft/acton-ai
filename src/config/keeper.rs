@@ -69,7 +69,7 @@
 //! the tool calls that come after it. In a chat, the provider changes at
 //! once, through `/settings` and `/model`. The chat also applies a changed
 //! effort or temperature itself, as values of its conversation. The cost
-//! accountant takes the `[budget]` section when the runtime started with caps from the configuration:
+//! accountant takes the prices and the `[budget]` section, unless the program set the caps itself:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the
 //! round limits, and each provider's reasoning effort and temperature:
@@ -99,7 +99,7 @@
 //! inside an address, an MCP server's environment and telemetry headers are
 //! treated the same way. A key therefore cannot leave in a message.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -394,9 +394,10 @@ pub(crate) struct Kept {
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
-    /// The runtime's providers that had no price when it started. Prices
-    /// are read then, so a cap in dollars set later cannot count them.
-    pub(crate) unpriced: BTreeSet<String>,
+    /// The runtime's providers, and whether the program gave each one a
+    /// price of its own. The program may have added some that the
+    /// configuration does not name.
+    pub(crate) providers: BTreeMap<String, bool>,
     /// Which of the runtime's limits follow the configuration while it
     /// runs: windows, summaries, round limits.
     pub(crate) limits_live: crate::config::list::LimitsLive,
@@ -413,7 +414,7 @@ impl Kept {
             save_to: None,
             turns: None,
             caps_live: false,
-            unpriced: BTreeSet::new(),
+            providers: BTreeMap::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
         }
@@ -453,8 +454,8 @@ pub(crate) struct ConfigKeeper {
     by_program: BTreeSet<Vec<String>>,
     /// Whether a change to a cap counts at once.
     caps_live: bool,
-    /// The runtime's providers that had no price when it started.
-    unpriced: BTreeSet<String>,
+    /// The runtime's providers, and whether the program priced each.
+    providers: BTreeMap<String, bool>,
     /// Which limits follow a change at once.
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
@@ -577,7 +578,7 @@ impl ConfigKeeper {
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
-        keeper.model.unpriced = kept.unpriced;
+        keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
         // What the program gave that the file does not say is the
@@ -798,10 +799,7 @@ impl ConfigKeeper {
         // when the new value does.
         let after = scrubbed(&after)?;
         self.fits_the_list(change, &after, true)?;
-        budget_holds(&self.text, &after)?;
-        if self.caps_live {
-            budget_holds_here(&self.unpriced, &self.text, &after)?;
-        }
+        budget_holds(&self.providers, &self.text, &after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
             KeepSetting::Saved => match &self.save_to {
@@ -995,9 +993,10 @@ impl ConfigKeeper {
 /// Refuses a change that leaves a `[budget]` section no runtime would
 /// start with: one that sets no cap or a cap that is no amount, or a cap
 /// in dollars over a provider it cannot see, which has no prices and no
-/// cap in tokens of its own. A budget that was already so is not held
+/// cap in tokens of its own. The program's part counts: `running` names
+/// the providers it has, with whether it gave each a price. A budget that was already so is not held
 /// against a change to something else.
-fn budget_holds(before: &str, after: &str) -> Result<(), String> {
+fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> Result<(), String> {
     let read = |text: &str| crate::config::from_str(text).unwrap_or_default();
     let (before, after) = (read(before), read(after));
     if let Some(Err(error)) = after
@@ -1018,13 +1017,20 @@ fn budget_holds(before: &str, after: &str) -> Result<(), String> {
         }
         let mut names: Vec<String> = config
             .providers
-            .iter()
-            .filter(|(name, provider)| {
-                provider.pricing.is_none() && !budget.provider_tokens.contains_key(name.as_str())
+            .keys()
+            .chain(running.keys())
+            .filter(|name| {
+                let priced = running.get(*name) == Some(&true)
+                    || config
+                        .providers
+                        .get(*name)
+                        .is_some_and(|provider| provider.pricing.is_some());
+                !priced && !budget.provider_tokens.contains_key(name.as_str())
             })
-            .map(|(name, _)| name.clone())
+            .cloned()
             .collect();
         names.sort_unstable();
+        names.dedup();
         names
     };
     let was = unseen(&before);
@@ -1041,44 +1047,6 @@ fn budget_holds(before: &str, after: &str) -> Result<(), String> {
          tokens, so what is used there would not be counted. Give {them} prices under \
          [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or \
          set allow_unpriced under [budget].",
-        new.join(" and "),
-    ))
-}
-
-/// Refuses a cap in dollars that would not hold in this run, which has no
-/// price for a provider in `unpriced`: one the program added, or one whose
-/// price was written after the start. The cap would look as if it held.
-fn budget_holds_here(unpriced: &BTreeSet<String>, before: &str, after: &str) -> Result<(), String> {
-    let uncounted = |text: &str| -> Vec<&String> {
-        let config = crate::config::from_str(text).unwrap_or_default();
-        let Some(budget) = config.budget.filter(|budget| {
-            (budget.total_usd.is_some() || !budget.providers.is_empty())
-                && budget.allow_unpriced != Some(true)
-        }) else {
-            return Vec::new();
-        };
-        unpriced
-            .iter()
-            .filter(|name| !budget.provider_tokens.contains_key(name.as_str()))
-            .collect()
-    };
-    let was = uncounted(before);
-    let new: Vec<&str> = uncounted(after)
-        .into_iter()
-        .filter(|name| !was.contains(name))
-        .map(String::as_str)
-        .collect();
-    if new.is_empty() {
-        return Ok(());
-    }
-    let (have, them) = if new.len() == 1 {
-        ("has", "it")
-    } else {
-        ("have", "them")
-    };
-    Err(format!(
-        "A cap in dollars would not hold here: {} {have} no price in this run, and prices are \
-         read when it starts. Give {them} prices and start again, or cap {them} in tokens.",
         new.join(" and "),
     ))
 }

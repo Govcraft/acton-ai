@@ -240,12 +240,6 @@ pub(crate) struct ActonAIInner {
     /// Kept so that shutdown can stop it after the accountant, whose last
     /// writes it has to take.
     pub(crate) spend_journal: Option<ActorHandle>,
-    /// What each provider's tokens cost, as configured.
-    ///
-    /// The accountant holds its own copy for the running totals; this one
-    /// prices a [`RunRecord`](crate::record::RunRecord), which is costed
-    /// whether or not usage tracking is on.
-    pub(crate) pricing: PricingTable,
     /// The caps in force, when a budget was configured.
     ///
     /// Kept beside the accountant handle so the prompt loop can skip the
@@ -971,6 +965,9 @@ impl ActonAI {
     /// set, so a cap below it refuses the next request. False for caps set
     /// on the builder with [`budget`](ActonAIBuilder::budget), for a count
     /// shared with another runtime, and with usage tracking off.
+    ///
+    /// The prices in the configuration follow it in the same runtimes. A
+    /// new price counts for everything used since the start.
     #[must_use]
     pub fn caps_follow_configuration(&self) -> bool {
         self.inner.caps_follow_config
@@ -978,18 +975,23 @@ impl ActonAI {
 
     /// What each provider's tokens cost, as configured.
     ///
-    /// Fixed at launch. A provider with no entry has no price: its usage is
-    /// counted in tokens, and no cost can be shown for it.
+    /// The prices in force now. A price from the configuration follows it
+    /// while the runtime runs, wherever the caps do (see
+    /// [`caps_follow_configuration`](Self::caps_follow_configuration)), and
+    /// [`LimitsChanged::prices`] names the provider. One set on the builder
+    /// with [`pricing`](ActonAIBuilder::pricing) stays. A provider with no
+    /// entry has no price: its usage is counted in tokens, and no cost can
+    /// be shown for it.
     #[must_use]
-    pub fn pricing(&self) -> &PricingTable {
-        &self.inner.pricing
+    pub fn pricing(&self) -> PricingTable {
+        self.limits().pricing.clone()
     }
 
     /// Whether the provider `name` has a price, so that what it costs can
     /// be shown and counted against a cap.
     #[must_use]
     pub fn is_priced(&self, name: &str) -> bool {
-        self.inner.pricing.get(name).is_some()
+        self.limits().pricing.get(name).is_some()
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -4710,14 +4712,21 @@ impl ActonAIBuilder {
         let caps_follow_config =
             shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
-        // Prices are read once, here. A cap in dollars that is set later
-        // is held against the ones this runtime has.
-        self.config_kept.unpriced = self
+        // The prices follow it where the caps do, except the ones the
+        // program gave.
+        let own_prices = crate::accounting::prices::of_program(
+            &self.pricing,
+            &self.config_kept.shown,
+            self.providers.keys(),
+        );
+        // A cap in dollars that is set later is refused over a provider
+        // that neither the program nor the configuration has a price for.
+        self.config_kept.providers = self
             .providers
             .keys()
-            .filter(|name| self.pricing.get(name).is_none())
-            .cloned()
+            .map(|name| (name.clone(), own_prices.get(name).is_some()))
             .collect();
+        let own_prices = caps_follow_config.then_some(own_prices);
         let asks_before_requests = budget.is_some()
             || caps_follow_config
             || shared_spend
@@ -5333,7 +5342,7 @@ impl ActonAIBuilder {
                 budget.clone(),
                 ledger,
                 spend_carried,
-                caps_follow_config,
+                own_prices.clone(),
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -5494,8 +5503,10 @@ impl ActonAIBuilder {
                     max_tool_rounds: default_max_tool_rounds,
                     max_repeated_rounds: default_max_repeated_rounds,
                     sampling: provider_sampling,
+                    pricing,
                 },
                 follows: limits_follow,
+                own_prices,
                 seeds: window_seeds,
                 asked: windows_asked,
                 providers: providers.clone(),
@@ -5552,7 +5563,6 @@ impl ActonAIBuilder {
                 tool_history_tokens,
                 accountant,
                 spend_journal,
-                pricing,
                 budget,
                 asks_before_requests,
                 caps_follow_config,
