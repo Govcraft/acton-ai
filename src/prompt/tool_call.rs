@@ -62,18 +62,28 @@ pub(super) struct ToolCallAdmitted {
 #[acton_message]
 pub(super) struct Claim {
     pub(super) tool: String,
+    /// What the model proposed, so the turn can say whether an approval
+    /// hook has already refused this very call.
+    pub(super) arguments: serde_json::Value,
 }
 
 /// The answer to a [`Claim`]: what had been used before it.
 #[acton_message]
 pub(super) struct Claimed {
     pub(super) counts: TurnCounts,
+    /// The reason an approval hook gave when it refused this very call
+    /// earlier in the turn. The hook is not asked again.
+    pub(super) refused_before: Option<String>,
 }
 
 /// A call that claimed a place did not run its tool.
 #[acton_message]
 pub(super) struct Release {
     pub(super) tool: String,
+    /// Set when an approval hook refused the call: what the model proposed
+    /// and the reason the hook gave. The turn keeps it until it ends, and
+    /// refuses the same call again without asking.
+    pub(super) refused: Option<(serde_json::Value, String)>,
 }
 
 /// From a turn this call delegated: one of its tools started or stopped
@@ -355,9 +365,10 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
         };
         // Addressed from this call, so the counts come back to its mailbox.
         let tool = assignment.step.call.name.clone();
+        let arguments = assignment.step.call.arguments.clone();
         let claim = actor.handle().create_envelope(Some(keeper.reply_address()));
         actor.model.held = Some((keeper, tool.clone()));
-        Reply::pending(async move { claim.send(Claim { tool }).await })
+        Reply::pending(async move { claim.send(Claim { tool, arguments }).await })
     });
     call.mutate_on::<Claimed>(|actor, ctx| {
         // The place was given back when the call began to stop.
@@ -366,6 +377,10 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
         }
         if let Some(assignment) = actor.model.assignment.as_mut() {
             assignment.step.counts.clone_from(&ctx.message().counts);
+            assignment
+                .step
+                .refused_before
+                .clone_from(&ctx.message().refused_before);
         }
         begin(actor)
     });
@@ -416,7 +431,8 @@ fn leave(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
             agent.send(CancelTask { task_id }).await;
         }
         if let Some((keeper, tool)) = held {
-            keeper.send(Release { tool }).await;
+            let refused = None;
+            keeper.send(Release { tool, refused }).await;
         }
         if let Some(above) = above {
             for _ in 0..waits {
@@ -769,9 +785,19 @@ fn refuse(
     // The place goes back before the turn hears that the call is over, or
     // the turn's next call could claim while this one still counted.
     let held = actor.model.held.take();
+    // What a hook said about this call is the turn's to remember. A panic
+    // is not an answer, and a call refused from memory is already there.
+    let refused = match (&reason, decided_by) {
+        (DenialReason::Callback { reason }, Decider::Callback)
+            if panic.is_none() && step.refused_before.is_none() =>
+        {
+            Some((step.call.arguments.clone(), reason.clone()))
+        }
+        _ => None,
+    };
     settle(actor, panic, async move {
         if let Some((keeper, tool)) = held {
-            keeper.send(Release { tool }).await;
+            keeper.send(Release { tool, refused }).await;
         }
         step.refuse(&reason, decided_by).await
     });
@@ -911,6 +937,10 @@ pub(super) struct ToolStep {
     /// one that is told. Handed to the tool as it runs: the gate, the trail
     /// and the record are given the call's arguments without it.
     pub(super) sent_before: Option<usize>,
+    /// The reason an approval hook gave when it refused this very call
+    /// earlier in the turn, as the turn that keeps the counts remembers it.
+    /// The hook is not asked a second time.
+    pub(super) refused_before: Option<String>,
 }
 
 /// The part of a tool a single call needs.
@@ -964,8 +994,14 @@ impl ToolStep {
         }
     }
 
-    /// Whether the gate will ask a hook about this call.
+    /// Whether the gate will ask a hook about this call. It does not ask
+    /// again about a call the hook has already refused this turn.
     fn asks(&self) -> bool {
+        self.refused_before.is_none() && self.needs_approval()
+    }
+
+    /// Whether the rules leave this call to a hook.
+    fn needs_approval(&self) -> bool {
         self.policy.as_ref().is_some_and(|policy| {
             matches!(
                 policy.classify(&self.call.name, &self.counts),
@@ -1096,6 +1132,24 @@ impl ToolStep {
                 decided_by: Decider::NoPolicy,
             };
         };
+
+        // The hook answered for this very call earlier in the turn, and its
+        // answer stands: whoever it asks is not asked twice. Only where the
+        // rules would still have asked. A call they now refuse themselves,
+        // over a cap for one, gets the rules' own reason below.
+        if let Some(reason) = self.refused_before.as_deref() {
+            if self.needs_approval() {
+                let reason = if crate::approval::refusal::is_declined(reason) {
+                    crate::approval::refusal::declined_already(&self.call.name)
+                } else {
+                    reason.to_string()
+                };
+                return GateOutcome::Deny {
+                    reason: DenialReason::Callback { reason },
+                    decided_by: Decider::Callback,
+                };
+            }
+        }
 
         let invocation = crate::policy::ToolInvocation {
             tool_name: self.call.name.clone(),
@@ -1557,6 +1611,7 @@ mod tests {
             recorder: None,
             origin: Origin::default(),
             sent_before: None,
+            refused_before: None,
         }
     }
 
