@@ -841,6 +841,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - An OpenAI account that is out of quota now fails at once. The API
+    answers it like a rate limit (HTTP 429, `insufficient_quota`), so the
+    request used to be waited out and sent again before it failed with
+    "the account may be out of quota". It is now sent once and the error
+    says the account has no quota left and to check its plan and billing.
+    Library: `LLMErrorKind::QuotaExhausted`, `LLMError::quota_exhausted`;
+    it counts as account state, so the provider's health is not marked
+    down for it.
   - With `NO_COLOR` the model is now told how the chat shows things too:
     its answers as plain text, and only the first and last lines of a
     command's long output until the person presses Ctrl+O. It used to be
