@@ -2457,6 +2457,9 @@ pub struct ActonAIBuilder {
     model_wait: Option<Duration>,
     /// Takes what the launch has to say in place of the log's warnings.
     launch_reporter: Option<crate::launch::LaunchReporter>,
+    /// Whether the launch leaves out an MCP server or a skill path that
+    /// fails.
+    without_what_failed: bool,
     /// Set by [`without_context_window`](Self::without_context_window) to
     /// explicitly disable per-turn truncation for [`Conversation`].
     context_window_disabled: bool,
@@ -3666,6 +3669,36 @@ impl ActonAIBuilder {
         reporter: impl Fn(crate::launch::LaunchEvent) + Send + Sync + 'static,
     ) -> Self {
         self.launch_reporter = Some(Arc::new(reporter));
+        self
+    }
+
+    /// Lets the launch go on without an MCP server or a skill path that
+    /// fails, where it would otherwise end with the first error.
+    ///
+    /// For an application a person sits at: they are better off in a chat
+    /// without one server's tools than in no chat. A batch run should fail
+    /// instead, since its result would depend on what happened to be up.
+    ///
+    /// Left out are
+    ///
+    /// - an MCP server whose configuration is wrong, that can't connect or
+    ///   list its tools, or that takes longer than 30 seconds. The servers
+    ///   start side by side, so slow ones don't add up. A server left out is
+    ///   not tried again until the next launch;
+    /// - a skill path that is missing or can't be read.
+    ///
+    /// Tell the person: each comes to the
+    /// [`launch_reporter`](Self::launch_reporter) as a
+    /// [`LaunchEvent::McpServerFailed`](crate::launch::LaunchEvent::McpServerFailed)
+    /// or [`LaunchEvent::SkillPathFailed`](crate::launch::LaunchEvent::SkillPathFailed),
+    /// or to the log as a warning when there is none. Read them later from
+    /// [`McpTools::failed`](crate::mcp::McpTools::failed) and
+    /// [`SkillRegistry::skipped`](crate::skills::SkillRegistry::skipped).
+    ///
+    /// Everything else that goes wrong still fails the launch.
+    #[must_use]
+    pub fn start_without_what_failed(mut self) -> Self {
+        self.without_what_failed = true;
         self
     }
 
@@ -5068,14 +5101,26 @@ impl ActonAIBuilder {
             None
         } else {
             let path_refs: Vec<&Path> = self.skill_paths.iter().map(PathBuf::as_path).collect();
-            let registry = crate::skills::SkillRegistry::from_paths(&path_refs)
-                .await
-                .map_err(|e| {
-                    ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "skills".to_string(),
-                        reason: e.to_string(),
-                    })
-                })?;
+            let registry = if self.without_what_failed {
+                let registry = crate::skills::SkillRegistry::from_readable_paths(&path_refs).await;
+                // A single file that is no skill never failed a launch, and
+                // is no news to a person who keeps notes beside their skills.
+                for skipped in registry.skipped() {
+                    if self.skill_paths.contains(&skipped.path) {
+                        announcer.skill_path_failed(&skipped.path, skipped.error.to_string());
+                    }
+                }
+                registry
+            } else {
+                crate::skills::SkillRegistry::from_paths(&path_refs)
+                    .await
+                    .map_err(|e| {
+                        ActonAIError::new(ActonAIErrorKind::Configuration {
+                            field: "skills".to_string(),
+                            reason: e.to_string(),
+                        })
+                    })?
+            };
             tracing::info!(count = registry.len(), "skill registry loaded");
             Some(Arc::new(registry))
         };
@@ -5103,19 +5148,37 @@ impl ActonAIBuilder {
                 mcp_launch_notices.entry(name).or_default().push(notice);
             }
         }
-        let mcp_specs =
-            crate::mcp::launch::specs_from_config(&self.mcp_servers).map_err(ActonAIError::from)?;
-        let mcp = if mcp_specs.is_empty() {
+        let mcp = if self.mcp_servers.is_empty() {
             None
         } else {
+            let without_what_failed = self.without_what_failed;
+            let mut specs = Vec::with_capacity(self.mcp_servers.len());
+            let mut malformed = Vec::new();
+            for (name, spec) in crate::mcp::launch::specs_by_name(&self.mcp_servers) {
+                match spec {
+                    Ok(spec) => specs.push(spec),
+                    Err(error) if without_what_failed => malformed.push((name, error)),
+                    Err(error) => return Err(error.into()),
+                }
+            }
             if let Some(callback) = self.mcp_event_callback.take() {
                 crate::mcp::actor::McpEventListener::spawn(&mut runtime, callback).await;
             }
-            let tools = crate::mcp::launch::launch_mcp_servers(&mut runtime, &mcp_specs)
-                .await
-                .map_err(ActonAIError::from)?;
+            let mut tools = if without_what_failed {
+                crate::mcp::launch::launch_mcp_servers_that_start(&mut runtime, &specs).await
+            } else {
+                crate::mcp::launch::launch_mcp_servers(&mut runtime, &specs).await
+            }
+            .map_err(ActonAIError::from)?;
+            for (name, error) in malformed {
+                tools.add_failed(name, error);
+            }
+            for (server, error) in tools.failed() {
+                announcer.mcp_server_failed(server, error.to_string());
+            }
             tracing::info!(
-                servers = mcp_specs.len(),
+                servers = tools.servers().count(),
+                failed = tools.failed().count(),
                 tools = tools.len(),
                 "MCP servers connected"
             );
@@ -8393,6 +8456,80 @@ mod tests {
             .budget(Budget::usd(5.0).warn_at_percent(200));
 
         assert!(builder.resolve_budget().is_err());
+    }
+
+    /// A server that is not installed, one without a command, and a folder
+    /// that has gone. Any of them ends a launch, unless it was told to go
+    /// on.
+    #[tokio::test]
+    async fn a_launch_can_start_without_what_failed() {
+        use crate::launch::LaunchEvent;
+
+        let gone = std::path::PathBuf::from("/nonexistent/skills");
+        let builder = || {
+            ActonAI::builder()
+                .app_name("without-what-failed")
+                .ollama("test")
+        };
+        let missing = || crate::config::McpServerConfig::stdio("/nonexistent/mcp-server");
+        let malformed = crate::config::McpServerConfig::default;
+
+        for strict in [
+            builder().with_mcp_server("missing", missing()),
+            builder().with_mcp_server("malformed", malformed()),
+            builder().with_skill_path(&gone),
+        ] {
+            assert!(strict.launch().await.is_err());
+        }
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ai = builder()
+            .with_mcp_server("missing", missing())
+            .with_mcp_server("malformed", malformed())
+            .with_skill_path(&gone)
+            .start_without_what_failed()
+            .launch_reporter({
+                let events = events.clone();
+                move |event| events.lock().expect("no panic").push(event)
+            })
+            .launch()
+            .await
+            .expect("it starts without them");
+
+        let failed: Vec<_> = ai
+            .mcp()
+            .expect("servers were configured")
+            .failed()
+            .collect();
+        let names: Vec<_> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["malformed", "missing"]);
+        let skipped = ai.skills().expect("a path was given").skipped();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, gone);
+
+        let events = events.lock().expect("no panic").clone();
+        let mut left_out = Vec::new();
+        for event in &events {
+            match event {
+                LaunchEvent::McpServerFailed {
+                    server,
+                    reason,
+                    text,
+                } => {
+                    assert!(text.contains(server) && text.contains(reason), "{text}");
+                    assert!(text.matches("failed to connect").count() <= 1, "{text}");
+                    left_out.push(server.clone());
+                }
+                LaunchEvent::SkillPathFailed { path, text, .. } => {
+                    assert!(text.contains("/nonexistent/skills"), "{text}");
+                    left_out.push(path.display().to_string());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(left_out, ["/nonexistent/skills", "malformed", "missing"]);
+
+        ai.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test]

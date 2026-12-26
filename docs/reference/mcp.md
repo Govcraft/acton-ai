@@ -68,6 +68,18 @@ if let Some(origin) = runtime.mcp().and_then(|mcp| mcp.origin("mcp__docs__search
 
 A supervised actor owns each connection. If the server process exits or the transport drops, a call in progress can fail. The supervisor restarts the actor and the actor reconnects. Later calls resolve the current actor. Call `shutdown()` to close the sessions and stop child processes.
 
+### When a server does not start
+
+`run-job`, `eval`, `heartbeat`, `serve` and a chat given its message by a flag or a pipe stop with an error that names the server: their result would otherwise depend on what happened to be up. An interactive `chat` opens without the server and says so above its banner:
+
+```text
+Left out: MCP server 'docs' failed to connect: failed to spawn 'docs-server': No such file or directory (os error 2)
+```
+
+The servers start side by side. One that takes longer than 30 seconds is left out too, and its program is ended. A server left out is tried again the next time you start a chat. A `[skills]` path that is missing is treated the same way.
+
+In Rust, a launch fails unless you call `start_without_what_failed()` on the builder. Each failure then comes to your `launch_reporter` as `LaunchEvent::McpServerFailed` or `LaunchEvent::SkillPathFailed`. Read them later with `McpTools::failed` and `SkillRegistry::skipped`. The second also lists single files that are no valid skill, which never fail a launch.
+
 ## Receive MCP events
 
 Replace the tracker entry above with this one if your server advertises the

@@ -70,6 +70,29 @@ impl LoadedSkill {
     }
 }
 
+/// A file or folder that a [`SkillRegistry`](super::SkillRegistry) was given
+/// or found, and did not load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SkippedSkill {
+    /// The file or folder.
+    pub path: PathBuf,
+    /// Why it was not loaded.
+    pub error: SkillsError,
+}
+
+impl SkippedSkill {
+    /// `path` was not loaded because of `error`. For a front end's own
+    /// tests: a registry makes the ones it hands out.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>, error: SkillsError) -> Self {
+        Self {
+            path: path.into(),
+            error,
+        }
+    }
+}
+
 /// Errors that can occur when working with skills.
 ///
 /// Marked `#[non_exhaustive]` so new failure kinds can be added without

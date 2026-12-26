@@ -294,6 +294,8 @@ pub struct McpServerState {
     pub waiting: Vec<OutboundEnvelope>,
     /// Tells tool calls that came early how the connection attempt went.
     attempt: watch::Sender<Attempt>,
+    /// Gives the running attempt up when the actor stops.
+    connecting: Option<acton_reactive::runtime::task::JoinHandle<()>>,
     /// Whether this incarnation is a supervised restart rather than the
     /// original launch.
     ///
@@ -397,6 +399,9 @@ pub fn build_server_actor(
         actor.before_stop(|actor| {
             let server = actor.model.server_name.clone();
             let connection = actor.model.connection.clone();
+            if let Some(connecting) = &actor.model.connecting {
+                connecting.abort();
+            }
             // Stopping waits for calls that are waiting for an attempt. If it
             // has not resolved by now, it never will.
             actor.model.attempt.send_if_modified(|attempt| {
@@ -430,8 +435,11 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let handle = actor.handle().clone();
         let broker = actor.broker().clone();
         let attempt = actor.model.attempt.clone();
+        let is_reconnect = actor.model.is_reconnect;
 
-        Reply::pending(async move {
+        // Off the mailbox. A server can hang while it starts, and an actor
+        // that waited for it here could not be told to stop.
+        let connecting = actor.handle().tracker().spawn(async move {
             let Some(connector) = connector else {
                 attempt.send_replace(Attempt::Failed);
                 handle
@@ -464,14 +472,21 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
                     handle.send(ConnectionReady { connection }).await;
                 }
                 Err(err) => {
-                    // Where a person looks when a server will not start.
                     let reason = with_hint(err.to_string(), connector.start_hint());
-                    tracing::warn!(server = %server, error = %reason, "MCP connection failed");
+                    if is_reconnect {
+                        tracing::warn!(server = %server, error = %reason, "MCP connection failed");
+                    } else {
+                        // The launch says it: as its error, or as what it
+                        // left out.
+                        tracing::debug!(server = %server, error = %reason, "MCP connection failed");
+                    }
                     attempt.send_replace(Attempt::Failed);
                     handle.send(ConnectionFailed { reason }).await;
                 }
             }
-        })
+        });
+        actor.model.connecting = Some(connecting);
+        Reply::ready()
     });
 
     actor.mutate_on::<ConnectionReady>(|actor, ctx| {
