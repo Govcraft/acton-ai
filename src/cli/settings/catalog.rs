@@ -290,38 +290,9 @@ pub(crate) fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
     let Some(address) = provider.base_url.as_deref() else {
         return Some(format!("the {} service", provider.provider_type));
     };
-    let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match authority.strip_prefix('[') {
-        // An IPv6 address in brackets, with or without a port.
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _)| host),
-    };
-    let near = match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00
-        }
-        Err(_) => {
-            let name = host.to_ascii_lowercase();
-            name == "localhost"
-                || name.ends_with(".localhost")
-                || name.ends_with(".local")
-                || name.ends_with(".internal")
-                || !name.contains('.')
-        }
-    };
-    (!near).then(|| host.to_string())
+    crate::providers::ProviderLocation::at(address)
+        .hosted_host()
+        .map(str::to_string)
 }
 
 /// What the entries are read from.
