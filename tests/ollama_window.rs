@@ -13,6 +13,7 @@
 //! blocks on the collector, so every request it drove has been served by
 //! the time `collect()` returns.
 
+use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai::memory::{
     CompactionConfig, ContextWindow, ContextWindowConfig, ContextWindowSource, KeepRecentTurns,
     TruncationStrategy, COMPACTION_PROMPT,
@@ -592,15 +593,16 @@ async fn listen(ai: &ActonAI) -> (ActorHandle, Hears<LimitsChanged>, Hears<Windo
 }
 
 async fn set_window(ai: &ActonAI, tokens: i64) {
-    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+    set(ai, [window_of(tokens)]).await;
+}
+
+fn window_of(tokens: i64) -> SettingChange {
+    SettingChange::set(["providers", "local", "context_window_tokens"], tokens)
+}
+
+async fn set(ai: &ActonAI, changes: impl IntoIterator<Item = SettingChange>) {
     let outcome = ai
-        .change_settings(ChangeSettings::for_this_run(
-            [SettingChange::set(
-                ["providers", "local", "context_window_tokens"],
-                tokens,
-            )],
-            Caller::Person,
-        ))
+        .change_settings(ChangeSettings::for_this_run(changes, Caller::Person))
         .await
         .expect("answered");
     assert!(
@@ -692,6 +694,21 @@ fn hold_loads(machine: &Shared) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync
     (gate, arrived)
 }
 
+/// Sets the window and waits until the limits keeper has heard of it.
+///
+/// A change is answered by the configuration keeper, and the limits keeper
+/// hears of it a moment later. An answer the server gives in between is to
+/// the size still wanted as far as the limits keeper knows, and is taken.
+/// The round limit is changed with the window because it counts at once:
+/// its event says that the change has arrived, while the server is held.
+async fn set_window_and_be_heard(ai: &ActonAI, changed: &mut Hears<LimitsChanged>, tokens: i64) {
+    let rounds = SettingChange::set(["defaults", "max_tool_rounds"], 7);
+    set(ai, [window_of(tokens), rounds]).await;
+    let heard = changed.recv().await.expect("the round limit changed");
+    assert!(heard.rounds, "{heard:?}");
+    assert!(heard.windows.is_empty(), "{heard:?}");
+}
+
 /// Waits until one more load has reached the server.
 async fn a_load_arrives(arrived: &tokio::sync::Semaphore) {
     arrived.acquire().await.expect("counted").forget();
@@ -718,7 +735,7 @@ async fn a_size_wanted_again_while_another_is_asked_for_is_asked_for_again() {
     // is wanted again, a size the server has answered for.
     set_window(&ai, 8_192).await;
     a_load_arrives(&arrived).await;
-    set_window(&ai, 32_768).await;
+    set_window_and_be_heard(&ai, &mut changed, 32_768).await;
     gate.add_permits(1);
     // The answer for 8,192 moved the provider, so the server is asked for
     // 32,768 once more: only its answer moves the provider back.
@@ -764,7 +781,7 @@ async fn a_refusal_for_a_size_no_longer_wanted_is_followed_by_the_size_that_is()
     // a size it can have is set.
     set_window(&ai, 65_536).await;
     a_load_arrives(&arrived).await;
-    set_window(&ai, 32_768).await;
+    set_window_and_be_heard(&ai, &mut changed, 32_768).await;
     gate.add_permits(1);
     a_load_arrives(&arrived).await;
     gate.add_permits(1);

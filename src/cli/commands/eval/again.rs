@@ -26,6 +26,10 @@
 //!   any address, so it is never run unasked, and a command that runs
 //!   unasked can still reach the network. The person is told so before
 //!   such runs start.
+//! - It is sent what the turn was sent: the system prompt, the sampling
+//!   settings and the limit on tool rounds come from the turn's record,
+//!   not from the config. What the record lacks is
+//!   [named](Launch::sent) to the person.
 //! - Its spend goes on the chat's books
 //!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
 //!   holds for the chat and every run together.
@@ -35,7 +39,7 @@ use super::case::RecordedTurn;
 use super::dataset::Case;
 use super::results::Scored;
 use super::trial::Work;
-use crate::cli::commands::run_job::{Beside, JobPlan, JobSetup, CHAT_JOB};
+use crate::cli::commands::run_job::{AsRecorded, Beside, JobPlan, JobSetup, CHAT_JOB};
 use crate::cli::commands::sampling::SamplingArgs;
 use crate::cli::error::CliError;
 use crate::cli::files_copy::FilesCopy;
@@ -119,6 +123,8 @@ pub(crate) struct Launch {
     pub(crate) config_file: Option<PathBuf>,
     /// The provider the turn ran on, when it is not the default.
     pub(crate) provider: Option<String>,
+    /// What the turn was sent with, from its record.
+    pub(crate) sent: AsRecorded,
     /// The chat's workspace.
     pub(crate) workspace: PathBuf,
     /// Whether each run gets a copy of the workspace. Without one the
@@ -384,7 +390,8 @@ impl Launch {
             schema: None,
             tools: None,
             memory: false,
-            // The chat tells the model the date, so a run again does too.
+            // The chat tells the model the date, so a run again does too,
+            // unless the turn's own prompt is on record with its date.
             date: true,
         };
         let plan = JobPlan::prepare_loaded(
@@ -400,6 +407,7 @@ impl Launch {
             Some(Beside {
                 chat: &self.chat,
                 unasked: &unasked,
+                sent: &self.sent,
             }),
         )
         .await?;

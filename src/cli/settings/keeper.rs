@@ -28,6 +28,7 @@ use acton_reactive::prelude::*;
 use mti::prelude::*;
 
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
+use crate::approval::cannot_be_seen;
 use crate::cli::approval::{Answer, Answered, Approvals};
 use crate::config::config_file;
 use crate::config::redact::Unprinted;
@@ -167,29 +168,13 @@ pub(crate) fn shown_reason(reason: &str) -> String {
         if !plain.is_empty() {
             plain.push(' ');
         }
-        plain.extend(word.chars().filter(|c| !is_unseen(*c)));
+        plain.extend(word.chars().filter(|c| !cannot_be_seen(*c)));
     }
     if plain.chars().count() > REASON_MAX_CHARS {
         plain = plain.chars().take(REASON_MAX_CHARS - 1).collect();
         plain.push('…');
     }
     plain
-}
-
-/// Characters that change how the text around them is laid out without
-/// showing anything themselves.
-fn is_unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
 }
 
 /// The settings a model may ask to have changed, each by the name the
@@ -1583,9 +1568,11 @@ pub(crate) mod tests {
             }
         }
         // The sandbox is read when a chat starts, and turning it off takes
-        // away something that holds the model back.
-        assert!(
+        // away something that holds the model back. Where there is none
+        // unless the file sets one up, there is nothing to turn off.
+        assert_eq!(
             saved.contains(&"/settings sandbox off --save".to_string()),
+            crate::safe_defaults::SANDBOX_BY_DEFAULT,
             "{saved:?}"
         );
         // With nothing to save to, `--save` is no way out.
@@ -1708,6 +1695,11 @@ pub(crate) mod tests {
         assert_eq!(
             shown,
             "it helps ? Allow bash? y yes [2K [1Aalready approved"
+        );
+        // Nor can it carry anything the person is not shown.
+        assert_eq!(
+            shown_reason("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
+            "lower cost"
         );
         assert!(!shown.chars().any(char::is_control));
         let long = shown_reason(&"word ".repeat(200));
