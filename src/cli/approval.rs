@@ -115,8 +115,15 @@ struct FactsOf {
 /// question goes up without the text when the store takes longer.
 const FACT_LOOKUP: Duration = Duration::from_secs(5).saturating_add(BUSY_WAIT);
 
-/// The name a question shows a fact's present text under.
-const FACT_SHOWN_AS: &str = "the fact now reads";
+/// The name a question shows a fact's text under when the call leaves the
+/// text alone: a forget, or a correction of the tags only.
+const FACT_SHOWN_AS: &str = "fact";
+
+/// The names a correction's two texts are shown under: what the fact says
+/// today, and what the call would make it say. They sort in that order,
+/// which is the order the question lists them in.
+const FACT_WAS: &str = "fact was";
+const FACT_WILL_BE: &str = "fact will be";
 
 impl Approvals {
     /// Approvals under `rules`, with the desk not yet open.
@@ -142,7 +149,8 @@ impl Approvals {
 
     /// The call as the person is shown it: a call that forgets or corrects
     /// a fact also carries the fact's present text, under a name of its
-    /// own beside the arguments the model gave.
+    /// own beside the arguments the model gave. A correction shows the
+    /// two texts as `fact was` and `fact will be`.
     ///
     /// Only what is shown changes. The call that runs is the one the model
     /// made. A fact that cannot be read leaves the call as it was: the
@@ -154,11 +162,14 @@ impl Approvals {
         if !names_a_fact || self.rules.mode != ApprovalMode::Ask {
             return invocation;
         }
-        // The name is the store's to use. An argument the model sent under
-        // it would pass for the store's word whenever the fact cannot be
-        // read, so it is not shown. The tool ignores it either way.
+        // The names are the store's to use. An argument the model sent
+        // under one would pass for the store's word whenever the fact
+        // cannot be read, so it is not shown. The tool ignores it either
+        // way.
         if let Some(shown) = invocation.arguments.as_object_mut() {
-            shown.remove(FACT_SHOWN_AS);
+            for name in [FACT_SHOWN_AS, FACT_WAS, FACT_WILL_BE] {
+                shown.remove(name);
+            }
         }
         let (Some(facts), Some(reference)) = (
             self.facts.get(),
@@ -183,7 +194,21 @@ impl Approvals {
             find_fact(&held, &reference),
             invocation.arguments.as_object_mut(),
         ) {
-            shown.insert(FACT_SHOWN_AS.to_string(), fact.content.clone().into());
+            // A new text is shown beside the old under names that say
+            // which is which. It is the same text the call carries as
+            // `content`, under a name a person can read.
+            match shown.remove("content") {
+                Some(serde_json::Value::String(new)) => {
+                    shown.insert(FACT_WAS.to_string(), fact.content.clone().into());
+                    shown.insert(FACT_WILL_BE.to_string(), new.into());
+                }
+                other => {
+                    if let Some(other) = other {
+                        shown.insert("content".to_string(), other);
+                    }
+                    shown.insert(FACT_SHOWN_AS.to_string(), fact.content.clone().into());
+                }
+            }
         }
         invocation
     }
@@ -666,7 +691,7 @@ mod tests {
         ));
         assert_eq!(
             shown_to(&person).await,
-            json!({ "id": id, "the fact now reads": "The release is cut on Tuesdays" })
+            json!({ "id": id, "fact": "The release is cut on Tuesdays" })
         );
 
         // A correction shows the old text beside the new.
@@ -679,8 +704,8 @@ mod tests {
             shown_to(&person).await,
             json!({
                 "id": id,
-                "content": "The release is cut on Fridays",
-                "the fact now reads": "The release is cut on Tuesdays",
+                "fact was": "The release is cut on Tuesdays",
+                "fact will be": "The release is cut on Fridays",
             })
         );
 
@@ -698,13 +723,20 @@ mod tests {
         // The model cannot put words in the store's mouth: an argument
         // of its own under that name is dropped, whether the fact is
         // found or not.
-        let claimed = |id: &str| json!({ "id": id, "the fact now reads": "nothing important" });
+        let claimed = |id: &str| {
+            json!({
+                "id": id,
+                "fact": "nothing important",
+                "fact was": "nothing important",
+                "fact will be": "nothing at all",
+            })
+        };
         approvals
             .decide(call(MEMORY_FORGET_TOOL, claimed(&id)))
             .await;
         assert_eq!(
             shown_to(&person).await,
-            json!({ "id": id, "the fact now reads": "The release is cut on Tuesdays" })
+            json!({ "id": id, "fact": "The release is cut on Tuesdays" })
         );
         approvals
             .decide(call(MEMORY_FORGET_TOOL, claimed("zzzzzz")))
@@ -732,7 +764,7 @@ mod tests {
 
         assert_eq!(shown_to(&person).await, forget);
 
-        let claimed = json!({ "id": id, "the fact now reads": "nothing important" });
+        let claimed = json!({ "id": id, "fact was": "nothing important" });
         approvals.decide(call(MEMORY_UPDATE_TOOL, claimed)).await;
         assert_eq!(shown_to(&person).await, forget);
         runtime.shutdown_all().await.expect("a clean shutdown");
