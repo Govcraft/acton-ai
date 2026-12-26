@@ -202,6 +202,12 @@ To turn it off, pass `chat --no-memory` or write `memory = false` under `[cli]`.
 
 The sessions database moves to schema version 7: seven more columns on `memories` and a new `memory_changes` table. Memories an embedder saved with `StoreMemory` are untouched and belong to no project.
 
+## A run names its setup
+
+Every run record now has `meta.setup`: one id for what the run was made with, which is the version of acton-ai, the provider's type and address, the model, the system prompt, the tools offered, the sampling settings, the limits and the safety settings. The same setup has the same id on any machine, and your API key is no part of it. The interactive chat shows the end of the id in the row at the bottom of the window, the whole id in `/receipt`, and says which parts changed when a turn's setup differs from the one before it, a turn of an earlier sitting included. See [the setup a turn was made with](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#the-setup-a-turn-was-made-with).
+
+Nothing needs to change. A program that reads run records finds two new keys under `meta`, `setup` and, when another provider took over, `failover_setups`.
+
 ## Stream tokens name their turn
 
 `StreamToken` has a new field, `turn_id`, and is `#[non_exhaustive]`. A handler that reads `ctx.message().text` compiles unchanged. Code that builds a `StreamToken`, usually a test of your own actor, calls the constructor:

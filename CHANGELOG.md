@@ -34,6 +34,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   beside the session database, with provider keys replaced and readable by
   its owner only. Turns that fail and turns you stop are recorded too.
   `record_chat = false` under `[cli]` keeps none.
+- Every run record names the setup its run was made with as one id,
+  `meta.setup.id`: the same wherever the version of acton-ai, the provider's
+  type and address, the model, the system prompt, the tools offered, the
+  sampling settings, the limits and the safety settings are the same, and
+  never made from an API key. `meta.setup.parts` holds each part, or a digest
+  of it, so two records show which one differs. The interactive chat shows
+  the end of the id in the row at the bottom, the whole id in `/receipt`, and
+  a line under a turn whose setup differs from the turn before it, such as
+  `setup changed since the last turn: model, tools · was …9dxsxz, now
+  …1f2ysp`. That holds across sittings, so a chat taken up again with another
+  model says so. A turn that another provider took over names that provider
+  and its setup. See
+  [The setup a turn was made with](docs/reference/cli.md#the-setup-a-turn-was-made-with).
+- `SetupId`, the id of a setup: a type id with the prefix `setup`, made from
+  a name-based UUID (version 5), where every other id here is made from the
+  time (version 7).
 - `Conversation::send_with` sends a message with a `TurnOptions`: where the
   turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
   takes. `send` and `send_streaming` are unchanged.
