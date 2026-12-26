@@ -139,12 +139,13 @@ let conversation = MemoryTools::new(memory.clone())
 
 // Before each message the person sends:
 if let Some(news) = memory.ask(NewsForTurn).await?.result? {
-    conversation.note(news.text).await;
+    conversation.note(news.text.clone()).await;
+    memory.send(NewsTold { news }).await;
 }
 ```
 
 - `WhatWasTold` gives the text for the system prompt, and the facts in it as data.
-- `NewsForTurn` gives what others changed since the model last heard. `MemoryNews` has the text for the model and lists of the facts that were saved, changed and forgotten, for your own words to the person.
+- `NewsForTurn` gives what others changed since the model last heard. It gives the same news again until `NewsTold` says that the model has it, so you can wait for the answer as briefly as you like: what comes too late comes with the next message. `MemoryNews` has the text for the model and lists of the facts that were saved, changed and forgotten, for your own words to the person.
 - When you open a saved conversation again, pass its history through `told.resume(history)`. News from last time then gives way to the list in the new prompt.
 - `LookUpCall` gives the fact that a call to `memory_update` or `memory_forget` names, to show when you ask the person about the call. If the error's `refuses_the_call()` is true, refuse the call with that error's text and ask nobody. The library's approval desk does all of this once you call `Approvals::show_facts_of(&memory)`.
 - `ConversationCleared` says that the model has forgotten everything but its system prompt.
