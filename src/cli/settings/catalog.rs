@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::propose::Context;
+use super::propose::{Context, ProviderFacts};
 use super::{Choice, Entry, Group, Id, Kind, Remembered, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
@@ -50,6 +50,65 @@ pub(crate) struct Running {
     pub(crate) session_source: Source,
     /// What the session remembers of the settings changed in it.
     pub(crate) remembered: Remembered,
+    /// The size of each provider's context window, where it is known.
+    pub(crate) windows: Vec<(String, usize)>,
+}
+
+/// What a chat was started with, kept so that its list can be made again
+/// when the chat moves to another provider: the model, the window and the
+/// provider's own settings are then another's.
+#[derive(Debug, Clone)]
+pub(crate) struct Relist {
+    pub(crate) config: ActonAIConfig,
+    pub(crate) origins: Origins,
+    pub(crate) approval_flag: Option<ApprovalMode>,
+    pub(crate) flags: Flags,
+    pub(crate) provider_from: Option<&'static str>,
+    pub(crate) running: Running,
+    /// What the runtime has ready for each provider.
+    pub(crate) ready: Vec<Ready>,
+}
+
+/// A provider as the runtime of a chat holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct Ready {
+    pub(crate) name: String,
+    /// The size of its model's context window and how it was found.
+    pub(crate) window: Option<(usize, ContextWindowSource)>,
+    /// Whether a long history is summarised on turns that go to it.
+    pub(crate) summaries: bool,
+}
+
+impl Relist {
+    /// What a running chat knows, were it on `provider`.
+    pub(crate) fn on(&self, provider: &str) -> Running {
+        let mut running = self.running.clone();
+        if let Some(ready) = self.ready.iter().find(|ready| ready.name == provider) {
+            running.window = ready.window;
+            running.summaries = ready.summaries;
+        }
+        running.windows = self
+            .ready
+            .iter()
+            .filter_map(|ready| Some((ready.name.clone(), ready.window?.0)))
+            .collect();
+        running
+    }
+
+    /// The list as it is with the chat on `provider`.
+    pub(crate) fn sheet(&self, provider: &str) -> Result<Sheet, crate::cli::error::CliError> {
+        sheet(
+            Launch {
+                config: &self.config,
+                origins: &self.origins,
+                provider_flag: Some(provider),
+                approval_flag: self.approval_flag,
+                flags: self.flags,
+                provider_from: self.provider_from,
+            },
+            Some(&self.on(provider)),
+        )
+    }
 }
 
 /// A path as a person would type it: under their home directory, `~/...`.
@@ -119,8 +178,14 @@ pub(crate) fn sheet(
 ) -> Result<Sheet, crate::cli::error::CliError> {
     let file = crate::cli::config_file::target(launch.origins.file.as_deref())?;
     let config = launch.config;
+    // A session that was moved to another provider reopens on it, unless
+    // this command names one or the configuration no longer has it.
+    let own = running
+        .and_then(|running| running.remembered.provider.as_deref())
+        .filter(|name| launch.provider_flag.is_none() && config.providers.contains_key(*name));
     let provider = launch
         .provider_flag
+        .or(own)
         .or_else(|| config.effective_default())
         .unwrap_or_default()
         .to_string();
@@ -131,6 +196,7 @@ pub(crate) fn sheet(
     let book = Book {
         launch,
         running,
+        own_provider: own.is_some(),
         provider: &provider,
         chosen,
         // A provider the file does not hold has nowhere to keep a setting.
@@ -185,6 +251,23 @@ pub(crate) fn sheet(
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: budget.and_then(|budget| budget.total_usd),
+            providers: running.map_or_else(Vec::new, |running| {
+                names
+                    .iter()
+                    .filter_map(|name| Some((name, config.providers.get(name)?)))
+                    .map(|(name, held)| ProviderFacts {
+                        name: name.clone(),
+                        model: held.model.clone(),
+                        window: running
+                            .windows
+                            .iter()
+                            .find(|(of, _)| of == name)
+                            .map(|(_, size)| *size),
+                        hosted_at: hosted_at(held),
+                        takes_effort: !held.provider_type.eq_ignore_ascii_case("anthropic"),
+                    })
+                    .collect()
+            }),
             started_with: chosen
                 .filter(|_| running.is_some())
                 .map(|provider| {
@@ -200,10 +283,53 @@ pub(crate) fn sheet(
     })
 }
 
+/// Where a provider's requests go, when that is somewhere other than this
+/// machine or a private network. A provider with no address of its own is
+/// its maker's service.
+fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
+    let Some(address) = provider.base_url.as_deref() else {
+        return Some(format!("the {} service", provider.provider_type));
+    };
+    let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match authority.strip_prefix('[') {
+        // An IPv6 address in brackets, with or without a port.
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    let near = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => {
+            let name = host.to_ascii_lowercase();
+            name == "localhost"
+                || name.ends_with(".localhost")
+                || name.ends_with(".local")
+                || name.ends_with(".internal")
+                || !name.contains('.')
+        }
+    };
+    (!near).then(|| host.to_string())
+}
+
 /// What the entries are read from.
 struct Book<'a> {
     launch: Launch<'a>,
     running: Option<&'a Running>,
+    /// The provider is the one the session remembers.
+    own_provider: bool,
     provider: &'a str,
     chosen: Option<&'a NamedProviderConfig>,
     provider_in_file: bool,
@@ -214,7 +340,7 @@ impl Book<'_> {
     /// session is open there.
     fn remembered(&self) -> Remembered {
         self.running
-            .map(|running| running.remembered)
+            .map(|running| running.remembered.clone())
             .unwrap_or_default()
     }
 
@@ -259,6 +385,8 @@ impl Book<'_> {
         let key = key(["default_provider"]);
         let source = if self.launch.provider_flag.is_some() {
             Source::Flag("--provider")
+        } else if self.own_provider {
+            Source::ThisSession
         } else if let Some(variable) = self.launch.provider_from.filter(|_| names.len() <= 1) {
             match self.source(&key) {
                 Source::Default if !self.provider_in_file => {
@@ -299,7 +427,9 @@ impl Book<'_> {
             source,
             kind: self.provider_kind(Kind::Choice(choices)),
             key: Some(key),
-            when: When::NextChat,
+            // Every configured provider is ready in a running chat, so it
+            // can move to another from its next message.
+            when: When::AtOnce,
             resets: false,
             next: None,
         }
@@ -894,7 +1024,67 @@ approval = "ask"
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
             remembered: Remembered::default(),
+            windows: Vec::new(),
         }
+    }
+
+    /// What a chat started with `FILE` keeps to list itself again: the
+    /// local model has the larger window.
+    pub(crate) fn relist() -> Relist {
+        Relist {
+            config: crate::config::from_str(FILE).expect("a configuration"),
+            origins: origins(FILE, &[]),
+            approval_flag: None,
+            flags: Flags::default(),
+            provider_from: None,
+            running: running(),
+            ready: vec![
+                Ready {
+                    name: "local".to_string(),
+                    window: Some((131_072, ContextWindowSource::Server)),
+                    summaries: true,
+                },
+                Ready {
+                    name: "claude".to_string(),
+                    window: Some((64_000, ContextWindowSource::Catalog)),
+                    summaries: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_provider_on_this_machine_or_network_is_not_hosted() {
+        let at = |address: Option<&str>| {
+            let text = match address {
+                Some(address) => format!(
+                    "[providers.p]\ntype = \"openai-compatible\"\nmodel = \"m\"\nbase_url = \"{address}\"\n"
+                ),
+                None => "[providers.p]\ntype = \"openai\"\nmodel = \"m\"\n".to_string(),
+            };
+            let config = crate::config::from_str(&text).expect("a configuration");
+            hosted_at(&config.providers["p"])
+        };
+        for near in [
+            "http://127.0.0.1:18892/v1",
+            "http://localhost:11434",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://archie:8080/v1",
+            "http://archie.local:8080/v1",
+        ] {
+            assert_eq!(at(Some(near)), None, "{near}");
+        }
+        assert_eq!(
+            at(Some("https://api.example.com/v1")).as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            at(Some("https://user:key@8.8.8.8:443/v1")).as_deref(),
+            Some("8.8.8.8")
+        );
+        assert_eq!(at(None).as_deref(), Some("the openai service"));
     }
 
     /// What a session remembers comes under a flag and over the file.
@@ -904,6 +1094,7 @@ approval = "ask"
         chat.remembered = Remembered {
             reasoning_effort: Some(ReasoningEffort::Low),
             temperature: Some(0.2),
+            ..Remembered::default()
         };
         let sheet = sheet_of(FILE, Some(&chat));
         let said = |id| {

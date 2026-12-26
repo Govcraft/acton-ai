@@ -557,6 +557,75 @@ mod in_a_chat {
         );
     }
 
+    /// `/model` moves a running chat to another configured provider from
+    /// the next message, with the conversation so far, and the session
+    /// stays there: a later chat on the session asks the same provider.
+    /// The move is between two servers on this machine and to a larger
+    /// window, so nothing is asked first.
+    #[tokio::test]
+    async fn a_chat_moved_to_another_model_stays_on_it_when_reopened() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "from the first",
+                typed: &[b"/model larger\r"],
+            },
+            Step {
+                after: "local → second",
+                typed: &[b"two\r"],
+            },
+            Step {
+                after: "from the second",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let first = MockServer::start(vec![Round::text("from the first")]).await;
+        let second = MockServer::start(vec![
+            Round::text("from the second"),
+            Round::text("from the second again"),
+        ])
+        .await;
+        let dir = project(&first);
+        let two = config(dir.path()).replace(
+            "[cli]",
+            &format!(
+                "[providers.second]\ntype = \"openai-compatible\"\nmodel = \"larger\"\n\
+                 base_url = \"{}\"\n\n[cli]",
+                second.base_url()
+            ),
+        );
+        std::fs::write(dir.path().join("acton-ai.toml"), &two).expect("config is written");
+
+        let drawn = played(dir.path(), STEPS).await;
+        let later = invoke(
+            dir.path(),
+            &["chat", "--session", "settings", "-m", "three"],
+        )
+        .await;
+        assert!(later.status.success(), "{later:?}");
+
+        assert_eq!(first.requests().len(), 1, "{drawn}");
+        let moved = second.requests();
+        assert_eq!(moved.len(), 2, "{drawn}");
+        assert_eq!(moved[0]["model"], "larger");
+        let said: Vec<&str> = moved[0]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert_eq!(
+            said,
+            ["one", "from the first", "two"],
+            "the conversation went along"
+        );
+        assert_eq!(config(dir.path()), two, "nothing was saved to the file");
+    }
+
     /// The word has to be typed. A paste that holds the word and its Enter
     /// confirms nothing, and neither does another word: approval stays as
     /// it was and the model's command waits for a yes it does not get.

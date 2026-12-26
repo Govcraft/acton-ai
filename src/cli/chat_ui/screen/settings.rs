@@ -124,6 +124,14 @@ impl Screen {
         self.facts.safety_short = short;
     }
 
+    /// The chat answers with another model from its next message. How
+    /// full that model's window is will be known after its first answer.
+    pub(crate) fn model_changed(&mut self, model: String) {
+        self.facts.model = model;
+        self.context = None;
+        self.context_used = 0;
+    }
+
     /// `/settings` was entered and the keeper is about to be asked.
     pub(crate) fn settings_asked(&mut self, ask: Ask) {
         self.settings.asked = true;

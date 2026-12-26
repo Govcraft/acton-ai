@@ -264,3 +264,56 @@ async fn a_shutdown_answers_the_running_send_and_the_ones_in_line() {
     }
     assert_eq!(server.request_count(), 1);
 }
+
+/// A conversation moved to another provider sends its next message there,
+/// with the history as it stands, and a turn sent before the move went to
+/// the provider it had then.
+#[tokio::test]
+async fn a_conversation_moved_to_another_provider_sends_its_next_message_there() {
+    let first = MockServer::start(vec![Round::text("from the first")]).await;
+    let second = MockServer::start(vec![Round::text("from the second")]).await;
+    let runtime = ActonAI::builder()
+        .app_name("provider-moved")
+        .provider_named(
+            "small",
+            ProviderConfig::openai_compatible(first.base_url(), "small-model"),
+        )
+        .provider_named(
+            "large",
+            ProviderConfig::openai_compatible(second.base_url(), "large-model"),
+        )
+        .default_provider("small")
+        .launch()
+        .await
+        .expect("the runtime starts");
+    let chat = runtime.conversation().build().await;
+
+    let answer = chat.send("One").await.expect("answered");
+    assert_eq!(answer.text, "from the first");
+
+    // A name the runtime does not have changes nothing and says which it has.
+    let refused = chat.set_provider("huge").await.expect_err("not a provider");
+    assert!(refused.to_string().contains("large, small"), "{refused}");
+
+    // Sent, not waited for: the next message is behind it in the mailbox.
+    chat.set_provider("large").await.expect("a provider");
+    let answer = chat.send("Two").await.expect("answered");
+    assert_eq!(answer.text, "from the second");
+    runtime.shutdown().await.expect("a clean shutdown");
+
+    assert_eq!(first.requests().len(), 1);
+    let moved = second.requests();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0]["model"], "large-model");
+    let said: Vec<&str> = moved[0]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(
+        said,
+        ["One", "from the first", "Two"],
+        "the history went along"
+    );
+}

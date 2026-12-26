@@ -29,7 +29,7 @@ pub(crate) mod keeper;
 mod propose;
 pub(crate) mod remembered;
 
-pub(crate) use catalog::{sheet, tilde, Flags, Launch, Running};
+pub(crate) use catalog::{sheet, tilde, Flags, Launch, Ready, Relist, Running};
 pub(crate) use propose::Proposal;
 pub(crate) use remembered::Remembered;
 
@@ -204,7 +204,7 @@ impl Id {
     /// reopened. Never a setting that holds the model back: a loosened
     /// approval mode ends with its chat.
     pub(crate) fn remembered(self) -> bool {
-        matches!(self, Self::Effort | Self::Temperature)
+        matches!(self, Self::Provider | Self::Effort | Self::Temperature)
     }
 }
 
@@ -219,9 +219,11 @@ pub(crate) enum Keep {
 }
 
 /// What a change does to the chat it is made in.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Live {
     Approval(ApprovalMode),
+    /// The provider, by name, that answers from the next message.
+    Provider(String),
     Effort(Option<ReasoningEffort>),
     Temperature(Option<f64>),
 }
