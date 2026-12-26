@@ -201,7 +201,12 @@ impl TurnDriver {
                 position,
                 correlation_id,
                 call,
-            } => return Done::Call(position, Box::new(self.tool_step(correlation_id, call))),
+                sent_before,
+            } => {
+                let mut step = self.tool_step(correlation_id, call);
+                step.sent_before = sent_before;
+                return Done::Call(position, Box::new(step));
+            }
             Command::SaveProgress(progress) => saved(
                 self.checkpoint
                     .record_progress(self.conversation_id.as_ref(), &self.fingerprint, *progress)
@@ -425,6 +430,7 @@ impl TurnDriver {
             started: Instant::now(),
             recorder: self.recorder.clone(),
             origin: self.origin.clone(),
+            sent_before: None,
         }
     }
 }

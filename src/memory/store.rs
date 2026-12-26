@@ -1530,14 +1530,7 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             Box::pin(async move { persistence::delete_session(&conn, &name).await })
         })
     });
-}
 
-// -----------------------------------------------------------------------------
-// Session reads
-// -----------------------------------------------------------------------------
-
-/// Configures the session handlers that only read.
-fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     builder.mutate_on::<SaveSessionSettings>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let msg = envelope.message();
@@ -1555,7 +1548,14 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             },
         )
     });
+}
 
+// -----------------------------------------------------------------------------
+// Session reads
+// -----------------------------------------------------------------------------
+
+/// Configures the session handlers that only read.
+fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     builder.act_on::<LoadSessionSettings>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let name = envelope.message().name.clone();

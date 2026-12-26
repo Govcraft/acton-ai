@@ -166,6 +166,19 @@ pub struct RunOptions<'a> {
     pub settings: Option<SettingsDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
+    /// What `/case` needs to keep a turn as a test case.
+    pub cases: CaseDesk,
+}
+
+/// Where `/case` keeps cases, and how.
+#[derive(Debug, Clone, Default)]
+pub struct CaseDesk {
+    /// The dataset cases are added to.
+    pub dataset: PathBuf,
+    /// The configured providers' API keys, which never reach a case.
+    pub keys: Vec<String>,
+    /// Whether the model is asked to propose the check.
+    pub suggest: bool,
 }
 
 /// How the screen reaches the chat's settings.
@@ -177,13 +190,27 @@ pub struct SettingsDesk {
     pub(crate) keeper: ActorHandle,
     /// Whether commands run in the sandbox, for the status row.
     pub(crate) sandboxed: bool,
+    /// The model each configured provider serves, for the status row of a
+    /// chat that moves to another.
+    pub(crate) models: Vec<(String, String)>,
 }
 
 impl SettingsDesk {
     /// The settings kept by `keeper`.
     #[must_use]
     pub(crate) fn new(keeper: ActorHandle, sandboxed: bool) -> Self {
-        Self { keeper, sandboxed }
+        Self {
+            keeper,
+            sandboxed,
+            models: Vec::new(),
+        }
+    }
+
+    /// Names the model of each provider the chat can move to.
+    #[must_use]
+    pub(crate) fn with_models(mut self, models: Vec<(String, String)>) -> Self {
+        self.models = models;
+        self
     }
 }
 
@@ -302,6 +329,7 @@ pub async fn run(
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
+        cases: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -556,9 +584,10 @@ pub async fn run(
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
-            slash::SlashAction::Settings(arguments) => {
+            action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
+                let arguments = slash::settings_arguments(&action);
                 awaiting_word = match &settings {
-                    Some(desk) => settings_at_the_prompt(desk, arguments).await,
+                    Some(desk) => settings_at_the_prompt(desk, &arguments).await,
                     None => {
                         println!("(this chat has no settings to show)");
                         None
@@ -568,6 +597,10 @@ pub async fn run(
             slash::SlashAction::Receipt => println!(
                 "A turn's receipt is shown on the chat screen with the input box, which this \
                  terminal does not have."
+            ),
+            slash::SlashAction::Case(_) => println!(
+                "A turn is kept as a case from the chat screen with the input box, which this \
+                 terminal does not have. `acton-ai case RECORD` does the same from the shell."
             ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
