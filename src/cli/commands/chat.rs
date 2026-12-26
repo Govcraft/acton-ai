@@ -232,7 +232,7 @@ pub async fn execute<'a>(
     // setting is written to. With no file, the first save creates the
     // person's own.
     let read_from = source.resolve();
-    let saved_to = crate::cli::config_file::target(read_from.as_deref()).ok();
+    let saved_to = crate::config::config_file::target(read_from.as_deref()).ok();
     let rt = CliRuntime::from_config_with(
         config,
         source.explicit,

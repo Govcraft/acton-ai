@@ -209,7 +209,7 @@ impl CliRuntime {
 
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.
-        let effective = crate::cli::commands::config::scrub_secrets(config.clone());
+        let effective = crate::config::scrub::scrub_secrets(config.clone());
         let mut secrets: Vec<String> = config
             .providers
             .values()

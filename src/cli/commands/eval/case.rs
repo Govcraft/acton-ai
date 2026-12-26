@@ -13,9 +13,9 @@
 use super::dataset;
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
-use crate::cli::redact;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
+use crate::config::redact;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;

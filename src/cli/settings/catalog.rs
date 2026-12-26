@@ -176,7 +176,7 @@ pub(crate) fn sheet(
     launch: Launch<'_>,
     running: Option<&Running>,
 ) -> Result<Sheet, crate::cli::error::CliError> {
-    let file = crate::cli::config_file::target(launch.origins.file.as_deref())?;
+    let file = crate::config::config_file::target(launch.origins.file.as_deref())?;
     let config = launch.config;
     // A session that was moved to another provider reopens on it, unless
     // this command names one or the configuration no longer has it.
