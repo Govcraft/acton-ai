@@ -320,10 +320,14 @@ impl Launch {
         let target = self
             .workspace
             .join(format!(".acton-ai-{}", "probe".create_type_id::<V7>()));
-        let refused = match plan.rt.ai.sandboxed_execution() {
-            Some(sandbox) => write_is_refused(&sandbox, copy.workspace(), &target).await,
-            None => false,
-        };
+        // A refusal is the sandbox's doing only where the write would
+        // otherwise go through. In a folder the person cannot write in
+        // themselves, it would be refused with no sandbox at work.
+        let refused = can_write(&target).await
+            && match plan.rt.ai.sandboxed_execution() {
+                Some(sandbox) => write_is_refused(&sandbox, copy.workspace(), &target).await,
+                None => false,
+            };
         if let Err(error) = plan.rt.shutdown_shared().await {
             tracing::debug!(%error, "the probe's runtime did not stop cleanly");
         }
@@ -396,6 +400,12 @@ impl Launch {
     }
 }
 
+/// Whether this process, outside any sandbox, can make the file `target`
+/// and take it away again.
+async fn can_write(target: &Path) -> bool {
+    tokio::fs::write(target, b"").await.is_ok() && tokio::fs::remove_file(target).await.is_ok()
+}
+
 /// Has a command started in `from` try to make the file `target`, and
 /// says whether it ran to its end and reported that it could not.
 async fn write_is_refused(
@@ -465,6 +475,22 @@ pub(crate) fn pass_rate(passed: usize, of: usize) -> Option<(f64, f64)> {
 mod tests {
     use super::super::results::{TrialError, TrialResult};
     use super::*;
+
+    #[tokio::test]
+    async fn a_folder_the_person_cannot_write_in_proves_nothing_about_the_sandbox() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        // Where the person can write, the test file is made and removed.
+        let open = dir.path().join(".acton-ai-probe");
+        assert!(can_write(&open).await);
+        assert!(!open.exists());
+
+        // A read-only folder, for whoever the tests run as: nothing can be
+        // made under a path that is a file. A refusal there would say
+        // nothing about a sandbox, so the proof is not attempted.
+        let closed = dir.path().join("closed");
+        std::fs::write(&closed, b"").expect("written");
+        assert!(!can_write(&closed.join(".acton-ai-probe")).await);
+    }
 
     fn scored(number: usize, passed: bool, error: Option<(&str, &str)>) -> Scored {
         Scored {
