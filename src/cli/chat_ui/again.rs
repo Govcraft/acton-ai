@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::cli::commands::eval::again::{pass_rate, Ending, Run, ToolsRun};
+use crate::cli::commands::run_job::AsRecorded;
 
 use super::receipt::{tokens_in_short, usd};
 use super::text::{elapsed, truncate, width, Line, Tone};
@@ -36,6 +37,12 @@ pub(crate) struct Brief {
     pub(crate) live: Vec<String>,
     /// Tools the turn called that the runs are not given.
     pub(crate) left_out: Vec<String>,
+    /// What the turn was sent with that its record does not hold, so that
+    /// the runs may differ from it.
+    pub(crate) not_on_record: Vec<&'static str>,
+    /// Whether a credential in the turn's system prompt was replaced in
+    /// its record, so that the runs are sent the replacement.
+    pub(crate) credential_replaced: bool,
     /// What the turn cost, when it could be priced.
     pub(crate) turn_cost: Option<u64>,
     /// What is left of the cap on spending, when there is one.
@@ -43,6 +50,22 @@ pub(crate) struct Brief {
     /// Whether the model is paid for by the request, so that the person
     /// is asked before the runs start.
     pub(crate) priced: bool,
+}
+
+/// The parts of a turn's request that its record does not hold, by the
+/// names the person is told.
+pub(crate) fn not_on_record(sent: &AsRecorded) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if sent.system.is_none() {
+        missing.push("system prompt");
+    }
+    if sent.sampling.is_none() {
+        missing.push("model settings");
+    }
+    if sent.max_rounds.is_none() {
+        missing.push("limit on tool rounds");
+    }
+    missing
 }
 
 impl Brief {
@@ -95,7 +118,21 @@ impl Brief {
             note("this folder is not in a git repository, so there is no copy to make".to_string());
             note("a tool call that could change something is refused".to_string());
         }
-        note("no MCP server, skill, session or project memory".to_string());
+        if self.not_on_record.is_empty() {
+            note("sent as the turn was: its system prompt and its model settings".to_string());
+        } else {
+            note(format!(
+                "not on record, so your config's is used: {}",
+                self.not_on_record.join(", ")
+            ));
+        }
+        if self.credential_replaced {
+            note(
+                "a credential in the system prompt is not on record: the runs are sent [redacted]"
+                    .to_string(),
+            );
+        }
+        note("no MCP server, skill, session or memory tool".to_string());
         if !self.left_out.is_empty() {
             note(format!(
                 "the turn called {}, which the runs do not have",
@@ -355,6 +392,8 @@ mod tests {
             priced: true,
             left_out: vec!["github_search".to_string()],
             live: vec!["web_search".to_string()],
+            not_on_record: Vec::new(),
+            credential_replaced: false,
         };
         let shown = text(&brief.lines());
 
@@ -386,6 +425,30 @@ mod tests {
             .last()
             .expect("a line")
             .contains("Start with /again go"));
+        assert!(shown.iter().all(|l| width(l) <= 100), "{shown:#?}");
+    }
+
+    #[test]
+    fn what_the_turns_record_lacks_is_said_before_the_runs_start() {
+        let whole = Brief::default();
+        assert!(text(&whole.lines())
+            .iter()
+            .any(|l| l.contains("sent as the turn was: its system prompt")));
+
+        let lacking = Brief {
+            not_on_record: not_on_record(&AsRecorded::default()),
+            credential_replaced: true,
+            ..Brief::default()
+        };
+        let shown = text(&lacking.lines());
+        assert!(!shown.iter().any(|l| l.contains("sent as the turn was")));
+        assert!(
+            shown.iter().any(|l| l.contains(
+                "your config's is used: system prompt, model settings, limit on tool rounds"
+            )),
+            "{shown:#?}"
+        );
+        assert!(shown.iter().any(|l| l.contains("sent [redacted]")));
         assert!(shown.iter().all(|l| width(l) <= 100), "{shown:#?}");
     }
 
