@@ -136,6 +136,51 @@ impl Request for SaveSessionTurn {
     type Response = SessionTurnSaved;
 }
 
+/// Request for the notes an application saved with a conversation's turns
+/// (see [`TurnNote`](crate::memory::TurnNote)), in the order the turns were
+/// saved.
+///
+/// Sent after the turns it should cover, the answer holds their notes: the
+/// store handles its messages in order.
+#[acton_message]
+pub struct LoadTurnNotes {
+    /// The conversation whose notes to load.
+    pub conversation_id: ConversationId,
+}
+
+/// Reply to [`LoadTurnNotes`].
+#[acton_message]
+pub struct TurnNotesLoaded {
+    /// The conversation that was requested.
+    pub conversation_id: ConversationId,
+    /// One note per turn that carried one, oldest first, or why they could
+    /// not be loaded.
+    pub result: Result<Vec<crate::memory::TurnNote>, PersistenceError>,
+}
+
+impl Request for LoadTurnNotes {
+    type Response = TurnNotesLoaded;
+}
+
+/// Request for every session as a list shows it, most recently active
+/// first: name, project, times, message count and the start of its first
+/// message. Unlike [`ListSessions`] the answer carries no metadata,
+/// settings or system prompt, so its size does not grow with what an
+/// application stores in a session.
+#[acton_message]
+pub struct ListSessionSummaries;
+
+/// Reply to [`ListSessionSummaries`].
+#[acton_message]
+pub struct SessionSummaryList {
+    /// The sessions, or why they could not be listed.
+    pub result: Result<Vec<crate::memory::SessionSummary>, PersistenceError>,
+}
+
+impl Request for ListSessionSummaries {
+    type Response = SessionSummaryList;
+}
+
 /// Request for a conversation as it stood when it was last saved, to
 /// continue it: each summary stands in for the messages it covers.
 ///
@@ -1540,6 +1585,52 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             let result = persistence::resolve_session(&conn, &name).await;
             log_failure("resolve_session", &result);
             reply.send(SessionResolved { result }).await;
+        })
+    });
+
+    // Reads through `mutate_on`, so each answers with everything a turn
+    // sent before it has saved.
+    builder.mutate_on::<LoadTurnNotes>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let conversation_id = envelope.message().conversation_id.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => {
+                return reply_now(
+                    reply,
+                    TurnNotesLoaded {
+                        conversation_id,
+                        result: Err(e),
+                    },
+                )
+            }
+        };
+
+        Reply::pending(async move {
+            let result = persistence::load_turn_notes(&conn, &conversation_id).await;
+            log_failure("load_turn_notes", &result);
+            reply
+                .send(TurnNotesLoaded {
+                    conversation_id,
+                    result,
+                })
+                .await;
+        })
+    });
+
+    builder.mutate_on::<ListSessionSummaries>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, SessionSummaryList { result: Err(e) }),
+        };
+
+        Reply::pending(async move {
+            let result = persistence::list_session_summaries(&conn).await;
+            log_failure("list_session_summaries", &result);
+            reply.send(SessionSummaryList { result }).await;
         })
     });
 

@@ -100,6 +100,22 @@ pub enum PersistenceErrorKind {
         /// Error message
         message: String,
     },
+    /// Something given to be stored is larger than the store takes
+    TooLarge {
+        /// What it was, in a few words
+        what: String,
+        /// Its size in bytes
+        bytes: usize,
+        /// The most the store takes, in bytes
+        limit: usize,
+    },
+    /// The database was written by a newer build than this one
+    NewerSchema {
+        /// The schema version found in the database
+        found: u32,
+        /// The newest schema version this build knows
+        known: u32,
+    },
 }
 
 impl PersistenceError {
@@ -247,6 +263,22 @@ impl PersistenceError {
         })
     }
 
+    /// Creates an error for something larger than the store takes.
+    #[must_use]
+    pub fn too_large(what: impl Into<String>, bytes: usize, limit: usize) -> Self {
+        Self::new(PersistenceErrorKind::TooLarge {
+            what: what.into(),
+            bytes,
+            limit,
+        })
+    }
+
+    /// Creates an error for a database a newer build has written.
+    #[must_use]
+    pub fn newer_schema(found: u32, known: u32) -> Self {
+        Self::new(PersistenceErrorKind::NewerSchema { found, known })
+    }
+
     /// Returns true if this error is retriable.
     ///
     /// Connection errors and transaction failures are typically transient
@@ -357,6 +389,19 @@ impl fmt::Display for PersistenceError {
             }
             PersistenceErrorKind::VectorSearchFailed { message } => {
                 write!(f, "vector search failed: {}", message)
+            }
+            PersistenceErrorKind::TooLarge { what, bytes, limit } => {
+                write!(
+                    f,
+                    "{what} is {bytes} bytes and the most that is stored is {limit}; nothing was saved"
+                )
+            }
+            PersistenceErrorKind::NewerSchema { found, known } => {
+                write!(
+                    f,
+                    "the database was written by a newer version (schema {found}; this version \
+                     knows up to {known}); nothing was changed. Update, or use another database"
+                )
             }
         }
     }

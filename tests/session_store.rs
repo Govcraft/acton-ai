@@ -425,6 +425,7 @@ fn turn(conversation_id: &ConversationId, number: usize) -> SessionTurn {
         asked: vec![Message::user(format!("ask {number:02}"))],
         compactions: Vec::new(),
         answered: vec![Message::assistant(format!("answer {number:02}"))],
+        note: None,
     }
 }
 

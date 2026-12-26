@@ -510,6 +510,7 @@ pub async fn execute<'a>(
                             asked: vec![Message::user(content)],
                             compactions: response.compactions.clone(),
                             answered: vec![Message::assistant(&response.text)],
+                            note: None,
                         },
                     )
                     .await;

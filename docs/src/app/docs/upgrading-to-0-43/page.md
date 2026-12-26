@@ -204,6 +204,15 @@ To turn it off, pass `chat --no-memory` or write `memory = false` under `[cli]`.
 
 The sessions database moves to schema version 7: seven more columns on `memories` and a new `memory_changes` table. Memories an embedder saved with `StoreMemory` are untouched and belong to no project.
 
+### Schema version 10: a note per turn, and refusing a newer database
+
+The sessions database moves to schema version 10 the first time this version opens it: one new table, `turn_notes`, and no change to any existing row.
+
+- **A note per turn.** `SessionTurn` has a new field, `note: Option<TurnNote>`. Code that builds a `SessionTurn` adds `note: None` to keep what it did. An application that draws its own chat gives a `TurnNote { turn_id, text }` with the turn; it is saved in the same transaction as the turn's messages and read back, oldest first, with the `LoadTurnNotes` message. The text is the application's own and at most 1 MiB (`MAX_TURN_NOTE_BYTES`); a longer one is refused with `PersistenceErrorKind::TooLarge` and none of its turn is saved. The library never reads a note and never sends one to a model. A turn that added no message can still carry one. Deleting a session or its conversation removes its notes.
+- **A list for a sidebar.** `ListSessionSummaries` answers with each session's name, project, times, message count and the first 200 characters of its first message, and with none of the metadata, settings or system prompt that `ListSessions` returns.
+- **A newer database is refused.** From this version on, opening a database whose schema version is above the build's own fails with `PersistenceErrorKind::NewerSchema` and changes nothing in it. Versions up to schema 9 do not do this: 0.42 and earlier 0.43 builds run their own setup on a newer database and carry on. They do not know `turn_notes` and leave it alone, so turns they save have no note.
+- **Knowing an upgrade is coming.** `memory::schema_state(&config)` looks at a database without changing or creating it and answers `Absent`, `Current`, `Behind { found }` or `Ahead { found }`. An application that wants a copy of the file before it is upgraded calls it before launching the store and copies on `Behind`.
+
 ## A run names its setup
 
 Every run record now has `meta.setup`: one id for what the run was made with, which is the version of acton-ai, the provider's type and address, the model, the system prompt, the tools offered, the sampling settings, the limits and the safety settings. The same setup has the same id on any machine, and your API key is no part of it. The interactive chat shows the end of the id in the row at the bottom of the window, the whole id in `/receipt`, and says which parts changed when a turn's setup differs from the one before it, a turn of an earlier sitting included. See [the setup a turn was made with](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#the-setup-a-turn-was-made-with).
