@@ -166,7 +166,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
      Ctrl+C            stop the answer in progress\n  \
-     Ctrl+O            open the whole output of a command, and close it\n  \
+     Ctrl+O            open the whole output of a command, or the whole call\n  \
+     \x20                 a question is about, and close it\n  \
      Ctrl+D            exit";
 
 /// The commands Tab offers, with what each does. One name per command: the

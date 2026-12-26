@@ -35,6 +35,7 @@ use super::{
 };
 use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
+use crate::conversation::TurnSettled;
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
 use crate::messages::{CancelTurn, TurnLifecycle, TurnOutcome, Usage};
@@ -52,6 +53,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 /// Something a message hands over rather than shares.
@@ -113,14 +115,27 @@ struct Turns {
     /// the line to its caller. Written down when a turn is handed over,
     /// before its actor exists, so a cancel can never arrive too early.
     open: Vec<OpenTurn>,
+    /// The actors to tell once a turn has stopped, each told once.
+    owed: Vec<Owed>,
+    /// Goes away with the supervisor, which is how [`Stopped`] knows.
+    stopped: watch::Sender<()>,
 }
 
 /// A turn the supervisor can still cancel.
 #[derive(Debug)]
 struct OpenTurn {
-    child: Ern,
+    child: SupervisedChild<Supervising>,
     turn_id: TurnId,
+    /// The turns this one was delegated by, nearest first.
+    above: Vec<TurnId>,
     line: Line,
+}
+
+/// An actor that is told when a turn has stopped.
+#[derive(Debug)]
+struct Owed {
+    turn_id: TurnId,
+    to: ActorHandle,
 }
 
 impl Turns {
@@ -161,6 +176,38 @@ impl Turns {
         }
     }
 
+    /// The turns a turn delegated by `by` was delegated by, nearest first.
+    ///
+    /// Read when the turn is handed over. The turn that delegates it is
+    /// still open then: it is waiting for the answer. One that has stopped
+    /// in the meantime has let go of the turn, which then does no work.
+    fn above(&self, by: Option<TurnId>) -> Vec<TurnId> {
+        let Some(by) = by else {
+            return Vec::new();
+        };
+        let further = self.open.iter().find(|turn| turn.turn_id == by);
+        let further = further.map(|turn| turn.above.clone()).unwrap_or_default();
+        std::iter::once(by).chain(further).collect()
+    }
+
+    /// Whether the turn `turn_id`, or one delegated below it, is open.
+    fn at_work(&self, turn_id: &TurnId) -> bool {
+        self.open
+            .iter()
+            .any(|turn| &turn.turn_id == turn_id || turn.above.contains(turn_id))
+    }
+
+    /// The actors owed word of a turn that has stopped, oldest first. Each
+    /// is taken out, so it is told once.
+    fn take_settled(&mut self) -> Vec<Owed> {
+        let owed = std::mem::take(&mut self.owed);
+        let (waiting, settled) = owed
+            .into_iter()
+            .partition(|owed| self.at_work(&owed.turn_id));
+        self.owed = waiting;
+        settled
+    }
+
     /// Everyone waiting to hear that no turn is open, once none is. Each
     /// is told once.
     fn take_waiters_when_none_open(&mut self) -> Vec<OutboundEnvelope> {
@@ -186,8 +233,74 @@ impl Turns {
 struct StartTurn {
     assignment: Parcel<Assignment>,
     turn_id: TurnId,
+    /// The turn that delegated this one, if one did.
+    delegated_by: Option<TurnId>,
     /// The supervisor's own end of the caller's line, for a cancel.
     line: Line,
+}
+
+/// Asks the supervisor to send `to` a [`TurnSettled`] when the turn
+/// `turn_id` has stopped, or at once when it is not open.
+#[acton_message]
+struct TellWhenSettled {
+    turn_id: TurnId,
+    to: ActorHandle,
+}
+
+/// Sees to it that `to` is told, once, that the turn `turn_id` has stopped.
+///
+/// Call it right after `to` was sent the turn's
+/// [`TurnEnded`](crate::conversation::TurnEnded), which is then ahead of it
+/// in `to`'s mailbox. A supervisor that is stopping takes no message, though
+/// its turns may still be letting go of their work. It has stopped once they
+/// have, and then `to` is told from here.
+pub(crate) async fn tell_when_settled(
+    turns: &ActorHandle,
+    stopped: &Stopped,
+    turn_id: TurnId,
+    to: &ActorHandle,
+) {
+    let asked = turns
+        .create_envelope(None)
+        .try_send(TellWhenSettled {
+            turn_id: turn_id.clone(),
+            to: to.clone(),
+        })
+        .await;
+    if asked.is_err() {
+        stopped.wait().await;
+        say_settled([Owed {
+            turn_id,
+            to: to.clone(),
+        }])
+        .await;
+    }
+}
+
+/// Knows when the turn supervisor has stopped, which it does after every turn
+/// under it.
+///
+/// For work that the supervisor itself tracks and that therefore cannot wait
+/// for the supervisor's handle to say so.
+#[derive(Debug, Clone)]
+pub(crate) struct Stopped(watch::Receiver<()>);
+
+impl Stopped {
+    async fn wait(&self) {
+        // Nothing is ever sent. The sender goes with the supervisor's state.
+        while self.0.clone().changed().await.is_ok() {}
+    }
+}
+
+/// Tells each actor that its turn has stopped. One that has stopped itself
+/// no longer needs to know.
+async fn say_settled(settled: impl IntoIterator<Item = Owed>) {
+    for Owed { turn_id, to } in settled {
+        let _ = to
+            .create_envelope(None)
+            .try_send(TurnSettled::new(turn_id))
+            .await;
+    }
 }
 
 /// Asks the supervisor to get ready to stop.
@@ -256,9 +369,10 @@ pub(crate) async fn quiesce(turns: &ActorHandle) {
 }
 
 /// Starts the supervisor every turn in the runtime runs under.
-pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
+pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> (ActorHandle, Stopped) {
     let mut turns = runtime
         .new_supervisor_with_name::<Turns>("turns".to_string(), SupervisionStrategy::OneForOne);
+    let stopped = Stopped(turns.model.stopped.subscribe());
 
     turns.mutate_on_sync::<tool_call::Delegate>(|actor, ctx| {
         actor.model.delegated += 1;
@@ -270,8 +384,10 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         let StartTurn {
             assignment,
             turn_id,
+            delegated_by,
             line,
         } = ctx.message().clone();
+        let above = actor.model.above(delegated_by);
         actor.model.started += 1;
         let name = format!("turn-{}", actor.model.started);
         let config = ActorConfig::for_supervised_child(
@@ -298,8 +414,9 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         // caller's line and fails its future.
         match started {
             Ok(child) => actor.model.open.push(OpenTurn {
-                child: child.ern().clone(),
+                child,
                 turn_id,
+                above,
                 line,
             }),
             Err(error) => tracing::error!(%error, "could not start a turn"),
@@ -312,11 +429,18 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
 
     turns.mutate_on::<ChildTerminated>(|actor, ctx| {
         let stopped = &ctx.message().child_id;
-        actor.model.open.retain(|turn| &turn.child != stopped);
+        actor.model.open.retain(|turn| turn.child.ern() != stopped);
         if actor.model.child_stopped() {
             release_and_report(actor.handle(), &ctx.message().child_id);
         }
+        pay_owed(actor);
         answer_when_none_open(actor)
+    });
+
+    turns.mutate_on_sync::<TellWhenSettled>(|actor, ctx| {
+        let TellWhenSettled { turn_id, to } = ctx.message().clone();
+        actor.model.owed.push(Owed { turn_id, to });
+        pay_owed(actor);
     });
 
     turns.mutate_on::<WhenNoTurns>(|actor, ctx| {
@@ -335,10 +459,44 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         answer_when_quiet(actor)
     });
 
+    // Its turns stop before it does, and what each says on stopping can
+    // find the mailbox closed. So whoever is still owed word gets it here.
+    turns.after_stop(|actor| {
+        let owed = actor.model.owed.iter().map(|owed| Owed {
+            turn_id: owed.turn_id.clone(),
+            to: owed.to.clone(),
+        });
+        say_settled(owed.collect::<Vec<_>>())
+    });
+
+    #[cfg(test)]
+    turns.mutate_on_sync::<tests::Crash>(|actor, _| {
+        // Off the mailbox, through which a child is said to be running.
+        for turn in &actor.model.open {
+            let mut child = turn.child.clone();
+            actor.handle().tracker().spawn(async move {
+                if let Ok(turn) = child.wait_running().await {
+                    turn.send(tests::Crash).await;
+                }
+            });
+        }
+    });
+
     // Before the supervisor starts, so no turn is ever handed to one that
     // would miss a cancel.
     turns.handle().subscribe::<CancelTurn>().await;
-    turns.start().await.into()
+    (turns.start().await.into(), stopped)
+}
+
+/// Tells the actors whose turns have stopped that they have.
+///
+/// Off the mailbox: an application's actor may be slow to take a message,
+/// and the turns of every other one are run from here.
+fn pay_owed(actor: &mut ManagedActor<Started, Turns, Supervising>) {
+    let settled = actor.model.take_settled();
+    if !settled.is_empty() {
+        actor.handle().tracker().spawn(say_settled(settled));
+    }
 }
 
 /// Tells everyone who asked that no turn is open, once none is.
@@ -399,10 +557,13 @@ pub(super) async fn start_turn(
     line: Line,
 ) -> Result<(), ActonAIError> {
     let turn_id = prompt.turn_id.clone().unwrap_or_default();
+    let delegated_by = prompt.origin.delegation.as_ref();
+    let delegated_by = delegated_by.map(|delegation| delegation.by.clone());
     turns
         .create_envelope(None)
         .try_send(StartTurn {
             turn_id,
+            delegated_by,
             line: line.clone(),
             assignment: Parcel::new(Assignment {
                 prompt: Box::new(prompt),
@@ -682,6 +843,11 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
         let child = &ctx.message().child_id;
         release(actor.handle(), child);
         lost(actor, child);
+    });
+    #[cfg(test)]
+    turn.mutate_on::<tests::Crash>(|actor, _| {
+        actor.model.run = None;
+        stop(actor)
     });
     turn.before_stop(shut_down);
 }
@@ -1284,6 +1450,58 @@ mod tests {
         }
     }
 
+    /// Has the actor of every open turn go without a word: it loses what it
+    /// needs to account for the turn, and stops. A handler that panics does
+    /// not end an actor, so this stands in for whatever would.
+    #[acton_message]
+    pub(super) struct Crash;
+
+    /// What an application's actor is sent about the end of a turn.
+    #[acton_actor]
+    struct Told {
+        log: Option<tokio::sync::mpsc::UnboundedSender<&'static str>>,
+    }
+
+    /// Nothing in the turn is left to say how it went, so whoever waits for
+    /// it depends on the supervisor.
+    #[tokio::test]
+    async fn a_turn_whose_actor_crashed_ends_and_settles_once() {
+        // Accepts the connection and never answers, so the turn is waiting.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", silent.local_addr().unwrap());
+        let ai = crate::facade::ActonAI::builder()
+            .app_name("crashed-turn")
+            .provider(crate::llm::ProviderConfig::openai_compatible(url, "m"))
+            .launch()
+            .await
+            .unwrap();
+        let (log, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let mut actor = ai.runtime().clone().new_actor::<Told>();
+        actor.model.log = Some(log);
+        actor.mutate_on_sync::<crate::conversation::TurnEnded>(|actor, ctx| {
+            assert!(ctx.message().result.is_err());
+            let _ = actor.model.log.as_ref().map(|log| log.send("ended"));
+        });
+        actor.mutate_on_sync::<TurnSettled>(|actor, _| {
+            let _ = actor.model.log.as_ref().map(|log| log.send("settled"));
+        });
+        let session = actor.start().await;
+
+        let prompt = ai.prompt("Hello?").report_to(&session).start();
+        prompt.await.unwrap();
+        silent.accept().await.unwrap();
+        ai.inner.turns.send(Crash).await;
+
+        let patience = Duration::from_secs(20);
+        for expected in ["ended", "settled"] {
+            let heard = tokio::time::timeout(patience, told.recv()).await;
+            assert_eq!(heard.expect("told in time"), Some(expected));
+        }
+        let more = tokio::time::timeout(Duration::from_millis(300), told.recv()).await;
+        assert!(more.is_err(), "told once: {more:?}");
+        ai.shutdown().await.unwrap();
+    }
+
     #[test]
     fn a_supervisor_is_not_quiet_until_it_is_asked_to_be() {
         let mut turns = Turns::default();
@@ -1330,7 +1548,7 @@ mod tests {
     #[tokio::test]
     async fn an_idle_supervisor_goes_quiet_at_once() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
-        let turns = start_turns(&mut runtime).await;
+        let (turns, _) = start_turns(&mut runtime).await;
 
         assert!(turns.ask(Quiesce).await.is_ok(), "the supervisor answers");
         runtime.shutdown_all().await.expect("shutdown");
@@ -1342,7 +1560,7 @@ mod tests {
     #[tokio::test]
     async fn everyone_who_asks_for_quiet_is_answered() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
-        let turns = start_turns(&mut runtime).await;
+        let (turns, _) = start_turns(&mut runtime).await;
 
         // A release is in flight, so neither is answered on the spot: both
         // are waiting when it lands.
@@ -1357,7 +1575,7 @@ mod tests {
     #[tokio::test]
     async fn the_supervisor_goes_quiet_only_after_a_release_in_flight_lands() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
-        let turns = start_turns(&mut runtime).await;
+        let (turns, _) = start_turns(&mut runtime).await;
 
         // The child's stop is handled first, so its release is in flight
         // when the supervisor is asked to go quiet. The answer waits for it.
@@ -1370,7 +1588,7 @@ mod tests {
     #[tokio::test]
     async fn asking_a_stopped_supervisor_does_not_wait() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
-        let turns = start_turns(&mut runtime).await;
+        let (turns, _) = start_turns(&mut runtime).await;
         runtime.shutdown_all().await.expect("shutdown");
 
         quiesce(&turns).await;
