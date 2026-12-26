@@ -366,6 +366,34 @@ let conv = runtime.conversation()
 
 `acton-ai chat --no-tool-history` does it for one chat. Agents are not conversations and keep prompts and final answers as before.
 
+### Keep what a turn showed
+
+The messages of a saved turn don't hold everything a person saw of it: how it ended, who allowed a tool call, what it took, and the text of an answer they stopped. The session store keeps one text of your application's own with each turn, and `acton_ai::session::note` is a ready format for it. An application that writes it can show the chats of another one that does.
+
+```rust
+use acton_ai::memory::SessionTurn;
+use acton_ai::session::note::{self, AnsweredBy, Ending, Note, Sent};
+
+// When you save the turn. `question` is its place among the questions, from 0.
+let mut kept = Note::ended(Ending::Stopped);
+kept.shown = Some(text_so_far);
+kept.answered_by = Some(AnsweredBy::new("local", "gemma3:27b", Sent::Here));
+let kept = kept.cleaned(&without_keys).clipped();
+let mut turn = SessionTurn::new(name, conversation_id, asked, answered);
+if let Some(kept) = kept.for_turn(turn_id, question) {
+    turn = turn.with_note(kept);
+}
+
+// When you open the chat, with what `LoadConversation` and `LoadTurnNotes` gave.
+let notes = stored.iter().filter_map(note::read);
+let tries = note::by_question(notes, note::questions(&said));
+```
+
+- `cleaned` takes a function that gives a text back without your keys and tokens, or `None` to leave it. Call it before `clipped`: a text that is cut first can end in half a key.
+- `clipped` keeps the start of what is too long, says how long it was, and stays within what the store takes.
+- `read` gives `None` for a note it can't read, such as one in a newer format. Draw that turn from its messages.
+- A question that was tried again has one note for each try.
+
 ---
 
 ## Context window management
