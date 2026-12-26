@@ -9,6 +9,7 @@
 
 use super::{StreamCallbacks, ToolResultCallback, ToolSpec};
 use crate::conversation::StreamToken;
+use crate::conversation::{ToolEnded, ToolStarted};
 use crate::error::ActonAIError;
 use crate::messages::StopReason;
 use crate::stream::{CollectedResponse, StreamContext};

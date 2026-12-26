@@ -163,8 +163,7 @@ pub mod prelude {
     };
     pub use crate::conversation::{
         ChatConfig, Conversation, ConversationBuilder, StreamToken, ToolEnded, ToolStarted,
-        TurnEnded, TurnOptions,
-        DEFAULT_SYSTEM_PROMPT,
+        TurnEnded, TurnOptions, DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
