@@ -9,6 +9,7 @@
 mod ansi;
 pub mod banner;
 mod composer;
+mod context;
 mod editor;
 mod highlight;
 mod live;
@@ -601,6 +602,10 @@ pub async fn run(
             slash::SlashAction::Case(_) => println!(
                 "A turn is kept as a case from the chat screen with the input box, which this \
                  terminal does not have. `acton-ai case RECORD` does the same from the shell."
+            ),
+            slash::SlashAction::Context(_) => println!(
+                "What the model was sent is read from a turn's record, and this prompt keeps \
+                 none. The chat screen with the input box does."
             ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {

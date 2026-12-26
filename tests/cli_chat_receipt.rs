@@ -695,3 +695,72 @@ async fn quitting_while_a_check_is_proposed_skips_it_and_leaves_the_chat() {
     assert!(shown.ever.contains("Asking the model"), "{}", shown.ever);
     assert!(!dir.path().join("cases.jsonl").exists());
 }
+
+/// Plays a person who sends a message, asks what the model was sent, and
+/// leaves.
+fn person_who_asks_for_the_context(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut left) = (false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"how many lines?\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") {
+            send(b"/context\r");
+            asked_for_it = true;
+        }
+        if !left && contains(&drawn, b"the parts are estimates") {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn the_chat_shows_what_the_last_request_carried_from_the_turns_record() {
+    let server = MockServer::start(vec![Round::text("It has 15 lines.").with_usage(900, 12)]).await;
+    let dir = project(&server, "");
+
+    let shown = on_a_terminal(dir.path(), person_who_asks_for_the_context).await;
+
+    assert!(
+        shown.ever.contains("What the model no longer has"),
+        "{}",
+        shown.ever
+    );
+    assert!(
+        shown.ever.contains("counted by the provider"),
+        "{}",
+        shown.ever
+    );
+    assert!(shown.ever.contains("request 1 of turn"), "{}", shown.ever);
+
+    // The record says how large the history was and how much room it had,
+    // which is where the screen read it.
+    let files = records(dir.path());
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&files[0]).expect("the record is read"))
+            .expect("the record is JSON");
+    let context = &record["rounds"][0]["context"];
+    assert!(context["history_tokens"].as_u64().is_some(), "{context}");
+    assert!(context["history_room"].as_u64().is_some(), "{context}");
+    assert!(context.get("left_out").is_none(), "{context}");
+    assert!(shown.ever.contains("left out"), "{}", shown.ever);
+}
