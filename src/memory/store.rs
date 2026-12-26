@@ -27,6 +27,7 @@ use crate::memory::persistence::{
     self, AgentStateSnapshot, NewProjectSession, PersistenceConfig, ProjectSession, SessionInfo,
     SessionTurn,
 };
+use crate::memory::session_claims::{Locked, SessionClaim, SessionClaims, SessionLocks};
 use crate::messages::Message;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use acton_reactive::prelude::*;
@@ -534,10 +535,64 @@ impl Request for SetSessionTitle {
     type Response = OperationCompleted;
 }
 
+/// Request to claim a session before writing to it, so that no other store
+/// writes to it too. See [`SessionClaim`] for what can come of it.
+///
+/// The claim is on the name, and nothing is said about whether there is
+/// such a session: claim first, then look it up or create it, and nothing
+/// is created that cannot be written to. The store has the session until
+/// [`ReleaseSession`], until the session is deleted, or until it stops.
+///
+/// Saving does not ask for a claim. It is for front ends that would
+/// otherwise mix two chats in one history.
+#[acton_message]
+pub struct ClaimSession {
+    /// The session's name.
+    pub name: String,
+}
+
+/// Reply to [`ClaimSession`].
+#[acton_message]
+pub struct SessionClaimed {
+    /// Who has the session now, or why the store could not try.
+    pub result: Result<SessionClaim, PersistenceError>,
+}
+
+impl Request for ClaimSession {
+    type Response = SessionClaimed;
+}
+
+/// Request to let go of a session taken with [`ClaimSession`].
+///
+/// Everything this store was asked to save before is saved by the time it
+/// is let go. Releasing a session the store does not have succeeds: the
+/// caller wanted it free of this store, and it is.
+#[acton_message]
+pub struct ReleaseSession {
+    /// The session's name.
+    pub name: String,
+}
+
+/// Reply to [`ReleaseSession`]. Once it lands, another store can claim the
+/// session.
+#[acton_message]
+pub struct SessionReleased;
+
+impl Request for ReleaseSession {
+    type Response = SessionReleased;
+}
+
 /// Request to delete a session, its conversation, and every message in it.
+///
+/// A session another store has claimed is not deleted, and the answer says
+/// so ([`is_session_open_elsewhere`]): that store would go on writing to a
+/// conversation that is gone. A session this store has is deleted, and its
+/// claim ends with it.
 ///
 /// Deleting a name nobody holds succeeds: the caller wanted it gone, and it
 /// is gone.
+///
+/// [`is_session_open_elsewhere`]: PersistenceError::is_session_open_elsewhere
 #[acton_message]
 pub struct DeleteSession {
     /// The session's name.
@@ -971,6 +1026,9 @@ pub struct MemoryStore {
     /// goes through — rather than shared behind a lock, so claim and release
     /// are ordinary messages and the registry has exactly one owner.
     pub active_checkpoints: std::collections::HashSet<CheckpointId>,
+    /// The sessions claimed through this store, and what keeps every other
+    /// store out of them.
+    session_claims: SessionClaims,
     /// Where the timestamps this store writes come from.
     pub time: TimeSource,
     /// Metrics
@@ -1044,6 +1102,14 @@ impl MemoryStore {
             .clone()
             .ok_or_else(PersistenceError::not_initialized)
     }
+
+    /// Where this store locks sessions.
+    fn session_locks(&self) -> Result<SessionLocks, PersistenceError> {
+        self.config
+            .as_ref()
+            .map(SessionLocks::of)
+            .ok_or_else(PersistenceError::not_initialized)
+    }
 }
 
 // =============================================================================
@@ -1076,6 +1142,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     configure_conversation_write_handlers(builder);
     configure_conversation_read_handlers(builder);
     configure_session_write_handlers(builder);
+    configure_session_claim_handlers(builder);
     configure_session_read_handlers(builder);
     configure_state_handlers(builder);
     configure_memory_write_handlers(builder);
@@ -1619,15 +1686,6 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
         })
     });
 
-    builder.mutate_on::<DeleteSession>(|actor, envelope| {
-        let reply = envelope.reply_envelope();
-        let name = envelope.message().name.clone();
-
-        session_operation(&actor.model, reply, "delete_session", move |conn| {
-            Box::pin(async move { persistence::delete_session(&conn, &name).await })
-        })
-    });
-
     builder.mutate_on::<SaveSessionSettings>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let msg = envelope.message();
@@ -1644,6 +1702,105 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
                 })
             },
         )
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Session claims
+//
+// `mutate_on`, so the store answers one claim, release or deletion before it
+// takes the next, and each finds what the one before it left.
+// -----------------------------------------------------------------------------
+
+/// Configures the handlers that decide who may write to a session.
+fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.mutate_on::<ClaimSession>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let name = envelope.message().name.clone();
+        let locks = match actor
+            .model
+            .ready_connection()
+            .and_then(|_| actor.model.session_locks())
+        {
+            Ok(locks) => locks,
+            Err(e) => return reply_now(reply, SessionClaimed { result: Err(e) }),
+        };
+        if actor.model.session_claims.has(&name) {
+            let result = Ok(SessionClaim::HeldHere);
+            return reply_now(reply, SessionClaimed { result });
+        }
+        let place = actor.model.session_claims.place_for(&name);
+
+        Reply::pending(async move {
+            let claim = match locks.lock(name).await {
+                Locked::Held(hold) => {
+                    // The place was made empty for this claim alone.
+                    let _ = place.set(hold);
+                    SessionClaim::Held
+                }
+                Locked::OpenElsewhere => SessionClaim::OpenElsewhere,
+                Locked::Unprotected(why) => SessionClaim::Unprotected { why },
+            };
+            drop(place);
+            reply.send(SessionClaimed { result: Ok(claim) }).await;
+        })
+    });
+
+    builder.mutate_on::<ReleaseSession>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        drop(actor.model.session_claims.take(&envelope.message().name));
+        reply_now(reply, SessionReleased)
+    });
+
+    builder.mutate_on::<DeleteSession>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let name = envelope.message().name.clone();
+        let operation = "delete_session";
+        let ready = actor
+            .model
+            .ready_connection()
+            .and_then(|conn| Ok((conn, actor.model.session_locks()?)));
+        let (conn, locks) = match ready {
+            Ok(ready) => ready,
+            Err(e) => {
+                let result = Err(e);
+                return reply_now(reply, OperationCompleted { operation, result });
+            }
+        };
+        let ours = actor.model.session_claims.take(&name);
+        let was_ours = ours.is_some();
+        // A deletion that fails leaves the session claimed as it was.
+        let place = actor.model.session_claims.place_for(&name);
+
+        Reply::pending(async move {
+            // Held until the session is gone, so nobody opens it meanwhile.
+            let locked = match ours {
+                Some(hold) => Locked::Held(hold),
+                None => locks.lock(name.clone()).await,
+            };
+            let hold = match locked {
+                Locked::Held(hold) => Ok(Some(hold)),
+                Locked::Unprotected(_) => Ok(None),
+                Locked::OpenElsewhere => Err(PersistenceError::session_open_elsewhere(&name)),
+            };
+            let result = match hold {
+                Ok(hold) => {
+                    let deleted = persistence::delete_session(&conn, &name).await;
+                    log_failure(operation, &deleted);
+                    match hold {
+                        Some(hold) if deleted.is_ok() => hold.retire().await,
+                        Some(hold) if was_ours => {
+                            let _ = place.set(hold);
+                        }
+                        Some(_) | None => {}
+                    }
+                    deleted
+                }
+                Err(refused) => Err(refused),
+            };
+            drop(place);
+            reply.send(OperationCompleted { operation, result }).await;
+        })
     });
 }
 

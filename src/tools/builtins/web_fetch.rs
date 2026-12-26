@@ -670,9 +670,11 @@ impl WebFetchTool {
             }
         }
 
+        // Not a validation error: that one ends by asking for other
+        // arguments, and the refusal says none will help.
         self.public_only
             .check(&parsed)
-            .map_err(|refused| ToolError::validation_failed("web_fetch", refused.to_string()))?;
+            .map_err(|refused| ToolError::execution_failed("web_fetch", refused.to_string()))?;
 
         Ok(parsed.to_string())
     }
@@ -1222,6 +1224,14 @@ mod tests {
         let result = WebFetchTool::new().validate_url("http://localhost/api");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("localhost"));
+    }
+
+    #[test]
+    fn a_refused_address_is_not_followed_by_a_hint_to_try_other_arguments() {
+        let refused = WebFetchTool::new()
+            .validate_url("http://localhost:8080/")
+            .expect_err("a refusal");
+        assert!(refused.to_string().ends_with("will not help."), "{refused}");
     }
 
     #[test]
