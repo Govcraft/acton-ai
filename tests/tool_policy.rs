@@ -576,48 +576,59 @@ async fn a_declined_call_is_not_asked_about_again_until_the_person_speaks() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
-/// Whatever a hook's reason, it is asked once for a call in a turn, and the
-/// model reads the same reason when it sends the call again.
+/// A hook that refuses for a reason of its own may say yes a moment later,
+/// so it is asked every time: only a person's no is remembered for the turn.
 #[tokio::test]
-async fn a_hook_is_asked_once_for_the_same_call_in_a_turn() {
+async fn a_hook_with_its_own_reason_is_asked_again_for_the_same_call() {
     let server = MockServer::start(vec![
-        Round::tool_call("call_1", "echo", json!({"value": "x"})),
-        Round::tool_call("call_2", "echo", json!({"value": "x"})),
-        Round::text("fine"),
+        Round::tool_call("call_1", "echo", json!({"value": "commit"})),
+        // The model does what the hook asked for, then sends the same call.
+        Round::tool_call("call_2", "echo", json!({"value": "commit"})),
+        Round::text("committed"),
     ])
     .await;
     let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let runs = ran.clone();
 
     let ai = ActonAI::builder()
-        .app_name("policy-hook-asked-once")
+        .app_name("policy-hook-asked-again")
         .provider(ProviderConfig::openai_compatible(
             server.base_url().to_string(),
             "mock-model",
         ))
         .on_tool_approval(move |_invocation| {
-            count.fetch_add(1, Ordering::SeqCst);
-            async move { ApprovalDecision::deny("a change ticket is required") }
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    ApprovalDecision::deny("run the tests first")
+                } else {
+                    ApprovalDecision::Approve
+                }
+            }
         })
         .launch()
         .await
         .expect("launching the runtime must succeed");
 
-    ai.prompt("echo")
-        .with_tool(tool_definition("echo"), |args| async move { Ok(args) })
+    ai.prompt("commit")
+        .with_tool(tool_definition("echo"), move |args| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(args) }
+        })
         .collect()
         .await
         .expect("the turn must complete");
 
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-    let results = tool_results(&server.requests()[2]);
-    assert_eq!(results.len(), 2);
-    assert!(
-        results[0].contains("a change ticket is required"),
-        "{}",
-        results[0]
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "the hook is asked both times"
     );
-    assert_eq!(results[0], results[1]);
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "its second answer is a yes");
+    let results = tool_results(&server.requests()[1]);
+    assert!(results[0].contains("run the tests first"), "{}", results[0]);
 
     ai.shutdown().await.expect("clean shutdown");
 }

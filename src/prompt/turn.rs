@@ -552,7 +552,7 @@ struct Run {
     /// policy. Kept here for this turn and for every turn delegated below
     /// it: each call claims its place by message before its gate decides.
     counts: TurnCounts,
-    /// The calls an approval hook has refused in this turn or a turn
+    /// The calls the person has declined in this turn or a turn
     /// delegated below it. The same call is refused again without asking.
     /// Gone with the run, so the person's next message starts afresh.
     refusals: TurnRefusals,

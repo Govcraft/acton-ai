@@ -87,6 +87,11 @@ pub mod refusal {
     /// model asked again for the call it had just been refused. The turn
     /// does not rely on that. It refuses the same call again without asking,
     /// and then the model reads [`declined_already`].
+    ///
+    /// That check is triggered by this text: a front end whose approval hook
+    /// answers a person's no with `ApprovalDecision::deny(declined(tool))`
+    /// gets it, and the person is asked once per call in a turn. A hook that
+    /// refuses with any other reason is asked every time.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!("The user declined this one `{tool}`{DECLINED}")

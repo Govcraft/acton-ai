@@ -204,12 +204,17 @@ impl TurnCounts {
     }
 }
 
-/// The calls an approval hook has refused so far this turn.
+/// The calls the person has declined so far this turn.
 ///
 /// A model that is told no often sends the very same call again at once.
-/// Whoever answers the hook, usually a person, has already answered for that
-/// call, so the turn refuses it again without asking and tells the model so.
-/// A different call, even to the same tool, is asked about as usual.
+/// The person has already answered for that call, so the turn refuses it
+/// again without asking and tells the model so. A different call, even to
+/// the same tool, is asked about as usual.
+///
+/// Only a person's no is kept, which a hook gives with
+/// [`refusal::declined`](crate::approval::refusal::declined). A hook that
+/// refuses for another reason may answer differently a moment later ("run
+/// the tests first"), so it is asked every time.
 ///
 /// Owned by the turn that keeps the [`TurnCounts`], so it lasts exactly as
 /// long as one message from the person: their next message starts a turn
@@ -217,7 +222,7 @@ impl TurnCounts {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TurnRefusals(Vec<Refused>);
 
-/// One call a hook refused: what the model proposed and what it was told.
+/// One call the person declined: what the model proposed and what it was told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Refused {
     tool_name: String,
@@ -226,7 +231,7 @@ struct Refused {
 }
 
 impl TurnRefusals {
-    /// Records that the hook refused this call, with the reason it gave.
+    /// Records that the person declined this call, with what the model was told.
     ///
     /// The arguments are the ones the model proposed. Two calls are the same
     /// call when their tool and their arguments are equal as JSON, whatever
@@ -242,8 +247,8 @@ impl TurnRefusals {
         });
     }
 
-    /// The reason the hook gave when it refused this very call earlier in
-    /// the turn, or `None` when it has not.
+    /// What the model was told when the person declined this very call
+    /// earlier in the turn, or `None` when they have not.
     pub(crate) fn refused(&self, tool_name: &str, arguments: &serde_json::Value) -> Option<&str> {
         self.0
             .iter()

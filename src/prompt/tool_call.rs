@@ -71,8 +71,8 @@ pub(super) struct Claim {
 #[acton_message]
 pub(super) struct Claimed {
     pub(super) counts: TurnCounts,
-    /// The reason an approval hook gave when it refused this very call
-    /// earlier in the turn. The hook is not asked again.
+    /// What the person was told when they declined this very call earlier
+    /// in the turn. They are not asked again.
     pub(super) refused_before: Option<String>,
 }
 
@@ -80,9 +80,10 @@ pub(super) struct Claimed {
 #[acton_message]
 pub(super) struct Release {
     pub(super) tool: String,
-    /// Set when an approval hook refused the call: what the model proposed
-    /// and the reason the hook gave. The turn keeps it until it ends, and
-    /// refuses the same call again without asking.
+    /// Set when the person declined the call (the hook answered with
+    /// [`refusal::declined`](crate::approval::refusal::declined)): what the
+    /// model proposed and what it was told. The turn keeps it until it ends,
+    /// and refuses the same call again without asking.
     pub(super) refused: Option<(serde_json::Value, String)>,
 }
 
@@ -785,11 +786,15 @@ fn refuse(
     // The place goes back before the turn hears that the call is over, or
     // the turn's next call could claim while this one still counted.
     let held = actor.model.held.take();
-    // What a hook said about this call is the turn's to remember. A panic
-    // is not an answer, and a call refused from memory is already there.
+    // A person's no to this call is the turn's to remember. Another reason
+    // may depend on something that changes within the turn ("run the tests
+    // first"), so such a hook is asked every time. A call refused from
+    // memory is already there.
     let refused = match (&reason, decided_by) {
         (DenialReason::Callback { reason }, Decider::Callback)
-            if panic.is_none() && step.refused_before.is_none() =>
+            if panic.is_none()
+                && step.refused_before.is_none()
+                && crate::approval::refusal::is_declined(reason) =>
         {
             Some((step.call.arguments.clone(), reason.clone()))
         }
@@ -937,9 +942,9 @@ pub(super) struct ToolStep {
     /// one that is told. Handed to the tool as it runs: the gate, the trail
     /// and the record are given the call's arguments without it.
     pub(super) sent_before: Option<usize>,
-    /// The reason an approval hook gave when it refused this very call
+    /// What the model was told when the person declined this very call
     /// earlier in the turn, as the turn that keeps the counts remembers it.
-    /// The hook is not asked a second time.
+    /// They are not asked a second time.
     pub(super) refused_before: Option<String>,
 }
 
@@ -995,7 +1000,7 @@ impl ToolStep {
     }
 
     /// Whether the gate will ask a hook about this call. It does not ask
-    /// again about a call the hook has already refused this turn.
+    /// again about a call the person has already declined this turn.
     fn asks(&self) -> bool {
         self.refused_before.is_none() && self.needs_approval()
     }
@@ -1133,22 +1138,16 @@ impl ToolStep {
             };
         };
 
-        // The hook answered for this very call earlier in the turn, and its
-        // answer stands: whoever it asks is not asked twice. Only where the
-        // rules would still have asked. A call they now refuse themselves,
+        // The person declined this very call earlier in the turn, and their
+        // no stands: they are not asked twice. Only where the rules would
+        // still have asked. A call the rules now refuse themselves,
         // over a cap for one, gets the rules' own reason below.
-        if let Some(reason) = self.refused_before.as_deref() {
-            if self.needs_approval() {
-                let reason = if crate::approval::refusal::is_declined(reason) {
-                    crate::approval::refusal::declined_already(&self.call.name)
-                } else {
-                    reason.to_string()
-                };
-                return GateOutcome::Deny {
-                    reason: DenialReason::Callback { reason },
-                    decided_by: Decider::Callback,
-                };
-            }
+        if self.refused_before.is_some() && self.needs_approval() {
+            let reason = crate::approval::refusal::declined_already(&self.call.name);
+            return GateOutcome::Deny {
+                reason: DenialReason::Callback { reason },
+                decided_by: Decider::Callback,
+            };
         }
 
         let invocation = crate::policy::ToolInvocation {
