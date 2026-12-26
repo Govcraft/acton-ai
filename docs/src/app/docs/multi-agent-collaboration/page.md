@@ -183,7 +183,7 @@ Every prompt gets one `AgentAnswer`. Its `result` holds the response, or an `Age
 
 To stop a prompt, send the agent `CancelPrompt` with the prompt's `correlation_id`. Its request to the provider and any running tool are stopped. Giving up on an `ask` does not cancel the prompt.
 
-An agent keeps prompts, final answers and messages from other agents in its history. Tool calls and their results stay within the turn that made them.
+An agent keeps prompts, final answers and messages from other agents in its history. Tool calls and their results stay within the turn that made them. A [`Conversation`](/docs/conversation-management#what-a-turns-tools-returned) keeps them; an agent does not.
 
 ### Prompting an agent from another actor
 

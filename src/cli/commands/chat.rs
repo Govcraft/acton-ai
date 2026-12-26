@@ -88,6 +88,13 @@ pub struct ChatArgs {
     /// or forget them. `[cli] memory = false` does the same for every chat.
     #[arg(long)]
     pub no_memory: bool,
+
+    /// Keep only each turn's message and answer in the chat, not what its
+    /// tools returned. Later turns then cannot use what an earlier one
+    /// read or ran, and requests stay smaller. The same as
+    /// `keep_tool_rounds = false` under `[context]`.
+    #[arg(long)]
+    pub no_tool_history: bool,
 }
 
 /// Keep the original chat fields in camelCase alongside the shared metadata.
@@ -534,6 +541,9 @@ pub async fn execute<'a>(
         .sampling(sampling)
         .restore(history)
         .with_exit_tool();
+    if args.no_tool_history {
+        conv = conv.keep_tool_rounds(false);
+    }
     if let Some(memory) = &memory {
         // The tools act for this project and this session and nothing
         // else. Each call is a request to the store actor, and is checked,

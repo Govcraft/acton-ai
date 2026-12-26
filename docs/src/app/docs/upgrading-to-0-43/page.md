@@ -244,7 +244,7 @@ The sessions database moves to schema version 6 the first time 0.43 opens it, wi
 
 ## The chat records each turn
 
-`acton-ai chat` now writes a run record of every turn, a one-shot `chat -m` included, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold more than the session database does: every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
+`acton-ai chat` now writes a run record of every turn, a one-shot `chat -m` included, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
 
 Records take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, and the chat says how many went. A chat never removes a record of its own conversation; one open in another terminal can lose its oldest. `record_chat_max_mb` under `[cli]` sets the limit in mebibytes, and `0` means no limit. To keep none:
 
@@ -254,6 +254,20 @@ record_chat = false
 ```
 
 `chat -m`, piped input and the line prompt record nothing, as before.
+
+## A chat keeps what its tools returned
+
+A conversation now keeps each turn's tool calls and their results in its history, so a later turn can use what an earlier one read or ran. Before, a turn left its message and its final answer, and the model had to read a file again to be asked about it.
+
+What changes for you:
+
+- **Requests grow by what the tools returned.** A turn that read three files of 27 KB together added about 6,900 tokens to each later request in our measurement. The results may take a quarter of the context window (`tool_history_tokens` under `[context]` sets another number); past that the oldest are replaced by a line saying they were dropped.
+- **Tool results are stored.** `acton-ai chat` saves them in the session database, the contents of files the model read included. Provider keys and saved sign-in tokens are replaced with `[redacted]`; any other secret a command printed or a file held is stored as the tool returned it. A program that saves `Conversation::history()` saves them too.
+- **`history()` has more in it.** Between a user message and its answer there can be assistant messages with tool calls and tool messages. Code that took every second message for an answer should look at the role. A message count, in `session list` too, counts them.
+- **A turn that failed or was stopped leaves its tool work** after its message. A call that had started says `stopped before it finished; it may have partly run`.
+- **Tool calls are named by us.** In such a conversation a call's id is a `ToolCallId` (`call_` and 26 characters), not the provider's, in tool events too.
+
+For the earlier behaviour write `keep_tool_rounds = false` under `[context]`, call `ActonAIBuilder::keep_tool_rounds(false)` or `ConversationBuilder::keep_tool_rounds(false)`, or pass `chat --no-tool-history`. Agents are unchanged. See [What a turn's tools returned](/docs/conversation-management#what-a-turns-tools-returned).
 
 ## Chats remember facts about a project
 
@@ -378,7 +392,6 @@ touch_session(&conn, "main", time.now()).await?;
 - The summarization request is different on a second and later pass. Its system message is `COMPACTION_PROMPT` followed by `COMPACTION_CONTINUES_PROMPT` or `COMPACTION_REPLACES_PROMPT`, and its user message opens with the earlier summary between two marker lines, ahead of the transcript. A test double that recognizes a summarization request by a system message equal to `COMPACTION_PROMPT` should test that it starts with it. `memory::transcript` gives a summary message's entry as the user's words it carries, and no entry when it carries none.
 - `LLMRequest` has a new public field, `max_tokens`. Build the message with `LLMRequest::builder()`, which leaves it unset; `.max_tokens(n)` sets it.
 - `LLMRequest` has another new public field, `own_call_ids`. The builder leaves it `false`, which keeps what a request did; `.own_call_ids(true)` sets it. With `true`, the provider actor names each tool call in the reply with a `ToolCallId` of ours in place of the provider's id.
-- `ConversationBuilder::keep_tool_rounds(true)` keeps each turn's tool calls and their results in the conversation's history. It is off unless you ask for it. See [the conversation API](/docs/api-conversation).
 - A request can now ask for a shorter reply than the provider's `max_tokens`: the prompt loop sets `max_tokens` on each request to what the prompt leaves of the context window. The built-in clients send the smaller of the two. A custom `LLMClient` that sends a reply limit should send `request.reply_limit(configured)`. One that ignores it works as before, and on a small window can ask its model for more than fits.
 - A context window under 16,384 tokens now holds back a quarter for the reply where it held back half, and no less than 2048 tokens or half of itself. More history is sent to a small model than before. Set `reserved_for_response` under `[context]` to choose the figure yourself.
 - When the newest tool result does not fit the window, the model now gets its start and its end around a line that says what was left out. It was replaced whole before. Code that looked for the placeholder text in the last tool message will not find it there.

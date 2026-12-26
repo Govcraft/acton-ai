@@ -337,6 +337,12 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         if let Some(k) = ctx.keep_recent_turns {
             output.write_line(&format!("  keep_recent_turns:     {k}"))?;
         }
+        if let Some(k) = ctx.keep_tool_rounds {
+            output.write_line(&format!("  keep_tool_rounds:      {k}"))?;
+        }
+        if let Some(k) = ctx.tool_history_tokens {
+            output.write_line(&format!("  tool_history_tokens:   {k}"))?;
+        }
     }
 
     if let Some(budget) = &report.config.budget {

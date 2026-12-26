@@ -1196,7 +1196,8 @@ pub struct ConversationBuilder {
     history: Vec<Message>,
     /// Whether to enable the built-in exit tool
     exit_tool_enabled: bool,
-    keep_tool_rounds: bool,
+    keep_tool_rounds: Option<bool>,
+    tool_history_tokens: Option<usize>,
     /// Override for the per-turn context window. `Some(None)` = explicit
     /// opt-out; `Some(Some(cw))` = explicit override; `None` = inherit
     /// from the runtime at [`build`](Self::build).
@@ -1216,7 +1217,8 @@ impl ConversationBuilder {
             system_prompt: None,
             history: Vec::new(),
             exit_tool_enabled: false,
-            keep_tool_rounds: false,
+            keep_tool_rounds: None,
+            tool_history_tokens: None,
             context_window_override: None,
             tools: Vec::new(),
         }
@@ -1336,8 +1338,10 @@ impl ConversationBuilder {
     /// the model's requests for tool calls and what each call returned,
     /// between the message and its answer.
     ///
-    /// Off by default, and then a turn leaves its message and its final
-    /// answer, as it always has. On, a later turn can use what an earlier
+    /// On unless the runtime says otherwise (see
+    /// [`ActonAIBuilder::keep_tool_rounds`](crate::ActonAIBuilder::keep_tool_rounds)
+    /// and `keep_tool_rounds` under `[context]`). Off, a turn leaves its
+    /// message and its final answer. On, a later turn can use what an earlier
     /// one read or ran, and every later request carries those results, so
     /// requests grow by what the tools returned. A turn that fails or is
     /// cancelled then leaves the tool work it had done after its message.
@@ -1349,7 +1353,25 @@ impl ConversationBuilder {
     /// id, so the history can be sent to another provider as it stands.
     #[must_use]
     pub fn keep_tool_rounds(mut self, keep: bool) -> Self {
-        self.keep_tool_rounds = keep;
+        self.keep_tool_rounds = Some(keep);
+        self
+    }
+
+    /// The most tokens that the results of tool calls may take in this
+    /// conversation's history.
+    ///
+    /// Unset, the runtime's
+    /// [`tool_history_tokens`](crate::ActonAI::tool_history_tokens), or
+    /// else a quarter of the context window; a conversation with no
+    /// context window and no number has no cap. When a turn ends with the
+    /// results over the cap, the oldest are replaced by a line saying that
+    /// the output was dropped, until half of the cap is left. The calls
+    /// stay, so the model still sees what it did and can run one again.
+    /// Trimming down to half means the history then stays as it is for a
+    /// while, which is what a provider's prompt cache needs.
+    #[must_use]
+    pub fn tool_history_tokens(mut self, tokens: usize) -> Self {
+        self.tool_history_tokens = Some(tokens);
         self
     }
 
@@ -1576,7 +1598,12 @@ impl ConversationBuilder {
             system_prompt: system_prompt_tx,
             exit_requested: exit_requested.clone(),
             exit_tool_enabled: exit_tool_enabled.clone(),
-            keep_tool_rounds: self.keep_tool_rounds,
+            keep_tool_rounds: self
+                .keep_tool_rounds
+                .unwrap_or_else(|| self.runtime.keeps_tool_rounds()),
+            tool_history_tokens: self
+                .tool_history_tokens
+                .or_else(|| self.runtime.tool_history_tokens()),
             waiting: VecDeque::new(),
             running: None,
             reports: Vec::new(),
