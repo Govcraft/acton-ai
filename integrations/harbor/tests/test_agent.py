@@ -35,7 +35,11 @@ def model_sizes(monkeypatch):
             return {"max_input_tokens": None}
         if model not in sizes:
             raise Exception("This model isn't mapped yet.")
-        return {"max_input_tokens": sizes[model]}
+        replies = {"openai/gpt-4o-mini": 16_384}
+        return {
+            "max_input_tokens": sizes[model],
+            "max_output_tokens": replies.get(model, 64_000),
+        }
 
     monkeypatch.setattr("litellm.get_model_info", get_model_info)
 
@@ -70,11 +74,13 @@ def test_the_config_names_the_key_and_never_holds_it(tmp_path, monkeypatch):
         "type": "anthropic",
         "model": "claude-opus-5-6",
         "api_key_env": "ANTHROPIC_API_KEY",
+        "max_tokens": 32_000,
+        "timeout_secs": 1800,
         "context_window_tokens": 200_000,
     }
     assert parsed["sandbox"] == {"enabled": False}
     assert parsed["jobs"]["harbor"]["message_template"] == "{{input}}"
-    assert parsed["jobs"]["harbor"]["max_tool_rounds"] == 100
+    assert parsed["jobs"]["harbor"]["max_tool_rounds"] == 1000
     assert "sk-secret" not in config
 
 
@@ -91,6 +97,8 @@ def test_any_openai_compatible_endpoint_works_with_a_base_url(tmp_path):
         "model": "some/model",
         "api_key_env": "TOGETHER_API_KEY",
         "base_url": "https://example.test/v1",
+        "max_tokens": 32_000,
+        "timeout_secs": 1800,
     }
 
 
@@ -340,14 +348,39 @@ async def test_an_instruction_too_long_for_the_environment_still_arrives(
     assert (logs / "stdin.txt").read_text(encoding="utf-8") == instruction
 
 
-def test_a_reply_limit_reaches_the_provider_settings(tmp_path):
-    config = tomllib.loads(agent(tmp_path, max_tokens="16000").render_config())
-    assert config["providers"]["harbor"]["max_tokens"] == 16000
-    # Without the option, acton-ai's own default applies.
-    unset = tomllib.loads(agent(tmp_path).render_config())
-    assert "max_tokens" not in unset["providers"]["harbor"]
-    with pytest.raises(ValueError, match="max_tokens must be at least 1"):
-        agent(tmp_path, max_tokens="0")
+@pytest.mark.parametrize(
+    ("model", "options", "expected"),
+    [
+        ("anthropic/claude-opus-5-6", {}, 32_000),
+        # Never more than the model can write: its provider would refuse it.
+        ("openai/gpt-4o-mini", {}, 16_384),
+        ("openai/listed-without-a-size", {}, 32_000),
+        ("local/my-model", {"api_base": "http://127.0.0.1:8080/v1"}, 32_000),
+        # The option wins, also over what is listed.
+        ("openai/gpt-4o-mini", {"max_tokens": "20000"}, 20_000),
+    ],
+)
+def test_a_reply_may_be_long_but_not_longer_than_the_model_can(tmp_path, model, options, expected):
+    config = tomllib.loads(agent(tmp_path, model=model, **options).render_config())
+    assert config["providers"]["harbor"]["max_tokens"] == expected
+
+
+def test_effort_and_the_time_for_a_reply_reach_the_provider_settings(tmp_path):
+    provider = tomllib.loads(
+        agent(tmp_path, reasoning_effort="max", reply_timeout="600").render_config()
+    )["providers"]["harbor"]
+    # As written: which levels there are is acton-ai's to say.
+    assert provider["reasoning_effort"] == "max"
+    assert provider["timeout_secs"] == 600
+    # Without the option the model's own effort applies.
+    unset = tomllib.loads(agent(tmp_path).render_config())["providers"]["harbor"]
+    assert "reasoning_effort" not in unset
+
+
+@pytest.mark.parametrize("option", ["max_tool_rounds", "max_tokens", "reply_timeout"])
+def test_a_limit_of_nothing_is_refused(tmp_path, option):
+    with pytest.raises(ValueError, match=f"{option} must be at least 1"):
+        agent(tmp_path, **{option: "0"})
 
 
 @pytest.mark.parametrize(
