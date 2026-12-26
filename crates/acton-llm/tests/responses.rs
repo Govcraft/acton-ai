@@ -490,7 +490,10 @@ async fn refusals_before_the_stream_keep_their_meaning() {
     // An empty account is not: waiting does not fill it.
     let empty = refusal(429, coded("insufficient_quota")).await;
     assert!(!empty.is_retriable(), "{empty}");
-    assert!(!matches!(empty.kind, LLMErrorKind::RateLimited { .. }));
+    assert!(
+        matches!(empty.kind, LLMErrorKind::QuotaExhausted { .. }),
+        "{empty}"
+    );
 
     let not_eligible = refusal(403, coded("subscription_sharing_user_not_eligible")).await;
     assert!(matches!(
