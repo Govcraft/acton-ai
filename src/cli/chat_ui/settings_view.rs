@@ -547,6 +547,9 @@ pub(crate) fn changed_lines(changed: &Changed) -> Vec<Line> {
                 .with(Tone::Dim, " This chat keeps what it started with."),
         );
     }
+    if let Some(note) = &changed.note {
+        lines.push(Line::plain("    ").with(Tone::Busy, note.clone()));
+    }
     lines
 }
 
@@ -873,6 +876,7 @@ approval = "ask"
             saved_to: None,
             in_effect: true,
             mid_turn: false,
+            note: None,
         };
         assert_eq!(
             text(&changed_lines(&here)),
@@ -889,6 +893,7 @@ approval = "ask"
             saved_to: Some(PathBuf::from("/etc/acton/config.toml")),
             in_effect: false,
             mid_turn: false,
+            note: None,
         };
         assert_eq!(
             text(&changed_lines(&later)),

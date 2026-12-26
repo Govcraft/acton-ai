@@ -150,7 +150,8 @@ fn save_definition() -> ToolDefinition {
              convention, how to build or test, a habit or preference the user states (\"I \
              always\", \"I prefer\"), anything they ask you to remember. Not secrets, not \
              what only this chat needs or a project file already says. One thing per fact, as \
-             a plain sentence that stands on its own, at most {MAX_FACT_CHARS} characters."
+             a plain sentence that stands on its own, at most {MAX_FACT_CHARS} characters. \
+             Never say something is noted or remembered unless a memory tool saved it."
         ),
         input_schema: json!({
             "type": "object",
@@ -704,10 +705,16 @@ mod tests {
             update.contains("keep every part that still holds"),
             "{update}"
         );
+        // It said "I've noted that" and called no tool, so nothing changed
+        // and the next chat was told the old fact.
+        assert!(
+            save.contains("Never say something is noted or remembered unless a memory tool"),
+            "{save}"
+        );
     }
 
     #[test]
-    fn memory_costs_a_request_under_five_hundred_tokens_before_any_fact() {
+    fn memory_costs_a_request_about_five_hundred_tokens_before_any_fact() {
         use crate::memory::facts::{facts_for_prompt, PROMPT_FACTS_HEADER};
         use crate::memory::{TiktokenEstimator, TokenEstimator};
 
@@ -740,7 +747,7 @@ mod tests {
         assert!(empty.text.starts_with(PROMPT_FACTS_HEADER));
 
         eprintln!("tools {tools}, heading {heading}");
-        assert!(tools <= 450, "the four definitions take {tools} tokens");
+        assert!(tools <= 465, "the four definitions take {tools} tokens");
         assert!(heading <= 50, "the heading takes {heading} tokens");
     }
 }

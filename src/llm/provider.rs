@@ -1206,7 +1206,12 @@ fn merge_sampling(
 /// Records the failure, and when the provider reported a rate limit, tells the
 /// limiter about it and asks for the request to be retried so it is not lost.
 async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLMError) {
-    ctx.provider.send(RequestOutcome { succeeded: false }).await;
+    // A plan that has run out and a sign-in that has ended are answers the
+    // service gave correctly about one person's account. They are no
+    // evidence that the provider is failing, so its health hears nothing.
+    if !error.is_account_state() {
+        ctx.provider.send(RequestOutcome { succeeded: false }).await;
+    }
 
     let Some(retry_after) = error.retry_after() else {
         return;
@@ -1380,7 +1385,11 @@ fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
         | acton_llm::LLMErrorKind::ApiError { .. }
         | acton_llm::LLMErrorKind::AuthenticationFailed { .. }
         | acton_llm::LLMErrorKind::InvalidRequest { .. }
-        | acton_llm::LLMErrorKind::ModelOverloaded { .. } => RoundOutcome::NotServed,
+        | acton_llm::LLMErrorKind::ModelOverloaded { .. }
+        | acton_llm::LLMErrorKind::PlanLimitReached { .. }
+        | acton_llm::LLMErrorKind::QuotaExhausted { .. }
+        | acton_llm::LLMErrorKind::PlanNotEligible { .. }
+        | acton_llm::LLMErrorKind::SignInRequired { .. } => RoundOutcome::NotServed,
         _ => RoundOutcome::Unknown,
     }
 }
@@ -1513,6 +1522,21 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         Kind::ParseError { .. } => "the provider's reply could not be read; check that its \
             address is an API of the kind this provider is configured as"
             .to_string(),
+        Kind::PlanLimitReached { .. } => format!(
+            "your ChatGPT plan has no usage left for now; see {} for when it resets",
+            acton_llm::CHATGPT_USAGE_URL
+        ),
+        Kind::QuotaExhausted { .. } => "the provider says the account has no quota left; \
+            check the plan and billing of the account this key belongs to"
+            .to_string(),
+        Kind::PlanNotEligible { message } => {
+            format!("this ChatGPT account cannot use its plan in other apps: {message}")
+        }
+        Kind::SignInRequired { .. } => {
+            "nobody is signed in with ChatGPT, or the sign-in has ended; sign in again".to_string()
+        }
+        // The client names the setting and why it cannot be sent.
+        Kind::InvalidConfig { reason, .. } => reason.clone(),
         Kind::CircuitOpen { remaining, .. } => format!(
             "the provider failed several times in a row and is left alone for another {} seconds",
             remaining.as_secs().max(1)

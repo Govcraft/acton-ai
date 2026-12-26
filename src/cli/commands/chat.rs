@@ -229,8 +229,15 @@ pub async fn execute<'a>(
         args.create,
         defaults.default_session.as_deref(),
     );
-    let opened = chat_session::open(
+    // Held until the command returns: the session is this process's alone
+    // for as long as it writes to it.
+    let chat_session::Held {
+        session: opened,
+        lock: _session_lock,
+        unprotected,
+    } = chat_session::open(
         &store,
+        &rt.session_locks(),
         &choice,
         &project,
         args.system
@@ -248,6 +255,14 @@ pub async fn execute<'a>(
     } else {
         None
     };
+    let passed_over = !opened.open_elsewhere.is_empty();
+    let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
+    let unprotected_note = unprotected.map(|why| {
+        format!(
+            "This session is not kept to one terminal here: {why}. Don't open it in a second \
+             one while this chat runs."
+        )
+    });
     let session_origin = opened.origin();
     // Where the session's name came from, for `/settings`. The flag and
     // `ACTON_SESSION` arrive as one value, so the variable is named only
@@ -302,12 +317,11 @@ pub async fn execute<'a>(
 
     // A chat on the pinned screen tells the model how its answers are
     // shown. Like the instruction files, this is said on every run and
-    // never stored with the session: a session resumed in a pipe, or with
-    // colours off, is not told it.
-    let system = if message.is_none() && crate::cli::chat_ui::formats_answers() {
-        with_screen_note(&system)
-    } else {
-        system
+    // never stored with the session: a session resumed in a pipe is not
+    // told it, and one with colours off is told what is true there.
+    let system = match crate::cli::chat_ui::screen_note().filter(|_| message.is_none()) {
+        Some(note) => with_screen_note(&system, note),
+        None => system,
     };
 
     // What earlier chats saved about this project. Like the AGENTS.md
@@ -404,6 +418,7 @@ pub async fn execute<'a>(
                 approvals: rt.approvals().cloned(),
                 conversation: Some(conv.clone()),
                 sampling: args.sampling.params(args.extra_body.as_ref()),
+                turns: crate::cli::config_file::Turns::own(),
             };
             let mut runtime = rt.ai.runtime().clone();
             Some(keeper::start(&mut runtime, sheet, reach).await)
@@ -419,6 +434,14 @@ pub async fn execute<'a>(
                 preview = %preview(&msg, 120),
                 "sending message",
             );
+            // Said before the answer, on the status stream: a script that
+            // reads the answer still gets only the answer.
+            if let Some(note) = which_chat_note.as_deref().filter(|_| passed_over) {
+                output.status(note)?;
+            }
+            if let Some(note) = &unprotected_note {
+                tracing::warn!("{note}");
+            }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
             let response = conv.send(content.clone()).await?;
@@ -483,6 +506,11 @@ pub async fn execute<'a>(
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
+            for note in [&which_chat_note, &unprotected_note].into_iter().flatten() {
+                if !output.is_quiet() {
+                    output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
+                }
+            }
             if let Some(note) = memory_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
@@ -524,6 +552,7 @@ pub async fn execute<'a>(
                     crate::cli::chat_ui::SettingsDesk::new(keeper, rt.ai.sandbox_config().is_some())
                 }),
                 facts: crate::cli::chat_ui::Facts {
+                    session: session_name.clone(),
                     model: rt
                         .ai
                         .provider_model(&provider_name)
@@ -620,8 +649,7 @@ fn preview(s: &str, max: usize) -> String {
 }
 
 /// A system prompt followed by what the model should know about the screen.
-fn with_screen_note(system: &str) -> String {
-    let note = crate::cli::chat_ui::SCREEN_NOTE;
+fn with_screen_note(system: &str, note: &str) -> String {
     if system.trim().is_empty() {
         note.to_string()
     } else {
@@ -661,10 +689,14 @@ mod tests {
 
     #[test]
     fn the_screen_note_follows_the_prompt_the_operator_wrote() {
-        let told = with_screen_note("Be brief.");
+        let note = crate::cli::chat_ui::SCREEN_NOTE;
+        let told = with_screen_note("Be brief.", note);
         assert!(told.starts_with("Be brief.\n\nDISPLAY: "), "{told}");
         assert!(told.contains("formats Markdown"));
-        assert_eq!(with_screen_note("  "), crate::cli::chat_ui::SCREEN_NOTE);
+        assert_eq!(with_screen_note("  ", note), note);
+        assert!(
+            crate::cli::chat_ui::PLAIN_SCREEN_NOTE.len() < crate::cli::chat_ui::SCREEN_NOTE.len()
+        );
         // Small windows are tight: the note stays a few lines.
         assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 480);
     }

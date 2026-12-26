@@ -105,6 +105,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
 
+**Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
+
 ### What a turn took
 
 The interactive chat keeps a record of every turn and says so on the line under it:
@@ -128,6 +130,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
     record   turn_01maqgm5z0e9nv59tdwh9edd1r.json
              in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
 ```
+
+`in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
 
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
 
@@ -266,11 +270,11 @@ acton-ai memory export -o memory.json
 
 **What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
 
-**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 460 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
 
 **What you control.**
 
-- Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says now before it is corrected or forgotten. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
+- Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says before it is forgotten, or its old and new text before it is corrected. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
 - `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that was changed says when and by whom.
 - Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
@@ -837,6 +841,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
+| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 

@@ -203,8 +203,27 @@ async fn a_configured_default_session_is_opened_in_every_project() {
     assert_eq!(sessions[0]["message_count"], 4);
 }
 
+/// Takes a session as a chat in another terminal has it: a lock on its
+/// file beside the database, held until the returned file is dropped.
+fn open_in_another_terminal(fixture: &Fixture, session: &str) -> std::fs::File {
+    let locks = fixture.root.path().join("session-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(format!("{session}.lock")))
+        .unwrap();
+    file.try_lock().expect("nothing else has the session");
+    file
+}
+
+/// A session takes one writer at a time. Started together in a project
+/// with no chat, each run that overlaps another gets a chat of its own, so
+/// no two write into one history: every chat holds whole exchanges, each
+/// answer names the chat it went to, and all of them are the project's.
 #[tokio::test(flavor = "multi_thread")]
-async fn chats_started_together_in_a_new_project_share_one_session() {
+async fn chats_started_together_in_a_new_project_never_share_a_session_while_they_run() {
     let server = MockServer::start(vec![Round::text("ok"); STARTS]).await;
     let fixture = Fixture::new(&server, "");
     let api = fixture.directory("api", true);
@@ -212,14 +231,97 @@ async fn chats_started_together_in_a_new_project_share_one_session() {
     let runs = (0..STARTS).map(|_| fixture.invoke(&api, &["--json", "chat", "-m", "hello"]));
     let outputs = futures::future::join_all(runs).await;
 
+    let mut answered: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for output in &outputs {
         assert!(output.status.success(), "{output:?}");
         let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(answer["session"], "api", "{answer:#?}");
+        let name = answer["session"].as_str().expect("a session").to_string();
+        assert!(name == "api" || name.starts_with("api-"), "{answer:#?}");
+        *answered.entry(name).or_default() += 1;
     }
-    // One of them created the chat and the others found it. Every question
-    // and answer is in it.
     let sessions = fixture.sessions().await;
-    assert_eq!(sessions.len(), 1, "{sessions:#?}");
-    assert_eq!(sessions[0]["message_count"], 2 * STARTS, "{sessions:#?}");
+    assert_eq!(sessions.len(), answered.len(), "{sessions:#?}");
+    for (name, runs) in &answered {
+        let session = session(&sessions, name);
+        assert_eq!(session["message_count"], 2 * runs, "{session:#?}");
+        assert_eq!(session["project"], resolved(&api), "{session:#?}");
+    }
+    assert!(answered.contains_key("api"), "{answered:?}");
+}
+
+/// The project's chat is open in another terminal. A plain `chat` takes
+/// the project's next one and says so; asked for by name, the open one is
+/// refused, and so are a job that would save to it and its deletion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_open_in_another_terminal_is_left_to_that_terminal() {
+    let server = MockServer::start(vec![Round::text("ok"); 4]).await;
+    let fixture = Fixture::new(
+        &server,
+        "[jobs.answer]\nsystem_prompt = \"Answer.\"\nmessage_template = \"Go.\"\n",
+    );
+    let api = fixture.directory("api", true);
+    assert_eq!(fixture.chat_in(&api, &[]).await, "api");
+
+    let elsewhere = open_in_another_terminal(&fixture, "api");
+
+    let moved = fixture
+        .invoke(&api, &["--json", "chat", "-m", "hello"])
+        .await;
+    assert!(moved.status.success(), "{moved:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&moved.stdout).unwrap();
+    assert_eq!(answer["session"], "api-2", "{answer:#?}");
+    let said = String::from_utf8_lossy(&moved.stderr);
+    assert!(
+        said.contains("'api' is open in another terminal, so this is 'api-2', a new chat"),
+        "{said}"
+    );
+
+    let named = fixture
+        .invoke(&api, &["chat", "--session", "api", "-m", "hello"])
+        .await;
+    assert!(!named.status.success(), "{named:?}");
+    let said = String::from_utf8_lossy(&named.stderr);
+    assert!(
+        said.contains("session 'api' is open in another terminal"),
+        "{said}"
+    );
+    assert!(
+        said.contains("one writer at a time. Close it there, or start another one here:"),
+        "{said}"
+    );
+    assert!(said.contains("chat --session NAME --create"), "{said}");
+
+    let deleted = fixture
+        .invoke(&api, &["session", "delete", "api", "--force"])
+        .await;
+    assert!(!deleted.status.success(), "{deleted:?}");
+    assert!(
+        String::from_utf8_lossy(&deleted.stderr).contains("open in another terminal"),
+        "{deleted:?}"
+    );
+
+    let job = fixture
+        .invoke(&api, &["run-job", "answer", "--session", "api"])
+        .await;
+    assert!(!job.status.success(), "{job:?}");
+    assert!(
+        String::from_utf8_lossy(&job.stderr).contains("session 'api' is open in another terminal"),
+        "{job:?}"
+    );
+
+    // Nothing was added to the open chat, and nothing was asked for it.
+    let sessions = fixture.sessions().await;
+    assert_eq!(session(&sessions, "api")["message_count"], 2);
+    assert_eq!(session(&sessions, "api-2")["message_count"], 2);
+    assert_eq!(session(&sessions, "api-2")["project"], resolved(&api));
+    assert_eq!(server.request_count(), 2);
+
+    // Closed there, the chat can be had again. With two chats and none
+    // open, the one used last is continued, and the run says which.
+    drop(elsewhere);
+    let named = fixture
+        .invoke(&api, &["--json", "chat", "--session", "api", "-m", "hello"])
+        .await;
+    assert!(named.status.success(), "{named:?}");
+    assert_eq!(fixture.chat_in(&api, &[]).await, "api");
 }

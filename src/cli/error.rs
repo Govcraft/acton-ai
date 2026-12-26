@@ -42,6 +42,10 @@ pub mod exit_code {
     /// working and may need more rounds. A run stopped here was not, and
     /// more rounds would not have helped.
     pub const NO_PROGRESS: i32 = 9;
+    /// A provider uses a ChatGPT plan and nobody is signed in, or signing
+    /// in did not finish. Only a person can fix it, in a browser, so a
+    /// script should stop and say so instead of trying again.
+    pub const SIGN_IN_REQUIRED: i32 = 10;
 }
 
 /// What kind of failure a [`CliError`] is, as a script needs to know it.
@@ -68,6 +72,8 @@ pub enum FailureClass {
     EvalFailed,
     /// The run was stopped because the model kept repeating itself.
     NoProgress,
+    /// A person has to sign in with ChatGPT first.
+    SignInRequired,
 }
 
 impl FailureClass {
@@ -83,6 +89,7 @@ impl FailureClass {
             Self::NoAnswer => exit_code::NO_ANSWER,
             Self::EvalFailed => exit_code::EVAL_FAILED,
             Self::NoProgress => exit_code::NO_PROGRESS,
+            Self::SignInRequired => exit_code::SIGN_IN_REQUIRED,
         }
     }
 
@@ -98,6 +105,7 @@ impl FailureClass {
             Self::NoAnswer => "no_answer",
             Self::EvalFailed => "eval_failed",
             Self::NoProgress => "no_progress",
+            Self::SignInRequired => "sign_in_required",
         }
     }
 }
@@ -145,6 +153,12 @@ pub enum CliErrorKind {
     },
     /// LLM provider is unavailable or failed.
     ProviderUnavailable { reason: String },
+    /// A provider uses a ChatGPT plan and cannot be used until a person
+    /// signs in, or a sign-in did not finish.
+    SignInRequired {
+        /// What is in the way, as a sentence.
+        reason: String,
+    },
     /// I/O error (stdin read failure, etc.).
     Io(std::io::Error),
     /// Persistence/database error.
@@ -226,6 +240,7 @@ impl CliError {
             CliErrorKind::ProviderUnavailable { .. } | CliErrorKind::EvalUndecided { .. } => {
                 FailureClass::Provider
             }
+            CliErrorKind::SignInRequired { .. } => FailureClass::SignInRequired,
             CliErrorKind::Framework(error) => match &error.kind {
                 Kind::Configuration { .. } => FailureClass::Configuration,
                 Kind::ProviderError { .. }
@@ -278,6 +293,16 @@ impl CliError {
     pub fn request(msg: impl Into<String>) -> Self {
         Self {
             kind: CliErrorKind::Request(msg.into()),
+        }
+    }
+
+    /// Creates the error for a ChatGPT plan nobody is signed in to use.
+    #[must_use]
+    pub fn sign_in_required(reason: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::SignInRequired {
+                reason: reason.into(),
+            },
         }
     }
 
@@ -401,6 +426,10 @@ impl CliError {
             CliErrorKind::NoInput => Some(format!(
                 "pipe input (`echo hi | {program} chat`) or pass `-m \"...\"`"
             )),
+            CliErrorKind::SignInRequired { .. } => Some(format!(
+                "run `{program} login chatgpt` in a terminal on this machine; it opens your \
+                 browser"
+            )),
             CliErrorKind::ProviderUnavailable { .. } => Some(
                 "check the provider config in acton-ai.toml; run with `-vv` for details"
                     .to_string(),
@@ -466,6 +495,7 @@ impl fmt::Display for CliError {
             CliErrorKind::ProviderUnavailable { reason } => {
                 write!(f, "provider unavailable: {reason}")
             }
+            CliErrorKind::SignInRequired { reason } => write!(f, "{reason}"),
             CliErrorKind::Io(err) => write!(f, "I/O error: {err}"),
             CliErrorKind::Persistence(msg) => write!(f, "persistence error: {msg}"),
             CliErrorKind::Framework(err) => write!(f, "{err}"),

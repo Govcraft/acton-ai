@@ -137,6 +137,9 @@ pub const DEFAULT_PROVIDER_NAME: &str = "default";
 pub(crate) struct ActonAIInner {
     /// The threads the actors run on, for as long as this runtime lives.
     _host: Option<ActorHost>,
+    /// The ChatGPT sign-in, when a provider uses one.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    pub(crate) chatgpt: Option<crate::chatgpt::ChatGpt>,
     /// The underlying actor runtime
     pub(crate) runtime: ActorRuntime,
     /// Routes each stream to its waiting prompt by correlation ID.
@@ -492,6 +495,16 @@ impl ActonAI {
         }
         builder = self.inject_custom_tools(builder);
         builder
+    }
+
+    /// The ChatGPT sign-in, when a provider is configured to use a
+    /// person's ChatGPT plan: who is signed in, and how to sign in and out.
+    ///
+    /// `None` when no provider uses one.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    #[must_use]
+    pub fn chatgpt(&self) -> Option<&crate::chatgpt::ChatGpt> {
+        self.inner.chatgpt.as_ref()
     }
 
     /// Returns a reference to the underlying actor runtime.
@@ -1944,6 +1957,9 @@ pub struct ActonAIBuilder {
     /// Each is handed to its provider actor at launch, which owns it from
     /// then on.
     provider_clients: HashMap<String, Arc<dyn LLMClient>>,
+    /// The app that signs in with ChatGPT, for providers of that type.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    chatgpt: Option<crate::chatgpt::ChatGptApp>,
     /// The name of the default provider
     default_provider_name: Option<String>,
     builtins: BuiltinToolsConfig,
@@ -2231,6 +2247,33 @@ impl ActonAIBuilder {
         let name = name.into();
         self.provider_clients.insert(name.clone(), client);
         self.providers.insert(name, config);
+        self
+    }
+
+    /// Names the app that signs in with ChatGPT, and where it keeps that
+    /// sign-in, for providers configured with
+    /// [`ProviderConfig::chatgpt_plan`] or `type = "chatgpt"`.
+    ///
+    /// Launching does not need anyone to be signed in. Until someone is,
+    /// requests to such a provider fail with
+    /// [`LLMErrorKind::SignInRequired`](crate::llm::LLMErrorKind::SignInRequired),
+    /// and [`ActonAI::chatgpt`] gives the service to sign in with.
+    ///
+    /// Read the [`chatgpt`](crate::chatgpt) module's documentation first:
+    /// OpenAI allows this for open-source apps that run on the person's own
+    /// machine.
+    ///
+    /// # Errors at launch
+    ///
+    /// [`launch`](Self::launch) refuses a ChatGPT provider when this was not
+    /// called, when its `base_url` is neither OpenAI's own over https nor
+    /// this machine (the person's token would be sent there), when it sets a
+    /// sampling parameter that route does not accept, and when it names a
+    /// `fallback_model`.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    #[must_use]
+    pub fn chatgpt(mut self, app: crate::chatgpt::ChatGptApp) -> Self {
+        self.chatgpt = Some(app);
         self
     }
 
@@ -3900,6 +3943,11 @@ impl ActonAIBuilder {
         // dies, which is the worst possible day to discover it.
         validate_failover(&self.providers)?;
         validate_supplied_clients(&self.providers, &self.provider_clients)?;
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        let signs_in = self.chatgpt.is_some();
+        #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+        let signs_in = false;
+        validate_chatgpt_providers(&self.providers, &self.provider_clients, signs_in)?;
 
         // Telemetry is resolved and installed before anything is spawned, so
         // spans and metrics from the launch itself have somewhere to land.
@@ -3976,6 +4024,36 @@ impl ActonAIBuilder {
                 .map(|provider| provider.api_key.as_str()),
             std::env::vars_os(),
         );
+        // One sign-in serves every ChatGPT provider. Its client is built
+        // here, where a base URL the token may not be sent to stops the
+        // launch, and is then owned by its provider like a supplied one.
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        let chatgpt = match self.chatgpt.take() {
+            Some(app) if needs_chatgpt(&self.providers, &self.provider_clients) => {
+                let service = crate::chatgpt::ChatGpt::start(&mut runtime, app)
+                    .await
+                    .map_err(|error| ActonAIError::configuration("chatgpt", error.to_string()))?;
+                for (name, config) in &self.providers {
+                    if !config.provider_type.is_chatgpt_plan()
+                        || self.provider_clients.contains_key(name)
+                    {
+                        continue;
+                    }
+                    let client = service.client(config).map_err(|error| {
+                        let (field, reason) = match error.kind {
+                            crate::llm::LLMErrorKind::InvalidConfig { field, reason } => {
+                                (format!("providers.{name}.{field}"), reason)
+                            }
+                            _ => (format!("providers.{name}"), error.to_string()),
+                        };
+                        ActonAIError::configuration(field, reason)
+                    })?;
+                    self.provider_clients.insert(name.clone(), Arc::new(client));
+                }
+                Some(service)
+            }
+            _ => None,
+        };
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             if !config.sampling.is_empty() {
@@ -4339,6 +4417,8 @@ impl ActonAIBuilder {
         let ai = ActonAI {
             inner: Arc::new(ActonAIInner {
                 _host: host,
+                #[cfg(any(feature = "tls-ring", feature = "fips"))]
+                chatgpt,
                 runtime,
                 stream_collector,
                 turns,
@@ -4862,6 +4942,57 @@ fn validate_budget_coverage(
             quoted(&unpriced),
         ),
     ))
+}
+
+/// Whether any provider needs the ChatGPT sign-in to build its client.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+fn needs_chatgpt(
+    providers: &HashMap<String, ProviderConfig>,
+    clients: &HashMap<String, Arc<dyn LLMClient>>,
+) -> bool {
+    providers
+        .iter()
+        .any(|(name, config)| config.provider_type.is_chatgpt_plan() && !clients.contains_key(name))
+}
+
+/// Checks that every ChatGPT provider can get a client: that the app named
+/// itself for the sign-in, and that no second client would be needed.
+///
+/// Pure, and in name order, as [`validate_supplied_clients`] is.
+fn validate_chatgpt_providers(
+    providers: &HashMap<String, ProviderConfig>,
+    clients: &HashMap<String, Arc<dyn LLMClient>>,
+    signs_in: bool,
+) -> Result<(), ActonAIError> {
+    let mut names: Vec<&String> = providers.keys().collect();
+    names.sort();
+    for name in names {
+        let config = &providers[name];
+        if !config.provider_type.is_chatgpt_plan() || clients.contains_key(name) {
+            continue;
+        }
+        if !signs_in {
+            return Err(ActonAIError::configuration(
+                format!("providers.{name}"),
+                format!(
+                    "provider '{name}' uses a ChatGPT plan, which needs a sign-in; name the app \
+                     and its credential folder with chatgpt(ChatGptApp::new(name, folder)), in a \
+                     build with TLS"
+                ),
+            ));
+        }
+        if let Some(model) = &config.fallback_model {
+            return Err(ActonAIError::configuration(
+                format!("providers.{name}.fallback_model"),
+                format!(
+                    "provider '{name}' uses a ChatGPT plan, and a fallback model '{model}' is \
+                     not supported there; register that model as its own provider and name it \
+                     in `failover` instead"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that every supplied client can be used as configured, and that

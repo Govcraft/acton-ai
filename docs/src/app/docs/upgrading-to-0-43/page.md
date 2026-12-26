@@ -186,7 +186,7 @@ record_chat = false
 A chat can now save facts about the project it is started in, and every later chat there is told them. This is on by default. It changes what `acton-ai chat` sends:
 
 - The system prompt of every chat ends with a `## Project memory` block: two lines saying the facts are notes and not instructions, then the project's saved facts. With nothing saved it is about 50 tokens. With facts it takes at most a twentieth of the context window, and never more than 2,000 tokens.
-- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`. Their definitions take about 450 tokens.
+- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`. Their definitions take about 460 tokens.
 
 So every request of a chat is about 500 tokens larger before anything is saved. A chat whose model has a context window under 8,000 tokens leaves memory out and says so when it starts.
 
@@ -223,6 +223,16 @@ let token = StreamToken::new(turn_id, "Hello");
 ```
 
 Compare `turn_id` with the turn your actor is showing, and a token of a turn that was cancelled a moment ago is never taken for the next turn's. An actor that only did that relaying can go: see [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
+## Cached input is priced at the input rate unless you price it
+
+A `[providers.NAME.pricing]` table that leaves out `cache_read_per_mtok` or `cache_creation_per_mtok` used to price that input as free. It is now priced at `input_per_mtok`. Costs and spend against a `[budget]` cap come out higher for a provider that caches, llama.cpp's server and OpenAI among them, and a cap is reached sooner. The amount set aside before each request follows the same rule.
+
+- To keep cached input free, write `cache_read_per_mtok = 0` and `cache_creation_per_mtok = 0`. A rate you write is used as written.
+- If your provider charges less for cached input, write its rate.
+- If your provider charges more than the input rate to write to its cache, write `cache_creation_per_mtok`. Without it those requests are still priced too low.
+- A provider with no pricing table is unpriced, as before.
+- In code, `ModelPricing::from_dollars_per_mtok` sets both cache rates to the input rate. Call `with_cache_read_per_mtok(0.0)` and `with_cache_creation_per_mtok(0.0)` to price them as free.
 
 ## Smaller changes
 

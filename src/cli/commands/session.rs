@@ -4,6 +4,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::session_lock::{Claim, SessionLocks};
 use crate::cli::ConfigSource;
 use crate::memory::persistence::{
     self, list_sessions, load_conversation_messages, resolve_session, SessionInfo,
@@ -80,7 +81,10 @@ pub async fn execute<'a>(
     match &args.command {
         SessionCommand::List => execute_list(&conn, output).await,
         SessionCommand::Show { name } => execute_show(&conn, output, name).await,
-        SessionCommand::Delete { name, force } => execute_delete(&conn, output, name, *force).await,
+        SessionCommand::Delete { name, force } => {
+            let locks = SessionLocks::beside(std::path::Path::new(&db_path));
+            execute_delete(&conn, &locks, output, name, *force).await
+        }
     }
 }
 
@@ -205,6 +209,7 @@ async fn execute_show(
 /// Delete a session after verifying it exists.
 async fn execute_delete(
     conn: &Connection,
+    locks: &SessionLocks,
     output: &OutputWriter,
     name: &str,
     force: bool,
@@ -223,6 +228,17 @@ async fn execute_delete(
         )));
     }
 
+    // A chat that has the session open would go on writing into a
+    // conversation that is gone. Held until the row is.
+    let _held = match locks.claim(name) {
+        Claim::OpenElsewhere => {
+            return Err(CliError::request(format!(
+                "session '{name}' is open in another terminal. Close it there before deleting it"
+            )))
+        }
+        Claim::Held(lock) => Some(lock),
+        Claim::Unprotected(_) => None,
+    };
     persistence::delete_session(conn, name).await?;
     output.status(&format!("Deleted session '{name}'."))?;
 
