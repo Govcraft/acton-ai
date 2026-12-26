@@ -48,7 +48,7 @@ use tokio::sync::watch;
 use super::keeper::{model_may_propose, Caller, ChangeIfStill, WithdrawChange};
 use super::list::{number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken};
 use super::{KeepSetting, SettingChange, SettingWhen, SettingsOutcome};
-use crate::approval::SETTINGS_TOOL;
+use crate::approval::{cannot_be_seen, SETTINGS_TOOL};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -111,29 +111,13 @@ pub(crate) fn shown_reason(reason: &str) -> String {
         if !plain.is_empty() {
             plain.push(' ');
         }
-        plain.extend(word.chars().filter(|c| !is_unseen(*c)));
+        plain.extend(word.chars().filter(|c| !cannot_be_seen(*c)));
     }
     if plain.chars().count() > REASON_MAX_CHARS {
         plain = plain.chars().take(REASON_MAX_CHARS - 1).collect();
         plain.push('…');
     }
     plain
-}
-
-/// Characters that change how the text around them is laid out without
-/// showing anything themselves.
-fn is_unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
 }
 
 // =============================================================================
@@ -1621,6 +1605,11 @@ mod tests {
     #[test]
     fn a_reason_is_one_printable_line() {
         assert_eq!(shown_reason("a\n\u{1b}[2Jb \u{202e}c\u{e0041}"), "a [2Jb c");
+        // Nor can it carry anything the person is not shown.
+        assert_eq!(
+            shown_reason("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
+            "lower cost"
+        );
         assert_eq!(shown_reason(&"x".repeat(500)).chars().count(), 120);
     }
 }

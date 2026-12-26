@@ -459,31 +459,74 @@ fn cut(text: &str) -> String {
 
 /// Removes anything that could make a screen show a different call from
 /// the one being approved: control characters, Unicode direction marks and
-/// overrides, characters with no width, the Unicode line and paragraph
-/// separators, and tag characters. Each becomes U+FFFD, so the person sees
-/// that something was there. Line breaks stay, because a multi-line command
-/// has to be read in full, and a tab becomes a space.
+/// overrides, characters that are drawn as nothing, the Unicode line and
+/// paragraph separators, and tag characters. Each becomes U+FFFD, so the
+/// person sees that something was there. Line breaks stay, because a
+/// multi-line command has to be read in full, and a tab becomes a space.
+///
+/// One mark that draws nothing itself stays: U+FE0F straight after a symbol
+/// that it turns into an emoji, as in "⚠\u{FE0F}". There it can be seen,
+/// because the symbol is drawn differently with it.
 ///
 /// Everything in a [`QuestionParts`] has been through this already. Use it
 /// for any other text of the model's that is shown beside a question.
 #[must_use]
 pub fn make_safe(text: &str) -> String {
+    let mut before = None;
     text.chars()
-        .map(|c| match c {
-            '\n' => '\n',
-            '\t' => ' ',
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            // Direction marks and overrides, the Arabic letter mark among them.
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            // No width: text can hide between two letters.
-            | '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}'
-            | '\u{FEFF}'
-            // Break a line without being a line break.
-            | '\u{2028}' | '\u{2029}'
-            // Tags: invisible, and can spell out text a model reads.
-            | '\u{E0000}'..='\u{E007F}' => char::REPLACEMENT_CHARACTER,
-            c => c,
+        .map(|c| {
+            let after = before.replace(c);
+            match c {
+                '\n' => '\n',
+                '\t' => ' ',
+                EMOJI_STYLE if after.is_some_and(changes_with_emoji_style) => c,
+                c if c.is_control() || cannot_be_seen(c) => char::REPLACEMENT_CHARACTER,
+                c => c,
+            }
         })
         .collect()
+}
+
+/// Asks for the character before it to be drawn as an emoji.
+const EMOJI_STYLE: char = '\u{FE0F}';
+
+/// Whether [`EMOJI_STYLE`] after `c` makes a difference a person can see: a
+/// narrow symbol that becomes a wide emoji. The digits, `#` and `*` are
+/// left out, though Unicode lists them. They are drawn as before, so the
+/// mark would hide after them.
+fn changes_with_emoji_style(c: char) -> bool {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+    let styled: String = [c, EMOJI_STYLE].iter().collect();
+    !c.is_ascii() && c.width() == Some(1) && styled.width() == 2
+}
+
+/// Whether a character draws nothing itself, or changes where the text
+/// around it is drawn. Text that holds one is not the text a person reads.
+///
+/// These are the characters Unicode lists as `Default_Ignorable_Code_Point`,
+/// with the interlinear annotation marks and the two separators that break
+/// a line without being a line break. Control characters are not here: ask
+/// [`char::is_control`] about those.
+pub(crate) fn cannot_be_seen(c: char) -> bool {
+    matches!(c,
+        // Direction marks and overrides, the Arabic letter mark among them.
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        // No width: text can hide between two letters.
+        | '\u{00AD}' | '\u{034F}' | '\u{180E}' | '\u{200B}'..='\u{200D}'
+        | '\u{2060}'..='\u{2065}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
+        // Letters that are drawn as nothing or as an empty space.
+        | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{3164}' | '\u{FFA0}'
+        // Variation selectors: any of them can follow any character, so a
+        // run of them can carry a text of its own.
+        | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}'
+        // Marks around notes, shorthand and music.
+        | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        // Break a line without being a line break.
+        | '\u{2028}' | '\u{2029}'
+        // Tags and more variation selectors: invisible, and can spell out
+        // text a model reads.
+        | '\u{E0000}'..='\u{E0FFF}'
+    )
 }

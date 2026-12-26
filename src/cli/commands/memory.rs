@@ -10,13 +10,13 @@
 //! database, as `chat` does, and everything it reads or changes is asked of
 //! that actor: a fact has one writer whoever is writing.
 
+use crate::approval::make_safe;
 use crate::cli::chat_session::STORE_REPLY;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::project::Project;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
-use crate::memory::facts::acts_on_a_terminal;
 use crate::memory::{
     EraseFactHistory, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin,
     ForgetFact, InitMemoryStore, ListFactEvents, ListFactProjects, ListFacts, MemoryStore, NewFact,
@@ -465,8 +465,9 @@ async fn export(
 // How facts and their history are printed
 // =============================================================================
 
-/// A line as it is safe to print: every control character, and every mark
-/// that changes the direction text is drawn in, becomes U+FFFD.
+/// A line as it is safe to print: every control character, every mark that
+/// changes the direction text is drawn in, and every character that draws
+/// nothing becomes U+FFFD.
 ///
 /// [`fact_text`](crate::memory::facts::fact_text) refuses such a fact, but
 /// what is printed here is whatever the database holds: a fact written by
@@ -474,15 +475,7 @@ async fn export(
 /// of a project. This command is where a person checks what was saved, so
 /// nothing stored may redraw what it shows.
 fn shown(line: &str) -> String {
-    line.chars()
-        .map(|c| {
-            if c.is_control() || acts_on_a_terminal(c) {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                c
-            }
-        })
-        .collect()
+    make_safe(&line.replace(['\n', '\t'], "\u{FFFD}"))
 }
 
 fn counted(n: usize, what: &str) -> String {
@@ -657,10 +650,10 @@ mod tests {
         );
     }
 
-    /// What a terminal would act on if it were printed.
+    /// What a terminal would act on if it were printed, or not show.
     fn acted_on(line: &str) -> Vec<char> {
         line.chars()
-            .filter(|c| c.is_control() || acts_on_a_terminal(*c))
+            .filter(|c| c.is_control() || crate::approval::cannot_be_seen(*c))
             .collect()
     }
 
@@ -671,7 +664,7 @@ mod tests {
         // directory.
         let colored = "Tests pass \u{1b}[31malways\u{1b}[0m";
         let moved = "rm -rf ~\u{1b}[2K\u{1b}[1A\recho safe";
-        let turned = "Run \u{202e}hs.llatsni\u{202c} first\nID  SAVED";
+        let turned = "Run \u{202e}hs.llatsni\u{202c} first\nID\u{3164}  SAVED";
         let session = "api\u{1b}[8m\u{2067}";
 
         let facts = [
@@ -695,7 +688,10 @@ mod tests {
             "{table:?}"
         );
         assert!(table[2].contains("rm -rf ~\u{fffd}[2K"), "{table:?}");
-        assert!(table[3].contains("first\u{fffd}ID  SAVED"), "{table:?}");
+        assert!(
+            table[3].contains("first\u{fffd}ID\u{fffd}  SAVED"),
+            "{table:?}"
+        );
 
         let events: Vec<FactEvent> = facts
             .iter()

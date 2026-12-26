@@ -77,7 +77,7 @@ pub fn render_plan(plan: &Plan, theme: &Theme) {
     let reset = if theme.colors_enabled { "\x1b[0m" } else { "" };
     let note = plan
         .note()
-        .map(|note| format!("  {note}"))
+        .map(|note| format!("  {}", sanitize_line(note.as_ref())))
         .unwrap_or_default();
     println!(
         "\n{dim}[plan {done}/{total}]{note}{reset}",
@@ -92,19 +92,19 @@ pub fn render_plan(plan: &Plan, theme: &Theme) {
             PlanStepStatus::Completed => println!(
                 "  {dim}[x] {title}{reset}",
                 dim = theme.dim_open,
-                title = step.title(),
+                title = sanitize_line(step.title().as_ref()),
                 reset = theme.dim_close,
             ),
             PlanStepStatus::InProgress => println!(
                 "  {accent}[>] {title}{reset}",
                 accent = theme.accent_open,
-                title = step.title(),
+                title = sanitize_line(step.title().as_ref()),
                 reset = reset,
             ),
             PlanStepStatus::Pending => println!(
                 "  {dim}[ ] {title}{reset}",
                 dim = theme.dim_open,
-                title = step.title(),
+                title = sanitize_line(step.title().as_ref()),
                 reset = theme.dim_close,
             ),
         }
@@ -159,19 +159,9 @@ pub(super) fn args_preview(args: &serde_json::Value) -> String {
 /// this line. These lines are the user's only in-band view of which tools ran
 /// with which arguments, so a `\r` or an ANSI escape smuggled through a tool
 /// name, argument, or result summary could display a command other than the
-/// one that executed. C0/C1 controls become U+FFFD; Unicode bidi overrides,
-/// which can visually reorder a command, are treated the same way.
+/// one that executed. The rules are the ones of an approval question.
 fn sanitize_line(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\n' | '\t' => ' ',
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                char::REPLACEMENT_CHARACTER
-            }
-            c => c,
-        })
-        .collect()
+    crate::approval::make_safe(s).replace('\n', " ")
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -281,6 +271,8 @@ mod tests {
         // terminals; U+202E reverses the visual order of what follows.
         let got = sanitize_line("a\u{9b}b\u{202E}c");
         assert_eq!(got, "a\u{fffd}b\u{fffd}c");
+        // A letter drawn as nothing can hide in a command as well.
+        assert_eq!(sanitize_line("rm\u{3164}x"), "rm\u{fffd}x");
     }
 
     #[test]
