@@ -365,9 +365,10 @@ approvals.staff_while(&window, leash).await;
 - **Stricter than the mode.** `never_unasked()` asks where the mode is `auto`. `ask_each_time(tool)` asks about every call of one tool, with no "always". Nothing makes the desk looser than the mode.
 - **A question** arrives as a `Question` message. Its `invocation` says which conversation and which turn the call came from. Answer with `Answered { ticket, answer }` through the reply envelope. Take the question down when its `leash` closes: the turn was cancelled.
 - **Nobody there.** `staff_while` names the actor that answers until `open` is dropped. Then the open question, the calls behind it and every later one are refused, and the model is told that nobody could be asked, not that the person said no.
+- **Several conversations.** `staff_conversation(conversation.id(), &window, leash)` names who answers for one conversation and the agents it delegates to. Each conversation then has its own open question, and dropping `open` refuses the questions of that one only.
 - **Who decided** each call is broadcast as `CallAnswered`, before the call runs.
 
-"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force, the listed tools run without a question under `ask` and `auto`. Under `deny` they are refused too.
+"Always" covers one tool in the conversation it was said in, and `deny` takes back every "always". With a `[tool_policy] allow` list in force, the listed tools run without a question under `ask` and `auto`. Under `deny` they are refused too.
 
 For a run with nobody to ask, use `Approvals::refusing_by_default(tools)`. Where the configuration names no mode, it refuses every call that can change something except those by `tools`, or by the allow list. A `deny` that the configuration names, or that you give to `Approvals::new`, refuses those as well.
 

@@ -9,9 +9,13 @@
 //! The desk draws nothing itself. Whoever staffs it, such as a chat screen
 //! or a window, receives each [`Question`] as a message and sends back an
 //! [`Answered`]. A question names the conversation and the turn its call
-//! came from, so an application with several conversations open can show it
-//! in the right one. An unstaffed desk refuses instead of asking, and so
-//! does one whose staff has gone.
+//! came from. An unstaffed desk refuses instead of asking, and so does one
+//! whose staff has gone.
+//!
+//! An application with several conversations open staffs each of them with
+//! [`staff_conversation`](Approvals::staff_conversation). Its questions go
+//! there and to nobody else, and a question open in one conversation holds
+//! up no other.
 //!
 //! The tool-approval hook is the one caller. It asks the desk and waits,
 //! which holds the tool call, and with it the turn, until the person
@@ -60,8 +64,9 @@
 //! [`refusing_by_default`](Approvals::refusing_by_default) leaves the tools
 //! that were approved in writing running.
 //!
-//! There is one mode for a runtime. "Always" covers one tool in the whole
-//! runtime, and a mode that refuses everything takes back every "always".
+//! There is one mode for a runtime. "Always" covers one tool in the
+//! conversation it was said in, and a mode that refuses everything takes
+//! back every "always".
 //!
 //! # Who decided
 //!
@@ -70,7 +75,7 @@
 //! the calls of a turn asks the broker for a `FlushBroadcasts` once the
 //! turn is over.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -139,8 +144,8 @@ impl Default for ApprovalRules {
 pub enum Answer {
     /// Run this call.
     Yes,
-    /// Run this call, and stop asking about this tool until the process
-    /// exits.
+    /// Run this call, and stop asking about this tool in this conversation
+    /// for as long as the runtime runs.
     Always,
     /// Do not run this call.
     No,
@@ -439,10 +444,14 @@ impl Approvals {
             Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on::<Staffed>(|actor, ctx| {
-            let Staffed { person, leash } = ctx.message().clone();
-            let effects = actor.model.staffed(person);
+            let Staffed {
+                conversation,
+                person,
+                leash,
+            } = ctx.message().clone();
+            let effects = actor.model.staffed(conversation, person);
             if let Some(mut leash) = leash {
-                let staffing = actor.model.staffing;
+                let staffing = actor.model.staffings;
                 let me = actor.handle().clone();
                 let mut stopping = actor.model.stopping.subscribe();
                 actor.handle().tracker().spawn(async move {
@@ -521,9 +530,38 @@ impl Approvals {
         self.send_staff(person, Some(leash)).await;
     }
 
+    /// Names the actor that answers the questions of one conversation, and
+    /// of the agents it delegates to, until `leash` closes.
+    ///
+    /// They come before whoever [`staff`](Self::staff) named for the whole
+    /// runtime. Questions of that conversation which are open or waiting
+    /// there move to `person`. When `leash` closes, the open and waiting
+    /// questions of the conversation are refused, and the model is told
+    /// that nobody could be asked. A later call goes to the staff of the
+    /// runtime again, and is refused when there is none.
+    pub async fn staff_conversation(
+        &self,
+        conversation: &ConversationId,
+        person: &ActorHandle,
+        leash: watch::Receiver<()>,
+    ) {
+        self.send_staffed(Some(conversation.clone()), person, Some(leash))
+            .await;
+    }
+
     async fn send_staff(&self, person: &ActorHandle, leash: Option<watch::Receiver<()>>) {
+        self.send_staffed(None, person, leash).await;
+    }
+
+    async fn send_staffed(
+        &self,
+        conversation: Option<ConversationId>,
+        person: &ActorHandle,
+        leash: Option<watch::Receiver<()>>,
+    ) {
         if let Some(desk) = self.desk.get() {
             desk.send(Staffed {
+                conversation,
                 person: person.clone(),
                 leash,
             })
@@ -613,6 +651,9 @@ impl Request for Decide {
 /// Someone is available to answer questions.
 #[acton_message]
 struct Staffed {
+    /// The one conversation they answer for. `None` for every conversation
+    /// with nobody of its own.
+    conversation: Option<ConversationId>,
     person: ActorHandle,
     /// Closes when they go away. `None` for as long as the desk is open.
     leash: Option<watch::Receiver<()>>,
@@ -732,6 +773,29 @@ enum Ruling {
     Ask,
 }
 
+/// Somebody who answers questions, and the calls in front of them.
+#[derive(Debug, Default)]
+struct Post {
+    /// Who answers, when anyone does.
+    person: Option<ActorHandle>,
+    /// Which staffing of the desk put them there. It tells their leash from
+    /// an earlier one's.
+    staffing: u64,
+    /// The question in front of them.
+    asking: Option<Open>,
+    /// Calls waiting their turn.
+    waiting: VecDeque<Open>,
+}
+
+impl Post {
+    /// Takes down the open question. It is the next one to be asked.
+    fn take_down(&mut self) {
+        if let Some(open) = self.asking.take() {
+            self.waiting.push_front(open);
+        }
+    }
+}
+
 /// The desk's state. Every change to it arrives as a message.
 #[acton_actor]
 struct Desk {
@@ -744,24 +808,23 @@ struct Desk {
     listed: Option<Vec<String>>,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
-    /// Who answers questions, when anyone does.
-    person: Option<ActorHandle>,
-    /// How many times the desk was staffed, which tells the leash of the
-    /// staff there is now from an earlier one's.
-    staffing: u64,
+    /// Who answers for every conversation with nobody of its own.
+    everyone: Post,
+    /// Who answers for one conversation. A post is here only while it is
+    /// staffed.
+    posts: HashMap<ConversationId, Post>,
+    /// How many times the desk was staffed.
+    staffings: u64,
     /// Tells the tasks that hold a leash that the desk is stopping.
     stopping: watch::Sender<()>,
-    /// Tools the person answered "always" for.
-    remembered: BTreeSet<String>,
+    /// Tools the person answered "always" for, by the conversation they
+    /// said it in.
+    remembered: HashMap<Option<ConversationId>, BTreeSet<String>>,
     /// Tools a person is asked about every time, with no "always" and no
     /// running unasked.
     each_time: BTreeSet<String>,
     /// Tools already reported as refused, so the hint appears once each.
     warned: BTreeSet<String>,
-    /// The question in front of the person.
-    asking: Option<Open>,
-    /// Calls waiting their turn.
-    waiting: VecDeque<Open>,
     tickets: u64,
 }
 
@@ -769,7 +832,9 @@ impl Desk {
     /// Puts every call of `tool` to a person from now on, and forgets an
     /// "always" given for it.
     fn ask_each_time(&mut self, tool: &str) {
-        self.remembered.remove(tool);
+        for tools in self.remembered.values_mut() {
+            tools.remove(tool);
+        }
         self.each_time.insert(tool.to_owned());
     }
 
@@ -781,16 +846,52 @@ impl Desk {
         }
     }
 
+    /// The conversation whose own staff a call from `conversation` goes to.
+    /// `None` when it has none, and the call is for the runtime's.
+    fn post_of(&self, conversation: Option<&ConversationId>) -> Option<ConversationId> {
+        conversation
+            .filter(|conversation| self.posts.contains_key(*conversation))
+            .cloned()
+    }
+
+    /// The post of `at`, as [`post_of`](Self::post_of) gives it.
+    fn post(&mut self, at: Option<&ConversationId>) -> &mut Post {
+        match at.and_then(|conversation| self.posts.get_mut(conversation)) {
+            Some(post) => post,
+            None => &mut self.everyone,
+        }
+    }
+
     /// Someone is there to answer. A question that was open was put to
     /// whoever staffed the desk before, so it is asked again.
-    fn staffed(&mut self, person: ActorHandle) -> Vec<Effect> {
-        self.person = Some(person);
-        self.staffing += 1;
+    fn staffed(
+        &mut self,
+        conversation: Option<ConversationId>,
+        person: ActorHandle,
+    ) -> Vec<Effect> {
+        self.staffings += 1;
+        let staffing = self.staffings;
         let mut effects = Vec::new();
-        if let Some(open) = self.asking.take() {
-            self.waiting.push_front(open);
+        if let Some(conversation) = &conversation {
+            // Its questions in front of the runtime's staff move here.
+            let is_its = |open: &Open| open.invocation.conversation.as_ref() == Some(conversation);
+            let everyone = &mut self.everyone;
+            if everyone.asking.as_ref().is_some_and(is_its) {
+                everyone.take_down();
+            }
+            let (its, others) = std::mem::take(&mut everyone.waiting)
+                .into_iter()
+                .partition::<VecDeque<_>, _>(is_its);
+            everyone.waiting = others;
+            let post = self.posts.entry(conversation.clone()).or_default();
+            post.waiting.extend(its);
+            self.advance(None, &mut effects);
         }
-        self.advance(&mut effects);
+        let post = self.post(conversation.as_ref());
+        post.person = Some(person);
+        post.staffing = staffing;
+        post.take_down();
+        self.advance(conversation.as_ref(), &mut effects);
         effects
     }
 
@@ -798,23 +899,35 @@ impl Desk {
     /// taken over, whatever waits for an answer is refused.
     fn unstaffed(&mut self, staffing: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if staffing != self.staffing {
+        let at = self
+            .posts
+            .iter()
+            .find(|(_, post)| post.staffing == staffing)
+            .map(|(conversation, _)| conversation.clone());
+        if at.is_none() && self.everyone.staffing != staffing {
             return effects;
         }
-        self.person = None;
-        if let Some(open) = self.asking.take() {
-            self.waiting.push_front(open);
+        let post = self.post(at.as_ref());
+        post.person = None;
+        post.take_down();
+        self.advance(at.as_ref(), &mut effects);
+        if let Some(conversation) = at {
+            self.posts.remove(&conversation);
         }
-        self.advance(&mut effects);
         effects
     }
 
-    fn rule_on(&self, tool: &str) -> Ruling {
+    fn rule_on(&self, tool: &str, conversation: Option<&ConversationId>) -> Ruling {
+        let person = conversation
+            .and_then(|conversation| self.posts.get(conversation))
+            .unwrap_or(&self.everyone)
+            .person
+            .as_ref();
         if self.each_time.contains(tool) {
             // Nothing but the person reading the command stands between
             // it and what it must not read. No mode and no list runs it
             // unasked, and with nobody to ask it does not run.
-            return match (self.mode(), &self.person) {
+            return match (self.mode(), person) {
                 (ApprovalMode::Deny, _) => Ruling::Refuse,
                 (_, None) => Ruling::Nobody,
                 (_, Some(_)) => Ruling::Ask,
@@ -828,10 +941,10 @@ impl Desk {
         if self.named == Some(ApprovalMode::Deny) {
             return Ruling::Refuse;
         }
-        if let Some(by) = self.preapproved(tool) {
+        if let Some(by) = self.preapproved(tool, conversation) {
             return Ruling::Approve(by);
         }
-        match (self.mode(), &self.person) {
+        match (self.mode(), person) {
             (ApprovalMode::Auto, _) => Ruling::Approve(DecidedBy::Mode),
             (ApprovalMode::Ask, Some(_)) => Ruling::Ask,
             (ApprovalMode::Ask, None) => Ruling::Nobody,
@@ -849,8 +962,9 @@ impl Desk {
         }
     }
 
-    /// What lets `tool` run without a question, when something does.
-    fn preapproved(&self, tool: &str) -> Option<DecidedBy> {
+    /// What lets `tool` run in `conversation` without a question, when
+    /// something does.
+    fn preapproved(&self, tool: &str, conversation: Option<&ConversationId>) -> Option<DecidedBy> {
         // Nothing in writing and no "always" covers a tool that is asked
         // about every time.
         if self.each_time.contains(tool) {
@@ -866,7 +980,8 @@ impl Desk {
             return Some(DecidedBy::Listed);
         }
         self.remembered
-            .contains(tool)
+            .get(&conversation.cloned())
+            .is_some_and(|tools| tools.contains(tool))
             .then_some(DecidedBy::PersonAlways)
     }
 
@@ -878,7 +993,7 @@ impl Desk {
         reply: OutboundEnvelope,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        match self.rule_on(&invocation.tool_name) {
+        match self.rule_on(&invocation.tool_name, invocation.conversation.as_ref()) {
             Ruling::Approve(by) => {
                 let mut effect = decided(invocation, by, None, reply);
                 // With an allow list in force it is the list that lets the
@@ -905,13 +1020,15 @@ impl Desk {
             }
             Ruling::Ask => {
                 self.tickets += 1;
-                self.waiting.push_back(Open {
-                    ticket: self.tickets,
+                let ticket = self.tickets;
+                let at = self.post_of(invocation.conversation.as_ref());
+                self.post(at.as_ref()).waiting.push_back(Open {
+                    ticket,
                     invocation,
                     leash,
                     reply,
                 });
-                self.advance(&mut effects);
+                self.advance(at.as_ref(), &mut effects);
             }
         }
         effects
@@ -920,11 +1037,15 @@ impl Desk {
     /// Applies the person's answer to the open question, then moves on.
     fn answered(&mut self, ticket: u64, answer: Answer) -> Vec<Effect> {
         let mut effects = Vec::new();
-        // An answer to anything but the open question is one that arrived
+        // An answer to anything but an open question is one that arrived
         // after its question came down.
-        let Some(open) = self.asking.take_if(|open| open.ticket == ticket) else {
+        let Some(open) = std::iter::once(&mut self.everyone)
+            .chain(self.posts.values_mut())
+            .find_map(|post| post.asking.take_if(|open| open.ticket == ticket))
+        else {
             return effects;
         };
+        let conversation = open.invocation.conversation.clone();
         let tool = open.invocation.tool_name.clone();
         let (by, refusal) = match answer {
             Answer::Yes => (DecidedBy::Person, None),
@@ -932,34 +1053,41 @@ impl Desk {
                 // "Always" for a tool that is asked about every time is
                 // a yes to this call.
                 if !self.each_time.contains(&tool) {
-                    self.remembered.insert(tool);
+                    self.remembered
+                        .entry(conversation.clone())
+                        .or_default()
+                        .insert(tool);
                 }
                 (DecidedBy::Person, None)
             }
             Answer::No => (DecidedBy::Declined, Some(refusal::declined(&tool))),
         };
         effects.push(decided(open.invocation, by, refusal, open.reply));
-        self.advance(&mut effects);
+        let at = self.post_of(conversation.as_ref());
+        self.advance(at.as_ref(), &mut effects);
         effects
     }
 
-    /// Puts the next waiting call in front of the person, unless a question
-    /// is already open.
-    fn advance(&mut self, effects: &mut Vec<Effect>) {
-        if self.asking.is_some() {
+    /// Puts the next call waiting at the post of `at` in front of whoever is
+    /// there, unless a question is already open.
+    fn advance(&mut self, at: Option<&ConversationId>, effects: &mut Vec<Effect>) {
+        if self.post(at).asking.is_some() {
             return;
         }
-        while let Some(open) = self.waiting.pop_front() {
+        while let Some(open) = self.post(at).waiting.pop_front() {
             // Its turn was cancelled while it waited: nobody wants the answer.
             if open.leash.has_changed().is_err() {
                 continue;
             }
             // It waited behind an "always" for the same tool.
-            if let Some(by) = self.preapproved(&open.invocation.tool_name) {
+            let invocation = &open.invocation;
+            if let Some(by) =
+                self.preapproved(&invocation.tool_name, invocation.conversation.as_ref())
+            {
                 effects.push(decided(open.invocation, by, None, open.reply));
                 continue;
             }
-            let Some(person) = self.person.clone() else {
+            let Some(person) = self.post(at).person.clone() else {
                 let refusal = self.nobody(&open.invocation.tool_name);
                 effects.push(decided(
                     open.invocation,
@@ -977,7 +1105,7 @@ impl Desk {
                     leash: open.leash.clone(),
                 },
             })));
-            self.asking = Some(open);
+            self.post(at).asking = Some(open);
             return;
         }
     }
@@ -1000,7 +1128,7 @@ impl Desk {
     /// What the model is told about a call that needs a yes nobody is
     /// there to give.
     fn nobody(&mut self, tool: &str) -> String {
-        if self.staffing > 0 {
+        if self.staffings > 0 {
             refusal::unanswered(tool)
         } else {
             self.unattended(tool)
@@ -1552,7 +1680,10 @@ mod tests {
                 mode: ApprovalMode::Ask,
                 preapproved: Vec::new(),
             },
-            person: Some(somebody.clone()),
+            everyone: Post {
+                person: Some(somebody.clone()),
+                ..Post::default()
+            },
             ..Desk::default()
         };
         let mut held = Vec::new();
