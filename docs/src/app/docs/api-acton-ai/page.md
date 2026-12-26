@@ -739,6 +739,28 @@ if let Some(next) = queue.pop() {
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
 
+## When to call a person back
+
+`acton_ai::attention` decides when someone who has gone to another window should hear that an answer is needed or that long work is over. The CLI's chat goes by the same rules. Start its actor once, and send it what happens in each conversation:
+
+```rust
+use acton_ai::attention::{Attention, Happened, Notice, Presence, WorkEnd};
+
+let attention = Attention::start(&mut runtime).await;
+my_window.handle().subscribe::<Notice>().await;
+
+let chat = Some(conversation_id);
+attention.happened(chat.clone(), Happened::Presence(Presence::Away)).await;
+attention.happened(chat.clone(), Happened::WorkBegan).await;
+attention.happened(chat, Happened::WorkEnded(WorkEnd::Finished)).await;
+```
+
+- It broadcasts a `Notice` when the person should be told something, once for each question and each piece of work. `about` says which: `Question`, `Finished` or `Failed`.
+- It broadcasts a `StandingChanged` when a conversation stands differently, for a mark in a list or a title.
+- Say `Presence::Here` and `Presence::Away` as the window gains and loses the focus. Without that, the person counts as away once no `Typed` has come for ten seconds.
+- Neither message holds anything a person, a model or a tool wrote. A notification can show on a locked screen, so keep it that way.
+- `Watch` has the rules without an actor, with the time given to it.
+
 ## Common patterns
 
 ### Minimal setup with Ollama
