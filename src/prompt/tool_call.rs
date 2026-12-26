@@ -640,6 +640,7 @@ fn hand_over(
         called_as: step.call.name.clone(),
         delegation: Delegation {
             by: step.turn_id.clone(),
+            conversation: step.conversation(),
             depth,
             call: call.clone(),
             keeper: step.keeper.clone(),
@@ -1129,6 +1130,17 @@ impl ToolStep {
         Some((reason, Decider::AuditGuard))
     }
 
+    /// The conversation a person would look for the call in: the one the
+    /// delegating turn belongs to, and for a turn a caller started its own.
+    /// An agent's turn has a conversation too, which nobody else knows.
+    fn conversation(&self) -> Option<ConversationId> {
+        self.origin
+            .delegation
+            .as_ref()
+            .and_then(|delegation| delegation.conversation.clone())
+            .or_else(|| self.conversation_id.clone())
+    }
+
     /// Applies the policy, or admits everything when there is none.
     async fn consult_policy(&self) -> GateOutcome {
         let Some(policy) = &self.policy else {
@@ -1156,6 +1168,7 @@ impl ToolStep {
             tool_call_id: self.call.id.clone(),
             correlation_id: self.correlation_id.clone(),
             turn_id: self.turn_id.clone(),
+            conversation: self.conversation(),
             agent: self.origin.agent.clone(),
             delegated_by: self.origin.delegated_by().cloned(),
         };
