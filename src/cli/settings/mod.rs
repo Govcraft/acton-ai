@@ -27,9 +27,11 @@
 mod catalog;
 pub(crate) mod keeper;
 mod propose;
+pub(crate) mod remembered;
 
 pub(crate) use catalog::{sheet, tilde, Flags, Launch, Running};
 pub(crate) use propose::Proposal;
+pub(crate) use remembered::Remembered;
 
 use std::path::PathBuf;
 
@@ -93,6 +95,8 @@ pub(crate) enum Source {
     Because(String),
     /// Changed in this chat, and not saved.
     ThisChat,
+    /// Changed in a chat of this session and remembered with it.
+    ThisSession,
 }
 
 impl Source {
@@ -106,6 +110,7 @@ impl Source {
             Self::Default => "default".to_string(),
             Self::Because(why) => why.clone(),
             Self::ThisChat => "this chat".to_string(),
+            Self::ThisSession => "this session".to_string(),
         }
     }
 }
@@ -193,10 +198,21 @@ impl Entry {
     }
 }
 
+impl Id {
+    /// Whether a change made in a chat without saving it is remembered
+    /// with the chat's session, and is there again when the session is
+    /// reopened. Never a setting that holds the model back: a loosened
+    /// approval mode ends with its chat.
+    pub(crate) fn remembered(self) -> bool {
+        matches!(self, Self::Effort | Self::Temperature)
+    }
+}
+
 /// How long a change is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {
-    /// Until this chat ends. Nothing is written.
+    /// Not in the configuration file. A setting a session remembers is
+    /// kept with the session, and any other until this chat ends.
     ThisChat,
     /// In the configuration file.
     Saved,
@@ -261,6 +277,13 @@ impl Sheet {
         };
         let source = match keep {
             Keep::Saved => Source::File,
+            Keep::ThisChat if proposal.back_to_file => Source::File,
+            // A session that drops its own value has none, like one that
+            // never had one.
+            Keep::ThisChat if proposal.id.remembered() && proposal.value.is_none() => {
+                Source::Default
+            }
+            Keep::ThisChat if proposal.id.remembered() => Source::ThisSession,
             Keep::ThisChat => Source::ThisChat,
         };
         // A change the chat did not take is one for the next chat, even to

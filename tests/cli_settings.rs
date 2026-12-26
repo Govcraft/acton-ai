@@ -484,6 +484,79 @@ mod in_a_chat {
         );
     }
 
+    /// A temperature changed in a chat without saving it belongs to the
+    /// session: the chat that reopens the session sends it again, over the
+    /// one in the file. Dropped there, the session is back to the file's
+    /// value, and a later chat is too.
+    #[tokio::test]
+    async fn a_session_is_reopened_with_the_settings_changed_in_it() {
+        static FIRST: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"/settings temperature 0.2\r"],
+            },
+            Step {
+                after: "this session",
+                typed: &[b"go\r"],
+            },
+            Step {
+                after: "first done",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        static SECOND: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"again\r"],
+            },
+            Step {
+                after: "second done",
+                typed: &[b"/settings temperature default\r"],
+            },
+            Step {
+                after: "0.2 → 0.7",
+                typed: &[b"once more\r"],
+            },
+            Step {
+                after: "third done",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(vec![
+            Round::text("first done"),
+            Round::text("second done"),
+            Round::text("third done"),
+            Round::text("fourth done"),
+        ])
+        .await;
+        let dir = project(&server);
+        let with_temperature =
+            config(dir.path()).replace("[cli]", "temperature = 0.7   # steady answers\n\n[cli]");
+        std::fs::write(dir.path().join("acton-ai.toml"), &with_temperature)
+            .expect("config is written");
+
+        let first = played(dir.path(), FIRST).await;
+        let second = played(dir.path(), SECOND).await;
+        let later = invoke(dir.path(), &["chat", "--session", "settings", "-m", "hi"]).await;
+        assert!(later.status.success(), "{later:?}");
+
+        let sent: Vec<_> = server
+            .requests()
+            .iter()
+            .map(|request| request["temperature"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [json!(0.2), json!(0.2), json!(0.7), json!(0.7)],
+            "first chat: {first}\nsecond chat: {second}"
+        );
+        assert_eq!(
+            config(dir.path()),
+            with_temperature,
+            "nothing was saved to the file"
+        );
+    }
+
     /// The word has to be typed. A paste that holds the word and its Enter
     /// confirms nothing, and neither does another word: approval stays as
     /// it was and the model's command waits for a yes it does not get.

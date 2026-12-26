@@ -7,6 +7,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A session remembers the reasoning effort and temperature changed in it.
+  `/settings temperature 0.2` without `--save` is kept with the session, so
+  a chat that reopens the session runs with it again, and sessions open side
+  by side each keep their own. `/settings` lists such a value as "this
+  session". The order is: a flag, what the session remembers, the
+  configuration file, the default. `default` drops the session's value and
+  goes back to the file's. `run-job` and `eval` never use what a session
+  remembers, and an approval mode is never remembered: it ends with its
+  chat. The session database is at schema version 9, which adds the
+  nullable `sessions.settings` column. In the library the store takes
+  `LoadSessionSettings` and `SaveSessionSettings`: the text is the caller's
+  own, and the store keeps it without reading it.
 - Several chats can run side by side. A session is open in one process at a
   time: a second `acton-ai chat` in a project whose chat is open in another
   terminal gets the project's next chat (`api-2` beside `api`) and says so,

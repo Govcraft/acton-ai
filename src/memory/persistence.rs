@@ -61,7 +61,12 @@ use std::time::Duration;
 /// already has two chats. Otherwise it goes on as before, and this build
 /// takes the index out again the next time it starts or makes a project's
 /// second chat.
-pub const SCHEMA_VERSION: u32 = 8;
+///
+/// Version 9 added the nullable `sessions.settings` column: what a chat
+/// remembers of the settings its person changed in it, as text the chat
+/// writes and reads. The library never reads it. A session that has none
+/// leaves it `NULL`, and an older build does not ask for the column.
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The column a compaction summary keeps the count of messages it replaced
 /// in.
@@ -75,6 +80,9 @@ const MESSAGE_PARTS_COLUMN: &str = "content_parts";
 /// Free-form text — JSON by convention — that the store never interprets.
 /// Named here so the migration and the fresh-schema definition agree.
 const SESSION_METADATA_COLUMN: &str = "metadata";
+
+/// The column that holds what a chat remembers of its settings.
+const SESSION_SETTINGS_COLUMN: &str = "settings";
 
 /// The column a project's own chat names its project in.
 const SESSION_PROJECT_COLUMN: &str = "project";
@@ -169,7 +177,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     last_active TEXT NOT NULL DEFAULT (datetime('now')),
     metadata TEXT,
-    project TEXT
+    project TEXT,
+    settings TEXT
 );
 
 CREATE TABLE IF NOT EXISTS heartbeat_entries (
@@ -456,6 +465,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     ensure_message_parts_column(&setup).await?;
     ensure_message_elided_column(&setup).await?;
     ensure_session_project_column(&setup).await?;
+    ensure_session_settings_column(&setup).await?;
     ensure_memory_fact_columns(&setup).await?;
 
     // Set schema version
@@ -480,6 +490,29 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
         .map_err(|e| schema_error(&e))?;
 
     setup.commit().await.map_err(|e| schema_error(&e))
+}
+
+/// Adds `sessions.settings` to a database created before schema version 9.
+///
+/// A no-op when the column is already there.
+async fn ensure_session_settings_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "sessions").await?;
+    if has_column(&columns, SESSION_SETTINGS_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE sessions ADD COLUMN {SESSION_SETTINGS_COLUMN} TEXT"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = SESSION_SETTINGS_COLUMN,
+        "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
 }
 
 /// Adds `sessions.metadata` to a database created before schema version 3.
@@ -1602,6 +1635,56 @@ pub async fn update_session_metadata(
         )
         .await
         .map_err(|e| PersistenceError::query_failed("update_session_metadata", e.to_string()))?;
+
+    if changed == 0 {
+        return Err(PersistenceError::not_found("session", name));
+    }
+    Ok(())
+}
+
+/// What a session remembers of its settings, as the chat wrote it. `None`
+/// when it remembers none, or when no session has that name.
+pub async fn session_settings(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<String>, PersistenceError> {
+    const OPERATION: &str = "session_settings";
+    let mut rows = conn
+        .query(
+            "SELECT settings FROM sessions WHERE name = ?1",
+            [name.to_string()],
+        )
+        .await
+        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?;
+    match rows
+        .next()
+        .await
+        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?
+    {
+        Some(row) => row
+            .get(0)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string())),
+        None => Ok(None),
+    }
+}
+
+/// Replaces what a session remembers of its settings. `None` forgets it.
+///
+/// # Errors
+///
+/// A not-found failure when no session has that name.
+pub async fn update_session_settings(
+    conn: &Connection,
+    name: &str,
+    settings: Option<&str>,
+) -> Result<(), PersistenceError> {
+    let changed = conn
+        .execute(
+            "UPDATE sessions SET settings = ?1 WHERE name = ?2",
+            libsql::params![settings.map(str::to_string), name.to_string()],
+        )
+        .await
+        .map_err(|e| PersistenceError::query_failed("update_session_settings", e.to_string()))?;
 
     if changed == 0 {
         return Err(PersistenceError::not_found("session", name));

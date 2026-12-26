@@ -255,6 +255,10 @@ pub async fn execute<'a>(
     } else {
         None
     };
+    // What the session remembers of the settings changed in it comes under
+    // this command's flags and over the configuration.
+    let remembered = chat_session::remembered(&store, &opened.name).await?;
+    let sampling = remembered.under(args.sampling.params(args.extra_body.as_ref()));
     let passed_over = !opened.open_elsewhere.is_empty();
     let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
     let unprotected_note = unprotected.map(|why| {
@@ -361,7 +365,7 @@ pub async fn execute<'a>(
         .ai
         .conversation()
         .system(system_prompt)
-        .sampling(args.sampling.params(args.extra_body.as_ref()))
+        .sampling(sampling.clone())
         .restore(history)
         .with_exit_tool();
     if let Some(memory) = &memory {
@@ -398,6 +402,7 @@ pub async fn execute<'a>(
                 tool_rounds: rt.ai.default_max_tool_rounds(),
                 session: session_name.clone(),
                 session_source,
+                remembered,
             };
             let sheet = settings::sheet(
                 Launch {
@@ -417,8 +422,13 @@ pub async fn execute<'a>(
             let reach = Reach {
                 approvals: rt.approvals().cloned(),
                 conversation: Some(conv.clone()),
-                sampling: args.sampling.params(args.extra_body.as_ref()),
+                sampling,
                 turns: crate::cli::config_file::Turns::own(),
+                session: Some(keeper::Session {
+                    store: store.clone(),
+                    name: session_name.clone(),
+                    remembered,
+                }),
             };
             let mut runtime = rt.ai.runtime().clone();
             Some(keeper::start(&mut runtime, sheet, reach).await)
