@@ -149,7 +149,9 @@ Two endings that used to pass for a finished or a long turn are now reported for
 - **An empty answer is a failure.** When the model ends its turn with no text and no tool call, it is asked to answer, up to twice. If it still says nothing, `collect()` returns an error for which `is_empty_answer()` is true, and the CLI exits with code 7. Before, `collect()` returned a response with an empty `text` and the CLI exited 0. If your code treats an empty `response.text` as "nothing to say", handle the error instead.
 - **A turn that repeats itself is stopped.** When a turn makes the same tool calls and gets the same results six rounds in a row, after the model has been told that nothing is changing, `collect()` returns an error for which `is_no_progress()` is true, and the CLI exits with the new code 9. Such a turn used to run to `max_tool_rounds`. Set the limit with `max_repeated_rounds` on the prompt, the runtime builder or under `[defaults]`; 0 turns the check off. See [When a turn repeats itself](/docs/tools-and-streaming#when-a-turn-repeats-itself).
 
-`ActonAIDefaults` has a new public field, `max_repeated_rounds`. Add it to any literal that lists every field.
+`ActonAIDefaults` has two new public fields, `max_repeated_rounds` and `date_in_prompt`. Add them to any literal that lists every field.
+
+**The `acton-ai` command tells the model the date.** `chat`, `heartbeat` and `serve` now end the system prompt with a line naming today's date, because a model otherwise takes the end of its training data for the present. Set `date_in_prompt = false` under `[defaults]` to send the prompt as before. `run-job` and `eval` are not told unless you pass `--date`. A program that uses the library is not told either, unless it calls `ActonAIBuilder::date_in_prompt(true)`. See [Today's date](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#todays-date).
 
 ## A chat for each project
 

@@ -447,6 +447,27 @@ runtime.prompt("Wait for the deploy and report its status")
     .await?;
 ```
 
+#### `date_in_prompt()`
+
+```rust
+pub fn date_in_prompt(self, enabled: bool) -> Self
+```
+
+Sets whether the system message ends with a line naming today's date. **Off** unless the runtime turns it on with `ActonAIBuilder::date_in_prompt` or `date_in_prompt` under `[defaults]`.
+
+A model takes the end of its training data for the present. The line names the day and says that what the model remembers may be out of date. Without a system prompt, the line is the system message.
+
+The day is read from the runtime's `TimeSource` when the turn starts, in the machine's time zone, so a driven time source gives the same line on every run. Only the day is named, so every turn of a day sends the same system message and a provider's prompt cache keeps hitting. A conversation is told a new day on its next turn. The checkpoint fingerprint is taken from the system prompt you wrote, so a turn retried after midnight is still the same turn.
+
+```rust
+let runtime = ActonAI::builder()
+    .app_name("assistant")
+    .from_config()?
+    .date_in_prompt(true)
+    .launch()
+    .await?;
+```
+
 #### `tool_timeout()`
 
 ```rust
