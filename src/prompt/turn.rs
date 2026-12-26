@@ -103,8 +103,9 @@ struct Turns {
     /// Set when the runtime is about to stop. From then on a stopped child
     /// is not forgotten: its record goes with the supervisor.
     closing: bool,
-    /// Who is waiting to hear that nothing more is on its way here.
-    asked: Option<OutboundEnvelope>,
+    /// Everyone waiting to hear that nothing more is on its way here. More
+    /// than one can ask: each handle to a runtime may shut it down.
+    asked: Vec<OutboundEnvelope>,
     /// The turns that have been handed over and have not stopped, each with
     /// the line to its caller. Written down when a turn is handed over,
     /// before its actor exists, so a cancel can never arrive too early.
@@ -157,10 +158,14 @@ impl Turns {
         }
     }
 
-    /// Whoever is waiting to hear that the supervisor is quiet, once it is.
-    /// They are told once.
-    fn take_asker_when_quiet(&mut self) -> Option<OutboundEnvelope> {
-        self.quiet().then(|| self.asked.take()).flatten()
+    /// Everyone waiting to hear that the supervisor is quiet, once it is.
+    /// Each is told once.
+    fn take_askers_when_quiet(&mut self) -> Vec<OutboundEnvelope> {
+        if self.quiet() {
+            std::mem::take(&mut self.asked)
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -273,7 +278,7 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
 
     turns.mutate_on::<Quiesce>(|actor, ctx| {
         actor.model.close();
-        actor.model.asked = Some(ctx.reply_envelope());
+        actor.model.asked.push(ctx.reply_envelope());
         answer_when_quiet(actor)
     });
 
@@ -283,14 +288,14 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     turns.start().await.into()
 }
 
-/// Tells whoever asked that the supervisor is quiet, once it is.
+/// Tells everyone who asked that the supervisor is quiet, once it is.
 fn answer_when_quiet(
     actor: &mut ManagedActor<Started, Turns, Supervising>,
 ) -> BoxFuture<'static, ()> {
-    let asked = actor.model.take_asker_when_quiet();
+    let asked = actor.model.take_askers_when_quiet();
     Reply::pending(async move {
-        if let Some(asked) = asked {
-            asked.send(Quiet).await;
+        for asker in asked {
+            asker.send(Quiet).await;
         }
     })
 }
@@ -1221,6 +1226,24 @@ mod tests {
         let turns = start_turns(&mut runtime).await;
 
         assert!(turns.ask(Quiesce).await.is_ok(), "the supervisor answers");
+        runtime.shutdown_all().await.expect("shutdown");
+    }
+
+    /// Two handles to one runtime can shut it down at the same moment. The
+    /// second to ask used to take the first one's place, and the first then
+    /// waited for an answer that never came.
+    #[tokio::test]
+    async fn everyone_who_asks_for_quiet_is_answered() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("launch");
+        let turns = start_turns(&mut runtime).await;
+
+        // A release is in flight, so neither is answered on the spot: both
+        // are waiting when it lands.
+        turns.send(stopped_child()).await;
+        let (first, second, third) =
+            tokio::join!(turns.ask(Quiesce), turns.ask(Quiesce), turns.ask(Quiesce));
+        assert!(first.is_ok() && second.is_ok() && third.is_ok());
+
         runtime.shutdown_all().await.expect("shutdown");
     }
 
