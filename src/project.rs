@@ -1,9 +1,25 @@
-//! The project a command was started in.
+//! The project a folder belongs to.
 //!
 //! A plain `acton-ai chat` opens the chat that belongs to the project it was
 //! started in, so that a conversation about one codebase does not follow its
-//! user into the next. The project is the checkout the workspace is part of:
+//! user into the next. The project is the checkout the folder is part of:
 //! starting in a subdirectory finds the same chat as starting at the top.
+//!
+//! An application that keeps chats per project finds the project the same
+//! way, so that it and the command line agree on which chat is a folder's:
+//!
+//! ```
+//! use acton_ai::project::Project;
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let folder = std::env::current_dir()?.canonicalize()?;
+//! let project = Project::containing(&folder);
+//! // What `NewProjectSession` takes as `project` and `preferred_name`.
+//! let (key, name) = (project.key(), project.session_name());
+//! # let _ = (key, name);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::path::{Path, PathBuf};
 
@@ -25,9 +41,10 @@ impl Project {
     /// The project `workspace` is in: the nearest ancestor holding a `.git`
     /// file or directory, or the workspace itself outside any checkout.
     ///
-    /// `workspace` is the resolved directory from
-    /// [`Trust`](crate::cli::trust::Trust), so two ways of spelling one
-    /// directory name one project.
+    /// Pass a resolved directory, as [`Path::canonicalize`] gives it, so
+    /// that two ways of spelling one directory name one project. Nothing
+    /// is resolved here: the session database compares the root byte for
+    /// byte.
     #[must_use]
     pub fn containing(workspace: &Path) -> Self {
         Self {
