@@ -2606,6 +2606,8 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::PromptFailed { .. } => "prompt_failed",
         Kind::StreamError { .. } => "stream_error",
         Kind::ProviderError { .. } => "provider_error",
+        // Not a provider's failure: a person has to sign in again.
+        Kind::SignInRequired { .. } => "sign_in_required",
         Kind::RuntimeShutdown => "runtime_shutdown",
         Kind::TurnCancelled => "turn_cancelled",
         Kind::Mcp { .. } => "mcp",
@@ -2830,6 +2832,9 @@ pub(crate) struct RoundResult {
     /// Why the round failed, in words for the caller; see
     /// [`crate::messages::LLMStreamEnd::failure_reason`].
     pub(crate) failure_reason: Option<String>,
+    /// Whether the round failed for want of a sign-in; see
+    /// [`crate::messages::LLMStreamEnd::sign_in_required`].
+    pub(crate) sign_in_required: bool,
 }
 
 #[cfg(test)]

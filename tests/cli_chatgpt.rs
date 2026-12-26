@@ -158,6 +158,35 @@ async fn a_run_with_nobody_signed_in_stops_and_names_login() {
 }
 
 #[tokio::test]
+async fn a_sign_in_that_ends_during_a_run_stops_it_the_same_way() {
+    use acton_ai_testkit::chatgpt::Refresh;
+
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+    let (output, said) = login(dir.path(), &stand_in, &[]).await;
+    assert!(output.status.success(), "{said}");
+    // The run starts signed in. OpenAI then refuses the saved token and
+    // will not renew it: the session is over.
+    stand_in.with(|service| {
+        service.access_token = Some("no-longer-taken".into());
+        service.refresh = Refresh::SessionOver;
+    });
+
+    let output = run(dir.path(), &stand_in, &["--json", "run-job", "answer"]).await;
+
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr));
+    let error = failure(&output);
+    assert_eq!(error["kind"], "sign_in_required");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("provider 'plan'"), "{error}");
+    assert!(message.contains("sign in again"), "{error}");
+    assert!(
+        error["hint"].as_str().unwrap().contains("login chatgpt"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn signing_in_then_running_then_signing_out() {
     let stand_in = StandIn::start("acton-ai").await;
     let dir = project("");

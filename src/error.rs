@@ -261,6 +261,15 @@ pub enum ActonAIErrorKind {
         /// Error from the LLM provider
         reason: String,
     },
+    /// The provider needs a sign-in that is missing or has ended, such as a
+    /// ChatGPT plan nobody is signed in to. The provider is not failing:
+    /// the person has to sign in again, and no retry helps.
+    SignInRequired {
+        /// The provider that needs it, by its configured name.
+        provider: String,
+        /// What is in the way, as a sentence.
+        reason: String,
+    },
     /// Runtime was shut down
     RuntimeShutdown,
     /// The turn was cancelled by a [`CancelTurn`](crate::messages::CancelTurn)
@@ -511,6 +520,22 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::ProviderError {
             reason: reason.into(),
         })
+    }
+
+    /// Creates the error for a provider whose sign-in is missing or has
+    /// ended.
+    #[must_use]
+    pub fn sign_in_required(provider: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::new(ActonAIErrorKind::SignInRequired {
+            provider: provider.into(),
+            reason: reason.into(),
+        })
+    }
+
+    /// Whether a person has to sign in again before this can succeed.
+    #[must_use]
+    pub fn is_sign_in_required(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::SignInRequired { .. })
     }
 
     /// Creates a runtime shutdown error.
@@ -793,6 +818,9 @@ impl fmt::Display for ActonAIError {
             }
             ActonAIErrorKind::ProviderError { reason } => {
                 write!(f, "LLM provider error: {}", reason)
+            }
+            ActonAIErrorKind::SignInRequired { provider, reason } => {
+                write!(f, "provider '{provider}': {reason}")
             }
             ActonAIErrorKind::RuntimeShutdown => {
                 write!(f, "runtime has been shut down")
