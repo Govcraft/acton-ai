@@ -17,7 +17,7 @@ use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::memory::fact_store::{ForgetFact, ListFacts, SaveFact, UpdateFact};
 use crate::memory::facts::{
-    search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
+    find_fact, search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
 };
 use crate::memory::persistence::BUSY_WAIT;
 use crate::messages::ToolDefinition;
@@ -90,6 +90,23 @@ impl MemoryTools {
 
     fn author(&self) -> FactAuthor {
         FactAuthor::model(self.session.clone())
+    }
+
+    /// The fact a reference names, as it stands. `None` when there is no
+    /// such fact or the store did not say: the change that follows gives
+    /// the model the reason.
+    async fn before(&self, reference: &str) -> Option<Fact> {
+        let request = ListFacts {
+            project: self.project.clone(),
+        };
+        let held = self
+            .store
+            .ask_with_timeout(request, STORE_REPLY)
+            .await
+            .ok()?
+            .result
+            .ok()?;
+        find_fact(&held, reference).ok().cloned()
     }
 }
 
@@ -368,7 +385,13 @@ impl ToolExecutorTrait for UpdateTool {
         let tools = self.0.clone();
         Box::pin(async move {
             let args: UpdateArgs = arguments(MEMORY_UPDATE_TOOL, args)?;
-            let text_only = args.content.is_some() && args.tags.is_none();
+            // What the fact says now, for the hint below. Only a new text
+            // can leave a tag behind, so only then is it looked up. Another
+            // writer between this and the change costs the hint, no more.
+            let before = match &args.content {
+                Some(_) => tools.before(&args.id).await,
+                None => None,
+            };
             let request = UpdateFact {
                 project: tools.project.clone(),
                 reference: args.id,
@@ -390,9 +413,13 @@ impl ToolExecutorTrait for UpdateTool {
             if let Value::Object(map) = &mut answer {
                 map.insert("result".to_string(), json!("updated"));
                 // A corrected text often leaves a tag that named the old
-                // one. The model is shown them, in the answer and not in
-                // the prompt, so it can put that right.
-                if text_only && !fact.tags.is_empty() {
+                // one, whether the tags went unmentioned or were sent again
+                // as they stood. The model is shown them, in the answer and
+                // not in the prompt, so it can put that right.
+                let left_behind = before.is_some_and(|before| {
+                    before.content != fact.content && before.tags == fact.tags
+                });
+                if left_behind && !fact.tags.is_empty() {
                     map.insert("note".to_string(), json!(KEPT_TAGS_NOTE));
                 }
             }
@@ -542,6 +569,22 @@ mod tests {
             .await
             .expect("the fact changes");
         assert!(tags.get("note").is_none(), "{tags}");
+
+        // The text changed and the tags were sent again as they stood,
+        // in other letters: a tag may still name the old text.
+        let again = update(
+            json!({ "id": id, "content": "Next: Pied Wagtail", "tags": ["Grey-Wagtail"] }),
+        )
+        .await
+        .expect("the fact changes");
+        assert_eq!(again["tags"], json!(["grey-wagtail"]));
+        assert_eq!(again["note"], KEPT_TAGS_NOTE);
+
+        // The same text sent again changed nothing, so nothing is said.
+        let same = update(json!({ "id": id, "content": "Next: Pied Wagtail" }))
+            .await
+            .expect("the call is answered");
+        assert!(same.get("note").is_none(), "{same}");
 
         // A fact with no tags has none to mention.
         let bare = SaveTool(tools.clone())
@@ -805,7 +848,10 @@ mod tests {
         let heading = estimator.estimate_string(&empty.text);
         assert!(empty.text.starts_with(PROMPT_FACTS_HEADER));
 
-        eprintln!("tools {tools}, heading {heading}");
+        let rule = estimator.estimate_string(crate::memory::facts::PROMPT_FACTS_RULE);
+
+        eprintln!("tools {tools}, heading {heading}, rule {rule}");
+        assert!(rule <= 50, "the rule after the facts takes {rule} tokens");
         assert!(tools <= 465, "the four definitions take {tools} tokens");
         assert!(heading <= 50, "the heading takes {heading} tokens");
     }

@@ -423,7 +423,7 @@ pub async fn execute<'a>(
     let instructed = rt.system_prompt(&system);
     let system_prompt = memory
         .as_ref()
-        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
+        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed, true));
 
     // Build the Conversation. The exit tool is always enabled for the CLI
     // because the interactive REPL below depends on the model being able to
