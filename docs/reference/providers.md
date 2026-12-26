@@ -259,10 +259,6 @@ See the [budget example](../../examples/budget.rs) for per-provider limits and u
 
 A budget is counted in memory, so a restarted process starts from zero. Name a ledger file and spending is written to it and counted by the next process.
 
-An application that starts one runtime after another in the same process can hand the count on without a file: take `usage().await?.to_carry()` from the runtime that stopped and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
-
-A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. `usage()` says how many requests were counted that way in `estimated_requests`.
-
 ```toml
 [budget]
 total_usd = 5.00
@@ -280,6 +276,10 @@ ActonAI::builder().budget(Budget::usd(5.00).ledger("spend.db"))
 - The estimate is not a guarantee. Unusual text can run to more tokens, and `extra_body` settings that raise the output limit or ask for several answers are not seen. A request that costs more than was set aside is charged what it cost.
 - A request that was sent and then cancelled, cut off, or answered without usage is charged the whole amount set aside, because what the provider billed is not known. A request the provider refused costs nothing. A request in flight when the process dies is charged in full when the file is next opened.
 - If the file cannot be opened the launch fails. If a write to it fails later, no further requests are sent.
+
+An application that starts one runtime after another in the same process can hand the count on without a file: take `usage().await?.to_carry()` from the runtime that stopped and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
+
+A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. `usage()` says how many requests were counted that way in `estimated_requests`.
 
 The [crash recovery example](../../examples/crash_recovery.rs) kills a process mid-task and checks the budget afterwards.
 
