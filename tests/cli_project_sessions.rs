@@ -58,6 +58,8 @@ impl Fixture {
             .env_remove("ACTON_PROVIDER")
             .env_remove("ACTON_SESSION")
             .env("OPENAI_API_KEY", "test-key")
+            // Where earlier versions kept what was typed.
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -346,4 +348,51 @@ async fn a_chat_open_in_another_terminal_is_left_to_that_terminal() {
         "{said}"
     );
     assert!(!gone.exists() && stays.exists());
+}
+
+/// The messages typed in a session are kept beside the database under the
+/// session's conversation, and go with it. The file that earlier versions
+/// shared between all sessions of a name is only named.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_session_takes_what_was_typed_in_it() {
+    let server = MockServer::start(vec![Round::text("hi"), Round::text("hi")]).await;
+    let fixture = Fixture::new(&server, "");
+    let root = fixture.root.path();
+    for name in ["one", "two"] {
+        fixture
+            .chat_in(root, &["--session", name, "--create"])
+            .await;
+    }
+    let sessions = fixture.sessions().await;
+    let typed = |name: &str| {
+        let conversation = session(&sessions, name)["conversation_id"]
+            .as_str()
+            .expect("an ID");
+        root.join("typed").join(format!("{conversation}.txt"))
+    };
+    std::fs::create_dir_all(root.join("typed")).expect("a folder");
+    std::fs::write(typed("one"), "typed in one\n").expect("written");
+    std::fs::write(typed("two"), "typed in two\n").expect("written");
+    let shared = root.join("data/acton-ai/history/one.txt");
+    std::fs::create_dir_all(shared.parent().expect("a folder")).expect("a folder");
+    std::fs::write(&shared, "typed before\n").expect("written");
+
+    let deleted = fixture
+        .invoke(root, &["--json", "session", "delete", "one", "--force"])
+        .await;
+    assert!(deleted.status.success(), "{deleted:?}");
+    let said: serde_json::Value = serde_json::from_slice(&deleted.stdout).expect("JSON");
+    assert_eq!(said["deleted"], "one");
+    assert_eq!(said["typed_messages_left"], shared.to_str().expect("text"));
+    assert!(!typed("one").exists() && typed("two").exists() && shared.exists());
+
+    // Nothing of an earlier version has this name, so there is nothing to
+    // say of it.
+    let deleted = fixture
+        .invoke(root, &["session", "delete", "two", "--force"])
+        .await;
+    let said = String::from_utf8_lossy(&deleted.stderr);
+    assert!(!said.contains("earlier version"), "{said}");
+    assert!(!typed("two").exists());
 }
