@@ -85,14 +85,25 @@ const MIN_MAIN_CHARS: usize = 500;
 /// `article`, each without its menus, footers and side panels. When
 /// neither holds a real amount of text the whole page is read, as before:
 /// a page that marks nothing up must not come back empty.
-pub(super) fn main_text(html: &str) -> String {
-    ["main", "article"]
+#[cfg(test)]
+fn main_text(html: &str) -> String {
+    main_content(html).0
+}
+
+/// [`main_text`], and whether it came from a `main` or `article` element
+/// and not from the page as a whole.
+fn main_content(html: &str) -> (String, bool) {
+    let enough = |text: &String| text.chars().count() >= MIN_MAIN_CHARS;
+    let marked = ["main", "article"]
         .iter()
         .filter_map(|tag| element_inner(html, tag))
-        .chain([html])
         .map(|part| html_to_text_without(part, &PAGE_CHROME))
-        .find(|text| text.chars().count() >= MIN_MAIN_CHARS)
-        .unwrap_or_else(|| html_to_text(html))
+        .find(enough);
+    if let Some(text) = marked {
+        return (text, true);
+    }
+    let whole = Some(html_to_text_without(html, &PAGE_CHROME)).filter(enough);
+    (whole.unwrap_or_else(|| html_to_text(html)), false)
 }
 
 /// What lies between the first opening `tag` and the last closing one.
@@ -363,14 +374,35 @@ pub(super) fn asks_for_javascript(text: &str) -> bool {
 /// answered from a search excerpt without saying the page had failed. So
 /// the result says what happened, that fetching again will not help, what
 /// would, and not to answer as if the page had been read.
+#[cfg(test)]
 fn nearly_empty_note(downloaded_bytes: usize, text: &str) -> Option<String> {
+    unread_note(downloaded_bytes, text, false)
+}
+
+/// [`nearly_empty_note`] for text that is the page's marked content when
+/// `marked_content` is set: what its `main` or `article` element holds,
+/// which is at least [`MIN_MAIN_CHARS`] long.
+///
+/// Such text is the page, however small a share of the download it is. A
+/// release page of 300 KB with 700 characters of notes in `main` is a page
+/// that was read, and it is the kind most worth reading. Measured against
+/// the download it would be under a hundredth and reported as unread. So
+/// marked content is unread only when it asks for JavaScript.
+fn unread_note(downloaded_bytes: usize, text: &str, marked_content: bool) -> Option<String> {
     let readable = text.chars().count();
     if downloaded_bytes < NEARLY_EMPTY_MIN_BYTES {
         return None;
     }
-    let thin = readable < THIN_TEXT_CHARS
-        && (asks_for_javascript(text) || readable.saturating_mul(100) < downloaded_bytes);
-    if readable >= NEARLY_EMPTY_TEXT_CHARS && !thin {
+    let asks = readable < THIN_TEXT_CHARS && asks_for_javascript(text);
+    let unread = match marked_content {
+        true => asks,
+        false => {
+            readable < NEARLY_EMPTY_TEXT_CHARS
+                || asks
+                || (readable < THIN_TEXT_CHARS && readable.saturating_mul(100) < downloaded_bytes)
+        }
+    };
+    if !unread {
         return None;
     }
     Some(format!(
@@ -431,12 +463,16 @@ fn page_result(fetched: Fetched, start: usize, limit: usize) -> Value {
     // Markup is stripped before the cap is applied, so the budget is
     // spent on prose rather than on attributes and inline scripts.
     let is_html = content_type.to_ascii_lowercase().contains("html");
-    let extracted = if is_html { main_text(&raw) } else { raw };
+    let (extracted, marked_content) = if is_html {
+        main_content(&raw)
+    } else {
+        (raw, false)
+    };
 
     // A page that answered 200 and has nothing to read is not a
     // success, whatever its status says.
     let nearly_empty = (is_html && status.is_success())
-        .then(|| nearly_empty_note(downloaded, &extracted))
+        .then(|| unread_note(downloaded, &extracted, marked_content))
         .flatten();
 
     let total_chars = extracted.chars().count();
@@ -1050,6 +1086,71 @@ mod tests {
         assert!(result.get("next_start").is_none());
         assert_eq!(result["content_notice"], CONTENT_NOTICE);
         assert_eq!(result["url"], "https://example.org/page");
+    }
+
+    /// A page of `padding` bytes of script around `main_inner`.
+    fn heavy_page(main_inner: &str, padding: usize) -> String {
+        format!(
+            "<html><body><nav>Products Pricing Sign in</nav><script>{}</script>\
+             <main>{main_inner}</main><footer>Terms</footer></body></html>",
+            "x".repeat(padding)
+        )
+    }
+
+    #[test]
+    fn short_notes_in_the_main_element_of_a_large_page_are_a_page_that_was_read() {
+        let notes = format!(
+            "<h2>Version 1.101.0</h2><p>{}</p>",
+            "Fixes a bug in the scheduler. ".repeat(22)
+        );
+        let page = heavy_page(&notes, 300_000);
+
+        let result = page_result(fetched("text/html", page), 0, 20_000);
+
+        let read = result["total_chars"].as_u64().expect("a count");
+        assert!((500..1_000).contains(&read), "{read}");
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result.get("nearly_empty").is_none());
+        assert_eq!(result["read"], "whole");
+        assert!(result["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Version 1.101.0"));
+    }
+
+    #[test]
+    fn a_page_drawn_by_a_script_is_still_caught() {
+        // An empty shell in `main`: the whole page is the fallback, and it
+        // is a sliver of the download.
+        let shell = heavy_page("<div id=\"root\"></div>", 300_000);
+        let result = page_result(fetched("text/html", shell), 0, 20_000);
+        assert_eq!(result["success"], false, "{result}");
+        assert_eq!(result["nearly_empty"], true);
+
+        // A `main` that holds enough words, all of them asking for
+        // JavaScript.
+        let asking = format!(
+            "<p>JavaScript is not available. Please enable JavaScript to continue.</p><p>{}</p>",
+            "Help Center. Terms of Service. Privacy Policy. ".repeat(11)
+        );
+        let result = page_result(
+            fetched("text/html", heavy_page(&asking, 300_000)),
+            0,
+            20_000,
+        );
+        let read = result["total_chars"].as_u64().expect("a count");
+        assert!((500..1_000).contains(&read), "{read}");
+        assert_eq!(result["nearly_empty"], true, "{result}");
+
+        // The same thin text with no `main` around it is caught by its
+        // share of the download.
+        let unmarked = format!(
+            "<html><body><script>{}</script><p>{}</p></body></html>",
+            "x".repeat(300_000),
+            "Some words on a page. ".repeat(30)
+        );
+        let result = page_result(fetched("text/html", unmarked), 0, 20_000);
+        assert_eq!(result["nearly_empty"], true, "{result}");
     }
 
     #[test]
