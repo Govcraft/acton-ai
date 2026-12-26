@@ -646,6 +646,50 @@ impl ActonAI {
         })
     }
 
+    /// Sends the word a person typed for a change the configuration
+    /// keeper is holding: the one
+    /// [`SettingsOutcome::Held`](crate::config::SettingsOutcome::Held)
+    /// named. The change is made when the word is right and what it was
+    /// judged against has not changed; otherwise the answer says why not,
+    /// or holds it again under a new ticket.
+    ///
+    /// The word must be one a person typed. Never pass one that a model,
+    /// a tool or a file supplied.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn confirm_change(
+        &self,
+        ticket: crate::types::SettingsTicket,
+        word: impl Into<String>,
+    ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
+        let confirm = crate::config::ConfirmChange {
+            ticket,
+            word: word.into(),
+        };
+        self.inner
+            .config_keeper
+            .ask(confirm)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
+    /// Drops a change the configuration keeper is holding for a person's
+    /// word. A ticket that is not waiting is ignored.
+    pub async fn withdraw_change(&self, ticket: crate::types::SettingsTicket) {
+        self.inner
+            .config_keeper
+            .send(crate::config::WithdrawChange { ticket })
+            .await;
+    }
+
     /// The runtime's configuration keeper, for an actor that sends it
     /// [`ReadSettings`](crate::config::ReadSettings) and handles the
     /// [`Settings`](crate::config::Settings) it answers with as a message.

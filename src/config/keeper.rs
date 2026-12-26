@@ -93,9 +93,11 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
+use super::loosening::{self, Loosens};
 use super::ActonAIConfig;
 use crate::cli::config_file::{self, Edit, Turns};
 use crate::cli::redact::is_secret_name;
+use crate::types::SettingsTicket;
 
 /// Asks a runtime's configuration keeper for the settings it holds.
 ///
@@ -188,6 +190,36 @@ impl Request for ChangeSettings {
     type Response = SettingsOutcome;
 }
 
+/// Goes ahead with a change the keeper is holding for a person's word.
+///
+/// Answered with a [`SettingsOutcome`]. The word is the one
+/// [`SettingsOutcome::Held`] named, as the person typed it. A front end
+/// sends this only for a word a person typed: never one a model, a tool
+/// or a file supplied.
+///
+/// The ticket is for the change as it was judged. When the settings or
+/// the file have changed since, the change is judged again and, where it
+/// still loosens something, held again under a new ticket.
+#[acton_message]
+pub struct ConfirmChange {
+    /// The ticket the keeper gave the held change.
+    pub ticket: SettingsTicket,
+    /// The word the person typed.
+    pub word: String,
+}
+
+impl Request for ConfirmChange {
+    type Response = SettingsOutcome;
+}
+
+/// Drops a change the keeper is holding for a person's word. Nothing is
+/// answered: a ticket that is not waiting is ignored.
+#[acton_message]
+pub struct WithdrawChange {
+    /// The ticket the keeper gave the held change.
+    pub ticket: SettingsTicket,
+}
+
 /// One key and what becomes of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingChange {
@@ -244,9 +276,11 @@ pub enum KeepSetting {
 #[non_exhaustive]
 pub enum Caller {
     /// A person, through a front end that vouches for it: a person asked
-    /// for exactly this change and, where it loosens something, confirmed
-    /// it there. A front end never sends this for a change that a model or
-    /// a file asked for.
+    /// for exactly this change. A front end never sends this for a change
+    /// that a model or a file asked for. Where the change loosens
+    /// something, the keeper holds it and answers
+    /// [`SettingsOutcome::Held`]; it is made once the person's typed word
+    /// arrives in a [`ConfirmChange`].
     Person,
     /// The model, through a tool.
     Model,
@@ -270,6 +304,24 @@ pub enum SettingsOutcome {
     Refused {
         /// The reason, as a sentence a person can be shown.
         why: String,
+    },
+    /// Nothing was changed yet. The change takes away something that
+    /// holds the model back, or sends a conversation, a key or the start
+    /// of a program somewhere new, so the keeper holds it until a person
+    /// types `word`. Show the person `means` and the word, and send what
+    /// they type in a [`ConfirmChange`].
+    ///
+    /// This answer is for a person's eyes. It must never be returned to a
+    /// model through a tool or put into a conversation: a model that reads
+    /// the word could ask for it to be sent. Only [`Caller::Person`]
+    /// receives it; the model and the program are refused such a change.
+    Held {
+        /// Names the held change in the [`ConfirmChange`] that follows.
+        ticket: SettingsTicket,
+        /// The word the person types to go ahead.
+        word: String,
+        /// What the change means, a sentence for each thing it loosens.
+        means: Vec<String>,
     },
 }
 
@@ -332,9 +384,33 @@ pub(crate) struct ConfigKeeper {
     text: String,
     entries: Vec<Setting>,
     /// Changes that arrived while one was being written, oldest first.
-    waiting: VecDeque<(ChangeSettings, OutboundEnvelope)>,
+    /// A change a person confirmed carries what it was judged against.
+    waiting: VecDeque<(ChangeSettings, OutboundEnvelope, Option<Judged>)>,
+    /// A person's change that loosens something, until its word arrives.
+    /// One at a time: a later one takes its place.
+    held: Option<HeldChange>,
     /// The change being written to the file.
     writing: Option<Writing>,
+}
+
+/// What a change was judged against: the keeper's own text by its
+/// revision, and the file as it was read. A word given for a change
+/// counts only while both are what they were.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Judged {
+    revision: u64,
+    /// The file's text, for a change that is to be saved. `None` when
+    /// there is no file yet, or nothing is written.
+    file: Option<String>,
+}
+
+/// A change waiting for a person's word.
+#[derive(Debug)]
+struct HeldChange {
+    ticket: SettingsTicket,
+    word: String,
+    change: ChangeSettings,
+    judged: Judged,
 }
 
 /// A change on its way into the file.
@@ -349,8 +425,18 @@ struct Writing {
 /// The write of the change being saved is over.
 #[acton_message]
 struct Written {
-    /// A note about how it was written, or why it was not.
-    result: Result<Option<String>, String>,
+    result: WriteResult,
+}
+
+#[derive(Debug, Clone)]
+enum WriteResult {
+    /// Written, with a note about how when there is one.
+    Done(Option<String>),
+    /// Not written, and why.
+    Failed(String),
+    /// Not written: it loosens something and has no word yet for what it
+    /// was judged against.
+    Hold { loosens: Loosens, judged: Judged },
 }
 
 /// What a change that passed its checks does next.
@@ -390,15 +476,53 @@ impl ConfigKeeper {
             actor
                 .model
                 .waiting
-                .push_back((ctx.message().clone(), ctx.reply_envelope()));
+                .push_back((ctx.message().clone(), ctx.reply_envelope(), None));
             take_next(actor)
+        });
+        keeper.mutate_on::<ConfirmChange>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let confirm = ctx.message();
+            let refused = |why: &str| SettingsOutcome::Refused {
+                why: why.to_string(),
+            };
+            match actor.model.held.take() {
+                Some(held) if held.ticket == confirm.ticket => {
+                    if held.word != confirm.word.trim() {
+                        let outcome = refused("That is not the word. Nothing was changed.");
+                        return answer(actor, reply, outcome, None);
+                    }
+                    actor
+                        .model
+                        .waiting
+                        .push_back((held.change, reply, Some(held.judged)));
+                    take_next(actor)
+                }
+                other => {
+                    actor.model.held = other;
+                    let outcome = refused("That change is no longer waiting. Nothing was changed.");
+                    answer(actor, reply, outcome, None)
+                }
+            }
+        });
+        keeper.mutate_on_sync::<WithdrawChange>(|actor, ctx| {
+            let waiting = actor.model.held.as_ref().map(|held| &held.ticket);
+            if waiting == Some(&ctx.message().ticket) {
+                actor.model.held = None;
+            }
         });
         keeper.mutate_on::<Written>(|actor, ctx| {
             let Some(writing) = actor.model.writing.take() else {
                 return Reply::ready();
             };
             let done = match &ctx.message().result {
-                Ok(note) => {
+                WriteResult::Hold { loosens, judged } => hold(
+                    actor,
+                    writing.change,
+                    writing.asker,
+                    loosens.clone(),
+                    judged.clone(),
+                ),
+                WriteResult::Done(note) => {
                     let announced = actor.model.apply(&writing.change, writing.after);
                     answer(
                         actor,
@@ -410,7 +534,7 @@ impl ConfigKeeper {
                         Some(announced),
                     )
                 }
-                Err(why) => answer(
+                WriteResult::Failed(why) => answer(
                     actor,
                     writing.asker,
                     SettingsOutcome::Refused {
@@ -620,7 +744,12 @@ fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
 /// `providers.local`, is not a key the rule lists; it is the person's
 /// only when what is under it is, which the keys under it say.
 fn is_the_persons(key: &[String]) -> bool {
-    use crate::cli::project_config::{class_of, Class};
+    use crate::cli::project_config::{class_of, is_section, looser_of, Class, Looser};
+
+    // Whatever a person has to give a word for, nobody else changes.
+    if !is_section(key) && looser_of(key) != Looser::Never {
+        return true;
+    }
 
     let parts: Vec<&str> = key.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -639,7 +768,7 @@ fn is_the_persons(key: &[String]) -> bool {
         // it are checked one by one. Anything else is unknown.
         None => !crate::cli::project_config::CLASSES
             .iter()
-            .any(|(pattern, _)| {
+            .any(|(pattern, _, _)| {
                 let wanted: Vec<&str> = pattern.split('.').collect();
                 wanted.len() > parts.len()
                     && wanted
@@ -658,12 +787,35 @@ type Doing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'st
 fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
     let mut done: Vec<Doing> = Vec::new();
     while actor.model.writing.is_none() {
-        let Some((change, asker)) = actor.model.waiting.pop_front() else {
+        let Some((change, asker, confirmed)) = actor.model.waiting.pop_front() else {
             break;
+        };
+        // A person's change is judged for what it loosens, against what
+        // the keeper holds. One that is saved is judged against the file
+        // too, off the mailbox, with the write.
+        let judge = |after: &str| {
+            let held: toml::Table = actor.model.text.parse().unwrap_or_default();
+            let keys: Vec<Vec<String>> = change
+                .changes
+                .iter()
+                .flat_map(|one| touched(one, &held))
+                .collect();
+            (change.by == Caller::Person)
+                .then(|| loosening::of(&actor.model.text, after, &keys))
+                .flatten()
         };
         match actor.model.check(&change) {
             Err(why) => done.push(answer(actor, asker, SettingsOutcome::Refused { why }, None)),
             Ok(Checked::Apply { after }) => {
+                let judged = Judged {
+                    revision: actor.model.revision,
+                    file: None,
+                };
+                if let Some(loosens) = judge(&after).filter(|_| confirmed.as_ref() != Some(&judged))
+                {
+                    done.push(hold(actor, change, asker, loosens, judged));
+                    continue;
+                }
                 let announced = actor.model.apply(&change, after);
                 let revision = announced.revision;
                 done.push(answer(
@@ -679,6 +831,10 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
             Ok(Checked::Write { file, after }) => {
                 let edits: Vec<Edit> = change.changes.iter().map(SettingChange::edit).collect();
                 let turns = actor.model.turns.clone().unwrap_or_else(Turns::own);
+                let in_force = judge(&after);
+                let person = change.by == Caller::Person;
+                let changes = change.changes.clone();
+                let revision = actor.model.revision;
                 actor.model.writing = Some(Writing {
                     change,
                     after,
@@ -690,9 +846,30 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 // keeper goes on answering reads meanwhile.
                 let keeper = actor.handle().clone();
                 actor.handle().tracker().spawn(async move {
-                    let result = config_file::apply(&turns, &file, &edits)
-                        .await
-                        .map_err(|error| error.to_string());
+                    // What the file holds is what every later run starts
+                    // with, whatever this one is on: a saved change is
+                    // judged against it as well.
+                    let text = tokio::fs::read_to_string(&file).await.ok();
+                    let in_file = text.as_deref().filter(|_| person).and_then(|text| {
+                        let after = config_file::edited(text, &edits).ok()?;
+                        let held: toml::Table = text.parse().ok()?;
+                        let keys: Vec<Vec<String>> =
+                            changes.iter().flat_map(|one| touched(one, &held)).collect();
+                        loosening::of(text, &after, &keys)
+                    });
+                    let judged = Judged {
+                        revision,
+                        file: text,
+                    };
+                    let result = match Loosens::both(in_force, in_file) {
+                        Some(loosens) if confirmed.as_ref() != Some(&judged) => {
+                            WriteResult::Hold { loosens, judged }
+                        }
+                        _ => match config_file::apply(&turns, &file, &edits).await {
+                            Ok(note) => WriteResult::Done(note),
+                            Err(error) => WriteResult::Failed(error.to_string()),
+                        },
+                    };
                     keeper.send(Written { result }).await;
                 });
             }
@@ -703,6 +880,31 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
             one.await;
         }
     })
+}
+
+/// Holds a person's change until its word arrives, and tells them the
+/// word and what the change means. A change held before is dropped: the
+/// person moved on.
+fn hold(
+    actor: &mut ManagedActor<Started, ConfigKeeper>,
+    change: ChangeSettings,
+    asker: OutboundEnvelope,
+    loosens: Loosens,
+    judged: Judged,
+) -> Doing {
+    let ticket = SettingsTicket::new();
+    actor.model.held = Some(HeldChange {
+        ticket: ticket.clone(),
+        word: loosens.word.clone(),
+        change,
+        judged,
+    });
+    let outcome = SettingsOutcome::Held {
+        ticket,
+        word: loosens.word,
+        means: loosens.means,
+    };
+    answer(actor, asker, outcome, None)
 }
 
 /// Answers the asker, then announces the change: by the time anyone hears
@@ -944,6 +1146,221 @@ temperature = 0.7   # warm on purpose
         (ConfigKeeper::spawn(runtime, kept).await, file)
     }
 
+    /// Asks for a change that loosens something and types its word, as
+    /// a person at a front end would.
+    async fn with_its_word(keeper: &ActorHandle, change: ChangeSettings) -> SettingsOutcome {
+        let held = keeper.ask(change).await.expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("a change that loosens is held: {held:?}");
+        };
+        keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered")
+    }
+
+    /// Every change the listener has heard announced so far.
+    async fn heard(runtime: &ActorRuntime, listener: &ActorHandle) -> Vec<ConfigChanged> {
+        runtime
+            .broker()
+            .ask(FlushBroadcasts)
+            .await
+            .expect("flushed");
+        let HeardSoFar(heard) = listener.ask(Heard).await.expect("answered");
+        heard
+    }
+
+    fn looser(keep: KeepSetting) -> ChangeSettings {
+        ChangeSettings {
+            changes: vec![SettingChange::set(["cli", "approval"], "auto")],
+            keep,
+            by: Caller::Person,
+        }
+    }
+
+    /// A person's change that loosens something is not made when it is
+    /// asked for. The keeper names a word and what the change means,
+    /// changes nothing, and makes the change when the word arrives with
+    /// its ticket. Another word, another ticket or a withdrawn change
+    /// makes nothing.
+    #[tokio::test]
+    async fn a_change_that_loosens_waits_for_the_persons_word() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let listener = listener(&mut runtime).await;
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), COMMENTED).await;
+
+        let held = keeper
+            .ask(looser(KeepSetting::Saved))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } = held
+        else {
+            panic!("approving everything is held: {held:?}");
+        };
+        assert_eq!(word, "auto");
+        assert!(means[0].contains("holds the model back less"), "{means:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), COMMENTED);
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        assert_eq!(settings.revision, 0);
+        assert!(heard(&runtime, &listener).await.is_empty());
+
+        // Not the word.
+        let wrong = keeper
+            .ask(ConfirmChange {
+                ticket: ticket.clone(),
+                word: "yes".to_string(),
+            })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(&wrong, SettingsOutcome::Refused { why } if why.contains("not the word")),
+            "{wrong:?}"
+        );
+        // And the ticket is spent with it.
+        let spent = keeper
+            .ask(ConfirmChange {
+                ticket,
+                word: word.clone(),
+            })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(&spent, SettingsOutcome::Refused { why } if why.contains("no longer waiting")),
+            "{spent:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), COMMENTED);
+
+        // Withdrawn, it cannot be confirmed.
+        let held = keeper
+            .ask(looser(KeepSetting::Saved))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("held again: {held:?}");
+        };
+        keeper
+            .send(WithdrawChange {
+                ticket: ticket.clone(),
+            })
+            .await;
+        let gone = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(matches!(gone, SettingsOutcome::Refused { .. }), "{gone:?}");
+
+        // With its word it is made, written and announced.
+        let made = with_its_word(&keeper, looser(KeepSetting::Saved)).await;
+        assert!(matches!(made, SettingsOutcome::Changed { .. }), "{made:?}");
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(written.contains("approval = \"auto\""), "{written}");
+        assert_eq!(heard(&runtime, &listener).await.len(), 1);
+
+        // What holds the model back more needs no word.
+        let stricter = ChangeSettings::saved(
+            [SettingChange::set(["cli", "approval"], "deny")],
+            Caller::Person,
+        );
+        let outcome = keeper.ask(stricter).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A saved change replaces what the file holds, which every later
+    /// run starts with. This run was started on `auto` over a file that
+    /// refuses everything: saving `ask` holds this run back more and
+    /// loosens the file, so it waits for its word.
+    #[tokio::test]
+    async fn a_saved_change_is_judged_against_the_file_too() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let on_auto = format!("{COMMENTED}\n[cli]\napproval = \"auto\"\n");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &on_auto).await;
+        let strict = format!("{COMMENTED}\n[cli]\napproval = \"deny\"\n");
+        std::fs::write(&file, &strict).expect("written");
+        let ask = |keep| ChangeSettings {
+            changes: vec![SettingChange::set(["cli", "approval"], "ask")],
+            keep,
+            by: Caller::Person,
+        };
+
+        let held = keeper.ask(ask(KeepSetting::Saved)).await.expect("answered");
+        assert!(
+            matches!(&held, SettingsOutcome::Held { word, .. } if word == "ask"),
+            "{held:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), strict);
+
+        // For this run alone it only holds back more.
+        let here = keeper
+            .ask(ask(KeepSetting::ThisRun))
+            .await
+            .expect("answered");
+        assert!(matches!(here, SettingsOutcome::Changed { .. }), "{here:?}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A word is given for a change as it was judged. When the file has
+    /// changed since, the word does not carry over: the change is judged
+    /// again and held under a new ticket.
+    #[tokio::test]
+    async fn a_word_counts_only_for_what_the_change_was_judged_against() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), COMMENTED).await;
+
+        let held = keeper
+            .ask(looser(KeepSetting::Saved))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("held: {held:?}");
+        };
+        // Someone edits the file while the question is up.
+        let edited = format!("{COMMENTED}\n# edited meanwhile\n");
+        std::fs::write(&file, &edited).expect("written");
+        let again = keeper
+            .ask(ConfirmChange {
+                ticket: ticket.clone(),
+                word: word.clone(),
+            })
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held { ticket: fresh, .. } = &again else {
+            panic!("judged again and held: {again:?}");
+        };
+        assert_ne!(*fresh, ticket);
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), edited);
+
+        // The same when the keeper's own settings moved on in between.
+        let held = keeper
+            .ask(looser(KeepSetting::ThisRun))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("held: {held:?}");
+        };
+        let outcome = keeper.ask(cooler(Caller::Model)).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let again = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(matches!(again, SettingsOutcome::Held { .. }), "{again:?}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     fn cooler(by: Caller) -> ChangeSettings {
         ChangeSettings::saved(
             [SettingChange::set(
@@ -1180,12 +1597,12 @@ temperature = 0.7   # warm on purpose
             "{written}"
         );
 
-        // The same from a person is made: the front end vouches for it.
+        // The same from a person is made, once they have typed its word.
         let asked = ChangeSettings::for_this_run(
             [SettingChange::set(["cli", "approval"], "auto")],
             Caller::Person,
         );
-        let outcome = keeper.ask(asked).await.expect("answered");
+        let outcome = with_its_word(&keeper, asked).await;
         assert!(
             matches!(outcome, SettingsOutcome::Changed { .. }),
             "{outcome:?}"
@@ -1437,7 +1854,15 @@ PATH = "/usr/bin"
             ],
             Caller::Person,
         );
-        let outcome = keeper.ask(change).await.expect("answered");
+        // The address leaves the machine, so it waits for a word, and
+        // what the person is shown names the host without the password.
+        let held = keeper.ask(change.clone()).await.expect("answered");
+        let SettingsOutcome::Held { means, .. } = &held else {
+            panic!("an address beyond the network is held: {held:?}");
+        };
+        assert!(means[0].contains("llm.example.com"), "{means:?}");
+        assert!(!format!("{held:?}").contains("hunter7"), "{held:?}");
+        let outcome = with_its_word(&keeper, change).await;
         assert!(
             matches!(outcome, SettingsOutcome::Changed { .. }),
             "{outcome:?}"

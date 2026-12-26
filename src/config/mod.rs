@@ -85,14 +85,15 @@
 
 mod file;
 pub(crate) mod keeper;
+mod loosening;
 mod types;
 
 // Re-export file loading functions
 pub use file::{from_path, from_str, load, search_paths, xdg_config_dir};
 
 pub use keeper::{
-    Caller, ChangeSettings, ConfigChanged, KeepSetting, ReadSettings, Setting, SettingChange,
-    Settings, SettingsOutcome,
+    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,
+    SettingChange, Settings, SettingsOutcome, WithdrawChange,
 };
 
 // Re-export types
