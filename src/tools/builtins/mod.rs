@@ -105,6 +105,11 @@ pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub(crate) use latest_release::release_page;
 pub use latest_release::{LatestReleaseTool, LATEST_RELEASE_TOOL};
+
+/// The tools whose answers change from day to day: a search, and the
+/// latest release of a project. A job has one only when it names it, so
+/// that it runs the same on any day.
+pub(crate) const CHANGES_BY_THE_DAY: [&str; 2] = [WEB_SEARCH_TOOL, LATEST_RELEASE_TOOL];
 pub use list_directory::ListDirectoryTool;
 pub use read_file::ReadFileTool;
 pub(crate) use update_plan::mark_unchanged_plan;

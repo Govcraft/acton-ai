@@ -85,7 +85,7 @@ struct Earlier {
     content: String,
 }
 
-/// Where a case came from. `eval` does not read it.
+/// Where a case came from. `eval` reads only `live_tools` of it.
 #[derive(Debug, Serialize)]
 struct Origin {
     /// The id of the run the input was taken from.
@@ -105,6 +105,10 @@ struct Origin {
     /// The id of the setup the run was made with, when its record has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup: Option<String>,
+    /// The tools that run called whose answers change from day to day.
+    /// `eval` reads this, to say when it runs the case without them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    live_tools: Vec<String>,
 }
 
 /// A value of a record as text, unless it is missing or empty.
@@ -125,9 +129,11 @@ struct Made {
     generated: usize,
     /// How many images the run was sent, which a case cannot hold.
     images: usize,
-    /// Whether a chat turn searched the web, which `eval chat` does not
+    /// The [tools whose answers change from day to
+    /// day](crate::tools::builtins::CHANGES_BY_THE_DAY) that a chat turn
+    /// called, which `eval chat` does not
     /// offer.
-    searched: bool,
+    live: Vec<String>,
 }
 
 /// What shapes a case besides the record.
@@ -206,6 +212,21 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
         })
         .collect();
 
+    // In the order the tools are listed, each once, however often called.
+    let live: Vec<String> = if meta["command"].as_str() == Some("chat") {
+        crate::tools::builtins::CHANGES_BY_THE_DAY
+            .into_iter()
+            .filter(|tool| {
+                record["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| call["name"].as_str() == Some(tool))
+                })
+            })
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     Ok(Made {
         case: NewCase {
             id,
@@ -220,17 +241,13 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
                 provider: named(&record["rounds"][0]["provider"]),
                 model: named(&record["rounds"][0]["model"]),
                 setup: named(&meta["setup"]["id"]),
+                live_tools: live.clone(),
             },
         },
         removed,
         generated,
         images: images_in(&record["rounds"][0]),
-        searched: meta["command"].as_str() == Some("chat")
-            && record["tool_calls"].as_array().is_some_and(|calls| {
-                calls.iter().any(|call| {
-                    call["name"].as_str() == Some(crate::tools::builtins::WEB_SEARCH_TOOL)
-                })
-            }),
+        live,
     })
 }
 
@@ -435,11 +452,12 @@ impl RecordedTurn {
 
     /// The turn as a case to run again beside the chat, with what it was
     /// sent as recorded: the case is run and not written anywhere. Also
-    /// says whether the turn searched the web, which a run again does not.
+    /// names the tools the turn called whose answers change from day to
+    /// day, which a run again does not have.
     pub(super) fn as_a_case(
         &self,
         expect: Option<&Value>,
-    ) -> Result<(dataset::Case, bool), String> {
+    ) -> Result<(dataset::Case, Vec<String>), String> {
         let made = from_record(
             &self.record,
             &Shape {
@@ -454,7 +472,7 @@ impl RecordedTurn {
             .into_iter()
             .next()
             .ok_or_else(|| "the turn made no case".to_string())?;
-        Ok((case, made.searched))
+        Ok((case, made.live))
     }
 
     /// Adds the turn to the dataset at `path` as a case that makes the
@@ -606,13 +624,19 @@ fn notes(dataset: Option<&Path>, made: &Made, cases: Option<usize>) -> Vec<Strin
             made.images
         ));
     }
-    if made.searched {
-        notes.push(
-            "this turn searched the web. `eval chat` does not offer web_search, because what \
-             a search returns changes from day to day, so the case runs without it. To run \
-             it with search, define a job named chat whose tools name web_search"
-                .to_string(),
-        );
+    if !made.live.is_empty() {
+        let tools = made.live.join(" and ");
+        notes.push(format!(
+            "this turn called {tools}. `eval chat` does not offer {}, because what {} \
+             changes from day to day, so the case runs without. To run it with, define a \
+             job named chat whose tools name {tools}",
+            if made.live.len() == 1 { "it" } else { "them" },
+            if made.live.len() == 1 {
+                "it returns"
+            } else {
+                "they return"
+            },
+        ));
     }
     notes.push(
         "the case holds what the run was given, private data included. Read it before you \
@@ -832,16 +856,20 @@ mod tests {
             "messages_carried": 0,
             "messages_added": [{ "role": "user", "content": "Where is my refund?" }]
         }]);
-        assert!(!made(&record, &CLEANED).searched);
+        assert!(made(&record, &CLEANED).live.is_empty());
 
         record["tool_calls"] = json!([{ "name": "web_search", "result": { "ok": "…" } }]);
         let made = made(&record, &CLEANED);
-        assert!(made.searched);
+        assert_eq!(made.live, ["web_search"]);
+        assert_eq!(
+            serde_json::to_value(&made.case).expect("a case")["meta"]["live_tools"],
+            json!(["web_search"])
+        );
         let notes = notes(None, &made, None);
         assert!(
             notes
                 .iter()
-                .any(|note| note.contains("does not offer web_search")),
+                .any(|note| note.contains("called web_search. `eval chat` does not offer it")),
             "{notes:?}"
         );
     }
