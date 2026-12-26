@@ -193,7 +193,7 @@ pub(crate) fn beside_a_kept_out_folder(
         return None;
     }
     Some(format!(
-        "A sign-in is kept below this folder, and no command may read it. Because of that, \
+        "A folder no command may read, such as a sign-in's, is below this one. Because of that, \
          a command here cannot list these folders or create, replace or delete an entry \
          directly in them: {}. Files and folders already in them can be read and changed, \
          and anything can be created inside their subfolders. If the refusal was for one \
@@ -676,10 +676,7 @@ mod tests {
             &denied,
         );
         assert!(said.starts_with("failed to write file: "), "{said}");
-        assert!(
-            said.contains("A sign-in is kept below this folder"),
-            "{said}"
-        );
+        assert!(said.contains("A folder no command may read"), "{said}");
         assert!(said.contains("work in a subfolder"), "{said}");
 
         // In a subfolder beside it, a refusal has some other cause.

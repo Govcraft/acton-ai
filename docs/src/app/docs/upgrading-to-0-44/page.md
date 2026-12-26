@@ -43,11 +43,21 @@ let options = TurnOptions::new().context_sources(given.sources);
 
 **Keep the answers file where the model's tools can't write.** A tool that can write there could answer for the person. The library can't check this, because it doesn't know which folders your tools reach.
 
+**An answer can count in several programs.** `agreements::shared_file()` names the file in which the CLI keeps the person's answers. Start `Agreements` on it to share them. An answer decides what the model is told, so keep the model's tools away from the file, on every run and not only on those that ask:
+
+```rust
+if let Some(folder) = agreements::shared_file().as_deref().and_then(Path::parent) {
+    builder = builder.shield_from_tools(folder);
+}
+```
+
+`shield_from_tools` keeps the built-in tools and the sandboxed shell out of a folder. Unlike `keep_tools_out_of` it never refuses a launch, so with the sandbox off a shell command can still reach the folder. `instructions::own_file()` is the path of the person's own `AGENTS.md`.
+
+**Behavior.** An interactive `acton-ai chat` now shows a project's `AGENTS.md` and asks before the model gets it. `chat -m`, piped input, `run-job` and `eval` use it without a question, as before. See [Project instructions](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#project-instructions).
+
 ## Approval questions
 
 A person can now read all of a call before they allow it, and a call that no front end would show in full is refused without asking. The approval desk refuses it for you. An application with its own approval hook should do the same: before it asks, deny a call that `approval::too_long_to_ask` names a reason for. The reason tells the model to make smaller calls. It applies to a call with more than 200,000 bytes of arguments (`Limits::whole_bytes`).
-
-A change the model proposes to a setting is shown in full too. `ProposeSetting::reason` is now the whole reason, up to 2,000 characters, where it was cut at 120. A longer one is refused, and the person is not asked. Where a card has no room for that much, `ProposeSetting::parts(Extent::Short, &limits)` gives each text by its two ends and says in `shortened` that it did. `Extent::Whole` gives all of it.
 
 ## Approvals
 
@@ -139,12 +149,6 @@ A `MemoryStore` says who may write to a session. Send `ClaimSession` before you 
 Programs that share a database share its claims, because the locks are in `session-locks` beside it. Name another folder with `with_session_locks` only for a database that no other program uses.
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
-
-## Commands and other notes in saved chats
-
-`memory::note::read` takes a user message apart: what the person said, and the notes in it by kind, such as a command they ran with its output and ending. See [Let the person run a command](/docs/conversation-management#let-the-person-run-a-command).
-
-`SessionSummary::opening` passes over notes. It is the start of the person's first question, or the first command they ran, as `!cargo test`, when they asked nothing.
 
 ## Setting up a first model
 

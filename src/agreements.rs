@@ -14,7 +14,12 @@
 //! answers are kept. That must be a place the project cannot write to, such
 //! as the person's own configuration folder. Several programs may share one
 //! file: each answer is one line added at the end, and the file is read anew
-//! for each question.
+//! for each question. [`shared_file`] is the one the CLI uses, for a front
+//! end that wants an answer given in one program to count in the other.
+//!
+//! An answer decides which text reaches the model, so a tool the model is
+//! given must not write there. Give the file's folder to
+//! [`ActonAIBuilder::shield_from_tools`](crate::facade::ActonAIBuilder::shield_from_tools).
 //!
 //! Everything here is data. What the person is asked, and in which words, is
 //! the front end's.
@@ -39,6 +44,17 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+/// The file in which one person's answers are kept for every program that
+/// wants to share them: `agreed/files.jsonl` in the person's own acton-ai
+/// configuration folder. `None` on a system without such a folder.
+///
+/// It has a folder to itself, so that tools can be kept out of that folder
+/// and nothing else.
+#[must_use]
+pub fn shared_file() -> Option<PathBuf> {
+    crate::config::xdg_config_dir().map(|folder| folder.join("agreed").join("files.jsonl"))
+}
 
 /// A file as a person was shown it.
 ///

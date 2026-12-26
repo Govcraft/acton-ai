@@ -12,14 +12,13 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::agents_md::{outcome, FileQuestion, Said};
 use super::text::{Line, Tone};
 use crate::approval::desk::Answer;
 use crate::approval::{
     call_parts, fields_text, make_safe, question_fields, ChangeKind, ChangeRow, Extent, Limits,
     QuestionParts, Showing,
 };
-use crate::cli::settings::keeper::SettingQuestion;
-use crate::config::tool::{proposal_parts, ProposalPart, ProposalParts};
 use crate::policy::ToolInvocation;
 
 /// What the person is shown: every argument of the call, by name.
@@ -52,7 +51,7 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     let mut rows = drawn_parts(&parts);
     let whole = whole(invocation);
     if whole.is_some() {
-        rows.push(shortened(WHOLE_CALL));
+        rows.push(Line::of(Tone::Busy, SHORTENED));
     }
     Shown {
         rows,
@@ -64,86 +63,8 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     }
 }
 
-/// What a call and a proposal are called where all of them can be opened.
-pub(super) const WHOLE_CALL: &str = "the whole call";
-pub(super) const WHOLE_PROPOSAL: &str = "the whole request";
-
-/// Said under a question that shows only the ends of something.
-fn shortened(whole: &str) -> Line {
-    Line::of(
-        Tone::Busy,
-        format!("This is not all of it. Ctrl+O opens {whole}."),
-    )
-}
-
-/// How many of the window's rows one value or the reason of a proposal may
-/// take, the last of them for its end.
-const PROPOSAL_ROWS: usize = 4;
-
-/// A change the model proposes to a setting: from what, to what, and the
-/// reason it gives. `room` is how many columns a row has.
-#[must_use]
-pub(super) fn proposal_rows(question: &SettingQuestion, room: usize) -> Shown {
-    let limits = Limits {
-        value_chars: PROPOSAL_ROWS * room,
-        value_tail_chars: room,
-        ..Limits::default()
-    };
-    let parts = |extent| {
-        proposal_parts(
-            &question.from,
-            &question.to,
-            &question.reason,
-            extent,
-            &limits,
-        )
-    };
-    let short = parts(Extent::Short);
-    let mut rows = drawn_proposal(&short);
-    let whole = short
-        .shortened
-        .then(|| drawn_proposal(&parts(Extent::Whole)));
-    if whole.is_some() {
-        rows.push(shortened(WHOLE_PROPOSAL));
-    }
-    Shown {
-        rows,
-        whole_edit: false,
-        whole,
-    }
-}
-
-fn drawn_proposal(parts: &ProposalParts) -> Vec<Line> {
-    let mut change = Line::of(Tone::Dim, "from ");
-    push_part(&mut change, Tone::Plain, &parts.now);
-    change.push(Tone::Dim, " to ");
-    push_part(&mut change, Tone::Strong, &parts.proposed);
-    let mut rows = vec![change];
-    if parts.reason != ProposalPart::Whole(String::new()) {
-        // The model's own words, marked as such.
-        let mut reason = Line::of(Tone::Dim, "its reason: ");
-        push_part(&mut reason, Tone::Dim, &parts.reason);
-        rows.push(reason);
-    }
-    rows
-}
-
-fn push_part(line: &mut Line, tone: Tone, part: &ProposalPart) {
-    match part {
-        ProposalPart::Whole(text) => line.push(tone, text.clone()),
-        ProposalPart::Ends(cut) => {
-            line.push(tone, cut.start.clone());
-            line.push(
-                Tone::Busy,
-                format!(
-                    " [... {} of {} characters not shown ...] ",
-                    cut.hidden, cut.total
-                ),
-            );
-            line.push(tone, cut.end.clone());
-        }
-    }
-}
+/// Said under a call that the question shows only the ends of.
+const SHORTENED: &str = "This is not all of it. Ctrl+O opens the whole call.";
 
 fn parts(invocation: &ToolInvocation, extent: Extent) -> QuestionParts {
     call_parts(
@@ -331,7 +252,7 @@ fn choices(shortened: bool) -> &'static str {
 }
 
 fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool) -> Answer {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     let mut stderr = std::io::stderr();
     let indented = preview.replace('\n', "\n    ");
@@ -345,20 +266,9 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
     }
     discard_typed_ahead();
     let answer = loop {
-        if stop.load(Ordering::Relaxed) {
+        let Some(key) = next_key(stop) else {
             break Answer::No;
-        }
-        match event::poll(Duration::from_millis(100)) {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(_) => break Answer::No,
-        }
-        let Ok(Event::Key(key)) = event::read() else {
-            continue;
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'd') if control => break Answer::No,
@@ -396,6 +306,100 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
         }
     );
     answer
+}
+
+/// The next key pressed, or `None` when `stop` is set or the terminal
+/// cannot be read.
+fn next_key(stop: &AtomicBool) -> Option<crossterm::event::KeyEvent> {
+    use crossterm::event::{self, Event, KeyEventKind};
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match event::poll(Duration::from_millis(100)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => return None,
+        }
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => return Some(key),
+            _ => {}
+        }
+    }
+}
+
+/// Shows a project's instruction file on the controlling terminal and waits
+/// for a key. Without a terminal to read, the file is left for later.
+pub(super) async fn ask_about_file(file: FileQuestion) -> Said {
+    let stop = Arc::new(AtomicBool::new(false));
+    let _release = StopOnDrop(Arc::clone(&stop));
+    let reader = Arc::clone(&stop);
+    let read = tokio::task::spawn_blocking(move || read_word(&file, &reader));
+    read.await.unwrap_or(Said::Later)
+}
+
+fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut stderr = std::io::stderr();
+    let keys = if file.whole.is_some() {
+        "  Use it? [y] yes   [n] leave it out   [esc] later   [w] show the whole file  "
+    } else {
+        "  Use it? [y] yes   [n] leave it out   [esc] later  "
+    };
+    let _ = write!(stderr, "\n  AGENTS.md {}\n", file.why);
+    for place in &file.places {
+        let _ = writeln!(stderr, "    {place}");
+    }
+    for line in &file.text {
+        let _ = writeln!(stderr, "    | {line}");
+    }
+    if file.whole.is_some() {
+        let _ = writeln!(stderr, "    This is not all of it.");
+    }
+    let _ = write!(stderr, "{keys}");
+    let _ = stderr.flush();
+
+    if crossterm::terminal::enable_raw_mode().is_err() {
+        let _ = writeln!(stderr, "later (cannot read the terminal)");
+        return Said::Later;
+    }
+    discard_typed_ahead();
+    let said = loop {
+        let Some(key) = next_key(stop) else {
+            break Said::Later;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => break Said::Later,
+            KeyCode::Char('c' | 'd') if control => break Said::Later,
+            KeyCode::Char(_) if control => {}
+            KeyCode::Char('y' | 'Y') => break Said::Use,
+            KeyCode::Char('n' | 'N') => break Said::LeaveOut,
+            KeyCode::Char('w' | 'W') => {
+                let Some(whole) = &file.whole else { continue };
+                // Raw mode would leave each line where the last one ended.
+                let _ = crossterm::terminal::disable_raw_mode();
+                let _ = writeln!(stderr, "whole file\n");
+                for line in whole {
+                    let _ = writeln!(stderr, "    | {line}");
+                }
+                let _ = write!(stderr, "\n{keys}");
+                let _ = stderr.flush();
+                if crossterm::terminal::enable_raw_mode().is_err() {
+                    let _ = writeln!(stderr, "later (cannot read the terminal)");
+                    return Said::Later;
+                }
+                // Only a key pressed after all of it was shown answers.
+                discard_typed_ahead();
+            }
+            _ => {}
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = writeln!(stderr, "\n  {}", outcome(said, file.answered));
+    said
 }
 
 #[cfg(test)]
@@ -542,13 +546,7 @@ mod tests {
         assert_eq!(rows.len(), 1 + CHANGE_ROWS + 2);
         assert_eq!(rows[1], "+ line 1");
         assert_eq!(rows[61], "[... 120 of 200 lines not shown ...]");
-        assert_eq!(
-            rows[rows.len() - 2..],
-            [
-                "+ line 200",
-                "This is not all of it. Ctrl+O opens the whole call."
-            ]
-        );
+        assert_eq!(rows[rows.len() - 2..], ["+ line 200", SHORTENED]);
     }
 
     #[test]

@@ -148,6 +148,13 @@ pub struct AgentInstructions {
     left_out: Vec<LeftOutInstructions>,
 }
 
+/// Where a person's own instructions are by custom, whether or not there are
+/// any: `~/.agents/AGENTS.md`. `None` without a home folder.
+#[must_use]
+pub fn own_file() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".agents").join(INSTRUCTIONS_FILE))
+}
+
 impl AgentInstructions {
     /// Discovers instructions for `working_directory`.
     ///
@@ -165,8 +172,7 @@ impl AgentInstructions {
     pub fn discover(working_directory: impl AsRef<Path>) -> Result<Self, InstructionsError> {
         let working_directory = canonical_directory(working_directory.as_ref())?;
         let workspace_root = find_workspace_root(&working_directory);
-        let user_file = dirs::home_dir().map(|home| home.join(".agents").join(INSTRUCTIONS_FILE));
-        Self::discover_with_root(&working_directory, &workspace_root, user_file.as_deref())
+        Self::discover_with_root(&working_directory, &workspace_root, own_file().as_deref())
     }
 
     /// Discovers instructions within an explicit workspace boundary.

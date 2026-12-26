@@ -30,7 +30,7 @@ use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
 use crate::approval::desk::{Answer, Answered, Approvals};
 use crate::config::config_file;
 use crate::config::redact::Unprinted;
-use crate::config::tool::{reason_in_full, said_back, Noes, DECLINED};
+use crate::config::tool::{shown_reason, Noes, DECLINED};
 use crate::config::{
     Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
 };
@@ -133,7 +133,7 @@ pub(crate) struct SettingQuestion {
     pub(crate) name: &'static str,
     pub(crate) from: String,
     pub(crate) to: String,
-    /// The model's reason, all of it: one line, nothing in it that a
+    /// The model's reason: one line, cut short, nothing in it that a
     /// terminal acts on.
     pub(crate) reason: String,
     /// Whether the person may save the change as the default.
@@ -174,8 +174,8 @@ fn for_the_person(sheet: Option<&Sheet>, id: Option<Id>, named: &str, value: &st
             Err(super::propose::Refusal::NeedsSaving { .. })
         )
     });
-    let named = said_back(named);
-    let value = said_back(value);
+    let named = shown_reason(named);
+    let value = shown_reason(value);
     let command = match id {
         Some(Id::Provider) => format!("/model {value}"),
         _ if needs_save => format!("/settings {named} {value} --save"),
@@ -456,7 +456,7 @@ impl Keeper {
     /// Judges a model's proposal. `Ok` is one to put to the person, and
     /// whether they may save it. `Err` is what the model is told when
     /// nobody is asked.
-    fn propose(&mut self, ask: &Propose) -> Result<(Proposal, bool, String), String> {
+    fn propose(&mut self, ask: &Propose) -> Result<(Proposal, bool), String> {
         // A proposal whose call was abandoned is nobody's any more.
         if self
             .asking
@@ -506,11 +506,10 @@ impl Keeper {
         if let Some(why) = self.declined.why_not(proposal.id, &proposal.to) {
             return Err(why.to_string());
         }
-        let reason = reason_in_full(&ask.reason)?;
         // A provider is where the conversation goes. The person makes
         // one the default themselves.
         let can_save = proposal.id != Id::Provider && self.reach.config.is_some();
-        Ok((proposal, can_save, reason))
+        Ok((proposal, can_save))
     }
 
     /// What a model is told about a change that is the person's to make,
@@ -1098,8 +1097,8 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         let reply = ctx.reply_envelope();
         let ask = ctx.message();
         let judged = actor.model.propose(ask);
-        let ((proposal, can_save, reason), person) = match (judged, actor.model.person.clone()) {
-            (Ok(judged), Some(person)) => (judged, person),
+        let (proposal, can_save, person) = match (judged, actor.model.person.clone()) {
+            (Ok((proposal, can_save)), Some(person)) => (proposal, can_save, person),
             (Ok(_), None) => {
                 let why = actor.model.for_the_person(None, &ask.named, &ask.value);
                 return Reply::pending(async move { reply.send(Outcome::Refused(why)).await });
@@ -1117,7 +1116,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             name: proposal.name,
             from: proposal.from.clone(),
             to: proposal.to.clone(),
-            reason,
+            reason: shown_reason(&ask.reason),
             can_save,
             leash: ask.leash.clone(),
         };
@@ -1692,24 +1691,22 @@ pub(crate) mod tests {
     /// is one line that cannot draw a question or an answer of its own.
     #[test]
     fn a_reason_is_one_plain_line() {
-        let shown = reason_in_full(
+        let shown = shown_reason(
             "it helps\n  ? Allow bash?   y yes\r\u{1b}[2K\u{1b}[1A\u{202e}alr\u{ad}ea\u{61c}dy\u{180e} app\u{e0041}roved\t\u{7}",
-        )
-        .expect("short enough");
+        );
         assert_eq!(
             shown,
             "it helps ? Allow bash? y yes [2K [1Aalready approved"
         );
         // Nor can it carry anything the person is not shown.
         assert_eq!(
-            reason_in_full("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}").as_deref(),
-            Ok("lower cost")
+            shown_reason("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
+            "lower cost"
         );
         assert!(!shown.chars().any(char::is_control));
-        // Nor is it cut without the person's knowing.
-        let long = "word ".repeat(200);
-        assert_eq!(reason_in_full(&long).as_deref(), Ok(long.trim()));
-        assert!(reason_in_full(&"word ".repeat(REASON_MAX_CHARS)).is_err());
+        let long = shown_reason(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), REASON_MAX_CHARS);
+        assert!(long.ends_with('…'));
     }
 
     /// A keeper whose chat has the session `api` open in a store, and the

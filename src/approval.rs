@@ -638,22 +638,6 @@ fn size(arguments: &serde_json::Value) -> usize {
     }
 }
 
-/// The two ends of `text`, `most` characters in all and `tail` of them from
-/// its end. `None` when it is no longer than that.
-pub(crate) fn two_ends(text: &str, most: usize, tail: usize) -> Option<Cut> {
-    let total = text.chars().count();
-    if total <= most {
-        return None;
-    }
-    let tail = tail.min(most);
-    Some(Cut {
-        start: text.chars().take(most - tail).collect(),
-        end: text.chars().skip(total - tail).collect(),
-        hidden: total - most,
-        total,
-    })
-}
-
 /// Shortens what is long, and remembers whether anything was.
 struct Cutter {
     extent: Extent,
@@ -674,9 +658,21 @@ impl Cutter {
     /// The two ends of `text` when it has more than `most` characters and
     /// is to be shortened.
     fn cut(&mut self, text: &str, most: usize, tail: usize) -> Option<Cut> {
-        let cut = two_ends(text, most, tail)?;
+        let total = text.chars().count();
+        if total <= most {
+            return None;
+        }
         self.long = true;
-        (self.extent == Extent::Short).then_some(cut)
+        if self.extent == Extent::Whole {
+            return None;
+        }
+        let tail = tail.min(most);
+        Some(Cut {
+            start: text.chars().take(most - tail).collect(),
+            end: text.chars().skip(total - tail).collect(),
+            hidden: total - most,
+            total,
+        })
     }
 
     /// One argument: a string as written, anything else as JSON.

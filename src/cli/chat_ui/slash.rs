@@ -42,6 +42,8 @@ pub enum SlashAction<'a> {
     /// A command that takes nothing was given something, so it is not
     /// done. Carries the line that says what the command does.
     TakesNothing(&'static str),
+    /// `/agents` — ask about the project's `AGENTS.md` files again.
+    Agents,
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -88,6 +90,8 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/logout" if rest.is_empty() => SlashAction::Logout,
         "/login" => SlashAction::TakesNothing(LOGIN_USAGE),
         "/logout" => SlashAction::TakesNothing(LOGOUT_USAGE),
+        "/agents" if rest.is_empty() => SlashAction::Agents,
+        "/agents" => SlashAction::TakesNothing(AGENTS_USAGE),
         "/exit" | "/quit" | "/q" if rest.is_empty() => SlashAction::Exit,
         "/exit" | "/quit" | "/q" => SlashAction::TakesNothing(EXIT_USAGE),
         other => SlashAction::Unknown(other),
@@ -113,6 +117,10 @@ pub const RECEIPT_USAGE: &str =
 /// What `/exit` is told when it is given anything.
 pub const EXIT_USAGE: &str =
     "/exit ends the session. It takes nothing after it, so the chat is still open.";
+
+/// What `/agents` is told when it is given anything.
+pub const AGENTS_USAGE: &str =
+    "/agents asks about this project's AGENTS.md files again. It takes nothing after it.";
 
 /// What `/login` is told when it is given anything.
 pub const LOGIN_USAGE: &str =
@@ -147,6 +155,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /model NAME       move this session to it, from your next message\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
+     /agents           read this project's AGENTS.md files again, and use them\n  \
+     \x20                 or leave them out\n  \
      /login            sign in with ChatGPT to use your plan, without leaving\n  \
      \x20                 the chat. Esc gives the sign-in up\n  \
      /logout           sign out of ChatGPT on this machine and at OpenAI\n  \
@@ -166,8 +176,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
      Ctrl+C            stop the answer in progress\n  \
-     Ctrl+O            open the whole output of a command, or all of\n  \
-     \x20                 what a question is about, and close it\n  \
+     Ctrl+O            open the whole output of a command, or the whole call\n  \
+     \x20                 a question is about, and close it\n  \
      Ctrl+D            exit";
 
 /// The commands Tab offers, with what each does. One name per command: the
@@ -184,6 +194,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/case", "keep the last turn as a test case"),
     ("/context", "show what the model no longer has"),
     ("/again", "run the last turn several more times"),
+    ("/agents", "use or leave out this project's AGENTS.md"),
     ("/login", "sign in with ChatGPT to use your plan"),
     ("/logout", "sign out of ChatGPT on this machine"),
     ("/exit", "end the session"),

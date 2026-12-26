@@ -35,7 +35,7 @@ use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
-    claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
+    changes_noted, claims_a_change_it_did_not_make, note, ContextWindow, MEMORY_UNCHANGED_NOTE,
 };
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
@@ -55,6 +55,7 @@ use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
 use super::{
+    agents_md::{AgentsDesk, FileQuestion, Said, NOT_USED, NO_FILES},
     flush_new_messages, question, slash, tell_memory_news, PersistCtx, RunOptions, Sent,
     SettingsDesk, Turn,
 };
@@ -114,6 +115,10 @@ struct LiveScreen {
     to_ask: Vec<Ask>,
     /// Where the loop waits for the end of the person's running command.
     command_over: Option<mpsc::Sender<CommandEnded>>,
+    /// Where the loop waits to hear about each instruction file on screen.
+    about_files: HashMap<u64, mpsc::Sender<Said>>,
+    /// How many instruction files were asked about.
+    files_asked: u64,
 }
 
 impl Default for LiveScreen {
@@ -130,6 +135,8 @@ impl Default for LiveScreen {
             opening: None,
             to_ask: Vec::new(),
             command_over: None,
+            about_files: HashMap::new(),
+            files_asked: 0,
         }
     }
 }
@@ -186,6 +193,13 @@ impl LiveScreen {
                 Effect::Answer { ticket, answer } => {
                     if let Some(asker) = self.asked.remove(&ticket) {
                         answers.push((asker, Answered { ticket, answer }));
+                    }
+                }
+                Effect::SaidOfFile { ticket, said } => {
+                    if let Some(loops) = self.about_files.remove(&ticket) {
+                        // It has room for one, and one is what it gets. A
+                        // loop that no longer waits has left the chat.
+                        let _ = loops.try_send(said);
                     }
                 }
                 Effect::Settings(ask) => {
@@ -248,6 +262,14 @@ impl LiveScreen {
 #[acton_message]
 struct AwaitsCommand {
     over: mpsc::Sender<CommandEnded>,
+}
+
+/// From the loop: a project's instruction file waits for the person's word,
+/// which the loop hears at `over`.
+#[acton_message]
+struct AskAboutFile {
+    question: FileQuestion,
+    over: mpsc::Sender<Said>,
 }
 
 /// What the terminal reported since the screen was last told: keys, pastes
@@ -466,7 +488,7 @@ pub(super) async fn run(
         facts,
         settings,
         records,
-        context_sources,
+        agents,
         cases,
         memory,
     } = options;
@@ -560,11 +582,10 @@ pub(super) async fn run(
         persist,
         keeper: keeper.as_ref(),
         records,
-        context_sources,
         memory,
         approvals: approvals.as_ref(),
     };
-    let result = chat.run(&mut heard).await;
+    let result = chat.run(&mut heard, agents).await;
 
     if let Some(ticking) = ticking {
         ticking.cancel();
@@ -602,6 +623,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(model.mail(&own).send())
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
+        // Nobody is left to answer, and the loop is not to wait for it.
+        actor.model.about_files.clear();
         actor.model.signal(Signal::Quit);
     });
     screen.mutate_on::<Tick>(|actor, _ctx| {
@@ -857,6 +880,21 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             actor.model.closed.clone(),
         );
     });
+    // Asked between two turns, by the loop. No call waits meanwhile.
+    screen.mutate_on_sync::<AskAboutFile>(|actor, ctx| {
+        let AskAboutFile { question, over } = ctx.message().clone();
+        question::discard_terminal_input();
+        actor.model.files_asked += 1;
+        // Clear of the approval desk's tickets, which count up from the
+        // bottom, and the settings keeper's, which count down from the top.
+        let ticket = u64::MAX / 2 + actor.model.files_asked;
+        actor.model.about_files.insert(ticket, over);
+        actor
+            .model
+            .screen
+            .asked_file(ticket, &question, actor.model.clock.now());
+        actor.model.settle();
+    });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
         let own = actor.handle().clone();
         let now = actor.model.clock.now();
@@ -971,8 +1009,6 @@ struct Chat<'a> {
     keeper: Option<&'a ActorHandle>,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords<'a>>,
-    /// The instruction files in the chat's system prompt.
-    context_sources: Vec<crate::audit::ContextSource>,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
     /// Who owns what the model was told of the project's memory, when it
@@ -1010,10 +1046,16 @@ struct Carried {
     /// turn's is held against. A chat that is taken up again starts with
     /// its last recorded turn's.
     setup: Option<Setup>,
+    /// The project's instruction files, when the chat uses them.
+    agents: Option<AgentsDesk>,
 }
 
 impl Chat<'_> {
-    async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Result<(), ActonAIError> {
+    async fn run(
+        &self,
+        heard: &mut mpsc::Receiver<Signal>,
+        agents: Option<AgentsDesk>,
+    ) -> Result<(), ActonAIError> {
         let mut last_message: Option<String> = None;
         let mut carried = Carried {
             proposed: None,
@@ -1025,6 +1067,7 @@ impl Chat<'_> {
                 Some(records) => records.last_setup().await,
                 None => None,
             },
+            agents,
         };
         // A cap that outlives the process can be partly spent already.
         self.screen
@@ -1033,6 +1076,9 @@ impl Chat<'_> {
                 plans: self.plans().await,
             })
             .await;
+        // Asked before anything is written, so that the first message goes
+        // out with what the person decided.
+        self.settle_files(&mut carried.agents).await;
         loop {
             self.screen.send(Ready).await;
             let text = loop {
@@ -1179,6 +1225,10 @@ impl Chat<'_> {
                         .await;
                     Next::Go
                 }
+                slash::SlashAction::Agents => {
+                    self.agents(&mut carried.agents).await;
+                    Next::Go
+                }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
                     self.say(vec![Line::plain("  ")
@@ -1191,6 +1241,46 @@ impl Chat<'_> {
             };
             if matches!(next, Next::Leave) {
                 return Ok(());
+            }
+        }
+    }
+
+    /// Asks about each instruction file that waits for the person's word.
+    async fn settle_files(&self, agents: &mut Option<AgentsDesk>) {
+        let Some(desk) = agents else { return };
+        while let Some((shown, question)) = desk.next().await {
+            let said = self.ask_about(question).await;
+            if let Some(note) = desk.answered(shown, said).await {
+                self.say(vec![Line::dim(format!("  {note}"))]).await;
+            }
+        }
+    }
+
+    /// Puts one file to the person and waits for their word.
+    async fn ask_about(&self, question: FileQuestion) -> Said {
+        let (over, mut said) = mpsc::channel(1);
+        self.screen.send(AskAboutFile { question, over }).await;
+        // Closed without a word: the terminal is gone.
+        said.recv().await.unwrap_or(Said::Later)
+    }
+
+    /// `/agents`: asks about the project's instruction files again, those
+    /// the person has answered about included.
+    async fn agents(&self, agents: &mut Option<AgentsDesk>) {
+        let Some(desk) = agents else {
+            return self.say(vec![Line::dim(format!("  {NOT_USED}"))]).await;
+        };
+        let files = match desk.all().await {
+            Ok(files) => files,
+            Err(why) => return self.say(vec![refused(why)]).await,
+        };
+        if files.is_empty() {
+            self.say(vec![Line::dim(format!("  {NO_FILES}"))]).await;
+        }
+        for (shown, question) in files {
+            let said = self.ask_about(question).await;
+            if let Some(note) = desk.answered(shown, said).await {
+                self.say(vec![Line::dim(format!("  {note}"))]).await;
             }
         }
     }
@@ -1287,7 +1377,21 @@ impl Chat<'_> {
         carried: &mut Carried,
     ) -> Result<Next, ActonAIError> {
         let content = sent.text;
+        // A file that changed since the last message is shown before this
+        // one goes out.
+        self.settle_files(&mut carried.agents).await;
         self.screen.send(TurnBegan).await;
+        let files = match &mut carried.agents {
+            Some(desk) => {
+                let (files, said) = desk.give(self.conv).await;
+                if !said.is_empty() {
+                    let said = said.into_iter().map(|line| Line::dim(format!("  {line}")));
+                    self.say(said.collect()).await;
+                }
+                files
+            }
+            None => Vec::new(),
+        };
         let news = tell_memory_news(
             self.conv,
             self.memory.as_ref(),
@@ -1300,13 +1404,13 @@ impl Chat<'_> {
         }
 
         let recording = match &self.records {
-            Some(records) => Some(records.begin(content).await),
+            Some(records) => Some(records.begin(content, &files).await),
             None => None,
         };
         let mut options = sent
             .options()
             .stream_to(self.screen)
-            .context_sources(self.context_sources.iter().cloned());
+            .context_sources(files.iter().cloned());
         if let Some(recording) = &recording {
             options = options
                 .record(&recording.recorder)
@@ -1352,7 +1456,7 @@ impl Chat<'_> {
                 // The mode the turn ended under: a change made while it ran
                 // took effect from its next call.
                 let approval = records.approval().await;
-                let meta = records.meta(&turn, content, Some(&end), approval);
+                let meta = records.meta(&turn, content, Some(&end), approval, &files);
                 // The record is read here and written below, once the turn
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {
@@ -2269,16 +2373,21 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
         .enumerate()
         .map(|(index, message)| {
             let text = message.content.to_transcript();
-            // A note is listed as what it is, without the lines and words
-            // it has for the model.
-            let noted = note::read(message)
-                .filter(|said| !said.asks)
-                .and_then(|said| said.notes.into_iter().next());
-            let (who, text) = match noted {
-                Some(Noted::Command(ran)) => ("command".to_string(), ran.to_string()),
-                Some(Noted::MemoryChanged(changes)) => ("memory".to_string(), changes),
-                Some(Noted::Other(other)) => ("note".to_string(), other),
-                None => (message.role.to_string(), text.into_owned()),
+            // A command the person ran is listed as that, without the
+            // lines and words its note has for the model.
+            let notes = if note::only_notes(message) {
+                note::inside(&text)
+            } else {
+                Vec::new()
+            };
+            let ran = notes
+                .first()
+                .and_then(|noted| noted.strip_prefix(shell::NOTE_OPENING));
+            let changed = notes.first().and_then(|noted| changes_noted(noted));
+            let (who, text) = match (ran, changed) {
+                (Some(ran), _) => ("command".to_string(), ran),
+                (None, Some(changed)) => ("memory".to_string(), changed),
+                (None, None) => (message.role.to_string(), &text[..]),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))
@@ -2290,27 +2399,6 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_note_is_listed_as_what_it_is_and_a_question_as_the_users() {
-        let ran = format!("{}\n$ ls\n(no output)\n[exit code 0]", shell::NOTE_OPENING);
-        let listed = history_lines(&[
-            Message::user(note::wrap(&ran)),
-            Message::user(note::wrap("It rains outside.")),
-            Message::user("Shall I go out?"),
-            Message::assistant("Take an umbrella."),
-        ]);
-        let listed: Vec<String> = listed.iter().map(Line::text).collect();
-        assert_eq!(
-            listed,
-            [
-                "    0 command   $ ls (no output) [exit code 0]",
-                "    1 note      It rains outside.",
-                "    2 user      Shall I go out?",
-                "    3 assistant Take an umbrella.",
-            ]
-        );
-    }
 
     #[test]
     fn the_chat_starts_on_an_empty_window_and_what_was_there_is_a_scroll_away() {

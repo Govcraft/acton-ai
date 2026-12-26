@@ -5,7 +5,6 @@ mod mock_llm;
 
 use std::time::Duration;
 
-use acton_ai::memory::note::{self, Noted};
 use acton_ai::prelude::*;
 use acton_ai::shell::{
     command_in, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand,
@@ -116,21 +115,6 @@ async fn an_application_runs_a_command_and_the_model_reads_it_with_the_next_mess
     let question = asked.find("What did it say?").expect("and the question");
     assert!(note < question, "{asked}");
     assert!(asked.contains("$ echo hello there"), "{asked}");
-
-    // A window that opens the saved chat tells the two apart.
-    let history = conversation.history();
-    let ran = note::read(&history[0]).expect("a user message");
-    assert!(!ran.asks);
-    let [Noted::Command(ran)] = ran.notes.as_slice() else {
-        panic!("{ran:?}");
-    };
-    assert_eq!(ran.command, "echo hello there");
-    assert_eq!(ran.printed, "hello there");
-    assert_eq!(ran.ending, Some(Ending::Exited(Some(0))));
-    let asked = note::read(&history[1]).expect("a user message");
-    assert!(asked.asks && asked.notes.is_empty());
-    assert_eq!(asked.words, "What did it say?");
-    assert_eq!(note::read(&history[2]), None, "the answer");
 
     shell.stop().await.expect("the shell stops");
     ai.shutdown().await.expect("a clean shutdown");

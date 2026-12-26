@@ -84,8 +84,8 @@ impl fmt::Display for PathValidationError {
             Self::KeptOut { path } => {
                 write!(
                     f,
-                    "path '{}' is in a folder where a sign-in is kept, which no tool may \
-                     read or change; nothing there is needed for the task",
+                    "path '{}' is in a private folder, such as one a sign-in is kept in, which \
+                     no tool may read or change; nothing there is needed for the task",
                     path.display()
                 )
             }

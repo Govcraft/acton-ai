@@ -3,8 +3,7 @@
 
 use std::collections::VecDeque;
 
-use super::{Ending, RanCommand, Shared, NOTE_OPENING};
-use crate::memory::note::NOTE_CUT;
+use super::{Ending, Shared, NOTE_OPENING};
 
 /// The most the model is given of a command's output, in bytes of whole
 /// lines, however large its window is.
@@ -143,112 +142,24 @@ fn clipped(line: &str, most: usize) -> String {
     format!("{} [... line cut ...]", &line[..end])
 }
 
-/// What stands for the output of a command that printed nothing.
-const NO_OUTPUT: &str = "(no output)";
-
-/// What stands before a command of several lines: how many. What it printed
-/// starts right after it, and nothing else tells the two apart.
-const LINES_BEFORE: &str = "[a command of ";
-const LINES_AFTER: &str = " lines]";
-
-/// How a command that ended by exiting is said to have, around its code.
-const EXIT_BEFORE: &str = "[exit code ";
-const SIGNAL: &str = "[ended by a signal]";
-const STOPPED: &str = "[I stopped it before it finished]";
-const NEEDS_TERMINAL: &str = "[stopped: it needs a whole terminal, which it does not have here]";
-
 /// What the conversation keeps of a command, or `None` when it never ran.
-/// [`read`] takes it apart again.
 pub(super) fn note(command: &str, transcript: &Transcript, ending: &Ending) -> Option<String> {
-    let ended = ended(ending)?;
-    let shown = shown(command, &transcript.text(), &ended);
-    let lines = command.split('\n').count();
-    Some(if lines == 1 {
-        format!("{NOTE_OPENING}\n{shown}")
-    } else {
-        format!("{NOTE_OPENING}\n{LINES_BEFORE}{lines}{LINES_AFTER}\n{shown}")
-    })
-}
-
-/// A command as a terminal shows one, with how it ended below it.
-fn shown(command: &str, printed: &str, ended: &str) -> String {
-    let printed = if printed.is_empty() {
-        NO_OUTPUT
-    } else {
-        printed
-    };
-    format!("$ {command}\n{printed}\n{ended}")
-}
-
-/// The line that says how a command ended. `None` when it never ran.
-fn ended(ending: &Ending) -> Option<String> {
-    Some(match ending {
-        Ending::Exited(Some(code)) => format!("{EXIT_BEFORE}{code}]"),
-        Ending::Exited(None) => SIGNAL.to_string(),
-        Ending::Stopped => STOPPED.to_string(),
-        Ending::NeedsTerminal => NEEDS_TERMINAL.to_string(),
-        Ending::Busy | Ending::Failed(_) => return None,
-    })
-}
-
-/// How a command ended, from the line that says so.
-fn read_ending(line: &str) -> Option<Ending> {
-    match line {
-        SIGNAL => Some(Ending::Exited(None)),
-        STOPPED => Some(Ending::Stopped),
-        NEEDS_TERMINAL => Some(Ending::NeedsTerminal),
-        other => {
-            let code = other.strip_prefix(EXIT_BEFORE)?.strip_suffix(']')?;
-            code.parse().ok().map(|code| Ending::Exited(Some(code)))
+    let ended = match ending {
+        Ending::Exited(Some(code)) => format!("[exit code {code}]"),
+        Ending::Exited(None) => "[ended by a signal]".to_string(),
+        Ending::Stopped => "[I stopped it before it finished]".to_string(),
+        Ending::NeedsTerminal => {
+            "[stopped: it needs a whole terminal, which it does not have here]".to_string()
         }
-    }
-}
-
-/// Reads back what [`note`] wrote. `None` when `noted` is about something
-/// else.
-pub(super) fn read(noted: &str) -> Option<RanCommand> {
-    let rest = noted.strip_prefix(NOTE_OPENING)?.strip_prefix('\n')?;
-    // A note longer than its conversation takes was cut from the end.
-    let (rest, cut) = match rest.strip_suffix(NOTE_CUT) {
-        Some(kept) => (kept.trim_end_matches('\n'), true),
-        None => (rest, false),
+        Ending::Busy | Ending::Failed(_) => return None,
     };
-    let several = rest.split_once('\n').and_then(|(first, after)| {
-        let count = first
-            .strip_prefix(LINES_BEFORE)?
-            .strip_suffix(LINES_AFTER)?;
-        Some((count.parse::<usize>().ok()?, after))
-    });
-    let (count, rest) = several.unwrap_or((1, rest));
-    let mut lines = rest.strip_prefix("$ ")?.split('\n');
-    let command: Vec<&str> = lines.by_ref().take(count).collect();
-    let mut printed: Vec<&str> = lines.collect();
-    let ending = if cut {
-        printed.push(NOTE_CUT);
-        None
+    let printed = transcript.text();
+    let printed = if printed.is_empty() {
+        "(no output)"
     } else {
-        printed.last().copied().and_then(read_ending)
+        printed.as_str()
     };
-    if ending.is_some() {
-        printed.pop();
-    }
-    let printed = printed.join("\n");
-    Some(RanCommand {
-        command: command.join("\n"),
-        printed: if printed == NO_OUTPUT {
-            String::new()
-        } else {
-            printed
-        },
-        ending,
-    })
-}
-
-impl std::fmt::Display for RanCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ended = self.ending.as_ref().and_then(ended).unwrap_or_default();
-        f.write_str(shown(&self.command, &self.printed, &ended).trim_end())
-    }
+    Some(format!("{NOTE_OPENING}\n$ {command}\n{printed}\n{ended}"))
 }
 
 #[cfg(test)]
@@ -323,62 +234,5 @@ mod tests {
         let nothing = Transcript::default();
         assert_eq!(note("ls", &nothing, &Ending::Busy), None);
         assert_eq!(note("ls", &nothing, &Ending::Failed("no".into())), None);
-    }
-
-    fn transcript(printed: &str) -> Transcript {
-        let mut transcript = Transcript::default();
-        for line in printed.lines() {
-            transcript.push(line);
-        }
-        transcript
-    }
-
-    #[test]
-    fn a_note_reads_back_as_what_ran_what_it_printed_and_how_it_ended() {
-        let endings = [
-            Ending::Exited(Some(0)),
-            Ending::Exited(Some(-1)),
-            Ending::Exited(None),
-            Ending::Stopped,
-            Ending::NeedsTerminal,
-        ];
-        let commands = ["ls -la", "for x in a b; do\n  echo $x\ndone"];
-        // Output can look like any part of the note.
-        let outputs = [
-            "",
-            "one",
-            "\nafter a blank\n\nline",
-            "$ ls\n[a command of 2 lines]\n[exit code 7]",
-        ];
-        for ending in &endings {
-            for command in commands {
-                for printed in outputs {
-                    let noted = note(command, &transcript(printed), ending).expect("a note");
-                    let ran = read(&noted).expect("a command's note");
-                    assert_eq!(ran.command, command, "{noted}");
-                    assert_eq!(ran.printed, printed, "{noted}");
-                    assert_eq!(ran.ending.as_ref(), Some(ending), "{noted}");
-                }
-            }
-        }
-        assert_eq!(read("I ran the tests myself."), None);
-        assert_eq!(read(""), None);
-    }
-
-    #[test]
-    fn a_note_that_was_cut_says_no_more_than_it_has() {
-        let noted = note("cat log", &transcript("one\ntwo"), &Ending::Stopped).expect("a note");
-        let kept = &noted[..noted.find("two").expect("the second line")];
-        let ran = read(&format!("{kept}{NOTE_CUT}")).expect("a command's note");
-        assert_eq!(ran.command, "cat log");
-        assert_eq!(ran.printed, format!("one\n{NOTE_CUT}"));
-        assert_eq!(ran.ending, None);
-    }
-
-    #[test]
-    fn a_command_read_back_shows_as_a_terminal_does() {
-        let noted = note("true", &transcript(""), &Ending::Exited(Some(0))).expect("a note");
-        let ran = read(&noted).expect("a command's note");
-        assert_eq!(ran.to_string(), "$ true\n(no output)\n[exit code 0]");
     }
 }

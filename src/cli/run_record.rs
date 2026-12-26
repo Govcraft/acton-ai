@@ -9,6 +9,7 @@
 //! The files are written while the run goes as well as when it ends, by one
 //! actor that owns them, so a run that is killed leaves them as they stood.
 
+use crate::audit::ContextSource;
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
@@ -667,7 +668,7 @@ pub(super) struct Settings {
     sandbox: bool,
     /// The `AGENTS.md` files that joined the system prompt: path and
     /// content hash. Their text is in the first message.
-    instruction_files: Vec<crate::audit::ContextSource>,
+    instruction_files: Vec<ContextSource>,
     /// The project's saved facts that joined the system prompt: which
     /// project, which facts and a hash of the text. Their text is in the
     /// first message. Absent for a run that was told none.
@@ -741,11 +742,12 @@ pub(super) enum ChatTurnEnd<'a> {
 impl ChatRecords<'_> {
     /// Starts the record of the turn that `message` opens. The file is
     /// written as the turn goes, so a chat that is killed leaves it.
-    pub(super) async fn begin(&self, message: &str) -> Recording {
+    /// `files` are the instruction files the message goes out with.
+    pub(super) async fn begin(&self, message: &str, files: &[ContextSource]) -> Recording {
         let recording = Recording::of_chat_turn(&self.directory, self.rt).await;
         let approval = self.approval().await;
         recording
-            .keep_as_it_goes(&self.meta(&recording.id, message, None, approval))
+            .keep_as_it_goes(&self.meta(&recording.id, message, None, approval, files))
             .await;
         recording
     }
@@ -765,7 +767,8 @@ impl ChatRecords<'_> {
             Err(failure) => ChatTurnEnd::Failed(failure),
         };
         let approval = self.approval().await;
-        let meta = self.meta(&recording.id, message, Some(&end), approval);
+        let files = self.rt.context_sources();
+        let meta = self.meta(&recording.id, message, Some(&end), approval, &files);
         let kept = match recording.take(&meta).await {
             Ok(taken) => taken.keep(ONE_SHOT_WRITE_WAIT).await.map(|_| ()),
             Err(error) => Err(error),
@@ -880,6 +883,7 @@ impl ChatRecords<'_> {
         message: &'a str,
         end: Option<&ChatTurnEnd<'_>>,
         approval: ApprovalMode,
+        files: &[ContextSource],
     ) -> RunMeta<'a> {
         let (status, error, stop_reason, answer) = match end {
             None => (RunStatus::Running, None, None, None),
@@ -908,6 +912,7 @@ impl ChatRecords<'_> {
             settings: Settings {
                 approval,
                 tool_history: Some(self.tool_history),
+                instruction_files: files.to_vec(),
                 ..Settings::of(
                     self.rt,
                     self.trust,

@@ -2564,6 +2564,8 @@ pub struct ActonAIBuilder {
     shell_asked_each_time: bool,
     /// Folders no builtin may read or change.
     kept_out: Vec<PathBuf>,
+    /// The same, for folders that never stop a launch.
+    shielded: Vec<PathBuf>,
     /// Audit settings set programmatically with [`audit`](Self::audit).
     audit: Option<crate::audit::AuditConfig>,
     /// The `[audit]` section, used only when the builder sets none.
@@ -3387,6 +3389,21 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn keep_tools_out_of(mut self, folder: impl Into<PathBuf>) -> Self {
         self.kept_out.push(folder.into());
+        self
+    }
+
+    /// Keeps every built-in tool out of `folder` as
+    /// [`keep_tools_out_of`](Self::keep_tools_out_of) does, and launches
+    /// all the same where the sandbox is off or cannot hold a shell command
+    /// back.
+    ///
+    /// For what a tool must not change and a person may well read, such as
+    /// the folder of [`agreements::shared_file`](crate::agreements::shared_file).
+    /// Without a sandbox a shell command can change any file the person can,
+    /// and that is what a person who turned it off has chosen.
+    #[must_use]
+    pub fn shield_from_tools(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.shielded.push(folder.into());
         self
     }
 
@@ -4869,6 +4886,11 @@ impl ActonAIBuilder {
                 .filter(|folder| folder.is_dir())
                 .find_map(|folder| reaches(&reach, folder).map(|root| (folder.clone(), root)))
         };
+        let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
+        // From here on these are kept out like the others.
+        kept_out.append(&mut self.shielded);
+        kept_out.sort();
+        kept_out.dedup();
         if let SandboxMode::Process(cfg) = &mut self.sandbox_mode {
             cfg.kept_out_paths.extend(kept_out.iter().cloned());
         }
@@ -4922,7 +4944,7 @@ impl ActonAIBuilder {
             }
         };
 
-        // A sign-in inside what the shell is given: the sandbox has to keep
+        // Such a folder inside what the shell is given: the sandbox has to keep
         // the shell out of it, and here it is asked whether it does. Where
         // it does not, only a person reading each command is left.
         let announcer = Announcer::new(self.launch_reporter.take());
@@ -4939,8 +4961,8 @@ impl ActonAIBuilder {
                     return Err(ActonAIError::configuration(
                         "sandbox",
                         format!(
-                            "a sign-in is kept in '{}', or will be once someone signs in, \
-                             inside '{}', and nothing here \
+                            "no tool may read '{}', where a sign-in or something as private is \
+                             kept. It is inside '{}', and nothing here \
                              keeps a shell command out of it: the sandbox is off or cannot \
                              confine a process on this system, and commands run without \
                              being asked about. Turn the sandbox on, ask before each command, \
@@ -4952,25 +4974,26 @@ impl ActonAIBuilder {
                 }
                 if held {
                     announcer.safeguard(&format!(
-                        "A sign-in is kept inside this folder, or will be once someone signs \
-                         in, so commands cannot create or \
-                         list entries directly in '{}' or the folders between it and the \
-                         sign-in. Start in a project folder to work without that limit.",
+                        "No tool may read '{}', which is inside this folder, so commands \
+                         cannot create or list entries directly in '{}' or the folders \
+                         between the two. Start in a project folder to work without that \
+                         limit.",
+                        folder.display(),
                         root.display()
                     ));
                 } else {
-                    announcer.safeguard(
-                        "A sign-in is kept inside this folder, or will be once someone signs \
-                         in, and the sandbox does not keep commands out of it here, so every \
-                         shell command will be asked about.",
-                    );
+                    announcer.safeguard(&format!(
+                        "No tool may read '{}', which is inside this folder, and the sandbox \
+                         does not keep commands out of it here, so every shell command will be \
+                         asked about.",
+                        folder.display()
+                    ));
                 }
                 !held
             }
             _ => {
                 // Outside the workspace the sandbox keeps commands away
                 // from it. Without one, nothing does, anywhere.
-                let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
                 if has_shell && sign_in_exists && sandbox_factory.is_none() {
                     // A host that asks about each command is told too: the
                     // question is the only guard, and "always" ends it.

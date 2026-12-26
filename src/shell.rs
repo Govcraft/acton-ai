@@ -161,32 +161,6 @@ pub struct Shared {
     pub left_out: usize,
 }
 
-/// A command the person ran, as a saved conversation holds it: see
-/// [`memory::note::read`](crate::memory::note::read).
-///
-/// Displayed, it reads as in a terminal: the command after a `$`, what it
-/// printed, and how it ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RanCommand {
-    /// The command as it was entered.
-    pub command: String,
-    /// What it printed, as far as the model was given it: without colours,
-    /// and with a line in place of what was left out. Empty when it printed
-    /// nothing.
-    pub printed: String,
-    /// How it came to its end. `None` when the note was cut before it says.
-    pub ending: Option<Ending>,
-}
-
-impl RanCommand {
-    /// The command `noted`, the inside of a note, is the record of. `None`
-    /// when it is about something else.
-    pub(crate) fn read(noted: &str) -> Option<Self> {
-        note::read(noted)
-    }
-}
-
 /// To the shell: run a command the person entered.
 ///
 /// One runs at a time. A command sent while another runs ends at once as

@@ -57,10 +57,6 @@ use crate::providers::ProviderLocation;
 use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::ProposalId;
 
-mod parts;
-
-pub use parts::{proposal_parts, ProposalPart, ProposalParts};
-
 /// How long the proposals actor has to answer a read. It asks the
 /// configuration keeper, which answers from memory.
 const READ_REPLY: Duration = Duration::from_secs(5);
@@ -72,12 +68,8 @@ pub(crate) const PERSON_REPLY: Duration = Duration::from_secs(365 * 24 * 60 * 60
 /// How often an open question checks that its asker is still there.
 const ASKER_CHECK: Duration = Duration::from_secs(5);
 
-/// The longest reason a person is asked to read, in characters. The tool
-/// asks for one short sentence.
-pub(crate) const REASON_MAX_CHARS: usize = 2000;
-
-/// How much of what a model named is said back to it, in characters.
-const SAID_BACK_MAX_CHARS: usize = 120;
+/// The longest reason shown, in characters.
+pub(crate) const REASON_MAX_CHARS: usize = 120;
 
 /// What a model is told when the person said no.
 pub(crate) const DECLINED: &str = "The person said no. Nothing changed. Do not propose this \
@@ -140,34 +132,10 @@ const OWN_COMES_FIRST: &str = "This conversation has a value of its own for the 
 
 const WITHDRAWN: &str = "The proposal was withdrawn. Nothing changed.";
 
-/// A model's reason as a person is shown it, all of it. One too long to
-/// read is an error, which says what the model is told: what a person is
-/// asked by is never cut without their knowing.
-pub(crate) fn reason_in_full(reason: &str) -> Result<String, String> {
-    let plain = on_one_line(reason);
-    let chars = plain.chars().count();
-    if chars > REASON_MAX_CHARS {
-        return Err(format!(
-            "The reason is {chars} characters long, more than a person is asked to read. \
-             Nothing changed, and they were not asked. Give the reason in one short sentence."
-        ));
-    }
-    Ok(plain)
-}
-
-/// What a model named, to say back to it: one line, cut short.
-pub(crate) fn said_back(named: &str) -> String {
-    let mut plain = on_one_line(named);
-    if plain.chars().count() > SAID_BACK_MAX_CHARS {
-        plain = plain.chars().take(SAID_BACK_MAX_CHARS - 1).collect();
-        plain.push('…');
-    }
-    plain
-}
-
-/// A model's text as one line of printable text, so that it cannot draw a
-/// second question, an answer, or anything else a screen would act on.
-fn on_one_line(reason: &str) -> String {
+/// A model's text as a person is shown it: one line of printable text, so
+/// that it cannot draw a second question, an answer, or anything else a
+/// screen would act on.
+pub(crate) fn shown_reason(reason: &str) -> String {
     let mut plain = String::new();
     for word in reason
         .split(|c: char| c.is_whitespace() || c.is_control())
@@ -177,6 +145,10 @@ fn on_one_line(reason: &str) -> String {
             plain.push(' ');
         }
         plain.extend(word.chars().filter(|c| !cannot_be_seen(*c)));
+    }
+    if plain.chars().count() > REASON_MAX_CHARS {
+        plain = plain.chars().take(REASON_MAX_CHARS - 1).collect();
+        plain.push('…');
     }
     plain
 }
@@ -231,10 +203,8 @@ impl Proposable {
 /// arrives, and nothing changes unless the answer says so.
 ///
 /// Every field but `reason` is the library's own text. `reason` is the
-/// model's, made one printable line and otherwise all of it: show it as the
-/// model's words, never as part of the question. It can take up to 2,000
-/// characters. Where you have no room for that, [`parts`](Self::parts)
-/// shortens it and says so.
+/// model's, made one printable line and cut short: show it as the model's
+/// words, never as part of the question.
 #[acton_message]
 #[non_exhaustive]
 pub struct ProposeSetting {
@@ -948,8 +918,8 @@ impl SettingProposals {
     /// What the model is told about a change that is the person's to make.
     fn for_the_person(&self, named: &str, value: &str, key: Option<Vec<String>>) -> String {
         let unasked = Unasked {
-            setting: said_back(named),
-            value: said_back(value),
+            setting: shown_reason(named),
+            value: shown_reason(value),
             key,
         };
         format!(
@@ -982,7 +952,7 @@ impl SettingProposals {
                 None => Unjudged::Say(format!(
                     "No setting is called `{}`. Nothing changed. Call this tool with no \
                      arguments for the list.",
-                    said_back(named)
+                    shown_reason(named)
                 )),
             });
         };
@@ -1492,10 +1462,6 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                     return close(actor, Proposed::unchanged(why));
                 }
             };
-            let reason = match reason_in_full(&open.reason) {
-                Ok(reason) => reason,
-                Err(why) => return close(actor, Proposed::unchanged(why)),
-            };
             let Some(asker) = actor.model.asker.clone() else {
                 return close(actor, Proposed::unchanged(NOBODY_TO_ASK));
             };
@@ -1509,7 +1475,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                 value: judged.value.clone(),
                 shown_now: judged.shown_now.clone(),
                 shown: judged.shown.clone(),
-                reason,
+                reason: shown_reason(&open.reason),
                 can_save: judged.can_save,
                 conversations_own: judged.conversations_own,
             };
@@ -1661,64 +1627,12 @@ mod tests {
 
     #[test]
     fn a_reason_is_one_printable_line() {
-        assert_eq!(on_one_line("a\n\u{1b}[2Jb \u{202e}c\u{e0041}"), "a [2Jb c");
+        assert_eq!(shown_reason("a\n\u{1b}[2Jb \u{202e}c\u{e0041}"), "a [2Jb c");
         // Nor can it carry anything the person is not shown.
         assert_eq!(
-            on_one_line("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
+            shown_reason("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
             "lower cost"
         );
-        assert_eq!(said_back(&"x".repeat(500)).chars().count(), 120);
-    }
-
-    /// A person is asked by all of the reason or not at all.
-    #[tokio::test]
-    async fn a_reason_is_shown_in_full_or_nobody_is_asked() {
-        let ai = launched("long-reason").await;
-        let (news, mut hears) = tokio::sync::mpsc::unbounded_channel();
-        let mut runtime = ai.runtime().clone();
-        let mut told = runtime.new_actor::<Reasons>();
-        told.model.news = Some(news);
-        told.mutate_on::<ProposeSetting>(|actor, ctx| {
-            let asked = ctx.message();
-            if let Some(news) = &actor.model.news {
-                let _ = news.send(asked.reason.clone());
-            }
-            let answer = ProposalAnswered::new(asked.id.clone(), ProposalAnswer::Declined);
-            let tool = ctx.reply_envelope();
-            Reply::pending(async move { tool.send(answer).await })
-        });
-        let told = told.start().await;
-        let tool = SettingsTool::for_runtime(&ai)
-            .asker(told.clone())
-            .start()
-            .await;
-        let propose = |reason: &str| {
-            tool.executor().execute(json!({"propose": {
-                "setting": "temperature", "value": 0.2, "reason": reason
-            }}))
-        };
-
-        let refused = propose(&"x".repeat(REASON_MAX_CHARS + 1)).await.unwrap();
-        let said = refused["answer"].as_str().unwrap();
-        assert!(
-            said.contains("2001 characters") && said.contains("not asked"),
-            "{said}"
-        );
-        assert!(hears.try_recv().is_err());
-
-        // The refusal was not the person's no, so this one is put to them.
-        let long = "x".repeat(REASON_MAX_CHARS);
-        assert_eq!(propose(&long).await.unwrap()["answer"], DECLINED);
-        assert_eq!(hears.recv().await.unwrap(), long);
-
-        tool.stop().await;
-        told.stop().await.unwrap();
-        ai.shutdown().await.unwrap();
-    }
-
-    /// Hands the test each reason, and says no.
-    #[acton_actor]
-    struct Reasons {
-        news: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        assert_eq!(shown_reason(&"x".repeat(500)).chars().count(), 120);
     }
 }

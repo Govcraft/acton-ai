@@ -119,11 +119,31 @@ tools = ["read_file", "grep", "edit_file", "bash"]
 
 ## Project instructions
 
-The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. Files are read on each run and aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
+The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. They aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
 
-A project's files are sent to the model's provider without a question, so a project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, so look at where `AGENTS.md` leads before you run in a checkout you did not make. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
+**An interactive chat asks first.** The files come from whoever wrote the project, so a chat you type into shows you each one before the model gets it:
 
-A file may be at most 64 KiB, about 16,000 tokens; a larger one is left out whole. A directory, a pipe or a file that isn't UTF-8 text is left out too. The other files are still used, and the run says on stderr which file was left out and why:
+```
+  ? AGENTS.md  from this project has instructions for the model
+      ~/work/app/AGENTS.md
+      │ Run the tests with `make check`.
+
+  ? Use AGENTS.md?   y yes, until it changes   n leave it out   esc later
+```
+
+- `y` uses the file in every chat in this project, and `n` leaves it out, until its text changes or it leads to another file. A changed file is shown again before your next message goes out, also in a chat that is running.
+- Esc leaves it out of this chat only, and the next chat asks again.
+- Of a long file the question shows the start and says so. Ctrl+O opens all of it (`w` at the line prompt).
+- `/agents` asks about the project's files again, to change an answer.
+- Your own `~/.agents/AGENTS.md` is used without a question.
+
+Your answers are kept in `agreed/files.jsonl` under the user configuration folder (`~/.config/acton-ai` on Linux), which other applications built on acton-ai can share. The model's file tools and the sandboxed shell can't read or change that folder on any run. With the sandbox off, a shell command can.
+
+**Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
+
+A project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, and the question names the file it leads to. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
+
+A file may be at most 64 KiB, about 16,000 tokens; a larger one is left out whole. A directory, a pipe or a file that isn't UTF-8 text is left out too. The other files are still used, and the chat or the run says which file was left out and why:
 
 ```
 Left out of the instructions: /work/app/AGENTS.md links to /home/me/notes.txt, which is outside the project
@@ -372,7 +392,7 @@ In the interactive chat, start a line with `!` to run a shell command yourself, 
 The input box changes its mark and colour while it holds a command, and the status row says who will read the output.
 
 - **It runs as you.** The command runs in your shell (`$SHELL`, or `cmd.exe` on Windows), in the workspace, with your environment. The sandbox and the approval step are for the model's calls and don't apply. Only what you enter in the input box runs this way. Text from the model, a tool or a stored session never does.
-- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`, apart from your questions.
+- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`.
 - **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
 - **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
 - **While the model is working**, Enter queues the command like a message, and it runs when the turn ends. Press Esc first to run it now.
