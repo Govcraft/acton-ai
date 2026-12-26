@@ -302,12 +302,11 @@ pub async fn execute<'a>(
 
     // A chat on the pinned screen tells the model how its answers are
     // shown. Like the instruction files, this is said on every run and
-    // never stored with the session: a session resumed in a pipe, or with
-    // colours off, is not told it.
-    let system = if message.is_none() && crate::cli::chat_ui::formats_answers() {
-        with_screen_note(&system)
-    } else {
-        system
+    // never stored with the session: a session resumed in a pipe is not
+    // told it, and one with colours off is told what is true there.
+    let system = match crate::cli::chat_ui::screen_note().filter(|_| message.is_none()) {
+        Some(note) => with_screen_note(&system, note),
+        None => system,
     };
 
     // What earlier chats saved about this project. Like the AGENTS.md
@@ -620,8 +619,7 @@ fn preview(s: &str, max: usize) -> String {
 }
 
 /// A system prompt followed by what the model should know about the screen.
-fn with_screen_note(system: &str) -> String {
-    let note = crate::cli::chat_ui::SCREEN_NOTE;
+fn with_screen_note(system: &str, note: &str) -> String {
     if system.trim().is_empty() {
         note.to_string()
     } else {
@@ -661,10 +659,14 @@ mod tests {
 
     #[test]
     fn the_screen_note_follows_the_prompt_the_operator_wrote() {
-        let told = with_screen_note("Be brief.");
+        let note = crate::cli::chat_ui::SCREEN_NOTE;
+        let told = with_screen_note("Be brief.", note);
         assert!(told.starts_with("Be brief.\n\nDISPLAY: "), "{told}");
         assert!(told.contains("formats Markdown"));
-        assert_eq!(with_screen_note("  "), crate::cli::chat_ui::SCREEN_NOTE);
+        assert_eq!(with_screen_note("  ", note), note);
+        assert!(
+            crate::cli::chat_ui::PLAIN_SCREEN_NOTE.len() < crate::cli::chat_ui::SCREEN_NOTE.len()
+        );
         // Small windows are tight: the note stays a few lines.
         assert!(crate::cli::chat_ui::SCREEN_NOTE.len() < 480);
     }

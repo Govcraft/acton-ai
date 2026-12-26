@@ -801,6 +801,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - With `NO_COLOR` the model is now told how the chat shows things too:
+    its answers as plain text, and only the first and last lines of a
+    command's long output until the person presses Ctrl+O. It used to be
+    told nothing there, and would say "as shown above" about lines the
+    screen had left out.
+  - The line prompt (`ACTON_AI_CHAT_UI=classic`, `TERM=dumb`) no longer
+    passes a model's instructions to the terminal on: a code that clears
+    the window, moves the cursor or renames the window is left out of an
+    answer, also when it arrives cut in two, and the text stays. A piped
+    run and `--message` still print the answer as the model wrote it.
   - While a local server loads the model, and when the model ended up
     with a smaller context window than asked for, the chat says so in a
     plain dim line above its banner. It used to show as a raw log line
