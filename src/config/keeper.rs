@@ -64,9 +64,10 @@
 //! whoever asks: see [`ListSettings`].
 //!
 //! The keeper holds the new value and announces it. Whether it is in
-//! force depends on the actor that uses it. In a chat, the approval mode,
-//! temperature, reasoning effort and provider change at once, through
-//! `/settings` and `/model`. The cost accountant takes the `[budget]`
+//! force depends on the actor that uses it. In a chat, the approval mode
+//! and the provider change at once, through `/settings` and `/model`. The
+//! chat also applies a changed effort or temperature itself, as values of
+//! its conversation. The cost accountant takes the `[budget]`
 //! section when the runtime started with caps from the configuration:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the

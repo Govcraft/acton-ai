@@ -86,9 +86,11 @@ impl Limits {
 /// A runtime's limits changed while it was running.
 ///
 /// Broadcast after a change to the configuration moved a context window,
-/// the summaries policy or a round limit. A turn that had already started
-/// keeps the limits it started with; the next one takes these. Read the
-/// new values from the runtime:
+/// the summaries policy, a round limit, or what a provider sends for
+/// reasoning effort and temperature. A turn that had already started keeps
+/// the limits it started with, and the next one takes these. Effort and
+/// temperature are the exception: they count from the provider's next
+/// request, also in a turn that has started. Read the new limits from the runtime:
 /// [`context_window_for`](super::ActonAI::context_window_for),
 /// [`compaction_for`](super::ActonAI::compaction_for),
 /// [`default_max_tool_rounds`](super::ActonAI::default_max_tool_rounds).
