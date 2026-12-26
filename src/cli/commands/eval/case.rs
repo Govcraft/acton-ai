@@ -11,6 +11,7 @@
 //! read by people who never saw the record.
 
 use super::dataset;
+use crate::cli::commands::run_job::AsRecorded;
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
@@ -418,6 +419,38 @@ impl RecordedTurn {
         named(&self.record["rounds"][0]["provider"])
     }
 
+    /// What the turn's first request was sent with besides its messages.
+    ///
+    /// A turn that reached no model has no request, so its record holds
+    /// neither a prompt nor settings. Settings with a credential replaced
+    /// in them are not what was sent, and count as not on record.
+    pub(crate) fn sent(&self) -> AsRecorded {
+        let first = &self.record["rounds"][0];
+        let messages = first["messages_added"]
+            .as_array()
+            .filter(|_| first["messages_carried"].as_u64() == Some(0));
+        let sampling = match &first["sampling"] {
+            _ if !first.is_object() => None,
+            Value::Null => Some(crate::llm::SamplingParams::default()),
+            sent if sent.to_string().contains(redact::REDACTED) => None,
+            sent => serde_json::from_value(sent.clone()).ok(),
+        };
+        AsRecorded {
+            system: messages.map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"].as_str() == Some("system"))
+                    .map(|message| text_of(&message["content"]))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }),
+            sampling,
+            max_rounds: self.record["meta"]["settings"]["max_tool_rounds"]
+                .as_u64()
+                .and_then(|rounds| usize::try_from(rounds).ok()),
+        }
+    }
+
     /// What the turn answered, when it did.
     fn answer(&self) -> Option<&str> {
         self.record["meta"]["answer"]["text"].as_str()
@@ -688,6 +721,56 @@ fn values(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_turn_was_sent_with_is_read_from_its_first_request() {
+        let sent = |record: Value| RecordedTurn { record }.sent();
+        let round = |messages: Value, sampling: Value| {
+            serde_json::json!({
+                "meta": { "settings": { "max_tool_rounds": 5 } },
+                "rounds": [
+                    { "messages_carried": 0, "messages_added": messages, "sampling": sampling },
+                    { "messages_carried": 2, "sampling": { "temperature": 1.0 } }
+                ]
+            })
+        };
+        let asked = serde_json::json!([
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Hi" }
+        ]);
+
+        let whole = sent(round(
+            asked.clone(),
+            serde_json::json!({ "temperature": 0.3 }),
+        ));
+        assert_eq!(whole.system.as_deref(), Some("Be brief."));
+        assert_eq!(
+            whole.sampling.and_then(|sampling| sampling.temperature),
+            Some(0.3)
+        );
+        assert_eq!(whole.max_rounds, Some(5));
+
+        // A request with no settings and no prompt was sent without them,
+        // which is on record.
+        let bare = sent(round(
+            serde_json::json!([{ "role": "user", "content": "Hi" }]),
+            Value::Null,
+        ));
+        assert_eq!(bare.system.as_deref(), Some(""));
+        assert_eq!(bare.sampling, Some(crate::llm::SamplingParams::default()));
+
+        // A replaced credential is not what was sent, and a turn that
+        // reached no model sent nothing.
+        let replaced = sent(round(
+            asked,
+            serde_json::json!({ "extra_body": { "token": "[redacted]" } }),
+        ));
+        assert_eq!(replaced.sampling, None);
+        assert_eq!(
+            sent(serde_json::json!({ "meta": {}, "rounds": [] })),
+            AsRecorded::default()
+        );
+    }
 
     #[test]
     fn a_second_case_for_a_turn_is_kept_under_a_number() {
