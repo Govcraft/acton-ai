@@ -997,6 +997,7 @@ async fn flush_new_messages(
         asked: asked.to_vec(),
         compactions: records.to_vec(),
         answered: answered.to_vec(),
+        note: None,
     };
     crate::cli::chat_session::save_turn(ctx.store, turn)
         .await
@@ -1111,6 +1112,7 @@ mod tests {
                 agent_id: crate::types::AgentId::new(),
                 system_prompt: None,
                 metadata: None,
+                project: None,
             })
             .await
             .expect("the store answers")
