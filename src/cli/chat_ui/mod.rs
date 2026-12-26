@@ -443,6 +443,9 @@ pub async fn run(
             &msg.summary,
             &theme_for_result,
         );
+        if let Some(hint) = screen::search_setup_hint(msg) {
+            tool_render::render_search_hint(&hint, &theme_for_result);
+        }
     });
 
     // On each new round AFTER the first of a turn, emit a blank line so

@@ -18,6 +18,7 @@ use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
+use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
 use crate::types::TurnId;
 
@@ -924,6 +925,7 @@ impl Screen {
             &result.summary,
             result.output.as_ref(),
         );
+        let view = searched_without_setup(result).unwrap_or(view);
         let (mark, tone) = if view.failed {
             ("✗", Tone::Bad)
         } else {
@@ -2126,6 +2128,37 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
     parts.join(" · ")
 }
 
+/// What to show under a web search that only the person can make work: a
+/// refusal for want of a key, or a key that was refused.
+///
+/// The tool's own words are for the model, which is asked to pass them on
+/// and may not. The person is told here, in words meant for them: what
+/// happened, and what fixes it.
+fn searched_without_setup(result: &LLMStreamToolResult) -> Option<tool_view::View> {
+    let hint = search_setup_hint(result)?;
+    Some(tool_view::View {
+        failed: true,
+        note: String::new(),
+        body: vec![Line::of(Tone::Bad, hint.what), Line::dim(hint.fix)],
+        prose: true,
+        whole: None,
+    })
+}
+
+/// The hint for a finished call, when it is a web search that failed for a
+/// reason setup fixes.
+pub(crate) fn search_setup_hint(result: &LLMStreamToolResult) -> Option<SetupHint> {
+    if result.success || result.tool_name != WEB_SEARCH_TOOL {
+        return None;
+    }
+    let error = result
+        .output
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&result.summary);
+    setup_hint(error)
+}
+
 /// How far the rows a said line wraps onto are set in: under its text,
 /// past its indent and past a mark such as `✗` when it begins with one.
 fn hang_of(line: &Line) -> usize {
@@ -2980,6 +3013,55 @@ mod tests {
         let row = status(&screen, start + Duration::from_secs(246));
         assert!(row.contains("Nothing from the model for 45s"), "{row}");
         assert!(row.contains("esc to stop"), "{row}");
+    }
+
+    /// The model is asked to tell the person how to set a search service
+    /// up, and may not. The chat says it itself, under the call, in words
+    /// for the person and without the model's instructions.
+    #[test]
+    fn a_search_that_needs_setting_up_tells_the_person_how() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.take_effects();
+        let refused = "Tool 'web_search' execution failed: DuckDuckGo refused this search \
+                       because it took it for a robot's. This is not a search that found \
+                       nothing. Do not search again in this turn: it will be refused again.";
+        screen.tool_finished(
+            &LLMStreamToolResult {
+                success: false,
+                summary: "DuckDuckGo refused".to_string(),
+                ..finished("1", "web_search", Some(serde_json::json!(refused)))
+            },
+            now,
+        );
+
+        let said = printed(&screen.take_effects()).join("\n");
+        assert!(said.contains("✗ web_search"), "{said}");
+        assert!(said.contains("Nothing was searched."), "{said}");
+        assert!(
+            said.contains("set TAVILY_API_KEY or BRAVE_API_KEY"),
+            "{said}"
+        );
+        assert!(said.contains("[web_search]"), "{said}");
+        assert!(!said.contains("Do not search again"), "{said}");
+
+        // Any other failure is shown as the tool gave it.
+        screen.tool_finished(
+            &LLMStreamToolResult {
+                success: false,
+                summary: "down".to_string(),
+                ..finished(
+                    "2",
+                    "web_search",
+                    Some(serde_json::json!("the service is down")),
+                )
+            },
+            now,
+        );
+        let said = printed(&screen.take_effects()).join("\n");
+        assert!(said.contains("the service is down"), "{said}");
+        assert!(!said.contains("TAVILY_API_KEY"), "{said}");
     }
 
     #[test]

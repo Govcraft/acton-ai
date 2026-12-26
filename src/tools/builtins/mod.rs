@@ -107,7 +107,8 @@ pub(crate) use update_plan::mark_unchanged_plan;
 pub use update_plan::UpdatePlanTool;
 pub use web_fetch::WebFetchTool;
 pub use web_search::{
-    SearchProvider, WebSearchTool, DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, WEB_SEARCH_TOOL,
+    setup_hint, SearchProvider, SetupHint, WebSearchTool, DEFAULT_SEARCH_RESULTS,
+    MAX_SEARCH_RESULTS, WEB_SEARCH_TOOL,
 };
 pub use write_file::WriteFileTool;
 pub(crate) use write_file::WRITE_FILE_TOOL;
