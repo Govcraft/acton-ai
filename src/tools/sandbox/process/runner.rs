@@ -33,7 +33,26 @@ use crate::tools::{ToolError, ToolExecutorTrait};
 /// ```
 pub fn run_if_sandbox_child() {
     acton_sandbox::run_if_sandbox_child(dispatch);
+    GUARDED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Set once this program has shown that it turns into the sandbox child
+/// when it is started as one.
+static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`run_if_sandbox_child`] has been called in this process.
+///
+/// The process sandbox starts a second copy of the running program. A
+/// program that never made this call would start its whole application
+/// again instead of the one-shot child, so the sandbox refuses to start a
+/// copy until the call has been made.
+#[must_use]
+pub fn child_guard_was_called() -> bool {
+    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What to tell someone whose program has not made the call.
+pub(crate) const GUARD_MISSING: &str = "the sandbox runs a second copy of this program, and     this program has not said it can be one. Call     `acton_ai::tools::sandbox::process::runner::run_if_sandbox_child()` as the first line of     `main`, or switch the sandbox off with `[sandbox] enabled = false`";
 
 /// Whether the sandbox runner can dispatch `tool_name`.
 ///

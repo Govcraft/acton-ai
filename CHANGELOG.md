@@ -92,7 +92,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   default sandbox when the file has no `[sandbox]`, asks before a call that
   can change something unless `[tool_policy]` has an `allow` list, and adds
   the built-in tools. The command line launches through the same call.
-  With no hook from `SafeDefaults::ask`, such calls are refused.
+  With no hook from `SafeDefaults::ask`, such calls are refused. Who is
+  asked is settled at launch from the tool policy in force, and
+  `ActonAI::approval_in_force` reports it.
   `safe_defaults::default_sandbox` is that sandbox.
 - `acton_ai::approval` has what an application needs to ask a person about
   a tool call: `needs_approval(tool)`, `question_parts(&invocation)` (every
@@ -689,6 +691,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `launch()` fails with a configuration error when the process sandbox is
+  on and `main` has not called
+  `tools::sandbox::process::runner::run_if_sandbox_child()`. Such a program
+  started its whole application again for every sandboxed tool call. The
+  same call is refused when a `SandboxedExecution` is used without a
+  runtime. `runner::child_guard_was_called()` reports it.
 - **Breaking:** `StreamToken` has a new field, `turn_id`, and is
   `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
   builds one calls `StreamToken::new(turn_id, text)`.

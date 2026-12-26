@@ -109,6 +109,9 @@ async fn a_downstream_tool_wrapper_executes_under_the_process_sandbox() {
 
 #[tokio::test]
 async fn the_facade_reports_the_builtin_sandbox_routing() {
+    // A program that launches with the sandbox has to make this call first.
+    // It returns at once here: this test never starts a sandbox child.
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
     let ai = ActonAI::builder()
         .app_name("embedder-sandbox-wiring")
         .provider(unused_provider())
@@ -274,6 +277,9 @@ async fn a_tool_the_runner_does_not_support_fails_inside_the_child() {
 
 #[tokio::test]
 async fn a_toml_sandbox_section_reaches_the_running_runtime() {
+    // A program that launches with the sandbox has to make this call first.
+    // It returns at once here: this test never starts a sandbox child.
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("acton-ai.toml");
     std::fs::write(

@@ -7,10 +7,12 @@
 
 mod mock_llm;
 
-use acton_ai::approval::{needs_approval, question_parts, refusal, ChangeKind};
+use acton_ai::approval::{make_safe, needs_approval, question_parts, refusal, ChangeKind};
 use acton_ai::config::ActonAIConfig;
+use acton_ai::policy::ToolPolicy;
 use acton_ai::prelude::*;
-use acton_ai::safe_defaults::SafeDefaults;
+use acton_ai::safe_defaults::{ApprovalInForce, SafeDefaults};
+use acton_ai::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 use mock_llm::{MockServer, Round};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -33,6 +35,12 @@ fn config(server: &MockServer, extra: &str) -> ActonAIConfig {
     toml::from_str(&toml).expect("the configuration parses")
 }
 
+/// A program that launches with the sandbox makes this call first in `main`.
+/// It returns at once here: no test in this file starts a sandbox child.
+fn as_main_does() {
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+}
+
 /// Everything the model was sent as tool results in its second request.
 fn told_the_model(server: &MockServer) -> String {
     let requests = server.requests();
@@ -53,6 +61,7 @@ async fn run(ai: &ActonAI) {
 
 #[tokio::test]
 async fn with_nobody_to_ask_a_change_is_refused_and_the_model_is_told_why() {
+    as_main_does();
     let folder = tempfile::tempdir().expect("a folder");
     let server = model_that_calls(
         "write_file",
@@ -68,6 +77,7 @@ async fn with_nobody_to_ask_a_change_is_refused_and_the_model_is_told_why() {
         .await
         .expect("launches");
     assert_eq!(ai.workspace(), Some(folder.path()));
+    assert_eq!(ai.approval_in_force(), ApprovalInForce::ChangesRefused);
     run(&ai).await;
 
     assert!(!folder.path().join("note.txt").exists());
@@ -85,6 +95,7 @@ async fn with_nobody_to_ask_a_change_is_refused_and_the_model_is_told_why() {
 
 #[tokio::test]
 async fn with_nobody_to_ask_reading_still_runs() {
+    as_main_does();
     let folder = tempfile::tempdir().expect("a folder");
     std::fs::write(folder.path().join("note.txt"), "the words in the note\n").expect("written");
     let server = model_that_calls("read_file", json!({"path": "note.txt"})).await;
@@ -107,6 +118,7 @@ async fn with_nobody_to_ask_reading_still_runs() {
 
 #[tokio::test]
 async fn the_application_is_asked_and_its_no_reaches_the_model() {
+    as_main_does();
     let folder = tempfile::tempdir().expect("a folder");
     let server = model_that_calls(
         "edit_file",
@@ -165,6 +177,7 @@ async fn the_application_is_asked_and_its_no_reaches_the_model() {
 
 #[tokio::test]
 async fn an_allowlist_in_the_configuration_takes_the_place_of_asking() {
+    as_main_does();
     let folder = tempfile::tempdir().expect("a folder");
     std::fs::write(folder.path().join("note.txt"), "the words in the note\n").expect("written");
     let server = model_that_calls("read_file", json!({"path": "note.txt"})).await;
@@ -190,8 +203,114 @@ async fn an_allowlist_in_the_configuration_takes_the_place_of_asking() {
     assert!(told_the_model(&server).contains("the words in the note"));
 }
 
+/// The file has an allowlist, and the builder sets a policy of its own,
+/// which replaces the file's. The list that was replaced approves nothing:
+/// approval is settled from the policy that won, whichever call came first.
+#[tokio::test]
+async fn an_allowlist_that_a_builder_policy_replaced_approves_nothing() {
+    as_main_does();
+    for policy_first in [true, false] {
+        for asks in [true, false] {
+            let folder = tempfile::tempdir().expect("a folder");
+            let server = model_that_calls(
+                "write_file",
+                json!({"path": "note.txt", "content": "hello\n"}),
+            )
+            .await;
+            let asked = Arc::new(Mutex::new(0_u32));
+            let count = asked.clone();
+            let mut defaults = SafeDefaults::new(folder.path());
+            if asks {
+                defaults = defaults.ask(move |call: ToolInvocation| {
+                    *count.lock().expect("unpoisoned") += 1;
+                    async move { ApprovalDecision::deny(refusal::declined(&call.tool_name)) }
+                });
+            }
+            let config = config(&server, "[tool_policy]\nallow = [\"read_file\"]\n");
+            let policy = ToolPolicy::new().cap_per_turn("bash", 5);
+
+            let mut builder = ActonAI::builder().app_name("safe-defaults-replaced-list");
+            if policy_first {
+                builder = builder.tool_policy(policy.clone());
+            }
+            builder = builder
+                .with_safe_defaults(config, defaults)
+                .expect("the defaults apply");
+            if !policy_first {
+                builder = builder.tool_policy(policy);
+            }
+            let ai = builder.launch().await.expect("launches");
+            let case = format!("policy first: {policy_first}, asks: {asks}");
+            assert_eq!(
+                ai.approval_in_force(),
+                if asks {
+                    ApprovalInForce::Asked
+                } else {
+                    ApprovalInForce::ChangesRefused
+                },
+                "{case}"
+            );
+            run(&ai).await;
+
+            assert!(!folder.path().join("note.txt").exists(), "{case}");
+            assert_eq!(
+                *asked.lock().expect("unpoisoned"),
+                u32::from(asks),
+                "{case}"
+            );
+            let told = told_the_model(&server);
+            let expected = if asks {
+                "The user declined this `write_file` call"
+            } else {
+                "`write_file` is not approved for this run"
+            };
+            assert!(told.contains(expected), "{case}: {told}");
+        }
+    }
+}
+
+/// An allowlist on the builder's own policy is approval in writing too.
+#[tokio::test]
+async fn an_allowlist_on_the_builder_policy_takes_the_place_of_asking() {
+    as_main_does();
+    let folder = tempfile::tempdir().expect("a folder");
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let ai = ActonAI::builder()
+        .app_name("safe-defaults-builder-list")
+        .with_safe_defaults(config(&server, ""), SafeDefaults::new(folder.path()))
+        .expect("the defaults apply")
+        .tool_policy(ToolPolicy::new().allow(["read_file"]))
+        .launch()
+        .await
+        .expect("launches");
+    assert_eq!(ai.approval_in_force(), ApprovalInForce::Allowlist);
+    ai.shutdown().await.expect("shuts down");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sandbox_set_before_is_not_loosened() {
+    as_main_does();
+    let folder = tempfile::tempdir().expect("a folder");
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let ai = ActonAI::builder()
+        .app_name("safe-defaults-strict-sandbox")
+        .with_process_sandbox_config(
+            ProcessSandboxConfig::new().with_hardening(HardeningMode::Enforce),
+        )
+        .with_safe_defaults(config(&server, ""), SafeDefaults::new(folder.path()))
+        .expect("the defaults apply")
+        .launch()
+        .await
+        .expect("launches");
+    let sandbox = ai.sandbox_config().expect("a sandbox is in force");
+    assert_eq!(sandbox.hardening, HardeningMode::Enforce);
+    ai.shutdown().await.expect("shuts down");
+}
+
 #[tokio::test]
 async fn only_the_named_built_in_tools_are_offered() {
+    as_main_does();
     let folder = tempfile::tempdir().expect("a folder");
     let server = MockServer::start(vec![Round::text("done")]).await;
 
@@ -239,4 +358,78 @@ fn what_is_shown_is_made_safe_and_long_values_keep_both_ends() {
     assert!(command.starts_with("echo \u{FFFD}hidden\u{FFFD}[2J\n"));
     assert!(command.contains("characters not shown ...]"));
     assert!(command.ends_with("xxx"));
+}
+
+#[test]
+fn characters_that_hide_or_reorder_text_are_replaced() {
+    // The Arabic letter mark, a zero-width space and joiner, a word joiner,
+    // a byte-order mark, the line and paragraph separators, and two tags.
+    let hidden =
+        "a\u{061C}b\u{200B}c\u{200D}d\u{2060}e\u{FEFF}f\u{2028}g\u{2029}h\u{E0001}i\u{E0041}j";
+    assert_eq!(
+        make_safe(hidden),
+        "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\u{FFFD}h\u{FFFD}i\u{FFFD}j"
+    );
+    assert_eq!(make_safe("two\nlines\there"), "two\nlines here");
+}
+
+fn call(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
+    ToolInvocation {
+        tool_name: tool.to_string(),
+        arguments,
+        tool_call_id: "call_1".to_string(),
+        correlation_id: CorrelationId::new(),
+        turn_id: TurnId::new(),
+        agent: None,
+        delegated_by: None,
+    }
+}
+
+#[test]
+fn a_change_made_of_cleaned_characters_is_still_a_change() {
+    // A tab is shown as a space. Compared after cleaning, this edit would
+    // look like a line that stays, and the person would be told they had
+    // seen the whole change.
+    let parts = question_parts(&call(
+        "edit_file",
+        json!({"path": "Makefile", "old_string": "all:\n\tbuild\n", "new_string": "all:\n build\n"}),
+    ));
+    let change = parts.change.expect("a change");
+    let rows: Vec<(ChangeKind, &str)> = change
+        .rows
+        .iter()
+        .map(|row| (row.kind, row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (ChangeKind::Kept, "all:"),
+            (ChangeKind::Removed, " build"),
+            (ChangeKind::Added, " build"),
+        ]
+    );
+    assert!(change.is_edit && !change.replaces_file);
+}
+
+#[test]
+fn a_file_write_says_it_replaces_the_file() {
+    let written = question_parts(&call(
+        "write_file",
+        json!({"path": "notes.txt", "content": "one\ntwo\n"}),
+    ))
+    .change
+    .expect("a change");
+    assert!(written.replaces_file && !written.is_edit);
+    assert_eq!(written.rows.len(), 2);
+    assert!(written.rows.iter().all(|row| row.kind == ChangeKind::Added));
+
+    // Emptying a file has no rows to show, and still says what it does.
+    let emptied = question_parts(&call(
+        "write_file",
+        json!({"path": "notes.txt", "content": ""}),
+    ))
+    .change
+    .expect("a change");
+    assert!(emptied.replaces_file);
+    assert!(emptied.rows.is_empty());
 }

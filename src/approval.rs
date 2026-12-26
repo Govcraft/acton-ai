@@ -214,9 +214,13 @@ pub struct Change {
     /// keeps its start and its end around one [`ChangeKind::NotShown`] row.
     pub rows: Vec<ChangeRow>,
     /// Whether the call is an edit of part of a file, with a text to find
-    /// and a text to put in its place. Otherwise it writes a whole file,
-    /// and every row is an added one.
+    /// and a text to put in its place.
     pub is_edit: bool,
+    /// Whether the call writes a whole file. The rows are then the file's
+    /// new content, all of them added ones, and whatever the file holds
+    /// now is replaced: say so beside the rows, because nothing here shows
+    /// what goes. No rows at all means the file is left empty.
+    pub replaces_file: bool,
     /// Whether every line of the change is in `rows`, each in full. The
     /// person has then read the whole change.
     pub whole: bool,
@@ -297,10 +301,12 @@ pub fn question_parts(invocation: &ToolInvocation) -> QuestionParts {
 
 /// Two texts line by line: what goes, what comes, and what stays between.
 fn compared(old: &str, new: &str, is_edit: bool) -> Change {
-    let (old, new) = (make_safe(old), make_safe(new));
+    // The texts are compared as the model sent them, and each row is made
+    // safe only to be shown. Cleaning first would hide a change that is
+    // made of the cleaned characters, such as a tab that becomes a space.
     let diff = similar::TextDiff::configure()
         .timeout(COMPARE_FOR)
-        .diff_lines(&old, &new);
+        .diff_lines(old, new);
     let mut whole = true;
     let rows: Vec<ChangeRow> = diff
         .iter_all_changes()
@@ -311,12 +317,12 @@ fn compared(old: &str, new: &str, is_edit: bool) -> Change {
                 similar::ChangeTag::Equal => ChangeKind::Kept,
             };
             let text = change.value();
-            let text = text.strip_suffix('\n').unwrap_or(text);
+            let text = make_safe(text.strip_suffix('\n').unwrap_or(text));
             let total = text.chars().count();
             if total <= ROW_MAX_CHARS {
                 return ChangeRow {
                     kind,
-                    text: text.to_string(),
+                    text,
                     cut: None,
                 };
             }
@@ -336,6 +342,7 @@ fn compared(old: &str, new: &str, is_edit: bool) -> Change {
     Change {
         rows: shortened(rows),
         is_edit,
+        replaces_file: !is_edit,
         whole,
     }
 }
@@ -381,9 +388,11 @@ fn cut(text: &str) -> String {
 }
 
 /// Removes anything that could make a screen show a different call from
-/// the one being approved: control characters and Unicode direction
-/// overrides. Line breaks stay, because a multi-line command has to be read
-/// in full, and a tab becomes a space.
+/// the one being approved: control characters, Unicode direction marks and
+/// overrides, characters with no width, the Unicode line and paragraph
+/// separators, and tag characters. Each becomes U+FFFD, so the person sees
+/// that something was there. Line breaks stay, because a multi-line command
+/// has to be read in full, and a tab becomes a space.
 ///
 /// Everything in a [`QuestionParts`] has been through this already. Use it
 /// for any other text of the model's that is shown beside a question.
@@ -394,9 +403,16 @@ pub fn make_safe(text: &str) -> String {
             '\n' => '\n',
             '\t' => ' ',
             c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                char::REPLACEMENT_CHARACTER
-            }
+            // Direction marks and overrides, the Arabic letter mark among them.
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            // No width: text can hide between two letters.
+            | '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            // Break a line without being a line break.
+            | '\u{2028}' | '\u{2029}'
+            // Tags: invisible, and can spell out text a model reads.
+            | '\u{E0000}'..='\u{E007F}' => char::REPLACEMENT_CHARACTER,
             c => c,
         })
         .collect()

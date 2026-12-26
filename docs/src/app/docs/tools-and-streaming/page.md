@@ -300,28 +300,43 @@ The `acton-ai` command line is safe to point at a project because of three defau
 use acton_ai::prelude::*;
 use acton_ai::safe_defaults::SafeDefaults;
 
-let config = acton_ai::config::load()?;
-let runtime = ActonAI::builder()
-    .app_name("my-app")
-    .with_safe_defaults(
-        config,
-        SafeDefaults::new("/path/to/project").ask(|call| async move {
-            // Show the call to a person and wait for the answer.
-            ApprovalDecision::deny(acton_ai::approval::refusal::declined(&call.tool_name))
-        }),
-    )?
-    .launch()
-    .await?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Must be the first line of `main`. See below.
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let config = acton_ai::config::load()?;
+    let runtime = ActonAI::builder()
+        .app_name("my-app")
+        .with_safe_defaults(
+            config,
+            SafeDefaults::new("/path/to/project").ask(|call| async move {
+                // Show the call to a person and wait for the answer.
+                ApprovalDecision::deny(acton_ai::approval::refusal::declined(&call.tool_name))
+            }),
+        )?
+        .launch()
+        .await?;
+    Ok(())
+}
 ```
 
-It applies the configuration, sets the workspace, turns on `safe_defaults::default_sandbox()` when the file has no `[sandbox]` section (on Unix), installs the approval hook unless `[tool_policy]` has an `allow` list, and adds the built-in tools. Without `ask`, a call that can change something is refused and the model is told why. `approve_everything()` lets every call run, and `builtin_tools([...])` offers only the named tools.
+{% callout type="warning" title="Call run_if_sandbox_child() first in main" %}
+The sandbox runs each shell command and file write in a second copy of your program. `run_if_sandbox_child()` turns that copy into the one-shot sandbox child, and returns at once in the application itself. A program that never makes the call would start its whole application again for every sandboxed tool call, so `launch()` fails with a configuration error that names the call.
+{% /callout %}
+
+It applies the configuration, sets the workspace, turns on `safe_defaults::default_sandbox()` when the file has no `[sandbox]` section and no sandbox was set on the builder before (on Unix), and adds the built-in tools. Without `ask`, a call that can change something is refused and the model is told why. `approve_everything()` lets every call run, and `builtin_tools([...])` offers only the named tools.
+
+Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
 
 ### Asking about a call
 
 The hook from `ask` is given every call. `acton_ai::approval` has the parts that are the same in a terminal and a window:
 
 - `needs_approval(tool_name)` is false only for tools that read, compute, or talk to the runtime itself.
-- `question_parts(&call)` returns every argument as a labelled field, `command`, `path` and `url` first. For a file edit or a file write it also returns the change as rows that are removed, added or kept. All of the model's text has been made safe to show: control characters and direction overrides are replaced. A long value keeps its start and its end and says how much is missing. `Change::whole` says whether the person saw every line.
+- `question_parts(&call)` returns every argument as a labelled field, `command`, `path` and `url` first. For a file edit or a file write it also returns the change as rows that are removed, added or kept. The texts are compared as the model sent them, and each row is then made safe to show: control characters, direction marks, characters with no width and tag characters are replaced with `�`. A long value keeps its start and its end and says how much is missing. `Change::whole` says whether the person saw every line. `Change::replaces_file` is set for a file write: the rows are the whole new content and whatever the file holds now goes, so say that beside the rows.
 - `refusal::declined`, `refusal::not_approved` and `refusal::unavailable` are the sentences the command line gives the model when a call does not run. Use them as the reason of `ApprovalDecision::deny` so the model reacts the same in your application.
 
 ## Built-in tools

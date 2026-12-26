@@ -18,22 +18,38 @@
 //! tools. The `acton-ai` command line launches through the same call, so
 //! an application that uses it starts as safe as the command line does.
 //!
+//! The sandbox starts a second copy of your program for each sandboxed
+//! call. `main` has to begin with
+//! [`run_if_sandbox_child`](crate::tools::sandbox::process::runner::run_if_sandbox_child),
+//! which turns that copy into the one-shot child and returns at once in the
+//! application itself. Without it launch fails, because the copy would
+//! start the whole application again.
+//!
 //! ```rust,ignore
 //! use acton_ai::prelude::*;
 //! use acton_ai::safe_defaults::SafeDefaults;
 //!
-//! let config = acton_ai::config::load()?;
-//! let ai = ActonAI::builder()
-//!     .app_name("my-app")
-//!     .with_safe_defaults(
-//!         config,
-//!         SafeDefaults::new("/path/to/project").ask(|call| async move {
-//!             // Put the call in front of a person and wait for the answer.
-//!             ApprovalDecision::Approve
-//!         }),
-//!     )?
-//!     .launch()
-//!     .await?;
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // First, before anything else: see above.
+//!     acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+//!     tokio::runtime::Runtime::new()?.block_on(run())
+//! }
+//!
+//! async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//!     let config = acton_ai::config::load()?;
+//!     let ai = ActonAI::builder()
+//!         .app_name("my-app")
+//!         .with_safe_defaults(
+//!             config,
+//!             SafeDefaults::new("/path/to/project").ask(|call| async move {
+//!                 // Put the call in front of a person and wait for the answer.
+//!                 ApprovalDecision::Approve
+//!             }),
+//!         )?
+//!         .launch()
+//!         .await?;
+//!     Ok(())
+//! }
 //! ```
 
 use std::path::PathBuf;
@@ -62,9 +78,28 @@ pub struct SafeDefaults {
     tools: Option<Vec<String>>,
 }
 
+/// Who rules on a tool call before it runs, as launch resolved it.
+///
+/// Read it with [`ActonAI::approval_in_force`](crate::facade::ActonAI::approval_in_force).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApprovalInForce {
+    /// A hook is asked about every call: the one given to
+    /// [`SafeDefaults::ask`] or to `on_tool_approval`.
+    Asked,
+    /// Nobody can be asked. Calls that could change something are refused.
+    ChangesRefused,
+    /// The tool policy in force has an `allow` list, which is the
+    /// operator's approval in writing. Only listed tools run, and nobody
+    /// is asked.
+    Allowlist,
+    /// Every call the tool policy admits runs without a question.
+    NotAsked,
+}
+
 /// Who rules on a call.
 #[derive(Clone)]
-enum Approval {
+pub(crate) enum Approval {
     /// Nobody can be asked: calls that could change something are refused.
     Refuse,
     /// The application's hook rules on every call.
@@ -152,13 +187,24 @@ impl ActonAIBuilder {
     /// 1. the configuration, as [`apply_config`](Self::apply_config) does;
     /// 2. the workspace;
     /// 3. [`default_sandbox`], when the configuration has no `[sandbox]`
-    ///    section and [`SANDBOX_BY_DEFAULT`] holds;
+    ///    section, no sandbox was set on the builder before, and
+    ///    [`SANDBOX_BY_DEFAULT`] holds;
     /// 4. approval before a call that could change something, unless the
-    ///    configuration's `[tool_policy]` has an `allow` list;
+    ///    tool policy in force at launch has an `allow` list. That is the
+    ///    file's `[tool_policy]`, or the one given to
+    ///    [`tool_policy`](Self::tool_policy), which replaces it;
     /// 5. the built-in tools.
     ///
     /// Anything set on the builder afterwards wins, as with any two
     /// builder calls. See the [module documentation](crate::safe_defaults).
+    ///
+    /// The sandbox runs a second copy of your program, so `main` must
+    /// begin with
+    /// [`run_if_sandbox_child`](crate::tools::sandbox::process::runner::run_if_sandbox_child).
+    /// Launch fails with a configuration error when it does not.
+    /// [`ActonAI::approval_in_force`](crate::facade::ActonAI::approval_in_force)
+    /// and [`ActonAI::sandbox_config`](crate::facade::ActonAI::sandbox_config)
+    /// say what launch settled on.
     ///
     /// # Errors
     ///
@@ -168,29 +214,23 @@ impl ActonAIBuilder {
         config: ActonAIConfig,
         defaults: SafeDefaults,
     ) -> Result<Self, ActonAIError> {
-        let sandboxed_by_default = config.sandbox.is_none() && SANDBOX_BY_DEFAULT;
-        let has_allowlist = config
-            .tool_policy
-            .as_ref()
-            .is_some_and(|policy| policy.allow.is_some());
+        let no_sandbox_section = config.sandbox.is_none();
 
         let mut builder = self.apply_config(config)?.workspace(&defaults.workspace);
+        // A sandbox set on the builder before this call stays, as it does
+        // under `apply_config`: it may be stricter than the default.
+        let sandboxed_by_default =
+            no_sandbox_section && SANDBOX_BY_DEFAULT && !builder.has_sandbox();
         if sandboxed_by_default {
             builder = builder.with_process_sandbox_config(default_sandbox());
         }
-        if !has_allowlist {
-            builder = match defaults.approval {
-                Approval::Refuse => builder.on_tool_approval(refuse_changes),
-                Approval::Ask(hook) => {
-                    builder.on_tool_approval(move |invocation| hook.call(invocation))
-                }
-                Approval::Everything => builder,
-            };
-        }
+        // Who is asked is settled at launch, from the tool policy that
+        // wins. A later `.tool_policy(..)` replaces the file's section, and
+        // an allowlist that was replaced approves nothing.
+        builder.safe_approval = Some(defaults.approval);
         tracing::info!(
             workspace = %defaults.workspace.display(),
             sandbox_default = sandboxed_by_default,
-            allowlist = has_allowlist,
             "safe defaults",
         );
 
@@ -210,7 +250,7 @@ impl ActonAIBuilder {
 }
 
 /// The ruling when nobody can be asked: reading runs, changing does not.
-async fn refuse_changes(invocation: ToolInvocation) -> ApprovalDecision {
+pub(crate) async fn refuse_changes(invocation: ToolInvocation) -> ApprovalDecision {
     if needs_approval(&invocation.tool_name) {
         ApprovalDecision::deny(refusal::not_approved(&invocation.tool_name))
     } else {
