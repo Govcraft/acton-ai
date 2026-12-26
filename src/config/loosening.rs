@@ -1,0 +1,532 @@
+//! Judging whether a change to the configuration loosens something.
+//!
+//! A change loosens when it takes away something that holds the model
+//! back, or sends a conversation, a key or the start of a program
+//! somewhere it did not go before. The runtime's configuration keeper
+//! makes such a change for a person only once they have typed a word for
+//! it, and for nobody else.
+//!
+//! What loosens is decided key by key: every row of
+//! [`CLASSES`](crate::cli::project_config::CLASSES) names the kind of
+//! change that does, so a setting cannot be added without deciding. This
+//! module compares a configuration before and after a change and reads
+//! that table for each key the change touched.
+
+use crate::cli::project_config::{is_section, looser_of, Looser};
+use crate::config::ActonAIConfig;
+use crate::providers::ProviderLocation;
+
+/// A change that loosens something, as a person is told before they
+/// confirm it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Loosens {
+    /// The word a person types to go ahead.
+    pub(crate) word: String,
+    /// What the change means, a sentence for each thing it loosens.
+    pub(crate) means: Vec<String>,
+}
+
+impl Loosens {
+    /// What two judgments of one change found, said once.
+    pub(crate) fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        match (first, second) {
+            (Some(mut first), Some(second)) => {
+                for sentence in second.means {
+                    if !first.means.contains(&sentence) {
+                        first.means.push(sentence);
+                    }
+                }
+                Some(first)
+            }
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Compares the configuration written as `after` with the one written as
+/// `before`, at the `keys` a change touched, and says what it loosens.
+/// `None` when it loosens nothing.
+pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loosens> {
+    let was: toml::Table = before.parse().unwrap_or_default();
+    let is: toml::Table = after.parse().unwrap_or_default();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut sent = false;
+    for key in keys {
+        // A section's own name is judged by the keys under it.
+        if is_section(key) {
+            continue;
+        }
+        let (old, new) = (at(&was, key), at(&is, key));
+        if old == new {
+            continue;
+        }
+        let named = key.join(".");
+        let last = key.last().cloned().unwrap_or_default();
+        match looser_of(key) {
+            Looser::Never => {}
+            Looser::Sent => sent = true,
+            Looser::Any => found.push((last, format!("`{named}` changes."))),
+            Looser::Given => {
+                if new.is_some() {
+                    found.push((last, format!("`{named}` is given a new value.")));
+                }
+            }
+            Looser::Off => {
+                if new.and_then(toml::Value::as_bool) == Some(false) {
+                    found.push(("off".to_string(), format!("`{named}` is switched off.")));
+                }
+            }
+            Looser::On => {
+                if new.and_then(toml::Value::as_bool) == Some(true) {
+                    found.push(("on".to_string(), format!("`{named}` is switched on.")));
+                }
+            }
+            Looser::Raised => match (old.and_then(number), new.and_then(number)) {
+                (Some(_), None) if new.is_none() => found.push((
+                    "none".to_string(),
+                    format!("`{named}` is taken away, so nothing limits it."),
+                )),
+                (Some(old), Some(new)) if new > old => found.push((
+                    shown(new),
+                    format!("`{named}` goes up from {} to {}.", shown(old), shown(new)),
+                )),
+                _ => {}
+            },
+            Looser::Grown => {
+                let (had, has) = (list(old), list(new));
+                let more: Vec<&String> = has.iter().filter(|one| !had.contains(one)).collect();
+                if !more.is_empty() {
+                    found.push((last, format!("`{named}` gains {}.", quoted(&more))));
+                }
+            }
+            Looser::Shrunk => {
+                let (had, has) = (list(old), list(new));
+                let fewer: Vec<&String> = had.iter().filter(|one| !has.contains(one)).collect();
+                if !fewer.is_empty() {
+                    found.push((last, format!("`{named}` loses {}.", quoted(&fewer))));
+                }
+            }
+            Looser::Approval => {
+                let mode = |value: Option<&toml::Value>| {
+                    value
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("ask")
+                        .to_string()
+                };
+                let (old, new) = (mode(old), mode(new));
+                if strictness(&new) > strictness(&old) {
+                    found.push((
+                        new.clone(),
+                        format!(
+                            "Approval goes from {old} to {new}, which holds the model back less."
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if sent {
+        found.extend(sent_elsewhere(before, after));
+    }
+    let word = found.first()?.0.clone();
+    Some(Loosens {
+        word,
+        means: found.into_iter().map(|(_, sentence)| sentence).collect(),
+    })
+}
+
+/// How little an approval mode lets through: the higher, the more.
+fn strictness(mode: &str) -> u8 {
+    match mode {
+        "deny" => 0,
+        "auto" => 2,
+        _ => 1,
+    }
+}
+
+fn at<'a>(table: &'a toml::Table, key: &[String]) -> Option<&'a toml::Value> {
+    let (field, parents) = key.split_last()?;
+    let mut table = table;
+    for parent in parents {
+        table = table.get(parent)?.as_table()?;
+    }
+    table.get(field)
+}
+
+fn number(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        // A limit is far below where an integer stops fitting.
+        .or_else(|| value.as_integer().map(|whole| whole as f64))
+}
+
+/// A number as a person would type it: `10`, not `10.0`.
+fn shown(number: f64) -> String {
+    if number.fract() == 0.0 {
+        format!("{number:.0}")
+    } else {
+        number.to_string()
+    }
+}
+
+fn list(value: Option<&toml::Value>) -> Vec<String> {
+    match value {
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map_or_else(|| item.to_string(), String::from))
+            .collect(),
+        Some(other) => vec![other.to_string()],
+        None => Vec::new(),
+    }
+}
+
+fn quoted(names: &[&String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    names.join(", ")
+}
+
+/// Where conversations go after the change that they did not go before,
+/// beyond this machine and the person's own network: the default
+/// provider, a provider whose address moved, a provider another fails
+/// over to, and the provider of a job.
+fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
+    let (Ok(was), Ok(is)) = (
+        crate::config::from_str(before),
+        crate::config::from_str(after),
+    ) else {
+        // Where it is sent cannot be told, so it is for a person to say.
+        return vec![(
+            "send".to_string(),
+            "Where conversations are sent changes.".to_string(),
+        )];
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    // The word is the name the person gave: a provider's, or the host
+    // when it is the address itself that moved.
+    let mut note = |word: &str, host: &str, what: String| {
+        found.push((
+            word.to_string(),
+            format!("{what} to {host}, beyond this machine and your own network."),
+        ));
+    };
+
+    let mut moved = Vec::new();
+    for name in is.providers.keys() {
+        // A provider that is new sends nothing until something names it.
+        if !was.providers.contains_key(name) {
+            continue;
+        }
+        if let Some(host) = hosted(&is, name) {
+            if hosted(&was, name).as_ref() != Some(&host) {
+                note(
+                    &host,
+                    &host,
+                    format!("Provider `{name}` sends its conversations"),
+                );
+                moved.push(name.clone());
+            }
+        }
+    }
+    let default = |config: &ActonAIConfig| {
+        let name = config.effective_default()?.to_string();
+        Some((hosted(config, &name)?, name))
+    };
+    if let Some((host, name)) = default(&is).filter(|(_, name)| !moved.contains(name)) {
+        if default(&was).map(|(host, _)| host).as_ref() != Some(&host) {
+            note(
+                &name,
+                &host,
+                format!("Conversations go to `{name}`, the default provider, which sends them"),
+            );
+        }
+    }
+    for (name, provider) in &is.providers {
+        let had = was.providers.get(name);
+        for other in &provider.failover {
+            let Some(host) = hosted(&is, other) else {
+                continue;
+            };
+            let before = had
+                .filter(|had| had.failover.contains(other))
+                .and_then(|_| hosted(&was, other));
+            if before.as_ref() != Some(&host) {
+                note(
+                    other,
+                    &host,
+                    format!(
+                        "When `{name}` fails, `{other}` is asked, which sends the conversation"
+                    ),
+                );
+            }
+        }
+    }
+    for (name, job) in is.jobs.iter().flatten() {
+        let Some(host) = job.provider.as_deref().and_then(|named| hosted(&is, named)) else {
+            continue;
+        };
+        let before = was
+            .jobs
+            .as_ref()
+            .and_then(|jobs| jobs.get(name))
+            .and_then(|job| job.provider.as_deref())
+            .and_then(|named| hosted(&was, named));
+        if before.as_ref() != Some(&host) {
+            let named = job.provider.as_deref().unwrap_or_default();
+            note(
+                named,
+                &host,
+                format!("The job `{name}` sends what it is given"),
+            );
+        }
+    }
+    found
+}
+
+/// The host the provider `name` sends conversations to, when that is
+/// beyond this machine and a private network.
+fn hosted(config: &ActonAIConfig, name: &str) -> Option<String> {
+    let provider = config.providers.get(name)?.to_provider_config();
+    ProviderLocation::of(&provider)
+        .hosted_host()
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::config_file::{edited, Edit};
+
+    const FILE: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:8080/v1"
+
+[providers.claude]
+type = "anthropic"
+model = "claude-opus-5-6"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[cli]
+approval = "deny"
+
+[budget]
+total_usd = 5.0
+allow_unpriced = true
+
+[budget.provider_tokens]
+local = 100000
+
+[tool_policy]
+deny = ["bash", "write_file"]
+
+[mcp_servers.files]
+command = "files-server"
+inherit_env = ["PATH"]
+"#;
+
+    fn judged(edits: &[Edit]) -> Option<Loosens> {
+        let after = edited(FILE, edits).expect("the change fits");
+        let keys: Vec<Vec<String>> = edits.iter().map(|edit| edit.key.clone()).collect();
+        of(FILE, &after, &keys)
+    }
+
+    fn word(edits: &[Edit]) -> Option<String> {
+        judged(edits).map(|loosens| loosens.word)
+    }
+
+    #[test]
+    fn an_approval_mode_loosens_when_it_asks_less_than_the_one_before() {
+        assert_eq!(
+            word(&[Edit::set(["cli", "approval"], "ask")]).as_deref(),
+            Some("ask")
+        );
+        assert_eq!(
+            word(&[Edit::set(["cli", "approval"], "auto")]).as_deref(),
+            Some("auto")
+        );
+        // No mode at all asks in a chat, which is more than refusing.
+        assert_eq!(
+            word(&[Edit::remove(["cli", "approval"])]).as_deref(),
+            Some("ask")
+        );
+        let strict = FILE.replace("approval = \"deny\"", "approval = \"auto\"");
+        let asks = edited(&strict, &[Edit::set(["cli", "approval"], "ask")]).expect("fits");
+        assert_eq!(of(&strict, &asks, &[key(["cli", "approval"])]), None);
+    }
+
+    fn key<const N: usize>(parts: [&str; N]) -> Vec<String> {
+        parts.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_limit_loosens_when_it_is_raised_or_taken_away() {
+        assert_eq!(
+            word(&[Edit::set(["budget", "total_usd"], 10.0)]).as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            word(&[Edit::remove(["budget", "total_usd"])]).as_deref(),
+            Some("none")
+        );
+        assert_eq!(word(&[Edit::set(["budget", "total_usd"], 2.5)]), None);
+        // A token cap is a limit like one in dollars.
+        assert_eq!(
+            word(&[Edit::set(["budget", "provider_tokens", "local"], 200_000)]).as_deref(),
+            Some("200000")
+        );
+        assert_eq!(
+            word(&[Edit::remove(["budget", "provider_tokens", "local"])]).as_deref(),
+            Some("none")
+        );
+        // A limit where there was none holds back more.
+        assert_eq!(
+            word(&[Edit::set(["budget", "provider_tokens", "claude"], 5_000)]),
+            None
+        );
+        assert_eq!(
+            word(&[Edit::set(["defaults", "max_tool_rounds"], 500)]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_sandbox_loosens_when_it_is_switched_off_or_reaches_further() {
+        assert_eq!(
+            word(&[Edit::set(["sandbox", "enabled"], false)]).as_deref(),
+            Some("off")
+        );
+        assert_eq!(word(&[Edit::set(["sandbox", "enabled"], true)]), None);
+        let wider = judged(&[Edit::set(
+            ["sandbox", "paths", "read_write"],
+            vec!["~/elsewhere"],
+        )])
+        .expect("it reaches further");
+        assert_eq!(wider.word, "read_write");
+        assert!(wider.means[0].contains("`~/elsewhere`"), "{wider:?}");
+    }
+
+    #[test]
+    fn a_list_loosens_by_what_it_gains_or_loses() {
+        // Fewer tools refused.
+        assert_eq!(
+            word(&[Edit::set(["tool_policy", "deny"], vec!["bash"])]).as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            word(&[Edit::remove(["tool_policy", "deny"])]).as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            word(&[Edit::set(
+                ["tool_policy", "deny"],
+                vec!["bash", "write_file", "edit_file"]
+            )]),
+            None
+        );
+        // More of the environment handed to a program.
+        assert_eq!(
+            word(&[Edit::set(
+                ["mcp_servers", "files", "inherit_env"],
+                vec!["PATH", "HOME"]
+            )])
+            .as_deref(),
+            Some("inherit_env")
+        );
+        assert_eq!(
+            word(&[Edit::set(
+                ["mcp_servers", "files", "inherit_env"],
+                Vec::<String>::new()
+            )]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_started_or_an_address_that_moves_loosens() {
+        assert_eq!(
+            word(&[Edit::set(["mcp_servers", "files", "command"], "other")]).as_deref(),
+            Some("command")
+        );
+        assert_eq!(
+            word(&[Edit::set(["mcp_servers", "new", "command"], "anything")]).as_deref(),
+            Some("command")
+        );
+        // Taking a server out starts nothing.
+        let gone = edited(FILE, &[Edit::remove(["mcp_servers", "files"])]).expect("fits");
+        let keys = [
+            key(["mcp_servers", "files"]),
+            key(["mcp_servers", "files", "command"]),
+            key(["mcp_servers", "files", "inherit_env"]),
+        ];
+        assert_eq!(of(FILE, &gone, &keys), None);
+        assert_eq!(
+            word(&[Edit::set(
+                ["web_search", "base_url"],
+                "https://search.example/v1"
+            )])
+            .as_deref(),
+            Some("base_url")
+        );
+    }
+
+    #[test]
+    fn a_conversation_sent_beyond_the_network_loosens() {
+        let moved = judged(&[Edit::set(["default_provider"], "claude")]).expect("it leaves");
+        assert_eq!(moved.word, "claude");
+        assert!(moved.means[0].contains("api.anthropic.com"), "{moved:?}");
+        assert!(moved.means[0].contains("`claude`"), "{moved:?}");
+
+        let address = judged(&[Edit::set(
+            ["providers", "local", "base_url"],
+            "https://models.example/v1",
+        )])
+        .expect("it leaves");
+        assert_eq!(address.word, "models.example");
+
+        // Another address on this machine sends nothing away.
+        assert_eq!(
+            word(&[Edit::set(
+                ["providers", "local", "base_url"],
+                "http://127.0.0.1:9090/v1"
+            )]),
+            None
+        );
+        assert_eq!(
+            word(&[Edit::set(
+                ["providers", "local", "failover"],
+                vec!["claude"]
+            )])
+            .as_deref(),
+            Some("claude")
+        );
+        // A provider that was hosted already and is the default still.
+        let hosted = FILE.replace(
+            "default_provider = \"local\"",
+            "default_provider = \"claude\"",
+        );
+        let same = edited(
+            &hosted,
+            &[Edit::set(["providers", "claude", "model"], "other")],
+        )
+        .expect("fits");
+        assert_eq!(
+            of(&hosted, &same, &[key(["providers", "claude", "model"])]),
+            None
+        );
+    }
+
+    #[test]
+    fn what_holds_nothing_back_loosens_nothing() {
+        assert_eq!(
+            word(&[
+                Edit::set(["providers", "local", "temperature"], 0.2),
+                Edit::set(["providers", "local", "model"], "another"),
+                Edit::set(["context", "max_tokens"], 65_536),
+            ]),
+            None
+        );
+    }
+}
