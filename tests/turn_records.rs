@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use acton_ai::approval::desk::{Answer, Answered, Approvals, DecidedBy, Question};
 use acton_ai::config::{ActonAIConfig, Caller, ChangeSettings, SettingChange, SettingsOutcome};
-use acton_ai::policy::ToolPolicy;
+use acton_ai::messages::LLMStreamToolResult;
+use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
     KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded, RecordsConfig,
@@ -482,7 +483,7 @@ async fn a_record_says_what_the_person_answered_and_holds_no_key() {
         };
         let ticket = ctx.message().ticket;
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Answered { ticket, answer }).await })
+        Reply::pending(async move { reply.send(Answered::new(ticket, answer)).await })
     });
     let person = person.start().await;
     approvals.staff(&person).await;
@@ -527,5 +528,113 @@ async fn a_record_says_what_the_person_answered_and_holds_no_key() {
         assert!(!text.contains(KEY));
         assert!(text.contains("\"approval\":\"ask\"") || text.contains("\"approval\": \"ask\""));
     }
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Says no to every question, and what to do instead with the first.
+#[acton_actor]
+struct Particular {
+    asked: usize,
+    results: Option<mpsc::UnboundedSender<LLMStreamToolResult>>,
+}
+
+/// What a person writes with a no is the model's to act on, a front end's
+/// to show and the record's to keep. It is their next message too: the same
+/// call may come again after it, and they are asked again.
+#[tokio::test]
+async fn what_goes_with_a_no_reaches_the_model_the_screen_and_the_record() {
+    const KEY: &str = "sk-test-0123456789abcdef";
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    let write = || json!({"path": "a", "content": "a"});
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write()),
+        Round::tool_call("call_2", "write_file", write()),
+        Round::tool_call("call_3", "write_file", write()),
+        Round::text("done"),
+    ])
+    .await;
+    let config: ActonAIConfig = toml::from_str(&format!(
+        "default_provider = \"mock\"\n{}\napi_key = \"{KEY}\"\n[sandbox]\nenabled = false\n",
+        server.provider_toml("mock", "mock-model").trim_end()
+    ))
+    .expect("it parses");
+    let work = tempfile::tempdir().expect("a folder");
+    let approvals = Approvals::as_configured();
+    let ai = ActonAI::builder()
+        .app_name("records-words")
+        .with_safe_defaults(
+            config,
+            SafeDefaults::new(work.path()).ask_through(&approvals),
+        )
+        .expect("the defaults apply")
+        .launch()
+        .await
+        .expect("launches");
+    let (sender, mut results) = mpsc::unbounded_channel();
+    let mut person = ai.runtime().clone().new_actor::<Particular>();
+    person.model.results = Some(sender);
+    person.mutate_on::<Question>(|actor, ctx| {
+        actor.model.asked += 1;
+        let mut answered = Answered::new(ctx.message().ticket, Answer::No);
+        if actor.model.asked == 1 {
+            answered = answered.saying(format!("check b first, {KEY} is not for a"));
+        }
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(answered).await })
+    });
+    person.mutate_on_sync::<LLMStreamToolResult>(|actor, ctx| {
+        if let Some(results) = &actor.model.results {
+            let _ = results.send(ctx.message().clone());
+        }
+    });
+    person.handle().subscribe::<LLMStreamToolResult>().await;
+    let person = person.start().await;
+    approvals.staff(&person).await;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+    let (turn, _) = turn(&records, &chat, "please").await;
+
+    let words = "check b first, [redacted] is not for a";
+    let mut refused = Vec::new();
+    for _ in 0..3 {
+        refused.push(results.recv().await.expect("a result").refused);
+    }
+    assert_eq!(
+        refused,
+        [
+            Some(Refused::Declined {
+                words: Some(words.to_string())
+            }),
+            Some(Refused::Declined { words: None }),
+            // A plain no stands for the rest of the turn.
+            Some(Refused::DeclinedAlready),
+        ]
+    );
+
+    let requests = server.requests();
+    let told = |request: usize| {
+        let messages = requests[request]["messages"].as_array().expect("messages");
+        messages.last().expect("one")["content"].to_string()
+    };
+    assert!(told(1).contains("act on it now"), "{}", told(1));
+    assert!(told(1).contains(words), "{}", told(1));
+    assert!(!told(2).contains("act on it now"), "{}", told(2));
+    assert!(told(3).contains("a moment ago"), "{}", told(3));
+
+    let file = kept(&records, &chat, &turn)
+        .await
+        .result
+        .expect("it was written");
+    let calls = stored(&file).tool_calls;
+    assert_eq!(calls[0].words.as_deref(), Some(words));
+    assert_eq!(
+        (calls[1].words.as_deref(), calls[1].answered),
+        (None, Some(DecidedBy::Declined))
+    );
+    let text = std::fs::read_to_string(&file).expect("it reads");
+    assert!(!text.contains(KEY));
     ai.shutdown().await.expect("a clean shutdown");
 }

@@ -54,7 +54,7 @@ mod rules;
 
 pub use hook::{ApprovalDecision, ApprovalFuture, ApprovalHookFn, ToolInvocation};
 pub(crate) use rules::TurnRefusals;
-pub use rules::{name_matches, Decider, DenialReason, TurnCounts};
+pub use rules::{name_matches, Decider, DenialReason, Refused, TurnCounts};
 
 pub(crate) use rules::evaluate_rules;
 
@@ -291,6 +291,7 @@ impl ToolPolicy {
                 };
 
                 let proposed = invocation.arguments.clone();
+                let tool_name = invocation.tool_name.clone();
                 // Keep the prompt future's public Send + Sync guarantee
                 // even when the approval hook returns a Send-only future.
                 match sync_wrapper::SyncFuture::new(hook.call(invocation)).await {
@@ -306,6 +307,22 @@ impl ToolPolicy {
                         arguments,
                         decided_by: Decider::Callback,
                     },
+                    ApprovalDecision::Declined { words } => GateOutcome::Deny {
+                        reason: DenialReason::Declined { tool_name, words },
+                        decided_by: Decider::Callback,
+                    },
+                    // How a hook said it before there was a decision for it.
+                    ApprovalDecision::Deny { reason }
+                        if crate::approval::refusal::is_declined(&reason) =>
+                    {
+                        GateOutcome::Deny {
+                            reason: DenialReason::Declined {
+                                tool_name,
+                                words: None,
+                            },
+                            decided_by: Decider::Callback,
+                        }
+                    }
                     ApprovalDecision::Deny { reason } => GateOutcome::Deny {
                         reason: DenialReason::Callback { reason },
                         decided_by: Decider::Callback,
@@ -380,6 +397,17 @@ pub(crate) fn denial_feedback(reason: &DenialReason) -> String {
              attempt other tools that modify anything: they will be refused for the \
              rest of this session. Read-only tools remain available. Tell the user \
              what you could not do."
+        ),
+        DenialReason::Declined { tool_name, words } => {
+            let told = match words {
+                Some(words) => crate::approval::refusal::declined_saying(tool_name, words),
+                None => crate::approval::refusal::declined(tool_name),
+            };
+            format!("This tool call was not executed. {told}")
+        }
+        DenialReason::DeclinedAlready { tool_name } => format!(
+            "This tool call was not executed. {}",
+            crate::approval::refusal::declined_already(tool_name)
         ),
         // A refusal that is already a whole message to the model says what
         // to do next, and may mean one call or the whole run. Advice added

@@ -41,7 +41,7 @@ struct Asked {
 impl Asked {
     async fn answer(&self, answer: Answer) {
         let ticket = self.question.ticket;
-        self.reply.send(Answered { ticket, answer }).await;
+        self.reply.send(Answered::new(ticket, answer)).await;
     }
 }
 
@@ -187,6 +187,7 @@ fn invocation(tool: &str) -> ToolInvocation {
 async fn refusal(call: JoinHandle<ApprovalDecision>) -> String {
     match call.await.expect("decided") {
         ApprovalDecision::Deny { reason } => reason,
+        ApprovalDecision::Declined { words: None } => "the person declined".to_string(),
         other => panic!("a refusal, not {other:?}"),
     }
 }
@@ -611,4 +612,38 @@ async fn open_questions_move_to_a_conversation_that_gets_its_own_person() {
     }
     elsewhere.done().await;
     app.done().await;
+}
+
+/// What a person writes with a no reaches the program that asked and
+/// whoever listens. With any other answer it reaches nobody.
+#[tokio::test]
+async fn words_go_with_a_no_and_with_nothing_else() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    let (_open, leash) = watch::channel(());
+    app.approvals.staff_while(&app.window, leash).await;
+
+    for answer in [Answer::No, Answer::Yes, Answer::Always] {
+        let call = app.call("bash");
+        let asked = app.asked().await;
+        let ticket = asked.question.ticket;
+        let said = Answered::new(ticket, answer).saying(" use spaces ");
+        asked.reply.send(said).await;
+        let decision = call.await.expect("decided");
+        let (expected, words) = match answer {
+            Answer::No => {
+                let words = Some("use spaces".to_string());
+                (
+                    ApprovalDecision::Declined {
+                        words: words.clone(),
+                    },
+                    words,
+                )
+            }
+            _ => (ApprovalDecision::Approve, None),
+        };
+        assert_eq!(decision, expected);
+        let heard = app.record.ask(WhatWasHeard).await.expect("answered").0;
+        assert_eq!(heard.last().expect("announced").words, words);
+    }
+    app.ai.shutdown().await.expect("a clean shutdown");
 }

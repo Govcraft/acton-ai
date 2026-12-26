@@ -39,6 +39,19 @@ pub enum DenialReason {
         /// How many calls had already been made this turn.
         used: u32,
     },
+    /// A person was asked and said no.
+    Declined {
+        /// The tool the model asked for.
+        tool_name: String,
+        /// What they said with it, in their own words.
+        words: Option<String>,
+    },
+    /// The person said no to this very call earlier in the turn, so they
+    /// were not asked again.
+    DeclinedAlready {
+        /// The tool the model asked for.
+        tool_name: String,
+    },
     /// The approval hook refused it.
     Callback {
         /// The reason the hook gave.
@@ -82,6 +95,17 @@ impl fmt::Display for DenialReason {
                 "the tool '{tool_name}' may be called at most {limit} time(s) per turn \
                  and has already been called {used} time(s)",
             ),
+            Self::Declined { tool_name, words } => {
+                write!(f, "the person declined this '{tool_name}' call")?;
+                match words {
+                    Some(words) => write!(f, " and said: {words}"),
+                    None => Ok(()),
+                }
+            }
+            Self::DeclinedAlready { tool_name } => write!(
+                f,
+                "the person already declined this same '{tool_name}' call, and was not asked again"
+            ),
             Self::Callback { reason } => {
                 write!(f, "the approval hook refused this call: {reason}")
             }
@@ -107,6 +131,42 @@ impl fmt::Display for DenialReason {
                 "the audit trail is strict and its writer could not be consulted ({error}); \
                  mutating tools are refused until it answers"
             ),
+        }
+    }
+}
+
+/// Why a tool call did not run, for whoever shows the turn.
+///
+/// The refusals a person has to tell apart are cases of their own. The rest
+/// are [`Other`](Self::Other), and the event's `summary` says which it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Refused {
+    /// A person was asked and said no.
+    Declined {
+        /// What they said with it, in their own words. It is as they typed
+        /// it: make it safe for the screen it goes to, for a terminal with
+        /// [`make_safe`](crate::approval::make_safe).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
+    },
+    /// The person had said no to this very call a moment before, in the
+    /// same turn. They were not asked again.
+    DeclinedAlready,
+    /// A rule, the approval mode, a limit or a hook refused it, or there was
+    /// nobody to ask.
+    Other,
+}
+
+impl From<&DenialReason> for Refused {
+    fn from(reason: &DenialReason) -> Self {
+        match reason {
+            DenialReason::Declined { words, .. } => Self::Declined {
+                words: words.clone(),
+            },
+            DenialReason::DeclinedAlready { .. } => Self::DeclinedAlready,
+            _ => Self::Other,
         }
     }
 }
@@ -228,11 +288,11 @@ impl TurnCounts {
 /// long as one message from the person: their next message starts a turn
 /// that remembers nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TurnRefusals(Vec<Refused>);
+pub(crate) struct TurnRefusals(Vec<DeclinedCall>);
 
 /// One call the person declined: what the model proposed and what it was told.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Refused {
+struct DeclinedCall {
     tool_name: String,
     arguments: serde_json::Value,
     reason: String,
@@ -248,7 +308,7 @@ impl TurnRefusals {
         if self.refused(tool_name, arguments).is_some() {
             return;
         }
-        self.0.push(Refused {
+        self.0.push(DeclinedCall {
             tool_name: tool_name.to_string(),
             arguments: arguments.clone(),
             reason: reason.to_string(),

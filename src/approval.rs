@@ -105,11 +105,20 @@ pub mod refusal {
     ///
     /// That check is triggered by this text: a front end whose approval hook
     /// answers a person's no with `ApprovalDecision::deny(declined(tool))`
-    /// gets it, and the person is asked once per call in a turn. A hook that
-    /// refuses with any other reason is asked every time.
+    /// gets it, as one that answers `ApprovalDecision::Declined` does, and
+    /// the person is asked once per call in a turn. A hook that refuses with
+    /// any other reason is asked every time.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!("The user declined this one `{tool}`{DECLINED}")
+    }
+
+    /// [`declined`], and then what the person said with their no.
+    ///
+    /// `declined` tells the model to wait for their next message. What they
+    /// wrote is that message, so this says to act on it now.
+    pub(crate) fn declined_saying(tool: &str, words: &str) -> String {
+        format!("{}{SAID}\n\n{words}", declined(tool))
     }
 
     /// The model sent again, in the same turn, the call the person had just
@@ -188,6 +197,9 @@ pub mod refusal {
         not. Their no was for this call only: any other call may be made as usual, and they \
         are asked each time. Do not retry this one now. Answer them and wait for their next \
         message.";
+
+    const SAID: &str = " That next message is here already. They wrote it with their no, so \
+        do not wait: act on it now.";
 
     const DECLINED_ALREADY: &str = " call a moment ago, so they were not asked again and \
         it did not run. Their no stands until their next message. Answer them and wait for \
