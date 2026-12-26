@@ -358,7 +358,7 @@ impl Dialogue {
     /// of it again. A summary that a failed or cancelled turn paid for is
     /// not kept: its record ends with the turn, and the next turn that needs
     /// one asks again.
-    fn finish(&mut self, ended: TurnOver) {
+    fn finish(&mut self, mut ended: TurnOver) {
         let Some(running) = self
             .running
             .take_if(|running| running.turn_id == ended.turn_id)
@@ -373,7 +373,8 @@ impl Dialogue {
         };
         match &mut result {
             Ok(response) => {
-                let answer = Message::assistant(&response.text);
+                let mut answer = Message::assistant(&response.text);
+                answer.reasoning_state = ended.rounds.reasoning.take();
                 // A summary the turn made may hold the rounds from before
                 // it, so those are left to the summary.
                 let rounds = if response.compactions.is_empty() {

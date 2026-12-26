@@ -2,8 +2,8 @@
 #![cfg(feature = "transport")]
 
 use acton_llm::{
-    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason,
-    Usage,
+    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, ReasoningField,
+    ReasoningKept, ReasoningState, StopReason, Usage,
 };
 use axum::{response::IntoResponse, routing::post, Json, Router};
 use futures::StreamExt;
@@ -222,4 +222,186 @@ async fn withheld_thinking_can_still_have_a_reported_count() -> Result<(), LLMEr
         },
     )
     .await
+}
+
+/// A server that answers every request the same way and keeps the requests.
+async fn listening(
+    message: Value,
+    deltas: &[Value],
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let full = json!({
+        "id":"chat", "choices":[{"index":0,"finish_reason":"stop","message":message}]
+    });
+    let mut sse = String::new();
+    for delta in deltas {
+        let chunk = json!({"id":"chat","choices":[{"index":0,"delta":delta}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    sse.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+    let requests = std::sync::Arc::clone(&kept);
+    let reply = move |Json(request): Json<Value>| async move {
+        let streams = request["stream"] == true;
+        requests.lock().unwrap().push(request);
+        if streams {
+            ([("content-type", "text/event-stream")], sse).into_response()
+        } else {
+            Json(full).into_response()
+        }
+    };
+    let router = Router::new().route("/v1/chat/completions", post(reply));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(socket, router).await });
+    (format!("http://user:secret@{address}/v1"), kept)
+}
+
+/// The reasoning a reply is kept with, asked for whole and as a stream.
+async fn kept_from(config: &ProviderConfig) -> [Option<ReasoningState>; 2] {
+    let client = build_client(config).unwrap();
+    let messages = [Message::user("Hello")];
+    let whole = client
+        .send_request(ClientRequest::new(&messages))
+        .await
+        .unwrap()
+        .reasoning_state;
+    let mut events = client
+        .send_streaming_request(ClientRequest::new(&messages))
+        .await
+        .unwrap();
+    let mut streamed = None;
+    while let Some(event) = events.next().await {
+        match event.unwrap() {
+            LLMStreamEvent::ReasoningState { state } => {
+                assert!(streamed.replace(state).is_none(), "sent once");
+            }
+            LLMStreamEvent::End { .. } => break,
+            _ => {}
+        }
+    }
+    [whole, streamed]
+}
+
+#[tokio::test]
+async fn reasoning_goes_back_only_in_the_field_the_provider_is_set_to() {
+    let (base, requests) = listening(
+        json!({"role":"assistant","content":"answer","reasoning_content":"a plan"}),
+        &[
+            json!({"reasoning_content":"a "}),
+            json!({"reasoning_content":"plan"}),
+            json!({"content":"answer"}),
+        ],
+    )
+    .await;
+    let plain = ProviderConfig::openai_compatible(base, "thinker");
+
+    // Not asked for: nothing is kept, and nothing is sent back even when a
+    // history has some.
+    assert_eq!(kept_from(&plain).await, [None, None]);
+
+    for (field, name) in [
+        (ReasoningField::ReasoningContent, "reasoning_content"),
+        (ReasoningField::Reasoning, "reasoning"),
+    ] {
+        let config = plain.clone().with_reasoning_field(field);
+        let [whole, streamed] = kept_from(&config).await;
+        assert_eq!(whole, streamed);
+        let state = whole.expect("reasoning to send back");
+        assert_eq!(state.text, "a plan");
+        assert_eq!(state.kept, ReasoningKept::Chat);
+        assert_eq!(Some(&state.provider), config.reasoning_origin().as_ref());
+        // The address in it is without what it can hold of a sign-in.
+        assert!(!state.provider.contains("secret"), "{}", state.provider);
+
+        let elsewhere = ReasoningState::new("another provider", Vec::new()).with_text("theirs");
+        let history = [
+            Message::user("one"),
+            Message::assistant("first").with_reasoning_state(state),
+            Message::user("two"),
+            Message::assistant("second").with_reasoning_state(elsewhere),
+            Message::user("three"),
+            Message::assistant("third"),
+            Message::user("four"),
+        ];
+        requests.lock().unwrap().clear();
+        for config in [&config, &plain] {
+            build_client(config)
+                .unwrap()
+                .send_request(ClientRequest::new(&history))
+                .await
+                .unwrap();
+        }
+        let sent = requests.lock().unwrap().clone();
+        let field_of =
+            |request: usize, message: usize| sent[request]["messages"][message].get(name).cloned();
+        assert_eq!(field_of(0, 1), Some(json!("a plan")));
+        // DeepSeek refuses a request in which one assistant message lacks
+        // the field, so it is there with nothing in it.
+        let missing = (field == ReasoningField::ReasoningContent).then(|| json!(""));
+        assert_eq!(field_of(0, 3), missing);
+        assert_eq!(field_of(0, 5), missing);
+        // On what the model wrote, and on nothing else.
+        assert_eq!(field_of(0, 0), None);
+        assert!(!sent[0].to_string().contains("theirs"));
+        assert!(!sent[1].to_string().contains("reasoning"), "{}", sent[1]);
+    }
+}
+
+#[tokio::test]
+async fn reasoning_details_go_back_as_whole_entries_in_their_order() {
+    let entries = json!([
+        {"type":"reasoning.text","text":"first second","signature":"signed","index":0},
+        {"type":"reasoning.encrypted","data":"opaque-1","index":1},
+        {"type":"reasoning.encrypted","data":"opaque-2","index":1},
+        {"type":"reasoning.summary","summary":"in short","index":2},
+    ]);
+    let (base, requests) = listening(
+        json!({"role":"assistant","content":"answer","reasoning_details":entries}),
+        &[
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"first ","signature":null,"index":0}]}),
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"second","index":0}]}),
+            json!({"reasoning_details":[{"type":"reasoning.text","signature":"signed","index":0}]}),
+            json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque-1","index":1}]}),
+            json!({"reasoning_details":[
+                {"type":"reasoning.encrypted","data":"opaque-2","index":1},
+                {"type":"reasoning.summary","summary":"in ","index":2}
+            ]}),
+            json!({"reasoning_details":[{"type":"reasoning.summary","summary":"short","index":2}]}),
+            json!({"content":"answer"}),
+        ],
+    )
+    .await;
+    let config = ProviderConfig::openai_compatible(base, "thinker")
+        .with_reasoning_field(ReasoningField::ReasoningDetails);
+    let [whole, streamed] = kept_from(&config).await;
+    assert_eq!(whole, streamed);
+    let state = whole.expect("reasoning to send back");
+    assert_eq!(json!(state.items), entries);
+    assert_eq!(state.text, "first second\nin short");
+
+    // A record shows the text, and of the entries how many and how large.
+    let shown = state.for_record();
+    assert_eq!(shown.text, state.text);
+    let size = shown.not_shown.expect("the size of the entries");
+    assert_eq!(size.items, 4);
+    assert!(size.bytes > 100);
+    assert!(!json!(shown).to_string().contains("opaque"));
+
+    requests.lock().unwrap().clear();
+    let history = [
+        Message::user("one"),
+        Message::assistant("first").with_reasoning_state(state),
+        Message::user("two"),
+        Message::assistant("from a record").with_reasoning_state(shown),
+        Message::user("three"),
+    ];
+    build_client(&config)
+        .unwrap()
+        .send_request(ClientRequest::new(&history))
+        .await
+        .unwrap();
+    let sent = requests.lock().unwrap()[0].clone();
+    assert_eq!(sent["messages"][1]["reasoning_details"], entries);
+    assert_eq!(sent["messages"][3].get("reasoning_details"), None);
 }

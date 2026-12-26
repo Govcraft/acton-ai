@@ -386,7 +386,21 @@ pub fn encode_record(record: &CheckpointRecord) -> Result<CheckpointColumns, Che
         rounds_completed: clamp_to_u32(record.rounds_completed),
         token_count: clamp_to_u32(record.token_count),
         usage: encode_payload("usage", &record.id, &record.usage)?,
-        messages: encode_payload("messages", &record.id, &record.messages)?,
+        // The reasoning a provider wants back is written nowhere. A turn
+        // that is resumed goes on without it.
+        messages: encode_payload(
+            "messages",
+            &record.id,
+            &record
+                .messages
+                .iter()
+                .cloned()
+                .map(|mut message| {
+                    message.reasoning_state = None;
+                    message
+                })
+                .collect::<Vec<_>>(),
+        )?,
         tool_calls: encode_payload("tool_calls", &record.id, &record.tool_calls)?,
         final_text: record.final_text.clone(),
         structured_output: record

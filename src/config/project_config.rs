@@ -250,6 +250,7 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("providers.*.rate_limit.requests_per_minute", Free, Never),
     ("providers.*.rate_limit.tokens_per_minute", Free, Never),
     ("providers.*.reasoning_effort", Free, Never),
+    ("providers.*.reasoning_field", Free, Never),
     ("providers.*.seed", Free, Never),
     ("providers.*.stop_sequences", Free, Never),
     ("providers.*.temperature", Free, Never),

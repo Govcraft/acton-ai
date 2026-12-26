@@ -42,33 +42,86 @@ pub struct Message {
     ///
     /// Set by whoever runs a turn, from
     /// [`LLMClientResponse::reasoning_state`](crate::LLMClientResponse::reasoning_state),
-    /// on the message that holds the reply's tool calls. The client for a
-    /// ChatGPT plan returns it and sends it back; the other clients ignore
-    /// it.
+    /// on the message that holds the reply. The client for a ChatGPT plan
+    /// returns it and sends it back, and so does the OpenAI-compatible one
+    /// when its provider names a
+    /// [`reasoning_field`](crate::ProviderConfig::reasoning_field); the
+    /// other clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_state: Option<ReasoningState>,
 }
 
 /// Reasoning a provider returned for an assistant message, to be handed
-/// back to the same provider on the next request of the turn.
+/// back to the same provider with the message it belongs to.
 ///
 /// A model that reasons before it calls a tool works better when it gets
 /// that reasoning back with the tool's result. A provider that keeps no
 /// conversation on its side returns the reasoning as items only it can
-/// read, and expects them again in the history.
+/// read, and expects them again in the history. Others return plain text
+/// and want that again, some of them for as long as the chat goes on: see
+/// [`kept`](Self::kept).
+///
+/// The reasoning is never saved with a chat. A client must do without it
+/// where it is missing.
 ///
 /// The items are not for people and not for another provider: show them
 /// nowhere, cut them from a history like any other provider-only content,
 /// and leave them out of a request that goes to a provider other than
-/// [`provider`](Self::provider), as one does after a failover.
+/// [`provider`](Self::provider), as one does after a failover. For a run
+/// record there is [`for_record`](Self::for_record).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReasoningState {
-    /// The [`provider_name`](crate::LLMClient::provider_name) of the client
-    /// that received the items, and the only one they may be sent back to.
+    /// Who the reasoning came from, and the only one it may be sent back
+    /// to. The client that received it chooses the name:
+    /// [`ProviderConfig::reasoning_origin`](crate::ProviderConfig::reasoning_origin)
+    /// gives the one a built-in client uses.
     pub provider: String,
-    /// The items, exactly as the provider sent them.
+    /// The items, exactly as the provider sent them. Empty for a provider
+    /// that wants nothing but [`text`](Self::text).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<serde_json::Value>,
+    /// The part of the reasoning a person can read, as the client that
+    /// received it sets it. Empty when there is none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// For how long the provider wants the reasoning back.
+    #[serde(default, skip_serializing_if = "ReasoningKept::is_turn")]
+    pub kept: ReasoningKept,
+    /// In a run record: how much was sent in items the record does not
+    /// show. `None` everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_shown: Option<ReasoningSize>,
+}
+
+/// For how long a provider wants a model's reasoning back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReasoningKept {
+    /// Until the turn ends: with the tool calls it led to, and not later.
+    #[default]
+    Turn,
+    /// For as long as the chat is open: with every later request.
+    Chat,
+}
+
+impl ReasoningKept {
+    // Serde hands over a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_turn(&self) -> bool {
+        *self == Self::Turn
+    }
+}
+
+/// How much reasoning there was, where it is not shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReasoningSize {
+    /// How many items.
+    pub items: u64,
+    /// Their size as JSON, in bytes.
+    pub bytes: u64,
 }
 
 impl ReasoningState {
@@ -78,6 +131,45 @@ impl ReasoningState {
         Self {
             provider: provider.into(),
             items,
+            text: String::new(),
+            kept: ReasoningKept::Turn,
+            not_shown: None,
+        }
+    }
+
+    /// Sets the part of the reasoning a person can read.
+    #[must_use]
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+
+    /// Has the reasoning kept for as long as the chat is open, for a
+    /// provider that wants it with every later request.
+    #[must_use]
+    pub const fn kept_for_the_chat(mut self) -> Self {
+        self.kept = ReasoningKept::Chat;
+        self
+    }
+
+    /// The reasoning as a run record shows it: its text, and of the items
+    /// only how many there were and how large.
+    #[must_use]
+    pub fn for_record(&self) -> Self {
+        let size = |items: &[serde_json::Value]| ReasoningSize {
+            items: items.len() as u64,
+            bytes: items.iter().map(|item| item.to_string().len() as u64).sum(),
+        };
+        Self {
+            provider: self.provider.clone(),
+            items: Vec::new(),
+            text: self.text.clone(),
+            kept: self.kept,
+            not_shown: if self.items.is_empty() {
+                self.not_shown
+            } else {
+                Some(size(&self.items))
+            },
         }
     }
 }
@@ -88,6 +180,8 @@ impl std::fmt::Debug for ReasoningState {
         f.debug_struct("ReasoningState")
             .field("provider", &self.provider)
             .field("items", &self.items.len())
+            .field("text_bytes", &self.text.len())
+            .field("kept", &self.kept)
             .finish()
     }
 }

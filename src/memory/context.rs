@@ -218,14 +218,20 @@ fn estimate_parts(estimator: &(impl TokenEstimator + ?Sized), message: &Message)
                 + estimator.estimate_string(&call.arguments.to_string())
         })
         .sum();
-    // Reasoning handed back to its provider is part of the request too.
-    // What it holds cannot be read, so its size as it is sent stands in.
-    let reasoning: usize = message
-        .reasoning_state
-        .iter()
-        .flat_map(|state| &state.items)
-        .map(|item| estimator.estimate_string(&item.to_string()))
-        .sum();
+    // Reasoning handed back to its provider is part of the request too: its
+    // items where it has any, which cannot all be read, so that their size
+    // as they are sent stands in, and else its text.
+    let reasoning: usize = message.reasoning_state.as_ref().map_or(0, |state| {
+        if state.items.is_empty() {
+            estimator.estimate_string(&state.text)
+        } else {
+            state
+                .items
+                .iter()
+                .map(|item| estimator.estimate_string(&item.to_string()))
+                .sum()
+        }
+    });
     estimator.estimate_string(&message.content.to_text())
         + images
         + calls

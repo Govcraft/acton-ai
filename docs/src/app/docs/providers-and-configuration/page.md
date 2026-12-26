@@ -154,6 +154,7 @@ Available builder methods:
 | `.with_top_p(f64)` | Set nucleus sampling (top-p) | Provider default |
 | `.with_top_k(u32)` | Set top-k sampling (Anthropic, Ollama, OpenAI-compatible) | Provider default |
 | `.with_stop_sequences(vec)` | Set custom stop sequences | None |
+| `.with_reasoning_field(field)` | [Send the model's reasoning back](#sending-reasoning-back) in this field (OpenAI-compatible) | Not sent back |
 
 ## Sampling parameters
 
@@ -292,11 +293,49 @@ println!("{}", response.content);
 let reasoning = response.reasoning.as_deref();
 ```
 
-For a stream, collect `LLMStreamEvent::Reasoning { text }` fragments in order, separately from answer tokens. The `End` event carries the reported usage. The high-level runtime keeps reasoning out of `on_token`, collected answer text and message history. Treat any reasoning you store as sensitive.
+For a stream, collect `LLMStreamEvent::Reasoning { text }` fragments in order, separately from answer tokens. The `End` event carries the reported usage. The high-level runtime keeps reasoning out of `on_token` and collected answer text, and sends it back to the model only as [the next section](#sending-reasoning-back) says. Treat any reasoning you store as sensitive.
 
 OpenAI-compatible servers can send `reasoning_content` or `reasoning`. The client takes the first nonempty value in that order. Anthropic can return `thinking` blocks. The client excludes signatures and redacted blocks. A provider may withhold reasoning even when it reports a token count.
 
 `Usage.reasoning_tokens` defaults to zero when the provider omits the breakdown. The count is already included in `output_tokens` and `total_tokens()`. Use the totals directly for cost accounting.
+
+## Sending reasoning back
+
+A model that reasons between tool calls does better when it sees its earlier reasoning, and some providers refuse a request that leaves it out. Others refuse one that has it, and they don't agree on the field's name. So an OpenAI-compatible provider gets reasoning back only when you name the field:
+
+```toml
+[providers.deepseek]
+type = "openai-compatible"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-v4-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+reasoning_field = "reasoning_content"
+```
+
+`reasoning_field` takes `"reasoning_content"`, `"reasoning"` or `"reasoning_details"`. In Rust, use `ProviderConfig::with_reasoning_field(ReasoningField::ReasoningContent)`. When a provider refuses a request over one of these fields, the error names the setting and the value to give it.
+
+**These settings come from the providers' documentation and from bug reports. None has been tried with a real account yet.** The behavior was tested against a stand-in server that refuses requests as DeepSeek and Groq are reported to.
+
+| Provider | `reasoning_field` | What is known |
+|---|---|---|
+| DeepSeek | `"reasoning_content"` | [Its guide](https://api-docs.deepseek.com/guides/thinking_mode/): with tools, the reasoning of all earlier turns must be sent back, or the request fails with HTTP 400. |
+| Kimi (`kimi-k3`) | `"reasoning_content"` | [Its guide](https://platform.kimi.ai/docs/guide/use-kimi-k2-thinking-model) asks for it in tool rounds and later turns. It names no error. |
+| GLM (Z.ai) | `"reasoning_content"` | [Its guide](https://docs.z.ai/guides/capabilities/thinking-mode) asks for it with tool results. Before GLM-5.4 the standard endpoint also needs `extra_body = { thinking = { type = "enabled", clear_thinking = false } }` to use the reasoning of earlier turns. |
+| MiniMax | `"reasoning_content"` | [Its guide](https://platform.minimax.io/docs/guides/text-m3-function-call) asks for it in tool rounds. |
+| OpenRouter | `"reasoning_details"` | [Its guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) takes this or `"reasoning"`. Only this one carries encrypted and signed reasoning. |
+| vLLM | `"reasoning"` | [Its guide](https://docs.vllm.ai/en/latest/features/interleaved_thinking.html) sends it back in this field. |
+| Groq | leave it out | Bug reports say it refuses `reasoning_content`. Its documentation doesn't say. |
+| Others | leave it out | Set it only if the provider's documentation asks for it. |
+
+What happens to the reasoning:
+
+- It stays with the message it belongs to for as long as the chat is open, and goes back only to the address and model it came from. After a failover, or when you choose another model, the other one doesn't get it.
+- It counts toward the size of the conversation and toward the tokens you pay for. It leaves together with its message when the history is shortened, and is no part of a summary.
+- It is never saved with a chat. In a chat you open again, and after a crash, earlier messages have no reasoning. With `"reasoning_content"` they are sent with an empty text, which [one report](https://github.com/Oaklight/llm-rosetta/issues/948) found DeepSeek accepts. The other two fields are left out.
+- A conversation with `keep_tool_rounds(false)` keeps it for one turn only.
+- A [run record](/docs/running-jobs#keep-a-record-of-each-attempt) shows what was sent: the text, and for entries only the provider can read, how many there were and their size.
+
+A request served by a provider's `fallback_model` goes without the reasoning of the main model, although a record of it shows that reasoning.
 
 ## Sending images
 
