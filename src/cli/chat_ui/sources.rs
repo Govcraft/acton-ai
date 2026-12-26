@@ -12,10 +12,15 @@
 
 use crate::tools::{HowRead, Source};
 
-use super::text::{Line, Tone};
+use super::text::{truncate, Line, Tone};
 
 /// The widest label, so that the addresses start in one column.
 const LABEL: usize = "failed to open".len();
+
+/// The most of a page's title that is shown. A title is the page's own
+/// and can run long; the address after it is what the person opens, so
+/// the title gives way and the address stays whole.
+const TITLE: usize = 60;
 
 /// The block for `sources`, or nothing when the turn used none.
 pub(crate) fn lines(sources: &[Source]) -> Vec<Line> {
@@ -46,7 +51,8 @@ pub(crate) fn lines(sources: &[Source]) -> Vec<Line> {
             .title
             .as_deref()
             .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|title| !title.is_empty());
+            .filter(|title| !title.is_empty())
+            .map(|title| truncate(&title, TITLE));
         if let Some(title) = title {
             line.push(Tone::Plain, title);
             line.push(Tone::Dim, " · ");
@@ -101,6 +107,28 @@ mod tests {
                 "    failed to open  Gone · https://example.com/gone",
                 "    and 2 search results seen only as excerpts",
             ]
+        );
+    }
+
+    #[test]
+    fn a_long_title_is_cut_and_the_address_is_kept_whole() {
+        let title = "An exhaustive account of everything ".repeat(5);
+        let url = format!("https://example.com/{}", "a-long-path/".repeat(8));
+        let shown = text(&lines(&sources(json!([
+            { "url": url, "title": title, "how": "read" },
+        ]))));
+
+        let row = &shown[1];
+        assert!(row.ends_with(&format!(" · {url}")), "{row}");
+        let shown_title = row
+            .trim_start()
+            .trim_start_matches("read")
+            .trim_start()
+            .trim_end_matches(&format!(" · {url}"));
+        assert!(shown_title.chars().count() <= TITLE, "{shown_title}");
+        assert!(
+            shown_title.starts_with("An exhaustive account"),
+            "{shown_title}"
         );
     }
 
