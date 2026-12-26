@@ -183,6 +183,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
 
+**What you typed.** The up arrow brings back the messages you typed in a session, also after a restart. They are kept in `typed/<conversation>.txt` beside the session database, readable by you only, and `session delete` removes them with the session. Up to 0.43 there was one file for every session of a name, whichever configuration it was started with: `~/.local/share/acton-ai/history/<session>.txt` on Linux. A session's own file starts as a copy of it. The old file is never changed or removed, because an earlier version or another setup may still use it. `session delete` names it when there is one, with the command that removes it, and `--json` has its path as `typed_messages_left`.
+
 **Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
 
 ### What a turn took
@@ -500,7 +502,7 @@ acton-ai memory export -o memory.json
 
 - Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says before it is forgotten, or its old and new text before it is corrected. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
 - `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that another application saved says which, such as `model api:3 in acton-ai-desktop`. A fact that was changed says when and by whom.
-- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
+- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach what a chat has kept of the same words: the session's messages, the [records of its turns](#what-a-turn-took) and the messages you typed in it. `session delete NAME --force` removes those three together. A test case made from a turn and the runs `/again` made of it are files of their own, and stay.
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
 - `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
 
@@ -1149,7 +1151,7 @@ support `SKILL.md` can load the same directory. The skill uses the
 ```bash
 acton-ai session list                  # List all sessions, each with its project
 acton-ai session show work             # Session metadata + recent messages
-acton-ai session delete work --force   # Delete session, history and turn records
+acton-ai session delete work --force   # Delete session, history, turn records and typed messages
 ```
 
 ## Heartbeat
