@@ -265,6 +265,9 @@ pub(super) enum Notice {
         tokens_available: usize,
         messages_before: usize,
         messages_after: usize,
+        /// The tool work that went: nothing in the request stands for a
+        /// round dropped whole, so only the fit can say.
+        given_up: crate::memory::ToolWorkGivenUp,
     },
     /// One provider did not serve; the next is being tried.
     FailedOver { from: String, to: String },
@@ -620,12 +623,13 @@ impl TurnMachine {
         if estimated <= window.available_tokens() {
             return None;
         }
-        let fitted = window.fit_turn(&self.messages, self.request.as_ref());
+        let (fitted, given_up) = window.fit_turn_reporting(&self.messages, self.request.as_ref());
         let notice = Notice::Trimmed {
             tokens_before: estimated,
             tokens_available: window.available_tokens(),
             messages_before: self.messages.len(),
             messages_after: fitted.len(),
+            given_up,
         };
         tracing::warn!(
             estimated_tokens = estimated,
@@ -2531,6 +2535,7 @@ mod tests {
                 tokens_available,
                 messages_before,
                 messages_after,
+                ..
             }] => {
                 assert!(tokens_before > tokens_available);
                 assert_eq!((*messages_before, *messages_after), (messages.len(), fits));

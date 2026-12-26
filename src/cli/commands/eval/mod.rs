@@ -341,7 +341,6 @@ pub async fn execute<'a>(
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
 }
 
-/// Reads the dataset and says which file it was.
 /// What to say before the trials when cases come from turns that called
 /// a tool whose answers change from day to day, and the job does not
 /// have it: such a case is not run as its turn was. `None` when there is
@@ -390,6 +389,7 @@ fn runs_without(
     ))
 }
 
+/// Reads the dataset and says which file it was.
 fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliError> {
     let bytes = std::fs::read(path).map_err(|error| {
         CliError::request(format!(
