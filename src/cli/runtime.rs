@@ -434,6 +434,12 @@ impl CliRuntime {
         beside.join("turns").join(conversation.to_string())
     }
 
+    /// Where a session of this run's database is taken for one process.
+    #[must_use]
+    pub(crate) fn session_locks(&self) -> crate::cli::session_lock::SessionLocks {
+        crate::cli::session_lock::SessionLocks::beside(std::path::Path::new(&self.db_path))
+    }
+
     /// Opens a database connection and ensures the schema is initialized.
     ///
     /// Each call opens a fresh connection — callers should hold the

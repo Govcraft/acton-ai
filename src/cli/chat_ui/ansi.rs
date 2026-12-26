@@ -73,14 +73,34 @@ pub(crate) struct Unstyled {
 }
 
 impl Unstyled {
+    /// The most bytes of an unfinished instruction that are held back.
+    const LONGEST: usize = 256;
+
     /// The text of `piece`, and of anything held back before it, that is
     /// safe to print now.
     pub(crate) fn take(&mut self, piece: &str) -> String {
         self.held.push_str(piece);
-        let ready = settled(&self.held).len();
-        let text = plain(&self.held[..ready]);
-        self.held.drain(..ready);
-        text
+        let mut text = String::new();
+        loop {
+            let ready = settled(&self.held).len();
+            text.push_str(&plain(&self.held[..ready]));
+            self.held.drain(..ready);
+            if !self.never_ends() {
+                return text;
+            }
+            // Only the character that began it is left out: what came
+            // after it is read again, as the text it most likely is.
+            let began = self.held.chars().next().map_or(0, char::len_utf8);
+            self.held.drain(..began);
+        }
+    }
+
+    /// Whether what is held back is an instruction that will not end: no
+    /// instruction a terminal knows runs over a line break or this long,
+    /// and waiting for its end would keep the rest of the answer from
+    /// the person.
+    fn never_ends(&self) -> bool {
+        self.held.contains('\n') || self.held.len() > Self::LONGEST
     }
 
     /// The answer is over. An instruction it never finished is dropped.
@@ -556,5 +576,23 @@ mod tests {
         assert_eq!(reader.take("text\u{1b}[3"), "text");
         reader.end();
         assert_eq!(reader.take("4m next"), "4m next");
+    }
+
+    #[test]
+    fn an_instruction_that_never_ends_does_not_take_the_answer_with_it() {
+        // A title that is never closed ends at the line break: the lines
+        // after it are still shown.
+        let mut reader = Unstyled::default();
+        assert_eq!(reader.take("before \u{1b}]0;never closed"), "before ");
+        let rest = reader.take("\nthe next line\n");
+        assert_eq!(rest, "]0;never closed\nthe next line\n");
+        assert!(!instructs(&rest));
+
+        // One that runs on without a line break is given up on too, and
+        // one begun inside it is still left out.
+        let mut reader = Unstyled::default();
+        let long = "x".repeat(Unstyled::LONGEST);
+        let printed = reader.take(&format!("\u{1b}]{long}\u{1b}[2J and on"));
+        assert_eq!(printed, format!("]{long} and on"));
     }
 }

@@ -88,6 +88,9 @@ const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// How long the box says that a pasted command has not run.
 const PASTED_NOTICE: Duration = Duration::from_secs(4);
 
+/// The most columns of the status row a session's name takes.
+const SESSION_NAME_COLUMNS: usize = 24;
+
 /// The most rows the input box grows to before it scrolls.
 const INPUT_ROWS_MAX: usize = 8;
 
@@ -96,6 +99,9 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// What the status row says about the session when nothing is running.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
+    /// The session's name. It comes first in the row: with several chats
+    /// open side by side it is what tells them apart.
+    pub session: String,
     /// The provider or model answering.
     pub model: String,
     /// How tool calls are held back, such as `sandbox on · asks before
@@ -1934,13 +1940,21 @@ impl Screen {
     }
 
     fn idle_status(&self, safety: &str, with_setup: bool) -> Line {
+        // A session can be named anything. A long name keeps its start,
+        // which is what the person typed to open it.
+        let session = truncate(&self.facts.session, SESSION_NAME_COLUMNS);
         let setup = self
             .setup
             .as_ref()
             .filter(|_| with_setup)
             .map(|setup| format!("setup {setup}"))
             .unwrap_or_default();
-        let mut parts = vec![self.facts.model.as_str(), setup.as_str(), safety];
+        let mut parts = vec![
+            session.as_str(),
+            self.facts.model.as_str(),
+            setup.as_str(),
+            safety,
+        ];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
@@ -2136,6 +2150,7 @@ mod tests {
             60,
             24,
             Facts {
+                session: String::new(),
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
@@ -3469,6 +3484,7 @@ mod tests {
             width,
             24,
             Facts {
+                session: String::new(),
                 model: "claude-sonnet-5-6".to_string(),
                 safety: "sandbox on · asks before changes".to_string(),
                 safety_short: "sandbox · asks".to_string(),
@@ -3506,6 +3522,22 @@ mod tests {
         // Not known, so not shown.
         screen.spent(None);
         assert!(!status(&screen, now).contains('$'));
+    }
+
+    /// Several chats run side by side, and the row says which this one is.
+    #[test]
+    fn the_status_row_names_the_session_first() {
+        let now = Instant::now();
+        let mut screen = wide(100);
+        screen.facts.session = "api-2".to_string();
+        let row = status(&screen, now);
+        assert!(row.starts_with("  api-2 · claude-sonnet-5-6 · "), "{row}");
+
+        screen.facts.session = "a-session-with-a-very-long-name-indeed".to_string();
+        let row = status(&screen, now);
+        assert!(row.contains(" · claude-sonnet-5-6 · "), "{row}");
+        assert!(!row.contains("indeed"), "{row}");
+        assert!(row.starts_with("  a-session-with-a-very"), "{row}");
     }
 
     #[test]
@@ -3870,6 +3902,7 @@ mod tests {
             100,
             24,
             Facts {
+                session: String::new(),
                 model: "qwen3".to_string(),
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),

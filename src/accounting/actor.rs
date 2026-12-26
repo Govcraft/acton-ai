@@ -585,13 +585,19 @@ impl CostAccountant {
             output_tokens,
             ..Usage::default()
         });
-        // Writing to a provider's cache can cost more than plain input.
-        let cached = priced(Usage {
+        // Writing to a provider's cache can cost more than plain input,
+        // and a read is priced at whatever rate it was given.
+        let written = priced(Usage {
             cache_creation_tokens: input_tokens,
             output_tokens,
             ..Usage::default()
         });
-        plain.max(cached)
+        let read = priced(Usage {
+            cache_read_tokens: input_tokens,
+            output_tokens,
+            ..Usage::default()
+        });
+        plain.max(written).max(read)
     }
 
     /// Decides whether a request may go out and, with a ledger, sets its
