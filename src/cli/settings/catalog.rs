@@ -60,6 +60,9 @@ pub(crate) struct Running {
     /// Whether someone is signed in with ChatGPT, in a chat one of whose
     /// providers uses a ChatGPT plan. `None` in any other chat.
     pub(crate) signed_in: Option<bool>,
+    /// Whether the runtime's caps follow the configuration while the
+    /// chat runs, so that a saved cap counts from the next request.
+    pub(crate) caps_live: bool,
 }
 
 /// What the list shows for the ChatGPT sign-in. Not who: the list is also
@@ -184,6 +187,7 @@ pub(crate) fn sheet(
         file: None,
         this_run: &std::collections::BTreeSet::new(),
         by_program: &std::collections::BTreeSet::new(),
+        caps_live: running.is_some_and(|running| running.caps_live),
         is_set: &is_set,
     };
     let mut listed = list::listed(&facts);
@@ -948,6 +952,7 @@ approval = "ask"
             remembered: Remembered::default(),
             windows: Vec::new(),
             signed_in: None,
+            caps_live: false,
         }
     }
 

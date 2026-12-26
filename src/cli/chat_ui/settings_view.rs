@@ -685,6 +685,7 @@ approval = "ask"
             remembered: crate::cli::settings::Remembered::default(),
             windows: Vec::new(),
             signed_in: None,
+            caps_live: false,
         };
         sheet(
             Launch {

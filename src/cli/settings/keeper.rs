@@ -402,7 +402,7 @@ impl Keeper {
             Some(Live::Effort(level)) => self.reach.sampling.reasoning_effort = *level,
             Some(Live::Temperature(value)) => self.reach.sampling.temperature = *value,
             Some(Live::Provider(name)) => self.moved_to(name),
-            Some(Live::Approval(_)) | None => {}
+            Some(Live::Approval(_) | Live::Caps) | None => {}
         }
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
@@ -673,7 +673,9 @@ fn finish(
                     }
                 }
             }
-            None => {}
+            // The accountant heard of the saved cap from the library's
+            // keeper.
+            Some(Live::Caps) | None => {}
         }
         if let Some((request, name, settings)) = keeping {
             request.send(SaveSessionSettings { name, settings }).await;

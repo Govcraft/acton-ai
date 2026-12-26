@@ -315,9 +315,11 @@ last lines until they press Ctrl+O: put what they must see in your answer.";
 /// command's output in its own way.
 #[must_use]
 pub fn screen_note() -> Option<&'static str> {
+    // The pinned chat draws on stdout, so that is the stream whose colours
+    // the model is told about.
     note_for(
         live::usable(),
-        crate::cli::output::OutputWriter::use_colors(),
+        crate::cli::output::OutputWriter::use_colors_on_stdout(),
     )
 }
 

@@ -93,6 +93,21 @@ type DispatchId = u64;
 #[acton_message]
 struct DispatchEnded(DispatchId);
 
+/// Asks a provider to say when it has no request queued or with its server.
+///
+/// By then every request it took has reported its usage and said how it
+/// ended, because a dispatch does both before it ends.
+#[acton_message]
+pub(crate) struct WhenIdle;
+
+/// The provider has no request queued or with its server.
+#[acton_message]
+pub(crate) struct ProviderIdle;
+
+impl Request for WhenIdle {
+    type Response = ProviderIdle;
+}
+
 /// Internal message carrying what a [`DescribeModel`] question found, from
 /// the task that asked the server back to the provider.
 ///
@@ -286,6 +301,9 @@ pub struct LLMProvider {
     rate_limiter: RateLimiterState,
     /// The requests on the wire.
     in_flight: HashMap<DispatchId, InFlight>,
+    /// Everyone waiting to hear that nothing is queued or in flight. Each
+    /// is told once.
+    waiting_for_idle: Vec<OutboundEnvelope>,
     /// The number the next dispatch takes.
     next_dispatch: DispatchId,
     /// Whether the provider is shutting down
@@ -418,6 +436,22 @@ impl LLMProvider {
 
         handle
     }
+}
+
+/// Tells everyone who asked that the provider is idle, once it is: nothing
+/// queued and nothing with its server.
+fn answer_when_idle(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+) -> futures::future::BoxFuture<'static, ()> {
+    if !(actor.model.in_flight.is_empty() && actor.model.queue.is_empty()) {
+        return Reply::ready();
+    }
+    let waiting = std::mem::take(&mut actor.model.waiting_for_idle);
+    Reply::pending(async move {
+        for waiter in waiting {
+            waiter.send(ProviderIdle).await;
+        }
+    })
 }
 
 /// Configures message handlers for the LLM Provider actor.
@@ -700,6 +734,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         if actor.model.queue.len() == queued {
             return Reply::ready();
         }
+        // The queue may have just emptied with nothing in flight.
+        let idle = answer_when_idle(actor);
 
         // It was never sent, so no dispatch task exists to close its round.
         tracing::debug!(correlation_id = %correlation_id, "Dropped a queued request: cancelled");
@@ -708,11 +744,18 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         Reply::pending(async move {
             settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
+            idle.await;
         })
     });
 
-    builder.mutate_on_sync::<DispatchEnded>(|actor, envelope| {
+    builder.mutate_on::<DispatchEnded>(|actor, envelope| {
         actor.model.in_flight.remove(&envelope.message().0);
+        answer_when_idle(actor)
+    });
+
+    builder.mutate_on::<WhenIdle>(|actor, envelope| {
+        actor.model.waiting_for_idle.push(envelope.reply_envelope());
+        answer_when_idle(actor)
     });
 
     // Handle queue processing

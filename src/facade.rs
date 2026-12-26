@@ -272,6 +272,9 @@ pub(crate) struct ActonAIInner {
     /// pre-flight ask entirely — not merely ignore its answer — when nothing
     /// is capped.
     pub(crate) budget: Option<BudgetConfig>,
+    /// Whether the caps came from the configuration and so follow it
+    /// while the runtime runs.
+    pub(crate) caps_follow_config: bool,
     /// Tools contributed by configured MCP servers, and the supervised actors
     /// owning their connections.
     ///
@@ -904,6 +907,23 @@ impl ActonAI {
     #[must_use]
     pub fn is_budget_enforced(&self) -> bool {
         self.inner.budget.is_some()
+    }
+
+    /// Whether a change to a cap in the configuration counts while this
+    /// runtime runs.
+    ///
+    /// True when the runtime started with caps from its configuration's
+    /// `[budget]` section: the cost accountant then replaces them whenever
+    /// [`change_settings`](Self::change_settings) changes that section.
+    /// What is spent stays counted, so a cap lowered below it refuses the
+    /// next request. False for caps set on the builder with
+    /// [`budget`](ActonAIBuilder::budget), for a count shared with another
+    /// runtime, and for a runtime that started with no cap, which checks
+    /// nothing before a request: there a first cap counts from the next
+    /// start.
+    #[must_use]
+    pub fn caps_follow_configuration(&self) -> bool {
+        self.inner.caps_follow_config
     }
 
     /// What each provider's tokens cost, as configured.
@@ -2122,6 +2142,80 @@ impl ActonAI {
         Ok(count)
     }
 
+    /// Stops the runtime once its work is settled, and returns what it used.
+    ///
+    /// For an application that hands the count on to the next runtime with
+    /// [`spend_carried`](ActonAIBuilder::spend_carried), or shows a final
+    /// figure: a snapshot read while a request is still with its provider
+    /// misses that request.
+    ///
+    /// From the call on, no new prompt is taken. It then waits, for at most
+    /// `limit`, until every turn has stopped and no provider has a request
+    /// queued or with its server, streamed or not; a request that was
+    /// cancelled counts until its provider has let go of it. The usage is
+    /// read after that, and the runtime is stopped as by
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// When the limit passes first, the usage is read as it stands and
+    /// [`FinalUsage::settled`] is `false`: what was still running is
+    /// stopped with the runtime and may be missing from the figures.
+    /// A request sent straight to a provider actor, outside a prompt or a
+    /// conversation, is waited for as well.
+    ///
+    /// ```rust,ignore
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// What [`shutdown`](Self::shutdown) returns when the actors do not
+    /// stop cleanly. An error loses the usage: nothing is returned with it.
+    pub async fn shutdown_with_usage(self, limit: Duration) -> Result<FinalUsage, ActonAIError> {
+        // No new work: a prompt started from here on is refused.
+        self.inner.is_shutdown.store(true, Ordering::SeqCst);
+
+        let settled = self.settled(limit).await;
+        // Every report a finished request sent is in the accountant's
+        // mailbox once the broker has passed on what it holds, and the
+        // question below queues behind them.
+        let _ = self.inner.runtime.broker().ask(FlushBroadcasts).await;
+        let usage = match self.inner.accountant.as_ref() {
+            Some(accountant) => accountant.ask(GetUsage).await.ok(),
+            None => None,
+        };
+        self.shutdown().await?;
+        Ok(FinalUsage { usage, settled })
+    }
+
+    /// Waits, for at most `limit`, until no turn is open and no provider
+    /// has a request queued or with its server. Returns whether that came
+    /// true in time.
+    ///
+    /// Each question is given what is left of the limit: an `ask` on its
+    /// own gives up after the framework's default wait, which would read
+    /// as "settled" while a long turn is still running.
+    async fn settled(&self, limit: Duration) -> bool {
+        let until = tokio::time::Instant::now() + limit;
+        let left = || until.saturating_duration_since(tokio::time::Instant::now());
+        // Turns first: one that is between two requests has nothing with a
+        // provider, and would send its next request after a provider said
+        // it was idle.
+        if !crate::prompt::no_turns_open(&self.inner.turns, left()).await {
+            return false;
+        }
+        let providers = self.inner.providers.values().map(|provider| async {
+            let answer = provider
+                .ask_with_timeout(crate::llm::WhenIdle, left())
+                .await;
+            crate::prompt::nothing_left_open(&answer)
+        });
+        futures::future::join_all(providers)
+            .await
+            .into_iter()
+            .all(|idle| idle)
+    }
+
     pub async fn shutdown(self) -> Result<(), ActonAIError> {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
@@ -2176,6 +2270,22 @@ impl ActonAI {
 
         stopped
     }
+}
+
+/// What a runtime used, read as it stopped.
+///
+/// Returned by [`ActonAI::shutdown_with_usage`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FinalUsage {
+    /// The last snapshot of the runtime's books. `None` when usage tracking
+    /// is off. With [`spend_on`](ActonAIBuilder::spend_on) it is the
+    /// snapshot of the runtime that keeps the books, which goes on counting.
+    pub usage: Option<UsageSnapshot>,
+    /// Whether every turn had stopped and every request had ended before
+    /// the snapshot was read. `false` when the limit passed first: the
+    /// figures may then lack what was still running.
+    pub settled: bool,
 }
 
 /// Configuration for built-in tools.
@@ -2880,8 +2990,8 @@ impl ActonAIBuilder {
     /// [`UsageSnapshot::to_carry`] and give it to the next:
     ///
     /// ```rust,ignore
-    /// let carried = first.usage().await?.to_carry();
-    /// first.shutdown().await?;
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
     /// let second = ActonAI::builder()
     ///     .from_config()?
     ///     .spend_carried(carried)
@@ -4417,6 +4527,17 @@ impl ActonAIBuilder {
             Some((_, budget)) => (budget.clone(), None),
             None => (self.resolve_budget()?, self.resolve_budget_ledger()),
         };
+        // Caps that came from the configuration follow it while the
+        // runtime runs: the accountant replaces them when the keeper
+        // holds another `[budget]`. Caps the program set on the builder,
+        // or shares with another runtime, are not the configuration's. A
+        // runtime that starts with no cap asks the accountant nothing
+        // before a request, so a first cap counts from the next start.
+        let caps_follow_config = shared_spend.is_none()
+            && self.budget.is_none()
+            && self.budget_file.is_some()
+            && self.usage_tracking.unwrap_or(true);
+        self.config_kept.caps_live = caps_follow_config;
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -4953,12 +5074,13 @@ impl ActonAIBuilder {
                 }
                 None => None,
             };
-            let handle = crate::accounting::CostAccountant::spawn_with_ledger(
+            let handle = crate::accounting::CostAccountant::spawn_as(
                 &mut runtime,
                 self.pricing,
                 budget.clone(),
                 ledger,
                 spend_carried,
+                caps_follow_config,
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -5153,6 +5275,7 @@ impl ActonAIBuilder {
                 spend_journal,
                 pricing,
                 budget,
+                caps_follow_config,
                 mcp,
                 custom_tools: self.custom_tools,
                 telemetry,
@@ -7956,6 +8079,124 @@ mod tests {
         let status = ai.usage().await.expect("usage").budget.expect("a budget");
         assert_eq!(status.total.expect("a total cap").limit_microusd, 7_000_000);
 
+        ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// A cap that came from the configuration is the accountant's as
+    /// soon as the configuration keeper holds another: lowered below what
+    /// is spent it refuses the next request, raised it lets it through
+    /// again, and what was spent is still counted.
+    #[tokio::test]
+    async fn a_cap_changed_in_the_configuration_counts_while_the_runtime_runs() {
+        use crate::accounting::{BudgetDecision, CheckBudget};
+        use crate::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+        use crate::messages::{Usage, UsageReport};
+        use crate::types::{AgentId, CorrelationId};
+
+        let config = crate::config::ActonAIConfig {
+            budget: Some(crate::config::BudgetFileConfig {
+                ledger: None,
+                total_usd: Some(7.0),
+                warn_at_percent: None,
+                allow_unpriced: None,
+                providers: Default::default(),
+                provider_tokens: std::collections::BTreeMap::new(),
+            }),
+            ..priced_config()
+        };
+        let ai = ActonAI::builder()
+            .apply_config(config)
+            .expect("apply_config")
+            .launch()
+            .await
+            .expect("launch");
+        assert!(ai.caps_follow_configuration());
+        let accountant = ai.budget_accountant().expect("a cap is in force").clone();
+        let broker = ai.runtime().broker();
+        // Everything broadcast so far is in its listeners' mailboxes.
+        let heard = || async { broker.ask(FlushBroadcasts).await.expect("flushed") };
+        let may_go = || async {
+            accountant
+                .ask(CheckBudget::for_provider("claude"))
+                .await
+                .expect("answered")
+        };
+
+        // One million input tokens at $3: three dollars of the seven.
+        broker
+            .broadcast(UsageReport {
+                provider: "claude".to_string(),
+                model: "test".to_string(),
+                correlation_id: CorrelationId::new(),
+                agent_id: AgentId::new(),
+                usage: Usage {
+                    input_tokens: 1_000_000,
+                    ..Usage::default()
+                },
+                estimated: false,
+            })
+            .await;
+        heard().await;
+        assert_eq!(may_go().await, BudgetDecision::Allowed);
+
+        let cap = |dollars: f64| {
+            ChangeSettings::for_this_run(
+                [SettingChange::set(["budget", "total_usd"], dollars)],
+                Caller::Person,
+            )
+        };
+        let lowered = ai.change_settings(cap(2.0)).await.expect("answered");
+        assert!(
+            matches!(lowered, SettingsOutcome::Changed { .. }),
+            "{lowered:?}"
+        );
+        heard().await;
+        let refused = may_go().await;
+        assert!(
+            matches!(
+                refused,
+                BudgetDecision::Denied {
+                    limit_microusd: 2_000_000,
+                    spent_microusd: 3_000_000,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let status = ai.usage().await.expect("usage").budget.expect("a budget");
+        assert_eq!(status.total.expect("a total cap").limit_microusd, 2_000_000);
+
+        // Raising it is held for the person's word, and then counts.
+        let held = ai.change_settings(cap(10.0)).await.expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("a raised cap is held: {held:?}");
+        };
+        assert_eq!(may_go().await, refused, "nothing changed yet");
+        ai.confirm_change(ticket, word).await.expect("answered");
+        heard().await;
+        assert_eq!(may_go().await, BudgetDecision::Allowed);
+        let list = ai.list_settings().await.expect("listed");
+        let listed = list.get("budget.total_usd").expect("listed");
+        assert_eq!(listed.when, crate::config::SettingWhen::AtOnce);
+
+        ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// Caps set on the builder are the program's: the configuration's
+    /// `[budget]` does not replace them, at the start or later.
+    #[tokio::test]
+    async fn a_builder_budget_does_not_follow_the_configuration() {
+        let ai = ActonAI::builder()
+            .budget(Budget::usd(1.00))
+            .apply_config(priced_config())
+            .expect("apply_config")
+            .launch()
+            .await
+            .expect("launch");
+        assert!(!ai.caps_follow_configuration());
+        let list = ai.list_settings().await.expect("listed");
+        let listed = list.get("budget.total_usd").expect("listed");
+        assert_eq!(listed.when, crate::config::SettingWhen::NextStart);
         ai.shutdown().await.expect("clean shutdown");
     }
 

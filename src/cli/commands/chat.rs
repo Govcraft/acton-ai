@@ -512,6 +512,7 @@ pub async fn execute<'a>(
                     remembered: remembered.clone(),
                     windows: Vec::new(),
                     signed_in,
+                    caps_live: rt.ai.caps_follow_configuration(),
                 },
                 ready,
             };

@@ -472,12 +472,12 @@ pub(super) async fn run(
     let workspace = facts.workspace.clone();
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
-        .with_plain_answers(!crate::cli::output::OutputWriter::use_colors());
+        .with_plain_answers(!crate::cli::output::OutputWriter::use_colors_on_stdout());
     screen.model.painter = Painter::new(
         std::io::stdout(),
         (usize::from(width), usize::from(height)),
         rows_below_the_cursor(height),
-        crate::cli::output::OutputWriter::use_colors(),
+        crate::cli::output::OutputWriter::use_colors_on_stdout(),
     )
     .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
