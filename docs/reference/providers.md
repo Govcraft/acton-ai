@@ -98,7 +98,7 @@ model = "gpt-5.2"   # one of the models `login` listed
   - *Not covered.* An MCP server, a tool of your own and a command you type yourself with `!` run outside the sandbox, with your own access.
   - `ACTON_AI_CHATGPT_DIR` names another folder to keep the sign-in in.
 - **Signing out.** `acton-ai logout chatgpt` ends the session at OpenAI and removes it from the machine.
-- **Runs without a person.** Only `login` opens a browser. A job, an eval or a chat that needs the sign-in and finds none stops with exit code 10, `sign_in_required`.
+- **Runs without a person.** Only `login` opens a browser. A job, an eval or a chat that needs the sign-in and finds none stops with exit code 10, `sign_in_required`. So does one whose sign-in ends while it runs, when no other provider is in its chain to take over.
 - **Limiting use.** A plan has no price, so a dollar budget does not cover it. Set a token cap: see [Capping a provider in tokens](#capping-a-provider-in-tokens).
 - **Settings it does not take.** `temperature`, `top_p`, `top_k`, the penalties, `seed` and `stop_sequences` are refused by name, and `max_tokens` is not sent. Set `reasoning_effort` to steer the model.
 - **`base_url` is refused.** The token goes to OpenAI's API and nowhere else. A config file is not always written by the person who runs the program: a cloned repository can carry one.

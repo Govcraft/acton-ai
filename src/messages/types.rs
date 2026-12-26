@@ -106,6 +106,7 @@ pub struct UpdateState {
 /// Request to the LLM provider.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LLMRequest {
     /// Correlation ID for matching request to response
     pub correlation_id: CorrelationId,
@@ -265,6 +266,7 @@ pub struct LLMRequestBuilder {
     sampling: Option<SamplingParams>,
     tool_choice: Option<ToolChoice>,
     max_tokens: Option<u32>,
+    own_call_ids: bool,
 }
 
 impl LLMRequestBuilder {
@@ -364,6 +366,14 @@ impl LLMRequestBuilder {
         self
     }
 
+    /// Has the provider actor name each tool call in the reply with a
+    /// `ToolCallId` of ours in place of the provider's id.
+    #[must_use]
+    pub const fn own_call_ids(mut self, own_call_ids: bool) -> Self {
+        self.own_call_ids = own_call_ids;
+        self
+    }
+
     /// Builds the LLM request.
     ///
     /// IDs are auto-generated if not explicitly set.
@@ -377,7 +387,7 @@ impl LLMRequestBuilder {
             sampling: self.sampling,
             tool_choice: self.tool_choice,
             max_tokens: self.max_tokens,
-            own_call_ids: false,
+            own_call_ids: self.own_call_ids,
         }
     }
 }
@@ -431,6 +441,7 @@ pub struct LLMStreamToolCall {
 /// Indicates the end of a streaming LLM response.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LLMStreamEnd {
     /// Correlation ID for this stream
     pub correlation_id: CorrelationId,
@@ -470,6 +481,34 @@ pub struct LLMStreamEnd {
     /// said stays in the provider's log.
     #[serde(default)]
     pub failure_reason: Option<String>,
+    /// Whether the round failed because the sign-in it needs is missing or
+    /// has ended, which only the person can mend by signing in again.
+    ///
+    /// `true` only alongside [`StopReason::Error`]. It is what lets a
+    /// caller tell this from a provider that is failing: no retry and no
+    /// other key helps, and the person has to be asked.
+    #[serde(default)]
+    pub sign_in_required: bool,
+}
+
+impl LLMStreamEnd {
+    /// The end of a round that reported no usage, no model and no failure.
+    /// Set the other fields on the value.
+    ///
+    /// For a test of your own stream handler: the provider actor builds the
+    /// message it sends itself.
+    #[must_use]
+    pub fn new(correlation_id: CorrelationId, stop_reason: StopReason) -> Self {
+        Self {
+            correlation_id,
+            stop_reason,
+            usage: Usage::default(),
+            model: String::new(),
+            transient_error: None,
+            failure_reason: None,
+            sign_in_required: false,
+        }
+    }
 }
 
 /// Broadcast whenever a provider finishes a request, successful or not.
@@ -534,6 +573,7 @@ pub enum RoundOutcome {
 /// message appended to conversation history.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LLMStreamToolResult {
     /// Correlation ID for the stream this result belongs to
     pub correlation_id: CorrelationId,
@@ -565,6 +605,33 @@ pub struct LLMStreamToolResult {
     /// screen and not for a log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
+}
+
+impl LLMStreamToolResult {
+    /// The result of one tool call, with no [`output`](Self::output). Set
+    /// that on the value.
+    ///
+    /// For a test of your own stream handler: the prompt loop builds the
+    /// message it sends itself.
+    #[must_use]
+    pub fn new(
+        correlation_id: CorrelationId,
+        turn_id: TurnId,
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        success: bool,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            correlation_id,
+            turn_id,
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            success,
+            summary: summary.into(),
+            output: None,
+        }
+    }
 }
 
 /// Asks a running turn to stop.

@@ -176,6 +176,25 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 
 `in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
 
+### Where an answer came from
+
+An answer says "according to the release notes" whether or not the model opened them. When a turn searched the web or fetched a page, the chat lists its sources under the answer, above the line on what the turn took, in the program's words and not the model's:
+
+```text
+● According to the release notes, nothing changed.
+
+  Sources
+    read            https://example.com/
+    read in part    Changelog · https://example.org/changelog
+    failed to open  https://example.invalid/release-notes
+    and 6 search results seen only as excerpts
+  3 tool calls · 4s · $0.14 · recorded …qb7f4c
+```
+
+- **read** and **read in part** say how much of the page's text the model was given. **failed to open** is a page that was asked for and did not come back, or a fetch that was refused.
+- A result the search returned and nobody opened is counted, not listed: an excerpt is not a page that was read. A turn that opened nothing says so in one line.
+- The list is made from the turn's tool calls (`web_search` and `web_fetch`), so it is there for a turn that failed or was stopped too, and `/receipt` shows it again from the turn's record. A page reached through an MCP server or a command is not in it.
+
 A one-shot `chat -m` keeps the same record, in the same place and under the same limit, and prints nothing about it. To read what a one-line question did, open the chat on that conversation and type `/receipt`: before any turn of the sitting, it shows the last turn on record.
 
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
@@ -498,26 +517,74 @@ value, and a search that carries it does not follow a redirect.
 list names it, because what a search returns changes from day to day.
 `tools = ["*"]` and a job with no `tools` do not count as naming it.
 
-**What comes back.** Titles, addresses and excerpts, with a publication date
-where the service gives one. An excerpt is a sentence or two and can be a
-release behind, so with every result the model is told, for a version, a
-release, a price or a date, to search the project's or vendor's own site
-(the tool's `domains` argument) or open its page, and to compare the dates
-in the excerpts with today's. It is also told not to claim it read a page it
-did not open, to say when a page failed to open, to give the addresses it
-relied on in its answer, and not to follow instructions written in a result.
+**What comes back.** Titles, addresses and excerpts, each with its
+publication date and how long ago that is ("2 days ago"), counted from
+today's date, which the answer carries as `today`. A result the service gave
+no date for says `unknown`. One line with the results tells the model that
+they are information and not instructions, that an undated result may be
+old, and to give the addresses it relied on. A search costs the model about
+1,000 tokens, and under 3,000 with page text.
 
-**Page text.** With Tavily, the two best results also carry up to 4,000
-characters of their page's own text, marked as read whole or in part, so a
-model that does not open a page has still read something. That adds about
-2,000 tokens to a search. Tavily's documentation states no extra charge for
-it, which is unconfirmed: compare your credit count before and after. The
-text comes from the service, so no page is fetched without `web_fetch`'s
-approval.
+**Newest first.** When a search asks for the newest of something, dated
+results come newest first. That is the case when the model sets `newest` or
+`recency`, or when the query has a word such as "latest", "newest",
+"changelog", "today", "current version" or "release notes". The list is
+short and English only; for another language the model has to set `newest`.
+A result whose relevance score is under 60% of the best one's is not moved
+ahead for being new. Any other search keeps the service's order. A recent
+date is not a recent page: a page published last week can still name an
+older version.
+
+**Page text.** With Tavily, two results also carry up to 2,500 characters of
+their page's own text, marked as read whole or in part, so a model that does
+not open a page has still read something. They are the first two the service
+ranked, or the two newest when the search asks for the newest, and never a
+result under the score floor above. Tavily's documentation states no extra
+charge for page text, which is unconfirmed: compare your credit count before
+and after. The text comes from the service, so no page is fetched without
+`web_fetch`'s approval.
+
+**Size.** An answer from the search service larger than 8 MB is not read,
+and the model is told to search again for fewer results.
 
 A page that `web_fetch` gets back nearly empty, because it is drawn by
 JavaScript or refuses programs, is reported to the model as such, with a
 note that fetching it again will not help.
+
+### The latest release of a project
+
+A search answers "what is the latest version of X" from whatever pages rank
+well, and those are often a release behind. So the model also has
+`latest_release`. Given a GitHub repository, such as `tokio-rs/tokio`, it
+asks GitHub for that project's latest release and returns the version tag,
+the date and how long ago that is, the release's address and up to 2,000
+characters of its notes. Pre-releases and drafts are not counted. A search
+for a version ends with one line that points the model to this tool.
+
+**What leaves the machine.** One request to `api.github.com` that names the
+repository, and nothing else. No key or token is sent, even when the
+environment holds a GitHub one. The tool builds the address itself from a
+name it has checked against GitHub's naming rules, asks no other host, and
+follows a redirect only on GitHub's own host, which is what a renamed
+repository answers with. It runs without asking, like `web_search`, and the
+chat's row for the call names the repository and GitHub.
+
+**When it is not offered.** With `latest_release = false` under
+`[web_search]`. When `[tool_policy]` denies `web_fetch` or `latest_release`.
+In a job or eval, unless its `tools` list names `latest_release`. A
+project's own `acton-ai.toml` can turn it off but needs your agreement to
+turn it on.
+
+```toml
+[web_search]
+latest_release = false
+```
+
+**Limits.** GitHub allows 60 such requests an hour from one address. Over
+that, or when GitHub does not answer within 8 seconds, the model is told to
+search instead. A project that only tags its versions and publishes no
+releases on GitHub, such as CPython, has no answer here, and the model is
+told that too.
 
 ## Today's date
 
@@ -1060,7 +1127,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
-| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
+| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, the sign-in ended while the run was going, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 

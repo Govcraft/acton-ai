@@ -42,17 +42,11 @@ async fn spawn_ready_store(runtime: &mut ActorRuntime) -> ActorHandle {
 }
 
 async fn create(store: &ActorHandle, name: &str, metadata: Option<&str>) -> ConversationId {
+    let mut create =
+        CreateSession::named(name, AgentId::new()).with_system_prompt("a long system prompt");
+    create.metadata = metadata.map(str::to_string);
     let created: SessionCreated = store
-        .ask_with_timeout(
-            CreateSession {
-                name: name.to_string(),
-                agent_id: AgentId::new(),
-                system_prompt: Some("a long system prompt".to_string()),
-                metadata: metadata.map(str::to_string),
-                project: None,
-            },
-            REPLY_DEADLINE,
-        )
+        .ask_with_timeout(create, REPLY_DEADLINE)
         .await
         .expect("the store must answer a create");
     created.result.expect("the session is created")
@@ -67,14 +61,14 @@ fn turn(
     answered: Option<&str>,
     note: Option<TurnNote>,
 ) -> SessionTurn {
-    SessionTurn {
-        session: session.to_string(),
-        conversation_id: conversation_id.clone(),
-        asked: asked.map(Message::user).into_iter().collect(),
-        compactions: Vec::new(),
-        answered: answered.map(Message::assistant).into_iter().collect(),
-        note,
-    }
+    let mut turn = SessionTurn::new(
+        session,
+        conversation_id.clone(),
+        asked.map(Message::user).into_iter().collect(),
+        answered.map(Message::assistant).into_iter().collect(),
+    );
+    turn.note = note;
+    turn
 }
 
 async fn notes(store: &ActorHandle, conversation_id: &ConversationId) -> Vec<TurnNote> {
@@ -471,17 +465,10 @@ async fn a_new_session_can_be_another_chat_of_a_project() {
         let name = name.to_string();
         let project = project.map(str::to_string);
         async move {
+            let mut create = CreateSession::named(name, AgentId::new()).with_metadata("kept");
+            create.project = project;
             let created: SessionCreated = store
-                .ask_with_timeout(
-                    CreateSession {
-                        name,
-                        agent_id: AgentId::new(),
-                        system_prompt: None,
-                        metadata: Some("kept".to_string()),
-                        project,
-                    },
-                    REPLY_DEADLINE,
-                )
+                .ask_with_timeout(create, REPLY_DEADLINE)
                 .await
                 .expect("the store must answer a create");
             created.result

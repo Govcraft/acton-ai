@@ -307,6 +307,7 @@ pub struct McpServerStatus {
 
 /// Spend and token totals in a [`StatusReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UsageSummary {
     /// Input tokens billed across every provider, not counting input a
     /// prompt cache served or stored.

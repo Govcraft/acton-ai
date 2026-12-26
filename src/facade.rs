@@ -2394,8 +2394,9 @@ enum TelemetrySetup {
 }
 
 /// Starts one actor during launch.
-type EarlyActor =
-    Box<dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send>;
+type EarlyActor = Box<
+    dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send + Sync,
+>;
 
 impl ActonAIBuilder {
     /// Sets the application name for logging and identification.
@@ -3333,6 +3334,7 @@ impl ActonAIBuilder {
         mut self,
         spawn: impl for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()>
             + Send
+            + Sync
             + 'static,
     ) -> Self {
         self.early_actors.push(Box::new(spawn));
@@ -3919,6 +3921,7 @@ impl ActonAIBuilder {
     /// - `calculate`: Evaluate mathematical expressions
     /// - `web_fetch`: Fetch content from URLs
     /// - `web_search`: Search the web for titles, addresses and excerpts
+    /// - `latest_release`: The latest release of a project on GitHub
     /// - `get_context_remaining`: Report the conversation's context-window budget
     ///
     /// When using this method, builtins are automatically enabled on every prompt
@@ -4670,6 +4673,29 @@ impl ActonAIBuilder {
             .or(self.web_search_file.as_ref())
             .unwrap_or(&unnamed);
         if let Some(builtins) = builtins.as_mut() {
+            use crate::tools::builtins::LATEST_RELEASE_TOOL;
+            // The release tool makes a request of its own, to GitHub. It
+            // is left out where `[web_search]` turns it off and where the
+            // policy denies `web_fetch`: someone who lets the model fetch
+            // nothing does not expect it to ask GitHub either. An allow
+            // list that leaves `web_fetch` out denies nothing: it decides
+            // on this tool by this tool's own name.
+            let fetch_refused = tool_policy
+                .as_ref()
+                .is_some_and(|policy| policy.denies_name("web_fetch"));
+            if web_search.latest_release == Some(false) || fetch_refused {
+                builtins.remove(LATEST_RELEASE_TOOL);
+            }
+            let release_tool = builtins.get_config(LATEST_RELEASE_TOOL).is_some()
+                && tool_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.permits_name(LATEST_RELEASE_TOOL));
+            if release_tool {
+                builtins.set_latest_release(
+                    crate::tools::builtins::LatestReleaseTool::new()
+                        .with_time_source(self.time_source.clone().unwrap_or_default()),
+                );
+            }
             if builtins
                 .get_config(crate::tools::builtins::WEB_SEARCH_TOOL)
                 .is_some()
@@ -4682,6 +4708,11 @@ impl ActonAIBuilder {
                         })
                     },
                 )?;
+                // Results are aged against the runtime's clock, like the
+                // date line in the prompt.
+                let tool = tool
+                    .with_time_source(self.time_source.clone().unwrap_or_default())
+                    .with_release_tool(release_tool);
                 tracing::info!(provider = tool.provider().name(), "web search configured");
                 // The search key is a secret like a provider's: a shell
                 // command the model runs is not given the variable.

@@ -1455,13 +1455,7 @@ mod tests {
 
     // Helper to create test messages
     fn msg(role: MessageRole, content: &str) -> Message {
-        Message {
-            role,
-            content: content.into(),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_state: None,
-        }
+        Message::new(role, content)
     }
 
     /// A window tight enough that fitting must drop something.

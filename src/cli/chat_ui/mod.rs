@@ -24,6 +24,7 @@ mod settings_view;
 pub mod setup;
 mod shell;
 pub mod slash;
+mod sources;
 pub mod spinner;
 pub mod style;
 mod text;

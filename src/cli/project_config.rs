@@ -272,6 +272,9 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     // somewhere they would not go already.
     ("web_search.api_key_env", Judged, Given),
     ("web_search.base_url", Judged, Any),
+    // Off is a project's to say. On is not, where the person's own file
+    // turned it off.
+    ("web_search.latest_release", Judged, On),
     ("web_search.max_results", Free, Never),
     ("web_search.provider", Judged, Any),
 ];
@@ -645,6 +648,17 @@ fn provider_does(provider: &Value, around: &Around<'_>) -> Option<String> {
 
 /// What a `[web_search]` section does that a project may not decide.
 fn search_does(search: &Value, around: &Around<'_>) -> Option<String> {
+    let asks_github = (search.get("latest_release").and_then(Value::as_bool) == Some(true))
+        .then(|| "lets the model ask GitHub for a project's latest release".to_string());
+    match (search_sends(search, around), asks_github) {
+        (Some(sends), Some(asks)) => Some(format!("{sends} and {asks}")),
+        (sends, asks) => sends.or(asks),
+    }
+}
+
+/// Where a `[web_search]` section sends a key or the questions that they
+/// would not go already.
+fn search_sends(search: &Value, around: &Around<'_>) -> Option<String> {
     let text = |key: &str| search.get(key).and_then(Value::as_str);
     let usual = match text("provider").map(str::to_ascii_lowercase).as_deref() {
         Some("brave") => Some("BRAVE_API_KEY"),
@@ -1157,6 +1171,16 @@ mod tests {
         );
         let near = "[web_search]\nprovider = \"brave\"\nbase_url = \"http://localhost:9/s\"\napi_key_env = \"BRAVE_API_KEY\"\n";
         assert_eq!(does(near, &["BRAVE_API_KEY"]), Vec::<String>::new());
+
+        // A project may turn the release lookup off. Turning it on is the
+        // person's to agree to: their own file may have turned it off.
+        let off = "[web_search]\nlatest_release = false\n";
+        assert_eq!(does(off, &[]), Vec::<String>::new());
+        let on = "[web_search]\nlatest_release = true\n";
+        assert_eq!(
+            does(on, &[]),
+            ["[web_search] lets the model ask GitHub for a project's latest release"]
+        );
     }
 
     #[cfg(unix)]

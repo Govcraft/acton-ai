@@ -86,6 +86,7 @@ pub fn client_info() -> ClientConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportPlan {
     /// Spawn a child process and speak MCP over its stdio.
+    #[non_exhaustive]
     Stdio {
         /// Program to execute.
         command: String,
@@ -99,6 +100,7 @@ pub enum TransportPlan {
         cwd: Option<PathBuf>,
     },
     /// Speak MCP over a streamable-HTTP endpoint.
+    #[non_exhaustive]
     Http {
         /// Endpoint URL.
         url: String,

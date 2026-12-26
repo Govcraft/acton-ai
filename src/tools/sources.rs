@@ -14,7 +14,7 @@
 
 use crate::record::{ToolCallRecord, ToolResult};
 use crate::stream::ExecutedToolCall;
-use crate::tools::builtins::WEB_SEARCH_TOOL;
+use crate::tools::builtins::{release_page, LATEST_RELEASE_TOOL, WEB_SEARCH_TOOL};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -76,7 +76,7 @@ pub struct Source {
 
 /// The pages `calls` drew on, in the order they first appeared, each once.
 ///
-/// Reads the built-in `web_search` and `web_fetch` calls. A search's
+/// Reads the built-in `web_search`, `web_fetch` and `latest_release` calls. A search's
 /// results are sources by excerpt, or read where the service sent the
 /// page's text along. A fetch that answered with something to read is a
 /// page read, whole or in part as its result says, and any other fetch is
@@ -178,6 +178,32 @@ fn from_calls<'a>(calls: impl Iterator<Item = Call<'a>>) -> Vec<Source> {
                 };
                 note(url, None, how);
             }
+            (LATEST_RELEASE_TOOL, outcome) => {
+                // GitHub was asked for one repository's latest release.
+                let asked = call.arguments.get("repository").and_then(Value::as_str);
+                match outcome {
+                    Some(release) => {
+                        let Some(url) = release.get("url").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let text = |key: &str| release.get(key).and_then(Value::as_str);
+                        let title = match (text("repository"), text("tag")) {
+                            (Some(repository), Some(tag)) => Some(format!("{repository} {tag}")),
+                            _ => None,
+                        };
+                        let how = match text("notes_read") {
+                            Some("part") => HowRead::ReadInPart,
+                            _ => HowRead::Read,
+                        };
+                        note(url, title.as_deref(), how);
+                    }
+                    None => {
+                        if let Some(page) = asked.and_then(release_page) {
+                            note(&page, None, HowRead::FailedToOpen);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -215,6 +241,47 @@ mod tests {
             arguments: json!({ "url": url }),
             result,
         }
+    }
+
+    #[test]
+    fn a_release_read_from_github_is_a_page_that_was_read() {
+        let release = |repository: &str, result: Result<Value, String>| ExecutedToolCall {
+            id: "c3".to_string(),
+            name: LATEST_RELEASE_TOOL.to_string(),
+            arguments: json!({ "repository": repository }),
+            result,
+        };
+        let found = sources(&[
+            release(
+                "tokio-rs/tokio",
+                Ok(json!({
+                    "repository": "tokio-rs/tokio",
+                    "tag": "tokio-1.55.0",
+                    "url": "https://github.com/tokio-rs/tokio/releases/tag/tokio-1.55.0",
+                    "notes": "…",
+                    "notes_read": "part",
+                })),
+            ),
+            release("python/cpython", Err("GitHub has no release".to_string())),
+            // Nothing was asked for a name that is not a repository.
+            release("../../user", Err("not a repository".to_string())),
+        ]);
+
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found[0].url,
+            "https://github.com/tokio-rs/tokio/releases/tag/tokio-1.55.0"
+        );
+        assert_eq!(
+            found[0].title.as_deref(),
+            Some("tokio-rs/tokio tokio-1.55.0")
+        );
+        assert_eq!(found[0].how, HowRead::ReadInPart);
+        assert_eq!(
+            found[1].url,
+            "https://github.com/python/cpython/releases/latest"
+        );
+        assert_eq!(found[1].how, HowRead::FailedToOpen);
     }
 
     fn how(found: &[Source], url: &str) -> HowRead {
