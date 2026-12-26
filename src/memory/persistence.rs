@@ -1688,12 +1688,8 @@ pub async fn session_settings(
             [name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?;
-    match rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?
-    {
+        .map_err(failed(OPERATION))?;
+    match rows.next().await.map_err(failed(OPERATION))? {
         Some(row) => row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string())),
@@ -1717,7 +1713,7 @@ pub async fn update_session_settings(
             libsql::params![settings.map(str::to_string), name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("update_session_settings", e.to_string()))?;
+        .map_err(failed("update_session_settings"))?;
 
     if changed == 0 {
         return Err(PersistenceError::not_found("session", name));
