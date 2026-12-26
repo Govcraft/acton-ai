@@ -1911,8 +1911,8 @@ pub struct CliFileConfig {
 
     /// The most the records of every chat's turns may take together, in
     /// mebibytes. Past it the oldest are removed, a turn at a time, after
-    /// each turn. A record of the conversation that is open is never
-    /// removed. `0` means no limit.
+    /// each turn. A chat never removes a record of its own conversation.
+    /// `0` means no limit.
     ///
     /// Default: 1024
     #[serde(default, skip_serializing_if = "Option::is_none")]

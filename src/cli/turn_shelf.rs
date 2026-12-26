@@ -6,10 +6,12 @@
 //! take more than the limit. It is the one thing in a chat that removes a
 //! record, as a run's keeper is the one thing that writes it.
 //!
-//! What it never removes is a record of the conversation that is open: the
+//! What it never removes is a record of its own chat's conversation: the
 //! chat's `/receipt` and the setup of its last turn are read from those.
 //! So one very long conversation can pass the limit on its own, and is
-//! tidied when another conversation is open.
+//! tidied when another conversation is open. A chat open in another
+//! process is not spared: its oldest records can go, and its next record
+//! is written all the same, because every write makes its folder.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

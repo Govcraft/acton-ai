@@ -35,8 +35,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its owner only. Turns that fail and turns you stop are recorded too.
   `record_chat = false` under `[cli]` keeps none. Once the records of all
   chats together take more than 1,024 MB, the oldest are removed after a
-  turn until they fit, and the chat says how many went. A record of the open
-  conversation is never removed. `record_chat_max_mb` under `[cli]` sets the
+  turn until they fit, and the chat says how many went. A chat never removes
+  a record of its own conversation. `record_chat_max_mb` under `[cli]` sets the
   limit, and `0` means none.
 - Every run record names the setup its run was made with as one id,
   `meta.setup.id`: the same wherever the version of acton-ai, the provider's
