@@ -4638,6 +4638,9 @@ impl ActonAIBuilder {
                         })
                     },
                 )?;
+                // Results are aged against the runtime's clock, like the
+                // date line in the prompt.
+                let tool = tool.with_time_source(self.time_source.clone().unwrap_or_default());
                 tracing::info!(provider = tool.provider().name(), "web search configured");
                 // The search key is a secret like a provider's: a shell
                 // command the model runs is not given the variable.

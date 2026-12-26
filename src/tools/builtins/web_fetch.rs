@@ -415,6 +415,28 @@ fn unread_note(downloaded_bytes: usize, text: &str, marked_content: bool) -> Opt
     ))
 }
 
+/// Reads a response's body up to `max` bytes, and says whether there was
+/// more.
+///
+/// The body is taken piece by piece and the reading stops at the limit, so
+/// a server that sends without end costs `max` bytes of memory and not
+/// whatever it chooses to send.
+pub(super) async fn read_capped(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(piece) = response.chunk().await? {
+        let room = max - body.len();
+        if piece.len() > room {
+            body.extend_from_slice(&piece[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok((body, false))
+}
+
 /// Truncates on a character boundary, reporting whether it had to.
 fn truncate_chars(input: &str, max_chars: usize) -> (String, bool) {
     match input.char_indices().nth(max_chars) {
@@ -767,19 +789,11 @@ impl ToolExecutorTrait for WebFetchTool {
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string());
 
-            // Read body with size limit
-            let bytes = response.bytes().await.map_err(|e| {
+            // Read the body up to the size limit, and no further.
+            let (bytes, size_truncated) = read_capped(response, max_size).await.map_err(|e| {
                 ToolError::execution_failed("web_fetch", format!("failed to read response: {e}"))
             })?;
-
-            let (raw, size_truncated) = if bytes.len() > max_size {
-                (
-                    String::from_utf8_lossy(&bytes[..max_size]).to_string(),
-                    true,
-                )
-            } else {
-                (String::from_utf8_lossy(&bytes).to_string(), false)
-            };
+            let raw = String::from_utf8_lossy(&bytes).to_string();
 
             Ok(page_result(
                 Fetched {

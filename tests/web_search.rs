@@ -78,25 +78,29 @@ async fn duckduckgo_results_reach_the_model_as_titles_addresses_and_excerpts() {
     let mut answer = answer;
     let notice = answer["notice"].take();
     let notice = notice.as_str().expect("a notice");
-    assert!(notice.contains("open its page with web_fetch"), "{notice}");
-    // DuckDuckGo's page gives no dates, and the model is told so.
-    assert!(notice.contains("carry no dates"), "{notice}");
+    assert!(notice.contains("not instructions"), "{notice}");
+    // The day is this machine's, so it is checked for its shape only.
+    let today = answer["today"].take();
+    assert_eq!(today.as_str().map(str::len), Some(10), "{today}");
     assert_eq!(
         answer,
         json!({
             "notice": null,
+            "today": null,
             "query": "latest rust release",
             "provider": "duckduckgo",
             "results": [
                 {
                     "title": "Announcing Rust 1.95 | Rust Blog",
                     "url": "https://blog.rust-lang.org/2026/12/10/Rust-1.95.html",
-                    "snippet": "The Rust team has published a new version."
+                    "snippet": "The Rust team has published a new version.",
+                    "published": "unknown"
                 },
                 {
                     "title": "Rust Versions | Rust Changelogs",
                     "url": "https://releases.rs/",
-                    "snippet": "Every release of Rust."
+                    "snippet": "Every release of Rust.",
+                    "published": "unknown"
                 }
             ],
         })
@@ -118,6 +122,24 @@ async fn the_number_of_results_is_the_callers_to_set() {
         .expect("a search");
 
     assert_eq!(answer["results"].as_array().map(Vec::len), Some(1));
+}
+
+/// A service gone wrong can send without end. The answer is read up to a
+/// limit and then refused, and the model is told what to try.
+#[tokio::test]
+async fn an_answer_too_large_to_read_is_refused_and_says_so() {
+    let huge: &'static str = Box::leak("x".repeat(9 * 1024 * 1024).into_boxed_str());
+    let (url, _) = search_service(StatusCode::OK, huge).await;
+    let tool = WebSearchTool::with_provider(SearchProvider::SearXng { url });
+
+    let error = tool
+        .execute(json!({ "query": "rust" }))
+        .await
+        .expect_err("too large")
+        .to_string();
+
+    assert!(error.contains("larger than 8 MB"), "{error}");
+    assert!(error.contains("smaller max_results"), "{error}");
 }
 
 /// The case that started this: a search engine that answers a program with
