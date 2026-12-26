@@ -27,4 +27,4 @@ mod registry;
 mod types;
 
 pub use registry::SkillRegistry;
-pub use types::{LoadedSkill, SkillInfo, SkillsError};
+pub use types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};

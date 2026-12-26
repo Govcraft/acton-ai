@@ -18,7 +18,7 @@ use std::time::Duration;
 use acton_ai::actor_host::ActorHost;
 use acton_ai::mcp::actor::{CallMcpTool, McpCallOutcome};
 use acton_ai::mcp::connector::{client_info, detached, ConnectFuture, McpConnector};
-use acton_ai::mcp::launch::{launch_mcp_servers, McpServerSpec};
+use acton_ai::mcp::launch::{launch_mcp_servers, launch_mcp_servers_that_start, McpServerSpec};
 use acton_ai::mcp::McpError;
 use acton_ai::mcp::McpOrigin;
 use acton_ai::tools::ToolErrorKind;
@@ -839,6 +839,48 @@ async fn servers_stopped_in_order_leave_no_failed_delivery() -> anyhow::Result<(
         "no server was restarted"
     );
     assert_eq!(errors.seen(), Vec::<String>::new());
+    Ok(())
+}
+
+/// The servers that start serve their tools. The one that does not has no
+/// actor left that would try again, and stopping all of it leaves nothing
+/// undelivered.
+#[tokio::test]
+async fn a_server_that_cannot_start_can_be_left_out() -> anyhow::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let errors = Errors::default();
+    let _logging =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let good = DuplexConnector::new("good");
+    let failing = DuplexConnector::failing_on("failing", vec![1]);
+    let tools = launch_mcp_servers_that_start(&mut runtime, &[spec(&failing), spec(&good)]).await?;
+
+    let failed: Vec<_> = tools
+        .failed()
+        .map(|(server, error)| (server.as_str(), error.to_string()))
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, "failing");
+    assert!(failed[0].1.contains("injected failure"), "{failed:?}");
+    assert!(tools.server("failing").is_none());
+    assert_eq!(tools.len(), 3, "the good server's");
+    let echoed = call(&tools, "mcp__good__echo", json!({"message": "hi"})).await?;
+    assert_eq!(echoed, json!("echo: hi"));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(failing.attempts(), 1, "it is not tried again");
+
+    tools.stop().await;
+    runtime.shutdown_all().await?;
+    let undelivered = errors.seen();
+    let undelivered: Vec<_> = undelivered
+        .iter()
+        .filter(|error| !error.contains("injected failure"))
+        .collect();
+    assert!(undelivered.is_empty(), "{undelivered:?}");
     Ok(())
 }
 
