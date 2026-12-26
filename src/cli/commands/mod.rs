@@ -12,6 +12,7 @@ pub mod run_job;
 pub mod sampling;
 pub mod serve;
 pub mod session;
+pub mod settings;
 
 /// Builds the user's message from its text and the files given with
 /// `--image`.

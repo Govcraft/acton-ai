@@ -22,7 +22,9 @@ pub use content::{
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
 pub use limits::{catalog_limits, ModelLimits};
-pub use messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
+pub use messages::{
+    Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+};
 pub use sanitize::sanitize_history;
 
 #[cfg(feature = "transport")]
@@ -33,6 +35,8 @@ mod client;
 mod ollama;
 #[cfg(feature = "transport")]
 mod openai;
+#[cfg(feature = "transport")]
+mod responses;
 #[cfg(feature = "transport")]
 mod sse;
 
@@ -51,6 +55,8 @@ pub use client::{
 pub use ollama::{OllamaClient, OLLAMA_DEFAULT_WINDOW, OLLAMA_WORKABLE_WINDOW};
 #[cfg(feature = "transport")]
 pub use openai::OpenAIClient;
+#[cfg(feature = "transport")]
+pub use responses::{AccessToken, AccessTokens, PlanModel, ResponsesClient, CHATGPT_USAGE_URL};
 #[cfg(feature = "transport")]
 use std::sync::Arc;
 
@@ -83,6 +89,11 @@ pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMEr
         ProviderType::Custom => Err(LLMError::invalid_config(
             "provider_type",
             "a custom provider has no built-in client; supply your own LLMClient",
+        )),
+        ProviderType::ChatGptPlan { .. } => Err(LLMError::invalid_config(
+            "provider_type",
+            "a ChatGPT plan provider needs the access tokens of a sign-in; build it with \
+             ResponsesClient::new(config, tokens)",
         )),
     }
 }

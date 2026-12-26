@@ -40,12 +40,15 @@ use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::receipt::{Brief, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
+use super::settings_view::{self, Ask};
 use super::shell::{
     self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, OutputShown, RunCommand,
     StopCommand,
 };
 use super::text::{Line, Tone};
-use super::{flush_new_messages, question, slash, PersistCtx, RunOptions};
+use super::{flush_new_messages, question, slash, PersistCtx, RunOptions, SettingsDesk};
+use crate::cli::settings::keeper::{Confirm, Look, Outcome, SettingChanged, Withdraw};
+use crate::cli::settings::Sheet;
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -88,6 +91,14 @@ struct LiveScreen {
     /// What time it is. The times on the status row and the waits around an
     /// approval question are read from here, so a test can move them.
     clock: Arc<dyn Clock>,
+    /// The chat's settings: who keeps them, and what the status row needs
+    /// to say again when one changes.
+    settings: Option<SettingsDesk>,
+    /// The setting `/settings NAME` asked to see, until the keeper has
+    /// sent the sheet it is found in.
+    opening: Option<String>,
+    /// What the screen has for the settings keeper that is not sent yet.
+    to_ask: Vec<Ask>,
 }
 
 impl Default for LiveScreen {
@@ -100,6 +111,37 @@ impl Default for LiveScreen {
             asked: HashMap::new(),
             closed: None,
             clock: Arc::new(SystemClock),
+            settings: None,
+            opening: None,
+            to_ask: Vec::new(),
+        }
+    }
+}
+
+/// What a change to the screen leaves to be sent.
+#[derive(Default)]
+struct Mail {
+    /// Answers to approval questions, each for whoever asked.
+    answers: Vec<(OutboundEnvelope, Answered)>,
+    /// What to ask the settings keeper, and the envelope its answer comes
+    /// back to this actor in.
+    asks: Vec<(OutboundEnvelope, Ask)>,
+}
+
+impl Mail {
+    /// Sends everything. The keeper's answers arrive as messages of their
+    /// own: the screen does not wait for them here.
+    async fn send(self) {
+        for (asker, answered) in self.answers {
+            asker.send(answered).await;
+        }
+        for (keeper, ask) in self.asks {
+            match ask {
+                Ask::Look { .. } => keeper.send(Look).await,
+                Ask::Change(change) => keeper.send(change).await,
+                Ask::Confirm(ticket) => keeper.send(Confirm { ticket }).await,
+                Ask::Withdraw(ticket) => keeper.send(Withdraw { ticket }).await,
+            }
         }
     }
 }
@@ -107,6 +149,9 @@ impl Default for LiveScreen {
 impl LiveScreen {
     /// Carries out what the last change asked for and brings the terminal
     /// up to date. Returns the answers to send, which the handler awaits.
+    /// What there is to ask the settings keeper is kept for [`mail`].
+    ///
+    /// [`mail`]: Self::mail
     fn settle(&mut self) -> Vec<(OutboundEnvelope, Answered)> {
         let mut answers = Vec::new();
         for effect in self.screen.take_effects() {
@@ -127,6 +172,12 @@ impl LiveScreen {
                         answers.push((asker, Answered { ticket, answer }));
                     }
                 }
+                Effect::Settings(ask) => {
+                    if let Ask::Look { open } = &ask {
+                        self.opening.clone_from(open);
+                    }
+                    self.to_ask.push(ask);
+                }
             }
         }
         match self.screen.cover() {
@@ -140,6 +191,26 @@ impl LiveScreen {
             }
         }
         answers
+    }
+
+    /// As [`settle`](Self::settle), with what the change left for the
+    /// settings keeper. `own` is this actor's handle: the keeper's answers
+    /// come back to it as messages.
+    fn mail(&mut self, own: &ActorHandle) -> Mail {
+        let answers = self.settle();
+        let asks = std::mem::take(&mut self.to_ask);
+        // The loop only passes `/settings` on when there is a keeper.
+        let asks = match &self.settings {
+            Some(desk) => asks
+                .into_iter()
+                .map(|ask| {
+                    let keeper = own.create_envelope(Some(desk.keeper.reply_address()));
+                    (keeper, ask)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        Mail { answers, asks }
     }
 
     /// Tells the loop something without waiting for it. The loop may be in
@@ -156,30 +227,23 @@ impl LiveScreen {
     }
 }
 
-/// Sends the answers a change produced.
-async fn answer(answers: Vec<(OutboundEnvelope, Answered)>) {
-    for (asker, answered) in answers {
-        asker.send(answered).await;
-    }
-}
-
 /// What the terminal reported since the screen was last told: keys, pastes
 /// and changes of size, each with when it was read. They come together so a
 /// burst of keys, such as a paste on a terminal that does not mark pastes,
 /// is one change to the screen and one redraw, and the screen never falls
 /// behind the keyboard.
 #[acton_message]
-struct Input {
-    events: Vec<(Event, Instant)>,
+pub(super) struct Input {
+    pub(super) events: Vec<(Event, Instant)>,
     /// The row the terminal says its cursor is on, counted from 0. Asked
     /// when the window changed size, because where a terminal puts its
     /// text in a window of another size is its own choice.
-    cursor_row: Option<u16>,
+    pub(super) cursor_row: Option<u16>,
 }
 
 /// The terminal can no longer be read.
 #[acton_message]
-struct TerminalLost;
+pub(super) struct TerminalLost;
 
 /// Time has passed.
 #[acton_message]
@@ -229,6 +293,12 @@ impl Request for TurnOver {
 #[acton_message]
 struct Say {
     lines: Vec<Line>,
+}
+
+/// `/settings` was entered, with what followed it.
+#[acton_message]
+struct Settings {
+    arguments: String,
 }
 
 /// The call a question was about has been abandoned.
@@ -292,10 +362,10 @@ fn emptied(rows: u16) -> String {
 
 /// Puts the terminal in the mode the chat needs, and back when dropped,
 /// whichever way the chat ends.
-struct TerminalMode;
+pub(super) struct TerminalMode;
 
 impl TerminalMode {
-    fn enter() -> Result<Self, ActonAIError> {
+    pub(super) fn enter() -> Result<Self, ActonAIError> {
         crossterm::terminal::enable_raw_mode().map_err(|error| {
             ActonAIError::prompt_failed(format!("the terminal could not be set up: {error}"))
         })?;
@@ -322,7 +392,7 @@ impl Drop for TerminalMode {
 ///
 /// A terminal that does not say where its cursor is gets the whole window,
 /// so what is on it moves up into the scrollback to make that true.
-fn rows_below_the_cursor(height: u16) -> usize {
+pub(super) fn rows_below_the_cursor(height: u16) -> usize {
     let Ok((column, row)) = crossterm::cursor::position() else {
         return usize::from(height);
     };
@@ -354,6 +424,7 @@ pub(super) async fn run(
         render_markdown: _,
         approvals,
         facts,
+        settings,
         records,
     } = options;
 
@@ -381,10 +452,13 @@ pub(super) async fn run(
         (usize::from(width), usize::from(height)),
         rows_below_the_cursor(height),
         crate::cli::output::OutputWriter::use_colors(),
-    );
+    )
+    .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
     screen.model.history = history_path;
     screen.model.closed = Some(closed.clone());
+    let has_settings = settings.is_some();
+    screen.model.settings = settings;
     handle_messages(&mut screen);
 
     screen.handle().subscribe::<LLMStreamStart>().await;
@@ -393,6 +467,7 @@ pub(super) async fn run(
     screen.handle().subscribe::<LLMStreamToolResult>().await;
     screen.handle().subscribe::<PlanUpdated>().await;
     screen.handle().subscribe::<TurnLifecycle>().await;
+    screen.handle().subscribe::<SettingChanged>().await;
 
     // From here the terminal belongs to the screen, and log lines written
     // to it would land in the middle of the rows it keeps.
@@ -414,6 +489,7 @@ pub(super) async fn run(
         shell: &shell,
         note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
         persist,
+        has_settings,
         records,
     };
     let result = chat.run(&mut heard).await;
@@ -434,6 +510,7 @@ pub(super) async fn run(
 
 fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<Input>(|actor, ctx| {
+        let own = actor.handle().clone();
         let model = &mut actor.model;
         model.screen.input(&ctx.message().events);
         model.painter.resized(
@@ -447,19 +524,20 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             // answer. While a question is up nothing typed is kept anyway.
             question::discard_terminal_input();
         }
-        Reply::pending(answer(model.settle()))
+        Reply::pending(model.mail(&own).send())
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         actor.model.signal(Signal::Quit);
     });
     screen.mutate_on::<Tick>(|actor, _ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
-        let answers = if actor.model.screen.tick(now) {
-            actor.model.settle()
+        let mail = if actor.model.screen.tick(now) {
+            actor.model.mail(&own)
         } else {
-            Vec::new()
+            Mail::default()
         };
-        Reply::pending(answer(answers))
+        Reply::pending(mail.send())
     });
 
     screen.mutate_on_sync::<Ready>(|actor, _ctx| {
@@ -496,6 +574,46 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
         actor.model.screen.say(ctx.message().lines.clone());
+        actor.model.settle();
+    });
+    // `/settings`: the screen asks the keeper and goes on. The sheet, or
+    // what became of a change, comes back as a message of its own.
+    screen.mutate_on::<Settings>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let ask = settings_view::parse(&ctx.message().arguments);
+        actor.model.screen.settings_asked(ask);
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<Sheet>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let open = actor.model.opening.take();
+        actor
+            .model
+            .screen
+            .settings_shown(ctx.message().clone(), open.as_deref());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<Outcome>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor.model.screen.settings_outcome(ctx.message());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    // The status row says how calls are approved. It follows the setting
+    // as announced, whoever changed it.
+    screen.mutate_on_sync::<SettingChanged>(|actor, ctx| {
+        let changed = ctx.message();
+        let Some(desk) = &actor.model.settings else {
+            return;
+        };
+        if !(changed.in_effect && changed.key == "cli.approval") {
+            return;
+        }
+        let Some(Ok(mode)) = changed.value.as_deref().map(str::parse) else {
+            return;
+        };
+        let safety = super::safety_summary(desk.sandboxed, mode);
+        let short = super::safety_in_short(desk.sandboxed, mode);
+        actor.model.screen.safety_changed(safety, short);
         actor.model.settle();
     });
     screen.mutate_on::<Close>(|actor, ctx| {
@@ -596,9 +714,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
     });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
         actor.model.screen.withdrawn(ctx.message().ticket, now);
-        Reply::pending(answer(actor.model.settle()))
+        Reply::pending(actor.model.mail(&own).send())
     });
 }
 
@@ -633,7 +752,7 @@ const INPUT_BATCH: usize = 4096;
 
 /// Turns what the terminal reports into messages for the screen, until the
 /// chat is over or the terminal is gone.
-fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
+pub(super) fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
     let handle = screen.clone();
     screen.tracker().spawn(async move {
         let mut terminal = EventStream::new();
@@ -702,6 +821,8 @@ struct Chat<'a> {
     /// How many bytes of one command's output the model is given.
     note_room: usize,
     persist: Option<PersistCtx<'a>>,
+    /// Whether this chat has a settings keeper for `/settings` to reach.
+    has_settings: bool,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords<'a>>,
 }
@@ -781,6 +902,16 @@ impl Chat<'_> {
                 }
                 slash::SlashAction::History => {
                     self.say(history_lines(&self.conv.history())).await;
+                    Next::Go
+                }
+                slash::SlashAction::Settings(arguments) => {
+                    if self.has_settings {
+                        let arguments = arguments.to_string();
+                        self.screen.send(Settings { arguments }).await;
+                    } else {
+                        self.say(vec![Line::dim("  This chat has no settings to show.")])
+                            .await;
+                    }
                     Next::Go
                 }
                 slash::SlashAction::Receipt => {
@@ -948,7 +1079,10 @@ impl Chat<'_> {
                     let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
                 }
                 let turn = recording.id.clone();
-                let meta = records.meta(&turn, content, Some(&end));
+                // The mode the turn ended under: a change made while it ran
+                // took effect from its next call.
+                let approval = records.approval().await;
+                let meta = records.meta(&turn, content, Some(&end), approval);
                 // The record is read here and written below, once the turn
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {

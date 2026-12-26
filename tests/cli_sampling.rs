@@ -1,7 +1,7 @@
 //! Verify typed sampling options through the actual CLI and provider requests.
 mod mock_llm;
 
-use acton_ai::prelude::{ExtraBody, SamplingParams, STRUCTURED_OUTPUT_TOOL};
+use acton_ai::prelude::{ExtraBody, ReasoningEffort, SamplingParams, STRUCTURED_OUTPUT_TOOL};
 use mock_llm::{runtime_pointed_at, MockServer, Round};
 use serde_json::json;
 use std::process::{Output, Stdio};
@@ -330,6 +330,40 @@ async fn chat_settings_follow_the_conversation_across_turns_without_leaking() {
     }
     assert!(requests[1].get("seed").is_none());
     assert!(requests[1].get("adapter").is_none());
+}
+
+#[tokio::test]
+async fn settings_changed_mid_chat_apply_from_the_next_message() {
+    let server = MockServer::start(vec![Round::text("ok"); 3]).await;
+    let runtime = runtime_pointed_at(&server, "sampling-changed").await;
+    let chat = runtime
+        .conversation()
+        .sampling(SamplingParams::new().with_seed(42))
+        .build()
+        .await;
+    chat.send("First").await.unwrap();
+    // Sent, not waited for: the next message is behind it in the mailbox.
+    chat.set_sampling(
+        SamplingParams::new()
+            .with_seed(42)
+            .with_temperature(0.2)
+            .with_reasoning_effort(ReasoningEffort::High),
+    )
+    .await;
+    chat.send("Second").await.unwrap();
+    chat.set_sampling(SamplingParams::new()).await;
+    chat.send("Third").await.unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let requests = server.requests();
+    assert_eq!(requests[0]["seed"], 42);
+    assert!(requests[0].get("temperature").is_none());
+    assert_eq!(requests[1]["seed"], 42);
+    assert_eq!(requests[1]["temperature"], 0.2);
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    for gone in ["seed", "temperature", "reasoning_effort"] {
+        assert!(requests[2].get(gone).is_none(), "{gone} was taken back");
+    }
 }
 
 #[tokio::test]

@@ -266,8 +266,13 @@ pub(crate) async fn open(
 /// and has just opened a project's own for the first time.
 ///
 /// Said once: when the session just created is the first project chat in
-/// the database, and the shared session has something in it to go back to.
-/// `None` in every other case.
+/// the database, and a session of no project has something in it to go
+/// back to. `None` in every other case.
+///
+/// The shared session was `main` unless `default_session` named another,
+/// and a setting that has since been removed leaves no trace of which. So
+/// the note points at the session of no project that was used last, and
+/// says so when there are others.
 #[must_use]
 pub(crate) fn earlier_chat_note(
     opened: &OpenedSession,
@@ -277,17 +282,40 @@ pub(crate) fn earlier_chat_note(
     if !(opened.created && opened.of_project) {
         return None;
     }
-    let project_chats = sessions.iter().filter(|s| s.project.is_some()).count();
-    let shared = sessions
-        .iter()
-        .find(|s| s.name == LEGACY_DEFAULT_SESSION && s.project.is_none())?;
-    if project_chats != 1 || shared.message_count == 0 {
+    if sessions.iter().filter(|s| s.project.is_some()).count() != 1 {
         return None;
     }
+    // Only a name that can be typed back as one word is worth a command
+    // line, and only such a name is safe to print in one.
+    let typed_back = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let earlier: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| s.project.is_none() && s.message_count > 0 && typed_back(&s.name))
+        .collect();
+    // Stored times sort as text. Of two used at the same moment, the one
+    // listed last was made last.
+    let latest = earlier
+        .iter()
+        .enumerate()
+        .max_by(|(at, a), (other_at, b)| {
+            a.last_active
+                .cmp(&b.last_active)
+                .then_with(|| at.cmp(other_at))
+        })
+        .map(|(_, session)| *session)?;
+    let others = match earlier.len() - 1 {
+        0 => String::new(),
+        n => format!(" ({n} more: {program} session list)",),
+    };
     Some(format!(
         "This project now has its own chat, '{}'. Your earlier chat is still saved: {program} \
-         chat --session {LEGACY_DEFAULT_SESSION}",
-        opened.name
+         chat --session {}{others}",
+        opened.name, latest.name
     ))
 }
 
@@ -377,6 +405,44 @@ mod tests {
 
         assert!(note.contains("its own chat, 'api'"), "{note}");
         assert!(note.ends_with("acton-ai-dev chat --session main"), "{note}");
+    }
+
+    #[test]
+    fn the_earlier_chat_is_the_one_used_last_whatever_it_was_called() {
+        // `default_session = "dev"` was set and later removed: nothing
+        // says that `dev` was the shared chat except that it was used.
+        let used = |name: &str, last_active: &str, messages: usize| SessionInfo {
+            last_active: last_active.to_string(),
+            ..session(name, None, messages)
+        };
+        let sessions = [
+            used("main", "2026-12-01 09:00:00", 4),
+            used("dev", "2026-12-25 21:00:00", 78),
+            used("scratch", "2026-12-26 08:00:00", 0),
+            session("htmx", Some("/w/htmx"), 0),
+        ];
+
+        let note = earlier_chat_note(&opened("htmx", true, true), &sessions, "acton-ai-dev")
+            .expect("there is an earlier chat to point at");
+
+        assert!(
+            note.ends_with("acton-ai-dev chat --session dev (1 more: acton-ai-dev session list)"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_session_whose_name_cannot_be_typed_back_is_not_pointed_at() {
+        let sessions = [
+            session("main", None, 3),
+            session("x\u{1b}[2K; rm -rf ~", None, 9),
+            session("api", Some("/w/api"), 0),
+        ];
+
+        let note = earlier_chat_note(&opened("api", true, true), &sessions, "acton-ai")
+            .expect("main is there to point at");
+
+        assert!(note.ends_with("acton-ai chat --session main"), "{note}");
     }
 
     #[test]

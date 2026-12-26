@@ -410,3 +410,103 @@ async fn a_runtime_that_manages_no_window_asks_the_server_for_none() {
     assert!(loads(&machine).is_empty());
     assert_eq!(windows_named(&machine), [Value::Null]);
 }
+
+// =============================================================================
+// A window settled after the runtime stopped waiting
+// =============================================================================
+
+/// A client whose server takes its time to settle a window, and which
+/// records the window each request named.
+#[derive(Debug)]
+struct SlowToSettle {
+    /// Opened when the server is done.
+    settled: tokio::sync::Semaphore,
+    named: Mutex<Vec<Option<usize>>>,
+}
+
+#[acton_ai::llm::async_trait]
+impl acton_ai::llm::LLMClient for SlowToSettle {
+    async fn send_request(
+        &self,
+        request: acton_ai::llm::ClientRequest<'_>,
+    ) -> Result<acton_ai::llm::LLMClientResponse, acton_ai::llm::LLMError> {
+        self.named.lock().unwrap().push(request.context_window);
+        Ok(acton_ai::llm::LLMClientResponse::new(
+            "ok",
+            StopReason::EndTurn,
+        ))
+    }
+
+    async fn settle_window(
+        &self,
+        _wanted: Option<usize>,
+    ) -> Result<Option<acton_llm::WindowSettlement>, acton_ai::llm::LLMError> {
+        let _done = self.settled.acquire().await.unwrap();
+        Ok(Some(acton_llm::WindowSettlement::per_request(16_384)))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "slow"
+    }
+}
+
+async fn slow_runtime(app: &str) -> (ActonAI, Arc<SlowToSettle>) {
+    let client = Arc::new(SlowToSettle {
+        settled: tokio::sync::Semaphore::new(0),
+        named: Mutex::new(Vec::new()),
+    });
+    // A window in code, so the launch itself asks the client nothing.
+    let ai = ActonAI::builder()
+        .app_name(app)
+        .provider_client("slow", ProviderConfig::custom("model"), client.clone())
+        .context_window(ContextWindow::new(ContextWindowConfig::default()))
+        .launch()
+        .await
+        .expect("launch");
+    (ai, client)
+}
+
+#[tokio::test]
+async fn a_window_settled_after_the_runtime_stopped_waiting_does_not_replace_the_one_in_use() {
+    use acton_ai::llm::{DescribeModel, HoldWindow};
+
+    let (ai, client) = slow_runtime("ollama-window-late").await;
+    let provider = ai.provider_handle();
+
+    // The question is out and the server has not answered.
+    let asking = provider.clone();
+    let answer = tokio::spawn(async move { asking.ask(DescribeModel::default()).await });
+    // The runtime stops waiting and starts with 8192.
+    provider.send(HoldWindow { tokens: 8_192 }).await;
+    // Now the server settles 16,384. The answer comes from the handler that
+    // took the settlement, so it has run by the time the answer is here.
+    client.settled.add_permits(1);
+    let described = answer.await.unwrap().expect("the provider answers");
+    assert_eq!(
+        described.limits.map(|limits| limits.context_tokens),
+        Some(16_384)
+    );
+
+    ai.prompt("hi").collect().await.unwrap();
+    ai.shutdown().await.unwrap();
+    assert_eq!(
+        *client.named.lock().unwrap(),
+        [Some(8_192)],
+        "the history is trimmed to 8192, so that is what the model is asked for"
+    );
+}
+
+#[tokio::test]
+async fn a_window_settled_in_time_is_the_one_named() {
+    use acton_ai::llm::DescribeModel;
+
+    let (ai, client) = slow_runtime("ollama-window-in-time").await;
+    client.settled.add_permits(1);
+    ai.provider_handle()
+        .ask(DescribeModel::default())
+        .await
+        .expect("the provider answers");
+    ai.prompt("hi").collect().await.unwrap();
+    ai.shutdown().await.unwrap();
+    assert_eq!(*client.named.lock().unwrap(), [Some(16_384)]);
+}

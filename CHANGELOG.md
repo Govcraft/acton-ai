@@ -7,6 +7,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `/settings` in a chat lists the settings it runs with and where each value
+  came from: a flag, the environment, the configuration file or the default.
+  An API key is never shown. A setting is changed from the list or in one
+  line, such as `/settings temperature 0.2`, and every value is checked
+  first. Approval, reasoning effort and temperature change in the running
+  chat; the rest are read when a chat starts and can be saved for the next
+  one with `--save`. Saving keeps the file's comments and layout. Turning
+  approval to `auto`, the sandbox off, or the spend cap up waits for a typed
+  word. `acton-ai settings` lists the same from the shell, and `settings set
+  NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
+- `Conversation::set_sampling` replaces a conversation's sampling settings
+  from its next turn.
+- The interactive chat keeps a record of every turn and shows what the turn
+  took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
+  $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
+  when every provider that answered has a price, and the end of the turn's
+  id, which names its record. Without a price the line shows the tokens and
+  no dollar figure. `/receipt` shows the last turn in full: the model and
+  provider that answered, each tool with who let it run or stopped it, the
+  tokens, the cost against the cap, and where the record is. The row at the
+  bottom shows what has been spent, against the cap when `[budget]` sets one,
+  and shortens its words in a narrow window before it drops a figure.
+  A record is the run record `run-job --record` writes, one file per turn
+  named by the turn's id, in a directory per conversation under `turns`
+  beside the session database, with provider keys replaced and readable by
+  its owner only. Turns that fail and turns you stop are recorded too.
+  `record_chat = false` under `[cli]` keeps none.
+- `Conversation::send_with` sends a message with a `TurnOptions`: where the
+  turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
+  takes. `send` and `send_streaming` are unchanged.
+- In the interactive chat, a line that starts with `!` runs a shell command
+  as you: in your shell and the workspace, outside the sandbox and without
+  the approval step, which are for the model's calls. Its output shows as it
+  arrives, in the command's own colours, and Esc or Ctrl+C stops it with
+  everything it started. The command and its output join the conversation as
+  a note the model reads with your next message, and are saved with the
+  session. No request is made for it. A command entered while the model
+  works runs when the turn ends. A program that takes over the screen, such
+  as `vim`, is stopped with a message. A command that prints without end is
+  read no faster than the screen shows it, so stopping it is immediate. The
+  model is given the start and the end of the output, at most a sixteenth of
+  its context window. See
+  [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
 - A turn can report to an actor instead of being waited for.
   `Conversation::start` with `TurnOptions::report_to`, and
   `PromptBuilder::report_to` with `start`, return the turn's `TurnId` at
@@ -29,38 +72,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   test can act in the middle of an answer, and `MockServer::start_looping`
   starts its script again instead of failing after the last round.
 
-- The interactive chat keeps a record of every turn and shows what the turn
-  took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
-  $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
-  when every provider that answered has a price, and the end of the turn's
-  id, which names its record. Without a price the line shows the tokens and
-  no dollar figure. `/receipt` shows the last turn in full: the model and
-  provider that answered, each tool with who let it run or stopped it, the
-  tokens, the cost against the cap, and where the record is. The row at the
-  bottom shows what has been spent, against the cap when `[budget]` sets one,
-  and shortens its words in a narrow window before it drops a figure.
-  A record is the run record `run-job --record` writes, one file per turn
-  named by the turn's id, in a directory per conversation under `turns`
-  beside the session database, with provider keys replaced and readable by
-  its owner only. Turns that fail and turns you stop are recorded too.
-  `record_chat = false` under `[cli]` keeps none.
-- `Conversation::send_with` sends a message with a `TurnOptions`: where the
-  turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
-  takes. `send` and `send_streaming` are unchanged.
-
-- In the interactive chat, a line that starts with `!` runs a shell command
-  as you: in your shell and the workspace, outside the sandbox and without
-  the approval step, which are for the model's calls. Its output shows as it
-  arrives, in the command's own colours, and Esc or Ctrl+C stops it with
-  everything it started. The command and its output join the conversation as
-  a note the model reads with your next message, and are saved with the
-  session. No request is made for it. A command entered while the model
-  works runs when the turn ends. A program that takes over the screen, such
-  as `vim`, is stopped with a message. A command that prints without end is
-  read no faster than the screen shows it, so stopping it is immediate. The
-  model is given the start and the end of the output, at most a sixteenth of
-  its context window. See
-  [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
   reads it with the next message.
@@ -207,6 +218,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ActonAI::workspace` reports it.
 - `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
   when the model asks for a tool that can change something.
+- `acton_llm::ResponsesClient` sends requests to OpenAI's Responses API on
+  the ChatGPT plan of a person who signed in with ChatGPT, which is OpenAI's
+  documented route for open-source apps that run on the person's own
+  machine. A paid or remotely hosted product is not covered by that route.
+  The client takes its access token for each request from an `AccessTokens`
+  source and asks for a replacement when a token is refused. It refuses, by
+  name, the sampling settings the route does not accept. New
+  `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
+  kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
+  in from the CLI is not part of this change.
+- `Message::reasoning_state` leaves room for reasoning a provider wants
+  handed back between the rounds of a turn. Nothing fills it in yet.
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether
@@ -365,6 +388,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sessions database moves to schema version 7: seven more columns
   on `memories` and a new `memory_changes` table. Earlier versions read an
   upgraded database as before.
+- An application that draws its own screen can take what a launch has to
+  say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
+  hands it a `LaunchEvent::Waiting` when a provider's server has been waited
+  on for two seconds, usually because it is loading the model, and a
+  `LaunchEvent::Notice` for each thing to know about the context window that
+  was settled. Each carries a plain sentence. `ActonAI::launch_notices`
+  returns the notices again later. With a reporter set, the log keeps the
+  same words at debug level; without one nothing changes.
+  `ActonAIBuilder::model_wait` sets how long a launch waits for a server to
+  describe its model, 75 seconds by default. `acton_ai::llm` now exports
+  `OllamaClient` and `WindowSettlement`, which a client of your own needs to
+  settle a window.
 
 ### Fixed
 
@@ -494,6 +529,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In the interactive chat, a turn that fails at the provider is reported and
   the session stays open; `/retry` sends the message again. It used to end
   the session.
+- A line that names a command to run next, such as "Resume with:" when a
+  chat ends, names the program its user types when a launcher starts the
+  binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
+  script named `acton-ai-dev` that runs a binary called `acton-ai` was told
+  to resume with `acton-ai`, which is another install.
+- The note a first project chat prints about the earlier shared chat points
+  at the session of no project that was used last, whatever it is called.
+  It only looked for `main`, so someone who had set `default_session` and
+  removed it was told nothing. With several such sessions it names the
+  latest and says how to list the rest.
+- The memory tools tell the model two things a live model got wrong. A
+  habit or preference the user states, such as "I always test with cargo
+  nextest here", is worth saving. A correction replaces the whole fact, so
+  it has to keep every part that still holds, and one fact holds one thing.
+  The cost of memory per request is unchanged.
+- The approval question for `memory_forget` and `memory_update` shows what
+  the fact says now. It showed only the id the model gave, which does not
+  tell a person what they are agreeing to remove or replace.
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
@@ -582,6 +635,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A run record's `sampling` shows the settings set on the provider as well as
   those set on the prompt. It was empty when the seed and temperature came
   from the provider's config.
+- An Ollama model is no longer loaded with another context window than the
+  one the history is trimmed to when its server answers after the launch
+  stopped waiting. The launch waits 75 seconds for the server to settle a
+  window and then starts with 8192 tokens. The server's late answer used to
+  be named on every request all the same, so a model could be loaded with
+  16,384 tokens while the history was cut to 8192. The provider is now told
+  the size the session starts with (`llm::HoldWindow`), every request names
+  it, and the launch says which size is in use.
 
 ### Changed
 
@@ -691,7 +752,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     same way. The view is drawn on the terminal's other screen, so the
     chat's own lines, the terminal's scrolling and selecting text are not
     touched, and a turn that is running goes on underneath. A question
-    that needs an answer closes the view.
+    that needs an answer closes the view. Ctrl+O pressed right behind an
+    answer to a question takes the answer back, as any other key does. The
+    kept outputs share four megabytes of text: the oldest go first, and the
+    newest stays whatever its size.
+  - The prompt mark and the dot an answer opens with are the violet of
+    the name in the banner, on a terminal that says it has 256 colours.
+    On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
+    Everything else keeps the terminal's own colours.
+  - A first run asks which model to use instead of refusing to start. With
+    no configuration file and no Anthropic key, `acton-ai chat` in a
+    terminal lists what the machine has (an Ollama server and its models,
+    and whether the Anthropic and OpenAI keys are set) and takes the address
+    of any other server that speaks OpenAI's API. The arrow keys choose,
+    Enter selects, Esc goes back or leaves. The answer is written to
+    `./acton-ai.toml` or, for every project, to the configuration
+    directory, and the chat starts with it. A key is never written, a file
+    that exists is never changed, and a server someone types the address
+    of is asked for its models without a key. An Ollama server that is not
+    running or has no models is said so on the question, and Enter looks
+    again. A run with nobody to ask (piped, `--message`, `--json`,
+    `--config`, `--provider`, the classic prompt) gets the same error as
+    before. See [First run](docs/reference/cli.md#first-run).
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and

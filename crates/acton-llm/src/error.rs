@@ -108,6 +108,28 @@ pub enum LLMErrorKind {
         /// Consecutive failures that tripped the circuit.
         consecutive_failures: u32,
     },
+    /// The person's ChatGPT plan, or this app's share of it, has no usage
+    /// left for now.
+    ///
+    /// Not retried: OpenAI does not say when the limit resets, and the same
+    /// request would be refused again. The person reviews the limit in
+    /// their ChatGPT usage settings.
+    PlanLimitReached {
+        /// What the service said, with its request ID when it gave one
+        message: String,
+    },
+    /// The signed-in account, its workspace or a policy does not allow
+    /// ChatGPT plan usage in other apps. Signing in again does not help.
+    PlanNotEligible {
+        /// What the service said, with its request ID when it gave one
+        message: String,
+    },
+    /// The sign-in a request needs is missing or has ended, and only the
+    /// person can renew it by signing in again.
+    SignInRequired {
+        /// Why the sign-in cannot be used
+        reason: String,
+    },
 }
 
 /// Whether a provider's mid-stream diagnostic describes the *model's* bad
@@ -273,6 +295,38 @@ impl LLMError {
         })
     }
 
+    /// Creates the error for a ChatGPT plan with no usage left.
+    #[must_use]
+    pub fn plan_limit_reached(message: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::PlanLimitReached {
+            message: message.into(),
+        })
+    }
+
+    /// Creates the error for an account that may not use its ChatGPT plan
+    /// in other apps.
+    #[must_use]
+    pub fn plan_not_eligible(message: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::PlanNotEligible {
+            message: message.into(),
+        })
+    }
+
+    /// Creates the error for a sign-in that is missing or has ended.
+    ///
+    /// ```
+    /// use acton_llm::LLMError;
+    ///
+    /// let err = LLMError::sign_in_required("the session was disconnected");
+    /// assert!(!err.is_transient(), "only the person can sign in again");
+    /// ```
+    #[must_use]
+    pub fn sign_in_required(reason: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::SignInRequired {
+            reason: reason.into(),
+        })
+    }
+
     /// Returns true if this error is retriable.
     #[must_use]
     pub fn is_retriable(&self) -> bool {
@@ -407,6 +461,23 @@ impl fmt::Display for LLMError {
                      [providers.<name>.circuit_breaker]",
                     remaining.as_secs_f64()
                 )
+            }
+            LLMErrorKind::PlanLimitReached { message } => {
+                write!(
+                    f,
+                    "ChatGPT plan limit reached: {message}; review your plan's limit and this \
+                     app's limit at https://chatgpt.com/settings/usage"
+                )
+            }
+            LLMErrorKind::PlanNotEligible { message } => {
+                write!(
+                    f,
+                    "this ChatGPT account cannot use its plan here: {message}; use another \
+                     account or an API key"
+                )
+            }
+            LLMErrorKind::SignInRequired { reason } => {
+                write!(f, "sign-in needed: {reason}; sign in again to continue")
             }
         }
     }

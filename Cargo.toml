@@ -112,6 +112,8 @@ async-trait = "0.1.89"
 
 # Configuration
 toml = "0.8"
+# The editor `toml` 0.8 is itself built on: changes a file and keeps its comments.
+toml_edit = "0.22"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
 chrono = "0.4.43"

@@ -76,9 +76,10 @@ use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
+use crate::launch::Announcer;
 use crate::llm::{
-    DescribeModel, FailoverEvent, LLMClient, LLMProvider, ModelDescription, ModelLimits,
-    ProviderConfig,
+    DescribeModel, FailoverEvent, HoldWindow, LLMClient, LLMProvider, ModelDescription,
+    ModelLimits, ProviderConfig,
 };
 use crate::logging::{init_and_store_logging, LoggingConfig};
 use crate::memory::{ContextWindow, ContextWindowSource};
@@ -223,6 +224,8 @@ pub(crate) struct ActonAIInner {
             crate::memory::ContextWindowSource,
         ),
     >,
+    /// What the launch announced about each provider's window.
+    launch_notices: HashMap<String, Vec<String>>,
     /// The auto-compaction policy in force.
     pub(crate) compaction: CompactionPolicy,
     /// Handle to the cost accountant, when usage tracking is enabled.
@@ -1185,13 +1188,32 @@ impl ActonAI {
             .map(|(_, source)| *source)
     }
 
+    /// Returns what the launch announced about the named provider's context
+    /// window, in the order it was announced: that a smaller window was
+    /// loaded than the runtime would have liked, that the server did not
+    /// settle one in time, or that the window is small to work in.
+    ///
+    /// These are the texts of the launch's
+    /// [`LaunchEvent::Notice`](crate::launch::LaunchEvent::Notice)s, kept
+    /// for an application that wants to show them again later. Empty for a
+    /// provider with nothing to say and for a name that is not configured.
+    #[must_use]
+    pub fn launch_notices(&self, provider: &str) -> Vec<String> {
+        self.inner
+            .launch_notices
+            .get(provider)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Returns what to tell the person running `provider`'s model when its
     /// context window is too small to work in comfortably, and `None` when
     /// it is not.
     ///
     /// The runtime logs the same text as a warning when it starts. An
     /// application that keeps its log out of sight, as a full-screen chat
-    /// does, can show it where the person will see it. See
+    /// does, can show it where the person will see it. It is also among
+    /// [`launch_notices`](Self::launch_notices). See
     /// [`small_window_notice`](crate::memory::small_window_notice).
     #[must_use]
     pub fn small_window_notice(&self, provider: &str) -> Option<String> {
@@ -1947,6 +1969,11 @@ pub struct ActonAIBuilder {
     /// via [`context_window`](Self::context_window). Wins over config cascade
     /// at launch.
     context_window_override: Option<crate::memory::ContextWindow>,
+    /// How long the launch waits for a provider's server to describe its
+    /// model, when not the default.
+    model_wait: Option<Duration>,
+    /// Takes what the launch has to say in place of the log's warnings.
+    launch_reporter: Option<crate::launch::LaunchReporter>,
     /// Set by [`without_context_window`](Self::without_context_window) to
     /// explicitly disable per-turn truncation for [`Conversation`].
     context_window_disabled: bool,
@@ -2872,6 +2899,58 @@ impl ActonAIBuilder {
     pub fn context_window(mut self, window: crate::memory::ContextWindow) -> Self {
         self.context_window_override = Some(window);
         self.context_window_disabled = false;
+        self
+    }
+
+    /// Sets how long [`launch`](Self::launch) waits for a provider's server
+    /// to say what its model takes. The default is 75 seconds, which is
+    /// what a local server may need to load a large model the first time.
+    ///
+    /// A launch that stops waiting starts with the window it would have
+    /// assumed for a model nothing is known about, and says so. A provider
+    /// that names the window on each request, as Ollama does, is told that
+    /// size, so the model is loaded with the window the history is trimmed
+    /// to whatever its server settles afterwards. A wait is only spent on
+    /// a provider whose window is not set; `context_window_tokens` skips it.
+    #[must_use]
+    pub fn model_wait(mut self, wait: Duration) -> Self {
+        self.model_wait = Some(wait);
+        self
+    }
+
+    /// Hands what the launch has to say to `reporter` in place of the log's
+    /// warnings: that a provider's server is still loading the model, and
+    /// anything about the context window the model ended up with.
+    ///
+    /// For an application that draws its own screen, such as a chat at a
+    /// terminal, where a log line with a timestamp does not belong. The
+    /// log keeps the same words at debug level. Without a reporter they
+    /// are logged as warnings, which suits a batch run.
+    ///
+    /// The reporter is called from the task that runs
+    /// [`launch`](Self::launch), so it should only print or hand the event
+    /// on. See [`LaunchEvent`](crate::launch::LaunchEvent), and
+    /// [`ActonAI::launch_notices`] to read the notices again later.
+    ///
+    /// ```rust,ignore
+    /// let ai = ActonAI::builder()
+    ///     .app_name("chat")
+    ///     .from_config()?
+    ///     .launch_reporter(|event| match event {
+    ///         LaunchEvent::Waiting { text, .. } | LaunchEvent::Notice { text, .. } => {
+    ///             eprintln!("{text}");
+    ///         }
+    ///         _ => {}
+    ///     })
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn launch_reporter(
+        mut self,
+        reporter: impl Fn(crate::launch::LaunchEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.launch_reporter = Some(Arc::new(reporter));
         self
     }
 
@@ -4117,11 +4196,19 @@ impl ActonAIBuilder {
                 disabled: self.context_window_disabled,
                 context_config: self.context_config.as_ref(),
                 per_provider_tokens: &self.context_window_per_provider,
+                wait: self
+                    .model_wait
+                    .unwrap_or(acton_llm::limits::MODEL_LIMITS_TIMEOUT),
             },
             window_seeds,
             &providers,
+            &Announcer::new(self.launch_reporter.take()),
         )
         .await?;
+        let ResolvedWindows {
+            windows: context_windows,
+            notices: launch_notices,
+        } = context_windows;
         let context_window = context_windows
             .get(&default_provider_name)
             .map(|(window, _)| window.clone());
@@ -4159,6 +4246,7 @@ impl ActonAIBuilder {
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 context_windows,
+                launch_notices,
                 compaction,
                 accountant,
                 spend_journal,
@@ -5071,6 +5159,8 @@ struct WindowSettings<'a> {
     context_config: Option<&'a crate::config::ContextFileConfig>,
     /// `context_window_tokens`, by provider.
     per_provider_tokens: &'a HashMap<String, usize>,
+    /// How long a provider's server may take to describe its model.
+    wait: Duration,
 }
 
 impl WindowSettings<'_> {
@@ -5133,20 +5223,24 @@ async fn resolve_context_windows(
     settings: WindowSettings<'_>,
     seeds: HashMap<String, WindowSeed>,
     providers: &HashMap<String, ActorHandle>,
-) -> Result<HashMap<String, (ContextWindow, ContextWindowSource)>, ActonAIError> {
+    announcer: &Announcer,
+) -> Result<ResolvedWindows, ActonAIError> {
     let asked = seeds
         .iter()
         .filter(|(name, seed)| settings.asks(name, seed))
         .filter_map(|(name, seed)| Some((name.clone(), seed, providers.get(name)?.clone())))
         .map(|(name, seed, provider)| {
             let wanted = settings.wanted(&name);
+            let wait = settings.wait;
             async move {
-                let described = describe_model(&provider, &name, seed, wanted).await;
+                let described =
+                    describe_model(&provider, &name, seed, wanted, wait, announcer).await;
                 (name, described)
             }
         });
     let described: HashMap<String, Option<ModelDescription>> =
         futures::future::join_all(asked).await.into_iter().collect();
+    let mut notices: HashMap<String, Vec<String>> = HashMap::new();
 
     for (name, described) in &described {
         let Some(described) = described else {
@@ -5159,11 +5253,27 @@ async fn resolve_context_windows(
             ));
         }
         for notice in &described.notices {
-            tracing::warn!(provider = %name, "{notice}");
+            announcer.notice(name, notice);
+            notices
+                .entry(name.clone())
+                .or_default()
+                .push(notice.clone());
         }
     }
 
-    Ok(seeds
+    // A provider that names the window on each request and did not answer
+    // in time may still settle a size of its own. It is told the size the
+    // runtime starts with, so the two cannot differ.
+    let unanswered: Vec<String> = described
+        .iter()
+        .filter(|(name, described)| {
+            described.is_none() && seeds.get(*name).is_some_and(|seed| seed.sized_per_request)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    let mut small: Vec<(String, String)> = Vec::new();
+    let windows: HashMap<String, (ContextWindow, ContextWindowSource)> = seeds
         .into_iter()
         .filter_map(|(name, seed)| {
             let discovered = seed.limits(described.get(&name).and_then(Option::as_ref));
@@ -5179,7 +5289,7 @@ async fn resolve_context_windows(
             if let Some(notice) =
                 crate::memory::small_window_notice(&name, &seed.model, &window, source)
             {
-                tracing::warn!(provider = %name, model = %seed.model, "{notice}");
+                small.push((name.clone(), notice));
             }
             tracing::info!(
                 provider = %name,
@@ -5194,7 +5304,35 @@ async fn resolve_context_windows(
             );
             Some((name, (window, source)))
         })
-        .collect())
+        .collect();
+
+    for name in unanswered {
+        let (Some(provider), Some((window, _))) = (providers.get(&name), windows.get(&name)) else {
+            continue;
+        };
+        let tokens = window.config().max_tokens;
+        let notice = format!(
+            "The provider's server did not settle a context window in time, so the model is \
+             asked for the {tokens} tokens this session starts with. Set \
+             `context_window_tokens` on the provider to choose the size."
+        );
+        announcer.notice(&name, &notice);
+        notices.entry(name.clone()).or_default().push(notice);
+        provider.send(HoldWindow { tokens }).await;
+    }
+    for (name, notice) in small {
+        announcer.notice(&name, &notice);
+        notices.entry(name).or_default().push(notice);
+    }
+    Ok(ResolvedWindows { windows, notices })
+}
+
+/// What [`resolve_context_windows`] settles for a launch.
+struct ResolvedWindows {
+    /// Each provider's window and where its size came from.
+    windows: HashMap<String, (ContextWindow, ContextWindowSource)>,
+    /// What was announced about each provider's window on the way.
+    notices: HashMap<String, Vec<String>>,
 }
 
 /// How long a provider may take to describe its model before the wait is
@@ -5211,32 +5349,36 @@ async fn describe_model(
     name: &str,
     seed: &WindowSeed,
     wanted: Option<usize>,
+    wait: Duration,
+    announcer: &Announcer,
 ) -> Option<ModelDescription> {
-    let ask = provider.ask_with_timeout(
-        DescribeModel::wanting(wanted),
-        acton_llm::limits::MODEL_LIMITS_TIMEOUT,
-    );
+    let ask = provider.ask_with_timeout(DescribeModel::wanting(wanted), wait);
     tokio::pin!(ask);
     if let Ok(answer) = tokio::time::timeout(SLOW_DESCRIPTION, &mut ask).await {
         return answer.ok();
     }
-    if seed.sized_per_request {
-        tracing::warn!(
-            provider = %name,
-            model = %seed.model,
-            "waiting for the provider's server to load the model with its context window, \
-             which can take a minute the first time",
-        );
-    } else {
-        tracing::warn!(
-            provider = %name,
-            model = %seed.model,
-            "waiting for the provider's server to say how much context the model has; a local \
-             server may be loading the model first, which can take a minute. Set \
-             `context_window_tokens` on the provider to skip this",
-        );
-    }
+    announcer.waiting(
+        name,
+        &seed.model,
+        &waiting_text(&seed.model, seed.sized_per_request),
+    );
     ask.await.ok()
+}
+
+/// What a launch says while it waits for a provider's server.
+fn waiting_text(model: &str, sized_per_request: bool) -> String {
+    if sized_per_request {
+        format!(
+            "Waiting for the provider's server to load {model} with its context window, which \
+             can take a minute the first time."
+        )
+    } else {
+        format!(
+            "Waiting for the provider's server to say how much context {model} has. A local \
+             server may be loading the model first, which can take a minute. Set \
+             `context_window_tokens` on the provider to skip this."
+        )
+    }
 }
 
 /// Resolves one provider's [`ContextWindow`].

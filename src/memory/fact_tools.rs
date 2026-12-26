@@ -147,9 +147,10 @@ fn save_definition() -> ToolDefinition {
         name: MEMORY_SAVE_TOOL.to_string(),
         description: format!(
             "Save one fact about this project for every later chat here: a decision, a \
-             convention, how to build or test, something the user asked you to remember. Not \
-             secrets, not what only this chat needs, not what a project file already says. One \
-             plain sentence that makes sense on its own, at most {MAX_FACT_CHARS} characters."
+             convention, how to build or test, a habit or preference the user states (\"I \
+             always\", \"I prefer\"), anything they ask you to remember. Not secrets, not \
+             what only this chat needs or a project file already says. One thing per fact, as \
+             a plain sentence that stands on its own, at most {MAX_FACT_CHARS} characters."
         ),
         input_schema: json!({
             "type": "object",
@@ -161,7 +162,7 @@ fn save_definition() -> ToolDefinition {
                 "tags": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": format!("Up to {MAX_FACT_TAGS} single words to find it by.")
+                    "description": format!("Up to {MAX_FACT_TAGS} words to find it by.")
                 }
             },
             "required": ["content"]
@@ -232,9 +233,8 @@ fn search_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_SEARCH_TOOL.to_string(),
         description: format!(
-            "Look up facts saved about this project, including ones the system prompt does \
-             not list. Matches words in a fact's text and tags, not meaning. With no query it \
-             lists the newest. Returns up to {DEFAULT_SEARCH_LIMIT} facts, each with its id."
+            "Look up this project's saved facts, also ones the system prompt does not list. \
+             Matches words, not meaning. No query lists the newest {DEFAULT_SEARCH_LIMIT}."
         ),
         input_schema: json!({
             "type": "object",
@@ -252,7 +252,7 @@ fn search_definition() -> ToolDefinition {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SEARCH_LIMIT,
-                    "description": "Most facts to return."
+                    "description": "Most to return."
                 }
             },
             "required": []
@@ -319,7 +319,8 @@ fn update_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_UPDATE_TOOL.to_string(),
         description: "Correct a saved fact: give its id and the new text, new tags, or both. \
-                      The user can still read what it said before."
+                      The new text replaces all of the old, so keep every part that still \
+                      holds."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -330,7 +331,7 @@ fn update_definition() -> ToolDefinition {
                 },
                 "content": {
                     "type": "string",
-                    "description": "New text."
+                    "description": "The whole fact as it should now read."
                 },
                 "tags": {
                     "type": "array",
@@ -399,9 +400,7 @@ impl ToolExecutorTrait for UpdateTool {
 fn forget_definition() -> ToolDefinition {
     ToolDefinition {
         name: MEMORY_FORGET_TOOL.to_string(),
-        description: "Remove a saved fact that is no longer true or wanted. The user can still \
-                      read what it said."
-            .to_string(),
+        description: "Remove a saved fact that is no longer true or wanted.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -685,6 +684,26 @@ mod tests {
         let search = search_definition();
         assert!(search.idempotent && search.parallel);
         assert!(!MEMORY_WRITE_TOOLS.contains(&search.name.as_str()));
+    }
+
+    #[test]
+    fn the_tools_say_what_a_live_model_got_wrong_without_being_told() {
+        // A live model let "I always test with cargo nextest here" pass
+        // without offering to save it.
+        let save = save_definition().description;
+        assert!(
+            save.contains("a habit or preference the user states"),
+            "{save}"
+        );
+        assert!(save.contains("One thing per fact"), "{save}");
+        // It replaced a fact holding two things with only the one that
+        // changed, and the other was lost to later chats.
+        let update = update_definition().description;
+        assert!(update.contains("replaces all of the old"), "{update}");
+        assert!(
+            update.contains("keep every part that still holds"),
+            "{update}"
+        );
     }
 
     #[test]

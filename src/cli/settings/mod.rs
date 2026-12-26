@@ -1,0 +1,290 @@
+//! The settings a person can look at and change, in a chat and outside one.
+//!
+//! Three questions get an answer here that the configuration file alone
+//! does not give:
+//!
+//! - **What is in effect, and why?** Every setting is listed with its value
+//!   and where the value came from: a flag, the environment, the file, or a
+//!   default. See [`sheet`].
+//! - **What may it be changed to?** Each setting knows its valid values. A
+//!   change is checked against them, and against what a launch would
+//!   refuse, before anything is touched. See [`Sheet::propose`].
+//! - **When does a change count?** A few settings can change under a
+//!   running chat. Most are read once, when a chat starts. Each says which,
+//!   and a change to the second kind is saved for the next chat and never
+//!   reported as if it had happened.
+//!
+//! A change that loosens what holds the model back (approval, the sandbox,
+//! the spending cap) carries a [`Loosening`]: the words to show and the
+//! word a person has to type. Nothing here can be reached by the model. The
+//! chat sends a change from a key press and the command from its
+//! arguments, and no tool leads to either.
+//!
+//! In a chat the settings belong to one actor, the [`keeper`]. It holds the
+//! sheet, is the only writer of the file while the chat runs, and passes
+//! each change on, as a message, to the actor that owns what changed.
+
+mod catalog;
+pub(crate) mod keeper;
+mod propose;
+
+pub(crate) use catalog::{sheet, tilde, Flags, Launch, Running};
+pub(crate) use propose::Proposal;
+
+use std::path::PathBuf;
+
+use crate::config::ApprovalMode;
+use crate::llm::ReasoningEffort;
+
+/// One of the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Id {
+    Provider,
+    Model,
+    Effort,
+    Temperature,
+    AnswerLimit,
+    ApiKey,
+    Approval,
+    Sandbox,
+    SpendCap,
+    Workspace,
+    Window,
+    Summaries,
+    Session,
+    AgentsMd,
+    ToolRounds,
+}
+
+/// The heading a setting is listed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Model,
+    Safety,
+    Context,
+    Chat,
+}
+
+impl Group {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Safety => "Safety",
+            Self::Context => "Context",
+            Self::Chat => "Chat",
+        }
+    }
+}
+
+/// Where a value came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A flag of this invocation, as it is typed.
+    Flag(&'static str),
+    /// `--set` or `--unset` on this invocation.
+    Override,
+    /// An environment variable, by name.
+    Environment(String),
+    /// The configuration file.
+    File,
+    /// Nothing set it.
+    Default,
+    /// Nothing set it, and what applies has a better name than "default".
+    Because(String),
+    /// Changed in this chat, and not saved.
+    ThisChat,
+}
+
+impl Source {
+    /// The few words the list shows.
+    pub(crate) fn shown(&self) -> String {
+        match self {
+            Self::Flag(flag) => format!("{flag} flag"),
+            Self::Override => "--set flag".to_string(),
+            Self::Environment(variable) => format!("${variable}"),
+            Self::File => "config file".to_string(),
+            Self::Default => "default".to_string(),
+            Self::Because(why) => why.clone(),
+            Self::ThisChat => "this chat".to_string(),
+        }
+    }
+}
+
+/// When a change to a setting counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum When {
+    /// A running chat can take the new value.
+    AtOnce,
+    /// The value is read when a chat starts.
+    NextChat,
+}
+
+/// One value a setting can take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Choice {
+    /// What is typed to choose it, and what the file holds.
+    pub(crate) value: String,
+    /// What it means, where the word alone does not say.
+    pub(crate) note: String,
+}
+
+impl Choice {
+    fn new(value: &str, note: &str) -> Self {
+        Self {
+            value: value.to_string(),
+            note: note.to_string(),
+        }
+    }
+}
+
+/// What values a setting takes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Kind {
+    /// One of these.
+    Choice(Vec<Choice>),
+    /// A whole number in this range.
+    Whole { least: u64, most: u64 },
+    /// A number in this range.
+    Decimal { least: f64, most: f64 },
+    /// An amount in dollars, above zero.
+    Dollars,
+    /// A word or a name.
+    Text,
+    /// Not changed here, and why.
+    Fixed(String),
+}
+
+/// One setting as it stands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Entry {
+    pub(crate) id: Id,
+    pub(crate) group: Group,
+    /// What the list calls it.
+    pub(crate) name: &'static str,
+    /// What is typed to name it: one word, no spaces.
+    pub(crate) word: &'static str,
+    /// One sentence on what it does.
+    pub(crate) about: &'static str,
+    /// Its key in the configuration file, when it has one.
+    pub(crate) key: Option<Vec<String>>,
+    /// The value in effect, as it would be typed. `None` when nothing sets
+    /// it and the default has no spelling of its own.
+    pub(crate) value: Option<String>,
+    /// The value in effect, as the list shows it.
+    pub(crate) shown: String,
+    pub(crate) source: Source,
+    pub(crate) kind: Kind,
+    pub(crate) when: When,
+    /// Whether `default` is a value: the key can be taken out of the file.
+    pub(crate) resets: bool,
+    /// A value saved for the next chat that this chat is not running with.
+    pub(crate) next: Option<String>,
+}
+
+impl Entry {
+    /// Whether this setting can be changed here at all.
+    pub(crate) fn changes(&self) -> bool {
+        !matches!(self.kind, Kind::Fixed(_))
+    }
+
+    /// The key as the file spells it.
+    pub(crate) fn key_shown(&self) -> Option<String> {
+        self.key.as_ref().map(|key| key.join("."))
+    }
+}
+
+/// How long a change is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// Until this chat ends. Nothing is written.
+    ThisChat,
+    /// In the configuration file.
+    Saved,
+}
+
+/// What a change does to the chat it is made in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Live {
+    Approval(ApprovalMode),
+    Effort(Option<ReasoningEffort>),
+    Temperature(Option<f64>),
+}
+
+/// Every setting, and the file a saved change goes to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sheet {
+    pub(crate) entries: Vec<Entry>,
+    /// The file a saved change is written to.
+    pub(crate) file: PathBuf,
+    /// Whether that file exists yet.
+    pub(crate) file_exists: bool,
+    /// Whether this is the sheet of a chat that is running. Outside one,
+    /// nothing takes effect "at once": there is nothing for it to take
+    /// effect in.
+    pub(crate) in_chat: bool,
+    /// What the checks need to know about the configuration.
+    pub(crate) context: propose::Context,
+}
+
+impl Sheet {
+    /// The setting a person named, by its word, its name or its key.
+    pub(crate) fn find(&self, named: &str) -> Option<&Entry> {
+        let wanted = named.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        self.entries.iter().find(|entry| {
+            entry.word == wanted
+                || entry.name.replace(' ', "-").eq_ignore_ascii_case(&wanted)
+                || entry
+                    .key_shown()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(named.trim()))
+        })
+    }
+
+    pub(crate) fn entry(&self, id: Id) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// The words that name a setting, for a message that lists them.
+    pub(crate) fn words(&self) -> Vec<&'static str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.changes())
+            .map(|entry| entry.word)
+            .collect()
+    }
+
+    /// Records that `proposal` was carried out.
+    pub(crate) fn accept(&mut self, proposal: &Proposal, keep: Keep) {
+        self.file_exists |= keep == Keep::Saved;
+        let in_chat = self.in_chat;
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == proposal.id) else {
+            return;
+        };
+        let source = match keep {
+            Keep::Saved => Source::File,
+            Keep::ThisChat => Source::ThisChat,
+        };
+        // A change the chat did not take is one for the next chat, even to
+        // a setting a chat can usually take.
+        if proposal.live.is_some() || !in_chat {
+            entry.value.clone_from(&proposal.value);
+            entry.shown.clone_from(&proposal.to);
+            entry.source = if proposal.value.is_none() && keep == Keep::Saved {
+                Source::Default
+            } else {
+                source
+            };
+            entry.next = None;
+        } else {
+            // The chat goes on with what it started with.
+            entry.next = Some(proposal.to.clone());
+        }
+        match proposal.id {
+            Id::SpendCap => {
+                self.context.capped = proposal.value.is_some();
+                self.context.saved_cap = proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
+            Id::Sandbox => self.context.sandbox_saved = proposal.value.as_deref() != Some("off"),
+            _ => {}
+        }
+    }
+}
