@@ -81,34 +81,45 @@ pub mod refusal {
     /// does hold for the run, this says that other calls go ahead.
     #[must_use]
     pub fn declined(tool: &str) -> String {
-        format!(
-            "The user declined this one `{tool}` call, so it did not run and changed \
-             nothing. Say that they declined it, not that you could not do it, and if you \
-             said it was done, say it was not. Their no was for this call only: make any \
-             other call as usual, and this one again if they ask for it. They are asked \
-             each time."
-        )
+        format!("The user declined this one `{tool}`{DECLINED}")
     }
 
     /// The call needs a yes and this run has nobody to ask.
     #[must_use]
     pub fn not_approved(tool: &str) -> String {
-        format!(
-            "`{tool}` is not approved for this run and there is nobody to ask, so it did \
-             not run and will not later in this run. Do not retry it. Continue without \
-             it, or say what you could not do."
-        )
+        format!("`{tool}`{NOT_APPROVED}")
     }
 
     /// Whatever decides approvals could not be reached. Nothing runs
     /// unapproved because the approval machinery broke.
     #[must_use]
     pub fn unavailable(tool: &str) -> String {
-        format!(
-            "`{tool}` could not be approved, so it did not run. Do not retry it. Continue \
-             without it, or say what you could not do."
-        )
+        format!("`{tool}`{UNAVAILABLE}")
     }
+
+    /// Whether `reason` is one of this module's refusals: a whole message
+    /// to the model, which says what did not happen and what to do next.
+    ///
+    /// The gate sends such a reason to the model alone. A bare reason from
+    /// another hook ("not on Fridays") gets the gate's own advice around it.
+    #[must_use]
+    pub fn is_whole_message(reason: &str) -> bool {
+        [DECLINED, NOT_APPROVED, UNAVAILABLE]
+            .iter()
+            .any(|rest| reason.ends_with(rest))
+    }
+
+    const DECLINED: &str = " call, so it did not run and changed nothing. Say that they \
+        declined it, not that you could not do it, and if you said it was done, say it was \
+        not. Their no was for this call only: make any other call as usual, and this one \
+        again if they ask for it. They are asked each time.";
+
+    const NOT_APPROVED: &str = " is not approved for this run and there is nobody to ask, so \
+        it did not run and will not later in this run. Do not retry it. Continue without it, \
+        or say what you could not do.";
+
+    const UNAVAILABLE: &str = " could not be approved, so it did not run. Do not retry it. \
+        Continue without it, or say what you could not do.";
 }
 
 /// Longest stretch of one argument shown before a question.
