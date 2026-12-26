@@ -592,6 +592,14 @@ impl ConfigKeeper {
             };
             Reply::pending(async move { reply.send(settings).await })
         });
+        keeper.mutate_on::<ReadConfig>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let now = ConfigNow {
+                config: Arc::new(crate::config::from_str(&actor.model.text).unwrap_or_default()),
+                file: actor.model.file.clone(),
+            };
+            Reply::pending(async move { reply.send(now).await })
+        });
         // The list is made from what the keeper holds now and the file as
         // it is read now. A read-only handler: the keeper goes on with
         // other reads while the file is fetched.
@@ -1046,6 +1054,22 @@ pub(crate) struct ConfigHeld {
     pub(crate) revision: u64,
     pub(crate) before: Arc<ActonAIConfig>,
     pub(crate) after: Arc<ActonAIConfig>,
+}
+
+/// Asks the keeper for the configuration it holds, for a record of what a
+/// turn ran under. Holds no credential.
+#[acton_message]
+pub(crate) struct ReadConfig;
+
+impl Request for ReadConfig {
+    type Response = ConfigNow;
+}
+
+/// The configuration in force, and the file it was read from.
+#[acton_message]
+pub(crate) struct ConfigNow {
+    pub(crate) config: Arc<ActonAIConfig>,
+    pub(crate) file: Option<PathBuf>,
 }
 
 /// The keeper's state as one answer about the settings needs it.

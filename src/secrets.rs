@@ -30,9 +30,11 @@
 //! [`ActonAI::secrets`]: crate::facade::ActonAI::secrets
 
 use crate::config::redact::REDACTED;
+use crate::config::WebSearchFileConfig;
 use crate::llm::ProviderConfig;
 use crate::messages::{Content, ContentPart, Message};
 use crate::providers::ProviderLocation;
+use crate::tools::builtins::SearchProvider;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -75,16 +77,28 @@ impl Secrets {
         }
     }
 
-    /// The keys of these providers, without the ones that are no secret:
-    /// see [`is_made_up`].
-    pub(crate) fn of_providers<'a>(
+    /// The keys a runtime is launched with: those of its providers, and of
+    /// its search service when one is set. A search section that cannot be
+    /// resolved is the launch's to report.
+    ///
+    /// A provider's key that is no secret is left out: see [`is_made_up`].
+    pub(crate) fn at_launch<'a>(
         providers: impl IntoIterator<Item = &'a ProviderConfig>,
-    ) -> Vec<String> {
-        providers
-            .into_iter()
-            .filter(|config| !is_made_up(&config.api_key, &ProviderLocation::of(config)))
-            .map(|config| config.api_key.clone())
-            .collect()
+        search: Option<&WebSearchFileConfig>,
+    ) -> Self {
+        let search = search.cloned().unwrap_or_default();
+        let search = SearchProvider::from_config(&search, |name| std::env::var(name).ok()).ok();
+        let search = search
+            .as_ref()
+            .and_then(SearchProvider::api_key)
+            .map(str::to_string);
+        Self::new(
+            providers
+                .into_iter()
+                .filter(|config| !is_made_up(&config.api_key, &ProviderLocation::of(config)))
+                .map(|config| config.api_key.clone())
+                .chain(search),
+        )
     }
 
     /// These secrets and `more`.
@@ -233,19 +247,21 @@ mod tests {
             config.api_key = key.to_string();
             config
         };
+        // A service that needs no key, whatever the environment holds.
+        let search = WebSearchFileConfig {
+            provider: Some("duckduckgo".to_string()),
+            ..WebSearchFileConfig::default()
+        };
+        let known = |address: &str, key: &str| {
+            Secrets::at_launch([&provider(address, key)], Some(&search)).to_vec()
+        };
         let near = "http://127.0.0.1:1234/v1";
         for word in ["lm-studio", "not-needed", "sk-no-key-required"] {
             for address in [near, "http://192.168.1.20:8080/v1"] {
-                assert!(
-                    Secrets::of_providers([&provider(address, word)]).is_empty(),
-                    "{word} at {address}"
-                );
+                assert!(known(address, word).is_empty(), "{word} at {address}");
             }
             // Beyond one's own network somebody checks it.
-            assert_eq!(
-                Secrets::of_providers([&provider("https://api.example.com/v1", word)]),
-                [word]
-            );
+            assert_eq!(known("https://api.example.com/v1", word), [word]);
         }
         // A key that was generated is one, wherever it is used.
         for key in [
@@ -254,7 +270,7 @@ mod tests {
             "abcdefghI",
             "correct-horse-battery-staple",
         ] {
-            assert_eq!(Secrets::of_providers([&provider(near, key)]), [key]);
+            assert_eq!(known(near, key), [key]);
         }
     }
 

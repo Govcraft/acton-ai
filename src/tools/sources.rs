@@ -414,6 +414,7 @@ mod tests {
             arguments_run: None,
             decision: ToolDecision::Approved,
             decided_by: "no_policy".to_string(),
+            answered: None,
             started_at: "2026-12-26T00:00:00.000Z".to_string(),
             duration_ms: 1,
             result: match &call.result {

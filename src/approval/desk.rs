@@ -80,6 +80,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::approval::{needs_approval, refusal, too_long_to_ask, Limits};
@@ -151,7 +152,11 @@ pub enum Answer {
 }
 
 /// What decided a tool call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// A turn's record keeps it by its name in lower case, such as
+/// `person_always`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DecidedBy {
     /// The tool changes nothing, so nobody was asked.

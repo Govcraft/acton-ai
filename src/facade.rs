@@ -201,8 +201,6 @@ pub(crate) struct ActonAIInner {
     /// The environment variables that hold this runtime's provider API
     /// keys. Shell commands the model writes do not inherit them.
     pub(crate) withheld_env: Vec<String>,
-    /// The keys this runtime was launched with. See [`ActonAI::secrets`].
-    pub(crate) keys: crate::secrets::Secrets,
     /// Folders no builtin may read or change, wherever they lie: where a
     /// sign-in is kept.
     pub(crate) kept_out: Vec<PathBuf>,
@@ -294,6 +292,10 @@ pub(crate) struct ActonAIInner {
     /// The configuration keeper: what the configuration said and the file
     /// it came from.
     pub(crate) config_keeper: ActorHandle,
+    /// The keys this runtime calls its services with. They are kept here to
+    /// be taken out of whatever is written down, and never sent anywhere.
+    /// See [`ActonAI::secrets`].
+    pub(crate) keys: crate::secrets::Secrets,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -4790,7 +4792,6 @@ impl ActonAIBuilder {
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
-        let mut keys = crate::secrets::Secrets::of_providers(self.providers.values());
         let mut withheld_env = variables_holding(
             self.providers
                 .values()
@@ -4860,6 +4861,11 @@ impl ActonAIBuilder {
             }
             service
         };
+        // Before the providers are handed on, keys and all.
+        let keys = crate::secrets::Secrets::at_launch(
+            self.providers.values(),
+            self.web_search.as_ref().or(self.web_search_file.as_ref()),
+        );
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
@@ -5051,16 +5057,6 @@ impl ActonAIBuilder {
             .as_ref()
             .or(self.web_search_file.as_ref())
             .unwrap_or(&unnamed);
-        // The search service's key is kept out of what is saved whether or
-        // not the tool is offered. A section that cannot be resolved is
-        // reported where the tool is made.
-        if let Ok(service) =
-            crate::tools::builtins::SearchProvider::from_config(web_search, |name| {
-                std::env::var(name).ok()
-            })
-        {
-            keys.extend(service.api_key().map(str::to_string));
-        }
         if let Some(builtins) = builtins.as_mut() {
             use crate::tools::builtins::LATEST_RELEASE_TOOL;
             // The release tool makes a request of its own, to GitHub. It
@@ -5476,7 +5472,6 @@ impl ActonAIBuilder {
                 sandbox_config,
                 workspace,
                 withheld_env,
-                keys: crate::secrets::Secrets::new(keys),
                 kept_out,
                 shell_needs_asking,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
@@ -5499,6 +5494,7 @@ impl ActonAIBuilder {
                 time,
                 clock,
                 config_keeper,
+                keys,
                 introspection,
                 tool_policy,
                 approval_in_force,

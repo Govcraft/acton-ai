@@ -17,6 +17,7 @@ use crate::approval::desk::Answer;
 use crate::approval::make_safe;
 use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
+use crate::input::MessageQueue;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
@@ -292,10 +293,8 @@ pub(crate) struct Screen {
     facts: Facts,
     composer: Composer,
     /// Messages entered while the loop was busy, oldest first.
-    queued: VecDeque<String>,
-    /// Whether the queue is held back because the last turn failed. With a
-    /// provider that is down, each queued message would fail in its turn.
-    held: bool,
+    /// The rules by which they go are the library's.
+    queued: MessageQueue,
     /// Whether the loop is working on a message or command.
     busy: bool,
     turn: Option<Turn>,
@@ -355,9 +354,8 @@ pub(crate) struct Screen {
     /// `/settings`: the panel, a change waiting for its word, and whether
     /// the keeper has yet to answer.
     settings: settings::Settings,
-    /// What the person answered when asked about a call of this turn, by
-    /// the call's id.
-    answered: Vec<(String, Answer)>,
+    /// How many calls of this turn the person said yes to when asked.
+    approved: usize,
     /// What the turn's record adds to the line under it.
     brief: Option<Brief>,
     /// Why the turn failed, shown above the line on what it took.
@@ -387,8 +385,7 @@ impl Screen {
             height: height.max(4),
             facts,
             composer: Composer::with_history(history),
-            queued: VecDeque::new(),
-            held: false,
+            queued: MessageQueue::default(),
             busy: false,
             turn: None,
             command: None,
@@ -416,7 +413,7 @@ impl Screen {
             said_trimmed: false,
             own_turn: None,
             settings: settings::Settings::default(),
-            answered: Vec::new(),
+            approved: 0,
             brief: None,
             failure: Vec::new(),
             spend: None,
@@ -475,11 +472,11 @@ impl Screen {
         self.working = None;
         // A message typed before `/settings` was answered waits until the
         // person is done there: it is not sent under a panel.
-        if self.held || self.settings.holds_the_box() {
+        if self.settings.holds_the_box() {
             return;
         }
-        if let Some(next) = self.queued.pop_front() {
-            self.submit(next);
+        if let Some(next) = self.queued.pop() {
+            self.submit(next.text.to_string());
         }
     }
 
@@ -597,17 +594,11 @@ impl Screen {
         self.failure = lines;
     }
 
-    /// What the person answered when asked about a call of the turn that
-    /// just ended, by the call's id.
-    pub(crate) fn take_answered(&mut self) -> Vec<(String, Answer)> {
-        std::mem::take(&mut self.answered)
-    }
-
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
         self.said_trimmed = false;
         self.own_turn = None;
-        self.answered.clear();
+        self.approved = 0;
         self.brief = None;
         self.failure.clear();
         self.notes.clear();
@@ -653,7 +644,7 @@ impl Screen {
         }
         // A turn that worked, or one the person stopped, lets the queue go
         // on. One that failed holds it.
-        self.held = ended == Ended::Failed;
+        self.queued.answered(ended == Ended::Failed);
         let failure = std::mem::take(&mut self.failure);
         let explained = !failure.is_empty();
         for line in failure {
@@ -666,11 +657,6 @@ impl Screen {
             return;
         };
         let took = elapsed(now.saturating_duration_since(turn.began).as_secs());
-        let approved = self
-            .answered
-            .iter()
-            .filter(|(_, answer)| *answer != Answer::No)
-            .count();
         let summary = match (ended, &brief) {
             // A turn that failed is explained by the lines above. What it
             // took is said as well once there is a record to point to.
@@ -681,7 +667,7 @@ impl Screen {
                 Some(parts.join(" · "))
             }
             (Ended::Completed | Ended::Failed, _) => {
-                Some(summarize(&turn, &took, approved, brief.as_ref()))
+                Some(summarize(&turn, &took, self.approved, brief.as_ref()))
             }
         };
         // Under the answer and above what the turn took: where the answer
@@ -1215,8 +1201,8 @@ impl Screen {
             answer,
         });
         // A proposal is not a call, and is not counted as one approved.
-        if asking.setting.is_none() {
-            self.answered.push((asking.call.clone(), answer));
+        if asking.setting.is_none() && answer != Answer::No {
+            self.approved += 1;
         }
         // The call's own time starts now, not when it began to wait. One
         // that was refused stays as it is until its result says so.
@@ -1593,17 +1579,16 @@ impl Screen {
         }
         let Some(text) = self.composer.take() else {
             // Enter on an empty box lets a held queue go.
-            if self.held && !self.busy {
-                if let Some(next) = self.queued.pop_front() {
-                    self.held = false;
-                    self.submit(next);
+            if self.queued.is_held() && !self.busy {
+                if let Some(next) = self.queued.send_next() {
+                    self.submit(next.text.to_string());
                 }
             }
             return;
         };
         self.effects.push(Effect::Remember(text.clone()));
         if self.busy {
-            self.queued.push_back(text);
+            self.queued.write(text);
         } else {
             self.submit(text);
         }
@@ -1636,8 +1621,8 @@ impl Screen {
     fn up(&mut self) {
         // The last queued message comes back to be changed or dropped.
         if self.composer.is_empty() {
-            if let Some(last) = self.queued.pop_back() {
-                self.composer.set(&last);
+            if let Some(last) = self.queued.take_back_last() {
+                self.composer.set(&last.text);
                 return;
             }
         }
@@ -1842,14 +1827,14 @@ impl Screen {
         rows.push(Line::new());
 
         if !self.queued.is_empty() {
-            let what = if self.held && !self.busy {
+            let what = if self.queued.is_held() && !self.busy {
                 "  not sent, the last turn failed · enter sends · ↑ takes the last one back"
             } else {
                 "  queued · sends when this is done · ↑ takes the last one back"
             };
             rows.push(Line::dim(truncate(what, room)));
-            for message in &self.queued {
-                let first = message.lines().next().unwrap_or_default();
+            for message in self.queued.waiting() {
+                let first = message.text.lines().next().unwrap_or_default();
                 rows.push(
                     Line::dim("  │ ").with(Tone::Plain, truncate(first, room.saturating_sub(4))),
                 );
@@ -3671,11 +3656,6 @@ mod tests {
                 "  1 tool call, 1 you approved · 38s · $0.04 · recorded …9edd1r"
             ]
         );
-        assert_eq!(
-            screen.take_answered(),
-            [("call_1".to_string(), Answer::Yes)]
-        );
-        assert!(screen.take_answered().is_empty());
     }
 
     #[test]
@@ -3710,7 +3690,6 @@ mod tests {
             lines.last().map(String::as_str),
             Some("  1 tool call · 5s · $0.04 · recorded …9edd1r")
         );
-        assert_eq!(screen.take_answered(), [("call_1".to_string(), Answer::No)]);
     }
 
     #[test]
@@ -3724,7 +3703,7 @@ mod tests {
         screen.turn_over(Ended::Completed, start + Duration::from_secs(2));
 
         screen.turn_began(start + Duration::from_secs(3));
-        assert!(screen.take_answered().is_empty());
+        assert_eq!(screen.approved, 0);
     }
 
     #[test]
@@ -4076,7 +4055,7 @@ mod tests {
         }));
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
-        assert!(screen.take_answered().is_empty());
+        assert_eq!(screen.approved, 0);
     }
 
     /// Where the change cannot be saved there is no third answer, on the

@@ -149,7 +149,7 @@ reqwest-otlp = { package = "reqwest", version = "0.13", default-features = false
 webpki-root-certs = { version = "1.0.12", optional = true }
 blake3 = "1.8.6"
 sync_wrapper = "1.0.2"
-acton-mcp = { version = "0.2.0", path = "crates/acton-mcp", default-features = false }
+acton-mcp = { version = "0.2.1", path = "crates/acton-mcp", default-features = false }
 acton-audit = { version = "0.2.1", path = "crates/acton-audit", default-features = false }
 acton-inference-accounting = { version = "0.5.0", path = "crates/acton-inference-accounting", default-features = false }
 acton-sandbox = { version = "0.2.0", path = "crates/acton-sandbox", default-features = false }

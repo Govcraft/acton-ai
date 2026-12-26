@@ -3,20 +3,20 @@
 //! A chat writes a record of every turn, and a record holds every tool
 //! result of its turn in full, so the folder of records only grows. The
 //! shelf is the actor that removes the oldest of them once together they
-//! take more than the limit. It is the one thing in a chat that removes a
+//! take more than the limit. It is the one thing in a program that removes a
 //! record, as a run's keeper is the one thing that writes it.
 //!
-//! What it never removes is a record of its own chat's conversation: the
-//! chat's `/receipt` and the setup of its last turn are read from those.
-//! So one very long conversation can pass the limit on its own, and is
-//! tidied when another conversation is open.
+//! What it never removes is a record of a conversation that is open, here
+//! or in another process: receipts and the setup of the last turn are read
+//! from those. So one very long conversation can pass the limit on its own,
+//! and is tidied once it is no longer open.
 //!
-//! Nor does it remove a record of a chat that is open in another process.
-//! A chat holds a lock on a file in its conversation's folder, the
-//! [mark](OpenMark), for as long as it is open, and a pass leaves alone
-//! every folder whose mark is held. The operating system lets the lock go
-//! when the chat ends, however it ends, so a chat that was killed spares
-//! nothing afterwards.
+//! Whoever has a conversation open holds a lock on a file in its folder,
+//! the [mark](OpenMark), and a pass leaves alone every folder whose mark is
+//! held. The operating system lets the lock go when the process ends,
+//! however it ends, so a chat that was killed spares nothing afterwards.
+//! Some file systems lock nothing, so whoever asks for a pass also names
+//! the folders it has open.
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -88,7 +88,7 @@ impl OpenMark {
 /// Removes `folder` when the chat that held `mark` on it wrote no record
 /// there, so that a chat opened and closed without a turn leaves nothing.
 /// The mark goes while it is still held: nobody else can have taken it.
-fn leave(folder: &Path, mark: &OpenMark) {
+pub(crate) fn leave(folder: &Path, mark: &OpenMark) {
     let _held = mark;
     let only_the_mark = std::fs::read_dir(folder).is_ok_and(|entries| {
         entries
@@ -204,11 +204,11 @@ fn records_under(root: &Path) -> Vec<Kept> {
 
 /// One pass over the shelf: removes what is over the limit and says what
 /// went.
-fn sweep(root: &Path, open: &Path, limit: u64) -> Tidied {
+fn sweep(root: &Path, open: &[PathBuf], limit: u64) -> Tidied {
     let mut tidied = Tidied::default();
     let kept = records_under(root);
-    // This chat's conversation, and every one a chat elsewhere has open.
-    let mut spared = vec![open.to_path_buf()];
+    // What the caller has open, and every conversation with a held mark.
+    let mut spared = open.to_vec();
     for folder in kept.iter().filter_map(|record| record.path.parent()) {
         if !spared.iter().any(|known| known == folder) && open_elsewhere(folder) {
             spared.push(folder.to_path_buf());
@@ -230,7 +230,10 @@ fn sweep(root: &Path, open: &Path, limit: u64) -> Tidied {
 
 /// Asks the shelf to make room. Answered with what was removed.
 #[acton_message]
-pub(crate) struct Tidy;
+pub(crate) struct Tidy {
+    /// Folders nothing is removed from, whether or not they are marked.
+    pub(crate) spare: Vec<PathBuf>,
+}
 
 impl Request for Tidy {
     type Response = Tidied;
@@ -262,12 +265,9 @@ struct Swept {
 struct Shelf {
     /// The folder that holds a folder of records per conversation.
     root: PathBuf,
-    /// The open conversation's folder.
-    open: PathBuf,
-    /// What tells other chats' shelves that it is open. Held for as long
-    /// as this actor is, which is as long as the chat.
-    mark: Option<OpenMark>,
     limit: u64,
+    /// The folders the next pass removes nothing from.
+    spare: Vec<PathBuf>,
     /// Whether a pass is running.
     sweeping: bool,
     /// Who the running pass answers.
@@ -276,24 +276,15 @@ struct Shelf {
     waiting: Vec<OutboundEnvelope>,
 }
 
-/// Starts the shelf for a chat. `open` is the folder of the conversation
-/// the chat is on, under `root`. `limit_mb` is not 0.
-pub(crate) async fn shelf(
-    runtime: &mut ActorRuntime,
-    root: PathBuf,
-    open: PathBuf,
-    limit_mb: u64,
-) -> ActorHandle {
+/// Starts the shelf for the records under `root`. `limit_mb` is not 0.
+pub(crate) async fn shelf(runtime: &mut ActorRuntime, root: PathBuf, limit_mb: u64) -> ActorHandle {
     let mut shelf = runtime.new_actor::<Shelf>();
     shelf.model.root = root;
-    // Taken here and not in a handler: it is the chat's from its first
-    // moment, before any record of it could be in another pass's way.
-    shelf.model.mark = OpenMark::take(&open);
-    shelf.model.open = open;
     shelf.model.limit = limit_mb.saturating_mul(MIB);
 
     shelf.mutate_on_sync::<Tidy>(|actor, ctx| {
         let who = ctx.reply_envelope();
+        actor.model.spare.extend_from_slice(&ctx.message().spare);
         if actor.model.sweeping {
             actor.model.waiting.push(who);
         } else {
@@ -316,15 +307,6 @@ pub(crate) async fn shelf(
         })
     });
 
-    // A chat that ends without a turn has a folder with only its mark in
-    // it, which no pass would ever see, because it holds no record.
-    shelf.after_stop(|actor| {
-        if let Some(mark) = &actor.model.mark {
-            leave(&actor.model.open, mark);
-        }
-        Reply::ready()
-    });
-
     shelf.start().await
 }
 
@@ -332,14 +314,11 @@ pub(crate) async fn shelf(
 /// [`Swept`].
 fn sweep_next(actor: &mut ManagedActor<Started, Shelf>) {
     actor.model.sweeping = true;
-    let (root, open, limit) = (
-        actor.model.root.clone(),
-        actor.model.open.clone(),
-        actor.model.limit,
-    );
+    let spare = std::mem::take(&mut actor.model.spare);
+    let (root, limit) = (actor.model.root.clone(), actor.model.limit);
     let shelf = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let tidied = tokio::task::spawn_blocking(move || sweep(&root, &open, limit))
+        let tidied = tokio::task::spawn_blocking(move || sweep(&root, &spare, limit))
             .await
             .unwrap_or_default();
         shelf.send(Swept { tidied }).await;
@@ -348,9 +327,9 @@ fn sweep_next(actor: &mut ManagedActor<Started, Shelf>) {
 
 /// Has the shelf make room, and returns what it removed. Nothing when the
 /// shelf does not answer in time: the pass still runs.
-pub(crate) async fn tidy(shelf: &ActorHandle) -> Tidied {
+pub(crate) async fn tidy(shelf: &ActorHandle, spare: Vec<PathBuf>) -> Tidied {
     shelf
-        .ask_with_timeout(Tidy, LONGEST_WAIT)
+        .ask_with_timeout(Tidy { spare }, LONGEST_WAIT)
         .await
         .unwrap_or_default()
 }
@@ -451,7 +430,7 @@ mod tests {
         // The other chat holds its mark. Its record is the oldest, and
         // stays: the next oldest goes in its place.
         let held = OpenMark::take(&elsewhere).expect("the mark is taken");
-        let tidied = sweep(root, &own, 1_300);
+        let tidied = sweep(root, std::slice::from_ref(&own), 1_300);
         assert_eq!(tidied.removed, 1);
         assert!(elsewhere.join("turn_01.json").exists());
         assert!(!root.join("conv_b").exists());
@@ -459,35 +438,29 @@ mod tests {
         // Once that chat has ended, however it ended, its records are
         // like any other's, and a folder left with only a mark goes.
         drop(held);
-        let tidied = sweep(root, &own, 700);
+        let tidied = sweep(root, std::slice::from_ref(&own), 700);
         assert_eq!(tidied.removed, 1);
         assert!(!elsewhere.exists(), "the folder and its mark are gone");
         assert!(own.join("turn_03.json").exists());
     }
 
-    #[tokio::test]
-    async fn a_chat_closed_without_a_turn_leaves_no_folder() {
+    #[test]
+    fn leaving_a_conversation_without_a_turn_leaves_no_folder() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().to_path_buf();
-        let quiet = root.join("conv_a");
-        let busy = write(&root, "conv_b", "turn_01", 10)
-            .parent()
-            .map(Path::to_path_buf);
-        let busy = busy.expect("a folder");
-
-        let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
-        let first = shelf(&mut runtime, root.clone(), quiet.clone(), 1).await;
-        let second = shelf(&mut runtime, root, busy.clone(), 1).await;
-        assert!(quiet.join(MARK).exists());
-
-        let _ = first.stop().await;
-        let _ = second.stop().await;
+        let quiet = dir.path().join("conv_a");
+        let mark = OpenMark::take(&quiet).expect("the mark is taken");
+        leave(&quiet, &mark);
         assert!(!quiet.exists(), "nothing is left of a chat without a turn");
+
         // A conversation with a record keeps its folder and its mark's
-        // file, which nobody holds now.
-        assert!(busy.join("turn_01.json").exists());
+        // file, which nobody holds afterwards.
+        let record = write(dir.path(), "conv_b", "turn_01", 10);
+        let busy = dir.path().join("conv_b");
+        let mark = OpenMark::take(&busy).expect("the mark is taken");
+        leave(&busy, &mark);
+        drop(mark);
+        assert!(record.exists());
         assert!(!open_elsewhere(&busy));
-        let _ = runtime.shutdown_all().await;
     }
 
     #[test]
@@ -522,10 +495,11 @@ mod tests {
         std::fs::write(&notes, "mine").expect("a file");
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let shelf = shelf(&mut runtime, root.clone(), root.join("conv_open"), 1).await;
+        let shelf = shelf(&mut runtime, root.clone(), 1).await;
+        let tidy = || tidy(&shelf, vec![root.join("conv_open")]);
 
         // 2 MiB of records against 1 MiB: the two oldest go.
-        let tidied = tidy(&shelf).await;
+        let tidied = tidy().await;
         assert_eq!(
             tidied,
             Tidied {
@@ -539,15 +513,15 @@ mod tests {
         assert!(notes.exists());
 
         // Nothing is over the limit now.
-        assert_eq!(tidy(&shelf).await, Tidied::default());
+        assert_eq!(tidy().await, Tidied::default());
 
         // The open conversation grows past the limit on its own. The other
         // conversation's record goes, with its folder, and ours stay.
         let newer = write(&root, "conv_open", "turn_05", 2 * half);
-        assert_eq!(tidy(&shelf).await.removed, 1);
+        assert_eq!(tidy().await.removed, 1);
         assert!(!other.exists() && !root.join("conv_other").exists());
         assert!(ours.exists() && newer.exists());
-        assert_eq!(tidy(&shelf).await, Tidied::default());
+        assert_eq!(tidy().await, Tidied::default());
 
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
@@ -560,8 +534,9 @@ mod tests {
         write(&root, "conv_open", "turn_02", 16);
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let shelf = shelf(&mut runtime, root.clone(), root.join("conv_open"), 1).await;
-        let (first, second, third) = tokio::join!(tidy(&shelf), tidy(&shelf), tidy(&shelf));
+        let shelf = shelf(&mut runtime, root.clone(), 1).await;
+        let tidy = || tidy(&shelf, vec![root.join("conv_open")]);
+        let (first, second, third) = tokio::join!(tidy(), tidy(), tidy());
         // One pass removed it, and nobody is told of a record twice.
         let removed = first.removed + second.removed + third.removed;
         assert_eq!(removed, 1);
