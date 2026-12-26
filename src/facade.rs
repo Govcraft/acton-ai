@@ -304,6 +304,9 @@ pub(crate) struct ActonAIInner {
     pub(crate) time: crate::clock::TimeSource,
     /// The clock actor: the one entry point for ticks.
     pub(crate) clock: ActorHandle,
+    /// The configuration keeper: what the configuration said and the file
+    /// it came from.
+    pub(crate) config_keeper: ActorHandle,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -587,6 +590,39 @@ impl ActonAI {
     #[must_use]
     pub fn provider_model(&self, name: &str) -> Option<&str> {
         self.inner.provider_models.get(name).map(String::as_str)
+    }
+
+    /// What this runtime's configuration said, and the file it was read
+    /// from.
+    ///
+    /// Asked of the runtime's configuration keeper, so it describes the
+    /// configuration in use and not a file that happens to be nearby. Every
+    /// credential is listed as `[redacted]`. See
+    /// [`config::Settings`](crate::config::Settings).
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn settings(&self) -> Result<crate::config::Settings, ActonAIError> {
+        self.inner
+            .config_keeper
+            .ask(crate::config::ReadSettings)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
+    /// The runtime's configuration keeper, for an actor that sends it
+    /// [`ReadSettings`](crate::config::ReadSettings) and handles the
+    /// [`Settings`](crate::config::Settings) it answers with as a message.
+    #[must_use]
+    pub fn config_keeper(&self) -> &ActorHandle {
+        &self.inner.config_keeper
     }
 
     /// Every configured provider, as someone choosing between them sees it:
@@ -2226,6 +2262,9 @@ pub struct ActonAIBuilder {
     /// Actors of the crate's own to start before the clock; see
     /// [`spawn_before_clock`](Self::spawn_before_clock).
     early_actors: Vec<EarlyActor>,
+    /// What the configuration said, for the runtime's configuration
+    /// keeper: without its credentials, and with the file it came from.
+    config_kept: crate::config::keeper::Kept,
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -3333,7 +3372,19 @@ impl ActonAIBuilder {
     /// ```
     pub fn from_config_file(self, path: impl AsRef<Path>) -> Result<Self, ActonAIError> {
         let config = config::from_path(path.as_ref())?;
-        self.apply_config(config)
+        Ok(self.apply_config(config)?.config_file(path.as_ref()))
+    }
+
+    /// Names the file the applied configuration was read from.
+    ///
+    /// For a program that loads the file itself and hands the result to
+    /// [`apply_config`](Self::apply_config): the runtime's
+    /// [`settings`](ActonAI::settings) then say which file is in use.
+    /// [`from_config_file`](Self::from_config_file) does this by itself.
+    #[must_use]
+    pub fn config_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_kept.file = Some(path.into());
+        self
     }
 
     /// Attempts to load from config file, ignoring errors if no config exists.
@@ -3360,6 +3411,10 @@ impl ActonAIBuilder {
     /// This is useful when you've already loaded the configuration and want
     /// to apply it to the builder without going through file loading again.
     pub fn apply_config(mut self, config: ActonAIConfig) -> Result<Self, ActonAIError> {
+        // Kept for the runtime's configuration keeper before the sections
+        // below take the configuration apart. The file's name, if one was
+        // given, stays.
+        self.config_kept = crate::config::keeper::Kept::of(&config, self.config_kept.file.take());
         // Convert and add each provider
         for (name, provider_config) in config.providers {
             if let Some(tokens) = provider_config.context_window_tokens {
@@ -4632,6 +4687,13 @@ impl ActonAIBuilder {
         for spawn in std::mem::take(&mut self.early_actors) {
             spawn(&mut runtime).await;
         }
+        // Before everything the configuration shapes, so that whatever
+        // comes to depend on a setting finds its keeper running.
+        let config_keeper = crate::config::keeper::ConfigKeeper::spawn(
+            &mut runtime,
+            std::mem::take(&mut self.config_kept),
+        )
+        .await;
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,
             time.clone(),
@@ -4762,6 +4824,7 @@ impl ActonAIBuilder {
                 admission,
                 time,
                 clock,
+                config_keeper,
                 introspection,
                 tool_policy,
                 approval_in_force,

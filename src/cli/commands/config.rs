@@ -130,7 +130,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 /// places one can hide: a URL with a password in it, an MCP server's
 /// arguments, and the provider-specific request fields. Those keep their
 /// shape and lose only what is named or shaped like a credential.
-pub(in crate::cli) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
+pub(crate) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
     use crate::cli::redact::{self, REDACTED};
 
     for provider in cfg.providers.values_mut() {
