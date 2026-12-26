@@ -75,6 +75,20 @@ pub struct SpendRecord {
     /// of that request is unknown and is at most this.
     #[serde(default)]
     pub unsettled_hold: bool,
+    /// The tokens charged against a token cap, when that is not what
+    /// [`usage`](Self::usage) counts: a hold charged in full, because what
+    /// the request really used is not known. `None` charges the usage.
+    #[serde(default)]
+    pub charged_tokens: Option<u64>,
+}
+
+impl SpendRecord {
+    /// The tokens this record counts for against a token cap.
+    #[must_use]
+    pub fn tokens(&self) -> u64 {
+        self.charged_tokens
+            .unwrap_or_else(|| crate::budget::counted_tokens(&self.usage))
+    }
 }
 
 /// Money set aside for a request before it is sent.
@@ -92,6 +106,11 @@ pub struct SpendHold {
     pub model: String,
     /// The most the request can cost, in micro-USD.
     pub bound_microusd: u64,
+    /// The most tokens the request can use, set aside against a token cap.
+    /// Zero in files written before token caps, and for a provider with
+    /// no token cap.
+    #[serde(default)]
+    pub bound_tokens: u64,
     /// When the hold was placed, in milliseconds since the Unix epoch.
     pub placed_at_ms: i64,
 }
@@ -109,6 +128,7 @@ impl SpendHold {
             cost_microusd: Some(self.bound_microusd),
             posted_at_ms: self.placed_at_ms,
             unsettled_hold: true,
+            charged_tokens: (self.bound_tokens > 0).then_some(self.bound_tokens),
         }
     }
 }
@@ -156,6 +176,10 @@ pub struct SpendLedger {
     spent_total: u64,
     held: BTreeMap<String, u64>,
     held_total: u64,
+    /// Tokens counted per provider. Not money, so not in the book.
+    tokens: BTreeMap<String, u64>,
+    /// Tokens set aside per provider for requests in flight.
+    tokens_held: BTreeMap<String, u64>,
 }
 
 impl Default for SpendLedger {
@@ -185,6 +209,8 @@ impl SpendLedger {
             spent_total: 0,
             held: BTreeMap::new(),
             held_total: 0,
+            tokens: BTreeMap::new(),
+            tokens_held: BTreeMap::new(),
         }
     }
 
@@ -210,6 +236,10 @@ impl SpendLedger {
         let slot = self.held.entry(hold.provider.clone()).or_default();
         *slot = slot.saturating_add(hold.bound_microusd);
         self.held_total = self.held_total.saturating_add(hold.bound_microusd);
+        if hold.bound_tokens > 0 {
+            let slot = self.tokens_held.entry(hold.provider.clone()).or_default();
+            *slot = slot.saturating_add(hold.bound_tokens);
+        }
         Ok(true)
     }
 
@@ -226,6 +256,9 @@ impl SpendLedger {
             *slot = slot.saturating_sub(hold.bound_microusd);
         }
         self.held_total = self.held_total.saturating_sub(hold.bound_microusd);
+        if let Some(slot) = self.tokens_held.get_mut(&hold.provider) {
+            *slot = slot.saturating_sub(hold.bound_tokens);
+        }
         Some(hold)
     }
 
@@ -244,6 +277,18 @@ impl SpendLedger {
     #[must_use]
     pub fn held_microusd(&self) -> u64 {
         self.held_total
+    }
+
+    /// Tokens counted for one provider.
+    #[must_use]
+    pub fn provider_tokens(&self, provider: &str) -> u64 {
+        self.tokens.get(provider).copied().unwrap_or(0)
+    }
+
+    /// Tokens set aside for one provider's requests in flight.
+    #[must_use]
+    pub fn provider_held_tokens(&self, provider: &str) -> u64 {
+        self.tokens_held.get(provider).copied().unwrap_or(0)
     }
 
     /// Posts or reverses the transaction behind a hold.
@@ -340,6 +385,12 @@ impl SpendLedger {
         }
 
         // The real cost is in, so the money set aside for it is freed.
+        let tokens = record.tokens();
+        if tokens > 0 {
+            let slot = self.tokens.entry(record.provider.clone()).or_default();
+            *slot = slot.saturating_add(tokens);
+        }
+
         self.release(&record.key, record.posted_at_ms);
         self.keys.insert(record.key.clone());
         Ok(true)
@@ -383,6 +434,11 @@ impl SpendLedger {
                 .iter()
                 .map(|(provider, spent)| (provider.clone(), *spent)),
             self.unpriced.iter().cloned(),
+        )
+        .with_tokens(
+            self.tokens
+                .iter()
+                .map(|(provider, tokens)| (provider.clone(), *tokens)),
         )
     }
 
@@ -466,6 +522,7 @@ mod tests {
             cost_microusd: cost,
             posted_at_ms: 1_798_156_800_000,
             unsettled_hold: false,
+            charged_tokens: None,
         }
     }
 
@@ -475,6 +532,7 @@ mod tests {
             provider: provider.to_owned(),
             model: "m".to_owned(),
             bound_microusd: bound,
+            bound_tokens: 0,
             placed_at_ms: 1_798_156_800_000,
         }
     }
@@ -655,5 +713,65 @@ mod tests {
         // The book holds the balance in 128 bits; what is reported saturates.
         assert_eq!(ledger.provider_microusd("claude"), u64::MAX);
         assert_eq!(ledger.total_microusd(), u64::MAX);
+    }
+
+    #[test]
+    fn tokens_are_counted_per_provider_and_survive_a_replay() {
+        let record = |key: &str, provider: &str, input: u64| SpendRecord {
+            key: key.to_owned(),
+            provider: provider.to_owned(),
+            model: "m".to_owned(),
+            usage: Usage {
+                input_tokens: input,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+            cost_microusd: None,
+            posted_at_ms: 1_798_156_800_000,
+            unsettled_hold: false,
+            charged_tokens: None,
+        };
+        let records = [
+            record("a", "plan", 100),
+            record("b", "plan", 20),
+            record("c", "other", 1),
+        ];
+
+        let ledger = SpendLedger::replay(&records).unwrap();
+
+        assert_eq!(ledger.provider_tokens("plan"), 130);
+        assert_eq!(ledger.provider_tokens("other"), 6);
+        assert_eq!(ledger.spend().tokens_for("plan"), 130);
+        // Tokens are not money: the book stays empty and balanced.
+        assert_eq!(ledger.total_microusd(), 0);
+        assert!(ledger.is_balanced());
+    }
+
+    #[test]
+    fn a_token_hold_is_set_aside_then_given_back_or_charged_in_full() {
+        let hold = |key: &str| SpendHold {
+            key: key.to_owned(),
+            provider: "plan".to_owned(),
+            model: "m".to_owned(),
+            bound_microusd: 0,
+            bound_tokens: 400,
+            placed_at_ms: 1_798_156_800_000,
+        };
+        let mut ledger = SpendLedger::new();
+
+        assert!(ledger.reserve(&hold("kept")).unwrap());
+        assert!(ledger.reserve(&hold("dropped")).unwrap());
+        assert_eq!(ledger.provider_held_tokens("plan"), 800);
+
+        ledger.release("dropped", 1_798_156_800_001);
+        assert_eq!(ledger.provider_held_tokens("plan"), 400);
+        assert_eq!(ledger.provider_tokens("plan"), 0);
+
+        // What the request used is not known, so the whole hold counts.
+        let charge = hold("kept").settled_in_full();
+        assert_eq!(charge.charged_tokens, Some(400));
+        assert!(ledger.post(&charge).unwrap());
+        assert_eq!(ledger.provider_held_tokens("plan"), 0);
+        assert_eq!(ledger.provider_tokens("plan"), 400);
     }
 }

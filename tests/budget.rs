@@ -855,6 +855,182 @@ async fn the_on_budget_event_callback_fires() {
 // 4. Fail-closed configuration
 // =============================================================================
 
+// A token cap: the cap for a provider with no price, such as a ChatGPT plan.
+
+#[tokio::test]
+async fn a_provider_with_no_price_is_stopped_by_its_token_cap() {
+    // No pricing anywhere. The first answer uses 1,200 tokens of 1,000: it
+    // completes, because the cap was clear when it was checked.
+    let server = MockServer::start(vec![
+        Round::text("first").with_usage(900, 300),
+        Round::text("never sent").with_usage(1, 1),
+    ])
+    .await;
+    let toml = format!(
+        "{}[budget.provider_tokens]\nclaude = 1000\n",
+        provider_toml("claude", &server, "sonnet-mock")
+    );
+    let ai = runtime_from_toml(&toml, "token-cap").await;
+
+    ai.prompt("first")
+        .collect()
+        .await
+        .expect("under the cap when it is checked");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("second")
+        .collect()
+        .await
+        .expect_err("the token cap is spent");
+
+    assert!(error.is_budget_exceeded(), "{error}");
+    assert!(
+        matches!(
+            &error.kind,
+            ActonAIErrorKind::TokenCapReached {
+                provider,
+                limit_tokens: 1_000,
+                spent_tokens: 1_200,
+            } if provider == "claude"
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("[budget.provider_tokens]"), "{message}");
+    assert_eq!(
+        server.request_count(),
+        1,
+        "a refusal must not reach the wire"
+    );
+    let standing = ai.usage().await.expect("usage").budget.expect("a budget");
+    assert_eq!(standing.provider_tokens["claude"].spent_tokens, 1_200);
+    assert!(standing.is_exceeded());
+    assert_eq!(standing.total, None, "no dollar cap was set");
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn with_a_ledger_a_token_cap_is_not_crossed_and_the_count_outlives_the_process() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let ledger = dir.path().join("spend.db");
+    // The provider may answer with up to 4,096 tokens. The first request
+    // fits under 10,000 and uses 7,000. The second could reach past the
+    // cap, so it is not sent.
+    let server = MockServer::start(vec![
+        Round::text("one").with_usage(6_000, 1_000),
+        Round::text("never sent").with_usage(1, 1),
+    ])
+    .await;
+    let toml = format!(
+        "{}[budget]\nledger = {:?}\n[budget.provider_tokens]\nclaude = 10000\n",
+        provider_toml("claude", &server, "sonnet-mock"),
+        ledger.to_str().expect("a UTF-8 path")
+    );
+    let ai = runtime_from_toml(&toml, "token-cap-ledger").await;
+
+    ai.prompt("one")
+        .collect()
+        .await
+        .expect("fits under the cap");
+    flush_broadcasts(&ai).await;
+    let error = ai
+        .prompt("two")
+        .collect()
+        .await
+        .expect_err("the second request's worst case does not fit");
+
+    assert!(error.is_budget_exceeded(), "{error}");
+    assert!(
+        matches!(
+            &error.kind,
+            ActonAIErrorKind::TokenCapWouldBeExceeded {
+                limit_tokens: 10_000,
+                committed_tokens: 7_000,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the refused request sent nothing"
+    );
+    ai.shutdown().await.expect("clean shutdown");
+
+    // A new process on the same file starts from what was counted.
+    let next = runtime_from_toml(&toml, "token-cap-ledger-next").await;
+    let standing = next.usage().await.expect("usage").budget.expect("a budget");
+    assert_eq!(standing.provider_tokens["claude"].spent_tokens, 7_000);
+    next.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_token_cap_covers_a_provider_with_no_price_beside_a_dollar_cap() {
+    let server = MockServer::start(vec![Round::text("fine").with_usage(10, 10)]).await;
+    let toml = format!(
+        "{}[budget]\ntotal_usd = 5.00\n[budget.provider_tokens]\nclaude = 1000\n",
+        provider_toml("claude", &server, "sonnet-mock")
+    );
+    let ai = runtime_from_toml(&toml, "token-cap-beside-dollars").await;
+
+    ai.prompt("hello")
+        .collect()
+        .await
+        .expect("usage with no price is covered by the token cap");
+    flush_broadcasts(&ai).await;
+
+    let standing = ai.usage().await.expect("usage").budget.expect("a budget");
+    assert_eq!(standing.provider_tokens["claude"].spent_tokens, 20);
+    assert_eq!(
+        standing.total.expect("a dollar cap").spent_microusd,
+        0,
+        "the dollar cap covers priced providers only"
+    );
+    assert!(!standing.is_exceeded());
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_dollar_budget_beside_a_chatgpt_plan_says_to_cap_it_in_tokens() {
+    let error = ActonAI::builder()
+        .app_name("budget-plan")
+        .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-plan"))
+        .budget(Budget::usd(5.00))
+        .launch()
+        .await
+        .expect_err("a plan has no price, so a dollar cap alone cannot hold");
+
+    let message = error.to_string();
+    assert!(message.contains("ChatGPT plan"), "{message}");
+    assert!(
+        message.contains("[budget.provider_tokens]\nplan = "),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_cap_on_a_provider_that_is_not_configured_fails_the_launch() {
+    let server = MockServer::start(vec![Round::text("unused")]).await;
+    let toml = format!(
+        "{}[budget.provider_tokens]\nmissing = 1000\n",
+        provider_toml("claude", &server, "sonnet-mock")
+    );
+    let config = acton_ai::config::from_str(&toml).expect("the config must parse");
+
+    let error = ActonAI::builder()
+        .app_name("token-cap-unknown")
+        .apply_config(config)
+        .expect("apply_config")
+        .launch()
+        .await
+        .expect_err("a cap on nothing would never apply");
+
+    assert!(error.to_string().contains("`missing`"), "{error}");
+}
+
 #[tokio::test]
 async fn a_budget_over_an_unpriced_provider_fails_the_launch() {
     let server = MockServer::start(vec![Round::text("unused")]).await;

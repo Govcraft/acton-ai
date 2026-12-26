@@ -82,8 +82,14 @@ fn failure(output: &Output) -> Value {
 /// Runs `login chatgpt --no-browser` and plays the person: reads the
 /// address the command prints and opens it.
 async fn login(dir: &Path, stand_in: &StandIn, more: &[&str]) -> (Output, String) {
-    let mut args = vec!["login", "chatgpt", "--no-browser"];
-    args.extend_from_slice(more);
+    // `--json` belongs to the program, so it goes ahead of the command.
+    let mut args: Vec<&str> = more
+        .iter()
+        .copied()
+        .filter(|arg| *arg == "--json")
+        .collect();
+    args.extend(["login", "chatgpt", "--no-browser"]);
+    args.extend(more.iter().copied().filter(|arg| *arg != "--json"));
     let mut child = acton(dir, stand_in, &args).spawn().expect("login starts");
     let mut stderr = BufReader::new(child.stderr.take().expect("stderr")).lines();
     let mut printed = String::new();
@@ -456,4 +462,120 @@ async fn a_token_renewed_during_the_run_is_not_written_into_the_record() {
     assert!(written.contains("Keep "), "{written}");
     assert!(!written.contains(&format!("access-{next}")), "{written}");
     assert!(!written.contains(&format!("refresh-{next}")), "{written}");
+}
+
+/// A project whose config names no provider that uses the plan.
+fn project_without_the_plan(config: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::create_dir(dir.path().join(PROJECT)).expect("a project folder");
+    std::fs::write(dir.path().join(PROJECT).join("acton-ai.toml"), config)
+        .expect("config is written");
+    dir
+}
+
+#[tokio::test]
+async fn login_with_a_model_adds_the_provider_and_a_run_then_uses_the_plan() {
+    let stand_in = StandIn::start("acton-ai").await;
+    // The person's own comment and job stay as they wrote them.
+    let before = "# my jobs\n[jobs.answer]\nsystem_prompt = \"Answer.\"\n\
+                  message_template = \"Go.\"\ntools = []\n";
+    let dir = project_without_the_plan(before);
+    let file = dir.path().join(PROJECT).join("acton-ai.toml");
+
+    let (output, said) = login(dir.path(), &stand_in, &["--model", "gpt-stand-in"]).await;
+
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{said}\n{stdout}");
+    assert!(
+        stdout.contains("Provider `chatgpt` now uses your plan with model gpt-stand-in"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("chat`"), "{stdout}");
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with(before), "{after}");
+    let written: toml::Value = toml::from_str(&after).unwrap();
+    assert_eq!(
+        written["providers"]["chatgpt"]["type"].as_str(),
+        Some("chatgpt")
+    );
+    assert_eq!(
+        written["providers"]["chatgpt"]["model"].as_str(),
+        Some("gpt-stand-in")
+    );
+    assert!(
+        written.get("default_provider").is_none(),
+        "the only provider needs no line saying it is the default: {after}"
+    );
+    assert!(!after.contains("access-") && !after.contains("refresh-"));
+
+    let answer = run(dir.path(), &stand_in, &["--json", "run-job", "answer"]).await;
+    assert!(answer.status.success(), "{}", text(&answer.stderr));
+    assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
+}
+
+#[tokio::test]
+async fn login_beside_another_provider_makes_the_plan_the_default_only_when_asked() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let other = "[providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n";
+    let dir = project_without_the_plan(other);
+    let file = dir.path().join(PROJECT).join("acton-ai.toml");
+
+    let (output, said) = login(
+        dir.path(),
+        &stand_in,
+        &["--json", "--model", "gpt-stand-in"],
+    )
+    .await;
+    assert!(output.status.success(), "{said}");
+    let report: Value = serde_json::from_str(text(&output.stdout).trim()).unwrap();
+    assert_eq!(report["provider"]["name"], "chatgpt");
+    assert_eq!(report["provider"]["default"], false);
+    let written: toml::Value = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(written.get("default_provider").is_none());
+
+    // Signing in again with the flag changes the model's provider into the
+    // default, and adds no second provider.
+    let (output, said) = login(dir.path(), &stand_in, &["--json", "--make-default"]).await;
+    assert!(output.status.success(), "{said}");
+    let report: Value = serde_json::from_str(text(&output.stdout).trim()).unwrap();
+    assert_eq!(report["provider"]["default"], true);
+    let written: toml::Value = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written["default_provider"].as_str(), Some("chatgpt"));
+    assert_eq!(written["providers"].as_table().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn login_with_a_model_the_plan_does_not_have_signs_in_and_leaves_the_file() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let before = "[providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n";
+    let dir = project_without_the_plan(before);
+
+    let (output, said) = login(dir.path(), &stand_in, &["--json", "--model", "gpt-hidden"]).await;
+
+    assert_eq!(output.status.code(), Some(4), "{said}");
+    let message = failure(&output)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("you are signed in"), "{message}");
+    assert!(message.contains("gpt-stand-in"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml")).unwrap(),
+        before
+    );
+    assert!(saved(dir.path()).contains("access-"), "the sign-in stands");
+}
+
+#[tokio::test]
+async fn login_with_nobody_to_ask_and_no_model_changes_no_file() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let before = "[providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n";
+    let dir = project_without_the_plan(before);
+
+    let (output, said) = login(dir.path(), &stand_in, &[]).await;
+
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{said}\n{stdout}");
+    assert!(stdout.contains("login chatgpt --model <MODEL>"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml")).unwrap(),
+        before
+    );
 }

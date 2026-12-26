@@ -6,6 +6,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
+use crate::cli::overrides::ConfigSource;
 
 /// An account a person can sign in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -28,6 +29,19 @@ pub struct LoginArgs {
     /// Sign in with another ChatGPT account than the one last used here.
     #[arg(long)]
     pub another_account: bool,
+
+    /// Add a provider that uses your plan with this model to the config
+    /// file, without asking. Without it, a terminal is asked which model.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Make that provider the one used when none is named.
+    #[arg(long)]
+    pub make_default: bool,
+
+    /// Sign in only: do not ask about, or change, the config file.
+    #[arg(long, conflicts_with_all = ["model", "make_default"])]
+    pub no_setup: bool,
 }
 
 /// Options for `logout`.
@@ -38,13 +52,115 @@ pub struct LogoutArgs {
     pub account: Account,
 }
 
+/// What the config file needs after a sign-in, decided without touching
+/// it. Only a build that can sign in has a use for it.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+mod setup {
+    /// What `login` did to the config file.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    pub(crate) struct ProviderWritten {
+        /// The provider's name in the file.
+        pub(crate) name: String,
+        /// The model it was given.
+        pub(crate) model: String,
+        /// The file that was changed.
+        pub(crate) file: std::path::PathBuf,
+        /// Whether it is now the provider used when none is named.
+        pub(crate) default: bool,
+    }
+
+    /// What the config file needs for the plan to be usable, decided from the
+    /// file as it is. Pure, so that every case can be tested without a file.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Setup {
+        /// A provider already uses the plan, with this model.
+        Present {
+            /// Its name.
+            name: String,
+            /// Its model.
+            model: String,
+        },
+        /// No provider uses the plan. One would be added under this name.
+        Missing {
+            /// A name no other provider has.
+            name: String,
+            /// Whether it would be the only provider, and so the default
+            /// without anything more being written.
+            only: bool,
+        },
+    }
+
+    impl Setup {
+        /// Reads `config` for a provider that uses the plan.
+        pub(crate) fn of(config: &crate::config::ActonAIConfig) -> Self {
+            let mut plans: Vec<(&String, &crate::config::NamedProviderConfig)> = config
+                .providers
+                .iter()
+                .filter(|(_, provider)| provider.provider_type == "chatgpt")
+                .collect();
+            plans.sort_by_key(|(name, _)| name.as_str());
+            if let Some((name, provider)) = plans.first() {
+                return Self::Present {
+                    name: (*name).clone(),
+                    model: provider.model.clone(),
+                };
+            }
+            let name = ["chatgpt", "chatgpt-plan"]
+                .into_iter()
+                .find(|name| !config.providers.contains_key(*name))
+                .map_or_else(|| "chatgpt-plan-2".to_owned(), str::to_owned);
+            Self::Missing {
+                name,
+                only: config.providers.is_empty(),
+            }
+        }
+    }
+
+    /// The model a typed answer picks from `models`: its number in the list,
+    /// or its name. An empty answer picks nothing.
+    pub(crate) fn picked<'a>(models: &'a [String], answer: &str) -> Option<&'a str> {
+        let answer = answer.trim();
+        if let Ok(number) = answer.parse::<usize>() {
+            return number
+                .checked_sub(1)
+                .and_then(|index| models.get(index))
+                .map(String::as_str);
+        }
+        models
+            .iter()
+            .find(|model| model.as_str() == answer)
+            .map(String::as_str)
+    }
+
+    /// The changes that add or repoint the plan's provider.
+    pub(crate) fn provider_edits(
+        name: &str,
+        model: &str,
+        make_default: bool,
+    ) -> Vec<crate::cli::config_file::Edit> {
+        use crate::cli::config_file::Edit;
+        let mut edits = vec![
+            Edit::set(["providers", name, "type"], "chatgpt"),
+            Edit::set(["providers", name, "model"], model),
+        ];
+        if make_default {
+            edits.push(Edit::set(["default_provider"], name));
+        }
+        edits
+    }
+}
+
 #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
 mod imp {
     use super::{CliError, LoginArgs, LogoutArgs, OutputWriter};
 
     const NO_TLS: &str = "this build has no TLS, so it cannot sign in with ChatGPT";
 
-    pub(super) async fn login(_: &LoginArgs, _: &OutputWriter) -> Result<(), CliError> {
+    pub(super) async fn login(
+        _: &LoginArgs,
+        _: &OutputWriter,
+        _: super::ConfigSource<'_>,
+    ) -> Result<(), CliError> {
         Err(CliError::request(NO_TLS))
     }
 
@@ -55,7 +171,8 @@ mod imp {
 
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 mod imp {
-    use super::{CliError, LoginArgs, LogoutArgs, OutputWriter};
+    use super::setup::{picked, provider_edits, ProviderWritten, Setup};
+    use super::{CliError, ConfigSource, LoginArgs, LogoutArgs, OutputWriter};
     use crate::actor_host::ActorHost;
     use crate::chatgpt::{ChatGpt, ChatGptError, ChatGptErrorKind, CHATGPT_USAGE_URL};
     use crate::cli::output::OutputMode;
@@ -69,6 +186,9 @@ mod imp {
         email: Option<String>,
         plan_enabled: bool,
         models: Vec<String>,
+        /// The provider written to the config file, when one was.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderWritten>,
     }
 
     /// What `logout --json` prints.
@@ -130,17 +250,174 @@ mod imp {
             .is_ok()
     }
 
-    pub(super) async fn login(args: &LoginArgs, output: &OutputWriter) -> Result<(), CliError> {
+    pub(super) async fn login(
+        args: &LoginArgs,
+        output: &OutputWriter,
+        source: ConfigSource<'_>,
+    ) -> Result<(), CliError> {
         let (_host, mut runtime, chatgpt) = service().await?;
-        let result = sign_in(args, output, &chatgpt).await;
+        let result = sign_in(args, output, &chatgpt, source).await;
         let _ = runtime.shutdown_all().await;
         result
+    }
+
+    /// Reads one line the person types. Asked on a thread of its own,
+    /// because reading a terminal blocks.
+    async fn typed(question: String) -> String {
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            let mut stderr = std::io::stderr();
+            let _ = write!(stderr, "{question}");
+            let _ = stderr.flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Tells the person something about the config file. With `--json`
+    /// stdout holds the report and nothing else, so it goes to stderr.
+    fn say(output: &OutputWriter, line: &str) -> Result<(), CliError> {
+        if output.mode() == OutputMode::Json {
+            output.status(line)?;
+        } else {
+            output.write_line(line)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the plan usable from the config file: adds a provider for it,
+    /// or says which one already is. Returns what was written.
+    ///
+    /// The sign-in has already happened, so a file that cannot be read or
+    /// changed is said and not made a failure of the sign-in, unless the
+    /// person asked for the change by name.
+    async fn set_up(
+        args: &LoginArgs,
+        output: &OutputWriter,
+        source: ConfigSource<'_>,
+        models: &[String],
+    ) -> Result<Option<ProviderWritten>, CliError> {
+        use crate::cli::config_file::{self, Turns};
+
+        let program = crate::cli::program_name();
+        let asked_by_name = args.model.is_some() || args.make_default;
+        let (config, loaded) = match source.load() {
+            Ok(read) => read,
+            Err(error) if asked_by_name => return Err(error),
+            Err(error) => {
+                output.status(&format!(
+                    "The config file could not be read, so it was left alone: {error}"
+                ))?;
+                return Ok(None);
+            }
+        };
+        let interactive = output.mode() != OutputMode::Json
+            && !output.is_quiet()
+            && OutputWriter::stdin_is_tty()
+            && std::io::IsTerminal::is_terminal(&std::io::stderr());
+
+        let (name, current, only) = match Setup::of(&config) {
+            Setup::Present { name, model } => (name, Some(model), false),
+            Setup::Missing { name, only } => (name, None, only),
+        };
+        let model = match (&args.model, &current) {
+            (Some(model), _) => {
+                if !models.is_empty() && !models.contains(model) {
+                    return Err(CliError::configuration(format!(
+                        "you are signed in, but `{model}` is not a model on your plan, so the \
+                         config file was left alone. Models on your plan: {}",
+                        models.join(", ")
+                    )));
+                }
+                model.clone()
+            }
+            (None, Some(model)) => {
+                say(
+                    output,
+                    &format!(
+                    "Provider `{name}` in your config already uses your plan, with model {model}."
+                ),
+                )?;
+                if !args.make_default {
+                    return Ok(None);
+                }
+                model.clone()
+            }
+            (None, None) if interactive && !models.is_empty() => {
+                let mut question = String::from("\nWhich model should acton-ai use?\n");
+                for (index, model) in models.iter().enumerate() {
+                    question.push_str(&format!("  {}. {model}\n", index + 1));
+                }
+                question.push_str("Type a number, or press Enter to leave the config as it is: ");
+                let answer = typed(question).await;
+                match picked(models, &answer) {
+                    Some(model) => model.to_owned(),
+                    None => {
+                        say(
+                            output,
+                            &format!(
+                                "The config was left as it is. To use your plan, give a provider \
+                             `type = \"chatgpt\"` and one of those models, or run `{program} \
+                             login chatgpt --model <MODEL>`."
+                            ),
+                        )?;
+                        return Ok(None);
+                    }
+                }
+            }
+            (None, None) => {
+                say(
+                    output,
+                    &format!(
+                    "To use it, run `{program} login chatgpt --model <MODEL>` with one of those \
+                     models, or give a provider in acton-ai.toml `type = \"chatgpt\"` and a \
+                     model. No API key is needed."
+                ),
+                )?;
+                return Ok(None);
+            }
+        };
+
+        // The only provider is the default without a line saying so.
+        let effective = config.effective_default();
+        let already_default = effective == Some(name.as_str());
+        let make_default = if only || already_default {
+            false
+        } else if args.make_default {
+            true
+        } else if interactive && current.is_none() {
+            let other = effective.unwrap_or("another provider");
+            let answer = typed(format!(
+                "Use it when no provider is named? Now that is `{other}`. [y/N] "
+            ))
+            .await;
+            matches!(answer.trim(), "y" | "Y" | "yes")
+        } else {
+            false
+        };
+
+        let file = config_file::target(loaded.as_deref())?;
+        let edits = provider_edits(&name, &model, make_default);
+        let note = config_file::apply(&Turns::own(), &file, &edits).await?;
+        if let Some(note) = note {
+            output.status(&note)?;
+        }
+        Ok(Some(ProviderWritten {
+            name,
+            model,
+            file,
+            default: only || already_default || make_default,
+        }))
     }
 
     async fn sign_in(
         args: &LoginArgs,
         output: &OutputWriter,
         chatgpt: &ChatGpt,
+        source: ConfigSource<'_>,
     ) -> Result<(), CliError> {
         let program = crate::cli::program_name();
         let begun = if args.another_account {
@@ -183,11 +460,17 @@ mod imp {
         chatgpt.mark_welcomed().await;
 
         if output.mode() == OutputMode::Json {
+            let provider = if args.no_setup {
+                None
+            } else {
+                set_up(args, output, source, &models).await?
+            };
             output.write_json(&LoginReport {
                 signed_in: account.signed_in,
                 email: account.email,
                 plan_enabled: account.plan_enabled,
                 models,
+                provider,
             })?;
             return Ok(());
         }
@@ -200,10 +483,21 @@ mod imp {
         if !models.is_empty() {
             output.write_line(&format!("Models on your plan: {}", models.join(", ")))?;
         }
-        output.write_line(
-            "To use it, give a provider in acton-ai.toml `type = \"chatgpt\"` and one of those \
-             models. No API key is needed.",
-        )?;
+        if !args.no_setup {
+            if let Some(written) = set_up(args, output, source, &models).await? {
+                output.write_line(&format!(
+                    "Provider `{}` now uses your plan with model {}, in {}.",
+                    written.name,
+                    written.model,
+                    written.file.display()
+                ))?;
+                output.write_line(&if written.default {
+                    format!("Start with `{program} chat`.")
+                } else {
+                    format!("Start with `{program} --provider {} chat`.", written.name)
+                })?;
+            }
+        }
         output.write_line(&format!("Sign out with `{program} logout chatgpt`."))?;
         Ok(())
     }
@@ -237,9 +531,13 @@ mod imp {
 }
 
 /// Runs `login`.
-pub async fn login(args: &LoginArgs, output: &OutputWriter) -> Result<(), CliError> {
+pub async fn login(
+    args: &LoginArgs,
+    output: &OutputWriter,
+    source: ConfigSource<'_>,
+) -> Result<(), CliError> {
     match args.account {
-        Account::Chatgpt => imp::login(args, output).await,
+        Account::Chatgpt => imp::login(args, output, source).await,
     }
 }
 
@@ -247,5 +545,82 @@ pub async fn login(args: &LoginArgs, output: &OutputWriter) -> Result<(), CliErr
 pub async fn logout(args: &LogoutArgs, output: &OutputWriter) -> Result<(), CliError> {
     match args.account {
         Account::Chatgpt => imp::logout(args, output).await,
+    }
+}
+
+#[cfg(all(test, any(feature = "tls-ring", feature = "fips")))]
+mod tests {
+    use super::setup::*;
+
+    fn config(toml: &str) -> crate::config::ActonAIConfig {
+        crate::config::from_str(toml).expect("the config parses")
+    }
+
+    #[test]
+    fn a_file_with_no_provider_gets_one_that_is_the_default_by_being_alone() {
+        assert_eq!(
+            Setup::of(&config("")),
+            Setup::Missing {
+                name: "chatgpt".into(),
+                only: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_provider_that_already_uses_the_plan_is_found_under_any_name() {
+        let found = Setup::of(&config(
+            "[providers.work]\ntype = \"chatgpt\"\nmodel = \"gpt-a\"\n\
+             [providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n",
+        ));
+
+        assert_eq!(
+            found,
+            Setup::Present {
+                name: "work".into(),
+                model: "gpt-a".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_new_provider_never_takes_a_name_that_is_in_use() {
+        let taken = Setup::of(&config(
+            "[providers.chatgpt]\ntype = \"openai\"\nmodel = \"gpt-a\"\napi_key = \"k\"\n",
+        ));
+
+        assert_eq!(
+            taken,
+            Setup::Missing {
+                name: "chatgpt-plan".into(),
+                only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_picks_a_model_by_number_or_by_name_and_nothing_else() {
+        let models = ["gpt-a".to_owned(), "gpt-b".to_owned()];
+
+        assert_eq!(picked(&models, "2\n"), Some("gpt-b"));
+        assert_eq!(picked(&models, " gpt-a "), Some("gpt-a"));
+        for nothing in ["", "\n", "0", "3", "gpt", "-1"] {
+            assert_eq!(picked(&models, nothing), None, "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn the_edits_hold_a_type_and_a_model_and_never_a_secret() {
+        let edits = provider_edits("chatgpt", "gpt-a", true);
+        let text = crate::cli::config_file::edited("", &edits).expect("the edits apply");
+
+        let written: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(written["default_provider"].as_str(), Some("chatgpt"));
+        assert_eq!(
+            written["providers"]["chatgpt"].as_table().unwrap().len(),
+            2,
+            "{text}"
+        );
+        assert_eq!(provider_edits("chatgpt", "gpt-a", false).len(), 2);
     }
 }

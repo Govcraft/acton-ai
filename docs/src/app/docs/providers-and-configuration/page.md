@@ -444,7 +444,7 @@ A person who signs in with ChatGPT can let an open-source app that runs on their
 OpenAI offers this route to open-source apps that run on the person's own machine. A paid product, or one hosted for its users, is not covered and needs its own agreement with OpenAI. That holds for a product built on acton-ai too.
 {% /callout %}
 
-From the CLI, run `acton-ai login chatgpt` once and give a provider `type = "chatgpt"`:
+From the CLI, run `acton-ai login chatgpt` once. At a terminal it asks which model to use and adds the provider to your config file; `--model` does the same without asking. This is what it writes:
 
 ```toml
 [providers.chatgpt]

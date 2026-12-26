@@ -92,6 +92,7 @@ pub(crate) const CLASSES: &[(&str, Class)] = &[
     ("audit.user", Free),
     ("budget.allow_unpriced", Free),
     ("budget.ledger", Inside("keeps the spend ledger")),
+    ("budget.provider_tokens.*", Free),
     ("budget.providers.*", Free),
     ("budget.total_usd", Free),
     ("budget.warn_at_percent", Free),

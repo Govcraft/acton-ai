@@ -70,6 +70,16 @@ acton-ai login chatgpt
 
 Your browser opens OpenAI's sign-in page, where you approve acton-ai by name. The command waits, then prints the account that signed in and the models on your plan. Pass `--no-browser` to get the address to open yourself. The browser has to run on the same machine, because OpenAI sends it back to an address on `127.0.0.1`.
 
+At a terminal it then asks which of those models to use and adds the provider to your config file: the one this run read, or your own under the user configuration folder when there is none. Press Enter to leave the file as it is. If other providers are configured it asks whether the plan should be the one used when none is named. The file gets a type and a model, never a token.
+
+```sh
+acton-ai login chatgpt --model gpt-5.2                  # add it without being asked
+acton-ai login chatgpt --model gpt-5.2 --make-default   # and use it when no provider is named
+acton-ai login chatgpt --no-setup                       # sign in only
+```
+
+Without a terminal and without `--model`, no file is changed. A model that is not on your plan is refused with the list of those that are; the sign-in stands. When a provider already uses the plan, `--model` changes its model and nothing is added. This is what ends up in the file:
+
 ```toml
 [providers.chatgpt]
 type = "chatgpt"
@@ -86,6 +96,7 @@ model = "gpt-5.2"   # one of the models `login` listed
   - `ACTON_AI_CHATGPT_DIR` names another folder to keep the sign-in in.
 - **Signing out.** `acton-ai logout chatgpt` ends the session at OpenAI and removes it from the machine.
 - **Runs without a person.** Only `login` opens a browser. A job, an eval or a chat that needs the sign-in and finds none stops with exit code 10, `sign_in_required`.
+- **Limiting use.** A plan has no price, so a dollar budget does not cover it. Set a token cap: see [Capping a provider in tokens](#capping-a-provider-in-tokens).
 - **Settings it does not take.** `temperature`, `top_p`, `top_k`, the penalties, `seed` and `stop_sequences` are refused by name, and `max_tokens` is not sent. Set `reasoning_effort` to steer the model.
 - **`base_url` is refused.** The token goes to OpenAI's API and nowhere else. A config file is not always written by the person who runs the program: a cloned repository can carry one.
 
@@ -191,6 +202,28 @@ warn_at_percent = 80        # 0 disables warnings
 [budget.providers]
 claude = 2.00               # per configured provider name
 ```
+
+### Capping a provider in tokens
+
+A provider with no price, such as a ChatGPT plan, can't be held by a dollar cap: its spending would never reach it. Cap it in tokens instead.
+
+```toml
+[budget.provider_tokens]
+plan = 2000000              # per configured provider name
+```
+
+```rust
+ActonAI::builder().budget(Budget::for_provider_tokens("plan", 2_000_000))
+// or beside dollar caps for the priced providers
+ActonAI::builder().budget(Budget::usd(5.00).provider_tokens("plan", 2_000_000))
+```
+
+- Counted from the usage the provider reports: input, cached input read and written, and output, which includes reasoning. Once the count reaches the cap the next request to that provider is refused with `TokenCapReached`, for which `is_budget_exceeded()` is true.
+- A token cap may stand alone, with no `total_usd`. Beside a dollar cap, the dollar cap covers the priced providers and the token cap covers its own, which then needs neither prices nor `allow_unpriced`. A dollar budget beside a ChatGPT plan with no token cap does not launch, and the message says what to add.
+- `warn_at_percent` applies, and `on_budget_event` receives `TokenThresholdCrossed` and `TokensExceeded`. `usage().budget` reports the standing under `provider_tokens`.
+- With a ledger file the count survives a restart, and each request sets its worst case aside first: its estimated input plus the provider's `max_tokens`. A ChatGPT plan is never sent `max_tokens`, so there it only sizes this estimate. A request that was cut short counts its whole estimate.
+- It never resets by itself. Like a dollar cap, it runs until you raise it or name a new ledger file.
+- **What it does not see.** It counts tokens, not what OpenAI counts against your plan, and a plan has limits of its own. In ChatGPT's settings you can let an app go on with credits after the plan limit is reached. That is real money outside this cap: check [your usage settings](https://chatgpt.com/settings/usage).
 
 In Rust, the builder can set a budget and report when you reach a threshold.
 
