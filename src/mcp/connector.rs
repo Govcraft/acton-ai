@@ -49,6 +49,10 @@ impl McpConnector for ConfigConnector {
         self.0.server_name()
     }
 
+    fn start_hint(&self) -> Option<String> {
+        self.0.start_hint()
+    }
+
     fn connect(&self) -> ConnectFuture {
         self.0.connect()
     }

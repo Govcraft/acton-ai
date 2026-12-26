@@ -19,6 +19,22 @@ url = "https://tracker.example.org/mcp"
 auth_token_env = "TRACKER_TOKEN"
 ```
 
+### What a local server is given
+
+A local server is a program, and it starts with the environment `acton-ai` was started in, with one exception. It is not given a variable that holds one of the runtime's own keys: a provider's API key or the web search key. Shell commands the model runs are denied the same variables. The variables are found by their value, so a key exported under two names is kept back under both.
+
+A server that needs one of those variables asks for it by name:
+
+```toml
+[mcp_servers.docs]
+command = "docs-server"
+inherit_env = ["OPENAI_API_KEY"]
+```
+
+A variable set in the entry's `env` table is always given, with the value set there. When a server is started without a variable, the launch says so once, naming the server, the variable and the `inherit_env` line that gives it back. The same sentence follows the error when that server does not start or its first tool call fails. A server that is restarted is started the same way. Read the sentences in Rust with `ActonAI::mcp_launch_notices("docs")`, or take them as `LaunchEvent::McpNotice` from a `launch_reporter`.
+
+This covers only the runtime's keys. Any other secret in your environment still reaches a local server, so start `acton-ai` without the ones a server should not have.
+
 Use `cwd` to set a local server's working directory. The allowlist takes the server's original tool names. The agent sees `mcp__docs__search` for the first entry.
 
 In Rust, a builder entry takes precedence over a config entry with the same server name.
