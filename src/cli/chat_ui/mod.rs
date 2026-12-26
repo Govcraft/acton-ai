@@ -254,8 +254,8 @@ impl SettingsDesk {
 ///
 /// `allowlist` says that the tool policy in force has an `allow` list
 /// ([`ApprovalInForce::Allowlist`](crate::safe_defaults::ApprovalInForce)).
-/// Nobody is asked then, whatever the approval mode is set to, and the row
-/// must not say otherwise.
+/// Nobody is asked then, and the row must not say otherwise. The mode still
+/// refuses when it is `deny`.
 #[must_use]
 pub fn safety_summary(
     sandboxed: bool,
@@ -268,10 +268,10 @@ pub fn safety_summary(
         "sandbox off"
     };
     let approval = match approval {
+        crate::config::ApprovalMode::Deny => "refuses changes",
         _ if allowlist => "listed tools run without asking",
         crate::config::ApprovalMode::Ask => "asks before changes",
         crate::config::ApprovalMode::Auto => "changes without asking",
-        crate::config::ApprovalMode::Deny => "refuses changes",
     };
     format!("{sandbox} · {approval}")
 }
@@ -285,10 +285,10 @@ pub fn safety_in_short(
 ) -> String {
     let sandbox = if sandboxed { "sandbox" } else { "no sandbox" };
     let approval = match approval {
+        crate::config::ApprovalMode::Deny => "refuses",
         _ if allowlist => "allowlist",
         crate::config::ApprovalMode::Ask => "asks",
         crate::config::ApprovalMode::Auto => "auto",
-        crate::config::ApprovalMode::Deny => "refuses",
     };
     format!("{sandbox} · {approval}")
 }
@@ -1199,10 +1199,12 @@ mod tests {
             safety_in_short(true, ApprovalMode::Ask, true),
             "sandbox · allowlist"
         );
-        assert_eq!(
-            safety_in_short(true, ApprovalMode::Deny, false),
-            "sandbox · refuses"
-        );
+        for allowlist in [false, true] {
+            assert_eq!(
+                safety_in_short(true, ApprovalMode::Deny, allowlist),
+                "sandbox · refuses"
+            );
+        }
     }
 
     /// Answers every question in a line, and a summarization in another.
