@@ -673,6 +673,10 @@ pub(super) struct Settings {
     /// first message. Absent for a run that was told none.
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<crate::cli::project_memory::MemoryUse>,
+    /// Whether the chat keeps what its turns' tools returned, so that
+    /// later turns are sent it. Absent for a run that is not a chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_history: Option<bool>,
 }
 
 /// What the operator fed the job.
@@ -720,6 +724,8 @@ pub(super) struct ChatRecords<'a> {
     pub(super) config_file: Option<&'a Path>,
     /// The project memory the chat's turns are told, when they are.
     pub(super) memory: Option<crate::cli::project_memory::MemoryUse>,
+    /// Whether the chat keeps what its turns' tools returned.
+    pub(super) tool_history: bool,
     /// What removes the oldest records once they take too much room, and
     /// the most they may take, in MiB. `None` when there is no limit.
     pub(super) shelf: Option<(ActorHandle, u64)>,
@@ -901,6 +907,7 @@ impl ChatRecords<'_> {
             provider: ProviderMeta::of(self.rt, None),
             settings: Settings {
                 approval,
+                tool_history: Some(self.tool_history),
                 ..Settings::of(
                     self.rt,
                     self.trust,
@@ -950,6 +957,7 @@ impl Settings {
             sandbox: rt.ai.sandbox_config().is_some(),
             instruction_files: rt.context_sources(),
             memory,
+            tool_history: None,
         }
     }
 }
