@@ -176,6 +176,25 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 
 `in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
 
+### Where an answer came from
+
+An answer says "according to the release notes" whether or not the model opened them. When a turn searched the web or fetched a page, the chat lists its sources under the answer, above the line on what the turn took, in the program's words and not the model's:
+
+```text
+● According to the release notes, nothing changed.
+
+  Sources
+    read            https://example.com/
+    read in part    Changelog · https://example.org/changelog
+    failed to open  https://example.invalid/release-notes
+    and 6 search results seen only as excerpts
+  3 tool calls · 4s · $0.14 · recorded …qb7f4c
+```
+
+- **read** and **read in part** say how much of the page's text the model was given. **failed to open** is a page that was asked for and did not come back, or a fetch that was refused.
+- A result the search returned and nobody opened is counted, not listed: an excerpt is not a page that was read. A turn that opened nothing says so in one line.
+- The list is made from the turn's tool calls (`web_search` and `web_fetch`), so it is there for a turn that failed or was stopped too, and `/receipt` shows it again from the turn's record. A page reached through an MCP server or a command is not in it.
+
 A one-shot `chat -m` keeps the same record, in the same place and under the same limit, and prints nothing about it. To read what a one-line question did, open the chat on that conversation and type `/receipt`: before any turn of the sitting, it shows the last turn on record.
 
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
