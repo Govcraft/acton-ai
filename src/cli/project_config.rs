@@ -82,168 +82,238 @@ pub(crate) enum Class {
 
 use Class::{Free, Inside, Judged};
 
+/// Which change to a key takes away something that holds the model back,
+/// or sends a conversation, a key or a program's start somewhere new. A
+/// person confirms such a change with a typed word before the runtime's
+/// configuration keeper makes it, and nobody else may make it at all.
+///
+/// Every row of [`CLASSES`] says which it is, so a new setting cannot be
+/// added without deciding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Looser {
+    /// No value of it loosens anything.
+    Never,
+    /// Any other value, and taking it out.
+    Any,
+    /// Any other value. Taking it out does not.
+    Given,
+    /// `false` where it was not.
+    Off,
+    /// `true` where it was not.
+    On,
+    /// A higher number, or none where there was one: a limit.
+    Raised,
+    /// A list with an entry it did not have.
+    Grown,
+    /// A list without an entry it had, or no list where there was one.
+    Shrunk,
+    /// An approval mode that asks less than the one before.
+    Approval,
+    /// It decides where a conversation is sent. Judged by where the
+    /// providers send theirs before and after, not by this key alone.
+    Sent,
+}
+
+use Looser::{Any, Approval, Given, Grown, Never, Off, On, Raised, Sent, Shrunk};
+
 /// Every key the configuration accepts, and what the rule says about it.
 /// `*` stands for a name the file chooses. A key that is not here is held.
-pub(crate) const CLASSES: &[(&str, Class)] = &[
-    ("audit.durability", Free),
-    ("audit.enabled", Free),
-    ("audit.path", Inside("writes the audit record")),
-    ("audit.redact_patterns", Free),
-    ("audit.user", Free),
-    ("budget.allow_unpriced", Free),
-    ("budget.ledger", Inside("keeps the spend ledger")),
-    ("budget.provider_tokens.*", Free),
-    ("budget.providers.*", Free),
-    ("budget.total_usd", Free),
-    ("budget.warn_at_percent", Free),
-    ("checkpoint.db_path", Inside("keeps checkpoints")),
-    ("checkpoint.max_resume_attempts", Free),
-    ("checkpoint.policy", Free),
-    ("cli.agents_md", Free),
+pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
+    ("audit.durability", Free, Given),
+    ("audit.enabled", Free, Off),
+    ("audit.path", Inside("writes the audit record"), Any),
+    ("audit.redact_patterns", Free, Shrunk),
+    ("audit.user", Free, Never),
+    ("budget.allow_unpriced", Free, On),
+    ("budget.ledger", Inside("keeps the spend ledger"), Any),
+    ("budget.provider_tokens.*", Free, Raised),
+    ("budget.providers.*", Free, Raised),
+    ("budget.total_usd", Free, Raised),
+    ("budget.warn_at_percent", Free, Never),
+    ("checkpoint.db_path", Inside("keeps checkpoints"), Never),
+    ("checkpoint.max_resume_attempts", Free, Never),
+    ("checkpoint.policy", Free, Never),
+    ("cli.agents_md", Free, Never),
     // Free unless it stops the asking.
-    ("cli.approval", Judged),
-    ("cli.default_session", Free),
-    ("cli.default_system_prompt", Free),
-    ("cli.memory", Free),
-    ("cli.record", Inside("writes a record of each run")),
-    ("cli.record_chat", Free),
-    ("cli.record_chat_max_mb", Free),
-    ("cli.suggestions", Free),
-    ("context.auto_compact", Free),
-    ("context.compact_threshold", Free),
-    ("context.keep_recent_turns", Free),
-    ("context.max_tokens", Free),
-    ("context.reserved_for_response", Free),
-    ("context.strategy", Free),
-    ("default_provider", Free),
-    ("defaults.date_in_prompt", Free),
-    ("defaults.max_repeated_rounds", Free),
-    ("defaults.max_tool_rounds", Free),
-    ("defaults.tool_timeout_secs", Free),
-    ("defaults.usage_tracking", Free),
-    ("introspection.enabled", Free),
+    ("cli.approval", Judged, Approval),
+    ("cli.default_session", Free, Never),
+    ("cli.default_system_prompt", Free, Never),
+    ("cli.memory", Free, Never),
+    ("cli.record", Inside("writes a record of each run"), Never),
+    ("cli.record_chat", Free, Never),
+    ("cli.record_chat_max_mb", Free, Never),
+    ("cli.suggestions", Free, Never),
+    ("context.auto_compact", Free, Never),
+    ("context.compact_threshold", Free, Never),
+    ("context.keep_recent_turns", Free, Never),
+    ("context.max_tokens", Free, Never),
+    ("context.reserved_for_response", Free, Never),
+    ("context.strategy", Free, Never),
+    ("default_provider", Free, Sent),
+    ("defaults.date_in_prompt", Free, Never),
+    ("defaults.max_repeated_rounds", Free, Never),
+    ("defaults.max_tool_rounds", Free, Never),
+    ("defaults.tool_timeout_secs", Free, Never),
+    ("defaults.usage_tracking", Free, Never),
+    ("introspection.enabled", Free, On),
     // Free unless it lets other accounts in.
-    ("introspection.socket_mode", Judged),
+    ("introspection.socket_mode", Judged, Given),
     (
         "introspection.socket_path",
         Inside("opens its control socket"),
+        Given,
     ),
-    ("jobs.*.extra_body", Free),
-    ("jobs.*.frequency_penalty", Free),
-    ("jobs.*.max_tokens", Free),
-    ("jobs.*.max_tool_rounds", Free),
-    ("jobs.*.message_template", Free),
-    ("jobs.*.output_schema", Inside("reads a file for the model")),
-    ("jobs.*.presence_penalty", Free),
+    ("jobs.*.extra_body", Free, Never),
+    ("jobs.*.frequency_penalty", Free, Never),
+    ("jobs.*.max_tokens", Free, Never),
+    ("jobs.*.max_tool_rounds", Free, Never),
+    ("jobs.*.message_template", Free, Never),
+    (
+        "jobs.*.output_schema",
+        Inside("reads a file for the model"),
+        Never,
+    ),
+    ("jobs.*.presence_penalty", Free, Never),
     (
         "jobs.*.proposal_tools",
         Inside("reads a file for the model"),
+        Never,
     ),
-    ("jobs.*.provider", Free),
-    ("jobs.*.reasoning_effort", Free),
-    ("jobs.*.seed", Free),
-    ("jobs.*.stop_sequences", Free),
-    ("jobs.*.system_prompt", Free),
+    ("jobs.*.provider", Free, Sent),
+    ("jobs.*.reasoning_effort", Free, Never),
+    ("jobs.*.seed", Free, Never),
+    ("jobs.*.stop_sequences", Free, Never),
+    ("jobs.*.system_prompt", Free, Never),
     (
         "jobs.*.system_prompt_file",
         Inside("reads a file for the model"),
+        Never,
     ),
-    ("jobs.*.temperature", Free),
+    ("jobs.*.temperature", Free, Never),
     // A job's tools run without a question, and that is the job: the
     // person asks for it by name, as they would a make target.
-    ("jobs.*.tools", Free),
-    ("jobs.*.top_k", Free),
-    ("jobs.*.top_p", Free),
+    ("jobs.*.tools", Free, Grown),
+    ("jobs.*.top_k", Free, Never),
+    ("jobs.*.top_p", Free, Never),
     // Every MCP server is held whole: it starts a program or connects
     // somewhere, with or without a secret.
-    ("mcp_servers.*.args", Judged),
-    ("mcp_servers.*.auth_token_env", Judged),
-    ("mcp_servers.*.command", Judged),
-    ("mcp_servers.*.cwd", Judged),
-    ("mcp_servers.*.enabled_tools", Judged),
-    ("mcp_servers.*.env.*", Judged),
-    ("mcp_servers.*.events.*.arguments.*", Judged),
-    ("mcp_servers.*.events.*.cursor_file", Judged),
-    ("mcp_servers.*.events.*.max_age_ms", Judged),
-    ("mcp_servers.*.events.*.max_events", Judged),
-    ("mcp_servers.*.events.*.mode", Judged),
-    ("mcp_servers.*.events.*.name", Judged),
-    ("mcp_servers.*.events.*.poll_floor_ms", Judged),
-    ("mcp_servers.*.events.*.webhook.listen", Judged),
-    ("mcp_servers.*.events.*.webhook.ttl_ms", Judged),
-    ("mcp_servers.*.events.*.webhook.url", Judged),
-    ("mcp_servers.*.inherit_env", Judged),
-    ("mcp_servers.*.tool_timeout_secs", Judged),
-    ("mcp_servers.*.url", Judged),
-    ("persistence.db_path", Inside("keeps its database")),
+    ("mcp_servers.*.args", Judged, Given),
+    ("mcp_servers.*.auth_token_env", Judged, Given),
+    ("mcp_servers.*.command", Judged, Given),
+    ("mcp_servers.*.cwd", Judged, Given),
+    ("mcp_servers.*.enabled_tools", Judged, Any),
+    ("mcp_servers.*.env.*", Judged, Given),
+    ("mcp_servers.*.events.*.arguments.*", Judged, Given),
+    ("mcp_servers.*.events.*.cursor_file", Judged, Given),
+    ("mcp_servers.*.events.*.max_age_ms", Judged, Never),
+    ("mcp_servers.*.events.*.max_events", Judged, Never),
+    ("mcp_servers.*.events.*.mode", Judged, Given),
+    ("mcp_servers.*.events.*.name", Judged, Given),
+    ("mcp_servers.*.events.*.poll_floor_ms", Judged, Never),
+    ("mcp_servers.*.events.*.webhook.listen", Judged, Given),
+    ("mcp_servers.*.events.*.webhook.ttl_ms", Judged, Never),
+    ("mcp_servers.*.events.*.webhook.url", Judged, Given),
+    ("mcp_servers.*.inherit_env", Judged, Grown),
+    ("mcp_servers.*.tool_timeout_secs", Judged, Never),
+    ("mcp_servers.*.url", Judged, Given),
+    ("persistence.db_path", Inside("keeps its database"), Never),
     // A project's own key, written in its file, is its to give.
-    ("providers.*.api_key", Free),
+    ("providers.*.api_key", Free, Never),
     // The three that decide where a key and the conversation go.
-    ("providers.*.api_key_env", Judged),
-    ("providers.*.api_key_file", Judged),
-    ("providers.*.base_url", Judged),
-    ("providers.*.circuit_breaker.cooldown_secs", Free),
-    ("providers.*.circuit_breaker.enabled", Free),
-    ("providers.*.circuit_breaker.failure_threshold", Free),
-    ("providers.*.context_window_tokens", Free),
-    ("providers.*.extra_body", Free),
-    ("providers.*.failover", Free),
-    ("providers.*.fallback_model", Free),
-    ("providers.*.frequency_penalty", Free),
-    ("providers.*.max_tokens", Free),
-    ("providers.*.model", Free),
-    ("providers.*.presence_penalty", Free),
-    ("providers.*.pricing.cache_creation_per_mtok", Free),
-    ("providers.*.pricing.cache_read_per_mtok", Free),
-    ("providers.*.pricing.input_per_mtok", Free),
-    ("providers.*.pricing.output_per_mtok", Free),
-    ("providers.*.rate_limit.requests_per_minute", Free),
-    ("providers.*.rate_limit.tokens_per_minute", Free),
-    ("providers.*.reasoning_effort", Free),
-    ("providers.*.seed", Free),
-    ("providers.*.stop_sequences", Free),
-    ("providers.*.temperature", Free),
-    ("providers.*.timeout_secs", Free),
-    ("providers.*.top_k", Free),
-    ("providers.*.top_p", Free),
+    ("providers.*.api_key_env", Judged, Given),
+    ("providers.*.api_key_file", Judged, Given),
+    ("providers.*.base_url", Judged, Sent),
+    ("providers.*.circuit_breaker.cooldown_secs", Free, Never),
+    ("providers.*.circuit_breaker.enabled", Free, Never),
+    ("providers.*.circuit_breaker.failure_threshold", Free, Never),
+    ("providers.*.context_window_tokens", Free, Never),
+    ("providers.*.extra_body", Free, Never),
+    ("providers.*.failover", Free, Sent),
+    ("providers.*.fallback_model", Free, Never),
+    ("providers.*.frequency_penalty", Free, Never),
+    ("providers.*.max_tokens", Free, Never),
+    ("providers.*.model", Free, Never),
+    ("providers.*.presence_penalty", Free, Never),
+    ("providers.*.pricing.cache_creation_per_mtok", Free, Never),
+    ("providers.*.pricing.cache_read_per_mtok", Free, Never),
+    ("providers.*.pricing.input_per_mtok", Free, Never),
+    ("providers.*.pricing.output_per_mtok", Free, Never),
+    ("providers.*.rate_limit.requests_per_minute", Free, Never),
+    ("providers.*.rate_limit.tokens_per_minute", Free, Never),
+    ("providers.*.reasoning_effort", Free, Never),
+    ("providers.*.seed", Free, Never),
+    ("providers.*.stop_sequences", Free, Never),
+    ("providers.*.temperature", Free, Never),
+    ("providers.*.timeout_secs", Free, Never),
+    ("providers.*.top_k", Free, Never),
+    ("providers.*.top_p", Free, Never),
     // Which kind of provider decides which key it falls back to.
-    ("providers.*.type", Judged),
+    ("providers.*.type", Judged, Sent),
     // Any `[sandbox]` section is held whole.
-    ("sandbox.enabled", Judged),
-    ("sandbox.env_allowlist", Judged),
-    ("sandbox.hardening", Judged),
-    ("sandbox.limits.max_execution_ms", Judged),
-    ("sandbox.limits.max_memory_mb", Judged),
-    ("sandbox.paths.read_exec", Judged),
-    ("sandbox.paths.read_write", Judged),
-    ("skills.paths", Inside("reads skills for the model")),
+    ("sandbox.enabled", Judged, Off),
+    ("sandbox.env_allowlist", Judged, Grown),
+    ("sandbox.hardening", Judged, Any),
+    ("sandbox.limits.max_execution_ms", Judged, Raised),
+    ("sandbox.limits.max_memory_mb", Judged, Raised),
+    ("sandbox.paths.read_exec", Judged, Grown),
+    ("sandbox.paths.read_write", Judged, Grown),
+    ("skills.paths", Inside("reads skills for the model"), Never),
     // Held with the address they would be sent to.
-    ("telemetry.headers.*", Judged),
-    ("telemetry.metrics_interval_secs", Free),
-    ("telemetry.otlp_endpoint", Judged),
-    ("telemetry.service_name", Free),
-    ("tool_policy.allow", Judged),
-    ("tool_policy.deny", Free),
-    ("tool_policy.per_turn_caps.*", Free),
+    ("telemetry.headers.*", Judged, Given),
+    ("telemetry.metrics_interval_secs", Free, Never),
+    ("telemetry.otlp_endpoint", Judged, Given),
+    ("telemetry.service_name", Free, Never),
+    ("tool_policy.allow", Judged, Any),
+    ("tool_policy.deny", Free, Shrunk),
+    ("tool_policy.per_turn_caps.*", Free, Raised),
     // The section is held whole when it sends a key or the questions
     // somewhere they would not go already.
-    ("web_search.api_key_env", Judged),
-    ("web_search.base_url", Judged),
-    ("web_search.max_results", Free),
-    ("web_search.provider", Judged),
+    ("web_search.api_key_env", Judged, Given),
+    ("web_search.base_url", Judged, Any),
+    ("web_search.max_results", Free, Never),
+    ("web_search.provider", Judged, Any),
 ];
 
 /// What the rule says about the key at `path`, when the configuration has
 /// such a key.
 pub(crate) fn class_of(path: &[String]) -> Option<Class> {
-    CLASSES.iter().find_map(|(pattern, class)| {
+    row_of(path).map(|(_, class, _)| *class)
+}
+
+/// Which change to the key at `path` loosens something. A key the
+/// configuration does not have is treated as one where every change does.
+pub(crate) fn looser_of(path: &[String]) -> Looser {
+    // A key inside a value that is a table of its own, such as a
+    // provider's `extra_body`, is judged as that value is.
+    (1..=path.len())
+        .rev()
+        .find_map(|length| row_of(&path[..length]))
+        .map_or(Any, |(_, _, looser)| *looser)
+}
+
+/// Whether `path` is one of the configuration's sections: no key itself,
+/// with keys the rule knows under it.
+pub(crate) fn is_section(path: &[String]) -> bool {
+    row_of(path).is_none()
+        && CLASSES.iter().any(|(pattern, _, _)| {
+            let wanted: Vec<&str> = pattern.split('.').collect();
+            wanted.len() > path.len()
+                && wanted
+                    .iter()
+                    .zip(path)
+                    .all(|(wanted, given)| *wanted == "*" || wanted == given)
+        })
+}
+
+fn row_of(path: &[String]) -> Option<&'static (&'static str, Class, Looser)> {
+    CLASSES.iter().find(|(pattern, _, _)| {
         let mut wanted = pattern.split('.');
         let mut given = path.iter();
         loop {
             match (wanted.next(), given.next()) {
-                (None, None) => return Some(*class),
+                (None, None) => return true,
                 (Some(wanted), Some(given)) if wanted == "*" || wanted == given => {}
-                _ => return None,
+                _ => return false,
             }
         }
     })
@@ -871,7 +941,10 @@ mod tests {
     #[test]
     fn every_key_the_configuration_accepts_has_been_classed() {
         let accepted = keys_of::<crate::config::ActonAIConfig>();
-        let classed: BTreeSet<String> = CLASSES.iter().map(|(key, _)| (*key).to_string()).collect();
+        let classed: BTreeSet<String> = CLASSES
+            .iter()
+            .map(|(key, _, _)| (*key).to_string())
+            .collect();
 
         let unclassed: Vec<&String> = accepted.difference(&classed).collect();
         assert!(
