@@ -205,6 +205,7 @@ impl ToolExecutorTrait for EditFileTool {
         // does not capture `self`.
         let validator = self.validator();
         let root = self.root.clone();
+        let kept_out = self.kept_out.clone();
         Box::pin(async move {
             let args: EditFileArgs = serde_json::from_value(args).map_err(|e| {
                 ToolError::validation_failed("edit_file", format!("invalid arguments: {e}"))
@@ -283,7 +284,15 @@ impl ToolExecutorTrait for EditFileTool {
             tokio::fs::write(&canonical_path, &new_content)
                 .await
                 .map_err(|e| {
-                    ToolError::execution_failed("edit_file", format!("failed to write file: {e}"))
+                    ToolError::execution_failed(
+                        "edit_file",
+                        super::write_refused(
+                            &kept_out,
+                            &canonical_path,
+                            "failed to write file",
+                            &e,
+                        ),
+                    )
                 })?;
 
             let mut result = json!({
