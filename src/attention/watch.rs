@@ -50,9 +50,12 @@ pub enum Happened {
     Presence(Presence),
     /// The person used the keyboard.
     Typed,
-    /// A turn began, or a command of the person's own.
+    /// A turn began, or a command of the person's own. Several may run side
+    /// by side: say this for each.
     WorkBegan,
-    /// It ended.
+    /// One of them ended. The person is called when the last one has, and
+    /// hears of a failure if any of them failed. An end with no beginning
+    /// is passed over.
     WorkEnded(WorkEnd),
     /// A question waits for the person's answer, by a number that names
     /// it, such as its ticket.
@@ -97,6 +100,16 @@ struct Asked {
     told: bool,
 }
 
+/// Work that goes on, one piece or several side by side.
+#[derive(Debug, Clone)]
+struct Working {
+    /// When the first piece began.
+    since: Instant,
+    pieces: usize,
+    /// Whether one that has ended failed.
+    failed: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Over {
     at: Instant,
@@ -116,7 +129,7 @@ pub struct Watch {
     /// Since when `presence` holds.
     since: Instant,
     typed: Instant,
-    working: Option<Instant>,
+    working: Option<Working>,
     asked: Vec<Asked>,
     over: Option<Over>,
 }
@@ -162,20 +175,32 @@ impl Watch {
                 self.over = None;
             }
             Happened::WorkBegan => {
-                self.working = Some(now);
+                let working = self.working.get_or_insert(Working {
+                    since: now,
+                    pieces: 0,
+                    failed: false,
+                });
+                working.pieces += 1;
                 self.over = None;
             }
             Happened::WorkEnded(end) => {
-                let Some(began) = self.working.take() else {
+                let Some(working) = self.working.as_mut() else {
                     return;
                 };
+                working.failed |= end == WorkEnd::Failed;
+                working.pieces -= 1;
+                if working.pieces > 0 {
+                    return;
+                }
+                let Working { since, failed, .. } = working.clone();
+                self.working = None;
                 if end == WorkEnd::Stopped || self.presence == Presence::Here {
                     return;
                 }
                 self.over = Some(Over {
                     at: now,
-                    failed: end == WorkEnd::Failed,
-                    to_tell: now.saturating_duration_since(began) >= LONG_WORK,
+                    failed,
+                    to_tell: now.saturating_duration_since(since) >= LONG_WORK,
                 });
             }
             Happened::Asked(id) => self.asked.push(Asked {
@@ -345,6 +370,22 @@ mod tests {
         assert_eq!(story.watch.standing(), Standing::Working);
         story.at(50, FINISHED);
         assert_eq!(story.next(), Some((About::Finished, 51)));
+    }
+
+    #[test]
+    fn a_command_run_beside_a_turn_does_not_end_the_turn() {
+        let mut story = Story::new(Presence::Away);
+        story
+            .at(0, Happened::WorkBegan)
+            .at(5, Happened::WorkBegan)
+            .at(6, Happened::WorkEnded(WorkEnd::Failed));
+        assert_eq!(story.next(), None);
+        assert_eq!(story.watch.standing(), Standing::Working);
+        story.at(20, FINISHED);
+        assert_eq!(story.next(), Some((About::Failed, 21)));
+        // An end too many changes nothing.
+        story.at(22, FINISHED);
+        assert_eq!(story.watch.standing(), Standing::Failed);
     }
 
     #[test]
