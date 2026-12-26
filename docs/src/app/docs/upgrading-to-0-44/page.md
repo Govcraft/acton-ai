@@ -38,12 +38,6 @@ New: `Approvals::staff_while` refuses what is open when the person leaves, `neve
 - `ActonAI::approvals()` returns the desk also when an allow list is in force. It used to be `None`.
 - A `match` on `ApprovalDecision` can now meet `AsListed`: the call runs because the operator listed the tool.
 
-## Several conversations and one desk
-
-An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
-
-An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
-
 ## Project memory
 
 Facts about projects move out of the sessions database into a file of their own, `project-memory.db`, which every application of one person can share. They are copied with their history the first time 0.44 uses memory, and the old copy stays for a 0.43 that still uses it. Nothing needs to be done by hand. See [Where facts are kept](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#where-facts-are-kept). The schema of the sessions database is unchanged.
@@ -80,3 +74,9 @@ New: `SessionTurn::starting_at` says how many messages the session holds before 
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
+
+## Several conversations and one desk
+
+An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+
+An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
