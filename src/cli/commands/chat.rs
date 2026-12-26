@@ -221,9 +221,13 @@ pub async fn execute<'a>(
         .iter()
         .map(|(name, provider)| (name.clone(), settings::hosted_at(provider)))
         .collect();
-    // What a run beside the chat is launched from: the same configuration.
+    // What a run beside the chat is launched from: the same configuration,
+    // with the chat's own section that was taken out of it above.
     let again = std::sync::Arc::new(crate::cli::chat_ui::AgainDesk {
-        config: config.clone(),
+        config: crate::config::ActonAIConfig {
+            cli: Some(defaults.clone()),
+            ..config.clone()
+        },
         config_dir,
         config_file: config_file.clone(),
     });

@@ -1529,6 +1529,19 @@ impl NamedProviderConfig {
 
         config
     }
+
+    /// Takes out every sampling default, for a request that brings all of
+    /// its own: a setting it leaves out is then not sent at all.
+    pub(crate) fn clear_sampling(&mut self) {
+        self.temperature = None;
+        self.top_k = None;
+        self.top_p = None;
+        self.frequency_penalty = None;
+        self.presence_penalty = None;
+        self.seed = None;
+        self.stop_sequences = None;
+        self.reasoning_effort = None;
+    }
 }
 
 /// Framework-wide defaults for the `[defaults]` section.
