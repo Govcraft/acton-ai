@@ -518,6 +518,8 @@ value, and a search that carries it does not follow a redirect.
 **Jobs and evals.** A job is not offered `web_search` unless its `tools`
 list names it, because what a search returns changes from day to day.
 `tools = ["*"]` and a job with no `tools` do not count as naming it.
+`latest_release` follows the same rule. `eval chat`, which runs a case made
+from a chat's turn, does not count as naming either.
 
 **What comes back.** Titles, addresses and excerpts, each with its
 publication date and how long ago that is ("2 days ago"), counted from
@@ -967,8 +969,15 @@ $ acton-ai eval chat --dataset cases.jsonl
 
 `meta` also names the provider, the model and the [setup](#the-setup-a-turn-was-made-with)
 the turn really ran on, which is not always what the chat started with.
-`eval` does not read `meta`: a case runs on the provider you run `eval`
+`eval` does not act on `meta`: a case runs on the provider you run `eval`
 with.
+
+A turn that called `web_search` or `latest_release` leaves their names in
+`meta.live_tools`. What they returned that day is not in the case, and
+`eval chat` does not offer them, so the case runs without. `case` and `/case`
+say so when the case is saved, and `eval` says so in one line before the
+trials, counting the cases it concerns. A job named `chat` whose `tools`
+name them runs the case with them, and then nothing is said.
 
 `history` is the messages of the person and the model, oldest first, as the
 turn's first request carried them. Each is `{"role": "user" | "assistant",

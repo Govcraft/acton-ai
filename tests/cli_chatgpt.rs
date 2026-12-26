@@ -51,6 +51,8 @@ fn acton(dir: &Path, stand_in: &StandIn, args: &[&str]) -> tokio::process::Comma
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
         .env("ACTON_AI_CHATGPT_STAND_IN", &stand_in.base)
+        // No test opens a browser on the machine it runs on.
+        .env("ACTON_AI_NO_BROWSER", "1")
         // Windows has no variable that moves the user configuration
         // folder, and a test must not sign in to the machine's own.
         .env("ACTON_AI_CHATGPT_DIR", dir.join(".config/acton-ai/chatgpt"))
@@ -715,8 +717,11 @@ async fn login_at_a_terminal(dir: &Path, stand_in: &StandIn, answers: &[(&str, &
 /// The program at a terminal: it runs under `script`, which gives it a
 /// terminal of its own. With `signs_in`, the address it prints first is
 /// opened as a person would. Then each of `steps` waits for its words to
-/// be on the terminal and types its keys. Returns everything the terminal
-/// showed.
+/// be on the terminal and types its keys, or with [`OPEN`] for keys opens
+/// the address its words begin. Returns everything the terminal showed.
+#[cfg(target_os = "linux")]
+const OPEN: &str = "\0open";
+
 #[cfg(target_os = "linux")]
 async fn at_a_terminal(
     dir: &Path,
@@ -765,7 +770,13 @@ async fn at_a_terminal(
             if let Some(at) = shown[from..].find(wanted) {
                 return from + at + wanted.len();
             }
-            let read = screen.read(&mut buffer).await.expect("the terminal reads");
+            // A program that never prints the words fails the test with
+            // what it did print, and does not hang it.
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(30), screen.read(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| panic!("`{wanted}` was not shown:\n{shown}"))
+                    .expect("the terminal reads");
             assert!(read > 0, "the program ended before `{wanted}`:\n{shown}");
             shown.push_str(&String::from_utf8_lossy(&buffer[..read]));
         }
@@ -779,16 +790,28 @@ async fn at_a_terminal(
     }
     for (wanted, typed) in steps {
         from = until(&mut screen, &mut shown, from, wanted).await;
+        if typed == OPEN {
+            // The address as someone would copy it: everything up to the
+            // end of its line, with no break and no indent inside it.
+            let start = from - wanted.len();
+            from = until(&mut screen, &mut shown, start, "\r\n").await;
+            let address = shown[start..from].split('\x1b').next().unwrap_or_default();
+            browse(address.trim()).await;
+            continue;
+        }
         keys.write_all(typed.as_bytes())
             .await
             .expect("the keys are typed");
         keys.flush().await.expect("the keys are sent");
     }
     let mut rest = String::new();
-    screen
-        .read_to_string(&mut rest)
-        .await
-        .expect("the terminal reads");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        screen.read_to_string(&mut rest),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the program did not end:\n{shown}"))
+    .expect("the terminal reads");
     shown.push_str(&rest);
     let status = child.wait().await.expect("the program ends");
     assert!(status.success(), "{shown}");
@@ -902,4 +925,72 @@ async fn a_chat_on_the_plan_says_so_and_counts_its_tokens_against_the_cap() {
     );
     assert!(shown.contains("of your 2.0M token cap"), "{shown}");
     assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_chat_signs_in_and_out_without_being_left() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+
+    let shown = at_a_terminal(
+        dir.path(),
+        &stand_in,
+        "chat",
+        false,
+        &[
+            // The row under the box: the box takes keys from here on.
+            // A message before anyone has signed in fails, and says what
+            // to type.
+            ("asks before changes", "hello\r".to_string()),
+            ("signs you in, here", String::new()),
+            // The box is idle again: a command typed sooner would be queued
+            // behind the failed turn and held there.
+            ("Message the model", "/login\r".to_string()),
+            ("http", OPEN.to_string()),
+            // The same chat can answer now, with nothing restarted.
+            ("Signed in as", "hello\r".to_string()),
+            ("recorded", String::new()),
+            ("Message the model", "/login\r".to_string()),
+            ("Already signed in as", "/logout\r".to_string()),
+            ("Signed out of ChatGPT", "/logout\r".to_string()),
+            ("Nobody was signed in", "/quit\r".to_string()),
+        ],
+    )
+    .await;
+
+    // The chat said at its start that nobody was signed in, and how to.
+    assert!(shown.contains("Type /login to sign in"), "{shown}");
+    assert!(shown.contains("Esc cancels"), "{shown}");
+    // Signing out told OpenAI, and left nothing on this machine.
+    assert_eq!(stand_in.with(|service| service.revoked.len()), 1);
+    let credentials = saved(dir.path());
+    assert!(
+        !credentials.contains("access-") && !credentials.contains("refresh-"),
+        "{credentials}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn esc_gives_a_sign_in_up_and_the_chat_goes_on() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+
+    let shown = at_a_terminal(
+        dir.path(),
+        &stand_in,
+        "chat",
+        false,
+        &[
+            ("asks before changes", "/login\r".to_string()),
+            ("Esc cancels", "\x1b".to_string()),
+            ("The sign-in was cancelled", "/logout\r".to_string()),
+            ("Nobody was signed in", "/quit\r".to_string()),
+        ],
+    )
+    .await;
+
+    assert!(shown.contains("Nobody is signed in."), "{shown}");
+    assert!(stand_in.with(|service| service.revoked.is_empty()));
 }

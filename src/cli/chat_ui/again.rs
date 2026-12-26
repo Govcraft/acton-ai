@@ -31,8 +31,9 @@ pub(crate) struct Brief {
     pub(crate) asks_first: bool,
     /// The check each answer is held to, as written.
     pub(crate) check: Option<String>,
-    /// Whether the turn searched the web, which the runs do not.
-    pub(crate) searched: bool,
+    /// The tools the turn called whose answers change from day to day,
+    /// which the runs do not have.
+    pub(crate) live: Vec<String>,
     /// Tools the turn called that the runs are not given.
     pub(crate) left_out: Vec<String>,
     /// What the turn cost, when it could be priced.
@@ -101,8 +102,12 @@ impl Brief {
                 self.left_out.join(", ")
             ));
         }
-        if self.searched {
-            note("the turn searched the web, and the runs do not".to_string());
+        if !self.live.is_empty() {
+            note(format!(
+                "the turn called {}, and the runs do not have {}",
+                self.live.join(" and "),
+                if self.live.len() == 1 { "it" } else { "them" }
+            ));
         }
         note(match &self.check {
             Some(check) => format!("check: {check}"),
@@ -349,7 +354,7 @@ mod tests {
             left_of_cap: Some(4_500_000),
             priced: true,
             left_out: vec!["github_search".to_string()],
-            searched: true,
+            live: vec!["web_search".to_string()],
         };
         let shown = text(&brief.lines());
 
@@ -364,7 +369,9 @@ mod tests {
         assert!(shown
             .iter()
             .any(|l| l.contains("called github_search, which the runs do not")));
-        assert!(shown.iter().any(|l| l.contains("searched the web")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("the turn called web_search, and the runs do not have it")));
         assert!(shown
             .iter()
             .any(|l| l.contains(r#"check: {"contains":"16"}"#)));

@@ -57,9 +57,11 @@ impl OpenMark {
     /// not lock files, or another process holds it, in which case the
     /// folder is spared for that process's sake.
     pub(crate) fn take(folder: &Path) -> Option<Self> {
-        crate::owner_only::create_dir_all(folder).ok()?;
         let path = folder.join(MARK);
+        // The folder is made on every try: a chat that is closing may
+        // remove it, with its own mark, while this one waits.
         let open = || {
+            crate::owner_only::create_dir_all(folder)?;
             crate::owner_only::options()
                 .create(true)
                 .truncate(false)
@@ -84,6 +86,23 @@ impl OpenMark {
             }
         }
         None
+    }
+}
+
+/// Removes `folder` when the chat that held `mark` on it wrote no record
+/// there, so that a chat opened and closed without a turn leaves nothing.
+/// The mark goes while it is still held: nobody else can have taken it.
+fn leave(folder: &Path, mark: &OpenMark) {
+    let _held = mark;
+    let only_the_mark = std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .all(|entry| entry.file_name().to_str() == Some(MARK))
+    });
+    if only_the_mark {
+        let _ = std::fs::remove_file(folder.join(MARK));
+        // Fails, as it should, when a record arrived meanwhile.
+        let _ = std::fs::remove_dir(folder);
     }
 }
 
@@ -327,6 +346,15 @@ pub(crate) async fn shelf(
         })
     });
 
+    // A chat that ends without a turn has a folder with only its mark in
+    // it, which no pass would ever see, because it holds no record.
+    shelf.after_stop(|actor| {
+        if let Some(mark) = &actor.model.mark {
+            leave(&actor.model.open, mark);
+        }
+        Reply::ready()
+    });
+
     shelf.start().await
 }
 
@@ -488,6 +516,31 @@ mod tests {
         assert_eq!(tidied.removed, 1);
         assert!(!elsewhere.exists(), "the folder and its mark are gone");
         assert!(own.join("turn_03.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_chat_closed_without_a_turn_leaves_no_folder() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().to_path_buf();
+        let quiet = root.join("conv_a");
+        let busy = write(&root, "conv_b", "turn_01", 10)
+            .parent()
+            .map(Path::to_path_buf);
+        let busy = busy.expect("a folder");
+
+        let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
+        let first = shelf(&mut runtime, root.clone(), quiet.clone(), 1).await;
+        let second = shelf(&mut runtime, root, busy.clone(), 1).await;
+        assert!(quiet.join(MARK).exists());
+
+        let _ = first.stop().await;
+        let _ = second.stop().await;
+        assert!(!quiet.exists(), "nothing is left of a chat without a turn");
+        // A conversation with a record keeps its folder and its mark's
+        // file, which nobody holds now.
+        assert!(busy.join("turn_01.json").exists());
+        assert!(!open_elsewhere(&busy));
+        let _ = runtime.shutdown_all().await;
     }
 
     #[test]

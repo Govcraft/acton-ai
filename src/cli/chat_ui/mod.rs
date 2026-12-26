@@ -661,6 +661,12 @@ pub async fn run(
                  terminal does not have. `acton-ai case` and `acton-ai eval chat --trials N` \
                  do the same from the shell."
             ),
+            slash::SlashAction::Login | slash::SlashAction::Logout => println!(
+                "Signing in and out is done from the chat screen with the input box, which \
+                 this terminal does not have. `{program} login chatgpt` and `{program} logout \
+                 chatgpt` do the same from the shell.",
+                program = crate::cli::program_name()
+            ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
