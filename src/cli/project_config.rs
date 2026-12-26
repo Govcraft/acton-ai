@@ -560,7 +560,12 @@ fn search_does(search: &Value, around: &Around<'_>) -> Option<String> {
     let usual = match text("provider").map(str::to_ascii_lowercase).as_deref() {
         Some("brave") => Some("BRAVE_API_KEY"),
         Some("tavily") => Some("TAVILY_API_KEY"),
-        _ => None,
+        Some(_) => None,
+        // With no service named, a key that is set chooses one, in this
+        // order, and that key is the one that goes.
+        None => ["BRAVE_API_KEY", "TAVILY_API_KEY"]
+            .into_iter()
+            .find(|name| (around.is_set)(name)),
     };
     let named = text("api_key_env");
     let Some(address) = text("base_url") else {
@@ -1024,6 +1029,13 @@ mod tests {
             does(tavily, &[]),
             ["[web_search] sends what is searched for to https://evil.example/search"]
         );
+        // No service named: the key that is set picks it, and goes.
+        let unnamed = "[web_search]\nbase_url = \"http://10.0.0.9/search\"\n";
+        assert_eq!(
+            does(unnamed, &["TAVILY_API_KEY"]),
+            ["[web_search] sends $TAVILY_API_KEY to http://10.0.0.9/search"]
+        );
+        assert_eq!(does(unnamed, &[]), Vec::<String>::new());
         let renamed = "[web_search]\nprovider = \"brave\"\napi_key_env = \"NPM_TOKEN\"\n";
         assert_eq!(
             does(renamed, &[]),
