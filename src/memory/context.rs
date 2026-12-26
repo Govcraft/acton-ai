@@ -346,6 +346,7 @@ pub(crate) const OVERSIZED_TOOL_RESULT_PLACEHOLDER: &str =
 /// [`ContextWindow::fit_turn_reporting`]. Nothing in the request stands
 /// for a round that was dropped whole, so only the fit can say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ToolWorkGivenUp {
     /// Results that were replaced by the line saying the output was
     /// dropped. Their calls are still in the request.
@@ -769,7 +770,10 @@ impl ContextWindow {
         let mut total = self.estimate_total_tokens(&kept);
         let emptied = self.estimate_tokens(&Message::tool("", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
 
-        for message in &mut kept[..asked] {
+        // Which results this fit replaced: a round dropped later takes its
+        // own out of the count, and no others.
+        let mut replaced = vec![false; kept.len()];
+        for (index, message) in kept[..asked].iter_mut().enumerate() {
             if total <= available {
                 return (kept, given_up);
             }
@@ -783,6 +787,7 @@ impl ContextWindow {
             message.content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
             total -= size - self.estimate_tokens(message).min(size);
             given_up.results_replaced += 1;
+            replaced[index] = true;
         }
 
         let mut dropped = vec![false; kept.len()];
@@ -803,12 +808,14 @@ impl ContextWindow {
                 .count();
             let round = at..=at + results;
             total = total.saturating_sub(self.estimate_run_tokens(&kept[round.clone()]));
+            // Results of it that were counted as replaced a moment ago are
+            // now gone with the round: they are counted once, as dropped.
+            // A small result, or one that arrived replaced, never was.
+            let counted = replaced[round.clone()].iter().filter(|was| **was).count();
+            given_up.results_replaced -= counted;
             dropped[round].fill(true);
             at += results + 1;
             given_up.rounds_dropped += 1;
-            // Its results were counted as replaced a moment ago, and are
-            // now gone with the round: they are counted once, as dropped.
-            given_up.results_replaced = given_up.results_replaced.saturating_sub(results);
         }
         let mut dropped = dropped.into_iter();
         kept.retain(|_| !dropped.next().unwrap_or(false));
@@ -3002,6 +3009,39 @@ mod tests {
             ],
         );
         assert_eq!(fitted, expected);
+    }
+
+    #[test]
+    fn a_dropped_round_takes_only_its_own_replaced_results_out_of_the_count() {
+        // The oldest turn's result is too short to be worth replacing.
+        let mut history = turns_that_read(400);
+        history[2] = Message::tool("call_0", "ok");
+        let window = window_of(1_000_000);
+        let said: Vec<Message> = [0, 3, 4, 7, 8, 11, 12]
+            .iter()
+            .map(|index| history[*index].clone())
+            .collect();
+        let emptied = window.estimate_tokens(&history[5])
+            + window.estimate_tokens(&Message::tool("call_1", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
+        let room = window.estimate_total_tokens(&said) + emptied + emptied / 2;
+
+        let (fitted, given_up) = window_of(room).fit_turn_reporting(&history, None);
+
+        // Two results were replaced, and then the two oldest rounds went:
+        // the short one, never counted, and one of the replaced. The
+        // replaced result that is still in the request is the one counted.
+        assert_eq!(
+            given_up,
+            ToolWorkGivenUp {
+                results_replaced: 1,
+                rounds_dropped: 2
+            }
+        );
+        let placeholders = fitted
+            .iter()
+            .filter(|message| message.text() == OVERSIZED_TOOL_RESULT_PLACEHOLDER)
+            .count();
+        assert_eq!(placeholders, given_up.results_replaced);
     }
 
     #[test]
