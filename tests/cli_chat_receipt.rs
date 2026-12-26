@@ -1007,6 +1007,95 @@ async fn a_sandbox_not_shown_to_hold_a_command_gets_no_automatic_approval() {
     assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "");
 }
 
+/// Plays a person who changes the temperature before the first message,
+/// then has that turn run once more.
+fn person_who_changes_the_temperature_first(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    // What is waited for, and what is typed when it has been drawn.
+    let mut steps = [
+        (
+            &b"Message the model"[..],
+            &b"/settings temperature 0.3\r"[..],
+        ),
+        (b"From your next message", b"tidy up\r"),
+        (b"recorded ", b"/again 1\r"),
+        (b"Start with", b"/again go\r"),
+        (b"records in", b"\x04"),
+    ]
+    .into_iter()
+    .peekable();
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if let Some((_, typed)) = steps.next_if(|(seen, _)| contains(&drawn, seen)) {
+            send(typed);
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn a_run_again_sends_the_request_the_turn_sent() {
+    let server = MockServer::start(vec![
+        Round::text("Tidied.").with_usage(900, 12),
+        Round::text("Tidied.").with_usage(900, 12),
+    ])
+    .await;
+    let dir = project(
+        &server,
+        "default_system_prompt = \"Answer as a pirate would.\"",
+    );
+    let file = dir.path().join("acton-ai.toml");
+    let config = std::fs::read_to_string(&file).expect("the config is read");
+    std::fs::write(
+        &file,
+        config.replace("api_key =", "temperature = 0.9\ntop_p = 0.5\napi_key ="),
+    )
+    .expect("the config is written");
+    std::fs::write(dir.path().join("AGENTS.md"), "Say arr.\n").expect("written");
+    std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
+    a_repository(dir.path());
+
+    let shown = on_a_terminal(dir.path(), person_who_changes_the_temperature_first).await;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{}", shown.ever);
+    let [turn, run] = [&requests[0], &requests[1]];
+    assert_eq!(turn["temperature"], json!(0.3), "{turn}");
+    assert_eq!(turn["top_p"], json!(0.5), "{turn}");
+    let system = turn["messages"][0]["content"].to_string();
+    assert!(system.contains("Answer as a pirate would."), "{system}");
+    assert!(system.contains("Say arr."), "{system}");
+    assert!(system.contains("Today's date is"), "{system}");
+    // A run has fewer tools. Everything else is the turn's request.
+    let but_for_the_tools = |request: &Value| {
+        let mut request = request.clone();
+        if let Some(fields) = request.as_object_mut() {
+            fields.remove("tools");
+        }
+        request
+    };
+    assert_eq!(but_for_the_tools(run), but_for_the_tools(turn));
+    assert!(
+        shown.ever.contains("sent as the turn was"),
+        "{}",
+        shown.ever
+    );
+}
+
 #[tokio::test]
 async fn a_run_again_does_not_fetch_from_the_web_unless_the_policy_allows_it() {
     let server = MockServer::start(vec![

@@ -1487,10 +1487,17 @@ impl Chat<'_> {
             config_dir: desk.config_dir.clone(),
             config_file: desk.config_file.clone(),
             provider: provider.clone(),
+            sent: turn.sent(),
             workspace,
             copies,
             chat: self.ai.clone(),
         };
+        let not_on_record = super::again::not_on_record(&launch.sent);
+        let credential_replaced = launch
+            .sent
+            .system
+            .as_ref()
+            .is_some_and(|system| system.contains(crate::config::redact::REDACTED));
         // Found out once, by a test write, and kept for `/again go`.
         let (tools, go) = match go {
             Some(tools) => (tools, true),
@@ -1526,6 +1533,8 @@ impl Chat<'_> {
             check: expect.as_ref().map(ToString::to_string),
             live: rerun.live.clone(),
             left_out,
+            not_on_record,
+            credential_replaced,
             turn_cost: record.cost.as_ref().map(|cost| cost.total_microusd),
             left_of_cap: self.spend().await.and_then(|spend| {
                 spend
