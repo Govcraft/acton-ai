@@ -24,9 +24,8 @@ use tokio::sync::watch;
 
 use crate::approval::{needs_approval, refusal};
 use crate::config::ApprovalMode;
-use crate::memory::facts::find_fact;
 use crate::memory::persistence::BUSY_WAIT;
-use crate::memory::{ListFacts, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
+use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -100,20 +99,14 @@ pub struct Approvals {
     rules: ApprovalRules,
     /// The desk's address, written once when it opens.
     desk: Arc<OnceLock<ActorHandle>>,
-    /// Where a saved fact can be read, written once when a chat has memory.
-    facts: Arc<OnceLock<FactsOf>>,
-}
-
-/// The store that holds a project's facts, and the project.
-#[derive(Debug)]
-struct FactsOf {
-    store: ActorHandle,
-    project: String,
+    /// The chat's memory, which says what a fact reads. Written once when a
+    /// chat has memory.
+    memory: Arc<OnceLock<ActorHandle>>,
 }
 
 /// How long a question waits for the store to say what a fact reads. The
 /// question goes up without the text when the store takes longer.
-const FACT_LOOKUP: Duration = Duration::from_secs(5).saturating_add(BUSY_WAIT);
+const FACT_LOOKUP: Duration = Duration::from_secs(10).saturating_add(BUSY_WAIT);
 
 /// The name a question shows a fact's text under when the call leaves the
 /// text alone: a forget, or a correction of the tags only.
@@ -132,19 +125,16 @@ impl Approvals {
         Self {
             rules,
             desk: Arc::new(OnceLock::new()),
-            facts: Arc::new(OnceLock::new()),
+            memory: Arc::new(OnceLock::new()),
         }
     }
 
-    /// Says where `project`'s saved facts can be read, so that a question
-    /// about forgetting or correcting one shows what the fact says. The
-    /// model names a fact by its id, and an id alone does not tell the
-    /// person what they are agreeing to remove.
-    pub fn show_facts_of(&self, store: &ActorHandle, project: &str) {
-        let _ = self.facts.set(FactsOf {
-            store: store.clone(),
-            project: project.to_string(),
-        });
+    /// Names the chat's [`ProjectMemory`](crate::memory::ProjectMemory), so
+    /// that a question about forgetting or correcting a fact shows what the
+    /// fact says. The model names a fact by its id, and an id alone does not
+    /// tell the person what they are agreeing to remove.
+    pub fn show_facts_of(&self, memory: &ActorHandle) {
+        let _ = self.memory.set(memory.clone());
     }
 
     /// The call as the person is shown it: a call that forgets or corrects
@@ -153,14 +143,22 @@ impl Approvals {
     /// two texts as `fact was` and `fact will be`.
     ///
     /// Only what is shown changes. The call that runs is the one the model
-    /// made. A fact that cannot be read leaves the call as it was: the
-    /// tool then says what is wrong with the id.
-    async fn as_shown(&self, mut invocation: ToolInvocation) -> ToolInvocation {
+    /// made. A fact that cannot be read leaves the call as it was.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, when the call cannot go through as it was made: the fact
+    /// is gone, or says something else than the model was told. Nobody is
+    /// asked about it, and the model learns what the fact says now.
+    async fn as_shown(
+        &self,
+        mut invocation: ToolInvocation,
+    ) -> Result<ToolInvocation, ApprovalDecision> {
         let names_a_fact =
             [MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL].contains(&invocation.tool_name.as_str());
         // Nobody is shown a call the rules decide alone.
         if !names_a_fact || self.rules.mode != ApprovalMode::Ask {
-            return invocation;
+            return Ok(invocation);
         }
         // The names are the store's to use. An argument the model sent
         // under one would pass for the store's word whenever the fact
@@ -171,46 +169,34 @@ impl Approvals {
                 shown.remove(name);
             }
         }
-        let (Some(facts), Some(reference)) = (
-            self.facts.get(),
-            invocation
-                .arguments
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-        ) else {
-            return invocation;
+        let Some(memory) = self.memory.get() else {
+            return Ok(invocation);
         };
-        let request = ListFacts {
-            project: facts.project.clone(),
+        let request = LookUpCall {
+            tool: invocation.tool_name.clone(),
+            arguments: invocation.arguments.clone(),
         };
-        let Ok(listed) = facts.store.ask_with_timeout(request, FACT_LOOKUP).await else {
-            return invocation;
+        let looked_up = memory.ask_with_timeout(request, FACT_LOOKUP).await;
+        let fact = match looked_up.map(|answer| answer.result) {
+            Ok(Ok(Some(fact))) => fact,
+            Ok(Err(error)) if error.refuses_the_call() => {
+                return Err(ApprovalDecision::deny(error.to_string()));
+            }
+            _ => return Ok(invocation),
         };
-        let Ok(held) = listed.result else {
-            return invocation;
-        };
-        if let (Ok(fact), Some(shown)) = (
-            find_fact(&held, &reference),
-            invocation.arguments.as_object_mut(),
-        ) {
+        if let Some(shown) = invocation.arguments.as_object_mut() {
             // A new text is shown beside the old under names that say
             // which is which. It is the same text the call carries as
             // `content`, under a name a person can read.
-            match shown.remove("content") {
-                Some(serde_json::Value::String(new)) => {
-                    shown.insert(FACT_WAS.to_string(), fact.content.clone().into());
-                    shown.insert(FACT_WILL_BE.to_string(), new.into());
-                }
-                other => {
-                    if let Some(other) = other {
-                        shown.insert("content".to_string(), other);
-                    }
-                    shown.insert(FACT_SHOWN_AS.to_string(), fact.content.clone().into());
-                }
+            if let Some(new) = fact.becomes {
+                shown.remove("content");
+                shown.insert(FACT_WAS.to_string(), fact.now.content.into());
+                shown.insert(FACT_WILL_BE.to_string(), new.into());
+            } else {
+                shown.insert(FACT_SHOWN_AS.to_string(), fact.now.content.into());
             }
         }
-        invocation
+        Ok(invocation)
     }
 
     /// Starts the desk. Until someone [staffs](Self::staff) it, a call that
@@ -307,7 +293,10 @@ impl Approvals {
         // Held until the desk answers. Dropping this future, as a cancelled
         // turn does, drops it and so withdraws the question.
         let (held, leash) = watch::channel(());
-        let invocation = self.as_shown(invocation).await;
+        let invocation = match self.as_shown(invocation).await {
+            Ok(shown) => shown,
+            Err(refused) => return refused,
+        };
         let decision = desk
             .ask_with_timeout(Decide { invocation, leash }, PATIENCE)
             .await;
@@ -701,6 +690,7 @@ mod tests {
                     tags: Vec::new(),
                     author: FactAuthor::person(),
                 },
+                refuse_nearly_the_same: false,
             })
             .await
             .expect("the store answers")
@@ -709,12 +699,25 @@ mod tests {
         (store, saved.fact.handle())
     }
 
+    /// What a chat about `project` knows of the facts in `store`.
+    async fn memory_of(
+        runtime: &mut ActorRuntime,
+        store: &ActorHandle,
+        project: &str,
+    ) -> ActorHandle {
+        use crate::memory::{ProjectMemory, ProjectMemoryConfig};
+        let config = ProjectMemoryConfig::new(store.clone(), project);
+        ProjectMemory::start(runtime, config)
+            .await
+            .expect("the facts are read")
+    }
+
     #[tokio::test]
     async fn a_question_about_forgetting_or_correcting_a_fact_shows_what_it_says() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let (store, id) = store_with_a_fact(&mut runtime, "The release is cut on Tuesdays").await;
         let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
-        approvals.show_facts_of(&store, "/work/api");
+        approvals.show_facts_of(&memory_of(&mut runtime, &store, "/work/api").await);
         let person = person(&mut runtime, Answer::No).await;
         approvals.staff(&person).await;
 
@@ -744,13 +747,14 @@ mod tests {
             })
         );
 
-        // An id that names no fact is shown as the model gave it; the tool
-        // says what is wrong with it. So is any other tool's call.
-        let unknown = json!({ "id": "zzzzzz" });
-        approvals
-            .decide(call(MEMORY_FORGET_TOOL, unknown.clone()))
-            .await;
-        assert_eq!(shown_to(&person).await, unknown);
+        // An id that names no fact is refused, and nobody is asked. Any
+        // other tool's call is shown as it is.
+        let unknown = call(MEMORY_FORGET_TOOL, json!({ "id": "zzzzzz" }));
+        let ApprovalDecision::Deny { reason } = approvals.decide(unknown).await else {
+            panic!("there is nothing to forget");
+        };
+        assert!(reason.contains("zzzzzz"), "{reason}");
+        assert_eq!(asked(&person).await, 2);
         let other = json!({ "id": id, "command": "ls" });
         approvals.decide(call("bash", other.clone())).await;
         assert_eq!(shown_to(&person).await, other);
@@ -773,12 +777,13 @@ mod tests {
             shown_to(&person).await,
             json!({ "id": id, "fact": "The release is cut on Tuesdays" })
         );
+        store.stop().await.expect("the store stops");
         approvals
-            .decide(call(MEMORY_FORGET_TOOL, claimed("zzzzzz")))
+            .decide(call(MEMORY_FORGET_TOOL, claimed(&id)))
             .await;
-        assert_eq!(shown_to(&person).await, json!({ "id": "zzzzzz" }));
+        assert_eq!(shown_to(&person).await, json!({ "id": id }));
 
-        assert_eq!(asked(&person).await, 6);
+        assert_eq!(asked(&person).await, 5);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -787,20 +792,62 @@ mod tests {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let (store, id) = store_with_a_fact(&mut runtime, "Only /work/api knows").await;
         let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
-        approvals.show_facts_of(&store, "/work/web");
+        approvals.show_facts_of(&memory_of(&mut runtime, &store, "/work/web").await);
         let person = person(&mut runtime, Answer::No).await;
         approvals.staff(&person).await;
 
-        let forget = json!({ "id": id });
-        approvals
-            .decide(call(MEMORY_FORGET_TOOL, forget.clone()))
+        // The question would tell the person of a fact this chat may not
+        // touch. To this chat it does not exist.
+        for tool in [MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL] {
+            let decided = approvals.decide(call(tool, json!({ "id": id }))).await;
+            let ApprovalDecision::Deny { reason } = decided else {
+                panic!("the fact is another project's");
+            };
+            assert!(!reason.contains("knows"), "{reason}");
+        }
+        assert_eq!(asked(&person).await, 0);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_correction_of_a_wording_the_model_never_read_is_refused_without_a_question() {
+        use crate::memory::{FactAuthor, FactChange, UpdateFact};
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (store, id) = store_with_a_fact(&mut runtime, "The release is cut on Tuesdays").await;
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        approvals.show_facts_of(&memory_of(&mut runtime, &store, "/work/api").await);
+        let person = person(&mut runtime, Answer::Yes).await;
+        approvals.staff(&person).await;
+        // Somebody else corrects it while the chat runs.
+        let changed = store.ask(UpdateFact {
+            project: "/work/api".to_string(),
+            reference: id.clone(),
+            change: FactChange {
+                content: Some("The release is cut on Mondays".to_string()),
+                tags: None,
+            },
+            expected_revision: None,
+            author: FactAuthor::person(),
+        });
+        changed.await.expect("an answer").result.expect("a change");
+
+        let update = json!({ "id": id, "content": "The release is cut on Fridays" });
+        let first = approvals
+            .decide(call(MEMORY_UPDATE_TOOL, update.clone()))
             .await;
+        let ApprovalDecision::Deny { reason } = first else {
+            panic!("the model has not read what it would overwrite");
+        };
+        assert!(reason.contains("cut on Mondays"), "{reason}");
+        assert_eq!(asked(&person).await, 0);
 
-        assert_eq!(shown_to(&person).await, forget);
-
-        let claimed = json!({ "id": id, "fact was": "nothing important" });
-        approvals.decide(call(MEMORY_UPDATE_TOOL, claimed)).await;
-        assert_eq!(shown_to(&person).await, forget);
+        // Now it has, and the question shows what is there.
+        let second = approvals.decide(call(MEMORY_UPDATE_TOOL, update)).await;
+        assert_eq!(second, ApprovalDecision::Approve);
+        assert_eq!(
+            shown_to(&person).await["fact was"],
+            "The release is cut on Mondays"
+        );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

@@ -168,6 +168,7 @@ Persistence and context window management. The `MemoryStore` actor handles all d
 Key types:
 - `MemoryStore` -- the persistence actor
 - `FactStore` -- the actor that keeps what is known about projects, in a file several applications share
+- `ProjectMemory` -- the actor that knows what one chat's model was told of a project's facts
 - `PersistenceConfig` -- database connection configuration
 - `Memory`, `ScoredMemory` -- memory entries with optional embeddings
 - `EmbeddingProvider` -- trait for embedding generation services
