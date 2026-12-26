@@ -50,10 +50,10 @@ fn chat(dir: &Path) -> tokio::process::Command {
     let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
     chat.current_dir(dir)
         .args(["chat", "--session", "shell"])
-        .env_remove("ACTON_SESSION")
-        .env_remove("ACTON_PROVIDER")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENAI_API_KEY")
+        // Nothing of whoever runs the tests: a command that lists the
+        // environment prints the same few lines everywhere.
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
@@ -64,21 +64,23 @@ fn chat(dir: &Path) -> tokio::process::Command {
     chat
 }
 
-/// Plays the person: runs a command, lets one that would run on be stopped
-/// with Esc, asks the model about it, then leaves. Returns everything the
-/// chat drew.
-fn person(terminal: &OwnedFd) -> Vec<u8> {
+/// What the person does once the chat has drawn something.
+enum Then {
+    /// Type a line, then press Enter.
+    Enter(&'static str),
+    /// Press one key.
+    Press(&'static [u8]),
+}
+
+/// Plays the person: does each step once everything it waits for has been
+/// drawn. Returns everything the chat drew.
+fn person(terminal: &OwnedFd, steps: &[(&[&str], Then)]) -> Vec<u8> {
     let send = |bytes: &[u8]| {
         let _ = nix::unistd::write(terminal, bytes);
     };
-    let enter = |line: &str| {
-        send(line.as_bytes());
-        std::thread::sleep(PAUSE);
-        send(b"\r");
-    };
+    let mut steps = steps.iter().peekable();
     let mut drawn = Vec::new();
     let mut chunk = [0_u8; 4096];
-    let mut step = 0;
     let mut told = 0;
     while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
         if read == 0 {
@@ -92,44 +94,27 @@ fn person(terminal: &OwnedFd) -> Vec<u8> {
             send(format!("\x1b[{row};1R").as_bytes());
             told = asked;
         }
-        match step {
-            0 if contains(&drawn, b"Message the model") => {
-                // The sum is in the output only if the command ran, and the
-                // colour only if it was written to a terminal.
-                enter("!echo sum-$((40+2)); test -t 1 && printf '\\033[31mred\\033[0m\\n'; exit 3");
-                step = 1;
+        let ready = steps
+            .next_if(|(awaited, _)| awaited.iter().all(|text| contains(&drawn, text.as_bytes())));
+        match ready {
+            Some((_, Then::Enter(line))) => {
+                send(line.as_bytes());
+                std::thread::sleep(PAUSE);
+                send(b"\r");
             }
-            1 if contains(&drawn, b"the model will see this") => {
-                enter("!echo wait-$((1+1)); sleep 600");
-                step = 2;
-            }
-            2 if contains(&drawn, b"wait-2") => {
-                // Esc stops it.
-                send(b"\x1b");
-                step = 3;
-            }
-            3 if contains(&drawn, b"stopped \xc2\xb7") => {
-                enter("what did that print?");
-                step = 4;
-            }
-            4 if contains(&drawn, b"all finished") && contains(&drawn, b"tokens in") => {
-                send(b"\x04");
-                step = 5;
-            }
-            _ => {}
+            Some((_, Then::Press(key))) => send(key),
+            None => {}
         }
     }
     drawn
 }
 
-#[tokio::test]
-async fn a_command_typed_after_the_mark_runs_and_the_model_reads_it_with_the_next_message() {
-    let server = MockServer::start(vec![
-        Round::text("all finished").with_usage(120, 8),
-        Round::text("once more"),
-    ])
-    .await;
-    let dir = project(&server);
+/// Runs `chat` on a terminal of its own with a person who takes `steps`,
+/// and gives back everything it drew.
+async fn on_a_terminal(
+    mut chat: tokio::process::Command,
+    steps: &'static [(&'static [&'static str], Then)],
+) -> String {
     let size = nix::pty::Winsize {
         ws_row: 30,
         ws_col: 100,
@@ -145,16 +130,18 @@ async fn a_command_typed_after_the_mark_runs_and_the_model_reads_it_with_the_nex
         .expect("the terminal can be kept from other processes");
     }
     let end = || Stdio::from(pty.slave.try_clone().expect("the terminal can be shared"));
-    let mut running = chat(dir.path())
-        .arg("--create")
+    let mut running = chat
         .stdin(end())
         .stdout(end())
         .stderr(end())
         .spawn()
         .expect("the binary starts");
+    // The command holds the terminal's other end as well, and the reading
+    // below ends only when nobody does.
+    drop(chat);
     drop(pty.slave);
     let master = pty.master;
-    let played = tokio::task::spawn_blocking(move || person(&master));
+    let played = tokio::task::spawn_blocking(move || person(&master, steps));
     let drawn = match tokio::time::timeout(Duration::from_secs(60), played).await {
         Ok(drawn) => drawn.expect("the person does not panic"),
         Err(_) => {
@@ -163,7 +150,41 @@ async fn a_command_typed_after_the_mark_runs_and_the_model_reads_it_with_the_nex
         }
     };
     let _ = running.wait().await;
-    let drawn = String::from_utf8_lossy(&drawn).into_owned();
+    String::from_utf8_lossy(&drawn).into_owned()
+}
+
+#[tokio::test]
+async fn a_command_typed_after_the_mark_runs_and_the_model_reads_it_with_the_next_message() {
+    let server = MockServer::start(vec![
+        Round::text("all finished").with_usage(120, 8),
+        Round::text("once more"),
+    ])
+    .await;
+    let dir = project(&server);
+    let mut first = chat(dir.path());
+    first.arg("--create");
+    let drawn = on_a_terminal(
+        first,
+        &[
+            (
+                &["Message the model"],
+                // The sum is in the output only if the command ran, and the
+                // colour only if it was written to a terminal.
+                Then::Enter(
+                    "!echo sum-$((40+2)); test -t 1 && printf '\\033[31mred\\033[0m\\n'; exit 3",
+                ),
+            ),
+            (
+                &["the model will see this"],
+                Then::Enter("!echo wait-$((1+1)); sleep 600"),
+            ),
+            // Esc stops it.
+            (&["wait-2"], Then::Press(b"\x1b")),
+            (&["stopped \u{b7}"], Then::Enter("what did that print?")),
+            (&["all finished", "tokens in"], Then::Press(b"\x04")),
+        ],
+    )
+    .await;
 
     // It ran, as the person, with a terminal to write to, and its colour
     // reached the screen as the screen's own instruction for red.
@@ -198,4 +219,85 @@ async fn a_command_typed_after_the_mark_runs_and_the_model_reads_it_with_the_nex
     assert!(sent.contains("sum-42"), "{sent}");
     assert!(sent.contains("[exit code 3]"), "{sent}");
     assert!(sent.contains("and now?"), "{sent}");
+}
+
+/// A made-up provider key.
+const KEY: &str = "sk-made-up-0123456789abcdef";
+
+/// Whether a file under `dir` holds `text`.
+fn on_disk(dir: &Path, text: &str) -> bool {
+    std::fs::read_dir(dir)
+        .expect("the folder can be read")
+        .map(|entry| entry.expect("an entry can be read").path())
+        .any(|path| {
+            if path.is_dir() {
+                on_disk(&path, text)
+            } else {
+                contains(&std::fs::read(&path).unwrap_or_default(), text.as_bytes())
+            }
+        })
+}
+
+#[tokio::test]
+async fn a_provider_key_is_not_saved_whoever_brought_it_into_the_chat() {
+    let server = MockServer::start(vec![
+        Round::text("all finished").with_usage(120, 8),
+        Round::text(&format!("You sent {KEY}.")),
+        Round::text("once more"),
+    ])
+    .await;
+    let dir = project(&server);
+    // The person's own configuration names the variable that holds the key.
+    // A project's would be asked about first.
+    let project = dir.path().join("acton-ai.toml");
+    let written = std::fs::read_to_string(&project).expect("the config is read");
+    std::fs::remove_file(&project).expect("the project keeps no config");
+    let named = written.replace(r#"api_key = "sk-test""#, r#"api_key_env = "MADE_UP_KEY""#);
+    assert_ne!(named, written);
+    let own = dir.path().join(".config/acton-ai");
+    std::fs::create_dir_all(&own).expect("the folder is made");
+    std::fs::write(own.join("config.toml"), named).expect("the config is written");
+    let chat = || {
+        let mut chat = chat(dir.path());
+        chat.env("MADE_UP_KEY", KEY);
+        chat
+    };
+
+    // The person's own command prints the key, and no tool is used.
+    let mut first = chat();
+    first.arg("--create");
+    let drawn = on_a_terminal(
+        first,
+        &[
+            (&["Message the model"], Then::Enter("!env")),
+            (&["the model will see this"], Then::Enter("what is set?")),
+            (&["all finished", "tokens in"], Then::Press(b"\x04")),
+        ],
+    )
+    .await;
+    assert!(drawn.contains("all finished"), "{drawn}");
+    let sent = server.requests()[0].to_string();
+    assert!(sent.contains("MADE_UP_KEY="), "{sent}");
+
+    // One message on the command line holds it, and so does its answer.
+    for asked in [format!("is {KEY} mine?"), "and now?".to_string()] {
+        let ran = chat()
+            .args(["-m", &asked])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("the binary runs");
+        assert!(ran.status.success(), "{ran:?}");
+    }
+
+    // What a later start reads back has all three without the key.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let read_back = requests[2].to_string();
+    assert!(read_back.contains("MADE_UP_KEY=[redacted]"), "{read_back}");
+    assert!(read_back.contains("is [redacted] mine?"), "{read_back}");
+    assert!(read_back.contains("You sent [redacted]."), "{read_back}");
+    assert!(!read_back.contains(KEY), "{read_back}");
+    // And neither the session database nor anything beside it has it.
+    assert!(!on_disk(dir.path(), KEY), "the key is on disk");
 }

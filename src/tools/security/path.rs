@@ -192,6 +192,11 @@ impl PathValidator {
     /// allowed root: the folder a sign-in is stored in, say. A path is
     /// compared by where it really is, so a link into such a folder is
     /// refused as the folder is.
+    ///
+    /// The part of a path that does not exist yet is compared by its exact
+    /// letters. On a file system that takes `Private` and `private` for one
+    /// folder, a folder that is not there yet can be made by another
+    /// spelling.
     #[must_use]
     pub fn with_kept_out<I, P>(mut self, folders: I) -> Self
     where
@@ -949,7 +954,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn validate_parent_refuses_a_kept_out_folder_that_does_not_exist_yet() {
         let dir = tempfile::tempdir().unwrap();
@@ -968,6 +972,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn validate_parent_refuses_a_symlink_to_a_file_that_does_not_exist() {
         let dir = tempfile::tempdir().unwrap();

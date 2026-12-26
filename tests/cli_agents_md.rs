@@ -10,7 +10,7 @@ mod mock_llm;
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -178,6 +178,28 @@ fn system(request: &Value) -> String {
     request["messages"][0]["content"].to_string()
 }
 
+/// How many instruction files each turn's record names, in the order the
+/// turns ran.
+fn files_in_records(dir: &Path) -> Vec<usize> {
+    let turns = dir.join(".data").join("acton-ai").join("turns");
+    let mut records: Vec<PathBuf> = std::fs::read_dir(turns)
+        .expect("turns are recorded")
+        .flat_map(|chat| std::fs::read_dir(chat.expect("an entry").path()).expect("a chat"))
+        .map(|file| file.expect("an entry").path())
+        .filter(|file| file.extension().is_some_and(|kind| kind == "json"))
+        .collect();
+    records.sort();
+    records
+        .iter()
+        .map(|record| {
+            let text = std::fs::read_to_string(record).expect("a record");
+            let record: Value = serde_json::from_str(&text).expect("JSON");
+            let files = record.pointer("/meta/settings/instruction_files");
+            files.and_then(Value::as_array).expect("the files").len()
+        })
+        .collect()
+}
+
 const LEAVE: Do<'static> = Do::Press(b"\x04");
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -215,6 +237,9 @@ async fn a_projects_file_is_used_once_agreed_to_and_asked_about_when_it_changes(
         let told = system(request);
         assert!(!told.contains(RULE) && !told.contains(CHANGED), "{told}");
     }
+
+    // Each turn's record names the files that turn was sent with.
+    assert_eq!(files_in_records(dir.path()), [1, 0, 0]);
 
     // Another chat asks nothing: this text has its answer.
     let drawn = chat(

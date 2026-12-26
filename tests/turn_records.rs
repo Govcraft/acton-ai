@@ -1,0 +1,531 @@
+//! The actor that keeps a record of every turn, as an application uses it.
+//!
+//! Under test here: conversations that run at the same time are recorded
+//! apart, a record says who decided each call, a front end hears of each
+//! record without asking, older records make room, and a turn goes on
+//! whatever becomes of its record.
+//!
+//! Nothing sleeps. A tool that has to be caught while it runs tells the
+//! test that it began and waits to be let go.
+
+mod mock_llm;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use acton_ai::approval::desk::{Answer, Answered, Approvals, DecidedBy, Question};
+use acton_ai::config::{ActonAIConfig, Caller, ChangeSettings, SettingChange, SettingsOutcome};
+use acton_ai::policy::ToolPolicy;
+use acton_ai::prelude::*;
+use acton_ai::record::{
+    KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded, RecordsConfig,
+    RecordsErrorKind, RunRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecords,
+    WhenKept,
+};
+use acton_ai::safe_defaults::SafeDefaults;
+use mock_llm::{MockServer, Round};
+use serde_json::json;
+use tokio::sync::{mpsc, Semaphore};
+
+/// Calls the tool the message names, and answers when its result is back.
+#[derive(Debug)]
+struct ToolCaller;
+
+#[async_trait]
+impl LLMClient for ToolCaller {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        let said = request.messages.last().expect("a request has a message");
+        Ok(match said.role {
+            MessageRole::User => {
+                LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![ToolCall {
+                    id: "same in every turn".to_string(),
+                    name: said.content.to_string(),
+                    arguments: json!({}),
+                }])
+            }
+            _ => LLMClientResponse::new("done", StopReason::EndTurn),
+        })
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "scripted"
+    }
+}
+
+/// A tool that says when it began and ends when it is let go.
+#[derive(Clone)]
+struct Gate {
+    began: mpsc::UnboundedSender<()>,
+    go: Arc<Semaphore>,
+}
+
+impl Gate {
+    fn new() -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (began, begins) = mpsc::unbounded_channel();
+        let go = Arc::new(Semaphore::new(0));
+        (Self { began, go }, begins)
+    }
+
+    fn open(&self) {
+        self.go.add_permits(8);
+    }
+}
+
+fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition::new(name, "A tool.", json!({ "type": "object" }))
+}
+
+fn builder(app: &str, gate: &Gate) -> ActonAIBuilder {
+    let gate = gate.clone();
+    ActonAI::builder()
+        .app_name(app)
+        .provider_client(
+            "mine",
+            ProviderConfig::custom("scripted-model"),
+            Arc::new(ToolCaller),
+        )
+        .with_tool(tool("quick"), |_| async move { Ok(json!("quick")) })
+        .with_tool(tool("slow"), move |_| {
+            let gate = gate.clone();
+            async move {
+                let _ = gate.began.send(());
+                let _go = gate.go.acquire().await;
+                Ok(json!("slow"))
+            }
+        })
+}
+
+/// One turn from beginning to end, as a front end runs it.
+async fn turn(records: &ActorHandle, chat: &Conversation, text: &str) -> (TurnId, Recorded) {
+    let turn = TurnId::new();
+    let ready = records
+        .ask(TurnBegan::new(chat.id().clone(), turn.clone(), text))
+        .await
+        .expect("answered");
+    let options = TurnOptions::new()
+        .turn_id(turn.clone())
+        .record(&ready.recorder.expect("a recorder"));
+    let ending = match chat.send_with(text, options).await {
+        Ok(response) => TurnEnding::answered(&response),
+        Err(error) => TurnEnding::Failed {
+            why: error.to_string(),
+        },
+    };
+    let over = TurnOver::new(chat.id().clone(), turn.clone(), ending);
+    let recorded = records.ask(over).await.expect("answered");
+    assert_eq!(recorded.turn, turn);
+    (turn, recorded.result.expect("a record"))
+}
+
+async fn keep(records: &ActorHandle, chat: &Conversation) {
+    records
+        .ask(KeepConversation::new(chat.id().clone(), "work"))
+        .await
+        .expect("answered");
+}
+
+async fn kept(records: &ActorHandle, chat: &Conversation, turn: &TurnId) -> RecordKept {
+    records
+        .ask(WhenKept::new(chat.id().clone(), turn.clone()))
+        .await
+        .expect("answered")
+}
+
+fn stored(file: &Path) -> RunRecord {
+    let text = std::fs::read(file).expect("the record is on disk");
+    serde_json::from_slice(&text).expect("and reads back")
+}
+
+/// Collects what a front end is told.
+#[acton_actor]
+struct FrontEnd {
+    heard: Vec<(ConversationId, &'static str)>,
+}
+
+#[acton_message]
+struct WhatWasHeard;
+
+#[acton_message]
+struct Heard(Vec<(ConversationId, &'static str)>);
+
+impl Request for WhatWasHeard {
+    type Response = Heard;
+}
+
+async fn front_end(ai: &ActonAI) -> ActorHandle {
+    let mut front_end = ai.runtime().clone().new_actor::<FrontEnd>();
+    front_end.mutate_on_sync::<TurnRecorded>(|actor, ctx| {
+        let of = ctx.message().conversation.clone();
+        actor.model.heard.push((of, "recorded"));
+    });
+    front_end.mutate_on_sync::<RecordKept>(|actor, ctx| {
+        let of = ctx.message().conversation.clone();
+        actor.model.heard.push((of, "kept"));
+    });
+    front_end.mutate_on::<WhatWasHeard>(|actor, ctx| {
+        let heard = Heard(actor.model.heard.clone());
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(heard).await })
+    });
+    front_end.start().await
+}
+
+/// One conversation runs a turn from beginning to end while another is in
+/// the middle of a tool call. Neither waits for the other, and each record
+/// holds its own turn only.
+#[tokio::test]
+async fn two_conversations_at_once_are_recorded_apart() {
+    let (gate, mut begins) = Gate::new();
+    let ai = builder("records-two", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let screen = front_end(&ai).await;
+
+    let one = ai.conversation().system("You are brief.").build().await;
+    let two = ai.conversation().system("You are thorough.").build().await;
+    for chat in [&one, &two] {
+        let about = KeepConversation::new(chat.id().clone(), "work").report_to(&screen);
+        let kept = records.ask(about).await.expect("answered");
+        assert_eq!(kept.folder, folder.path().join(chat.id().to_string()));
+        assert_eq!(kept.last_setup, None);
+    }
+
+    let slow = tokio::spawn({
+        let (records, one) = (records.clone(), one.clone());
+        async move { turn(&records, &one, "slow").await }
+    });
+    begins.recv().await.expect("the slow tool began");
+    let (second, second_recorded) = turn(&records, &two, "quick").await;
+    assert!(!slow.is_finished());
+    assert!(kept(&records, &two, &second).await.result.is_ok());
+
+    // The turn that still runs has a record of how far it is.
+    let running = records
+        .ask(ReadRecord::last(one.id().clone()))
+        .await
+        .expect("answered");
+    let running = running.result.expect("it reads").expect("it is there");
+    assert_eq!(running.record.meta["status"], "running");
+
+    gate.open();
+    let (first, first_recorded) = slow.await.expect("no panic");
+    assert!(kept(&records, &one, &first).await.result.is_ok());
+
+    for (chat, turn, recorded, text) in [
+        (&one, &first, &first_recorded, "slow"),
+        (&two, &second, &second_recorded, "quick"),
+    ] {
+        assert_eq!(recorded.receipt.requests, 2);
+        assert_eq!(recorded.earlier_setup, None);
+        let on_disk = stored(&recorded.file);
+        assert_eq!(on_disk, *recorded.record);
+        assert_eq!(on_disk.meta["status"], "completed");
+        assert_eq!(on_disk.meta["id"], turn.to_string());
+        assert_eq!(on_disk.meta["input"]["stdin"], text);
+        assert_eq!(on_disk.meta["answer"]["text"], "done");
+        assert_eq!(on_disk.tool_calls.len(), 1);
+        assert_eq!(on_disk.tool_calls[0].name, text);
+
+        let listed = records.ask(ListRecords::new(chat.id().clone())).await;
+        let turns: Vec<_> = listed.expect("answered").records;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn, *turn);
+    }
+
+    // The front end heard of both without asking.
+    let Heard(heard) = screen.ask(WhatWasHeard).await.expect("answered");
+    for chat in [&one, &two] {
+        let own: Vec<_> = heard
+            .iter()
+            .filter(|(of, _)| of == chat.id())
+            .map(|(_, what)| *what)
+            .collect();
+        assert_eq!(own, ["recorded", "kept"]);
+    }
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// The setup before a turn is known within a sitting and from disk.
+#[tokio::test]
+async fn a_turns_setup_is_held_against_the_turn_before() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-setup", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = RecordsConfig::new(folder.path());
+    let records = TurnRecords::start(&ai, config.clone()).await;
+    let chat = ai.conversation().system("You are brief.").build().await;
+    keep(&records, &chat).await;
+
+    let (_, first) = turn(&records, &chat, "quick").await;
+    let (last, second) = turn(&records, &chat, "quick").await;
+    assert_eq!(second.earlier_setup.as_ref(), first.receipt.setups.first());
+    assert!(kept(&records, &chat, &last).await.result.is_ok());
+
+    // Taken up again by another actor, once this one has let it go.
+    records
+        .ask(LetGo::new(chat.id().clone()))
+        .await
+        .expect("answered");
+    let again = TurnRecords::start(&ai, config).await;
+    let about = KeepConversation::new(chat.id().clone(), "work");
+    let kept = again.ask(about).await.expect("answered");
+    assert_eq!(kept.last_setup.as_ref(), second.receipt.setups.first());
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// A turn whose conversation is let go of goes on, and leaves the record it
+/// had.
+#[tokio::test]
+async fn letting_go_of_a_conversation_does_not_disturb_its_turn() {
+    let (gate, mut begins) = Gate::new();
+    let ai = builder("records-let-go", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    let id = chat.id().clone();
+    keep(&records, &chat).await;
+
+    let turn = TurnId::new();
+    let began = TurnBegan::new(id.clone(), turn.clone(), "slow");
+    let ready = records.ask(began.clone()).await.expect("answered");
+    let twice = records.ask(began.clone()).await.expect("answered");
+    let twice = twice.recorder.expect_err("one recorder a turn");
+    assert_eq!(twice.kind, RecordsErrorKind::AlreadyBegun);
+
+    let options = TurnOptions::new()
+        .turn_id(turn.clone())
+        .record(&ready.recorder.expect("a recorder"));
+    let running = tokio::spawn({
+        let chat = chat.clone();
+        async move { chat.send_with("slow", options).await }
+    });
+    begins.recv().await.expect("the tool began");
+    records.ask(LetGo::new(id.clone())).await.expect("answered");
+    gate.open();
+    let answer = running.await.expect("no panic").expect("the turn ends");
+    assert_eq!(answer.text, "done");
+
+    let read = records.ask(ReadRecord::of(id.clone(), turn.clone())).await;
+    let left = read.expect("answered").result.expect("it reads");
+    assert_eq!(left.expect("it is there").record.meta["status"], "running");
+
+    // Nothing more is recorded of it.
+    let over = TurnOver::new(id, turn.clone(), TurnEnding::Stopped);
+    let refused = records.ask(over).await.expect("answered").result;
+    assert_eq!(
+        refused.expect_err("it was let go").kind,
+        RecordsErrorKind::ConversationNotKept
+    );
+    let refused = records.ask(began).await.expect("answered").recorder;
+    assert_eq!(
+        refused.expect_err("it was let go").kind,
+        RecordsErrorKind::ConversationNotKept
+    );
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// The record that cannot be written is said to be missing. What it holds
+/// is still told, and the turn is not failed for it.
+#[tokio::test]
+async fn a_record_that_cannot_be_written_is_told_and_nothing_else_fails() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-full", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    // A file where the folder of records would be.
+    let taken = folder.path().join("turns");
+    std::fs::write(&taken, "in the way").expect("a file");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(&taken)).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+
+    let (turn, recorded) = turn(&records, &chat, "quick").await;
+    assert_eq!(recorded.receipt.calls.len(), 1);
+    let refused = kept(&records, &chat, &turn).await.result;
+    assert!(matches!(
+        refused.expect_err("nothing was written").kind,
+        RecordsErrorKind::NotWritten { .. }
+    ));
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Over the limit, the oldest records go. A conversation that is kept is
+/// spared, and one that was let go of is not.
+#[tokio::test]
+async fn older_records_make_room_but_not_those_of_a_kept_conversation() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-room", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = RecordsConfig::new(folder.path()).with_limit_mb(1);
+    let records = TurnRecords::start(&ai, config).await;
+
+    // Padding stands in for a long turn's results.
+    let pad = |recorded: &Recorded| {
+        let mut record = stored(&recorded.file);
+        record.meta["padding"] = json!("x".repeat(700 * 1024));
+        std::fs::write(
+            &recorded.file,
+            serde_json::to_vec(&record).expect("it is JSON"),
+        )
+        .expect("written");
+    };
+    let mut chats = Vec::new();
+    for _ in 0..3 {
+        let chat = ai.conversation().build().await;
+        keep(&records, &chat).await;
+        chats.push(chat);
+    }
+    let mut files = Vec::new();
+    for chat in &chats[..2] {
+        let (turn, recorded) = turn(&records, chat, "quick").await;
+        assert_eq!(kept(&records, chat, &turn).await.removed, 0);
+        pad(&recorded);
+        files.push(recorded.file);
+    }
+
+    // Both are kept, so nothing goes though they are over the limit.
+    let (last, _) = turn(&records, &chats[2], "quick").await;
+    assert_eq!(kept(&records, &chats[2], &last).await.removed, 0);
+
+    records
+        .ask(LetGo::new(chats[1].id().clone()))
+        .await
+        .expect("answered");
+    let (last, _) = turn(&records, &chats[2], "quick").await;
+    let made = kept(&records, &chats[2], &last).await;
+    assert_eq!(made.removed, 1);
+    assert!(made.removed_bytes > 700 * 1024);
+    assert!(files[0].exists(), "the older one is of a kept conversation");
+    assert!(!files[1].exists());
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Without a desk, a call is ruled on by the tool policy or by the
+/// application's own hook, and the record says which.
+#[tokio::test]
+async fn a_record_tells_a_rule_from_the_applications_own_decision() {
+    let (gate, _begins) = Gate::new();
+    let policy = ToolPolicy::new()
+        .deny(["slow"])
+        .on_approval(|_| async { acton_ai::policy::ApprovalDecision::Approve });
+    let ai = builder("records-rule", &gate)
+        .tool_policy(policy)
+        .launch()
+        .await
+        .expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+
+    let (_, denied) = turn(&records, &chat, "slow").await;
+    let call = &denied.receipt.calls[0];
+    assert_eq!((call.decided_by, call.ran), (Some(DecidedBy::Rule), false));
+    let (_, allowed) = turn(&records, &chat, "quick").await;
+    let call = &allowed.receipt.calls[0];
+    assert_eq!(
+        (call.decided_by, call.ran),
+        (Some(DecidedBy::Program), true)
+    );
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Answers every question with yes, or with no from the second one on.
+#[acton_actor]
+struct Person {
+    asked: usize,
+}
+
+/// With a desk, the record says what the person answered. It also keeps the
+/// provider's key out, wherever a tool printed it.
+#[tokio::test]
+async fn a_record_says_what_the_person_answered_and_holds_no_key() {
+    const KEY: &str = "sk-test-0123456789abcdef";
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", json!({"path": "a", "content": KEY})),
+        Round::text("done"),
+        Round::tool_call("call_2", "write_file", json!({"path": "b", "content": "b"})),
+        Round::text("done"),
+        // A server that numbers its calls afresh in every reply.
+        Round::tool_call("call_1", "read_file", json!({"path": "a"})),
+        Round::tool_call("call_1", "write_file", json!({"path": "c", "content": "c"})),
+        Round::text("done"),
+    ])
+    .await;
+    let config: ActonAIConfig = toml::from_str(&format!(
+        "default_provider = \"mock\"\n{}\napi_key = \"{KEY}\"\n[sandbox]\nenabled = false\n",
+        server.provider_toml("mock", "mock-model").trim_end()
+    ))
+    .expect("it parses");
+    let work = tempfile::tempdir().expect("a folder");
+    let approvals = Approvals::as_configured();
+    let ai = ActonAI::builder()
+        .app_name("records-person")
+        .with_safe_defaults(
+            config,
+            SafeDefaults::new(work.path()).ask_through(&approvals),
+        )
+        .expect("the defaults apply")
+        .launch()
+        .await
+        .expect("launches");
+    let mut person = ai.runtime().clone().new_actor::<Person>();
+    person.mutate_on::<Question>(|actor, ctx| {
+        actor.model.asked += 1;
+        let answer = if actor.model.asked == 1 {
+            Answer::Yes
+        } else {
+            Answer::No
+        };
+        let ticket = ctx.message().ticket;
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(Answered { ticket, answer }).await })
+    });
+    let person = person.start().await;
+    approvals.staff(&person).await;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+
+    // Changed after the launch: a record has what its turn ran under.
+    let window = SettingChange::set(["providers", "mock", "context_window_tokens"], 16_384);
+    let changed = ai
+        .change_settings(ChangeSettings::for_this_run([window], Caller::Person))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(changed, SettingsOutcome::Changed { .. }),
+        "{changed:?}"
+    );
+
+    let (read, declined) = ((DecidedBy::ReadOnly, true), (DecidedBy::Declined, false));
+    for calls in [
+        &[(DecidedBy::Person, true)][..],
+        &[declined],
+        &[read, declined],
+    ] {
+        let (turn, recorded) = turn(&records, &chat, "please").await;
+        let said: Vec<_> = recorded.receipt.calls.iter().collect();
+        assert_eq!(said.len(), calls.len());
+        for (call, (by, ran)) in said.iter().zip(calls) {
+            assert_eq!((call.decided_by, call.ran), (Some(*by), *ran));
+        }
+        let file = kept(&records, &chat, &turn)
+            .await
+            .result
+            .expect("it was written");
+        assert_eq!(stored(&file).tool_calls[0].answered, Some(calls[0].0));
+        let ran_under = &stored(&file).meta["config"]["effective"];
+        let provider = &ran_under["providers"]["mock"];
+        assert_eq!(provider["context_window_tokens"], 16_384);
+        let text = std::fs::read_to_string(&file).expect("it reads");
+        assert!(!text.contains(KEY));
+        assert!(text.contains("\"approval\":\"ask\"") || text.contains("\"approval\": \"ask\""));
+    }
+    ai.shutdown().await.expect("a clean shutdown");
+}

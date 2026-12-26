@@ -5,42 +5,6 @@
 //! says so to the person, and in the run record.
 
 use crate::memory::{MemoryNews, MemoryTold};
-use serde::{Deserialize, Serialize};
-
-/// What a run record says about the memory a run used.
-///
-/// Enough to tell whether two runs were told the same things: the project,
-/// which facts, and a fingerprint of the text. The text itself is in the
-/// record's first request, as part of the system prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryUse {
-    /// The project whose facts were loaded.
-    pub project: String,
-    /// The IDs of the facts the run was told, in the order they appeared.
-    pub facts: Vec<String>,
-    /// How many of the project's facts did not fit and were left out.
-    pub omitted: usize,
-    /// BLAKE3 of the text added to the system prompt, in hex: the same
-    /// fingerprint an instruction file gets.
-    pub content_hash: String,
-    /// Whether the run could change what is saved. `false` for a run that
-    /// was only told the facts.
-    pub writable: bool,
-}
-
-impl MemoryUse {
-    /// What the run record says about what a run was told.
-    #[must_use]
-    pub(crate) fn of(told: &MemoryTold) -> Self {
-        Self {
-            project: told.project.clone(),
-            facts: told.facts.iter().map(|fact| fact.id.to_string()).collect(),
-            omitted: told.left_out,
-            content_hash: told.content_hash.clone(),
-            writable: told.writable,
-        }
-    }
-}
 
 const fn facts(n: usize) -> &'static str {
     if n == 1 {
@@ -96,6 +60,7 @@ pub(crate) fn news(news: &MemoryNews) -> String {
 mod tests {
     use super::*;
     use crate::memory::{Fact, FactOrigin, FactSource};
+    use crate::record::MemoryUse;
     use crate::types::MemoryId;
 
     fn fact(content: &str) -> Fact {
