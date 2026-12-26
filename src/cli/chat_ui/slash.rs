@@ -60,13 +60,24 @@ pub fn parse(input: &str) -> SlashAction<'_> {
     let cmd = trimmed.split_whitespace().next().unwrap_or("/");
     let rest = trimmed[cmd.len()..].trim();
     match cmd {
+        // `/help NAME` is a question about a command, and the help answers
+        // it.
         "/help" | "/?" => SlashAction::Help,
-        "/clear" => SlashAction::Clear,
-        "/history" => SlashAction::History,
-        "/retry" => SlashAction::Retry,
+        // None of these takes anything, so none of them acts on anything
+        // but the bare command. `/clear --help` is a question, not a wish
+        // to lose the conversation, `/history 10` would list everything,
+        // and a `/retry` or `/exit` with words after it was meant as
+        // something this chat does not do.
+        "/clear" if rest.is_empty() => SlashAction::Clear,
+        "/history" if rest.is_empty() => SlashAction::History,
+        "/retry" if rest.is_empty() => SlashAction::Retry,
+        "/receipt" if rest.is_empty() => SlashAction::Receipt,
+        "/clear" => SlashAction::TakesNothing(CLEAR_USAGE),
+        "/history" => SlashAction::TakesNothing(HISTORY_USAGE),
+        "/retry" => SlashAction::TakesNothing(RETRY_USAGE),
+        "/receipt" => SlashAction::TakesNothing(RECEIPT_USAGE),
         "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
         "/model" | "/provider" => SlashAction::Model(rest),
-        "/receipt" => SlashAction::Receipt,
         "/case" => SlashAction::Case(rest),
         "/context" => SlashAction::Context(rest),
         "/again" => SlashAction::Again(rest),
@@ -77,10 +88,31 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/logout" if rest.is_empty() => SlashAction::Logout,
         "/login" => SlashAction::TakesNothing(LOGIN_USAGE),
         "/logout" => SlashAction::TakesNothing(LOGOUT_USAGE),
-        "/exit" | "/quit" | "/q" => SlashAction::Exit,
+        "/exit" | "/quit" | "/q" if rest.is_empty() => SlashAction::Exit,
+        "/exit" | "/quit" | "/q" => SlashAction::TakesNothing(EXIT_USAGE),
         other => SlashAction::Unknown(other),
     }
 }
+
+/// What `/clear` is told when it is given anything.
+pub const CLEAR_USAGE: &str = "/clear clears the conversation history. It takes nothing after \
+     it, and nothing was cleared.";
+
+/// What `/history` is told when it is given anything.
+pub const HISTORY_USAGE: &str =
+    "/history lists every message in this session. It takes nothing after it.";
+
+/// What `/retry` is told when it is given anything.
+pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
+     it, and nothing was sent.";
+
+/// What `/receipt` is told when it is given anything.
+pub const RECEIPT_USAGE: &str =
+    "/receipt shows what the last turn took and where its record is. It takes nothing after it.";
+
+/// What `/exit` is told when it is given anything.
+pub const EXIT_USAGE: &str =
+    "/exit ends the session. It takes nothing after it, so the chat is still open.";
 
 /// What `/login` is told when it is given anything.
 pub const LOGIN_USAGE: &str =
@@ -221,11 +253,35 @@ mod tests {
     }
 
     #[test]
-    fn extra_args_are_ignored_at_parse_time() {
-        // `/clear --force` still resolves to Clear; the dispatcher decides
-        // whether to consume the args.
-        assert_eq!(parse("/clear --force"), SlashAction::Clear);
-        assert_eq!(parse("/history 10"), SlashAction::History);
+    fn a_command_that_takes_nothing_acts_only_when_bare() {
+        let commands = [
+            ("/clear", SlashAction::Clear, CLEAR_USAGE),
+            ("/history", SlashAction::History, HISTORY_USAGE),
+            ("/retry", SlashAction::Retry, RETRY_USAGE),
+            ("/receipt", SlashAction::Receipt, RECEIPT_USAGE),
+            ("/exit", SlashAction::Exit, EXIT_USAGE),
+            ("/quit", SlashAction::Exit, EXIT_USAGE),
+            ("/q", SlashAction::Exit, EXIT_USAGE),
+        ];
+        for (command, bare, usage) in commands {
+            assert_eq!(parse(&format!("  {command}  ")), bare, "{command}");
+            for asked in ["--help", "help", "-h", "--force", "10", "all of it"] {
+                assert_eq!(
+                    parse(&format!("{command} {asked}")),
+                    SlashAction::TakesNothing(usage),
+                    "{command} {asked}"
+                );
+            }
+            // The line names the command's main spelling and says that
+            // nothing follows it.
+            assert!(usage.contains("It takes nothing after it"), "{usage}");
+        }
+    }
+
+    #[test]
+    fn help_about_a_command_is_the_help() {
+        assert_eq!(parse("/help clear"), SlashAction::Help);
+        assert_eq!(parse("/? /retry"), SlashAction::Help);
     }
 
     #[test]
