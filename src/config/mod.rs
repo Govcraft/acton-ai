@@ -90,7 +90,10 @@ mod types;
 // Re-export file loading functions
 pub use file::{from_path, from_str, load, search_paths, xdg_config_dir};
 
-pub use keeper::{ReadSettings, Setting, Settings};
+pub use keeper::{
+    Caller, ChangeSettings, ConfigChanged, KeepSetting, ReadSettings, Setting, SettingChange,
+    Settings, SettingsOutcome,
+};
 
 // Re-export types
 pub use types::{

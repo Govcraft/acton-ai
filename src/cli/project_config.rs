@@ -234,7 +234,7 @@ pub(crate) const CLASSES: &[(&str, Class)] = &[
 
 /// What the rule says about the key at `path`, when the configuration has
 /// such a key.
-fn class_of(path: &[String]) -> Option<Class> {
+pub(crate) fn class_of(path: &[String]) -> Option<Class> {
     CLASSES.iter().find_map(|(pattern, class)| {
         let mut wanted = pattern.split('.');
         let mut given = path.iter();

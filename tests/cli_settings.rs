@@ -489,7 +489,7 @@ mod in_a_chat {
         );
         assert!(
             !config(dir.path()).contains("temperature"),
-            "the next chat starts without it"
+            "the next chat starts without it: {drawn}"
         );
     }
 
