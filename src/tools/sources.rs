@@ -29,6 +29,10 @@ const WEB_FETCH_TOOL: &str = "web_fetch";
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum HowRead {
+    /// A service was asked about the thing and had no answer: GitHub has
+    /// no release for a repository, or did not reply. No page was opened,
+    /// so none failed to open.
+    NoAnswer,
     /// A search returned the page with a sentence or two of it. The page
     /// itself was not opened.
     ExcerptOnly,
@@ -47,6 +51,7 @@ impl HowRead {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
+            Self::NoAnswer => "no answer",
             Self::ExcerptOnly => "excerpt only",
             Self::FailedToOpen => "failed to open",
             Self::ReadInPart => "read in part",
@@ -189,6 +194,7 @@ fn from_calls<'a>(calls: impl Iterator<Item = Call<'a>>) -> Vec<Source> {
                         let text = |key: &str| release.get(key).and_then(Value::as_str);
                         let title = match (text("repository"), text("tag")) {
                             (Some(repository), Some(tag)) => Some(format!("{repository} {tag}")),
+                            (Some(repository), None) => Some(format!("{repository} tags")),
                             _ => None,
                         };
                         let how = match text("notes_read") {
@@ -198,8 +204,10 @@ fn from_calls<'a>(calls: impl Iterator<Item = Call<'a>>) -> Vec<Source> {
                         note(url, title.as_deref(), how);
                     }
                     None => {
+                        // GitHub's API was asked, not a page. The
+                        // repository's page may open perfectly well.
                         if let Some(page) = asked.and_then(release_page) {
-                            note(&page, None, HowRead::FailedToOpen);
+                            note(&page, Some("latest release"), HowRead::NoAnswer);
                         }
                     }
                 }
@@ -277,11 +285,10 @@ mod tests {
             Some("tokio-rs/tokio tokio-1.55.0")
         );
         assert_eq!(found[0].how, HowRead::ReadInPart);
-        assert_eq!(
-            found[1].url,
-            "https://github.com/python/cpython/releases/latest"
-        );
-        assert_eq!(found[1].how, HowRead::FailedToOpen);
+        assert_eq!(found[1].url, "https://github.com/python/cpython");
+        assert_eq!(found[1].title.as_deref(), Some("latest release"));
+        assert_eq!(found[1].how, HowRead::NoAnswer);
+        assert_eq!(HowRead::NoAnswer.to_string(), "no answer");
     }
 
     fn how(found: &[Source], url: &str) -> HowRead {

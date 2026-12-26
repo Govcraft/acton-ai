@@ -576,8 +576,9 @@ for source in sources(&response.tool_calls) {
 | `ReadInPart` | `read in part` | A fetch stopped at its limit, or a search sent the start of the page |
 | `FailedToOpen` | `failed to open` | A fetch failed, or came back with nothing to read |
 | `ExcerptOnly` | `excerpt only` | A search listed the page and nothing opened it |
+| `NoAnswer` | `no answer` | `latest_release` asked GitHub about a repository and got no release, or no reply |
 
-A page that appears more than once is listed with the most that happened to it, in that order. Addresses that differ only by a fragment or a closing slash are one page. `sources_recorded` gives the same list from a run record's `tool_calls`, for a turn shown again later. Only the built-in `web_search` and `web_fetch` are read; tools from MCP servers are not. `Source` and `HowRead` serialize, with `how` as `read`, `read_in_part`, `failed_to_open` or `excerpt_only`.
+A page that appears more than once is listed with the most that happened to it, in that order. Addresses that differ only by a fragment or a closing slash are one page. `sources_recorded` gives the same list from a run record's `tool_calls`, for a turn shown again later. Only the built-in `web_search`, `web_fetch` and `latest_release` are read; tools from MCP servers are not. `Source` and `HowRead` serialize, with `how` as `read`, `read_in_part`, `failed_to_open`, `excerpt_only` or `no_answer`.
 
 
 ---

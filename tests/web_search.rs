@@ -508,3 +508,44 @@ async fn a_search_for_a_version_names_the_release_tool_when_it_is_offered() {
     let said = notice(searxng(), "latest tokio version").await;
     assert!(!said.contains("latest_release"), "{said}");
 }
+
+/// A search for the news is one for the last week: the service is asked
+/// for that, and a result it sends anyway that is older is left out and
+/// counted. Another search keeps its old results.
+#[tokio::test]
+async fn a_search_for_the_news_asks_for_the_last_week_and_leaves_out_older_results() {
+    let (url, asked) = search_service(StatusCode::OK, searxng_answer()).await;
+    let tool = WebSearchTool::with_provider(SearchProvider::SearXng { url });
+
+    // The stand-in's dated result is from 2026-12-10, more than a week
+    // before any day this can run on.
+    let news = tool
+        .execute(json!({ "query": "rust headlines" }))
+        .await
+        .expect("a search");
+    let results = news["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "{news}");
+    assert_eq!(results[0]["published"], "unknown");
+    let note = news["note"].as_str().expect("a note");
+    assert!(
+        note.contains("1 of 2 results were dated more than a week ago"),
+        "{note}"
+    );
+
+    let plain = tool
+        .execute(json!({ "query": "rust release" }))
+        .await
+        .expect("a search");
+    assert_eq!(plain["results"].as_array().map(Vec::len), Some(2));
+    assert!(plain.get("note").is_none());
+
+    assert_eq!(
+        *asked.lock().expect("the record"),
+        // SearXNG has no week, so a week is asked for as a month. The
+        // tool still leaves out what is older than a week.
+        [
+            "q=rust+headlines&format=json&time_range=month",
+            "q=rust+release&format=json"
+        ]
+    );
+}
