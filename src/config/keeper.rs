@@ -2504,8 +2504,7 @@ temperature = 1.0
             [SettingChange::set(["context", "keep_recent_turns"], "many")],
             Caller::Person,
         );
-        let SettingsOutcome::Refused { why } = keeper.ask(unlisted).await.expect("answered")
-        else {
+        let SettingsOutcome::Refused { why } = keeper.ask(unlisted).await.expect("answered") else {
             panic!("a value of the wrong kind is refused");
         };
         assert!(why.contains("does not fit"), "{why}");
@@ -2602,19 +2601,43 @@ PATH = "/usr/bin"
 
         let local = |field: &'static str| ["providers", "local", field];
         for (change, takes) in [
-            (SettingChange::set(local("temperature"), 5.0), "a number from 0 to 2"),
-            (SettingChange::set(local("temperature"), -0.1), "a number from 0 to 2"),
-            (SettingChange::set(local("temperature"), "warm"), "a number from 0 to 2"),
-            (SettingChange::set(local("max_tokens"), 0), "a whole number from 1 to"),
+            (
+                SettingChange::set(local("temperature"), 5.0),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("temperature"), -0.1),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("temperature"), "warm"),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("max_tokens"), 0),
+                "a whole number from 1 to",
+            ),
             (
                 SettingChange::set(local("context_window_tokens"), 12),
                 "a whole number from 1,024 to",
             ),
             (SettingChange::set(["default_provider"], "nobody"), "one of"),
-            (SettingChange::set(["budget", "total_usd"], 0.0), "above zero"),
-            (SettingChange::set(["budget", "total_usd"], -3.0), "above zero"),
-            (SettingChange::set(["defaults", "max_tool_rounds"], 0), "from 1 to 100,000"),
-            (SettingChange::set(["cli", "record_chat_max_mb"], 9_999_999), "from 0 to"),
+            (
+                SettingChange::set(["budget", "total_usd"], 0.0),
+                "above zero",
+            ),
+            (
+                SettingChange::set(["budget", "total_usd"], -3.0),
+                "above zero",
+            ),
+            (
+                SettingChange::set(["defaults", "max_tool_rounds"], 0),
+                "from 1 to 100,000",
+            ),
+            (
+                SettingChange::set(["cli", "record_chat_max_mb"], 9_999_999),
+                "from 0 to",
+            ),
             (
                 SettingChange::set(["providers", "claude", "reasoning_effort"], "high"),
                 "carry no reasoning effort",
@@ -2672,11 +2695,18 @@ PATH = "/usr/bin"
         );
         // Taking a setting out goes back to its default, whatever it was.
         let unset = ChangeSettings::for_this_run(
-            [SettingChange::unset(["providers", "claude", "reasoning_effort"])],
+            [SettingChange::unset([
+                "providers",
+                "claude",
+                "reasoning_effort",
+            ])],
             Caller::Person,
         );
         let outcome = keeper.ask(unset).await.expect("answered");
-        assert!(matches!(outcome, SettingsOutcome::Changed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

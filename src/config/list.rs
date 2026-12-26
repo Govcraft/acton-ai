@@ -392,10 +392,8 @@ impl SettingKind {
                 if choices.iter().any(|choice| &choice.value == value) {
                     return Ok(());
                 }
-                let labels: Vec<&str> = choices
-                    .iter()
-                    .map(|choice| choice.label.as_str())
-                    .collect();
+                let labels: Vec<&str> =
+                    choices.iter().map(|choice| choice.label.as_str()).collect();
                 takes(format!("one of {}", labels.join(", ")))
             }
             Self::Whole { least, most } => {
