@@ -192,6 +192,7 @@ pub struct ActonAIConfig {
 /// provider = "brave"            # duckduckgo (default), brave, tavily, searxng
 /// api_key_env = "BRAVE_API_KEY" # the default for brave; TAVILY_API_KEY for tavily
 /// max_results = 8
+/// latest_release = false        # do not offer the tool that asks GitHub
 ///
 /// # A SearXNG server of your own:
 /// # provider = "searxng"
@@ -223,6 +224,12 @@ pub struct WebSearchFileConfig {
     /// Kept between 1 and 20. 8 when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<usize>,
+
+    /// Whether the model is offered `latest_release`, which reads a
+    /// project's latest release from GitHub's public API. On when unset.
+    /// The tool is also left out when `web_fetch` is denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_release: Option<bool>,
 }
 
 /// Checkpoint settings loaded from `[checkpoint]` in TOML.

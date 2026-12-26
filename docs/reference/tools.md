@@ -24,10 +24,13 @@ Use `.with_builtin_tools(&["read_file", "glob"])` on the builder to select indiv
 | `calculate` | Evaluate mathematical expressions |
 | `web_fetch` | Fetch content from URLs |
 | `web_search` | Search the web for titles, addresses and excerpts |
+| `latest_release` | The latest release of a project on GitHub |
 | `get_context_remaining` | Estimate how much of the conversation context window remains |
 | `update_plan` | Record the plan for the current task and its progress |
 
 `web_search` is how a model finds something it has no address for. It returns `{query, provider, today, results: [{title, url, snippet, published, age?, page?, page_read?}]}`, and the model reads a result in full with `web_fetch`. `published` is `unknown` when the service gave no date, and `age` counts it from `today`. `domains` limits a search to named sites, and `newest` puts dated results newest first, as does a query that asks for the latest of something. With Tavily two results carry up to 2,500 characters of their page's own text as `page`. It asks Brave or Tavily when their key is in the environment, the service `[web_search]` names when there is one, and otherwise DuckDuckGo, which refuses programs after a few searches; see [Web search](cli.md#web-search). The model's queries are sent to that service.
+
+`latest_release` takes `repository` as `owner/name` and returns `{repository, tag, title?, url, today, published, age?, notes?, notes_read, notice}` from GitHub's public API, without a key. It is the tool for "what is the latest version of X", where a search is often a release behind. It asks only `api.github.com`, runs without approval, and is left out when `[web_search] latest_release = false` or when the policy denies `web_fetch`; see [The latest release of a project](cli.md#the-latest-release-of-a-project).
 
 `web_fetch` returns a page's main content without its menus, 20,000 characters at a time: `read` says `whole` or `part`, and `next_start` is the `start` for the next piece. It does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help and not to answer as if the page had been read. So does one with fewer than 1,000 readable characters when they ask for JavaScript or are under a hundredth of the download. The result gives the address the request ended at as `url`, and of the response's headers only `content-type`, `last-modified`, `location` and `retry-after`.
 

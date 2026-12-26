@@ -551,6 +551,41 @@ A page that `web_fetch` gets back nearly empty, because it is drawn by
 JavaScript or refuses programs, is reported to the model as such, with a
 note that fetching it again will not help.
 
+### The latest release of a project
+
+A search answers "what is the latest version of X" from whatever pages rank
+well, and those are often a release behind. So the model also has
+`latest_release`. Given a GitHub repository, such as `tokio-rs/tokio`, it
+asks GitHub for that project's latest release and returns the version tag,
+the date and how long ago that is, the release's address and up to 2,000
+characters of its notes. Pre-releases and drafts are not counted. A search
+for a version ends with one line that points the model to this tool.
+
+**What leaves the machine.** One request to `api.github.com` that names the
+repository, and nothing else. No key or token is sent, even when the
+environment holds a GitHub one. The tool builds the address itself from a
+name it has checked against GitHub's naming rules, asks no other host, and
+follows a redirect only on GitHub's own host, which is what a renamed
+repository answers with. It runs without asking, like `web_search`, and the
+chat's row for the call names the repository and GitHub.
+
+**When it is not offered.** With `latest_release = false` under
+`[web_search]`. When `[tool_policy]` denies `web_fetch` or `latest_release`.
+In a job or eval, unless its `tools` list names `latest_release`. A
+project's own `acton-ai.toml` can turn it off but needs your agreement to
+turn it on.
+
+```toml
+[web_search]
+latest_release = false
+```
+
+**Limits.** GitHub allows 60 such requests an hour from one address. Over
+that, or when GitHub does not answer within 8 seconds, the model is told to
+search instead. A project that only tags its versions and publishes no
+releases on GitHub, such as CPython, has no answer here, and the model is
+told that too.
+
 ## Today's date
 
 A model takes the end of its training data for the present. Asked the date it

@@ -24,6 +24,7 @@
 //! ### Web Tools
 //! - **web_fetch**: Fetch content from URLs
 //! - **web_search**: Search the web for titles, addresses and excerpts
+//! - **latest_release**: The latest release of a project on GitHub
 //!
 //! ### Introspection Tools
 //! - **get_context_remaining**: Report the conversation's context-window budget
@@ -76,6 +77,7 @@ mod expression;
 mod get_context_remaining;
 mod glob;
 mod grep;
+mod latest_release;
 mod list_directory;
 mod read_file;
 mod search;
@@ -101,6 +103,8 @@ pub(crate) use get_context_remaining::inject_context_state;
 pub use get_context_remaining::{GetContextRemainingTool, GET_CONTEXT_REMAINING_TOOL};
 pub use glob::GlobTool;
 pub use grep::GrepTool;
+pub(crate) use latest_release::release_page;
+pub use latest_release::{LatestReleaseTool, LATEST_RELEASE_TOOL};
 pub use list_directory::ListDirectoryTool;
 pub use read_file::ReadFileTool;
 pub(crate) use update_plan::mark_unchanged_plan;
@@ -268,6 +272,11 @@ impl BuiltinTools {
             Box::new(WebSearchTool::new()),
         );
         registry.register(
+            LATEST_RELEASE_TOOL,
+            LatestReleaseTool::config(),
+            Box::new(LatestReleaseTool::new()),
+        );
+        registry.register(
             GET_CONTEXT_REMAINING_TOOL,
             GetContextRemainingTool::config(),
             Box::new(GetContextRemainingTool::new()),
@@ -337,6 +346,7 @@ impl BuiltinTools {
             "calculate",
             "web_fetch",
             WEB_SEARCH_TOOL,
+            LATEST_RELEASE_TOOL,
             GET_CONTEXT_REMAINING_TOOL,
             "update_plan",
         ]
@@ -389,6 +399,20 @@ impl BuiltinTools {
         }
     }
 
+    /// Gives the release tool the runtime's clock, when the tool is among
+    /// these.
+    pub fn set_latest_release(&mut self, tool: LatestReleaseTool) {
+        if let Some(executor) = self.executors.get_mut(LATEST_RELEASE_TOOL) {
+            *executor = Arc::new(Box::new(tool));
+        }
+    }
+
+    /// Takes a tool out, so that it is neither offered nor run.
+    pub(crate) fn remove(&mut self, name: &str) {
+        self.configs.remove(name);
+        self.executors.remove(name);
+    }
+
     /// Internal method to register a tool.
     fn register(&mut self, name: &str, config: ToolConfig, executor: BoxedToolExecutor) {
         self.configs.insert(name.to_string(), config);
@@ -417,6 +441,7 @@ pub fn get_tool_definition(tool_name: &str) -> Result<ToolDefinition, ToolError>
         "calculate" => Ok(CalculateTool::config().definition),
         "web_fetch" => Ok(WebFetchTool::config().definition),
         WEB_SEARCH_TOOL => Ok(WebSearchTool::config().definition),
+        LATEST_RELEASE_TOOL => Ok(LatestReleaseTool::config().definition),
         GET_CONTEXT_REMAINING_TOOL => Ok(GetContextRemainingTool::config().definition),
         "update_plan" => Ok(UpdatePlanTool::config().definition),
         _ => Err(ToolError::not_found(tool_name)),
@@ -459,7 +484,7 @@ mod tests {
     #[test]
     fn builtin_tools_all_creates_all_tools() {
         let tools = BuiltinTools::all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
 
         for name in BuiltinTools::available() {
             assert!(
@@ -492,7 +517,7 @@ mod tests {
     #[test]
     fn builtin_tools_available_returns_all_names() {
         let names = BuiltinTools::available();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
 
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"write_file"));
@@ -511,14 +536,14 @@ mod tests {
     fn builtin_tools_configs_iterator() {
         let tools = BuiltinTools::all();
         let configs: Vec<_> = tools.configs().collect();
-        assert_eq!(configs.len(), 12);
+        assert_eq!(configs.len(), 13);
     }
 
     #[test]
     fn builtin_tools_executors_iterator() {
         let tools = BuiltinTools::all();
         let executors: Vec<_> = tools.executors().collect();
-        assert_eq!(executors.len(), 12);
+        assert_eq!(executors.len(), 13);
     }
 
     #[test]

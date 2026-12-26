@@ -449,6 +449,20 @@ impl JobPlan {
                 .deny
                 .push(crate::tools::builtins::WEB_SEARCH_TOOL.to_string());
         }
+        // The same for the tool that asks GitHub for a project's latest
+        // release: what it returns changes the day a project publishes.
+        let asks_for_releases = job.tools.as_ref().is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name == crate::tools::builtins::LATEST_RELEASE_TOOL)
+        });
+        if !asks_for_releases {
+            loaded_config
+                .tool_policy
+                .get_or_insert_with(Default::default)
+                .deny
+                .push(crate::tools::builtins::LATEST_RELEASE_TOOL.to_string());
+        }
 
         // A job is sent the same prompt on any day unless the run asks for
         // the date. Settled on the config so that it holds for the agents

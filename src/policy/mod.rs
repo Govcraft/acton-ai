@@ -190,6 +190,12 @@ impl ToolPolicy {
     }
 
     /// Whether a tool can be offered before any call has been proposed.
+    /// Whether the deny list refuses this tool, whatever the allow list
+    /// says. A tool an allow list merely leaves out is not denied.
+    pub(crate) fn denies_name(&self, tool_name: &str) -> bool {
+        rules::evaluate_name(None, &self.deny, tool_name).is_err()
+    }
+
     pub(crate) fn permits_name(&self, tool_name: &str) -> bool {
         rules::evaluate_name(self.allow.as_deref(), &self.deny, tool_name).is_ok()
     }
