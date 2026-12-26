@@ -645,8 +645,9 @@ impl ConfigKeeper {
                 .changes
                 .iter()
                 .flat_map(|one| touched(one, &held))
-                .filter(|key| {
-                    is_the_persons(key) || (change.by == Caller::Model && measures_the_model(key))
+                .filter(|key| match change.by {
+                    Caller::Model => !model_may_propose(key),
+                    _ => is_the_persons(key),
                 })
                 .map(|key| format!("`{}`", key.join(".")))
                 .collect();
@@ -1041,6 +1042,24 @@ fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// The keys a model may ask to have changed, and no others: how hard it
+/// thinks and how freely it samples, for a provider that is configured.
+///
+/// The list is short on purpose and grows key by key. Everything else is
+/// refused for [`Caller::Model`], whatever the tool that asked looks
+/// like: what holds the model back, what decides where a conversation is
+/// sent, what its work costs and how it is counted. A front end that
+/// lets a model propose a change puts the proposal to a person first;
+/// this list is what stands when it does not.
+pub(crate) fn model_may_propose(key: &[String]) -> bool {
+    let parts: Vec<&str> = key.iter().map(String::as_str).collect();
+    matches!(
+        parts.as_slice(),
+        ["providers", _, "reasoning_effort" | "temperature"]
+    ) && !is_the_persons(key)
+        && !measures_the_model(key)
 }
 
 /// Whether `key` decides how the model's own work is counted or what is
@@ -2769,19 +2788,36 @@ PATH = "/usr/bin"
             }
         }
 
-        // What is free stays free, also on a provider far away.
-        let free = ChangeSettings::for_this_run(
-            [
-                SettingChange::set(["providers", "cloud", "temperature"], 0.2),
-                SettingChange::set(["context", "keep_recent_turns"], 4),
-            ],
-            Caller::Model,
-        );
-        let outcome = keeper.ask(free).await.expect("answered");
-        assert!(
-            matches!(outcome, SettingsOutcome::Changed { .. }),
-            "{outcome:?}"
-        );
+        // What is free stays free for a program, and the model has its
+        // own short list, also on a provider far away.
+        let sampling = [
+            SettingChange::set(["providers", "cloud", "temperature"], 0.2),
+            SettingChange::set(["providers", "cloud", "reasoning_effort"], "low"),
+        ];
+        let free = [SettingChange::set(["context", "keep_recent_turns"], 4)];
+        for (changes, by) in [
+            (sampling.to_vec(), Caller::Model),
+            (free.to_vec(), Caller::Program),
+        ] {
+            let outcome = keeper
+                .ask(ChangeSettings::for_this_run(changes, by))
+                .await
+                .expect("answered");
+            assert!(
+                matches!(outcome, SettingsOutcome::Changed { .. }),
+                "{outcome:?}"
+            );
+        }
+        // Off its list the model is refused, loosening or not.
+        for change in [
+            SettingChange::set(["context", "keep_recent_turns"], 4),
+            SettingChange::set(["providers", "local", "model"], "another"),
+            SettingChange::set(["providers", "local", "max_tokens"], 64),
+            SettingChange::set(["cli", "suggestions"], false),
+        ] {
+            let why = refused(&keeper, change, Caller::Model).await;
+            assert!(why.contains("for a person to change"), "{why}");
+        }
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
