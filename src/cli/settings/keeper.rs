@@ -192,6 +192,14 @@ fn is_unseen(c: char) -> bool {
     )
 }
 
+/// The settings a model may ask to have changed, each by the name the
+/// tool's description gives it.
+pub(crate) const MAY_PROPOSE: [(Id, &str); 3] = [
+    (Id::Effort, "reasoning effort"),
+    (Id::Temperature, "temperature"),
+    (Id::Provider, "provider"),
+];
+
 /// What a model is told when the person said no.
 const DECLINED: &str = "The person said no. Nothing changed. Do not propose this again \
                         unless they ask for it. Tell them that they said no and nothing \
@@ -540,7 +548,7 @@ impl Keeper {
             Some(Live::Effort(_) | Live::Temperature(_)) => false,
             Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => true,
         };
-        let asks = matches!(proposal.id, Id::Effort | Id::Temperature | Id::Provider);
+        let asks = MAY_PROPOSE.iter().any(|(id, _)| *id == proposal.id);
         if !asks || elsewhere || proposal.loosens.is_some() {
             return Err(self.for_the_person(Some(proposal.id), &ask.named, &ask.value));
         }

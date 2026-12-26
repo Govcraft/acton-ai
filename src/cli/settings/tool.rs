@@ -50,9 +50,11 @@ fn definition() -> ToolDefinition {
                       running on, the session, provider, model, approval mode, sandbox and the \
                       rest, each with where its value came from. Use it for any question about \
                       acton-ai's settings or its config file, instead of searching for files: \
-                      a config file in the workspace may not be the one in use. To change \
-                      any setting the person asks about, call it with `propose`: it asks \
-                      them, or tells you the command for them to type."
+                      a config file in the workspace may not be the one in use. With \
+                      `propose` it asks the person to change your reasoning effort, \
+                      temperature or provider. For any other setting they want changed, \
+                      such as the sandbox or the approval mode, call it with `propose` too: \
+                      it tells you the command for them to type."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -319,11 +321,24 @@ mod tests {
         assert_eq!(no["answer"], "The person said no.");
     }
 
+    /// Without a setting's name here, a model asked to change that setting
+    /// did not call the tool at all.
+    #[test]
+    fn the_description_names_every_setting_the_model_may_propose() {
+        let description = definition().description;
+        for (_, name) in super::super::keeper::MAY_PROPOSE {
+            assert!(
+                description.contains(name),
+                "`{name}` is missing from: {description}"
+            );
+        }
+    }
+
     #[test]
     fn the_description_is_small_enough_to_send_with_every_request() {
         let definition = definition();
         assert!(
-            definition.description.len() < 560,
+            definition.description.len() < 720,
             "{}",
             definition.description.len()
         );
