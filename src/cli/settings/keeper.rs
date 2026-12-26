@@ -68,7 +68,10 @@ pub(crate) struct Change {
     pub(crate) named: String,
     /// The value, as they typed it.
     pub(crate) value: String,
-    pub(crate) keep: Keep,
+    /// Where the person said to keep it. `None` when they did not say:
+    /// the keeper then decides, as [`Sheet::keeps`] describes, and the
+    /// answer says which it was.
+    pub(crate) keep: Option<Keep>,
 }
 
 impl Request for Change {
@@ -248,8 +251,30 @@ impl Keeper {
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
         };
-        let proposal = match sheet.propose(&change.named, &change.value, change.keep) {
+        // A change is saved unless the person said otherwise, or it is
+        // one that belongs to the chat it is made in. Where nothing can
+        // be saved it is the chat's.
+        let keep = change.keep.unwrap_or_else(|| {
+            if self.reach.config.is_some() {
+                sheet.keeps(&change.named, &change.value)
+            } else {
+                Keep::ThisChat
+            }
+        });
+        let proposal = match sheet.propose(&change.named, &change.value, keep) {
             Ok(proposal) => proposal,
+            // Kept to the chat because it loosens something, and the chat
+            // cannot take it: saving it is for the person to ask for.
+            // Nothing can be saved from here, so `--save` is no way out.
+            Err(super::propose::Refusal::NeedsSaving { name }) if self.reach.config.is_none() => {
+                return Step::refused(format!(
+                    "{name} is read when a chat starts, so it cannot change in this one, \
+                     and nothing can be saved from here."
+                ))
+            }
+            Err(super::propose::Refusal::NeedsSaving { name }) if change.keep.is_none() => {
+                return Step::refused(super::propose::Refusal::AskedToSave { name }.said())
+            }
             Err(refusal) => return Step::refused(refusal.said()),
         };
         if let Some(loosening) = proposal.loosens.clone() {
@@ -262,13 +287,13 @@ impl Keeper {
                 means: loosening.means,
                 word: loosening.word,
             };
-            self.waiting = Some((ticket, proposal, change.keep));
+            self.waiting = Some((ticket, proposal, keep));
             return Step {
                 outcome: Some(Outcome::Pending(pending)),
                 ..Step::default()
             };
         }
-        self.go_ahead(proposal, change.keep)
+        self.go_ahead(proposal, keep)
     }
 
     /// Carries out the waiting change, if `ticket` names it.
@@ -361,7 +386,7 @@ impl Keeper {
             }
             _ => None,
         };
-        let note = note.or_else(|| {
+        let note = note.or_else(|| proposal.comes_first.clone()).or_else(|| {
             let host = host.as_ref()?;
             Some(format!(
                 "From your next message this conversation is sent to {host}."
@@ -1060,7 +1085,16 @@ pub(crate) mod tests {
         Change {
             named: named.to_string(),
             value: value.to_string(),
-            keep,
+            keep: Some(keep),
+        }
+    }
+
+    /// A change as it is typed with no word on where to keep it.
+    fn plain(named: &str, value: &str) -> Change {
+        Change {
+            named: named.to_string(),
+            value: value.to_string(),
+            keep: None,
         }
     }
 
@@ -1189,6 +1223,92 @@ pub(crate) mod tests {
             .expect("the keeper answers");
         assert!(matches!(withdrawn, Outcome::Refused(_)));
         assert_eq!(std::fs::read_to_string(&file).expect("there"), FILE);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A change is saved unless the person says otherwise, and the
+    /// answer says that it was. `--session` keeps it out of the file.
+    #[tokio::test]
+    async fn a_change_is_saved_unless_the_person_keeps_it_to_the_session() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _approvals, file) = keeper_in(&mut runtime, folder.path()).await;
+
+        let outcome = ask(&keeper, plain("temperature", "0.2")).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("a valid change: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to.as_deref(), Some(file.as_path()));
+        assert!(changed.in_effect, "the chat takes a temperature at once");
+        let text = std::fs::read_to_string(&file).expect("there");
+        assert!(text.contains("temperature = 0.2"), "{text}");
+
+        let outcome = ask(&keeper, change("temperature", "0.4", Keep::ThisChat)).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("a valid change: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to, None);
+        assert_eq!(std::fs::read_to_string(&file).expect("there"), text);
+
+        // `default` for a value the session set itself undoes that, and
+        // leaves the file's value where it is.
+        let outcome = ask(&keeper, plain("temperature", "default")).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("a valid change: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to, None);
+        assert_eq!(std::fs::read_to_string(&file).expect("there"), text);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// What takes away something that holds the model back stays with
+    /// the chat it is made in, and is saved only when the person asks.
+    #[tokio::test]
+    async fn a_change_that_loosens_is_not_saved_unless_asked() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _approvals, file) = keeper_in(&mut runtime, folder.path()).await;
+        let before = std::fs::read_to_string(&file).expect("there");
+
+        let Outcome::Pending(pending) = ask(&keeper, plain("approval", "auto")).await else {
+            panic!("approving everything waits for its word");
+        };
+        assert!(
+            pending
+                .means
+                .iter()
+                .any(|said| said.contains("Nothing is saved")),
+            "{:?}",
+            pending.means
+        );
+        let outcome = keeper
+            .ask(Confirm {
+                ticket: pending.ticket,
+            })
+            .await
+            .expect("the keeper answers");
+        let Outcome::Changed(changed) = outcome else {
+            panic!("a confirmed change: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to, None);
+        assert_eq!(std::fs::read_to_string(&file).expect("there"), before);
+
+        // A stricter mode holds the model back more, so it is saved.
+        let outcome = ask(&keeper, plain("approval", "ask")).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("a valid change: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to.as_deref(), Some(file.as_path()));
+
+        // The sandbox is read when a chat starts, so the chat cannot
+        // take it, and switching it off is not saved without being asked.
+        let outcome = ask(&keeper, plain("sandbox", "off")).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("Add --save")),
+            "{outcome:?}"
+        );
+        let text = std::fs::read_to_string(&file).expect("there");
+        assert!(!text.contains("[sandbox]"), "{text}");
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

@@ -306,7 +306,8 @@ mod tests {
             panic!("one change is asked for: {effects:?}");
         };
         assert_eq!((named.as_str(), value.as_str()), ("approval", "auto"));
-        assert_eq!(*keep, Keep::ThisChat);
+        // Approving everything loosens, so it stays with the chat.
+        assert_eq!(*keep, Some(Keep::ThisChat));
         assert!(!screen.settings.panel_is_open());
     }
 

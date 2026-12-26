@@ -225,6 +225,21 @@ pub(crate) fn sheet(
     }
 
     let budget = config.budget.as_ref();
+    // What the file holds, which is what a saved change replaces. A flag,
+    // `--set` or the session may have this run on something else.
+    let origins = launch.origins;
+    let file_cap = origins.in_file(&["budget", "total_usd"]).and_then(|cap| {
+        cap.as_float()
+            .or_else(|| cap.as_integer().map(|n| n as f64))
+    });
+    let file_caps_a_provider = origins
+        .in_file(&["budget", "providers"])
+        .and_then(toml::Value::as_table)
+        .is_some_and(|providers| !providers.is_empty());
+    let saved_approval = origins
+        .in_file(&["cli", "approval"])
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
     let mut unpriced: Vec<String> = config
         .providers
         .iter()
@@ -249,12 +264,12 @@ pub(crate) fn sheet(
             provider,
             unpriced,
             allow_unpriced: budget.and_then(|budget| budget.allow_unpriced) == Some(true),
-            capped: budget
-                .is_some_and(|budget| budget.total_usd.is_some() || !budget.providers.is_empty()),
+            capped: file_cap.is_some() || file_caps_a_provider,
+            saved_approval,
             sandboxed: running.map_or(sandbox_saved, |running| running.sandboxed),
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
-            saved_cap: budget.and_then(|budget| budget.total_usd),
+            saved_cap: file_cap,
             providers: running.map_or_else(Vec::new, |running| {
                 names
                     .iter()

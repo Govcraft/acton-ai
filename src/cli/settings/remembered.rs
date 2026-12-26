@@ -1,6 +1,6 @@
 //! What a session remembers of the settings its person changed in it.
 //!
-//! A change made in `/settings` without `--save` belongs to the session:
+//! A change made in `/settings` that is not saved belongs to the session:
 //! it is kept with it and is there again when the session is reopened.
 //! Only settings a running chat can take are remembered, and never one
 //! that loosens safety: an approval mode lasts until its chat closes.
