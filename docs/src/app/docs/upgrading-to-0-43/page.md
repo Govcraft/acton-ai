@@ -170,7 +170,7 @@ The sessions database moves to schema version 6 the first time 0.43 opens it, wi
 
 An interactive `acton-ai chat` now writes a run record of every turn, the same file `run-job --record` writes, and names it on the line under the turn. The files go in `turns/<conversation id>/` beside the session database, which is `~/.local/share/acton-ai` on Linux unless a config path or `db_path` puts the database elsewhere. They hold more than the session database does: every tool result of the turn in full, so the files the model read and the output of the commands it ran, as well as the conversation that led up to the turn and the settings each request was sent with. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it.
 
-Nothing removes old records, so they take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. To keep none:
+Records take more room than the session does: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, and the chat says how many went. A chat never removes a record of its own conversation; one open in another terminal can lose its oldest. `record_chat_max_mb` under `[cli]` sets the limit in mebibytes, and `0` means no limit. To keep none:
 
 ```toml
 [cli]
@@ -227,7 +227,7 @@ Compare `turn_id` with the turn your actor is showing, and a token of a turn tha
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
-- `CliFileConfig` has a new public field, `record_chat`. Add it to any literal that lists every field.
+- `CliFileConfig` has two new public fields, `record_chat` and `record_chat_max_mb`. Add them to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.

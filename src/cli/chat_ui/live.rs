@@ -1148,10 +1148,22 @@ impl Chat<'_> {
         if let Some(mut receipt) = receipt {
             // The file has been written as the turn went. This is its last
             // write, with how the turn ended.
+            let mut went = None;
             if let Some(taken) = taken {
-                if let Err(error) = taken.keep(LAST_WRITE_WAIT).await {
-                    receipt = receipt.not_kept(error.to_string());
+                match taken.keep(LAST_WRITE_WAIT).await {
+                    // The record is on disk. If the records now take more
+                    // room than they may, the oldest go.
+                    Ok(_) => {
+                        went = match &self.records {
+                            Some(records) => records.make_room().await,
+                            None => None,
+                        };
+                    }
+                    Err(error) => receipt = receipt.not_kept(error.to_string()),
                 }
+            }
+            if let Some(went) = went {
+                self.say(vec![Line::dim(format!("  {went}"))]).await;
             }
             if let Some(why) = receipt.not_recorded() {
                 self.say(vec![Line::dim(format!(

@@ -33,7 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   named by the turn's id, in a directory per conversation under `turns`
   beside the session database, with provider keys replaced and readable by
   its owner only. Turns that fail and turns you stop are recorded too.
-  `record_chat = false` under `[cli]` keeps none.
+  `record_chat = false` under `[cli]` keeps none. Once the records of all
+  chats together take more than 1,024 MB, the oldest are removed after a
+  turn until they fit, and the chat says how many went. A chat never removes
+  a record of its own conversation. `record_chat_max_mb` under `[cli]` sets the
+  limit, and `0` means none.
 - Every run record names the setup its run was made with as one id,
   `meta.setup.id`: the same wherever the version of acton-ai, the provider's
   type and address, the model, the system prompt, the tools offered, the
@@ -799,6 +803,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - While a local server loads the model, and when the model ended up
+    with a smaller context window than asked for, the chat says so in a
+    plain dim line above its banner. It used to show as a raw log line
+    with a timestamp. A run with nobody at the terminal still gets the
+    log line.
   - A first run asks which model to use instead of refusing to start. With
     no configuration file and no Anthropic key, `acton-ai chat` in a
     terminal lists what the machine has (an Ollama server and its models,
