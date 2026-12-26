@@ -21,6 +21,8 @@ New, for an application that asks a person before it uses a file somebody else w
 
 A person can now read all of a call before they allow it, and a call that no front end would show in full is refused without asking. The approval desk refuses it for you. An application with its own approval hook should do the same: before it asks, deny a call that `approval::too_long_to_ask` names a reason for. The reason tells the model to make smaller calls. It applies to a call with more than 200,000 bytes of arguments (`Limits::whole_bytes`).
 
+A change the model proposes to a setting is shown in full too. `ProposeSetting::reason` is now the whole reason, up to 2,000 characters, where it was cut at 120. A longer one is refused, and the person is not asked. Where a card has no room for that much, `ProposeSetting::parts(Extent::Short, &limits)` gives each text by its two ends and says in `shortened` that it did. `Extent::Whole` gives all of it.
+
 ## Approvals
 
 **Breaking.** The approval desk moved from `acton_ai::cli::approval` to `acton_ai::approval::desk`, for any front end. Its types keep their names:
