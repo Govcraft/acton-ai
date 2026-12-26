@@ -425,35 +425,6 @@ pub async fn execute<'a>(
         .as_ref()
         .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
 
-    // Build the Conversation. The exit tool is always enabled for the CLI
-    // because the interactive REPL below depends on the model being able to
-    // terminate the session via the `exit_conversation` tool.
-    // The project's AGENTS.md files are read fresh on every run and never
-    // stored with the session, so editing one takes effect on the next start.
-    let mut conv = rt
-        .ai
-        .conversation()
-        .system(system_prompt)
-        .sampling(sampling.clone())
-        .restore(history)
-        .with_exit_tool();
-    if let Some(memory) = &memory {
-        // The tools act for this project and this session and nothing
-        // else. Each call is a request to the store actor, and is checked,
-        // asked about and audited like any other tool call.
-        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
-            .install(conv)?;
-        // A question about forgetting or correcting a fact shows what
-        // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals() {
-            approvals.show_facts_of(&store, &memory.project);
-        }
-    }
-    let conv = conv.build().await;
-    if let Some(own) = &own_provider {
-        conv.set_provider(own.clone()).await?;
-    }
-
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
     // once: the approval desk and this conversation.
@@ -511,8 +482,10 @@ pub async fn execute<'a>(
             )?;
             let reach = Reach {
                 approvals: rt.approvals().cloned(),
-                conversation: Some(conv.clone()),
-                sampling,
+                // The conversation is built below, with a tool that asks
+                // this keeper, and is handed over once it exists.
+                conversation: None,
+                sampling: sampling.clone(),
                 turns: crate::cli::config_file::Turns::own(),
                 session: Some(keeper::Session {
                     store: store.clone(),
@@ -526,6 +499,47 @@ pub async fn execute<'a>(
         }
         None => None,
     };
+
+    // Build the Conversation. The exit tool is always enabled for the CLI
+    // because the interactive REPL below depends on the model being able to
+    // terminate the session via the `exit_conversation` tool.
+    // The project's AGENTS.md files are read fresh on every run and never
+    // stored with the session, so editing one takes effect on the next start.
+    let mut conv = rt
+        .ai
+        .conversation()
+        .system(system_prompt)
+        .sampling(sampling)
+        .restore(history)
+        .with_exit_tool();
+    if let Some(memory) = &memory {
+        // The tools act for this project and this session and nothing
+        // else. Each call is a request to the store actor, and is checked,
+        // asked about and audited like any other tool call.
+        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
+            .install(conv)?;
+        // A question about forgetting or correcting a fact shows what
+        // the fact says, which the id the model gives does not.
+        if let Some(approvals) = rt.approvals() {
+            approvals.show_facts_of(&store, &memory.project);
+        }
+    }
+    if let Some(keeper) = &keeper {
+        // The model can look its own settings up instead of guessing at
+        // them from the files it happens to see.
+        conv = settings::tool::install(conv, keeper.clone())?;
+    }
+    let conv = conv.build().await;
+    if let Some(keeper) = &keeper {
+        keeper
+            .send(keeper::Attach {
+                conversation: conv.clone(),
+            })
+            .await;
+    }
+    if let Some(own) = &own_provider {
+        conv.set_provider(own.clone()).await?;
+    }
 
     match message {
         Some(msg) => {

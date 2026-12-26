@@ -232,6 +232,11 @@ mod in_a_chat {
     /// Runs the chat in `dir` with a person doing `steps`, and returns what
     /// was drawn.
     async fn played(dir: &Path, steps: &'static [Step]) -> String {
+        played_with(dir, steps, &[]).await
+    }
+
+    /// The same, with more arguments on the chat's command line.
+    async fn played_with(dir: &Path, steps: &'static [Step], more: &[&str]) -> String {
         let size = nix::pty::Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -252,6 +257,7 @@ mod in_a_chat {
         let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
             .current_dir(dir)
             .args(["chat", "--session", "settings", "--create"])
+            .args(more)
             .env_remove("ACTON_SESSION")
             .env_remove("ACTON_PROVIDER")
             .env_remove("ANTHROPIC_API_KEY")
@@ -664,6 +670,62 @@ mod in_a_chat {
             "{why}"
         );
         assert_eq!(first.requests().len(), 2);
+    }
+
+    /// A chat started with `--config` in a folder that has a config file of
+    /// its own. Asked where its config file is, the model looks it up, with
+    /// no question to the person, and is told the file the chat runs on,
+    /// not the one it could have found in the folder. No key is in what it
+    /// is told.
+    #[tokio::test]
+    async fn the_model_is_told_which_config_file_the_chat_runs_on() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"where is the config file for this session?\r"],
+            },
+            Step {
+                after: "it is the one you named",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(vec![
+            Round::tool_call("call_1", "acton_settings", json!({})),
+            Round::text("it is the one you named"),
+        ])
+        .await;
+        let dir = project(&server);
+        let elsewhere = tempfile::tempdir().expect("a temp dir");
+        let named = elsewhere.path().join("team.toml");
+        std::fs::write(&named, config(dir.path())).expect("config is written");
+        // The folder's own file is not the one in use, and could not be:
+        // it names a provider that does not exist.
+        std::fs::write(
+            dir.path().join("acton-ai.toml"),
+            "default_provider = \"decoy\"\n",
+        )
+        .expect("config is written");
+
+        let named_text = named.to_str().expect("a path that is text").to_string();
+        let drawn = played_with(dir.path(), STEPS, &["--config", &named_text]).await;
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{drawn}");
+        let offered = requests[0]["tools"].to_string();
+        assert!(offered.contains("acton_settings"), "{offered}");
+        let told = requests[1]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .map(|message| message["content"].to_string())
+            .unwrap_or_else(|| panic!("the tool answered: {drawn}"));
+        assert!(told.contains("team.toml"), "{told}");
+        assert!(!told.contains("decoy"), "{told}");
+        assert!(!told.contains("sk-test-not-to-be-shown"), "{told}");
+        assert!(told.contains("/settings NAME VALUE"), "{told}");
+        // The person answered no question: the steps hold none, and the
+        // turn still ran to its answer.
     }
 
     /// The word has to be typed. A paste that holds the word and its Enter
