@@ -218,9 +218,25 @@ impl<'a> ConfigSource<'a> {
     }
 
     pub(super) fn load(self) -> Result<(ActonAIConfig, Option<PathBuf>), CliError> {
+        self.load_or_list(false)
+            .map(|(config, resolved, _)| (config, resolved))
+    }
+
+    /// The settings as a command that only shows them reads them. Nothing
+    /// is run on them, so settings of the folder's file that are held back
+    /// do not stop it: they are left out, as they are for a run, and
+    /// returned so that the listing can mark them.
+    pub(super) fn listed(self) -> Result<(ActonAIConfig, Option<PathBuf>, Vec<Held>), CliError> {
+        self.load_or_list(true)
+    }
+
+    fn load_or_list(
+        self,
+        only_shown: bool,
+    ) -> Result<(ActonAIConfig, Option<PathBuf>, Vec<Held>), CliError> {
         let resolved = self.resolve();
         let read = self.read(resolved.as_deref())?;
-        if !read.held.is_empty() {
+        if !read.held.is_empty() && !only_shown {
             // Held settings stop a run, unless the person was shown this
             // very text and answered.
             let this_text = resolved
@@ -266,7 +282,7 @@ impl<'a> ConfigSource<'a> {
             ))
         })?;
         resolve_persistence(&mut config, resolved.as_deref());
-        Ok((config, resolved))
+        Ok((config, resolved, read.held))
     }
 
     /// Where the values of this invocation came from: the file that was

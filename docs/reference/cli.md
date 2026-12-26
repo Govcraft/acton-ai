@@ -98,7 +98,7 @@ A job's `tools` list approves those tools for that job, and that isn't held back
 
 `acton-ai chat` in a terminal lists what the file wants and asks once. A yes is remembered for that file in that folder, in `~/.config/acton-ai/agreed-project-configs`, and a change to the file asks again. Your answer is for the text you were shown: if the file changes while the question is up, the chat stops and nothing is run. After a no the chat starts with those settings left out. A file the CLI wrote for you, with `init`, the first run or `/settings --save`, needs no question.
 
-Every other command has nobody to ask. It stops before anything is run, lists what the file wants, and exits with the configuration error code. For a job in CI, agree for one run with `--trust-project-config` or `ACTON_AI_TRUST_PROJECT_CONFIG=1`. A file you name with `--config` is yours and is never held to this, and neither is `~/.config/acton-ai/config.toml`.
+Every other command has nobody to ask. It stops before anything is run, lists what the file wants, and exits with the configuration error code. Two commands only look and so keep working: `acton-ai config` and `acton-ai settings` show the settings without the held ones, then list each held setting and what it would do. With `--json` that list is `held_back`, an array of `key` and `does`. `settings set` and `settings unset` change the file and stop like the rest. For a job in CI, agree for one run with `--trust-project-config` or `ACTON_AI_TRUST_PROJECT_CONFIG=1`. A file you name with `--config` is yours and is never held to this, and neither is `~/.config/acton-ai/config.toml`.
 
 ```shell
 acton-ai --trust-project-config run-job triage
