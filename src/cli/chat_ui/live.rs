@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::approval::{Answer, Answered, Question};
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
+use crate::cli::setup::{self, Setup};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -269,6 +270,12 @@ struct TurnOver {
     brief: Option<Brief>,
     /// What has been spent, now that the turn has been paid for.
     spend: Option<Spend>,
+    /// The setup the turn was made with, in its short form, when the turn
+    /// asked a model.
+    setup: Option<String>,
+    /// What to say under the turn about its setup: that it changed, or
+    /// that another provider took over.
+    notes: Vec<Line>,
 }
 
 /// The screen has drawn the turn.
@@ -554,6 +561,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             failure,
             brief,
             spend,
+            setup,
+            notes,
         } = ctx.message().clone();
         let now = actor.model.clock.now();
         let screen = &mut actor.model.screen;
@@ -562,6 +571,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             screen.recorded(brief);
         }
         screen.spent(spend);
+        if setup.is_some() {
+            screen.set_up(setup);
+        }
+        screen.noted(notes);
         screen.turn_over(ended, now);
         let answers = screen.take_answered();
         actor.model.settle();
@@ -833,6 +846,10 @@ struct Carried {
     saved: usize,
     /// What the last turn took, for `/receipt`.
     receipt: Option<Receipt>,
+    /// The setup of the last turn that asked a model, which the next
+    /// turn's is held against. A chat that is taken up again starts with
+    /// its last recorded turn's.
+    setup: Option<Setup>,
 }
 
 impl Chat<'_> {
@@ -841,6 +858,10 @@ impl Chat<'_> {
         let mut carried = Carried {
             saved: self.conv.len(),
             receipt: None,
+            setup: match &self.records {
+                Some(records) => records.last_setup().await,
+                None => None,
+            },
         };
         // A cap that outlives the process can be partly spent already.
         self.screen
@@ -1087,7 +1108,10 @@ impl Chat<'_> {
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {
                     Ok(taken) => (
-                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
+                        Some(
+                            Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))
+                                .set_up(&taken.setups),
+                        ),
                         Some(taken),
                     ),
                     Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
@@ -1099,6 +1123,15 @@ impl Chat<'_> {
             Some(Err(failure)) => failure_lines(failure),
             _ => Vec::new(),
         };
+        // What the turn was made with, held against the turn before it.
+        let setups = taken.as_ref().map_or(&[][..], |taken| &taken.setups);
+        let notes = setup::said_of_turn(carried.setup.as_ref(), setups)
+            .into_iter()
+            .map(|said| Line::dim(format!("  {said}")))
+            .collect();
+        if let Some(first) = setups.first() {
+            carried.setup = Some(first.clone());
+        }
         // Wait for the screen before saving: what the turn sent it is
         // drawn, in order, ahead of anything said about the turn below.
         let settled = self
@@ -1108,6 +1141,8 @@ impl Chat<'_> {
                 failure,
                 brief: receipt.as_ref().map(Receipt::brief),
                 spend: self.spend().await,
+                setup: setups.first().map(Setup::short),
+                notes,
             })
             .await;
         if let Some(mut receipt) = receipt {
@@ -1338,6 +1373,8 @@ mod tests {
             failure: Vec::new(),
             brief: None,
             spend: None,
+            setup: None,
+            notes: Vec::new(),
         }
     }
 
@@ -1564,6 +1601,8 @@ mod tests {
                     spent_microusd: 310_000,
                     cap_microusd: Some(5_000_000),
                 }),
+                setup: Some("rtbpvd".to_string()),
+                notes: Vec::new(),
             })
             .await
             .expect("the screen answers");

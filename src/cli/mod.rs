@@ -18,6 +18,7 @@ mod redact;
 mod run_record;
 pub mod runtime;
 pub(crate) mod settings;
+mod setup;
 pub mod stopping;
 pub mod trust;
 

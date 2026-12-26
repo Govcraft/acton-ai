@@ -120,6 +120,7 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 ```text
   turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s
     model    claude-sonnet-5-6 from provider claude
+    setup    setup_3t2vdpythqa30b06chp77aqprk
     tools    read_file ×2, grep  allowed without asking
              bash  allowed by you
     tokens   14,210 in · 1,932 out
@@ -133,6 +134,40 @@ Each tool is listed with who let it run or stopped it: you, when the chat asked;
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Nothing removes old records, so they add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
 
 `acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+
+### The setup a turn was made with
+
+Two turns can only be compared when the same thing was asked the same way. Every run record names what its run was made with as one id, its *setup*, and the chat shows it: whole in `/receipt`, and its last six characters in the row at the bottom of the window once a turn has asked the model.
+
+```text
+  claude-sonnet-5-6 · setup 7aqprk · sandbox on · asks before changes      $0.31 of $5 · 41% context
+```
+
+The same setup always has the same id, on any machine. It is made from eight parts, and nothing else:
+
+| Part | What it covers |
+| --- | --- |
+| `acton-ai` | The version of this program. |
+| `provider` | The provider's type and address, without any credential in the address. |
+| `model` | The model the request named. |
+| `system prompt` | The system messages the model was sent: your prompt, the instruction files and, when project memory is on, the facts the chat was told. Saving a fact therefore changes it. |
+| `tools` | The name, description and input schema of every tool the model was offered, in any order. |
+| `sampling` | The settings the request was sent with, such as temperature and reasoning effort. |
+| `limits` | The tool round limit, `[defaults]`, `[context]`, and the provider's context window, `max_tokens` and timeout. |
+| `safety` | The approval mode, whether the sandbox is on, and the `[sandbox]` and `[tool_policy]` tables. |
+
+What you asked, the conversation so far and your API key are no part of it. The id is a [type id](https://github.com/jetify-com/typeid) made from a name-based UUID (version 5) of those parts, so it is the same wherever they are the same and cannot be turned back into them.
+
+When a turn's setup differs from that of the turn before it, the chat says which parts changed under the turn. That includes the last turn of an earlier sitting, so a chat you take up again with another model, a new tool or a newer acton-ai says so on its first turn:
+
+```text
+  2s · $0.01 · recorded …0ayx37
+  setup changed since the last turn: model, tools · was …9dxsxz, now …1f2ysp
+```
+
+When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both.
+
+In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 
 ### Run a command yourself
 
@@ -324,7 +359,7 @@ is reported in `session_error` beside the answer. The file holds:
 
 | Field | What it says |
 | --- | --- |
-| `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, and the whole configuration in force. |
+| `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
 | `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
