@@ -111,6 +111,8 @@ pub enum PersistenceErrorKind {
     },
     /// The database was written by a newer build than this one
     NewerSchema {
+        /// The database file, when the caller that opened it is known
+        path: Option<String>,
         /// The schema version found in the database
         found: u32,
         /// The newest schema version this build knows
@@ -276,7 +278,21 @@ impl PersistenceError {
     /// Creates an error for a database a newer build has written.
     #[must_use]
     pub fn newer_schema(found: u32, known: u32) -> Self {
-        Self::new(PersistenceErrorKind::NewerSchema { found, known })
+        Self::new(PersistenceErrorKind::NewerSchema {
+            path: None,
+            found,
+            known,
+        })
+    }
+
+    /// Names the database file in an error that is about the whole
+    /// database. Any other error is returned as it is.
+    #[must_use]
+    pub fn in_database(mut self, database: &str) -> Self {
+        if let PersistenceErrorKind::NewerSchema { path, .. } = &mut *self.kind {
+            *path = Some(database.to_string());
+        }
+        self
     }
 
     /// Returns true if this error is retriable.
@@ -396,11 +412,17 @@ impl fmt::Display for PersistenceError {
                     "{what} is {bytes} bytes and the most that is stored is {limit}; nothing was saved"
                 )
             }
-            PersistenceErrorKind::NewerSchema { found, known } => {
+            PersistenceErrorKind::NewerSchema { path, found, known } => {
+                let database = match path {
+                    Some(path) => format!("the database {path}"),
+                    None => "the database".to_string(),
+                };
                 write!(
                     f,
-                    "the database was written by a newer version (schema {found}; this version \
-                     knows up to {known}); nothing was changed. Update, or use another database"
+                    "{database} was written by a newer version of acton-ai (schema {found}; \
+                     this version knows up to {known}), so it was not opened and nothing in it \
+                     was changed. Open it with the newer version, or point this one at another \
+                     database"
                 )
             }
         }

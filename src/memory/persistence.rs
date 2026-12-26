@@ -438,7 +438,9 @@ pub async fn connect(
         .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
     conn.busy_timeout(BUSY_WAIT)
         .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
-    initialize_schema(&conn).await?;
+    initialize_schema(&conn)
+        .await
+        .map_err(|error| error.in_database(&config.db_path))?;
     Ok((db, conn))
 }
 
@@ -4092,12 +4094,16 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert!(
             matches!(
                 refused.kind(),
-                crate::memory::PersistenceErrorKind::NewerSchema { found, known }
+                crate::memory::PersistenceErrorKind::NewerSchema { found, known, .. }
                     if *found == SCHEMA_VERSION + 1 && *known == SCHEMA_VERSION
             ),
             "{refused}"
         );
-        assert!(refused.to_string().contains("newer version"), "{refused}");
+        // It names the file and says what to do.
+        let said = refused.to_string();
+        assert!(said.contains(&*path.to_string_lossy()), "{said}");
+        assert!(said.contains("Open it with the newer version"), "{said}");
+        assert!(said.contains("nothing in it was changed"), "{said}");
 
         // Nothing was changed: the version is the newer build's alone.
         let db = open_database(&config).await.unwrap();
