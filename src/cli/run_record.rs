@@ -93,7 +93,8 @@ impl Recording {
         let files = Files {
             record,
             trajectory: trajectory.map(Path::to_path_buf),
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Some(Self {
             recorder: rt.ai.record_run().await,
@@ -108,7 +109,8 @@ impl Recording {
         let files = Files {
             record,
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Self {
             recorder: rt.ai.record_run().await,
@@ -126,7 +128,8 @@ impl Recording {
         let files = Files {
             record: Some(chat_turn_file(directory, &id)),
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Self {
             recorder: rt.ai.record_run().await,
@@ -279,6 +282,10 @@ struct Files {
     /// The API keys the run's providers are called with. A shell command
     /// can print one, and its output is part of the record.
     secrets: Vec<String>,
+    /// Asked again before each write, for a token renewed since. What it
+    /// answers is added to `secrets`, so a token that was replaced stays
+    /// on the list.
+    live: crate::cli::runtime::LiveSecrets,
 }
 
 /// The owner of a run's files. Nothing else writes them.
@@ -371,6 +378,8 @@ struct Kept {
 struct Wrote {
     written: Result<Written, String>,
     last: bool,
+    /// The sign-in's tokens as they were at this write.
+    seen: Vec<String>,
 }
 
 /// Starts the actor that owns a run's files.
@@ -391,8 +400,17 @@ async fn keeper(runtime: &mut ActorRuntime, files: Files) -> ActorHandle {
         write_next(actor);
     });
     keeper.mutate_on::<Wrote>(|actor, ctx| {
-        let Wrote { written, last } = ctx.message().clone();
+        let Wrote {
+            written,
+            last,
+            seen,
+        } = ctx.message().clone();
         actor.model.writing = false;
+        for token in seen {
+            if !actor.model.files.secrets.contains(&token) {
+                actor.model.files.secrets.push(token);
+            }
+        }
         let asked = if last { actor.model.asked.take() } else { None };
         if let (false, Err(error)) = (last, &written) {
             // The final write reports its own failure. One on the way is
@@ -418,13 +436,23 @@ fn write_next(actor: &mut ManagedActor<Started, Keeper>) {
     let Some(Write { record, last }) = actor.model.next() else {
         return;
     };
-    let files = actor.model.files.clone();
+    let mut files = actor.model.files.clone();
     let keeper = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
+        // Read here and not when the record was started: the run may have
+        // renewed its token since, and the new one can be in the record.
+        let seen = files.live.now().await;
+        files.secrets.extend(seen.iter().cloned());
         let written = tokio::task::spawn_blocking(move || write_files(&files, record))
             .await
             .unwrap_or_else(|error| Err(format!("the write did not finish: {error}")));
-        keeper.send(Wrote { written, last }).await;
+        keeper
+            .send(Wrote {
+                written,
+                last,
+                seen,
+            })
+            .await;
     });
 }
 
@@ -674,6 +702,10 @@ pub(super) struct Platform {
 /// its last turn.
 const RECORDS_READ_FOR_A_SETUP: usize = 4;
 
+/// How long a one-shot message waits for its record's last write. Nothing
+/// is on screen to hold up, and the process ends right after.
+const ONE_SHOT_WRITE_WAIT: Duration = Duration::from_secs(30);
+
 /// Keeps a record of each turn of an interactive chat.
 ///
 /// A turn of a chat is a run like any other: the same record, in a file of
@@ -710,6 +742,63 @@ impl ChatRecords<'_> {
             .keep_as_it_goes(&self.meta(&recording.id, message, None, approval))
             .await;
         recording
+    }
+
+    /// Ends the record of a turn that nothing draws, as a one-shot `chat
+    /// -m` makes, and keeps it within the limit. Returns what there is to
+    /// tell the person: that the record could not be kept, or that older
+    /// ones were removed for it. A record that was kept says nothing.
+    pub(super) async fn finish(
+        &self,
+        recording: Recording,
+        message: &str,
+        outcome: &Result<crate::stream::CollectedResponse, crate::error::ActonAIError>,
+    ) -> Vec<String> {
+        let end = match outcome {
+            Ok(response) => ChatTurnEnd::Answered(response),
+            Err(failure) => ChatTurnEnd::Failed(failure),
+        };
+        let approval = self.approval().await;
+        let meta = self.meta(&recording.id, message, Some(&end), approval);
+        let kept = match recording.take(&meta).await {
+            Ok(taken) => taken.keep(ONE_SHOT_WRITE_WAIT).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        match kept {
+            Ok(()) => self.make_room().await.into_iter().collect(),
+            Err(error) => vec![format!("This turn's record was not kept: {error}")],
+        }
+    }
+
+    /// The conversation's last recorded turn, with the file it is in, for
+    /// a chat that is taken up again or opened after a one-shot message.
+    /// `None` when no record can be read.
+    pub(super) async fn last_record(&self) -> Option<(TurnId, RunRecord, PathBuf)> {
+        let file = self.files().await.pop()?;
+        let turn: TurnId = file.file_stem()?.to_str()?.parse().ok()?;
+        let stored = tokio::fs::read(&file).await.ok()?;
+        let record: RunRecord = serde_json::from_slice(&stored).ok()?;
+        Some((turn, record, file))
+    }
+
+    /// The conversation's record files, oldest first. A turn's id sorts by
+    /// when the turn began, and names its file.
+    async fn files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let Ok(mut entries) = tokio::fs::read_dir(&self.directory).await else {
+            return files;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files.push(path);
+            }
+        }
+        files.sort();
+        files
     }
 
     /// How calls are approved now. `/settings` can change it while the
@@ -766,18 +855,7 @@ impl ChatRecords<'_> {
     /// few files are looked at, and no more: a chat does not wait at its
     /// start on a folder of records.
     pub(super) async fn last_setup(&self) -> Option<crate::cli::setup::Setup> {
-        let mut files = Vec::new();
-        let mut entries = tokio::fs::read_dir(&self.directory).await.ok()?;
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                files.push(path);
-            }
-        }
-        files.sort();
+        let files = self.files().await;
         for file in files.iter().rev().take(RECORDS_READ_FOR_A_SETUP) {
             let Ok(stored) = tokio::fs::read(file).await else {
                 continue;

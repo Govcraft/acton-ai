@@ -193,7 +193,14 @@ mod tests {
 
     #[test]
     fn reading_tools_run_without_approval_and_changing_tools_wait_for_it() {
-        for tool in ["read_file", "grep", "glob", "list_directory", "calculate"] {
+        for tool in [
+            "read_file",
+            "grep",
+            "glob",
+            "list_directory",
+            "calculate",
+            "web_search",
+        ] {
             assert!(!needs_approval(tool), "{tool} only reads");
         }
         for tool in [

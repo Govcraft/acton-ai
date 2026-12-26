@@ -96,5 +96,5 @@ pub use types::{
     ContextFileConfig, IntrospectionFileConfig, JobConfig, McpServerConfig, NamedProviderConfig,
     PersistenceFileConfig, PricingFileConfig, RateLimitFileConfig, SandboxFileConfig,
     SandboxLimitsConfig, SandboxPathsConfig, SkillsFileConfig, TelemetryFileConfig,
-    ToolPolicyFileConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS,
+    ToolPolicyFileConfig, WebSearchFileConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS,
 };

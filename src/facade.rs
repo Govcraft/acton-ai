@@ -1972,6 +1972,9 @@ pub struct ActonAIBuilder {
     /// The app that signs in with ChatGPT, for providers of that type.
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
     chatgpt: Option<crate::chatgpt::ChatGptApp>,
+    /// A sign-in service that is already running, which outlives this runtime.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    chatgpt_service: Option<crate::chatgpt::ChatGpt>,
     /// The name of the default provider
     default_provider_name: Option<String>,
     builtins: BuiltinToolsConfig,
@@ -2115,6 +2118,10 @@ pub struct ActonAIBuilder {
     checkpoint: Option<crate::checkpoint::CheckpointConfig>,
     /// The `[checkpoint]` section, used only when the builder sets none.
     checkpoint_file: Option<crate::config::CheckpointFileConfig>,
+    /// Which search service `web_search` asks. Builder beats TOML.
+    web_search: Option<crate::config::WebSearchFileConfig>,
+    /// The `[web_search]` section, used only when the builder sets none.
+    web_search_file: Option<crate::config::WebSearchFileConfig>,
     /// Whether `SIGTERM` should start a drain.
     drain_on_sigterm: bool,
     /// The time source set with [`time_source`](Self::time_source). `None`
@@ -2290,6 +2297,27 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Uses a sign-in service that is already running, in place of
+    /// [`chatgpt`](Self::chatgpt), which starts one.
+    ///
+    /// For an app that keeps one sign-in for its whole life while it stops
+    /// and starts runtimes: start the service once with
+    /// [`ChatGpt::start`](crate::chatgpt::ChatGpt::start) on a runtime of its
+    /// own, and hand a clone to each builder. Stopping this runtime leaves
+    /// the sign-in alone. [`ActonAI::chatgpt`] returns the same service.
+    ///
+    /// The service broadcasts
+    /// [`SessionEnded`](crate::chatgpt::SessionEnded) on the broker of the
+    /// runtime it was started on, not on this one.
+    ///
+    /// Launching fails for the same reasons as with [`chatgpt`](Self::chatgpt).
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    #[must_use]
+    pub fn chatgpt_service(mut self, service: crate::chatgpt::ChatGpt) -> Self {
+        self.chatgpt_service = Some(service);
+        self
+    }
+
     /// Sets the name of the default provider.
     ///
     /// The default provider is used when no provider is specified on a prompt.
@@ -2346,6 +2374,39 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_repeated_rounds(mut self, max: usize) -> Self {
         self.default_max_repeated_rounds = Some(max);
+        self
+    }
+
+    /// Sets which search service the `web_search` built-in tool asks.
+    ///
+    /// Without this, and without a `[web_search]` section in a config file,
+    /// the tool asks DuckDuckGo, which needs no key. Whichever service is
+    /// used, the model's queries are sent to it. A service that needs a key
+    /// reads it from the environment when the runtime launches, and the
+    /// launch fails with the variable's name when it is not there.
+    ///
+    /// Takes precedence over the config file. Has no effect on a runtime
+    /// that does not offer `web_search`.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::config::WebSearchFileConfig;
+    ///
+    /// let runtime = ActonAI::builder()
+    ///     .app_name("researcher")
+    ///     .from_config()?
+    ///     .with_builtins()
+    ///     .web_search(WebSearchFileConfig {
+    ///         provider: Some("brave".to_string()),
+    ///         ..WebSearchFileConfig::default()
+    ///     })
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn web_search(mut self, config: crate::config::WebSearchFileConfig) -> Self {
+        self.web_search = Some(config);
         self
     }
 
@@ -3257,6 +3318,10 @@ impl ActonAIBuilder {
             self.checkpoint_file = Some(checkpoint);
         }
 
+        if let Some(web_search) = config.web_search {
+            self.web_search_file = Some(web_search);
+        }
+
         // Stash `[context]` settings — resolved at launch after the default
         // provider is known so per-provider overrides can win.
         if let Some(context_cfg) = config.context {
@@ -3500,6 +3565,7 @@ impl ActonAIBuilder {
     /// - `bash`: Execute shell commands
     /// - `calculate`: Evaluate mathematical expressions
     /// - `web_fetch`: Fetch content from URLs
+    /// - `web_search`: Search the web for titles, addresses and excerpts
     /// - `get_context_remaining`: Report the conversation's context-window budget
     ///
     /// When using this method, builtins are automatically enabled on every prompt
@@ -3925,7 +3991,7 @@ impl ActonAIBuilder {
         validate_failover(&self.providers)?;
         validate_supplied_clients(&self.providers, &self.provider_clients)?;
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        let signs_in = self.chatgpt.is_some();
+        let signs_in = self.chatgpt.is_some() || self.chatgpt_service.is_some();
         #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
         let signs_in = false;
         validate_chatgpt_providers(&self.providers, &self.provider_clients, signs_in)?;
@@ -3999,7 +4065,7 @@ impl ActonAIBuilder {
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
-        let withheld_env = variables_holding(
+        let mut withheld_env = variables_holding(
             self.providers
                 .values()
                 .map(|provider| provider.api_key.as_str()),
@@ -4009,11 +4075,21 @@ impl ActonAIBuilder {
         // here, where a base URL the token may not be sent to stops the
         // launch, and is then owned by its provider like a supplied one.
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        let chatgpt = match self.chatgpt.take() {
-            Some(app) if needs_chatgpt(&self.providers, &self.provider_clients) => {
-                let service = crate::chatgpt::ChatGpt::start(&mut runtime, app)
-                    .await
-                    .map_err(|error| ActonAIError::configuration("chatgpt", error.to_string()))?;
+        let chatgpt = {
+            let service = match (self.chatgpt_service.take(), self.chatgpt.take()) {
+                (Some(running), _) => Some(running),
+                (None, Some(app)) if needs_chatgpt(&self.providers, &self.provider_clients) => {
+                    Some(
+                        crate::chatgpt::ChatGpt::start(&mut runtime, app)
+                            .await
+                            .map_err(|error| {
+                                ActonAIError::configuration("chatgpt", error.to_string())
+                            })?,
+                    )
+                }
+                (None, _) => None,
+            };
+            if let Some(service) = &service {
                 for (name, config) in &self.providers {
                     if !config.provider_type.is_chatgpt_plan()
                         || self.provider_clients.contains_key(name)
@@ -4031,9 +4107,8 @@ impl ActonAIBuilder {
                     })?;
                     self.provider_clients.insert(name.clone(), Arc::new(client));
                 }
-                Some(service)
             }
-            _ => None,
+            service
         };
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
@@ -4077,6 +4152,28 @@ impl ActonAIBuilder {
                 Some(resolved)
             }
         };
+
+        // The agent's tools read and write inside the workspace. A sign-in
+        // kept there is a sign-in the model can be talked into reading.
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(credentials) = chatgpt
+            .as_ref()
+            .map(crate::chatgpt::ChatGpt::credential_dir)
+        {
+            let reach = tool_reach(workspace.as_deref());
+            if let Some(root) = reaches(&reach, credentials) {
+                return Err(ActonAIError::configuration(
+                    "workspace",
+                    format!(
+                        "the ChatGPT sign-in is kept in '{}', which is inside '{}', where the \
+                         agent's tools can read files; start in a project's own folder, or \
+                         keep the sign-in somewhere else",
+                        credentials.display(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
 
         // Initialize sandbox if configured.
         //
@@ -4126,6 +4223,45 @@ impl ActonAIBuilder {
                 })?)
             }
         };
+
+        // Point the search tool at the service the builder or the config
+        // names. Resolved only when the tool is offered, so a missing key
+        // stops the launch of a runtime that would search and is no concern
+        // of one that would not.
+        let mut builtins = builtins;
+        // With no section at all the tool still looks for a key in the
+        // environment, which is what an empty section does.
+        let unnamed = crate::config::WebSearchFileConfig::default();
+        let web_search = self
+            .web_search
+            .as_ref()
+            .or(self.web_search_file.as_ref())
+            .unwrap_or(&unnamed);
+        if let Some(builtins) = builtins.as_mut() {
+            if builtins
+                .get_config(crate::tools::builtins::WEB_SEARCH_TOOL)
+                .is_some()
+            {
+                let tool = crate::tools::builtins::WebSearchTool::from_config(web_search).map_err(
+                    |error| {
+                        ActonAIError::new(ActonAIErrorKind::Configuration {
+                            field: "web_search".to_string(),
+                            reason: error.to_string(),
+                        })
+                    },
+                )?;
+                tracing::info!(provider = tool.provider().name(), "web search configured");
+                // The search key is a secret like a provider's: a shell
+                // command the model runs is not given the variable.
+                withheld_env.extend(variables_holding(
+                    tool.provider().api_key().into_iter(),
+                    std::env::vars_os(),
+                ));
+                withheld_env.sort();
+                withheld_env.dedup();
+                builtins.set_web_search(tool);
+            }
+        }
 
         let default_max_tool_rounds = self
             .default_max_tool_rounds
@@ -4918,6 +5054,33 @@ fn validate_budget_coverage(
             quoted(&unpriced),
         ),
     ))
+}
+
+/// The folders the built-in tools may reach: the workspace, or without one
+/// the working directory and the system's temporary folder.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+fn tool_reach(workspace: Option<&Path>) -> Vec<PathBuf> {
+    workspace.map_or_else(
+        || {
+            std::env::current_dir()
+                .into_iter()
+                .chain([std::env::temp_dir()])
+                .collect()
+        },
+        |workspace| vec![workspace.to_path_buf()],
+    )
+}
+
+/// The first of `roots` that `folder` is inside of, or is. Links are
+/// followed on both sides, since a tool follows them too.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+fn reaches(roots: &[PathBuf], folder: &Path) -> Option<PathBuf> {
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let folder = resolved(folder);
+    roots
+        .iter()
+        .find(|root| folder.starts_with(resolved(root)))
+        .cloned()
 }
 
 /// Whether any provider needs the ChatGPT sign-in to build its client.
@@ -5749,6 +5912,31 @@ pub(crate) enum CompactionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    #[test]
+    fn a_sign_in_inside_what_the_tools_reach_is_found() {
+        let home = tempfile::tempdir().expect("a temporary folder");
+        let project = home.path().join("project");
+        let credentials = home.path().join(".config/acton-ai/chatgpt");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&credentials).unwrap();
+
+        assert_eq!(reaches(std::slice::from_ref(&project), &credentials), None);
+        assert_eq!(
+            reaches(&[project.clone(), home.path().to_path_buf()], &credentials),
+            Some(home.path().to_path_buf())
+        );
+        assert_eq!(
+            reaches(std::slice::from_ref(&credentials), &credentials),
+            Some(credentials.clone()),
+            "the folder itself counts"
+        );
+        // A name that only starts the same is another folder.
+        assert_eq!(reaches(&[home.path().join(".conf")], &credentials), None);
+        assert_eq!(tool_reach(Some(&project)), vec![project]);
+        assert!(tool_reach(None).contains(&std::env::temp_dir()));
+    }
 
     /// The system prompt says how the agent must behave, so history that
     /// outgrows the window must not push it out unless the user chose that.

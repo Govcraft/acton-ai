@@ -173,13 +173,11 @@ ignore = "0.4.35"
 globset = "0.4.22"
 
 [dev-dependencies]
-acton-ai-testkit = { version = "0.1.1", path = "crates/acton-ai-testkit" }
+acton-ai-testkit = { version = "0.1.1", path = "crates/acton-ai-testkit", features = ["chatgpt"] }
 anyhow = "1.0.100"
 axum = "0.8.9"
 colored = "3.1.1"
 opentelemetry_sdk = { version = "0.32", features = ["testing"] }
-# Signs ID tokens for the stand-in sign-in server in tests/chatgpt_sign_in.rs.
-ring = "0.17"
 rmcp = { version = "3.1.2", features = ["server", "transport-async-rw"] }
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread"] }
 tokio-test = "0.4"

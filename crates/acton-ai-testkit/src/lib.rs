@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "chatgpt")]
+pub mod chatgpt;
+
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, StatusCode};

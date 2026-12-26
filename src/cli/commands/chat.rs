@@ -509,40 +509,99 @@ pub async fn execute<'a>(
             }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
-            let response = conv.send(content.clone()).await?;
 
-            // Persist user message, any compaction summaries the turn
-            // produced, and the assistant response, as one turn: all of it
-            // is saved or none of it. Storing the summary rows keeps the
-            // session transparent: a stored conversation records that — and
-            // what — the model was told it forgot.
-            chat_session::save_turn(
-                &store,
-                SessionTurn {
-                    session: session_name.clone(),
-                    conversation_id: conversation_id.clone(),
-                    asked: vec![Message::user(content)],
-                    compactions: response.compactions.clone(),
-                    answered: vec![Message::assistant(&response.text)],
-                },
-            )
-            .await?;
-
-            // Output
-            match output.mode() {
-                OutputMode::Json => {
-                    output.write_json(&ChatResponse {
-                        metadata: ResponseMetadata::from(&response),
-                        session: session_name,
-                        role: "assistant".to_string(),
-                        text: response.text,
-                        token_count: response.token_count,
-                    })?;
+            // The turn is recorded as a turn of the interactive chat is,
+            // in the same place and under the same limit, so what a
+            // one-line question did can be read afterwards: `/receipt` in
+            // the chat shows it, and `case` takes it.
+            let turns = rt.turns_directory(&conversation_id);
+            let records = if defaults.record_chat.unwrap_or(true) {
+                Some(crate::cli::run_record::ChatRecords {
+                    rt: &rt,
+                    trust: &trust,
+                    shelf: crate::cli::run_record::ChatRecords::shelf_for(
+                        &rt,
+                        &turns,
+                        defaults
+                            .record_chat_max_mb
+                            .unwrap_or(crate::cli::turn_shelf::DEFAULT_LIMIT_MB),
+                    )
+                    .await,
+                    directory: turns,
+                    session: &session_name,
+                    config_file: config_file.as_deref(),
+                    memory: memory.as_ref().map(|memory| memory.used(true)),
+                })
+            } else {
+                None
+            };
+            let recording = match &records {
+                Some(records) => Some(records.begin(&msg).await),
+                None => None,
+            };
+            let mut options = crate::conversation::TurnOptions::new();
+            if let Some(recording) = &recording {
+                options = options
+                    .record(&recording.recorder)
+                    .turn_id(recording.id.clone());
+            }
+            let outcome = conv.send_with(content.clone(), options).await;
+            // The answer comes first: it is saved and printed before the
+            // record's last write, which can wait on a slow disk or on old
+            // records being cleared.
+            let shown: Result<(), CliError> = match &outcome {
+                Ok(response) => {
+                    // Persist user message, any compaction summaries the
+                    // turn produced, and the assistant response, as one
+                    // turn: all of it is saved or none of it. Storing the
+                    // summary rows keeps the session transparent: a stored
+                    // conversation records that — and what — the model was
+                    // told it forgot.
+                    let saved = chat_session::save_turn(
+                        &store,
+                        SessionTurn {
+                            session: session_name.clone(),
+                            conversation_id: conversation_id.clone(),
+                            asked: vec![Message::user(content)],
+                            compactions: response.compactions.clone(),
+                            answered: vec![Message::assistant(&response.text)],
+                        },
+                    )
+                    .await;
+                    match saved {
+                        Ok(()) => match output.mode() {
+                            OutputMode::Json => output
+                                .write_json(&ChatResponse {
+                                    metadata: ResponseMetadata::from(response),
+                                    session: session_name.clone(),
+                                    role: "assistant".to_string(),
+                                    text: response.text.clone(),
+                                    token_count: response.token_count,
+                                })
+                                .map_err(CliError::from),
+                            OutputMode::Plain => {
+                                output.write_line(&response.text).map_err(CliError::from)
+                            }
+                        },
+                        Err(error) => Err(error),
+                    }
                 }
-                OutputMode::Plain => {
-                    output.write_line(&response.text)?;
+                Err(_) => Ok(()),
+            };
+            // A turn that failed is recorded too: it is the one somebody
+            // will want to read. Nothing about the record fails the
+            // command: a note that cannot be written is dropped.
+            if let (Some(records), Some(recording)) = (&records, recording) {
+                let said = records.finish(recording, &msg, &outcome).await;
+                if !output.is_quiet() {
+                    for line in said {
+                        let _ = output.status(&line);
+                    }
                 }
             }
+            // A failed turn ends the command with its own error.
+            outcome?;
+            shown?;
         }
         None => {
             // Interactive mode — only valid when stdin is a TTY

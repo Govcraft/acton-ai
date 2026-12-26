@@ -4,8 +4,11 @@
 //! the registration client ID on a first sign-in, the PKCE proof at the
 //! token endpoint, a refresh token that works once, and a signed ID token.
 //!
-//! Shared by the test files that sign in. Each uses a different part.
-#![allow(dead_code)]
+//! It holds no real credential and reaches nothing outside this machine.
+//! Point an app at it with `ChatGptApp::with_endpoints` in acton-ai, or
+//! with `ACTON_AI_CHATGPT_STAND_IN` for the `acton-ai` binary.
+//!
+//! Needs the `chatgpt` feature.
 
 use axum::extract::{Form, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -20,9 +23,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// The client ID the stand-in issues at a first sign-in.
 pub const ISSUED_CLIENT: &str = "oaiapp_standin1";
 const KEY: &str = include_str!("../fixtures/chatgpt_stand_in_key.pk8.b64");
-const JWKS: &str = include_str!("../fixtures/chatgpt_stand_in_jwks.json");
+/// The public half of the key the stand-in signs ID tokens with, as a
+/// key set. The key exists only for tests.
+pub const JWKS: &str = include_str!("../fixtures/chatgpt_stand_in_jwks.json");
 const ALL_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 
@@ -34,16 +40,23 @@ const GRANTED: &str =
 /// What the person does on the sign-in page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Person {
+    /// Signs in and agrees.
     Approves,
+    /// Says no. The app gets `access_denied`.
     Declines,
+    /// Signs in with an account whose plan does not include plan usage:
+    /// the grant comes back without the scope that allows it.
     ApprovesWithoutPlan,
 }
 
 /// How the token endpoint answers a refresh.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
+    /// A new pair of tokens. The old refresh token stops working.
     Works,
+    /// `invalid_grant`: the session is over and the person must sign in again.
     SessionOver,
+    /// A 503, as when the service is down.
     Unavailable,
 }
 
@@ -54,27 +67,41 @@ struct Pending {
     scope: &'static str,
 }
 
+/// What the stand-in does and what it has seen. Change and read it with
+/// [`StandIn::with`].
 pub struct Service {
     /// How long a refresh takes to answer.
     pub refresh_delay: std::time::Duration,
     /// The name a first sign-in must register under.
     pub app_name: String,
+    /// The stand-in's own address, which is also its issuer.
     pub base: String,
+    /// What the person does on the sign-in page.
     pub person: Person,
+    /// How a refresh is answered.
     pub refresh: Refresh,
+    /// The account that signs in, as the ID token's subject.
     pub subject: String,
     /// Sign the ID token for a nonce the app did not send.
     pub wrong_nonce: bool,
     codes: HashMap<String, Pending>,
+    /// How many codes and pairs of tokens were issued, together.
     pub issued: u32,
+    /// The access token that works now.
     pub access_token: Option<String>,
+    /// The refresh token that works now.
     pub refresh_token: Option<String>,
+    /// The query of each visit to the sign-in page, oldest first.
     pub authorize_queries: Vec<HashMap<String, String>>,
+    /// How many refreshes were asked for.
     pub refreshes: u32,
+    /// The tokens the app revoked.
     pub revoked: Vec<String>,
+    /// The bearer token of each API request, oldest first.
     pub bearers: Vec<String>,
 }
 
+/// The stand-in's state, shared with its routes.
 pub type Shared = Arc<Mutex<Service>>;
 
 fn b64url(bytes: &[u8]) -> String {
@@ -325,6 +352,7 @@ async fn models(State(service): State<Shared>, headers: HeaderMap) -> Response {
 
 /// A running stand-in.
 pub struct StandIn {
+    /// Its state. [`StandIn::with`] is the short way in.
     pub service: Shared,
     /// Its address, such as `http://127.0.0.1:4000`.
     pub base: String,
@@ -332,6 +360,12 @@ pub struct StandIn {
 }
 
 impl StandIn {
+    /// Starts a stand-in on a free port of this machine. A first sign-in
+    /// must register as `app_name`. It stops when dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no port can be opened.
     pub async fn start(app_name: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -371,6 +405,11 @@ impl StandIn {
         }
     }
 
+    /// Changes or reads what the stand-in does and has seen.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a route panicked while it held the state.
     pub fn with<T>(&self, change: impl FnOnce(&mut Service) -> T) -> T {
         change(&mut self.service.lock().unwrap())
     }
@@ -384,6 +423,10 @@ impl Drop for StandIn {
 
 /// Opens `url` as a browser would and follows it back to the app. Returns
 /// the page the person ends up on.
+///
+/// # Panics
+///
+/// Panics if nothing answers at `url`.
 pub async fn browse(url: &str) -> String {
     let response = reqwest::get(url).await.expect("the browser gets an answer");
     response.text().await.unwrap_or_default()

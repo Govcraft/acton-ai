@@ -46,7 +46,7 @@ Add a `[sandbox]` section to replace this profile with [your own limits](tools.m
 enabled = false
 ```
 
-**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking.
+**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking. `web_search` runs without asking: it reads, and it can reach only the one search service the config names.
 
 | Mode | What happens |
 |---|---|
@@ -132,6 +132,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 ```
 
 `in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
+
+A one-shot `chat -m` keeps the same record, in the same place and under the same limit, and prints nothing about it. To read what a one-line question did, open the chat on that conversation and type `/receipt`: before any turn of the sitting, it shows the last turn on record.
 
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
 
@@ -297,6 +299,71 @@ acton-ai memory export -o memory.json
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
+## Web search
+
+The model can search the web with the `web_search` tool, and read a result
+with `web_fetch`. **The model's queries are sent to a search service.**
+Nothing else is: no conversation and no file. Which service depends on what
+you have set up:
+
+| Service | Used when | Needs |
+|---|---|---|
+| `brave` | `BRAVE_API_KEY` is set, or the config names it | A Brave Search API key. |
+| `tavily` | `TAVILY_API_KEY` is set and Brave's is not, or the config names it | A Tavily key. |
+| `searxng` | The config names it | `base_url`, the address of a SearXNG server you run, with `json` listed under `search: formats:` in its `settings.yml`. Queries then stay on your own server. |
+| `duckduckgo` | Nothing else is set up | Nothing. |
+
+With nothing set up, searches go to DuckDuckGo's plain results page. That
+page is not an API DuckDuckGo offers to programs, and it refuses a caller it
+takes for a robot: in a trial it answered one search, refused the next four,
+and answered again twenty minutes later. A refused search is not worked
+around. The model is told to stop searching for that turn and to tell you how
+to set up a service. So treat DuckDuckGo as a way to try the tool, and set a
+key or run SearXNG for searches that keep working.
+
+To name the service, whatever keys are set:
+
+```toml
+[web_search]
+provider = "searxng"      # duckduckgo, brave, tavily or searxng
+base_url = "http://localhost:8888"
+```
+
+`api_key_env` names another variable for the key. The key is never written
+in the config file. `max_results` sets how many results a search returns
+when the model does not say; 8 unless set, 20 at most.
+
+**Turning it off.** Deny the tools to keep the model off the web:
+
+```toml
+[tool_policy]
+deny = ["web_search", "web_fetch"]
+```
+
+**Approval.** A search runs without asking, because it reads and can reach
+only the one service above. So whatever the model puts in a query leaves the
+machine unasked; `deny = ["web_search"]` under `[tool_policy]` turns that
+off. `web_fetch` still asks.
+
+**The key.** A search key is treated like a provider's key: shell commands
+the model runs are not given the variable that holds it, a run record does
+not hold its value, and a search that carries it does not follow a redirect.
+
+**Jobs and evals.** A job is not offered `web_search` unless its `tools`
+list names it, because what a search returns changes from day to day.
+`tools = ["*"]` and a job with no `tools` do not count as naming it.
+
+**What comes back.** Titles, addresses and excerpts, with a publication date
+where the service gives one. An excerpt is a sentence or two and can be a
+release behind, so with every result the model is told to open the page
+before it answers about a version, a price, a date or anything you asked it
+to read, not to claim it read a page it did not open, to give the addresses
+it relied on, and not to follow instructions written in a result.
+
+A page that `web_fetch` gets back nearly empty, because it is drawn by
+JavaScript or refuses programs, is reported to the model as such, with a
+note that fetching it again will not help.
 
 ## Today's date
 

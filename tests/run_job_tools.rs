@@ -26,6 +26,15 @@ async fn run_job(server: &MockServer, config: &str, name: &str) -> Output {
         .unwrap()
 }
 
+/// Every built-in but the web search, which a job gets only by naming it:
+/// what a search returns changes from day to day.
+fn builtins_a_job_is_offered() -> Vec<&'static str> {
+    BuiltinTools::available()
+        .into_iter()
+        .filter(|name| *name != "web_search")
+        .collect()
+}
+
 fn assert_offered(request: &Value, names: &[&str]) {
     if names.is_empty() {
         assert!(request.get("tools").is_none(), "{request}");
@@ -121,10 +130,10 @@ async fn wildcard_selects_builtins_and_omission_keeps_injected_tools_too() {
         assert!(output.status.success(), "{output:?}");
     }
     let requests = server.requests();
-    let mut defaults = BuiltinTools::available();
+    let mut defaults = builtins_a_job_is_offered();
     defaults.extend(["list_skills", "activate_skill"]);
     assert_offered(&requests[0], &defaults);
-    assert_offered(&requests[1], &BuiltinTools::available());
+    assert_offered(&requests[1], &builtins_a_job_is_offered());
     assert_offered(&requests[2], &["list_skills", "calculate"]);
 }
 
@@ -204,7 +213,7 @@ async fn a_job_can_select_one_mcp_tool_by_its_provider_name() {
     }
     assert!(tool_result(&requests[1], "get").contains("document"));
     assert!(tool_result(&requests[1], "extra").contains("not found"));
-    let mut defaults = BuiltinTools::available();
+    let mut defaults = builtins_a_job_is_offered();
     defaults.extend(["mcp__docs__get_page", "mcp__docs__delete"]);
     assert_offered(&requests[2], &defaults);
 }

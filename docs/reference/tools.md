@@ -23,8 +23,13 @@ Use `.with_builtin_tools(&["read_file", "glob"])` on the builder to select indiv
 | `bash` | Execute shell commands |
 | `calculate` | Evaluate mathematical expressions |
 | `web_fetch` | Fetch content from URLs |
+| `web_search` | Search the web for titles, addresses and excerpts |
 | `get_context_remaining` | Estimate how much of the conversation context window remains |
 | `update_plan` | Record the plan for the current task and its progress |
+
+`web_search` is how a model finds something it has no address for. It returns `{query, provider, results: [{title, url, snippet, published?}]}`, and the model reads a result in full with `web_fetch`. It asks Brave or Tavily when their key is in the environment, the service `[web_search]` names when there is one, and otherwise DuckDuckGo, which refuses programs after a few searches; see [Web search](cli.md#web-search). The model's queries are sent to that service.
+
+`web_fetch` does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help.
 
 `update_plan` records a complete plan as `{steps: [{title, status}], note?}`. Provide at least two steps and mark at most one as `in_progress`. The runtime broadcasts `PlanUpdated` for each valid change. Chat displays a checklist, and `CollectedResponse::plan` holds the final plan.
 

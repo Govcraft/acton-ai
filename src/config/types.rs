@@ -174,6 +174,55 @@ pub struct ActonAIConfig {
     /// behavior is exactly what it was before the feature existed.
     #[serde(default)]
     pub checkpoint: Option<CheckpointFileConfig>,
+
+    /// Which search service the `web_search` tool asks.
+    ///
+    /// Corresponds to `[web_search]` in TOML. A
+    /// [`web_search`](crate::facade::ActonAIBuilder::web_search) call on the
+    /// builder replaces this section. Absent, the tool asks DuckDuckGo,
+    /// which needs no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchFileConfig>,
+}
+
+/// Web search settings loaded from `[web_search]` in TOML.
+///
+/// ```toml
+/// [web_search]
+/// provider = "brave"            # duckduckgo (default), brave, tavily, searxng
+/// api_key_env = "BRAVE_API_KEY" # the default for brave; TAVILY_API_KEY for tavily
+/// max_results = 8
+///
+/// # A SearXNG server of your own:
+/// # provider = "searxng"
+/// # base_url = "http://localhost:8888"
+/// ```
+///
+/// The model's queries are sent to the service named here. A key is only
+/// ever named by the environment variable that holds it, so it is never in
+/// the file and never in a printed config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchFileConfig {
+    /// The service: `duckduckgo`, `brave`, `tavily` or `searxng`.
+    /// DuckDuckGo when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+
+    /// The environment variable that holds the service's API key. Defaults
+    /// to `BRAVE_API_KEY` or `TAVILY_API_KEY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+
+    /// The service's address. Required for `searxng`; for the others it
+    /// replaces the public address, which a proxy or a test wants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+
+    /// How many results a search returns when the model does not say.
+    /// Kept between 1 and 20. 8 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
 }
 
 /// Checkpoint settings loaded from `[checkpoint]` in TOML.
@@ -2926,6 +2975,7 @@ max_execution_ms = 60000
             tool_policy: None,
             audit: None,
             checkpoint: None,
+            web_search: None,
         };
 
         let toml_str = toml::to_string(&config).unwrap();

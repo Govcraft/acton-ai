@@ -137,6 +137,12 @@ impl ChatGptApp {
         }
     }
 
+    /// The folder this app keeps its sign-in in.
+    #[must_use]
+    pub fn credential_dir(&self) -> &std::path::Path {
+        &self.credential_dir
+    }
+
     /// Uses other endpoints than OpenAI's, for a test against a stand-in
     /// on this machine. [`ChatGpt::start`] refuses any that are neither
     /// OpenAI's nor local.
@@ -172,6 +178,7 @@ pub struct ChatGpt {
     context: Arc<Context>,
     app_name: String,
     host_id: String,
+    credential_dir: Arc<std::path::Path>,
 }
 
 impl ChatGpt {
@@ -190,6 +197,7 @@ impl ChatGpt {
     /// cannot be read or created.
     pub async fn start(runtime: &mut ActorRuntime, app: ChatGptApp) -> Result<Self, ChatGptError> {
         let http = http::Http::new(app.endpoints.clone())?;
+        let credential_dir: Arc<std::path::Path> = Arc::from(app.credential_dir.as_path());
         let store = Store::new(app.credential_dir, app.endpoints.issuer.clone());
         let loading = store.clone();
         let (host, account) =
@@ -207,7 +215,17 @@ impl ChatGpt {
             context,
             app_name: app.name,
             host_id: host.ext_agent_host_id,
+            credential_dir,
         })
+    }
+
+    /// The folder the sign-in is kept in. An agent's tools must not be able
+    /// to read it: [`ActonAIBuilder::chatgpt_service`](crate::facade::ActonAIBuilder::chatgpt_service)
+    /// and [`ActonAIBuilder::chatgpt`](crate::facade::ActonAIBuilder::chatgpt)
+    /// refuse a workspace that contains it.
+    #[must_use]
+    pub fn credential_dir(&self) -> &std::path::Path {
+        &self.credential_dir
     }
 
     /// Who is signed in.
@@ -240,6 +258,27 @@ impl ChatGpt {
         self.client(&ProviderConfig::chatgpt_plan(""))?
             .list_models()
             .await
+    }
+
+    /// Every token this app has on disk right now, for removing them from
+    /// what a run writes down: a record, a transcript, a log. The `acton-ai`
+    /// binary scrubs its run records with it. Read it when you write, not
+    /// once at the start, because tokens are replaced as they are renewed.
+    ///
+    /// These are the person's credentials. Compare against them and drop
+    /// the list; never show, log or store it.
+    #[must_use]
+    pub async fn tokens_to_scrub(&self) -> Vec<String> {
+        let store = self.context.store.clone();
+        let records = session::blocking(move || store.accounts())
+            .await
+            .unwrap_or_default();
+        records
+            .into_iter()
+            .flat_map(|record| [record.access_token, record.refresh_token, record.id_token])
+            .flatten()
+            .map(|token| token.expose().to_owned())
+            .collect()
     }
 
     /// Starts a sign-in and returns the address to open in the browser.
@@ -398,6 +437,30 @@ impl SignIn {
     pub async fn cancel(self) {
         self.attempt.send(sign_in::Cancel).await;
         let _ = self.attempt.stop().await;
+    }
+
+    /// A handle that gives this attempt up from somewhere else, such as a
+    /// Cancel button shown while [`finished`](Self::finished) is waiting.
+    /// `finished` then returns [`ChatGptErrorKind::Cancelled`].
+    #[must_use]
+    pub fn canceller(&self) -> SignInCanceller {
+        SignInCanceller {
+            attempt: self.attempt.clone(),
+        }
+    }
+}
+
+/// Gives a sign-in up while something else waits for it. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct SignInCanceller {
+    attempt: ActorHandle,
+}
+
+impl SignInCanceller {
+    /// Gives the attempt up and closes the local address. Does nothing
+    /// when the attempt is already over.
+    pub async fn cancel(&self) {
+        self.attempt.send(sign_in::Cancel).await;
     }
 }
 

@@ -178,7 +178,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, plan: Plan) -> Result<Star
             Reply::pending(answers.send())
         })
         .mutate_on::<Cancel>(|actor, _| {
-            let answers = finish(actor, Err(ChatGptErrorKind::TimedOut.into()));
+            let answers = finish(actor, Err(ChatGptErrorKind::Cancelled.into()));
             Reply::pending(answers.send())
         })
         .mutate_on::<AwaitOutcome>(|actor, ctx| {
