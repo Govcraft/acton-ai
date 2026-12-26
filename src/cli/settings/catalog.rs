@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::propose::{Context, ProviderFacts};
-use super::{Choice, Entry, Group, Id, Kind, Remembered, Sheet, Source, When};
+use super::{Choice, ConversationSettings, Entry, Group, Id, Kind, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
 use crate::config::list::{self, Facts};
@@ -54,7 +54,7 @@ pub(crate) struct Running {
     pub(crate) session: String,
     pub(crate) session_source: Source,
     /// What the session remembers of the settings changed in it.
-    pub(crate) remembered: Remembered,
+    pub(crate) remembered: ConversationSettings,
     /// The size of each provider's context window, where it is known.
     pub(crate) windows: Vec<(String, usize)>,
     /// Whether someone is signed in with ChatGPT, in a chat one of whose
@@ -167,7 +167,7 @@ pub(crate) fn sheet(
     // A session that was moved to another provider reopens on it, unless
     // this command names one or the configuration no longer has it.
     let own = running
-        .and_then(|running| running.remembered.provider.as_deref())
+        .and_then(|running| running.remembered.kept_provider())
         .filter(|name| launch.provider_flag.is_none() && config.providers.contains_key(*name));
     let provider = launch
         .provider_flag
@@ -357,7 +357,7 @@ struct Book<'a> {
 impl Book<'_> {
     /// What the chat's session remembers. Outside a chat, nothing: no
     /// session is open there.
-    fn remembered(&self) -> Remembered {
+    fn remembered(&self) -> ConversationSettings {
         self.running
             .map(|running| running.remembered.clone())
             .unwrap_or_default()
@@ -522,10 +522,7 @@ impl Book<'_> {
     fn effort(&self) -> Entry {
         let key = self.of_provider("reasoning_effort");
         let flag = self.launch.flags.effort;
-        let own = self
-            .remembered()
-            .reasoning_effort
-            .filter(|_| flag.is_none());
+        let own = self.remembered().kept_effort().filter(|_| flag.is_none());
         let value = flag
             .or(own)
             .or(self.chosen.and_then(|provider| provider.reasoning_effort));
@@ -553,7 +550,10 @@ impl Book<'_> {
     fn temperature(&self) -> Entry {
         let key = self.of_provider("temperature");
         let flag = self.launch.flags.temperature;
-        let own = self.remembered().temperature.filter(|_| flag.is_none());
+        let own = self
+            .remembered()
+            .kept_temperature()
+            .filter(|_| flag.is_none());
         let value = flag
             .or(own)
             .or(self.chosen.and_then(|provider| provider.temperature));
@@ -961,7 +961,7 @@ approval = "ask"
             tool_rounds: 50,
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
-            remembered: Remembered::default(),
+            remembered: ConversationSettings::default(),
             windows: Vec::new(),
             signed_in: None,
             caps_live: false,
@@ -1032,11 +1032,8 @@ approval = "ask"
     #[test]
     fn a_sessions_own_value_is_listed_over_the_files() {
         let mut chat = running();
-        chat.remembered = Remembered {
-            reasoning_effort: Some(ReasoningEffort::Low),
-            temperature: Some(0.2),
-            ..Remembered::default()
-        };
+        chat.remembered =
+            ConversationSettings::read(Some(r#"{"reasoning_effort":"low","temperature":0.2}"#));
         let sheet = sheet_of(FILE, Some(&chat));
         let said = |id| {
             let entry = sheet.entry(id).expect("listed");

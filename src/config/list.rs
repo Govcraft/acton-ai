@@ -233,6 +233,10 @@ pub enum SettingSource {
     Because(String),
     /// A change made for this run and not saved.
     ThisRun,
+    /// A choice made in one conversation, for that conversation. Only the
+    /// list of a conversation says this: see
+    /// [`ConversationSettings::over`](super::conversation::ConversationSettings::over).
+    Conversation,
     /// An environment variable, by name.
     Environment(String),
     /// The program that started the runtime gave it: a flag, an override
@@ -249,6 +253,7 @@ impl SettingSource {
             Self::Default => "default".to_string(),
             Self::Because(why) => why.clone(),
             Self::ThisRun => "this run".to_string(),
+            Self::Conversation => "this conversation".to_string(),
             Self::Environment(variable) => format!("${variable}"),
             Self::Host => "set by the program".to_string(),
         }

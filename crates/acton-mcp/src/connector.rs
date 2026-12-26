@@ -17,6 +17,8 @@ use rmcp::transport::Transport;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
 
+use tokio::task::JoinSet;
+
 use crate::config::McpServerConfig;
 use crate::error::{McpError, McpErrorKind};
 
@@ -276,10 +278,15 @@ impl McpConnector for ConfigConnector {
             let plan = plan?;
             let events = events?;
             let owned_server = server.clone();
-            let attempt = async move { open(&owned_server, plan, client, events).await };
-            detached(attempt)
-                .await
-                .unwrap_or_else(|| Err(McpError::connect_failed(&server, "connect task cancelled")))
+            // On a task of its own, for a future that is `Sync`. It goes with
+            // the attempt: a server that hangs while it starts must not go
+            // on when nobody waits for it any more.
+            let mut attempt = JoinSet::new();
+            attempt.spawn(async move { open(&owned_server, plan, client, events).await });
+            match attempt.join_next().await {
+                Some(Ok(opened)) => opened,
+                _ => Err(McpError::connect_failed(&server, "connect task cancelled")),
+            }
         })
     }
 }
