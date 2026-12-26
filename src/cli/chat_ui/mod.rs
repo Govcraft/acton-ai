@@ -785,7 +785,14 @@ impl<'a> Sent<'a> {
     /// saved: a message that is its last, and saved, is not added again.
     pub(crate) fn again(conv: &Conversation, text: &'a str, saved: usize) -> Self {
         let history = conv.history();
-        let kept = saved == history.len() && history.last() == Some(&Message::user(text));
+        // Tool work that the turn left after the message is not an answer
+        // to it, and the conversation takes the message up where that work
+        // stopped.
+        let unanswered = history.iter().rev().find(|message| {
+            message.role != crate::messages::MessageRole::Tool
+                && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        });
+        let kept = saved == history.len() && unanswered == Some(&Message::user(text));
         Self { text, kept }
     }
 
@@ -1482,6 +1489,10 @@ mod tests {
                     Some(crate::messages::MessageRole::Tool),
                     "turn {turn}: the stopped turn's tool work is in the chat"
                 );
+                // Sent again, the message is answered where it stands and
+                // is not added a second time.
+                let again = Sent::again(&conv, &asked, cursor);
+                assert_eq!(again.turn(&[]).asked, 0, "turn {turn}");
             }
             let resumed = crate::cli::chat_session::history(&store, &conversation_id)
                 .await
