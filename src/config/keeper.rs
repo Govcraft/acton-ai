@@ -1036,8 +1036,8 @@ fn hold(
     answer(actor, asker, outcome, None)
 }
 
-/// Answers the asker, then announces the change: by the time anyone hears
-/// of it, whoever asked knows it is made.
+/// Announces the change, then answers the asker: by the time whoever
+/// asked knows it is made, the broker has it for every listener.
 fn answer(
     actor: &ManagedActor<Started, ConfigKeeper>,
     asker: OutboundEnvelope,
