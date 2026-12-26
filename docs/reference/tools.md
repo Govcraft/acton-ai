@@ -150,7 +150,7 @@ runtime
 
 `context_sources` adds each layer's scope, resolved path, and content hash to the audit entry. The entry omits the file contents. In a conversation, give them for each turn with `TurnOptions::context_sources`.
 
-A project's instructions come from whoever wrote the project. To ask the person before they are used, keep the answers with the `Agreements` actor. An answer covers the path, the text, and where a linked file leads, so a change to any of them asks again.
+A project's instructions come from whoever wrote the project. To ask the person before they are used in a chat, start an `InstructionFiles` actor: it reads the files before each message and gives you only those the person agreed to ([how](../src/app/docs/upgrading-to-0-44/page.md#instruction-files)). For anything else, keep the answers with the `Agreements` actor yourself. An answer covers the path, the text, and where a linked file leads, so a change to any of them asks again.
 
 ```rust
 use acton_ai::agreements::{Agreements, Answer, CheckAgreement, FileShown};

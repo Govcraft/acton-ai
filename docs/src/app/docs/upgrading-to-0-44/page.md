@@ -16,6 +16,32 @@ New, for an application that asks a person before it uses a file somebody else w
 - `agreements::Agreements` is an actor that keeps the answers. Ask it with `CheckAgreement`, tell it with `RecordAnswer`. An answer covers the path, the text and where a link leads, so a file that changes is asked about again.
 - `AgentInstructions::keeping` drops the layers a person left out.
 - `TurnOptions::context_sources` names the files a turn was told of in the audit trail.
+- `instructions::InstructionFiles` is an actor for one chat that does all of this but the showing. It reads the files again before each message, so an edit is not used until the person has seen it.
+
+```rust
+let agreements = Agreements::spawn(&mut runtime, &answers_file).await;
+let files = InstructionFiles::start(
+    &mut runtime,
+    InstructionFilesConfig::new(agreements)
+        .for_folder(&folder)
+        .with_own_file(home.join(".agents/AGENTS.md"))
+        .showing_to(&panel),
+)
+.await;
+
+// Before each message. When no answer comes in time, send it without any file.
+let given = files.ask_with_timeout(InForceNow, Duration::from_secs(2)).await;
+let given = given.map(|said| said.in_force).unwrap_or_default();
+conversation.set_system_prompt(given.after("Be brief.")).await;
+let options = TurnOptions::new().context_sources(given.sources);
+```
+
+- `InForce::waiting` names the files that were left out because the person was not asked yet.
+- The actor given to `showing_to` gets an `InstructionsChanged` after the first look and after each change. `InstructionsView::next` is the file to ask about. `LookNow` gives the same view on request, and `publishing_to` puts it in a `watch` channel for a window outside the actors.
+- `AnswerAbout` keeps what the person said. Its reply is the new view, or an `AnswerError` when the file has changed since they were shown it. `AskAgain` brings back a file they left out.
+- A supervisor can run it: call `InstructionFiles::configure` in the child's setup.
+
+**Keep the answers file where the model's tools can't write.** A tool that can write there could answer for the person. The library can't check this, because it doesn't know which folders your tools reach.
 
 ## Approvals
 
