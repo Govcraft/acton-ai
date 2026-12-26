@@ -202,6 +202,14 @@ struct Overdue {
 /// that is working answers in milliseconds.
 const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The chat's conversation, which is built after its keeper because it
+/// carries a tool that asks the keeper. Changes to the model's sampling
+/// and provider reach the conversation from here on.
+#[acton_message]
+pub(crate) struct Attach {
+    pub(crate) conversation: Conversation,
+}
+
 /// The write of a change to the configuration file is over.
 #[acton_message]
 struct Wrote {
@@ -630,6 +638,9 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             .model
             .remembered(Some("the session's store did not answer".to_string()));
         Reply::pending(finish(actor, step, reply))
+    });
+    keeper.mutate_on_sync::<Attach>(|actor, ctx| {
+        actor.model.reach.conversation = Some(ctx.message().conversation.clone());
     });
     keeper.mutate_on_sync::<Withdraw>(|actor, ctx| {
         actor.model.withdraw(&ctx.message().ticket);

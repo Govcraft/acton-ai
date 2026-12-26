@@ -1878,6 +1878,23 @@ impl PromptBuilder {
         // The date goes on the message, not on `system_prompt`: the
         // checkpoint fingerprint below is taken from what the caller wrote,
         // so a turn retried after midnight is still the same turn.
+        //
+        // The default prompt names three tools. It is sent without the
+        // lines about any of them this request does not offer; like the
+        // date, that is done to the message and not to what the caller
+        // wrote. The same tools give the same text on every turn.
+        let system_prompt = system_prompt.map(|system| {
+            let offered = tools
+                .iter()
+                .map(|tool| tool.definition.name.as_str())
+                .filter(|name| {
+                    policy
+                        .as_ref()
+                        .is_none_or(|policy| policy.permits_name(name))
+                });
+            let offered = crate::conversation::DefaultPromptTools::offered(offered);
+            crate::conversation::fit_to_tools(&system, offered).into_owned()
+        });
         let mut messages = Vec::new();
         if date_in_prompt {
             let now = runtime.now();

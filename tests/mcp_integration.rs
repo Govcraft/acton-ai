@@ -742,3 +742,95 @@ async fn shutdown_stops_the_server_actors() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// =============================================================================
+// Stopping in order
+// =============================================================================
+
+/// Counts what is logged as an error while it is the thread's subscriber.
+///
+/// The tests here run on one thread, so every actor's task logs to it.
+#[derive(Clone, Default)]
+struct Errors(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Errors {
+    fn seen(&self) -> Vec<String> {
+        self.0.lock().expect("the list is not poisoned").clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .expect("the list is not poisoned")
+                .push(text.0);
+        }
+    }
+}
+
+/// A server tells its supervisor when it has stopped. Stopped in order, that
+/// word finds the supervisor's mailbox open. Stopped all at once it did not,
+/// and every run with an MCP server ended with "Message delivery failed".
+#[tokio::test]
+async fn servers_stopped_in_order_leave_no_failed_delivery() -> anyhow::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let errors = Errors::default();
+    let _logging =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let (one, two) = (DuplexConnector::new("one"), DuplexConnector::new("two"));
+    let tools = launch_mcp_servers(&mut runtime, &[spec(&one), spec(&two)]).await?;
+    let child = tools.server("one").expect("server actor").clone();
+    assert!(child.current().is_some(), "running before the stop");
+
+    tools.stop().await;
+    assert!(child.current().is_none(), "stopped, and not started again");
+    // Stopping twice is harmless: there is nobody left to stop.
+    tools.stop().await;
+    runtime.shutdown_all().await?;
+
+    assert_eq!(
+        one.attempts() + two.attempts(),
+        2,
+        "no server was restarted"
+    );
+    assert_eq!(errors.seen(), Vec::<String>::new());
+    Ok(())
+}
+
+/// A launch that fails stops the servers it had started the same way.
+#[tokio::test]
+async fn a_failed_launch_leaves_no_failed_delivery() -> anyhow::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let errors = Errors::default();
+    let _logging =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let good = DuplexConnector::new("good");
+    let broken = McpServerSpec::with_connector("broken", Arc::new(BrokenConnector));
+    launch_mcp_servers(&mut runtime, &[spec(&good), broken])
+        .await
+        .expect_err("a server that cannot connect must fail the launch");
+    runtime.shutdown_all().await?;
+
+    assert_eq!(errors.seen(), Vec::<String>::new());
+    Ok(())
+}

@@ -28,6 +28,7 @@ mod catalog;
 pub(crate) mod keeper;
 mod propose;
 pub(crate) mod remembered;
+pub(crate) mod tool;
 
 pub(crate) use catalog::{hosted_at, sheet, tilde, Flags, Launch, Ready, Relist, Running};
 pub(crate) use propose::Proposal;

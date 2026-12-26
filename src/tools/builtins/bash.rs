@@ -29,6 +29,8 @@ pub struct BashTool {
     /// `None` runs them wherever the host process is, which is right for a
     /// single-workspace CLI and wrong for a daemon serving several.
     root: Option<PathBuf>,
+    /// Folders this tool is kept out of, wherever they lie.
+    kept_out: Vec<PathBuf>,
     /// Environment variables a command does not inherit.
     withheld_env: Vec<String>,
     /// Whether commands stay in the host process's group.
@@ -41,6 +43,7 @@ impl Default for BashTool {
             default_timeout: 120,
             max_timeout: 600,
             root: None,
+            kept_out: Vec::new(),
             withheld_env: Vec::new(),
             in_callers_group: false,
         }
@@ -75,6 +78,14 @@ impl BashTool {
     #[must_use]
     pub fn with_root(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
+        self
+    }
+
+    /// Keeps this tool out of `folders`, even inside its root: where a
+    /// sign-in is stored, say.
+    #[must_use]
+    pub fn with_kept_out(mut self, folders: Vec<PathBuf>) -> Self {
+        self.kept_out = folders;
         self
     }
 
@@ -167,6 +178,50 @@ impl BashTool {
     }
 }
 
+/// Whether a command's errors say the system refused it something.
+fn was_refused(stderr: &str) -> bool {
+    stderr.contains("Permission denied") || stderr.contains("Operation not permitted")
+}
+
+/// What to tell the model when a command is refused in a session whose
+/// folder holds a kept-out one, such as a home folder with a sign-in in it.
+///
+/// The sandbox cannot give such a folder whole. It gives what is in it, so
+/// a command cannot list or add to the folders on the way down to the
+/// kept-out one, and "Permission denied" alone does not say that.
+///
+/// `None` when no kept-out folder lies under `base`.
+fn beside_a_kept_out_folder(kept_out: &[PathBuf], base: &std::path::Path) -> Option<String> {
+    let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let mut on_the_way: Vec<String> = kept_out
+        .iter()
+        .map(|folder| acton_sandbox::resolved(folder))
+        .filter(|folder| folder.starts_with(&base))
+        .flat_map(|folder| {
+            folder
+                .ancestors()
+                .skip(1)
+                .take_while(|above| above.starts_with(&base))
+                .map(|above| above.display().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    on_the_way.sort();
+    on_the_way.dedup();
+    if on_the_way.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A sign-in is kept below this folder, and no command may read it. Because of that, \
+         a command here cannot list these folders or create, replace or delete an entry \
+         directly in them: {}. Files and folders already in them can be read and changed, \
+         and anything can be created inside their subfolders. If the refusal was for one \
+         of these, work in a subfolder, or tell the user this session should be started \
+         in a project folder.",
+        on_the_way.join(", ")
+    ))
+}
+
 impl ToolExecutorTrait for BashTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let default_timeout = self.default_timeout;
@@ -174,7 +229,10 @@ impl ToolExecutorTrait for BashTool {
         let root = self.root.clone();
         let withheld_env = self.withheld_env.clone();
         let in_callers_group = self.in_callers_group;
-        let validator = super::scoped_validator(self.root.as_ref());
+        let kept_out = self.kept_out.clone();
+        let started_in = self.root.clone().or_else(|| std::env::current_dir().ok());
+        let validator =
+            super::scoped_validator(self.root.as_ref()).with_kept_out(self.kept_out.clone());
 
         Box::pin(async move {
             let args: BashArgs = serde_json::from_value(args).map_err(|e| {
@@ -269,13 +327,22 @@ impl ToolExecutorTrait for BashTool {
 
                     let exit_code = status.code().unwrap_or(-1);
 
-                    Ok(json!({
+                    let mut answer = json!({
                         "exit_code": exit_code,
                         "stdout": stdout_str,
                         "stderr": stderr_str,
                         "success": status.success(),
                         "truncated": stdout_truncated || stderr_truncated
-                    }))
+                    });
+                    if !status.success() && was_refused(&stderr) {
+                        if let Some(note) = started_in
+                            .as_deref()
+                            .and_then(|base| beside_a_kept_out_folder(&kept_out, base))
+                        {
+                            answer["note"] = json!(note);
+                        }
+                    }
+                    Ok(answer)
                 }
                 Ok(Err(e)) => Err(ToolError::execution_failed(
                     "bash",
@@ -522,5 +589,39 @@ mod tests {
         assert!(schema["properties"]["command"].is_object());
         assert!(schema["properties"]["timeout"].is_object());
         assert!(schema["properties"]["cwd"].is_object());
+    }
+
+    #[test]
+    fn a_refusal_beside_a_kept_out_folder_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let kept = home.path().join(".config/app/sign-in");
+        std::fs::create_dir_all(&kept).unwrap();
+        let real = home.path().canonicalize().unwrap();
+
+        let note = beside_a_kept_out_folder(std::slice::from_ref(&kept), home.path())
+            .expect("the sign-in is below the folder");
+        // Built with `join`, so the separators are the system's own.
+        for above in [
+            real.clone(),
+            real.join(".config"),
+            real.join(".config").join("app"),
+        ] {
+            assert!(
+                note.contains(&format!("{},", above.display()))
+                    || note.contains(&format!("{}.", above.display())),
+                "{note}"
+            );
+        }
+        assert!(
+            !note.contains("sign-in,"),
+            "the folder itself is not named: {note}"
+        );
+
+        // A session elsewhere is told nothing.
+        let project = tempfile::tempdir().unwrap();
+        assert_eq!(beside_a_kept_out_folder(&[kept], project.path()), None);
+        assert_eq!(beside_a_kept_out_folder(&[], home.path()), None);
+        assert!(was_refused("touch: cannot touch 'x': Permission denied"));
+        assert!(!was_refused("no such file"));
     }
 }

@@ -171,6 +171,10 @@ fn write(path: &Path, contents: &str, force: bool) -> Result<(), CliError> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, contents)?;
+    // Written here because the person asked for it, so it is theirs. A
+    // folder's file that was not agreed to would otherwise hold back the
+    // provider it was just given.
+    let _ = crate::cli::project_config::remember(path, contents);
     Ok(())
 }
 

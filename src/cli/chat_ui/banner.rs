@@ -392,7 +392,9 @@ fn said_lines(said: &str, width: usize, colors: bool) -> Vec<String> {
 fn launch_text(event: &crate::launch::LaunchEvent) -> Option<&str> {
     use crate::launch::LaunchEvent;
     match event {
-        LaunchEvent::Waiting { text, .. } | LaunchEvent::Notice { text, .. } => Some(text),
+        LaunchEvent::Waiting { text, .. }
+        | LaunchEvent::Notice { text, .. }
+        | LaunchEvent::Safeguard { text } => Some(text),
         LaunchEvent::McpNotice { .. } => None,
     }
 }

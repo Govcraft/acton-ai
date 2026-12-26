@@ -38,6 +38,9 @@ fn project(server: &MockServer, extra: &str) -> TempDir {
 async fn acton(dir: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
@@ -327,6 +330,9 @@ async fn the_default_sandbox_keeps_provider_keys_away_from_commands() {
 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir.path())
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(["--json", "--approval", "auto", "run-job", "work"])
         .env("SECRET_API_KEY", "sk-do-not-leak")
         .env("HOME", dir.path())
@@ -353,6 +359,9 @@ async fn the_sandbox_can_be_switched_off_in_config() {
 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir.path())
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(["--json", "--approval", "auto", "run-job", "work"])
         .env("SECRET_API_KEY", "visible-without-a-sandbox")
         .env("HOME", dir.path())
