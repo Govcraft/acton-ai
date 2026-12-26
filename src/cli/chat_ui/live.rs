@@ -997,9 +997,14 @@ impl Chat<'_> {
                     Next::Go
                 }
                 slash::SlashAction::Case(rest) => {
-                    let lines = self.case(rest, heard, &mut carried).await;
+                    let mut leaving = false;
+                    let lines = self.case(rest, heard, &mut carried, &mut leaving).await;
                     self.say(lines).await;
-                    Next::Go
+                    if leaving {
+                        Next::Leave
+                    } else {
+                        Next::Go
+                    }
                 }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
@@ -1252,20 +1257,17 @@ impl Chat<'_> {
         Ok(if leaving { Next::Leave } else { Next::Go })
     }
 
-    /// What has been spent, for the status row.
-    ///
-    /// Against a cap, it is what the cap counts. Without one, it is what
-    /// this chat's requests cost, once there are any. `None` when that is
-    /// not known: a provider that answered has no price.
     /// `/case`: keeps the conversation's last recorded turn as a test
     /// case. With nothing after it the model is asked to propose the
     /// check, `keep` keeps what it proposed, and anything else is the
-    /// checks as the person writes them. Returns what to say.
+    /// checks as the person writes them. Returns what to say, and sets
+    /// `leaving` when the person quit while the model was being asked.
     async fn case(
         &self,
         rest: &str,
         heard: &mut mpsc::Receiver<Signal>,
         carried: &mut Carried,
+        leaving: &mut bool,
     ) -> Vec<Line> {
         let Some(records) = &self.records else {
             return vec![Line::dim(
@@ -1288,7 +1290,7 @@ impl Chat<'_> {
         };
 
         match rest {
-            "" => self.propose(turn, heard, carried).await,
+            "" => self.propose(turn, heard, carried, leaving).await,
             "keep" => match carried.proposed.take() {
                 Some(proposed) if proposed.turn == turn.id() => {
                     self.keep(turn, Some(proposed.check.id), proposed.check.expect)
@@ -1324,6 +1326,7 @@ impl Chat<'_> {
         turn: RecordedTurn,
         heard: &mut mpsc::Receiver<Signal>,
         carried: &mut Carried,
+        leaving: &mut bool,
     ) -> Vec<Line> {
         let own_check = "  Write the check yourself: /case {\"contains\": \"…\"}";
         let Some(suggestions) = self.suggestions else {
@@ -1356,13 +1359,21 @@ impl Chat<'_> {
         let suggested = loop {
             tokio::select! {
                 suggested = &mut asking => break suggested,
-                signal = heard.recv(), if !skipped => {
-                    if matches!(signal, Some(Signal::Interrupt | Signal::Quit) | None) {
-                        // The actor answers once the request has stopped.
+                // The actor answers once the request has stopped.
+                signal = heard.recv(), if !skipped => match signal {
+                    Some(Signal::Interrupt) => {
                         suggestions.send(Skip { turn: id.clone() }).await;
                         skipped = true;
                     }
-                }
+                    Some(Signal::Quit) | None => {
+                        *leaving = true;
+                        suggestions.send(Skip { turn: id.clone() }).await;
+                        skipped = true;
+                    }
+                    // The screen holds messages back until the loop is
+                    // ready, so none is lost here.
+                    Some(Signal::Submit(_)) => {}
+                },
             }
         };
 
@@ -1462,6 +1473,11 @@ impl Chat<'_> {
         }
     }
 
+    /// What has been spent, for the status row.
+    ///
+    /// Against a cap, it is what the cap counts. Without one, it is what
+    /// this chat's requests cost, once there are any. `None` when that is
+    /// not known: a provider that answered has no price.
     async fn spend(&self) -> Option<Spend> {
         self.ai.usage().await.ok()?.spend()
     }

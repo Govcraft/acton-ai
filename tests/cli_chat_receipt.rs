@@ -635,3 +635,63 @@ async fn a_turn_is_kept_as_a_case_with_the_check_the_model_proposes() {
     // One record: the suggestion is no turn of the conversation.
     assert_eq!(records(dir.path()).len(), 1);
 }
+
+/// Plays a person who asks for a case of a turn and quits while the model
+/// is still being asked.
+fn person_who_quits_while_a_check_is_proposed(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut left) = (false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"how many lines?\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") {
+            send(b"/case\r");
+            asked_for_it = true;
+        }
+        if !left && contains(&drawn, b"Asking the model") {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn quitting_while_a_check_is_proposed_skips_it_and_leaves_the_chat() {
+    let server = MockServer::start(vec![
+        Round::text("It has 15 lines.").with_usage(900, 12),
+        // A proposal that takes far longer than the test waits for the
+        // chat to end.
+        Round::text_by_word(&"word ".repeat(120)).paced(Duration::from_secs(1)),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    let began = std::time::Instant::now();
+    let shown = on_a_terminal(dir.path(), person_who_quits_while_a_check_is_proposed).await;
+
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "the chat stayed open: {}",
+        shown.ever
+    );
+    assert!(shown.ever.contains("Asking the model"), "{}", shown.ever);
+    assert!(!dir.path().join("cases.jsonl").exists());
+}
