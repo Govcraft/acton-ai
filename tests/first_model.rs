@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use acton_ai::first_model::{
-    CreateError, FirstModel, ListModels, ModelsListed, Notes, Provider, Server, ServerAddress,
-    ServerAnswer, Starter,
+    Asked, Choice, CreateError, FirstModel, ListModels, ModelsListed, Notes, Provider, Server,
+    ServerAddress, ServerAnswer, Starter, Writing,
 };
 use acton_ai::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -181,5 +181,65 @@ async fn the_file_goes_where_the_caller_says_and_loads() {
         first.create(&file, &starter, notes).await,
         Err(CreateError::AlreadyThere(file))
     );
+    actors.shutdown_all().await.expect("a clean stop");
+}
+
+/// From the first look to the written file, through an actor that holds
+/// the choosing. A front end only sends choices and reads the view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_is_chosen_through_an_actor_that_holds_the_choosing() {
+    let (_host, mut actors) = ActorHost::launch().await.expect("the actors");
+    let first = FirstModel::start(&mut actors).await;
+    let notes = Notes {
+        above: "# Mine.".to_owned(),
+        ..Notes::default()
+    };
+    let chooser = first.chooser(&mut actors, notes).await;
+    let mut view = chooser.view();
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("config.toml");
+    std::fs::write(&file, "theirs").expect("written");
+
+    chooser.send(Choice::Look).await;
+    view.wait_for(|view| view.machine.is_some() && !view.looking)
+        .await
+        .expect("looked at");
+
+    let (address, _requests) = answering("200 OK", r#"{"data": [{"id": "gemma"}]}"#).await;
+    chooser.send(Choice::AskAt(address.clone())).await;
+    let view_now = view
+        .wait_for(|view| matches!(view.server, Asked::Answered { .. }))
+        .await
+        .expect("answered")
+        .clone();
+    let Asked::Answered { server, answer } = view_now.server else {
+        panic!("an answer");
+    };
+    assert_eq!(server, compatible(&address));
+    assert!(matches!(answer, ServerAnswer::Models(models) if models[0].name == "gemma"));
+
+    // A file that is there is left alone, and another can be named.
+    let used = |file: &std::path::Path| Choice::Use {
+        provider: Provider::Server(server.clone()),
+        model: "gemma".to_owned(),
+        file: file.to_path_buf(),
+    };
+    chooser.send(used(&file)).await;
+    view.wait_for(|view| matches!(view.writing, Writing::Failed(CreateError::AlreadyThere(_))))
+        .await
+        .expect("refused");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "theirs");
+
+    let other = folder.path().join("other.toml");
+    chooser.send(used(&other)).await;
+    view.wait_for(|view| view.writing == Writing::Done(other.clone()))
+        .await
+        .expect("written");
+    let text = std::fs::read_to_string(&other).expect("read");
+    assert!(
+        text.starts_with("# Mine.") && text.contains("gemma"),
+        "{text}"
+    );
+
     actors.shutdown_all().await.expect("a clean stop");
 }
