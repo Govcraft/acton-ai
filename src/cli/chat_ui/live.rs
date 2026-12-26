@@ -42,6 +42,7 @@ use crate::messages::{
     TurnLifecycle,
 };
 use crate::record::{ContextFigures, Setup};
+use crate::session::turn::Saved;
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
@@ -1003,8 +1004,8 @@ struct Carried {
     /// many, and how their tools were found to be ruled on. `/again go`
     /// starts them.
     again: Option<(String, usize, again::ToolsRun)>,
-    /// Index of the next history message to save. Back to 0 on /clear.
-    saved: usize,
+    /// How far the conversation is saved.
+    saved: Saved,
     /// What the last turn took, for `/receipt`.
     receipt: Option<Receipt>,
     /// The setup of the last turn that asked a model, which the next
@@ -1020,7 +1021,7 @@ impl Chat<'_> {
             proposed: None,
             check: None,
             again: None,
-            saved: self.conv.len(),
+            saved: Saved::all_of(&self.conv.history()),
             receipt: None,
             setup: match &self.records {
                 Some(records) => records.last_setup().await,
@@ -1069,7 +1070,7 @@ impl Chat<'_> {
                 }
                 slash::SlashAction::Retry => match last_message.clone() {
                     Some(previous) => {
-                        let sent = Sent::again(self.conv, &previous, carried.saved);
+                        let sent = Sent::again(self.conv, &previous, &carried.saved);
                         self.turn(sent, heard, &mut carried).await?
                     }
                     None => {
@@ -1087,7 +1088,7 @@ impl Chat<'_> {
                     last_message = None;
                     // The database keeps the earlier messages; deleting
                     // them would be a surprise. New ones start afresh.
-                    carried.saved = 0;
+                    carried.saved = carried.saved.cleared();
                     self.say(vec![Line::dim(
                         "  The model starts from an empty conversation. Earlier messages stay saved.",
                     )])
@@ -1210,7 +1211,7 @@ impl Chat<'_> {
         &self,
         command: &str,
         heard: &mut mpsc::Receiver<Signal>,
-        saved: &mut usize,
+        saved: &mut Saved,
     ) -> Result<Next, ActonAIError> {
         if command.is_empty() {
             self.say(vec![Line::dim(

@@ -1,0 +1,265 @@
+//! The keys and tokens a runtime knows, for keeping them out of what is
+//! written down.
+//!
+//! A command can print the very key a run is using, a person can paste one
+//! into a message, and a model can repeat what it was shown. Whoever saves
+//! a conversation goes through it first and takes them out.
+//! [`ActonAI::secrets`] gives the ones of a runtime as they are now, and
+//! [`Secrets`] does the taking out: from a text, or from a whole message
+//! with its tool calls. Every message is treated the same way, whoever
+//! wrote it.
+//!
+//! ```
+//! use acton_ai::secrets::Secrets;
+//!
+//! let secrets = Secrets::new(["sk-made-up-0123456789"]);
+//! assert_eq!(
+//!     secrets.taken_out_of("KEY=sk-made-up-0123456789").as_deref(),
+//!     Some("KEY=[redacted]"),
+//! );
+//! assert_eq!(secrets.taken_out_of("nothing to see"), None);
+//! ```
+//!
+//! Only what is known is found. Another secret that a command printed or a
+//! file held stays as it is.
+//!
+//! It is a value and holds no state that changes, so it is not an actor.
+//! Sign-in tokens are replaced about once an hour: ask for the secrets each
+//! time something is saved, and do not keep them.
+//!
+//! [`ActonAI::secrets`]: crate::facade::ActonAI::secrets
+
+use crate::config::redact::REDACTED;
+use crate::llm::ProviderConfig;
+use crate::messages::{Content, ContentPart, Message};
+use crate::providers::ProviderLocation;
+use serde_json::Value;
+use std::sync::Arc;
+
+/// The shortest secret that is looked for. Replacing every `x` would say
+/// more about a key than the key does.
+const SHORTEST: usize = 8;
+
+/// The longest key that can still be a word somebody made up.
+const LONGEST_MADE_UP: usize = 24;
+
+/// Keys and tokens that must not be written down. See the
+/// [module documentation](self).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secrets {
+    /// The longest first, so that one that begins with another is replaced
+    /// whole.
+    known: Arc<[String]>,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({} known)", self.known.len())
+    }
+}
+
+impl Secrets {
+    /// These secrets. One shorter than eight characters is left out: it is
+    /// no key, and taking it out would eat the text.
+    #[must_use]
+    pub fn new(known: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut known: Vec<String> = known
+            .into_iter()
+            .map(Into::into)
+            .filter(|secret: &String| secret.len() >= SHORTEST)
+            .collect();
+        known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        known.dedup();
+        Self {
+            known: known.into(),
+        }
+    }
+
+    /// The keys of these providers, without the ones that are no secret:
+    /// see [`is_made_up`].
+    pub(crate) fn of_providers<'a>(
+        providers: impl IntoIterator<Item = &'a ProviderConfig>,
+    ) -> Vec<String> {
+        providers
+            .into_iter()
+            .filter(|config| !is_made_up(&config.api_key, &ProviderLocation::of(config)))
+            .map(|config| config.api_key.clone())
+            .collect()
+    }
+
+    /// These secrets and `more`.
+    #[must_use]
+    pub fn and(&self, more: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::new(
+            self.known
+                .iter()
+                .cloned()
+                .chain(more.into_iter().map(Into::into)),
+        )
+    }
+
+    /// The secrets themselves, for a writer that has its own way of finding
+    /// them.
+    pub(crate) fn to_vec(&self) -> Vec<String> {
+        self.known.to_vec()
+    }
+
+    /// `text` with every known secret replaced. `None` when it holds none,
+    /// which is nearly always.
+    #[must_use]
+    pub fn taken_out_of(&self, text: &str) -> Option<String> {
+        self.known
+            .iter()
+            .fold(None, |cleaned: Option<String>, secret| {
+                let so_far = cleaned.as_deref().unwrap_or(text);
+                if so_far.contains(secret.as_str()) {
+                    Some(so_far.replace(secret.as_str(), REDACTED))
+                } else {
+                    cleaned
+                }
+            })
+    }
+
+    /// `message` as it can be saved: every known secret replaced in its
+    /// text, in the arguments of its tool calls down to the names of their
+    /// fields, and in the reasoning a provider wants handed back.
+    ///
+    /// Everything else stays as it is, so a model gets its tool work back
+    /// when the chat is opened again.
+    #[must_use]
+    pub fn clean(&self, message: &Message) -> Message {
+        let mut cleaned = message.clone();
+        if self.known.is_empty() {
+            return cleaned;
+        }
+        let clean = |text: &str| self.taken_out_of(text);
+        if clean(&message.text()).is_some() {
+            let mut content = Content::default();
+            for part in message.content.parts() {
+                match part {
+                    ContentPart::Text(text) => {
+                        content.push_text(clean(text).unwrap_or_else(|| text.clone()));
+                    }
+                    other => content.push(other.clone()),
+                }
+            }
+            cleaned.content = content;
+        }
+        for call in cleaned.tool_calls.iter_mut().flatten() {
+            clean_value(&mut call.arguments, &clean);
+        }
+        for item in cleaned
+            .reasoning_state
+            .iter_mut()
+            .flat_map(|state| &mut state.items)
+        {
+            clean_value(item, &clean);
+        }
+        cleaned
+    }
+}
+
+/// Whether a provider's key is a word somebody put there because the
+/// server asks for none, such as `lm-studio` or `not-needed`.
+///
+/// Such a word is no secret, and people use it when they talk about the
+/// server. It counts as one only for a server on this machine or network,
+/// and only when it is short and made of lowercase letters, dashes and
+/// underscores: a key that was generated has a digit or a capital in it.
+fn is_made_up(key: &str, location: &ProviderLocation) -> bool {
+    matches!(
+        location,
+        ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. }
+    ) && key.len() <= LONGEST_MADE_UP
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_'))
+}
+
+/// Applies `clean` to every text in a value: each text, and each name of
+/// a field. `clean` gives `None` for a text it leaves as it is.
+pub(crate) fn clean_value(value: &mut Value, clean: &impl Fn(&str) -> Option<String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(cleaned) = clean(text) {
+                *text = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                clean_value(item, clean);
+            }
+        }
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(name, mut field)| {
+                    clean_value(&mut field, clean);
+                    (clean(&name).unwrap_or(name), field)
+                })
+                .collect();
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "sk-made-up-0123456789abcdef";
+
+    #[test]
+    fn a_secret_that_begins_with_another_is_replaced_whole() {
+        let secrets = Secrets::new(["sk-made-up", KEY]);
+        assert_eq!(
+            secrets.taken_out_of(&format!("a {KEY} b sk-made-up c")),
+            Some("a [redacted] b [redacted] c".to_string())
+        );
+    }
+
+    #[test]
+    fn what_is_too_short_to_be_a_key_is_left_alone() {
+        let secrets = Secrets::new(["ollama", ""]);
+        assert_eq!(secrets, Secrets::default());
+        assert_eq!(secrets.taken_out_of("ollama is up"), None);
+        assert_eq!(secrets.and([KEY]), Secrets::new([KEY]));
+    }
+
+    #[test]
+    fn a_word_given_to_a_server_of_ones_own_is_no_secret() {
+        let provider = |address: &str, key: &str| {
+            let mut config = ProviderConfig::openai_compatible(address, "m");
+            config.api_key = key.to_string();
+            config
+        };
+        let near = "http://127.0.0.1:1234/v1";
+        for word in ["lm-studio", "not-needed", "sk-no-key-required"] {
+            for address in [near, "http://192.168.1.20:8080/v1"] {
+                assert!(
+                    Secrets::of_providers([&provider(address, word)]).is_empty(),
+                    "{word} at {address}"
+                );
+            }
+            // Beyond one's own network somebody checks it.
+            assert_eq!(
+                Secrets::of_providers([&provider("https://api.example.com/v1", word)]),
+                [word]
+            );
+        }
+        // A key that was generated is one, wherever it is used.
+        for key in [
+            KEY,
+            "abcdefgh1",
+            "abcdefghI",
+            "correct-horse-battery-staple",
+        ] {
+            assert_eq!(Secrets::of_providers([&provider(near, key)]), [key]);
+        }
+    }
+
+    #[test]
+    fn nothing_prints_a_secret() {
+        assert_eq!(format!("{:?}", Secrets::new([KEY])), "Secrets(1 known)");
+    }
+}

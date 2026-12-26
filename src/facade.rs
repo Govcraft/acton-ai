@@ -201,6 +201,8 @@ pub(crate) struct ActonAIInner {
     /// The environment variables that hold this runtime's provider API
     /// keys. Shell commands the model writes do not inherit them.
     pub(crate) withheld_env: Vec<String>,
+    /// The keys this runtime was launched with. See [`ActonAI::secrets`].
+    pub(crate) keys: crate::secrets::Secrets,
     /// Folders no builtin may read or change, wherever they lie: where a
     /// sign-in is kept.
     pub(crate) kept_out: Vec<PathBuf>,
@@ -498,6 +500,21 @@ impl ActonAI {
         }
         builder = self.inject_custom_tools(builder);
         builder
+    }
+
+    /// The keys and tokens this runtime knows now: those of its providers
+    /// and its search service, and of a saved ChatGPT sign-in. Take them
+    /// out of a conversation before you save it.
+    ///
+    /// Sign-in tokens are replaced as they are renewed, so ask each time.
+    /// They are read from the disk.
+    ///
+    /// A key that is only a word somebody made up for a server on this
+    /// machine or network, such as `lm-studio`, is not among them.
+    #[must_use = "the secrets are taken out of nothing by themselves"]
+    pub async fn secrets(&self) -> crate::secrets::Secrets {
+        let live = crate::record::writer::LiveSecrets::of(self).now().await;
+        self.inner.keys.and(live)
     }
 
     /// The ChatGPT sign-in, when a provider is configured to use a
@@ -4773,6 +4790,7 @@ impl ActonAIBuilder {
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
+        let mut keys = crate::secrets::Secrets::of_providers(self.providers.values());
         let mut withheld_env = variables_holding(
             self.providers
                 .values()
@@ -5033,6 +5051,16 @@ impl ActonAIBuilder {
             .as_ref()
             .or(self.web_search_file.as_ref())
             .unwrap_or(&unnamed);
+        // The search service's key is kept out of what is saved whether or
+        // not the tool is offered. A section that cannot be resolved is
+        // reported where the tool is made.
+        if let Ok(service) =
+            crate::tools::builtins::SearchProvider::from_config(web_search, |name| {
+                std::env::var(name).ok()
+            })
+        {
+            keys.extend(service.api_key().map(str::to_string));
+        }
         if let Some(builtins) = builtins.as_mut() {
             use crate::tools::builtins::LATEST_RELEASE_TOOL;
             // The release tool makes a request of its own, to GitHub. It
@@ -5448,6 +5476,7 @@ impl ActonAIBuilder {
                 sandbox_config,
                 workspace,
                 withheld_env,
+                keys: crate::secrets::Secrets::new(keys),
                 kept_out,
                 shell_needs_asking,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),

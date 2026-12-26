@@ -366,6 +366,38 @@ let conv = runtime.conversation()
 
 `acton-ai chat --no-tool-history` does it for one chat. Agents are not conversations and keep prompts and final answers as before.
 
+### Save what a turn added
+
+`history()` is the whole conversation. To save only what is new, keep a `Saved` beside it: how far the conversation is in the store. When a turn is over, `Saved::added` gives the messages it added, also when a summary left the history shorter than before.
+
+```rust
+use acton_ai::memory::SaveSessionTurn;
+use acton_ai::session::turn::{Attempt, Saved};
+
+// Everything in a chat you just opened, or just created, is saved.
+let mut saved = Saved::all_of(&conv.history());
+
+let response = conv.send("Tell me more about its memory model.").await?;
+
+let added = saved
+    .added(&conv.history(), Attempt::First, &response.compactions)
+    .cleaned(&runtime.secrets().await);
+if !added.is_empty() {
+    let after = added.once_saved();
+    let turn = added.into_session_turn("main", conversation_id.clone());
+    store.ask(SaveSessionTurn { turn }).await?.result?;
+    saved = after;
+}
+```
+
+- After a turn that failed or was stopped, call `conv.sync()` first. The conversation may still be adding the tool work it did.
+- When you send a message again with `TurnOptions::again()`, ask `saved.awaits_answer(..)` first. If it says yes, pass `Attempt::Again`, and the message isn't saved a second time.
+- `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`.
+
+**Keys.** `ActonAI::secrets` gives the provider keys and sign-in tokens the runtime knows, and `cleaned` replaces them with `[redacted]` in what the person sent, the summaries, the tool work and the answer. Another secret that a command printed or a file held is stored as it is. A key that is only a word made up for a server on this machine or network, such as `lm-studio`, isn't a secret and stays.
+
+`acton-ai chat` saves this way. The file behind the Up key keeps what you typed as you typed it, like a shell's history, so a key you typed into the input box is in there. Only you can read the file.
+
 ### Keep what a turn showed
 
 The messages of a saved turn don't hold everything a person saw of it: how it ended, who allowed a tool call, what it took, and the text of an answer they stopped. The session store keeps one text of your application's own with each turn, and `acton_ai::session::note` is a ready format for it. An application that writes it can show the chats of another one that does.
@@ -378,7 +410,8 @@ use acton_ai::session::note::{self, AnsweredBy, Ending, Note, Sent};
 let mut kept = Note::ended(Ending::Stopped);
 kept.shown = Some(text_so_far);
 kept.answered_by = Some(AnsweredBy::new("local", "gemma3:27b", Sent::Here));
-let kept = kept.cleaned(&without_keys).clipped();
+let secrets = runtime.secrets().await;
+let kept = kept.cleaned(&|text| secrets.taken_out_of(text)).clipped();
 let mut turn = SessionTurn::new(name, conversation_id, asked, answered);
 if let Some(kept) = kept.for_turn(turn_id, question) {
     turn = turn.with_note(kept);
@@ -389,7 +422,7 @@ let notes = stored.iter().filter_map(note::read);
 let tries = note::by_question(notes, note::questions(&said));
 ```
 
-- `cleaned` takes a function that gives a text back without your keys and tokens, or `None` to leave it. Call it before `clipped`: a text that is cut first can end in half a key.
+- `cleaned` takes a function that gives a text back without your keys and tokens, or `None` to leave it. `Secrets` has one. Call it before `clipped`: a text that is cut first can end in half a key.
 - `clipped` keeps the start of what is too long, says how long it was, and stays within what the store takes.
 - `read` gives `None` for a note it can't read, such as one in a newer format. Draw that turn from its messages.
 - A question that was tried again has one note for each try.
