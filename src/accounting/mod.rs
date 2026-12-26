@@ -66,7 +66,9 @@ pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
 pub(crate) use actor::{stop_in_order, BudgetEventListener, DurableLedger, SpendRelay};
-pub use actor::{CostAccountant, GetUsage, ModelUsage, ProviderUsage, SpendSoFar, UsageSnapshot};
+pub use actor::{
+    CostAccountant, GetUsage, ModelUsage, ProviderUsage, SpendCarried, SpendSoFar, UsageSnapshot,
+};
 pub use budget::{
     Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
     ReleaseBudget, ReserveBudget, ScopeStatus, TokenStatus, DEFAULT_WARN_AT_PERCENT,

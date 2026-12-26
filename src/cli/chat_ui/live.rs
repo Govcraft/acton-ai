@@ -2265,6 +2265,7 @@ mod tests {
                 spend: Some(Spend {
                     spent_microusd: 310_000,
                     cap_microusd: Some(5_000_000),
+                    estimated: false,
                 }),
                 plans: Plans::new(),
                 setup: Some("rtbpvd".to_string()),
