@@ -20,7 +20,7 @@ mod question;
 mod receipt;
 pub mod render;
 mod screen;
-mod settings_view;
+pub(crate) mod settings_view;
 pub mod setup;
 mod shell;
 pub mod slash;

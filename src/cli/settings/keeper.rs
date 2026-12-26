@@ -194,7 +194,8 @@ fn is_unseen(c: char) -> bool {
 
 /// What a model is told when the person said no.
 const DECLINED: &str = "The person said no. Nothing changed. Do not propose this again \
-                        unless they ask for it.";
+                        unless they ask for it. Tell them that they said no and nothing \
+                        changed, not that it could not be changed.";
 
 /// What a model is told when it proposes again what was just declined.
 const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so they \
@@ -211,11 +212,24 @@ const DECLINED_TWICE: &str = "The person said no to two values for this setting,
 const NOES_PER_SETTING: usize = 2;
 
 /// What a model is told about a setting it may not ask to have changed.
-fn for_the_person(id: Option<Id>, named: &str, value: &str) -> String {
+///
+/// The command it is given is one the chat takes as typed. A setting that
+/// is read when a chat starts cannot change in this one, and a change to it
+/// that loosens something is saved only when the person asks, so that
+/// command ends in `--save`. `sheet` is the list the chat would judge it
+/// by, with `None` where there is none or nothing can be saved.
+fn for_the_person(sheet: Option<&Sheet>, id: Option<Id>, named: &str, value: &str) -> String {
+    let needs_save = sheet.is_some_and(|sheet| {
+        matches!(
+            sheet.propose(named, value, sheet.keeps(named, value)),
+            Err(super::propose::Refusal::NeedsSaving { .. })
+        )
+    });
     let named = shown_reason(named);
     let value = shown_reason(value);
     let command = match id {
         Some(Id::Provider) => format!("/model {value}"),
+        _ if needs_save => format!("/settings {named} {value} --save"),
         _ => format!("/settings {named} {value}"),
     };
     format!(
@@ -500,7 +514,7 @@ impl Keeper {
             return Err(STILL_SAVING.to_string());
         }
         let (Some(sheet), Some(_)) = (self.sheet.as_ref(), self.person.as_ref()) else {
-            return Err(for_the_person(None, &ask.named, &ask.value));
+            return Err(self.for_the_person(None, &ask.named, &ask.value));
         };
         let proposal = match sheet.propose(&ask.named, &ask.value, Keep::ThisChat) {
             Ok(proposal) => proposal,
@@ -511,7 +525,7 @@ impl Keeper {
                 | super::propose::Refusal::NotAValue { .. }
                 | super::propose::Refusal::Unchanged { .. }),
             ) => return Err(format!("{} Nothing changed.", refusal.said())),
-            Err(_) => return Err(for_the_person(None, &ask.named, &ask.value)),
+            Err(_) => return Err(self.for_the_person(None, &ask.named, &ask.value)),
         };
         let elsewhere = match &proposal.live {
             Some(Live::Provider(name)) => sheet
@@ -525,7 +539,7 @@ impl Keeper {
         };
         let asks = matches!(proposal.id, Id::Effort | Id::Temperature | Id::Provider);
         if !asks || elsewhere || proposal.loosens.is_some() {
-            return Err(for_the_person(Some(proposal.id), &ask.named, &ask.value));
+            return Err(self.for_the_person(Some(proposal.id), &ask.named, &ask.value));
         }
         if self.declined.contains(&(proposal.id, proposal.to.clone())) {
             return Err(DECLINED_ALREADY.to_string());
@@ -544,6 +558,14 @@ impl Keeper {
         // one the default themselves.
         let can_save = proposal.id != Id::Provider && self.reach.config.is_some();
         Ok((proposal, can_save))
+    }
+
+    /// What a model is told about a change that is the person's to make,
+    /// with the command this chat would take for it.
+    fn for_the_person(&self, id: Option<Id>, named: &str, value: &str) -> String {
+        // Where nothing can be saved, `--save` is no way out.
+        let sheet = self.sheet.as_ref().filter(|_| self.reach.config.is_some());
+        for_the_person(sheet, id, named, value)
     }
 
     /// The person answered the proposal in front of them.
@@ -568,7 +590,7 @@ impl Keeper {
                         by_model: true,
                         ..self.go_ahead(proposal, Keep::Saved)
                     },
-                    Ok(_) => Step::refused(for_the_person(
+                    Ok(_) => Step::refused(self.for_the_person(
                         Some(asked.proposal.id),
                         &asked.named,
                         &asked.value,
@@ -996,7 +1018,9 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             // neither the word nor that there is one.
             let config = actor.model.reach.config.clone();
             let ticket = ticket.clone();
-            let why = for_the_person(Some(proposal.id), proposal.name, &proposal.to);
+            let why = actor
+                .model
+                .for_the_person(Some(proposal.id), proposal.name, &proposal.to);
             return Reply::pending(async move {
                 if let Some(config) = config {
                     config.send(WithdrawChange { ticket }).await;
@@ -1072,7 +1096,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         let (proposal, can_save, person) = match (judged, actor.model.person.clone()) {
             (Ok((proposal, can_save)), Some(person)) => (proposal, can_save, person),
             (Ok(_), None) => {
-                let why = for_the_person(None, &ask.named, &ask.value);
+                let why = actor.model.for_the_person(None, &ask.named, &ask.value);
                 return Reply::pending(async move { reply.send(Outcome::Refused(why)).await });
             }
             (Err(why), _) => {
@@ -1459,6 +1483,75 @@ pub(crate) mod tests {
         let outcome = asked.await.expect("joined").expect("answered");
         assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Every command the model can be given for the person is one the
+    /// chat takes as typed: read by the chat's own parser and judged the
+    /// way the keeper judges a typed change, none is turned away for want
+    /// of `--save` or for carrying it.
+    #[test]
+    fn every_command_given_for_the_person_is_one_the_chat_takes() {
+        use super::super::propose::Refusal;
+        use super::super::Kind;
+        use crate::cli::chat_ui::settings_view::{parse, Ask};
+
+        let sheet = sheet_of(FILE, Some(&running()));
+        let mut saved = Vec::new();
+        for entry in &sheet.entries {
+            let mut values: Vec<String> = match &entry.kind {
+                Kind::Choice(choices) => choices.iter().map(|c| c.value.clone()).collect(),
+                Kind::Whole { least, most } => vec![least.to_string(), most.to_string()],
+                Kind::Decimal { least, most } => vec![least.to_string(), most.to_string()],
+                Kind::Dollars => vec!["0.5".to_string(), "5000".to_string()],
+                Kind::Text | Kind::Fixed(_) => vec!["something".to_string()],
+            };
+            values.extend(["default", "on", "off", "none"].map(String::from));
+            for value in values {
+                let told = for_the_person(Some(&sheet), Some(entry.id), entry.word, &value);
+                let command = told.split('`').nth(1).expect("a command in backticks");
+                let Some(arguments) = command.strip_prefix("/settings ") else {
+                    assert!(command.starts_with("/model "), "{command}");
+                    continue;
+                };
+                let Ask::Change(change) = parse(arguments) else {
+                    panic!("`{command}` does not read as a change");
+                };
+                assert_eq!((change.named.as_str(), &change.value), (entry.word, &value));
+                let keep = change
+                    .keep
+                    .unwrap_or_else(|| sheet.keeps(&change.named, &change.value));
+                let judged = sheet.propose(&change.named, &change.value, keep);
+                assert!(
+                    !matches!(judged, Err(Refusal::NeedsSaving { .. })),
+                    "`{command}` is turned away: {}",
+                    judged
+                        .err()
+                        .map(|refusal| refusal.said())
+                        .unwrap_or_default()
+                );
+                if change.keep == Some(Keep::Saved) {
+                    // `--save` is there only where the chat would have
+                    // asked for it.
+                    assert!(
+                        matches!(
+                            sheet.propose(&change.named, &change.value, Keep::ThisChat),
+                            Err(Refusal::NeedsSaving { .. })
+                        ),
+                        "`{command}` needs no --save"
+                    );
+                    saved.push(command.to_string());
+                }
+            }
+        }
+        // The sandbox is read when a chat starts, and turning it off takes
+        // away something that holds the model back.
+        assert!(
+            saved.contains(&"/settings sandbox off --save".to_string()),
+            "{saved:?}"
+        );
+        // With nothing to save to, `--save` is no way out.
+        let told = for_the_person(None, Some(Id::Sandbox), "sandbox", "off");
+        assert!(told.contains("`/settings sandbox off`"), "{told}");
     }
 
     fn outcome_text(outcome: &Outcome) -> &str {
