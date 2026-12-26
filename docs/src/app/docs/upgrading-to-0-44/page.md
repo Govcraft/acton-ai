@@ -42,6 +42,10 @@ New: `Approvals::staff_while` refuses what is open when the person leaves, `neve
 - `ActonAI::approvals()` returns the desk also when an allow list is in force. It used to be `None`.
 - A `match` on `ApprovalDecision` can now meet `AsListed`: the call runs because the operator listed the tool.
 
+## Messages that wait
+
+New: `acton_ai::input` has the rules a front end needs around its text box. `MessageQueue` keeps what a person writes while the model works, and holds it when an answer failed. `Recall` is the way back through the messages sent before. The CLI's chat uses both. See [What a person writes](/docs/api-acton-ai#what-a-person-writes).
+
 ## Project memory
 
 Facts about projects move out of the sessions database into a file of their own, `project-memory.db`, which every application of one person can share. They are copied with their history the first time 0.44 uses memory, and the old copy stays for a 0.43 that still uses it. Nothing needs to be done by hand. See [Where facts are kept](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#where-facts-are-kept). The schema of the sessions database is unchanged.
