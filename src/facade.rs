@@ -248,8 +248,11 @@ pub(crate) struct ActonAIInner {
     ///
     /// Kept beside the accountant handle so the prompt loop can skip the
     /// pre-flight ask entirely — not merely ignore its answer — when nothing
-    /// is capped.
+    /// is capped and nothing can be. See `asks_before_requests`.
     pub(crate) budget: Option<BudgetConfig>,
+    /// Whether the accountant is asked before every request: there is a
+    /// cap, or the configuration can be given one while the runtime runs.
+    pub(crate) asks_before_requests: bool,
     /// Whether the caps came from the configuration and so follow it
     /// while the runtime runs.
     pub(crate) caps_follow_config: bool,
@@ -942,11 +945,15 @@ impl ActonAI {
         self.inner.accountant.is_some()
     }
 
-    /// Returns whether a spending cap is being enforced.
+    /// Returns whether the runtime was started with a spending cap.
     ///
     /// When true, every provider dispatch is preceded by a budget check and
     /// can fail with
-    /// [`crate::error::ActonAIErrorKind::BudgetExceeded`].
+    /// [`crate::error::ActonAIErrorKind::BudgetExceeded`]. So can one after
+    /// a first cap was set while the runtime runs, which
+    /// [`caps_follow_configuration`](Self::caps_follow_configuration) says
+    /// is possible. The `budget` of [`usage`](Self::usage) holds the caps in
+    /// force now.
     #[must_use]
     pub fn is_budget_enforced(&self) -> bool {
         self.inner.budget.is_some()
@@ -955,15 +962,13 @@ impl ActonAI {
     /// Whether a change to a cap in the configuration counts while this
     /// runtime runs.
     ///
-    /// True when the runtime started with caps from its configuration's
-    /// `[budget]` section: the cost accountant then replaces them whenever
-    /// [`change_settings`](Self::change_settings) changes that section.
-    /// What is spent stays counted, so a cap lowered below it refuses the
-    /// next request. False for caps set on the builder with
-    /// [`budget`](ActonAIBuilder::budget), for a count shared with another
-    /// runtime, and for a runtime that started with no cap, which checks
-    /// nothing before a request: there a first cap counts from the next
-    /// start.
+    /// The cost accountant replaces its caps whenever
+    /// [`change_settings`](Self::change_settings) changes the `[budget]`
+    /// section, also in a runtime that started without one. Everything
+    /// spent since the runtime started is counted, whenever the cap was
+    /// set, so a cap below it refuses the next request. False for caps set
+    /// on the builder with [`budget`](ActonAIBuilder::budget), for a count
+    /// shared with another runtime, and with usage tracking off.
     #[must_use]
     pub fn caps_follow_configuration(&self) -> bool {
         self.inner.caps_follow_config
@@ -986,15 +991,15 @@ impl ActonAI {
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
-    /// capped.
+    /// capped and no cap can be set while the runtime runs.
     ///
     /// Returning `None` is what lets the prompt loop skip the ask round-trip
     /// altogether rather than paying for it and discarding the answer.
     pub(crate) fn budget_accountant(&self) -> Option<&ActorHandle> {
         self.inner
-            .budget
+            .accountant
             .as_ref()
-            .and(self.inner.accountant.as_ref())
+            .filter(|_| self.inner.asks_before_requests)
     }
 
     /// The tool-approval policy in force, or `None` when none was configured.
@@ -2517,7 +2522,7 @@ pub struct ActonAIBuilder {
     /// Another runtime's accountant and budget, set with
     /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
     /// its own.
-    shared_spend: Option<(ActorHandle, Option<BudgetConfig>)>,
+    shared_spend: Option<SharedSpend>,
     spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
@@ -2603,6 +2608,15 @@ pub struct ActonAIBuilder {
     /// What the configuration said, for the runtime's configuration
     /// keeper: without its credentials, and with the file it came from.
     config_kept: crate::config::keeper::Kept,
+}
+
+/// Another runtime's books, for one that spends on them.
+struct SharedSpend {
+    accountant: ActorHandle,
+    budget: Option<BudgetConfig>,
+    /// Whether that runtime asks before every request, so that this one
+    /// does too.
+    asks_before_requests: bool,
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -3051,7 +3065,11 @@ impl ActonAIBuilder {
             .inner
             .accountant
             .clone()
-            .map(|accountant| (accountant, other.inner.budget.clone()));
+            .map(|accountant| SharedSpend {
+                accountant,
+                budget: other.inner.budget.clone(),
+                asks_before_requests: other.inner.asks_before_requests,
+            });
         self
     }
 
@@ -4653,20 +4671,29 @@ impl ActonAIBuilder {
         let shared_spend = self.shared_spend.take();
         let (budget, budget_ledger) = match &shared_spend {
             // The books are another runtime's, and so is the cap.
-            Some((_, budget)) => (budget.clone(), None),
+            Some(shared) => (shared.budget.clone(), None),
             None => (self.resolve_budget()?, self.resolve_budget_ledger()),
         };
-        // Caps that came from the configuration follow it while the
-        // runtime runs: the accountant replaces them when the keeper
+        // The caps follow the configuration while the runtime runs, a
+        // first one too: the accountant replaces them when the keeper
         // holds another `[budget]`. Caps the program set on the builder,
-        // or shares with another runtime, are not the configuration's. A
-        // runtime that starts with no cap asks the accountant nothing
-        // before a request, so a first cap counts from the next start.
-        let caps_follow_config = shared_spend.is_none()
-            && self.budget.is_none()
-            && self.budget_file.is_some()
-            && self.usage_tracking.unwrap_or(true);
+        // or shares with another runtime, are not the configuration's.
+        let caps_follow_config =
+            shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
+        // Prices are read once, here. A cap in dollars that is set later
+        // is held against the ones this runtime has.
+        self.config_kept.unpriced = self
+            .providers
+            .keys()
+            .filter(|name| self.pricing.get(name).is_none())
+            .cloned()
+            .collect();
+        let asks_before_requests = budget.is_some()
+            || caps_follow_config
+            || shared_spend
+                .as_ref()
+                .is_some_and(|shared| shared.asks_before_requests);
         // What code fixed on the builder, a setting does not move: a window
         // handed over or refused, a summaries policy, a round limit.
         let limits_follow = limits::Follows {
@@ -5242,7 +5269,7 @@ impl ActonAIBuilder {
                  count it twice"
             );
         }
-        let accountant = if let Some((accountant, _)) = shared_spend {
+        let accountant = if let Some(SharedSpend { accountant, .. }) = shared_spend {
             crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone()).await;
             Some(accountant)
         } else if self.usage_tracking.unwrap_or(true) {
@@ -5493,6 +5520,7 @@ impl ActonAIBuilder {
                 spend_journal,
                 pricing,
                 budget,
+                asks_before_requests,
                 caps_follow_config,
                 mcp,
                 custom_tools: self.custom_tools,

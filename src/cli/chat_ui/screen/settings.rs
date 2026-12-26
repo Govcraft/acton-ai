@@ -141,11 +141,11 @@ impl Screen {
     /// Nothing of `/settings` is on screen any more: a message that
     /// waited behind it can go.
     fn settings_closed(&mut self) {
-        if self.settings.holds_the_box() || self.busy || self.held {
+        if self.settings.holds_the_box() || self.busy {
             return;
         }
-        if let Some(next) = self.queued.pop_front() {
-            self.submit(next);
+        if let Some(next) = self.queued.pop() {
+            self.submit(next.text.to_string());
         }
     }
 

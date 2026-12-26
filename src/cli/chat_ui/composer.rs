@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::input::{add_sent, Recall};
+
 /// How many past messages the up arrow can reach, and the history file keeps.
 const HISTORY_SIZE: usize = 1000;
 
@@ -17,10 +19,8 @@ pub(crate) struct Composer {
     cursor: usize,
     /// Messages sent before, oldest first.
     history: Vec<String>,
-    /// Which past message is showing, counted back from the newest.
-    recalled: Option<usize>,
-    /// What was being written when the up arrow was first pressed.
-    draft: String,
+    /// Which of them is showing, and what was being written before.
+    recall: Recall,
     /// The last text removed by a kill key, for Ctrl+Y.
     killed: String,
 }
@@ -54,7 +54,7 @@ impl Composer {
     pub(crate) fn insert(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
-        self.recalled = None;
+        self.recall.forget();
     }
 
     /// Adds text as typed or pasted. Line endings become plain line breaks,
@@ -68,7 +68,7 @@ impl Composer {
             .collect();
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
-        self.recalled = None;
+        self.recall.forget();
     }
 
     pub(crate) fn backspace(&mut self) {
@@ -169,14 +169,14 @@ impl Composer {
     pub(crate) fn set(&mut self, text: &str) {
         self.text = text.to_string();
         self.cursor = self.text.len();
-        self.recalled = None;
+        self.recall.forget();
     }
 
     /// Empties the box, keeping what was in it within reach of the up arrow.
     pub(crate) fn clear(&mut self) {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
-        self.recalled = None;
+        self.recall.forget();
         self.remember(&text);
     }
 
@@ -188,7 +188,7 @@ impl Composer {
         }
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
-        self.recalled = None;
+        self.recall.forget();
         self.remember(&text);
         Some(text)
     }
@@ -202,10 +202,10 @@ impl Composer {
 
     fn remember(&mut self, text: &str) {
         let text = text.trim();
-        if text.is_empty() || self.history.last().is_some_and(|last| last == text) {
+        if text.is_empty() {
             return;
         }
-        self.history.push(text.to_string());
+        add_sent(&mut self.history, text.to_string());
         if self.history.len() > HISTORY_SIZE {
             let extra = self.history.len() - HISTORY_SIZE;
             self.history.drain(..extra);
@@ -213,34 +213,16 @@ impl Composer {
     }
 
     fn recall_older(&mut self) {
-        let next = match self.recalled {
-            None => 0,
-            Some(back) => back + 1,
-        };
-        if next >= self.history.len() {
-            return;
+        if let Some(text) = self.recall.older(&self.history, &self.text) {
+            self.text = text.to_string();
+            self.cursor = self.text.len();
         }
-        if self.recalled.is_none() {
-            self.draft = std::mem::take(&mut self.text);
-        }
-        self.recalled = Some(next);
-        self.text = self.history[self.history.len() - 1 - next].clone();
-        self.cursor = self.text.len();
     }
 
     fn recall_newer(&mut self) {
-        match self.recalled {
-            None => {}
-            Some(0) => {
-                self.recalled = None;
-                self.text = std::mem::take(&mut self.draft);
-                self.cursor = self.text.len();
-            }
-            Some(back) => {
-                self.recalled = Some(back - 1);
-                self.text = self.history[self.history.len() - back].clone();
-                self.cursor = self.text.len();
-            }
+        if let Some(text) = self.recall.newer(&self.history) {
+            self.text = text;
+            self.cursor = self.text.len();
         }
     }
 
