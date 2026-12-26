@@ -70,6 +70,7 @@ pub mod agent;
 pub mod agreements;
 pub mod approval;
 pub mod audit;
+pub mod case;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub mod chatgpt;
 pub mod checkpoint;
