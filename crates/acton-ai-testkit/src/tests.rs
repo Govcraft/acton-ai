@@ -230,3 +230,124 @@ async fn a_request_past_the_script_is_an_error_not_a_hang() {
     assert_eq!(server.request_count(), 1);
     assert_eq!(server.remaining_rounds(), 0);
 }
+
+/// The text deltas of a rendered stream, in order.
+fn deltas(sse: &str) -> Vec<String> {
+    sse.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<Value>(data).expect("every chunk must be valid JSON"))
+        .filter_map(|chunk| {
+            chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+#[test]
+fn a_chunked_answer_goes_out_one_event_a_piece() {
+    let round = Round::text_chunks(["Hel", "lo, ", "world"]);
+
+    assert_eq!(deltas(&round.to_sse()), ["Hel", "lo, ", "world"]);
+    // A request that asked for no stream still gets the whole answer.
+    assert_eq!(
+        round.to_completion()["choices"][0]["message"]["content"],
+        json!("Hello, world")
+    );
+}
+
+#[test]
+fn an_answer_by_word_joins_back_into_the_text_it_was_given() {
+    for text in [
+        "one two  three\nfour",
+        "  leading and trailing  ",
+        "word",
+        "naïve café\tτέλος",
+        " ",
+        "",
+    ] {
+        let pieces = words(text);
+        assert_eq!(pieces.concat(), text, "{text:?}");
+        assert!(pieces.iter().all(|piece| !piece.is_empty()), "{text:?}");
+    }
+    assert_eq!(words("one two  three"), ["one", " two", "  three"]);
+    assert_eq!(
+        deltas(&Round::text_by_word("a slow answer").to_sse()),
+        ["a", " slow", " answer"]
+    );
+}
+
+async fn ask(server: &MockServer, stream: bool) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{}/chat/completions", server.base_url()))
+        .json(&json!({"model": "mock-model", "stream": stream, "messages": []}))
+        .send()
+        .await
+        .expect("the mock must answer")
+}
+
+#[tokio::test]
+async fn a_paced_round_arrives_over_time_and_whole() {
+    let pause = Duration::from_millis(40);
+    // Three words, a finish and the end marker: four waits between them.
+    let server = MockServer::start(vec![Round::text_by_word("one two three").paced(pause)]).await;
+
+    let started = std::time::Instant::now();
+    let mut response = ask(&server, true).await;
+    let mut body = String::new();
+    let mut first_piece_after = None;
+    while let Some(piece) = response.chunk().await.expect("the stream must not break") {
+        first_piece_after.get_or_insert_with(|| started.elapsed());
+        body.push_str(std::str::from_utf8(&piece).expect("UTF-8"));
+    }
+    let whole = started.elapsed();
+
+    assert_eq!(deltas(&body), ["one", " two", " three"]);
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(whole >= pause * 4, "the stream took only {whole:?}");
+    // The first word is not held back until the rest is ready.
+    let first = first_piece_after.expect("at least one piece");
+    assert!(
+        whole - first >= pause * 3,
+        "first {first:?}, whole {whole:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_paced_round_does_not_slow_a_request_for_a_whole_response() {
+    let server = MockServer::start(vec![
+        Round::text_by_word("one two three").paced(Duration::from_secs(3600))
+    ])
+    .await;
+
+    let whole: Value = tokio::time::timeout(Duration::from_secs(30), ask(&server, false))
+        .await
+        .expect("a whole response must not wait for the pace")
+        .json()
+        .await
+        .expect("JSON");
+    assert_eq!(whole["choices"][0]["message"]["content"], "one two three");
+}
+
+#[tokio::test]
+async fn a_looping_server_starts_its_script_again() {
+    let server = MockServer::start_looping(vec![Round::text("first"), Round::text("second")]).await;
+
+    let mut answers = Vec::new();
+    for _ in 0..5 {
+        let response = ask(&server, true).await;
+        assert_eq!(response.status().as_u16(), 200);
+        answers.push(deltas(&response.text().await.expect("a body")).concat());
+    }
+
+    assert_eq!(answers, ["first", "second", "first", "second", "first"]);
+    assert_eq!(server.request_count(), 5);
+    assert_eq!(server.remaining_rounds(), 0);
+}
+
+#[tokio::test]
+async fn a_looping_server_with_no_script_still_says_so() {
+    let server = MockServer::start_looping(vec![]).await;
+    assert_eq!(ask(&server, true).await.status().as_u16(), 500);
+}

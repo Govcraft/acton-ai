@@ -120,8 +120,45 @@ println!(); // Newline after streaming
 ```
 
 {% callout type="note" title="StreamToken message type" %}
-The `StreamToken` message has a single field `text: String` containing the token. Register a handler for this message type on any actor to receive streaming tokens from conversations.
+The `StreamToken` message carries the token in `text` and the turn it belongs to in `turn_id`. Register a handler for this message type on any actor to receive streaming tokens from conversations.
 {% /callout %}
+
+### Report a turn to an actor
+
+An actor cannot wait for an answer inside a handler: it would hear nothing else until the turn was over. `start` returns the turn's id at once and the turn reports to the actor you name.
+
+```rust
+// In a handler of the `session` actor:
+let turn_id = conv
+    .start("Why does the build fail?", TurnOptions::new().report_to(&session))
+    .await?;
+```
+
+The actor is sent a `StreamToken` for each token, then one `TurnEnded`:
+
+```rust
+session.mutate_on_sync::<TurnEnded>(|actor, ctx| {
+    let ended = ctx.message();
+    match &ended.result {
+        Ok(response) => actor.model.show_answer(&ended.turn_id, response),
+        Err(error) if error.is_turn_cancelled() => actor.model.show_stopped(&ended.turn_id),
+        Err(error) => actor.model.show_failure(&ended.turn_id, error),
+    }
+});
+```
+
+To stop a turn, broadcast `CancelTurn::new(turn_id)` from any actor, or call `runtime.cancel_turn(&turn_id).await`.
+
+What you can rely on:
+
+- **History.** The answer is in `conv.history()` before `TurnEnded` is sent, so a message started on hearing it carries the answer.
+- **One turn at a time.** A message started while another turn of the conversation runs waits in line, as with `send`. Cancelling it there takes it out of the line, and it never joins the history.
+- **No lost cancel.** A cancel sent any time after `start` returns reaches the turn.
+- **Order.** `TurnEnded` follows the turn's last `StreamToken`, and no token of that turn follows it, also after a cancel. Tokens of the next turn in line can arrive before the `TurnEnded` of the one before, so tell them apart by `turn_id`.
+- **After a cancel.** The history keeps your message without an answer, as it does when a caller of `send` stops waiting, and the next message is sent as if it had not been asked. The turn's spend is settled and it is recorded as interrupted.
+- **An actor that stops.** If the actor has stopped when a token is due, the turn is cancelled. A turn in the middle of a tool call notices at its next token.
+
+Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.
 
 ---
 

@@ -263,6 +263,12 @@ pub enum ActonAIErrorKind {
     },
     /// Runtime was shut down
     RuntimeShutdown,
+    /// The turn was cancelled by a [`CancelTurn`](crate::messages::CancelTurn)
+    /// message, or because the actor it reported to had stopped.
+    ///
+    /// Nothing failed. Whatever the turn had spent is settled, and it is
+    /// recorded as interrupted, exactly as when its caller stops waiting.
+    TurnCancelled,
     /// An MCP server failed to connect, discover tools, or answer a call.
     ///
     /// Produced by converting a [`McpError`](crate::mcp::McpError); `reason`
@@ -482,6 +488,12 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::RuntimeShutdown)
     }
 
+    /// Creates the error a cancelled turn ends with.
+    #[must_use]
+    pub fn turn_cancelled() -> Self {
+        Self::new(ActonAIErrorKind::TurnCancelled)
+    }
+
     /// Creates an MCP error naming the server it concerns.
     #[must_use]
     pub fn mcp(server: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -658,6 +670,13 @@ impl ActonAIError {
         matches!(self.kind, ActonAIErrorKind::RuntimeShutdown)
     }
 
+    /// Returns true if the turn was cancelled on request, which is not a
+    /// failure and is usually not worth showing as one.
+    #[must_use]
+    pub fn is_turn_cancelled(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::TurnCancelled)
+    }
+
     /// Returns true if a spending cap refused this request.
     ///
     /// The check that produces it is pre-flight, so nothing was spent on the
@@ -744,6 +763,9 @@ impl fmt::Display for ActonAIError {
             }
             ActonAIErrorKind::RuntimeShutdown => {
                 write!(f, "runtime has been shut down")
+            }
+            ActonAIErrorKind::TurnCancelled => {
+                write!(f, "the turn was cancelled")
             }
             ActonAIErrorKind::Mcp { server, reason } => {
                 write!(f, "MCP server '{server}': {reason}")

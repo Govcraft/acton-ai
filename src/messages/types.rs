@@ -554,6 +554,44 @@ pub struct LLMStreamToolResult {
     pub output: Option<serde_json::Value>,
 }
 
+/// Asks a running turn to stop.
+///
+/// Broadcast it, from any actor or with
+/// [`ActonAI::cancel_turn`](crate::facade::ActonAI::cancel_turn):
+///
+/// ```rust,ignore
+/// broker.broadcast(CancelTurn::new(turn_id)).await;
+/// ```
+///
+/// The turn ends as it does when its caller stops waiting: the request or
+/// tool call it was in the middle of is dropped, what it had spent is
+/// settled, and it is recorded as interrupted. Whoever was waiting for its
+/// answer gets [`ActonAIErrorKind::TurnCancelled`] instead, in the
+/// [`TurnEnded`](crate::conversation::TurnEnded) message when the turn
+/// reports to an actor.
+///
+/// A turn that has already ended, and an id that names no turn, are ignored.
+/// A message still waiting its turn in a
+/// [`Conversation`](crate::conversation::Conversation) is taken out of the
+/// line.
+///
+/// [`ActonAIErrorKind::TurnCancelled`]: crate::error::ActonAIErrorKind::TurnCancelled
+#[acton_message]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CancelTurn {
+    /// The turn to stop.
+    pub turn_id: TurnId,
+}
+
+impl CancelTurn {
+    /// A request to stop the turn `turn_id`.
+    #[must_use]
+    pub fn new(turn_id: TurnId) -> Self {
+        Self { turn_id }
+    }
+}
+
 /// The lifecycle bracket of one turn and of the tools it runs.
 ///
 /// Broadcast by the prompt loop so an observer can answer "what is this
