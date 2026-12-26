@@ -41,6 +41,8 @@ enum Update {
         result: Result<serde_json::Value, String>,
         heard: oneshot::Sender<()>,
     },
+    ToolStarted(ToolStarted),
+    ToolEnded(ToolEnded),
     Finished(Result<Answer, ActonAIError>),
     Panicked(SyncWrapper<PanicPayload>),
 }
@@ -52,6 +54,8 @@ pub(super) struct Line {
     wants_tokens: bool,
     /// The tools whose results the caller asked to see.
     watched_tools: Arc<[String]>,
+    /// Whether an actor is told when a tool call begins and ends.
+    reports_tools: bool,
 }
 
 impl Line {
@@ -107,6 +111,27 @@ impl Line {
             heard,
         })
         .await;
+    }
+
+    /// Whether anyone on this line is told when a tool call begins and
+    /// ends. Asked first, so the events are only built for someone.
+    pub(super) fn reports_tools(&self) -> bool {
+        self.reports_tools
+    }
+
+    /// A tool call began. It travels the way tokens do, so the caller's
+    /// actor hears of it after every token streamed before it.
+    pub(super) fn tool_started(&self, started: ToolStarted) {
+        if self.reports_tools {
+            self.tell(Update::ToolStarted(started));
+        }
+    }
+
+    /// A tool call ended, in the same order.
+    pub(super) fn tool_ended(&self, ended: ToolEnded) {
+        if self.reports_tools {
+            self.tell(Update::ToolEnded(ended));
+        }
     }
 
     pub(super) fn finish(&self, result: Result<Answer, ActonAIError>) {
@@ -168,6 +193,7 @@ pub(super) fn connect(
             || callbacks.report_to.is_some()
             || callbacks.heard.is_some(),
         watched_tools: tool_callbacks.keys().cloned().collect(),
+        reports_tools: callbacks.report_to.is_some(),
     };
     let listener = Listener {
         updates,
@@ -179,6 +205,27 @@ pub(super) fn connect(
 }
 
 impl Listener {
+    /// Sends the reporting actor one event of the turn.
+    ///
+    /// # Errors
+    ///
+    /// When the actor has stopped. It will never see the answer, so nobody
+    /// is left to spend money for, and the error hangs up, which ends the
+    /// turn.
+    async fn report<M>(&self, event: M) -> Result<(), ActonAIError>
+    where
+        M: acton_reactive::prelude::ActonMessage + Send + Sync + 'static,
+    {
+        let Some(receiver) = &self.callbacks.report_to else {
+            return Ok(());
+        };
+        receiver
+            .create_envelope(None)
+            .try_send(event)
+            .await
+            .map_err(|_| ActonAIError::turn_cancelled())
+    }
+
     /// Runs the caller's callbacks until the turn has an answer.
     ///
     /// # Panics
@@ -241,6 +288,8 @@ impl Listener {
                     }
                     let _ = heard.send(());
                 }
+                Update::ToolStarted(started) => self.report(started).await?,
+                Update::ToolEnded(ended) => self.report(ended).await?,
                 Update::Finished(result) => return result,
                 Update::Panicked(payload) => std::panic::resume_unwind(payload.into_inner()),
             }

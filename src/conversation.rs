@@ -374,6 +374,51 @@ impl StreamToken {
     }
 }
 
+/// A tool call began in a turn that reports to an actor.
+///
+/// Sent to the actor named with `report_to`, in one order with the turn's
+/// [`StreamToken`]s and its [`TurnEnded`]: after the last token the model
+/// streamed before asking for the tool, and before the first token that
+/// follows the result. The same facts are broadcast as
+/// [`TurnLifecycle::ToolStarted`](crate::messages::TurnLifecycle), which
+/// travels another way and so can arrive before words spoken ahead of it.
+///
+/// Sent before the approval gate runs, so a call that goes on to be
+/// refused is announced too and ends with a [`ToolEnded`] whose `success`
+/// is false.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ToolStarted {
+    /// The turn the call belongs to.
+    pub turn_id: TurnId,
+    /// The provider's id for the call. The same one is on its [`ToolEnded`].
+    pub tool_call_id: String,
+    /// The tool the model asked for.
+    pub tool_name: String,
+    /// The arguments the model proposed, with the audit trail's redaction
+    /// applied when a trail is configured. An approval hook may change
+    /// what actually runs.
+    pub arguments: serde_json::Value,
+}
+
+/// A tool call ended in a turn that reports to an actor: it returned,
+/// failed, or was refused. See [`ToolStarted`] for the order it keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ToolEnded {
+    /// The turn the call belongs to.
+    pub turn_id: TurnId,
+    /// The provider's id for the call, as on its [`ToolStarted`].
+    pub tool_call_id: String,
+    /// The tool that was called.
+    pub tool_name: String,
+    /// True when the tool ran and returned a value. False when it failed
+    /// or the gate refused it.
+    pub success: bool,
+    /// One line about the result, the error or the refusal.
+    pub summary: String,
+}
+
 /// A turn that reports to an actor is over, and this is how it went.
 ///
 /// Sent once, to the actor named with [`TurnOptions::report_to`] or
