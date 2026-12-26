@@ -2255,6 +2255,24 @@ impl ActonAI {
         }
     }
 
+    /// Tells every provider to send nothing more, and returns once each has
+    /// dropped what still waited its turn.
+    ///
+    /// A provider that does not answer has stopped or is stuck, and neither
+    /// may hold up a shutdown.
+    async fn stop_sending(&self) {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let providers = self.inner.providers.values().map(|provider| async {
+            if let Err(error) = provider
+                .ask_with_timeout(crate::llm::SendNothingMore, LIMIT)
+                .await
+            {
+                tracing::debug!(%error, "a provider did not say that it sends nothing more");
+            }
+        });
+        futures::future::join_all(providers).await;
+    }
+
     /// Waits, for at most `limit`, until no turn is open and no provider
     /// has a request queued or with its server. Returns whether that came
     /// true in time.
@@ -2297,6 +2315,10 @@ impl ActonAI {
         // Get the runtime clone for shutdown. The Arc may still be shared,
         // so we clone the ActorRuntime (which is itself cheap to clone).
         let mut runtime = self.inner.runtime.clone();
+
+        // What still waits for a rate limit is never sent, and the books hear
+        // so while they are open.
+        self.stop_sending().await;
 
         // The books close before everything else stops, and in order: the
         // accountant, then the journal that writes for it. Stopped side by
