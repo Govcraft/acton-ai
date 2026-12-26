@@ -60,6 +60,12 @@ A change the model proposes to a setting is shown in full too. `ProposeSetting::
 
 New: `Approvals::staff_while` refuses what is open when the person leaves, `never_unasked` asks where the mode is `auto`, and `CallAnswered` is broadcast with who decided each call. See [The approval desk](/docs/tools-and-streaming#the-approval-desk).
 
+## Approvals with several conversations
+
+An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+
+An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
+
 ## A written `deny` comes first
 
 **Breaking.** With the approval mode `deny`, a tool in a `[tool_policy] allow` list or in a job's `tools` used to run all the same. A `deny` that somebody wrote now refuses it: `--approval deny`, `approval = "deny"` under `[cli]`, a change made while a chat runs, or `Approvals::new` with that mode. The model is told that the approval mode refused the call.
@@ -140,6 +146,12 @@ Programs that share a database share its claims, because the locks are in `sessi
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
 
+## Commands and other notes in saved chats
+
+`memory::note::read` takes a user message apart: what the person said, and the notes in it by kind, such as a command they ran with its output and ending. See [Let the person run a command](/docs/conversation-management#let-the-person-run-a-command).
+
+`SessionSummary::opening` passes over notes. It is the start of the person's first question, or the first command they ran, as `!cargo test`, when they asked nothing.
+
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. `Choosing`, and `Chooser`, the actor that holds one, keep the state of the choice for a front end that shows it step by step. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
@@ -147,3 +159,13 @@ New: `acton_ai::first_model` says what a machine has that can serve a model, ask
 ## Turns that report to an actor
 
 New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
+## What a turn took
+
+New in `acton_ai::record`, each read from a turn's `RunRecord` as plain data, so an application shows it in its own words:
+
+- `TurnReceipt`: the models that answered, the tool calls with who decided them, the tokens, the cost and the web pages the turn drew on.
+- `ContextFigures`: how full the model's window was, what the last request carried and what the model no longer has.
+- `Setup`: the system prompt, tools, model, sampling and answer format a turn was made with, named by one code. `Setup::changed_since` says which of them differ from an earlier turn.
+
+`UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.

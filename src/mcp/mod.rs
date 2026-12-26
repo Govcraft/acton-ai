@@ -89,5 +89,5 @@ pub use connector::{
 pub use error::{McpError, McpErrorKind};
 pub use launch::{launch_mcp_servers, spawn_mcp_server, MCP_SUPERVISOR_NAME};
 pub use tools::{
-    call_result_to_value, prefixed_tool_name, tool_definition, McpToolExecutor, McpTools,
+    call_result_to_value, prefixed_tool_name, tool_definition, McpOrigin, McpToolExecutor, McpTools,
 };

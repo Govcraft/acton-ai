@@ -26,13 +26,19 @@
 //! else. They read a user message through [`outside`], so a note is never
 //! kept as a request, never chosen as the request of a turn, and never
 //! weighed as the user's own words.
+//!
+//! A front end that opens a saved conversation reads its user messages with
+//! [`read`], which tells what the person asked from what they were noted to
+//! have done.
 
 use std::borrow::Cow;
 use std::fmt;
 
 use mti::prelude::*;
 
+use super::project_memory::changes_noted;
 use crate::messages::{Message, MessageRole};
+use crate::shell::RanCommand;
 
 /// What an opening line says after its identifier. It is for the model. A
 /// note is known by its identifier and its closing line alone, so a saved
@@ -68,7 +74,7 @@ pub fn cap_for(available: Option<usize>) -> usize {
 }
 
 /// What stands where a note was cut.
-const NOTE_CUT: &str = "[... the rest of this note was left out ...]";
+pub(crate) const NOTE_CUT: &str = "[... the rest of this note was left out ...]";
 
 const OPENS: &str = "[note ";
 const CLOSES: &str = "[end of note ";
@@ -223,6 +229,107 @@ pub(crate) fn only_notes(message: &Message) -> bool {
     has_notes(&text) && outside(&text).is_empty()
 }
 
+/// What one note tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Noted {
+    /// A command the person ran themselves.
+    Command(RanCommand),
+    /// What changed in the project's memory outside this conversation, as
+    /// the model was told it. The person did not say it.
+    MemoryChanged(String),
+    /// Anything else given to
+    /// [`Conversation::note`](crate::conversation::Conversation::note),
+    /// whole.
+    Other(String),
+}
+
+impl Noted {
+    fn of(body: &str) -> Self {
+        if let Some(ran) = RanCommand::read(body) {
+            return Self::Command(ran);
+        }
+        match changes_noted(body) {
+            Some(changes) => Self::MemoryChanged(changes.to_string()),
+            None => Self::Other(body.to_string()),
+        }
+    }
+}
+
+/// A user message of a conversation, taken apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UserMessage {
+    /// What the person said, without the notes. Empty when the message
+    /// holds nothing but notes.
+    pub words: String,
+    /// The notes in it, in order.
+    pub notes: Vec<Noted>,
+    /// Whether the person asks something with it: it has words of theirs,
+    /// or an image. When it does not, there is nothing to answer, to number
+    /// among their questions or to try again.
+    pub asks: bool,
+}
+
+/// Reads `message` back: what the person said, and the notes told apart by
+/// kind. `None` when it is not a user message.
+///
+/// ```rust,ignore
+/// for message in conversation.history() {
+///     let Some(said) = note::read(&message) else { continue };
+///     for noted in &said.notes {
+///         match noted {
+///             Noted::Command(ran) => window.command(&ran.command, &ran.printed, &ran.ending),
+///             Noted::MemoryChanged(changes) => window.aside(changes),
+///             _ => {}
+///         }
+///     }
+///     if said.asks {
+///         window.question(&said.words);
+///     }
+/// }
+/// ```
+///
+/// A conversation keeps a note and the question after it as two messages.
+/// A request to a model holds them as one, and that reads just as well.
+#[must_use]
+pub fn read(message: &Message) -> Option<UserMessage> {
+    if message.role != MessageRole::User {
+        return None;
+    }
+    let text = message.text();
+    // A note cannot carry an image, so a message with one is the person's.
+    if message.content.has_images() {
+        return Some(UserMessage {
+            words: text.into_owned(),
+            notes: Vec::new(),
+            asks: true,
+        });
+    }
+    let notes: Vec<Noted> = inside(&text).into_iter().map(Noted::of).collect();
+    let words = without(&text).into_owned();
+    Some(UserMessage {
+        asks: notes.is_empty() || !words.is_empty(),
+        words,
+        notes,
+    })
+}
+
+/// The SQL condition that `column` holds one note and nothing else, as
+/// [`Conversation::note`](crate::conversation::Conversation::note) saves it:
+/// an opening line, and at the end the closing line of the same identifier.
+pub(super) fn is_a_note_in_sql(column: &str) -> String {
+    let id_at = OPENS.len() + 1;
+    let begins = format!("{OPENS}{}_", NoteId::PREFIX);
+    let closing =
+        format!("'{CLOSES}' || substr({column}, {id_at}, instr({column}, ']') - {id_at}) || ']'");
+    format!(
+        "(substr({column}, 1, {}) = '{begins}' \
+          AND substr({column}, -length({closing})) = {closing})",
+        begins.len()
+    )
+}
+
 /// `message` without the notes in it: what the user said themselves. The
 /// message as it is when it holds none, or carries an image.
 pub(crate) fn own_words_of(message: &Message) -> Cow<'_, Message> {
@@ -323,5 +430,38 @@ mod tests {
         assert!(matches!(own_words_of(&plain), Cow::Borrowed(_)));
         let noted = Message::user(format!("{}\n\nhello", wrap("$ ls")));
         assert_eq!(own_words_of(&noted).into_owned(), plain);
+    }
+
+    #[test]
+    fn a_saved_message_reads_back_as_the_persons_words_and_the_notes_by_kind() {
+        let ran = format!(
+            "{}\n$ ls\nCargo.toml\n[exit code 0]",
+            crate::shell::NOTE_OPENING
+        );
+        let read_text = |text: &str| read(&Message::user(text)).expect("a user message");
+
+        let command = read_text(&wrap(&ran));
+        assert!(!command.asks);
+        assert_eq!(command.words, "");
+        let [Noted::Command(ran_back)] = command.notes.as_slice() else {
+            panic!("{command:?}");
+        };
+        assert_eq!(ran_back.command, "ls");
+        assert_eq!(ran_back.printed, "Cargo.toml");
+        assert_eq!(ran_back.ending, Some(crate::shell::Ending::Exited(Some(0))));
+
+        // As one message with the question after them, as a request has it.
+        let both = format!("{}\n\n{}\n\nwhat is it?", wrap(&ran), wrap("It rains."));
+        let both = read_text(&both);
+        assert!(both.asks);
+        assert_eq!(both.words, "what is it?");
+        assert!(matches!(both.notes[0], Noted::Command(_)));
+        assert_eq!(both.notes[1], Noted::Other("It rains.".to_string()));
+
+        // A question that quotes a command's record is still a question.
+        let quoted = read_text(&ran);
+        assert!(quoted.asks && quoted.notes.is_empty());
+        assert_eq!(quoted.words, ran);
+        assert_eq!(read(&Message::assistant(wrap(&ran))), None);
     }
 }

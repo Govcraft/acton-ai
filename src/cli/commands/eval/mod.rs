@@ -329,7 +329,7 @@ pub async fn execute<'a>(
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
     let failure = if results.verdict.passed {
-        written.err().or(stopped.err())
+        written.err().map(CliError::from).or(stopped.err())
     } else {
         let reasons = results.verdict.reasons.clone();
         Some(if results.verdict.undecided {
