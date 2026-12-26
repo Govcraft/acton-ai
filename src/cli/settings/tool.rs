@@ -83,7 +83,10 @@ fn told(sheet: &Sheet) -> Value {
     let file = super::tilde(&sheet.file);
     json!({
         "config_file": {
-            "path": file,
+            // The whole path is the one a file tool takes; the short form
+            // is the one the person sees in `/settings`.
+            "path": sheet.file.display().to_string(),
+            "shown_as": file,
             "exists": sheet.file_exists,
             "note": "The file this chat was started with and the one a saved change is \
                      written to. Another config file in the workspace is not in use.",
@@ -154,6 +157,22 @@ mod tests {
             named("context")["changes"],
             "a saved change starts with the next chat"
         );
+    }
+
+    /// No listed value is a provider's address, so a credential written
+    /// into one stays out of what the model is told.
+    #[test]
+    fn a_credential_inside_an_address_is_not_told() {
+        let file = FILE.replace(
+            "[providers.local]",
+            "[providers.elsewhere]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+             base_url = \"https://someone:hunter2-in-the-address@api.example.com/v1\"\n\n\
+             [providers.local]",
+        );
+        assert!(file.contains("hunter2-in-the-address"), "the file names it");
+        let told = told(&sheet_of(&file, Some(&running()))).to_string();
+        assert!(!told.contains("hunter2-in-the-address"), "{told}");
+        assert!(!told.contains("someone:"), "{told}");
     }
 
     #[test]
