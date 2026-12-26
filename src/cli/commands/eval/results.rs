@@ -19,7 +19,7 @@ const Z_95: f64 = 1.96;
 
 /// One run of one case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct TrialResult {
+pub(crate) struct TrialResult {
     /// Which run of its case this was, counted from 1.
     pub(super) trial: usize,
     /// Whether the run finished and its answer met every check.
@@ -59,7 +59,7 @@ pub(super) struct TrialResult {
 
 /// Why a run did not finish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TrialError {
+pub(crate) struct TrialError {
     /// The failure's class, as a failed `run-job --json` names it.
     pub(super) kind: String,
     /// What went wrong.
@@ -68,7 +68,7 @@ pub(super) struct TrialError {
 
 /// A finished trial and the case it belongs to, by position in the dataset.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Scored {
+pub(crate) struct Scored {
     pub(super) case: usize,
     pub(super) result: TrialResult,
 }

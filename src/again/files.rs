@@ -1,7 +1,7 @@
 //! A copy of a workspace's files that a run can change freely.
 //!
-//! `/again` runs a turn several more times, and a turn can edit files. Each
-//! run therefore works in a copy of its own: a separate local clone of the
+//! A turn that is run several more times can edit files each time. Each run
+//! therefore works in a copy of its own: a separate local clone of the
 //! workspace's git repository in a temporary folder, with the changes that
 //! are not committed laid over it.
 //!

@@ -1623,7 +1623,7 @@ impl Chat<'_> {
             .unwrap_or(self.ai.default_provider_name());
         let priced = self.ai.is_priced(asked);
         let workspace = records.workspace().to_path_buf();
-        let copies = crate::cli::files_copy::can_copy(&workspace).await;
+        let copies = crate::again::files::can_copy(&workspace).await;
         let launch = again::Launch {
             config: desk.config.clone(),
             config_dir: desk.config_dir.clone(),

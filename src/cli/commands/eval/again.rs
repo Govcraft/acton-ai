@@ -3,13 +3,13 @@
 //! One answer is an anecdote. `/again 5` runs the last turn five more
 //! times and says how often it went the same way, in the words `eval`
 //! uses, because it is `eval`'s machinery: the turn becomes a case, the
-//! [`bench`](super::bench) actor sends the runs out, and each run is
+//! [`bench`](crate::again::bench) actor sends the runs out, and each run is
 //! scored as a trial is.
 //!
 //! A run must not disturb the chat it is made beside, so each has a
 //! runtime of its own:
 //!
-//! - It works on its own [copy of the files](crate::cli::files_copy), and
+//! - It works on its own [copy of the files](crate::again::files), and
 //!   the copy is removed when the run ends. A workspace that is not in a
 //!   git repository has no copy; its runs work in place and every call
 //!   that could change something is refused.
@@ -34,15 +34,16 @@
 //!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
 //!   holds for the chat and every run together.
 
-use super::bench::{self, Trial, Trials};
 use super::case::RecordedTurn;
 use super::results::Scored;
 use super::trial::Work;
+use crate::again::bench::{self, Trial, Trials};
+use crate::again::files::FilesCopy;
 use crate::case::Case;
 use crate::cli::commands::run_job::{AsRecorded, Beside, JobPlan, JobSetup, CHAT_JOB};
 use crate::cli::commands::sampling::SamplingArgs;
 use crate::cli::error::CliError;
-use crate::cli::files_copy::FilesCopy;
+
 use crate::cli::trust::TrustArgs;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::facade::ActonAI;
@@ -224,19 +225,26 @@ pub(crate) async fn run(runs: Runs, times: usize, at_once: usize) -> Result<Vec<
     let runtime = runs.launch.chat.runtime().clone();
     let scored = bench::run(
         &runtime,
-        Arc::new(runs) as Arc<dyn Trials>,
+        Arc::new(runs),
         bench::schedule(1, times),
         at_once.max(1),
     )
-    .await?;
+    .await
+    .map_err(|error| CliError::request(error.to_string()))?;
     let mut all: Vec<Run> = scored.into_iter().map(Run::of).collect();
     all.sort_by_key(|run| run.number);
     Ok(all)
 }
 
 impl Trials for Runs {
+    type Score = Scored;
+
     fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Scored> {
         Box::pin(async move { self.one(trial).await })
+    }
+
+    fn lost(&self, trial: Trial) -> Scored {
+        super::trial::lost(trial)
     }
 
     fn came_in(&self, scored: &Scored, _done: usize, _of: usize) {

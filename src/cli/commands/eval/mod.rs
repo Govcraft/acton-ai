@@ -8,12 +8,11 @@
 //! The cases and their checks are [`crate::case`]. The parts here:
 //!
 //! - [`trial`] makes one run and holds its answer against its case.
-//! - [`bench`] is the actor that runs trials side by side.
+//! - [`bench`](crate::again::bench) is the actor that runs trials side by side.
 //! - [`results`] adds the trials up and compares them with a baseline.
 //! - [`report`] prints what was found.
 
 pub(crate) mod again;
-mod bench;
 pub mod case;
 mod report;
 mod results;
@@ -21,6 +20,7 @@ mod trial;
 
 use super::run_job::{JobPlan, JobSetup};
 use super::sampling::SamplingArgs;
+use crate::again::bench;
 use crate::case::{Case, Dataset};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
@@ -244,7 +244,7 @@ pub async fn execute<'a>(
     let clock = Instant::now();
     let scored = bench::run(
         work.plan.rt.ai.runtime(),
-        Arc::clone(&work) as Arc<dyn bench::Trials>,
+        Arc::clone(&work),
         trials,
         args.concurrency,
     )
@@ -253,7 +253,8 @@ pub async fn execute<'a>(
     // The trials are over either way, so the runtime comes down before
     // anything is reported.
     let stopped = work.plan.rt.shutdown_shared().await;
-    let scored = scored?;
+    let scored = scored
+        .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))?;
 
     let cases = results::by_case(&ids, scored);
     let summary = Summary::of(&cases);
