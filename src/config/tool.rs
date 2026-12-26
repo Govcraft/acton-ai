@@ -25,7 +25,10 @@
 //!   those refusals for as long as the tool lives.
 //! - A turn that is cancelled while its question is open withdraws it: the
 //!   asker gets a [`ProposalWithdrawn`], and an answer that arrives
-//!   afterwards changes nothing.
+//!   afterwards changes nothing. A turn cancelled after the person's yes
+//!   is another matter: they agreed, so the change is still made. The
+//!   setting's news is [`ConfigChanged`](super::ConfigChanged) and the
+//!   list, never the closed card.
 //! - An asker that has stopped cannot be asked. The model is told that
 //!   nobody could be asked and nothing changed.
 //! - The person agreed to go from one value to another. When the setting
@@ -89,6 +92,10 @@ pub(crate) const NOES_PER_SETTING: usize = 2;
 
 const NOBODY_TO_ASK: &str = "Nobody could be asked, so nothing changed. Tell the person that \
                              you could not ask them here.";
+
+const OWN_COMES_FIRST: &str = "This conversation has a value of its own for the setting, which \
+                               comes first, so nothing changed. Tell the person to change it \
+                               where they picked it.";
 
 const WITHDRAWN: &str = "The proposal was withdrawn. Nothing changed.";
 
@@ -209,6 +216,11 @@ pub struct ProposeSetting {
     /// [`KeepSetting::Saved`]: the runtime has a file to write to, and the
     /// setting is one that is kept in it.
     pub can_save: bool,
+    /// Whether the value in force is one the conversation holds itself, as
+    /// [`ConversationOn`] said. It comes before the setting's, so only the
+    /// front end can change it: do so and answer
+    /// [`ProposalAnswer::Done`]. [`ProposalAnswer::Keep`] is refused.
+    pub conversations_own: bool,
 }
 
 /// What became of a proposal in front of a person.
@@ -218,7 +230,8 @@ pub enum ProposalAnswer {
     /// The person said no.
     Declined,
     /// The person said yes and the front end has made the change itself.
-    /// The only yes for [`Proposable::Provider`].
+    /// The only yes for [`Proposable::Provider`], and for a value the
+    /// conversation holds itself.
     Done {
         /// Whether it was saved as the default.
         saved: bool,
@@ -226,7 +239,9 @@ pub enum ProposalAnswer {
     /// The person said yes: the library makes the change, through the
     /// configuration keeper, as [`Caller::Model`](super::Caller). It is
     /// made only if the setting is still at the value the person was
-    /// shown.
+    /// shown. It counts from the provider's next request, unless the
+    /// conversation or the prompt sets a value of its own, which comes
+    /// first.
     Keep(KeepSetting),
     /// The question was taken away without an answer: the screen closed,
     /// or the front end has no person to ask just now. Not a no.
@@ -276,24 +291,95 @@ pub struct ProposalStillOpen {
 #[derive(Default)]
 pub struct PersonSpoke;
 
-/// Tells the proposals actor which provider the conversation is on.
+/// Tells the proposals actor which provider the conversation is on, and
+/// which values it holds itself.
 ///
-/// Reasoning effort and temperature are kept per provider, so this
-/// decides which entry a proposal for one is about. Until it is sent, the
-/// runtime's default provider is assumed.
+/// Reasoning effort and temperature are kept per provider, so the provider
+/// decides which entry a proposal for one is about. A front end can also
+/// send a value of the conversation's own with each message, as
+/// [`SamplingParams`](crate::llm::SamplingParams), and that one comes
+/// before the provider's. Name it here, or the model is told a value that
+/// is not in force.
+///
+/// Each message states all of it: a value it does not name is the
+/// setting's own again. Send one whenever any of it changes. Until the
+/// first, the runtime's default provider is assumed, with nothing of the
+/// conversation's own.
+///
+/// ```rust
+/// use acton_ai::config::tool::ConversationOn;
+///
+/// let picked = Some("high");
+/// let now = ConversationOn::provider("local").effort(picked).temperature(None);
+/// assert_eq!(now.effort.as_deref(), Some("high"));
+/// ```
 #[acton_message]
+#[derive(Default)]
 #[non_exhaustive]
 pub struct ConversationOn {
     /// The provider's name in the configuration.
     pub provider: String,
+    /// The reasoning effort the conversation sends itself, as the
+    /// configuration spells it.
+    pub effort: Option<String>,
+    /// The temperature the conversation sends itself.
+    pub temperature: Option<f64>,
 }
 
 impl ConversationOn {
-    /// The conversation is on `provider`.
+    /// The conversation is on `provider` and holds no value itself.
     #[must_use]
     pub fn provider(provider: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
+            effort: None,
+            temperature: None,
+        }
+    }
+
+    /// The conversation sends this reasoning effort. `None` is the
+    /// setting's own.
+    #[must_use]
+    pub fn effort(mut self, effort: Option<&str>) -> Self {
+        self.effort = effort.map(str::to_string);
+        self
+    }
+
+    /// The conversation sends this temperature. `None` is the setting's
+    /// own.
+    #[must_use]
+    pub const fn temperature(mut self, temperature: Option<f64>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// The value the conversation holds itself for this setting, with how
+    /// a list shows it.
+    fn own(&self, setting: Proposable) -> Option<(toml::Value, String)> {
+        match setting {
+            Proposable::Effort => {
+                let effort = self.effort.clone()?;
+                Some((toml::Value::String(effort.clone()), effort))
+            }
+            Proposable::Temperature => {
+                let temperature = self.temperature?;
+                Some((toml::Value::Float(temperature), number(temperature)))
+            }
+            Proposable::Provider => None,
+        }
+    }
+
+    /// Takes a value the front end has put in force.
+    fn take(&mut self, judged: &Judged) {
+        match judged.setting {
+            Proposable::Provider => self.provider.clone_from(&judged.shown),
+            Proposable::Effort if judged.conversations_own => {
+                self.effort = judged.value.as_str().map(str::to_string);
+            }
+            Proposable::Temperature if judged.conversations_own => {
+                self.temperature = judged.value.as_float();
+            }
+            Proposable::Effort | Proposable::Temperature => {}
         }
     }
 }
@@ -490,13 +576,14 @@ impl SettingsTool {
             asker: self.asker,
             may: may.clone(),
             local,
-            provider: self.runtime.default_provider_name().to_string(),
+            on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
             also: self.also,
             check_asker_every: self.check_asker_every,
             declined: Vec::new(),
             open: None,
             reading: Vec::new(),
+            stopping: watch::Sender::new(()),
         };
         handlers(&mut builder);
         StartedSettingsTool {
@@ -754,6 +841,7 @@ struct Judged {
     shown_now: String,
     shown: String,
     can_save: bool,
+    conversations_own: bool,
 }
 
 /// Where an open proposal stands.
@@ -787,8 +875,8 @@ struct SettingProposals {
     /// The providers a conversation may be moved to: those on this
     /// machine or the person's own network.
     local: HashSet<String>,
-    /// The provider the conversation is on.
-    provider: String,
+    /// The provider the conversation is on, and what it holds itself.
+    on: ConversationOn,
     words: Words,
     also: Vec<(String, String)>,
     check_asker_every: Duration,
@@ -797,6 +885,8 @@ struct SettingProposals {
     open: Option<Open>,
     /// The reads waiting for the keeper's list.
     reading: Vec<OutboundEnvelope>,
+    /// Tells the tasks that watch a call that this actor is stopping.
+    stopping: watch::Sender<()>,
 }
 
 /// Why nobody is asked about a proposal.
@@ -828,7 +918,7 @@ impl SettingProposals {
             entry
                 .provider
                 .as_ref()
-                .is_none_or(|provider| provider.name == self.provider)
+                .is_none_or(|provider| provider.name == self.on.provider)
         })
     }
 
@@ -850,10 +940,10 @@ impl SettingProposals {
             });
         };
         let key: Vec<String> = match setting {
-            Proposable::Effort => ["providers", &self.provider, "reasoning_effort"]
+            Proposable::Effort => ["providers", &self.on.provider, "reasoning_effort"]
                 .map(str::to_string)
                 .into(),
-            Proposable::Temperature => ["providers", &self.provider, "temperature"]
+            Proposable::Temperature => ["providers", &self.on.provider, "temperature"]
                 .map(str::to_string)
                 .into(),
             Proposable::Provider => vec!["default_provider".to_string()],
@@ -876,14 +966,16 @@ impl SettingProposals {
                 )))
             }
         };
-        let (value_now, shown_now) = if setting == Proposable::Provider {
+        let own = self.on.own(setting);
+        let conversations_own = own.is_some();
+        let (value_now, shown_now) = match (setting, own) {
             // Where the conversation is, which is not always the default.
-            (
-                Some(toml::Value::String(self.provider.clone())),
-                self.provider.clone(),
-            )
-        } else {
-            (entry.value.clone(), entry.shown.clone())
+            (Proposable::Provider, _) => (
+                Some(toml::Value::String(self.on.provider.clone())),
+                self.on.provider.clone(),
+            ),
+            (_, Some((value, shown))) => (Some(value), shown),
+            (_, None) => (entry.value.clone(), entry.shown.clone()),
         };
         if value_now.as_ref().is_some_and(|now| same(now, &value)) {
             return Err(Unjudged::Say(format!(
@@ -926,13 +1018,29 @@ impl SettingProposals {
             shown,
             // A provider is where the conversation goes. The person makes
             // one the default themselves.
-            can_save: setting != Proposable::Provider && list.file.is_some(),
+            can_save: setting != Proposable::Provider && !conversations_own && list.file.is_some(),
+            conversations_own,
         })
+    }
+
+    /// One setting as the model reads it: the conversation's own value
+    /// where it holds one, since that is the one in force.
+    fn told_of(&self, entry: &SettingEntry) -> Value {
+        let mut told = row(entry);
+        let own = Proposable::named(entry.name).and_then(|setting| self.on.own(setting));
+        if let (Value::Object(map), Some((_, shown))) = (&mut told, own) {
+            map.insert("value".to_string(), json!(shown));
+            map.insert("from".to_string(), json!("this conversation"));
+        }
+        told
     }
 
     /// The settings as the model reads them.
     fn told(&self, list: &SettingsList) -> Value {
-        let mut settings: Vec<Value> = self.in_view(list).map(row).collect();
+        let mut settings: Vec<Value> = self
+            .in_view(list)
+            .map(|entry| self.told_of(entry))
+            .collect();
         settings.extend(
             self.also
                 .iter()
@@ -1035,6 +1143,16 @@ fn envelope_to(actor: &Proposals, to: &ActorHandle) -> OutboundEnvelope {
     actor.handle().create_envelope(Some(to.reply_address()))
 }
 
+/// Tells the asker that a proposal which is no longer open was withdrawn,
+/// when it had the question.
+fn take_down(actor: &Proposals, open: Option<Open>) -> Step {
+    let asked = open.filter(|open| matches!(open.stage, Stage::Asking(_)));
+    let (Some(open), Some(asker)) = (asked, actor.model.asker.clone()) else {
+        return Reply::ready();
+    };
+    Reply::pending(async move { asker.send(ProposalWithdrawn { id: open.id }).await })
+}
+
 /// Ends the open proposal, telling the tool call `answer`.
 fn close(actor: &mut Proposals, answer: Proposed) -> Step {
     let Some(open) = actor.model.open.take() else {
@@ -1056,15 +1174,14 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
     builder.mutate_on::<Propose>(|actor, ctx| -> Step {
         let reply = ctx.reply_envelope();
         let ask = ctx.message();
-        // A proposal whose call was abandoned is nobody's any more.
-        if actor
+        // A proposal whose call was abandoned is nobody's any more. The
+        // message that says so may still be behind this one, so the
+        // person's question is taken down from here.
+        let abandoned = actor
             .model
             .open
-            .as_ref()
-            .is_some_and(|open| open.leash.has_changed().is_err())
-        {
-            actor.model.open = None;
-        }
+            .take_if(|open| open.leash.has_changed().is_err());
+        let taken_down = take_down(actor, abandoned);
         let refusal = if actor.model.open.is_some() {
             Some(
                 "Another proposal is in front of the person. Nothing changed. Wait for their \
@@ -1078,7 +1195,10 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         };
         let (Some(keeper), None) = (actor.model.keeper.clone(), &refusal) else {
             let answer = Proposed::unchanged(refusal.unwrap_or_else(|| NOBODY_TO_ASK.to_string()));
-            return Reply::pending(async move { reply.send(answer).await });
+            return Reply::pending(async move {
+                taken_down.await;
+                reply.send(answer).await;
+            });
         };
         let id = ProposalId::new();
         actor.model.open = Some(Open {
@@ -1092,15 +1212,23 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         });
         // The call's future is dropped when its turn is cancelled. That
         // closes the leash, and the question is withdrawn from here. The
-        // task ends with the call, whatever became of it.
+        // task ends with the call or with this actor, whichever is first.
         let me = actor.handle().clone();
         let mut leash = ask.leash.clone();
+        let mut stopping = actor.model.stopping.subscribe();
         actor.handle().tracker().spawn(async move {
-            while leash.changed().await.is_ok() {}
-            me.send(Abandoned { id }).await;
+            // Nothing is ever sent on the leash: it only closes. The stop
+            // waits for this task, so it must not wait for the call.
+            tokio::select! {
+                _ = leash.changed() => me.send(Abandoned { id }).await,
+                _ = stopping.changed() => {}
+            }
         });
         let list = envelope_to(actor, &keeper);
-        Reply::pending(async move { list.send(ListSettings).await })
+        Reply::pending(async move {
+            taken_down.await;
+            list.send(ListSettings).await;
+        })
     });
 
     builder.mutate_on::<SettingsList>(|actor, ctx| -> Step {
@@ -1142,10 +1270,19 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             }
             ProposalAnswer::Withdrawn => close(actor, Proposed::unchanged(WITHDRAWN)),
             ProposalAnswer::Done { saved } => {
-                if judged.setting == Proposable::Provider {
-                    actor.model.provider.clone_from(&judged.shown);
-                }
+                actor.model.on.take(&judged);
                 close(actor, agreed(&judged, saved))
+            }
+            // The conversation's own value, held when the person was asked
+            // or since, would go on winning over the one that is kept.
+            ProposalAnswer::Keep(_) if actor.model.on.own(judged.setting).is_some() => {
+                tracing::warn!(
+                    setting = judged.name,
+                    "a proposal was answered with `Keep` while the conversation holds a value \
+                     of its own, which comes first; the asker changes that one and answers \
+                     `Done`"
+                );
+                close(actor, Proposed::unchanged(OWN_COMES_FIRST))
             }
             ProposalAnswer::Keep(keep) => {
                 let (Some(keeper), false) = (
@@ -1215,15 +1352,8 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
 
     builder.mutate_on::<Abandoned>(|actor, ctx| -> Step {
         let id = &ctx.message().id;
-        let Some(open) = actor.model.open.take_if(|open| open.id == *id) else {
-            return Reply::ready();
-        };
-        // The person is told only when they were looking at it.
-        let (Stage::Asking(_), Some(asker)) = (&open.stage, actor.model.asker.clone()) else {
-            return Reply::ready();
-        };
-        let id = open.id;
-        Reply::pending(async move { asker.send(ProposalWithdrawn { id }).await })
+        let abandoned = actor.model.open.take_if(|open| open.id == *id);
+        take_down(actor, abandoned)
     });
 
     builder.mutate_on::<CheckAsker>(|actor, ctx| -> Step {
@@ -1264,10 +1394,11 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         actor.model.declined.clear();
     });
     builder.mutate_on_sync::<ConversationOn>(|actor, ctx| {
-        actor.model.provider.clone_from(&ctx.message().provider);
+        actor.model.on = ctx.message().clone();
     });
 
     builder.before_stop(|actor| {
+        actor.model.stopping.send_replace(());
         // Whoever is waiting for an answer gets one.
         let open = actor.model.open.as_ref().map(|open| {
             let asking = matches!(open.stage, Stage::Asking(_));
@@ -1339,6 +1470,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                 shown: judged.shown.clone(),
                 reason: shown_reason(&open.reason),
                 can_save: judged.can_save,
+                conversations_own: judged.conversations_own,
             };
             let id = open.id.clone();
             let me = actor.handle().clone();
@@ -1364,6 +1496,21 @@ mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
+    async fn launched(app: &str) -> ActonAI {
+        let config = crate::config::from_str(
+            "default_provider = \"local\"\n[providers.local]\ntype = \"openai-compatible\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\ncontext_window_tokens = 8192\n",
+        )
+        .unwrap();
+        ActonAI::builder()
+            .app_name(app)
+            .apply_config(config)
+            .unwrap()
+            .launch()
+            .await
+            .unwrap()
+    }
+
     /// An asker that takes the question and says so.
     #[acton_actor]
     struct Mute {
@@ -1372,18 +1519,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_asker_that_stops_with_the_question_open_is_not_waited_for() {
-        let config = crate::config::from_str(
-            "default_provider = \"local\"\n[providers.local]\ntype = \"openai-compatible\"\n\
-             base_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\ncontext_window_tokens = 8192\n",
-        )
-        .unwrap();
-        let ai = ActonAI::builder()
-            .app_name("asker-gone")
-            .apply_config(config)
-            .unwrap()
-            .launch()
-            .await
-            .unwrap();
+        let ai = launched("asker-gone").await;
         let (has_it, asked) = oneshot::channel();
         let mut runtime = ai.runtime().clone();
         let mut mute = runtime.new_actor::<Mute>();
@@ -1420,6 +1556,65 @@ mod tests {
         assert_eq!(next["answer"], NOBODY_TO_ASK);
 
         tool.stop().await;
+        ai.shutdown().await.unwrap();
+    }
+
+    /// Hands the test each question and each withdrawal, by proposal.
+    #[acton_actor]
+    struct Told {
+        news: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, ProposalId)>>,
+    }
+
+    /// The next call can reach the actor before the news that the last one
+    /// was abandoned. The last one's card is taken down first all the same.
+    /// Nothing yields between the two lines that make the race, so the
+    /// order is always this one.
+    #[tokio::test]
+    async fn a_question_left_behind_is_taken_down_before_the_next_is_asked() {
+        let ai = launched("left-behind").await;
+        let (news, mut hears) = tokio::sync::mpsc::unbounded_channel();
+        let mut runtime = ai.runtime().clone();
+        let mut told = runtime.new_actor::<Told>();
+        told.model.news = Some(news);
+        told.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
+            if let Some(news) = &actor.model.news {
+                let _ = news.send(("asked", ctx.message().id.clone()));
+            }
+        });
+        told.mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
+            if let Some(news) = &actor.model.news {
+                let _ = news.send(("withdrawn", ctx.message().id.clone()));
+            }
+        });
+        let told = told.start().await;
+        let tool = SettingsTool::for_runtime(&ai)
+            .asker(told.clone())
+            .start()
+            .await;
+        let propose = |value: &str, leash: watch::Receiver<()>| Propose {
+            named: "temperature".to_string(),
+            value: value.to_string(),
+            reason: "steadier".to_string(),
+            leash,
+        };
+
+        let (held, leash) = watch::channel(());
+        tool.proposals().send(propose("0.2", leash)).await;
+        let (what, first) = hears.recv().await.unwrap();
+        assert_eq!(what, "asked");
+
+        let (_held, leash) = watch::channel(());
+        drop(held);
+        tool.proposals().send(propose("0.3", leash)).await;
+        assert_eq!(hears.recv().await.unwrap(), ("withdrawn", first.clone()));
+        let (what, second) = hears.recv().await.unwrap();
+        assert_eq!(what, "asked");
+        assert_ne!(first, second);
+
+        tool.stop().await;
+        // Withdrawn once, and the stop withdraws the second.
+        assert_eq!(hears.recv().await.unwrap(), ("withdrawn", second));
+        told.stop().await.unwrap();
         ai.shutdown().await.unwrap();
     }
 

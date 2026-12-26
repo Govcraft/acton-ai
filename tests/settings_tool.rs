@@ -430,3 +430,186 @@ async fn a_conversations_model_proposes_and_a_cancelled_turn_takes_its_question_
     drop(conversation);
     desk.close().await;
 }
+
+/// Hears that a provider sends another temperature now.
+#[acton_actor]
+struct Followed {
+    heard: Option<mpsc::UnboundedSender<LimitsChanged>>,
+}
+
+async fn follow(ai: &ActonAI) -> (ActorHandle, mpsc::UnboundedReceiver<LimitsChanged>) {
+    let (heard, hears) = mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut actor = runtime.new_actor::<Followed>();
+    actor.model.heard = Some(heard);
+    actor.mutate_on_sync::<LimitsChanged>(|actor, ctx| {
+        if let Some(heard) = &actor.model.heard {
+            let _ = heard.send(ctx.message().clone());
+        }
+    });
+    actor.handle().subscribe::<LimitsChanged>().await;
+    (actor.start().await, hears)
+}
+
+/// What the person agreed to is what the server is sent. A turn in flight
+/// sends it from its next round, and a conversation's own value comes
+/// first.
+#[tokio::test]
+async fn the_agreed_temperature_is_the_one_on_the_wire() {
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "acton_settings",
+            json!({"propose": {"setting": "effort", "value": "high", "reason": "harder"}}),
+        ),
+        Round::text("one"),
+        Round::text("two"),
+        Round::text("three"),
+        Round::text("four"),
+    ])
+    .await;
+    let config = CONFIG.replacen("http://127.0.0.1:9/v1", server.base_url(), 1);
+    let mut desk = desk_on(&config, |tool| tool).await;
+    assert!(desk.ai.sampling_follows_configuration());
+    let (followed, mut moved) = follow(&desk.ai).await;
+    let conversation = desk
+        .tool
+        .install(desk.ai.conversation())
+        .expect("installed")
+        .build()
+        .await;
+
+    // The turn's first round went out at 0.7 and waits for the person.
+    let asking = conversation.clone();
+    let turn = tokio::spawn(async move { asking.send("Think harder.").await });
+    let effort = desk.question().await;
+    let call = desk.propose("temperature", "0.2");
+    let waiting = call.await.unwrap();
+    assert!(
+        said(&waiting).1.contains("Another proposal"),
+        "one at a time"
+    );
+    set(&desk.ai, SettingChange::set(TEMPERATURE.split('.'), 0.2)).await;
+    assert_eq!(moved.recv().await.expect("moved").sampling, ["local"]);
+    desk.answer(&effort, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    assert_eq!(turn.await.unwrap().expect("answered").text, "one");
+    assert_eq!(moved.recv().await.expect("moved").sampling, ["local"]);
+    conversation.send("Again.").await.expect("answered");
+
+    // The conversation's own comes first, and taken out of the
+    // configuration the provider names none.
+    conversation
+        .set_sampling(SamplingParams::new().with_temperature(1.5))
+        .await;
+    conversation.send("Again.").await.expect("answered");
+    conversation.set_sampling(SamplingParams::new()).await;
+    set(&desk.ai, SettingChange::unset(TEMPERATURE.split('.'))).await;
+    assert_eq!(moved.recv().await.expect("moved").sampling, ["local"]);
+    conversation.send("Again.").await.expect("answered");
+
+    let sent: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| request["temperature"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [json!(0.7), json!(0.2), json!(0.2), json!(1.5), Value::Null]
+    );
+    assert_eq!(server.requests()[2]["reasoning_effort"], "high");
+    drop(conversation);
+    followed.stop().await.expect("stopped");
+    desk.close().await;
+}
+
+async fn set(ai: &ActonAI, change: SettingChange) {
+    let outcome = ai
+        .change_settings(ChangeSettings::for_this_run([change], Caller::Person))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(outcome, SettingsOutcome::Changed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn stopping_the_tool_withdraws_the_open_question() {
+    let mut desk = desk().await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    desk.tool.stop().await;
+    assert!(said(&call.await.unwrap()).1.contains("withdrawn"));
+    let withdrawn = desk.withdrawn.recv().await.expect("withdrawn");
+    assert_eq!(withdrawn.id, question.id);
+    desk.card.stop().await.expect("stopped");
+    desk.ai.shutdown().await.expect("shut down");
+}
+
+#[tokio::test]
+async fn shutting_the_runtime_down_does_not_wait_for_the_person() {
+    let mut desk = desk().await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    desk.ai.shutdown().await.expect("shut down");
+    assert!(said(&call.await.unwrap()).1.contains("withdrawn"));
+    // The asker is told unless the runtime stopped it first. Either way
+    // its channel ends here: nothing else can come.
+    if let Some(withdrawn) = desk.withdrawn.recv().await {
+        assert_eq!(withdrawn.id, question.id);
+    }
+}
+
+/// A front end that sends an effort of the conversation's own with each
+/// message says so, and is then asked about that one.
+#[tokio::test]
+async fn a_value_the_conversation_holds_itself_is_the_one_in_force() {
+    let mut desk = desk().await;
+    let on = |effort| ConversationOn::provider("local").effort(effort);
+    desk.tool.proposals().send(on(Some("high"))).await;
+
+    let told = desk.tool.executor().execute(json!({})).await.expect("read");
+    let rows = told["settings"].as_array().expect("rows");
+    let row = rows
+        .iter()
+        .find(|row| row["name"] == "reasoning effort")
+        .expect("listed");
+    assert_eq!(row["value"], "high");
+    assert_eq!(row["from"], "this conversation");
+    let same = desk.propose("effort", "high").await.unwrap();
+    assert!(said(&same).1.contains("already high"), "{same}");
+
+    // Kept as a setting it would change nothing here, and that is said.
+    let call = desk.propose("effort", "low");
+    let question = desk.question().await;
+    assert_eq!((&*question.shown_now, &*question.shown), ("high", "low"));
+    assert_eq!(question.value_now, Some("high".into()));
+    assert!(question.conversations_own && !question.can_save);
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    let answer = call.await.unwrap();
+    assert!(!said(&answer).0);
+    assert!(said(&answer).1.contains("comes first"), "{answer}");
+
+    // The front end changes its own pick.
+    let call = desk.propose("effort", "low");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Done { saved: false })
+        .await;
+    assert!(said(&call.await.unwrap()).0);
+    let same = desk.propose("effort", "low").await.unwrap();
+    assert!(said(&same).1.contains("already low"), "{same}");
+
+    // A pick made while the person was asked counts too.
+    desk.tool.proposals().send(on(None)).await;
+    let call = desk.propose("effort", "medium");
+    let question = desk.question().await;
+    assert!(!question.conversations_own);
+    desk.tool.proposals().send(on(Some("minimal"))).await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::Saved))
+        .await;
+    assert!(!said(&call.await.unwrap()).0);
+    assert_eq!(desk.written(), CONFIG);
+    desk.close().await;
+}

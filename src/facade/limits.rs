@@ -18,6 +18,11 @@
 //! Readers take a snapshot. A turn reads it once, when it starts, and
 //! keeps it until it ends, so a change never reaches a turn in flight.
 //!
+//! What each provider sends for reasoning effort and temperature follows
+//! too. That part is the provider's to send, so it is told, and it counts
+//! from the provider's next request: also in a turn in flight, whose
+//! record names it for the rounds that were sent with it.
+//!
 //! A provider whose server has to be asked about the new size, because a
 //! setting that fixed it was taken away or because the server loads the
 //! model with the window, is asked from a tracked task. Its old window
@@ -30,7 +35,7 @@ use super::{
 use crate::config::keeper::ConfigHeld;
 use crate::config::{ActonAIConfig, ContextFileConfig};
 use crate::launch::Announcer;
-use crate::llm::{HoldWindow, ModelDescription};
+use crate::llm::{HoldWindow, ModelDescription, SamplingParams, TakeSampling};
 use crate::memory::{CompactionConfig, ContextWindow, ContextWindowSource};
 use acton_reactive::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +57,9 @@ pub(crate) struct Limits {
     pub(crate) max_tool_rounds: usize,
     /// How many rounds in a row a turn may repeat itself. Zero is no limit.
     pub(crate) max_repeated_rounds: usize,
+    /// What each provider sends with a request that names nothing else, as
+    /// a turn's record states it. A provider that sends nothing is absent.
+    pub(crate) sampling: HashMap<String, SamplingParams>,
 }
 
 impl Limits {
@@ -97,6 +105,10 @@ pub struct LimitsChanged {
     /// Whether the limit on a turn's rounds, or on its repeated rounds,
     /// changed.
     pub rounds: bool,
+    /// The providers that send another reasoning effort or temperature now.
+    /// It counts from the next request, also in a turn that has started. A
+    /// value a conversation or a prompt sets for itself still comes first.
+    pub sampling: Vec<String>,
     /// What there is to say about the new windows, by provider: that one
     /// is small to work in, or that a smaller one was loaded than was
     /// asked for.
@@ -176,6 +188,7 @@ impl Default for LimitsKeeper {
             compaction: CompactionPolicy::Off,
             max_tool_rounds: crate::prompt::DEFAULT_MAX_TOOL_ROUNDS,
             max_repeated_rounds: crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS,
+            sampling: HashMap::new(),
         };
         Self {
             publish: watch::Sender::new(Arc::new(current.clone())),
@@ -198,12 +211,13 @@ struct Moved {
     windows: Vec<String>,
     summaries: bool,
     rounds: bool,
+    sampling: Vec<String>,
     notices: Vec<(String, String)>,
 }
 
 impl Moved {
     fn anything(&self) -> bool {
-        !self.windows.is_empty() || self.summaries || self.rounds
+        !self.windows.is_empty() || self.summaries || self.rounds || !self.sampling.is_empty()
     }
 }
 
@@ -287,9 +301,15 @@ impl LimitsKeeper {
             for question in questions {
                 ask(actor.handle(), question, actor.model.wait);
             }
+            let tell = actor.model.sampling_for(&moved.sampling);
             let announce = actor.model.publish(moved);
             let broker = actor.broker().clone();
             Reply::pending(async move {
+                // The provider first: whoever hears of the change can count
+                // on its next request.
+                for (provider, sampling) in tell {
+                    provider.send(sampling).await;
+                }
                 if let Some(changed) = announce {
                     broker.broadcast(changed).await;
                 }
@@ -366,6 +386,36 @@ impl LimitsKeeper {
             self.current.max_repeated_rounds =
                 is.1.unwrap_or(crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS);
             moved.rounds = true;
+        }
+
+        if self.follows.sampling {
+            let mut names: Vec<&String> = self.providers.keys().collect();
+            names.sort();
+            for name in names {
+                let of = |config: &ActonAIConfig| {
+                    let held = config.providers.get(name)?;
+                    Some((held.temperature, held.reasoning_effort))
+                };
+                let (was, is) = (
+                    of(before).unwrap_or_default(),
+                    of(after).unwrap_or_default(),
+                );
+                if was == is {
+                    continue;
+                }
+                // Only what changed: the other may be the program's own.
+                let sampling = self.current.sampling.entry(name.clone()).or_default();
+                if was.0 != is.0 {
+                    sampling.temperature = is.0;
+                }
+                if was.1 != is.1 {
+                    sampling.reasoning_effort = is.1;
+                }
+                moved.sampling.push(name.clone());
+            }
+            self.current
+                .sampling
+                .retain(|_, sampling| !sampling.is_empty());
         }
 
         let context_changed =
@@ -553,6 +603,21 @@ impl LimitsKeeper {
         Answered::Settled { moved, hold }
     }
 
+    /// What to tell each of these providers it sends from here on.
+    fn sampling_for(&self, names: &[String]) -> Vec<(ActorHandle, TakeSampling)> {
+        names
+            .iter()
+            .filter_map(|name| {
+                let sampling = self.current.sampling.get(name);
+                let tell = TakeSampling {
+                    temperature: sampling.and_then(|sampling| sampling.temperature),
+                    reasoning_effort: sampling.and_then(|sampling| sampling.reasoning_effort),
+                };
+                Some((self.providers.get(name)?.clone(), tell))
+            })
+            .collect()
+    }
+
     /// Publishes the limits as they stand, when `moved` says they moved.
     fn publish(&mut self, moved: Moved) -> Option<LimitsChanged> {
         if !moved.anything() {
@@ -565,6 +630,7 @@ impl LimitsKeeper {
             windows: moved.windows,
             summaries: moved.summaries,
             rounds: moved.rounds,
+            sampling: moved.sampling,
             notices: moved.notices,
         })
     }

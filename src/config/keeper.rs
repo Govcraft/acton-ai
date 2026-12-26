@@ -69,6 +69,9 @@
 //! `/settings` and `/model`. The cost accountant takes the `[budget]`
 //! section when the runtime started with caps from the configuration:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
+//! The limits keeper takes the context windows, the summaries policy, the
+//! round limits, and each provider's reasoning effort and temperature:
+//! see [`LimitsChanged`](crate::facade::LimitsChanged).
 //! No other actor replaces its value yet, so every other setting is held
 //! and announced only: a saved one is in force from the next start, and
 //! one changed for the run alone is in force nowhere until its actor

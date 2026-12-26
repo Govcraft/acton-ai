@@ -3,7 +3,7 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
-use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription};
+use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription, TakeSampling};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
@@ -962,6 +962,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 })
                 .await;
         });
+    });
+
+    // The configuration names another effort or temperature. A request
+    // already with the server keeps what it was sent with.
+    builder.mutate_on_sync::<TakeSampling>(|actor, envelope| {
+        let taken = envelope.message();
+        if let Some(config) = actor.model.config.as_mut() {
+            config.sampling.temperature = taken.temperature;
+            config.sampling.reasoning_effort = taken.reasoning_effort;
+        }
     });
 
     // The runtime stopped waiting and started with a size of its own. That

@@ -291,6 +291,8 @@ pub(crate) struct LimitsLive {
     pub(crate) tool_rounds: bool,
     /// How many rounds in a row a turn may repeat itself.
     pub(crate) repeated_rounds: bool,
+    /// Each provider's reasoning effort and temperature.
+    pub(crate) sampling: bool,
 }
 
 /// What the list is read from.

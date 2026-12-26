@@ -61,6 +61,15 @@ pub struct ModelDescription {
     pub refusal: Option<String>,
 }
 
+/// Gives a provider the reasoning effort and temperature its
+/// configuration now names, for every request it sends from here on that
+/// names none of its own.
+#[acton_message]
+pub(crate) struct TakeSampling {
+    pub(crate) temperature: Option<f64>,
+    pub(crate) reasoning_effort: Option<crate::llm::ReasoningEffort>,
+}
+
 /// Tells a provider which context window the runtime sizes the history by,
 /// when the provider's answer to [`DescribeModel`] did not come in time.
 ///
