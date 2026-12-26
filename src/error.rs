@@ -323,6 +323,37 @@ pub enum ActonAIErrorKind {
         /// The most the refused request could have cost, in micro-USD.
         request_microusd: u64,
     },
+    /// A provider's token cap is spent, so the request was refused before
+    /// it was sent.
+    ///
+    /// A token cap is what bounds a provider whose usage has no price, such
+    /// as a ChatGPT plan. Raise it with
+    /// [`Budget::provider_tokens`](crate::accounting::Budget::provider_tokens)
+    /// or under `[budget.provider_tokens]` in your config file.
+    /// [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    TokenCapReached {
+        /// The provider the cap is on.
+        provider: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted when the request was refused.
+        spent_tokens: u64,
+    },
+    /// The request could have taken a provider past its token cap, so it
+    /// was refused before it was sent.
+    ///
+    /// Only raised when the budget keeps a ledger. Nothing is over the cap
+    /// yet. [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    TokenCapWouldBeExceeded {
+        /// The provider the cap is on.
+        provider: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted plus those set aside for requests in flight.
+        committed_tokens: u64,
+        /// The most the refused request could have used.
+        request_tokens: u64,
+    },
     /// The turn used every tool round it was allowed and the model still
     /// had not finished.
     ///
@@ -687,6 +718,8 @@ impl ActonAIError {
             self.kind,
             ActonAIErrorKind::BudgetExceeded { .. }
                 | ActonAIErrorKind::BudgetWouldBeExceeded { .. }
+                | ActonAIErrorKind::TokenCapReached { .. }
+                | ActonAIErrorKind::TokenCapWouldBeExceeded { .. }
         )
     }
 
@@ -803,6 +836,34 @@ impl fmt::Display for ActonAIError {
                     Usd::from_microusd(*committed_microusd),
                     Usd::from_microusd(*request_microusd),
                     Usd::from_microusd(*limit_microusd),
+                )
+            }
+            ActonAIErrorKind::TokenCapReached {
+                provider,
+                limit_tokens,
+                spent_tokens,
+            } => {
+                write!(
+                    f,
+                    "token cap reached for provider `{provider}`: {spent_tokens} tokens used \
+                     against a cap of {limit_tokens}; the request was refused before it was \
+                     sent. Raise the cap with Budget::provider_tokens(...) or under \
+                     [budget.provider_tokens] in your config file"
+                )
+            }
+            ActonAIErrorKind::TokenCapWouldBeExceeded {
+                provider,
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            } => {
+                write!(
+                    f,
+                    "token cap would be exceeded for provider `{provider}`: {committed_tokens} \
+                     tokens are used or set aside for requests in flight, and this request \
+                     could use up to {request_tokens}, against a cap of {limit_tokens}; the \
+                     request was refused before it was sent. Raise the cap, or lower the \
+                     provider's max_tokens so a request's worst case is smaller"
                 )
             }
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {

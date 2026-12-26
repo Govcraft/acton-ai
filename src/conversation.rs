@@ -1196,6 +1196,7 @@ pub struct ConversationBuilder {
     history: Vec<Message>,
     /// Whether to enable the built-in exit tool
     exit_tool_enabled: bool,
+    keep_tool_rounds: bool,
     /// Override for the per-turn context window. `Some(None)` = explicit
     /// opt-out; `Some(Some(cw))` = explicit override; `None` = inherit
     /// from the runtime at [`build`](Self::build).
@@ -1215,6 +1216,7 @@ impl ConversationBuilder {
             system_prompt: None,
             history: Vec::new(),
             exit_tool_enabled: false,
+            keep_tool_rounds: false,
             context_window_override: None,
             tools: Vec::new(),
         }
@@ -1327,6 +1329,27 @@ impl ConversationBuilder {
     #[must_use]
     pub fn with_exit_tool(mut self) -> Self {
         self.exit_tool_enabled = true;
+        self
+    }
+
+    /// Whether the conversation keeps each turn's tool work in its history:
+    /// the model's requests for tool calls and what each call returned,
+    /// between the message and its answer.
+    ///
+    /// Off by default, and then a turn leaves its message and its final
+    /// answer, as it always has. On, a later turn can use what an earlier
+    /// one read or ran, and every later request carries those results, so
+    /// requests grow by what the tools returned. A turn that fails or is
+    /// cancelled then leaves the tool work it had done after its message.
+    /// A call that had started when the turn was stopped is kept with a
+    /// result that says so, since it may have changed something.
+    ///
+    /// Each kept call is named with a
+    /// [`ToolCallId`](crate::types::ToolCallId) in place of the provider's
+    /// id, so the history can be sent to another provider as it stands.
+    #[must_use]
+    pub fn keep_tool_rounds(mut self, keep: bool) -> Self {
+        self.keep_tool_rounds = keep;
         self
     }
 
@@ -1553,6 +1576,7 @@ impl ConversationBuilder {
             system_prompt: system_prompt_tx,
             exit_requested: exit_requested.clone(),
             exit_tool_enabled: exit_tool_enabled.clone(),
+            keep_tool_rounds: self.keep_tool_rounds,
             waiting: VecDeque::new(),
             running: None,
             reports: Vec::new(),
@@ -1647,6 +1671,36 @@ impl std::fmt::Debug for ConversationBuilder {
 mod tests {
     use super::actor::{fit_history_for_request, outgrew_window};
     use super::*;
+
+    #[test]
+    fn a_message_followed_only_by_its_tool_work_still_awaits_its_answer() {
+        use crate::messages::ToolCall;
+
+        let asked = Message::user("Read a.txt");
+        let call = ToolCall {
+            id: "call_01h455vb4pex5vsknk084sn02q".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let round = [
+            Message::assistant_with_tools("Reading.", vec![call.clone()]),
+            Message::tool(&call.id, "contents"),
+        ];
+
+        // As a turn that failed leaves it, with and without kept rounds.
+        let mut history = vec![Message::user("Earlier"), asked.clone()];
+        assert!(actor::awaits_answer(&history, &asked));
+        history.extend(round.clone());
+        assert!(actor::awaits_answer(&history, &asked));
+
+        // An answer ends the wait, and so does a different message.
+        history.push(Message::assistant("It says hello."));
+        assert!(!actor::awaits_answer(&history, &asked));
+        let other = [Message::user("Something else")];
+        assert!(!actor::awaits_answer(&other, &asked));
+        assert!(!actor::awaits_answer(&round, &asked));
+        assert!(!actor::awaits_answer(&[], &asked));
+    }
 
     #[test]
     fn exit_tool_definition_has_required_fields() {

@@ -413,6 +413,29 @@ Explicitly disables the exit tool. This is the default unless `with_exit_tool()`
 If you later call `run_chat()` or `run_chat_with()`, the exit tool is automatically enabled regardless of this setting, because the chat loop depends on it for graceful termination.
 {% /callout %}
 
+#### `keep_tool_rounds()`
+
+```rust
+pub fn keep_tool_rounds(self, keep: bool) -> Self
+```
+
+Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. Off by default, and then a turn leaves its message and its final answer.
+
+```rust
+let conv = runtime.conversation()
+    .keep_tool_rounds(true)
+    .build()
+    .await;
+```
+
+With it on:
+
+- A later turn is sent what an earlier one read or ran, so the model can use it without doing the work again. Every later request carries those results, so requests grow by what the tools returned.
+- A turn that fails or is cancelled leaves the tool work it had done after its message. A call that had started when the turn was stopped is kept with the result `stopped before it finished; it may have partly run`. A call that had not started is left out.
+- Each kept call is named with a `ToolCallId` (`call_` and 26 characters) in place of the provider's own id, from the moment the call arrives. Tool events and results of that turn carry the same id. The history can then be sent to another provider as it stands.
+- An application that stores `history()` stores what the tools returned, including the contents of files that were read. `acton-ai chat` replaces the keys and sign-in tokens it knows with `[redacted]` in what it stores.
+- A turn that summarizes older messages to fit its window leaves the rounds from before the summary to the summary.
+
 ### Building and running
 
 #### `build()`

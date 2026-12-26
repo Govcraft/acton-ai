@@ -1,0 +1,382 @@
+//! What a turn's tool work leaves for a history.
+//!
+//! A turn that calls tools holds, between its question and its answer, the
+//! model's requests for those calls and what each returned. A conversation
+//! that keeps them can use in a later turn what an earlier one read or ran.
+//!
+//! The turn says what happened as it happens ([`Kept`]), and whoever keeps
+//! the history puts it together once the turn is over ([`rounds`]). In
+//! steps, and not as one list handed over at the end, because a turn can
+//! end without ending: a caller that cancels it drops it where it stands,
+//! and what it had done by then still happened.
+
+use crate::messages::{Message, ToolCall};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::mpsc;
+
+/// What stands in for the result of a call that had started when its turn
+/// was stopped. Whether it finished is not known: it may have changed a
+/// file and it may not, and the model must not take either for granted.
+pub(crate) const STOPPED_CALL_RESULT: &str = "stopped before it finished; it may have partly run";
+
+/// One thing a turn's tool work did, in the order it happened.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Kept {
+    /// The model asked for these calls, with this text beside them.
+    Asked {
+        /// What the model said with the calls.
+        text: String,
+        /// The calls, in the order the model made them.
+        calls: Vec<ToolCall>,
+    },
+    /// The call at this position of the round was started: put to its gate,
+    /// and run if it was let through.
+    Started {
+        /// Where the call stands in its round.
+        position: usize,
+    },
+    /// The call at this position has its result, as the model is sent it.
+    Answered {
+        /// Where the call stands in its round.
+        position: usize,
+        /// The tool message that answers it.
+        result: Message,
+    },
+    /// The turn replaced the older part of what it holds with a summary.
+    /// Rounds closed before this may be inside that summary.
+    Summarized,
+    /// The round is over, and these are the messages it added to the turn:
+    /// the assistant message with its calls, then one result for each.
+    Closed {
+        /// The round, as the next request of the turn carried it.
+        messages: Vec<Message>,
+    },
+}
+
+/// Where a turn's [`Kept`] collect when it was asked to keep its rounds.
+pub(crate) type KeptRounds = mpsc::UnboundedReceiver<Kept>;
+
+/// The turn's end of [`KeptRounds`].
+pub(crate) type Keeper = mpsc::UnboundedSender<Kept>;
+
+/// A round that has not closed, and how far its calls got.
+#[derive(Debug, Default)]
+struct Open {
+    text: String,
+    calls: Vec<ToolCall>,
+    started: BTreeSet<usize>,
+    answered: BTreeMap<usize, Message>,
+}
+
+impl Open {
+    /// The round as a history holds it when the turn stopped inside it.
+    ///
+    /// A call that had started is kept, with its result when it has one and
+    /// with [`STOPPED_CALL_RESULT`] when it has none: it may have changed
+    /// something, and a history that forgot it would let the model think
+    /// nothing was tried. A call that never started is left out, together
+    /// with its entry in the assistant message, so no call is kept without
+    /// a result. A round none of whose calls started leaves nothing.
+    fn cut_short(mut self) -> Vec<Message> {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for (position, call) in self.calls.into_iter().enumerate() {
+            let result = match self.answered.remove(&position) {
+                Some(result) => result,
+                None if self.started.contains(&position) => {
+                    Message::tool(&call.id, STOPPED_CALL_RESULT)
+                }
+                None => continue,
+            };
+            calls.push(call);
+            results.push(result);
+        }
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let mut messages = vec![Message::assistant_with_tools(self.text, calls)];
+        messages.extend(results);
+        messages
+    }
+}
+
+/// A turn's tool work, as a history keeps it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct KeptWork {
+    /// The rounds closed before the turn's last summary. A history that
+    /// adopts the summary leaves these out, since the summary may hold
+    /// them. One that does not, because the turn failed, keeps them.
+    pub(crate) summarized: Vec<Message>,
+    /// The rounds since, or all of them for a turn that made no summary.
+    pub(crate) since: Vec<Message>,
+}
+
+impl KeptWork {
+    /// Every round, in order.
+    pub(crate) fn all(self) -> Vec<Message> {
+        let mut all = self.summarized;
+        all.extend(self.since);
+        all
+    }
+}
+
+/// Everything a turn's tool work leaves, in order. Call it once the turn's
+/// future has returned or been dropped.
+///
+/// Each closed round is kept as the turn's own requests carried it. A round
+/// the turn stopped inside is kept as far as it got: see
+/// [`STOPPED_CALL_RESULT`]. What a call did after the turn was dropped is
+/// not heard of here, so a call that finished a moment later still reads as
+/// stopped, which is the safe way round.
+pub(crate) fn rounds(kept: &mut KeptRounds) -> KeptWork {
+    let mut events = Vec::new();
+    while let Ok(event) = kept.try_recv() {
+        events.push(event);
+    }
+    assemble(events)
+}
+
+fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
+    let mut summarized = Vec::new();
+    let mut messages = Vec::new();
+    let mut open: Option<Open> = None;
+    for event in events {
+        match event {
+            Kept::Asked { text, calls } => {
+                // A round is closed before the next is asked for. One left
+                // open here was never closed, and is kept as far as it got.
+                if let Some(unclosed) = open.take() {
+                    messages.extend(unclosed.cut_short());
+                }
+                open = Some(Open {
+                    text,
+                    calls,
+                    ..Open::default()
+                });
+            }
+            Kept::Started { position } => {
+                if let Some(open) = open.as_mut() {
+                    open.started.insert(position);
+                }
+            }
+            Kept::Answered { position, result } => {
+                if let Some(open) = open.as_mut() {
+                    open.answered.insert(position, result);
+                }
+            }
+            // A summary is made between rounds, so none is open here.
+            Kept::Summarized => summarized.append(&mut messages),
+            Kept::Closed { messages: round } => {
+                open = None;
+                messages.extend(round);
+            }
+        }
+    }
+    if let Some(unclosed) = open {
+        messages.extend(unclosed.cut_short());
+    }
+    KeptWork {
+        summarized,
+        since: messages,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::MessageRole;
+    use serde_json::json;
+
+    fn call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: json!({}),
+        }
+    }
+
+    fn asked(calls: &[ToolCall]) -> Kept {
+        Kept::Asked {
+            text: "Looking.".to_string(),
+            calls: calls.to_vec(),
+        }
+    }
+
+    fn answered(position: usize, id: &str, result: &str) -> Kept {
+        Kept::Answered {
+            position,
+            result: Message::tool(id, result),
+        }
+    }
+
+    fn all(events: impl IntoIterator<Item = Kept>) -> Vec<Message> {
+        assemble(events).all()
+    }
+
+    /// Each message as `role id-or-calls: text`, which is all a test here
+    /// tells apart.
+    fn shape(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| match message.role {
+                MessageRole::Assistant => format!(
+                    "assistant [{}]",
+                    message
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .map(|call| call.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                _ => format!(
+                    "tool {}: {}",
+                    message.tool_call_id.as_deref().unwrap_or("?"),
+                    message.text()
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closed_rounds_are_kept_as_the_turn_carried_them() {
+        let (a, b) = (call("call_a", "read_file"), call("call_b", "grep"));
+        let first = vec![
+            Message::assistant_with_tools("Looking.", vec![a.clone()]),
+            Message::tool("call_a", "one"),
+        ];
+        let second = vec![
+            Message::assistant_with_tools("", vec![b.clone()]),
+            Message::tool("call_b", "two, and a note the turn added"),
+        ];
+        let kept = all([
+            asked(std::slice::from_ref(&a)),
+            Kept::Started { position: 0 },
+            answered(0, "call_a", "one"),
+            Kept::Closed {
+                messages: first.clone(),
+            },
+            asked(std::slice::from_ref(&b)),
+            Kept::Started { position: 0 },
+            answered(0, "call_b", "two"),
+            Kept::Closed {
+                messages: second.clone(),
+            },
+        ]);
+
+        // The closed round is what counts, not the steps that led to it.
+        assert_eq!(kept, [first, second].concat());
+    }
+
+    #[test]
+    fn a_round_cut_short_keeps_what_started_and_drops_what_did_not() {
+        let calls = [
+            call("call_a", "read_file"),
+            call("call_b", "edit_file"),
+            call("call_c", "bash"),
+        ];
+        let kept = all([
+            asked(&calls),
+            Kept::Started { position: 0 },
+            answered(0, "call_a", "one"),
+            Kept::Started { position: 1 },
+        ]);
+
+        assert_eq!(
+            shape(&kept),
+            [
+                "assistant [call_a call_b]".to_string(),
+                "tool call_a: one".to_string(),
+                format!("tool call_b: {STOPPED_CALL_RESULT}"),
+            ]
+        );
+        assert_eq!(kept[0].text(), "Looking.");
+    }
+
+    #[test]
+    fn a_round_none_of_whose_calls_started_leaves_nothing() {
+        let calls = [call("call_a", "read_file")];
+        assert_eq!(all([asked(&calls)]), Vec::new());
+        assert_eq!(all([]), Vec::new());
+    }
+
+    #[test]
+    fn every_kept_call_has_exactly_one_result() {
+        let calls = [call("call_a", "read_file"), call("call_b", "grep")];
+        let closed = vec![
+            Message::assistant_with_tools("", calls.to_vec()),
+            Message::tool("call_a", "one"),
+            Message::tool("call_b", "two"),
+        ];
+        for events in [
+            vec![asked(&calls)],
+            vec![asked(&calls), Kept::Started { position: 1 }],
+            vec![
+                asked(&calls),
+                Kept::Started { position: 0 },
+                Kept::Started { position: 1 },
+                answered(1, "call_b", "two"),
+            ],
+            vec![
+                asked(&calls),
+                Kept::Closed { messages: closed },
+                asked(&calls),
+                Kept::Started { position: 0 },
+            ],
+        ] {
+            let kept = all(events);
+            let asked: Vec<&str> = kept
+                .iter()
+                .flat_map(|message| message.tool_calls.iter().flatten())
+                .map(|call| call.id.as_str())
+                .collect();
+            let answered: Vec<&str> = kept
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect();
+            assert_eq!(asked, answered, "{:?}", shape(&kept));
+        }
+    }
+
+    #[test]
+    fn rounds_from_before_a_summary_are_told_apart_from_those_since() {
+        let (a, b) = (call("call_a", "read_file"), call("call_b", "grep"));
+        let round = |call: &ToolCall| Kept::Closed {
+            messages: vec![
+                Message::assistant_with_tools("", vec![call.clone()]),
+                Message::tool(&call.id, "done"),
+            ],
+        };
+        let work = assemble([round(&a), Kept::Summarized, round(&b)]);
+
+        assert_eq!(shape(&work.summarized)[0], "assistant [call_a]");
+        assert_eq!(shape(&work.since)[0], "assistant [call_b]");
+        // A history that did not adopt the summary keeps both, in order.
+        assert_eq!(
+            shape(&work.all()),
+            [
+                "assistant [call_a]",
+                "tool call_a: done",
+                "assistant [call_b]",
+                "tool call_b: done"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_was_sent_is_read_once_the_turn_is_dropped() {
+        let (keeper, mut kept) = mpsc::unbounded_channel();
+        let calls = [call("call_a", "bash")];
+        keeper.send(asked(&calls)).unwrap();
+        keeper.send(Kept::Started { position: 0 }).unwrap();
+        drop(keeper);
+
+        assert_eq!(
+            shape(&rounds(&mut kept).all()),
+            [
+                "assistant [call_a]".to_string(),
+                format!("tool call_a: {STOPPED_CALL_RESULT}"),
+            ]
+        );
+    }
+}

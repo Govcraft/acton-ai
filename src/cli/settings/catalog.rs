@@ -244,6 +244,10 @@ pub(crate) fn sheet(
         .providers
         .iter()
         .filter(|(_, provider)| provider.pricing.is_none())
+        // A provider capped in tokens is no blind spot of a dollar cap.
+        .filter(|(name, _)| {
+            budget.is_none_or(|budget| !budget.provider_tokens.contains_key(name.as_str()))
+        })
         .map(|(name, _)| name.clone())
         .collect();
     unpriced.sort_unstable();

@@ -19,7 +19,9 @@ use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{CancelTurn, Content, Message, MessageRole};
-use crate::prompt::{streamed, BackgroundTurn, PromptBuilder, SharedToolSpec};
+use crate::prompt::{
+    kept_rounds, streamed, BackgroundTurn, KeptWork, PromptBuilder, SharedToolSpec,
+};
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -108,6 +110,8 @@ struct TurnOver {
     result: Option<Result<CollectedResponse, ActonAIError>>,
     /// What the turn streamed, when it reports to an actor.
     streamed: String,
+    /// The turn's tool work, when the conversation keeps it.
+    rounds: KeptWork,
 }
 
 /// Everything a conversation is made of.
@@ -133,6 +137,8 @@ pub(super) struct Dialogue {
     pub(super) system_prompt: watch::Sender<Option<String>>,
     pub(super) exit_requested: Arc<AtomicBool>,
     pub(super) exit_tool_enabled: Arc<AtomicBool>,
+    /// Whether a turn's tool calls and their results stay in the history.
+    pub(super) keep_tool_rounds: bool,
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
@@ -289,6 +295,12 @@ impl Dialogue {
             }
             Asker::Waiting(_) => (turn, None),
         };
+        let (turn, mut kept) = if self.keep_tool_rounds {
+            let (turn, kept) = turn.keeping_rounds();
+            (turn, Some(kept))
+        } else {
+            (turn, None)
+        };
         let (hung_up, reported_as) = (asker.clone(), turn_id.clone());
         let (cancel, mut cancelled) = oneshot::channel();
         let turn = BackgroundTurn::start(actor, async move {
@@ -303,6 +315,9 @@ impl Dialogue {
                 turn_id: reported_as,
                 result,
                 streamed: heard.as_mut().map(streamed).unwrap_or_default(),
+                // Read after the turn's future is gone, so this is all of
+                // what it will ever say.
+                rounds: kept.as_mut().map(kept_rounds).unwrap_or_default(),
             }
         });
         self.running = Some(Running {
@@ -334,16 +349,40 @@ impl Dialogue {
             return;
         };
         let Some(mut result) = ended.result else {
+            // The caller stopped waiting. What the turn had done by then
+            // still happened.
+            self.keep(ended.rounds.all());
             return;
         };
-        if let Ok(response) = &mut result {
-            let answer = Message::assistant(&response.text);
-            self.change_history(|history| {
-                fold_summaries(history, running.sent, &mut response.compactions);
-                history.push(answer);
-            });
+        match &mut result {
+            Ok(response) => {
+                let answer = Message::assistant(&response.text);
+                // A summary the turn made may hold the rounds from before
+                // it, so those are left to the summary.
+                let rounds = if response.compactions.is_empty() {
+                    ended.rounds.all()
+                } else {
+                    ended.rounds.since
+                };
+                self.change_history(|history| {
+                    fold_summaries(history, running.sent, &mut response.compactions);
+                    history.extend(rounds);
+                    history.push(answer);
+                });
+            }
+            // No summary of a turn that did not answer is kept, so all of
+            // its rounds are.
+            Err(_) => self.keep(ended.rounds.all()),
         }
         self.answer(running.asker, running.turn_id, result, ended.streamed);
+    }
+
+    /// Adds the tool work of a turn that did not answer to the history,
+    /// after the message it was working on.
+    fn keep(&mut self, rounds: Vec<Message>) {
+        if !rounds.is_empty() {
+            self.change_history(|history| history.extend(rounds));
+        }
     }
 
     /// Hands a turn's result to whoever asked for it.
@@ -444,8 +483,24 @@ impl Dialogue {
 
 /// Whether `history` ends with `asked` and no answer to it: what a turn
 /// that failed or was stopped leaves behind.
+///
+/// Tool work that such a turn left after the message is not an answer: a
+/// message sent again takes up where that work stopped.
 pub(super) fn awaits_answer(history: &[Message], asked: &Message) -> bool {
-    history.last() == Some(asked)
+    history.iter().rev().find(|message| !is_tool_work(message)) == Some(asked)
+}
+
+/// Whether `message` is part of a tool round: the model's request for
+/// calls, or the result of one.
+fn is_tool_work(message: &Message) -> bool {
+    match message.role {
+        MessageRole::Tool => true,
+        MessageRole::Assistant => message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty()),
+        _ => false,
+    }
 }
 
 /// Puts each of a turn's summaries in place of the messages it covers in

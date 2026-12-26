@@ -62,6 +62,8 @@ pub(super) struct TurnDriver {
     pub(super) resumed: bool,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// Where the turn says what its tool work leaves for a history.
+    pub(super) kept: Option<super::kept::Keeper>,
     /// The agent running the turn and the call that delegated it, if any.
     pub(super) origin: Origin,
 }
@@ -178,6 +180,14 @@ impl TurnDriver {
                         plan,
                     })
                     .await;
+            }
+            // Whoever keeps the history reads this once the turn is over.
+            // Gone already when the turn was dropped, and then it is not
+            // waited for.
+            Notice::Kept(kept) => {
+                if let Some(keeper) = &self.kept {
+                    let _ = keeper.send(kept);
+                }
             }
             Notice::Repeating { repeats, left } => {
                 self.runtime
@@ -322,6 +332,8 @@ impl TurnDriver {
             sampling: self.sampling.clone(),
             tool_choice,
             max_tokens: reply_limit.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)),
+            // A kept call is named once, as it arrives, and never again.
+            own_call_ids: self.kept.is_some(),
         };
 
         // With a budget that keeps a ledger, the most this request can cost
