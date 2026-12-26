@@ -93,11 +93,37 @@ pub struct ReasoningState {
     /// show. `None` everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_shown: Option<ReasoningSize>,
-    /// A fingerprint of everything the request held before this reply, for
-    /// a provider that takes reasoning back only while that is unchanged.
-    /// Never saved or recorded: it holds for this process alone.
+    /// Where the reasoning stood, for a provider that takes it back only
+    /// there. Never saved or recorded: it holds for this process alone.
     #[serde(skip)]
-    pub after: Option<u64>,
+    pub place: Option<Box<ReasoningPlace>>,
+}
+
+/// Where a reply's reasoning stood in the conversation and in the reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReasoningPlace {
+    /// A fingerprint of everything the request held before the reply.
+    pub after: u64,
+    /// How the reply was laid out.
+    pub layout: Vec<ReplyPart>,
+    /// What the provider said when it refused the reasoning of earlier
+    /// replies. The request was then sent without any, and only this
+    /// reply's reasoning and later ones go back.
+    pub earlier_refused: Option<String>,
+}
+
+/// One part of a reply that reasoned, in the order the provider sent them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyPart {
+    /// The next of the [`items`](ReasoningState::items).
+    Reasoning,
+    /// This many more bytes of the reply's text.
+    Text(usize),
+    /// The next of the reply's tool calls, by a fingerprint of its name and
+    /// arguments.
+    ToolCall(u64),
 }
 
 /// For how long a provider wants a model's reasoning back.
@@ -140,7 +166,7 @@ impl ReasoningState {
             text: String::new(),
             kept: ReasoningKept::Turn,
             not_shown: None,
-            after: None,
+            place: None,
         }
     }
 
@@ -151,12 +177,18 @@ impl ReasoningState {
         self
     }
 
-    /// Ties the reasoning to what was sent before it. See
-    /// [`after`](Self::after).
+    /// Ties the reasoning to where it stood. See [`place`](Self::place).
     #[must_use]
-    pub const fn following(mut self, fingerprint: u64) -> Self {
-        self.after = Some(fingerprint);
+    pub fn placed(mut self, place: ReasoningPlace) -> Self {
+        self.place = Some(Box::new(place));
         self
+    }
+
+    /// What the provider said when it refused the reasoning that came
+    /// before this reply, if it did.
+    #[must_use]
+    pub fn earlier_refused(&self) -> Option<&str> {
+        self.place.as_ref()?.earlier_refused.as_deref()
     }
 
     /// Has the reasoning kept for as long as the chat is open, for a
@@ -185,7 +217,7 @@ impl ReasoningState {
             } else {
                 Some(size(&self.items))
             },
-            after: None,
+            place: None,
         }
     }
 }

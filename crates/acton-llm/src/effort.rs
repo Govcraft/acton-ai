@@ -165,22 +165,95 @@ impl ProviderConfig {
         }
     }
 
-    /// Checks the configured reasoning effort against the model and the
-    /// fallback model, where their levels are known for certain.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error that names the model and the levels it takes.
-    pub fn check_reasoning_effort(&self) -> Result<(), LLMError> {
-        let (Some(effort), ProviderType::Anthropic) =
-            (self.sampling.reasoning_effort, &self.provider_type)
-        else {
-            return Ok(());
-        };
-        std::iter::once(&self.model)
-            .chain(&self.fallback_model)
-            .try_for_each(|model| check_effort(model, claude_effort(model).levels, effort))
+    /// The levels known for certain of a model at this provider: those its
+    /// server `named`, or those the service documents and holds a request
+    /// to. `None` when only the service can say.
+    #[must_use]
+    pub fn certain_efforts<'a>(
+        &self,
+        model: &str,
+        named: Option<&'a [ReasoningEffort]>,
+    ) -> Option<&'a [ReasoningEffort]> {
+        named.or_else(|| match self.provider_type {
+            ProviderType::Anthropic => Some(claude_effort(model).levels),
+            _ => None,
+        })
     }
+}
+
+/// A model and the levels it is known to take. `None` when they are not
+/// known.
+pub type ModelEfforts<'a> = (&'a str, Option<&'a [ReasoningEffort]>);
+
+/// Checks the effort a provider is configured with, and says in words what
+/// becomes of it where it is not sent as it is.
+///
+/// - The model has levels and lacks this one: an error, since it is most
+///   likely a mistake.
+/// - The model takes no effort at all: nothing is sent, and a notice says
+///   so. See [`takes_no_effort`].
+/// - The fallback model lacks it: a notice says what is sent instead. See
+///   [`fallback_effort`].
+///
+/// # Errors
+///
+/// Returns [`LLMErrorKind::InvalidConfig`](crate::LLMErrorKind::InvalidConfig)
+/// that names the model and the levels it takes.
+pub fn check_configured_effort(
+    effort: ReasoningEffort,
+    (model, levels): ModelEfforts<'_>,
+    fallback: Option<ModelEfforts<'_>>,
+) -> Result<Vec<String>, LLMError> {
+    let mut notices = Vec::new();
+    match levels {
+        Some(levels) if takes_no_effort(levels) => {
+            if effort != Off {
+                notices.push(format!(
+                    "{model} takes no reasoning effort, so `reasoning_effort = \"{effort}\"` is \
+                     not sent to it."
+                ));
+            }
+        }
+        Some(levels) => check_effort(model, levels, effort)?,
+        None => {}
+    }
+    if let Some((model, Some(levels))) = fallback {
+        match fallback_effort(levels, effort) {
+            Some(same) if same == effort => {}
+            Some(other) => notices.push(format!(
+                "The fallback model {model} has no reasoning effort `{effort}`. Requests to it \
+                 are sent with `{other}`."
+            )),
+            None if takes_no_effort(levels) && effort == Off => {}
+            None => notices.push(format!(
+                "The fallback model {model} does not take the reasoning effort `{effort}` or a \
+                 lower one. Requests to it carry none."
+            )),
+        }
+    }
+    Ok(notices)
+}
+
+/// Whether a model with these levels has none to choose from.
+#[must_use]
+pub fn takes_no_effort(levels: &[ReasoningEffort]) -> bool {
+    levels.iter().all(|level| *level == Off)
+}
+
+/// The effort to send a fallback model in place of `effort`: the highest it
+/// has that is not above it.
+///
+/// Nobody chose the fallback model for this request, so it never refuses.
+#[must_use]
+pub fn fallback_effort(
+    levels: &[ReasoningEffort],
+    effort: ReasoningEffort,
+) -> Option<ReasoningEffort> {
+    levels
+        .iter()
+        .copied()
+        .filter(|level| *level <= effort)
+        .max()
 }
 
 #[cfg(test)]
@@ -265,14 +338,39 @@ mod tests {
     }
 
     #[test]
-    fn a_fallback_model_has_to_take_the_level_too() {
-        let mut config = ProviderConfig::anthropic("key")
-            .with_model("claude-opus-5-6")
-            .with_fallback_model("claude-haiku-4-5");
-        assert!(config.check_reasoning_effort().is_ok());
-        config.sampling.reasoning_effort = Some(Max);
-        let refused = config.check_reasoning_effort().expect_err("refused");
-        assert!(refused.to_string().contains("claude-haiku-4-5"));
+    fn a_configured_level_is_refused_only_by_a_model_that_has_others() {
+        let known = |model| (model, Some(claude_effort(model).levels));
+        let check = |model, effort, fallback: Option<&'static str>| {
+            check_configured_effort(effort, known(model), fallback.map(known))
+        };
+        assert_eq!(check("claude-opus-5-6", Max, None), Ok(Vec::new()));
+        assert!(check("claude-opus-4-6", XHigh, None).is_err());
+
+        let said = check("claude-haiku-4-5", High, None).expect("it starts");
+        assert!(said[0].contains("claude-haiku-4-5 takes no reasoning effort"));
+        assert_eq!(check("claude-haiku-4-5", Off, None), Ok(Vec::new()));
+
+        // A fallback model gets what it has.
+        let said = check("claude-opus-5-6", XHigh, Some("claude-opus-4-6")).expect("it starts");
+        assert!(said[0].contains("claude-opus-4-6") && said[0].contains("sent with `high`"));
+        let said = check("claude-opus-5-6", XHigh, Some("claude-haiku-4-5")).expect("it starts");
+        assert!(said[0].contains("claude-haiku-4-5") && said[0].contains("carry none"));
+        assert_eq!(
+            check("claude-opus-5-6", High, Some("claude-opus-4-6")),
+            Ok(Vec::new())
+        );
+
+        let unknown = check_configured_effort(Max, ("m", None), Some(("n", None)));
+        assert_eq!(unknown, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_fallback_model_gets_the_highest_level_not_above_the_one_asked() {
+        let of = |model, effort| fallback_effort(claude_effort(model).levels, effort);
+        assert_eq!(of("claude-opus-4-6", Max), Some(Max));
+        assert_eq!(of("claude-opus-4-5", Max), Some(High));
+        assert_eq!(of("claude-opus-5-6", Off), None);
+        assert_eq!(of("claude-haiku-4-5", Max), None);
     }
 
     #[test]

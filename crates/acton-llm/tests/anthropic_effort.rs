@@ -8,6 +8,7 @@ use acton_llm::{
     ProviderConfig, ReasoningEffort, ReasoningState, SamplingParams, StopReason, ToolCall,
     ToolDefinition,
 };
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{routing::post, Json, Router};
 use futures::StreamExt;
@@ -31,61 +32,50 @@ fn redacted() -> Value {
     json!({"type": "redacted_thinking", "data": "aGlkZGVu"})
 }
 
-fn whole_reply() -> Value {
-    json!({
-        "id": "msg_1", "model": "claude", "stop_reason": "tool_use",
-        "content": [
-            thinking(),
-            redacted(),
-            {"type": "tool_use", "id": "call_1", "name": "look", "input": {}}
-        ],
-        "usage": {"input_tokens": 1, "output_tokens": 2}
-    })
-}
-
-fn streamed_reply() -> String {
-    let events = [
-        json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 1}}}),
-        json!({"type": "content_block_start", "index": 0,
-               "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
-        json!({"type": "content_block_delta", "index": 0,
-               "delta": {"type": "thinking_delta", "thinking": "Look "}}),
-        json!({"type": "content_block_delta", "index": 0,
-               "delta": {"type": "thinking_delta", "thinking": "first."}}),
-        json!({"type": "content_block_delta", "index": 0,
-               "delta": {"type": "signature_delta", "signature": "c2lnbmVk"}}),
-        json!({"type": "content_block_stop", "index": 0}),
-        json!({"type": "content_block_start", "index": 1, "content_block": redacted()}),
-        json!({"type": "content_block_stop", "index": 1}),
-        json!({"type": "content_block_start", "index": 2,
-               "content_block": {"type": "tool_use", "id": "call_1", "name": "look", "input": {}}}),
-        json!({"type": "content_block_stop", "index": 2}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
-               "usage": {"output_tokens": 2}}),
-    ];
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
+fn blocks() -> Vec<Value> {
+    vec![
+        thinking(),
+        redacted(),
+        json!({"type": "tool_use", "id": "call_1", "name": "look", "input": {}}),
+    ]
 }
 
 impl Claude {
     async fn start() -> Self {
+        Self::answering(|_| Ok(blocks())).await
+    }
+
+    /// Replies with the blocks `answer` gives, or refuses with its words.
+    async fn answering(
+        answer: impl Fn(&Value) -> Result<Vec<Value>, &'static str> + Clone + Send + Sync + 'static,
+    ) -> Self {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", socket.local_addr().unwrap());
         let (tx, bodies) = mpsc::unbounded_channel();
-        let answer = move |Json(body): Json<Value>| {
+        let handler = move |Json(body): Json<Value>| {
             let streams = body["stream"] == true;
+            let answer = answer(&body);
             tx.send(body).unwrap();
             async move {
-                if streams {
-                    ([("content-type", "text/event-stream")], streamed_reply()).into_response()
-                } else {
-                    Json(whole_reply()).into_response()
+                match answer {
+                    Err(message) => {
+                        let error = json!({"type": "invalid_request_error", "message": message});
+                        let body = Json(json!({"type": "error", "error": error}));
+                        (StatusCode::BAD_REQUEST, body).into_response()
+                    }
+                    Ok(blocks) if streams => {
+                        let events = as_events(&blocks);
+                        ([("content-type", "text/event-stream")], events).into_response()
+                    }
+                    Ok(blocks) => Json(json!({
+                        "id": "msg_1", "model": "claude", "stop_reason": "tool_use",
+                        "content": blocks, "usage": {"input_tokens": 1, "output_tokens": 2}
+                    }))
+                    .into_response(),
                 }
             }
         };
-        let router = Router::new().route("/v1/messages", post(answer));
+        let router = Router::new().route("/v1/messages", post(handler));
         tokio::spawn(async move {
             axum::serve(socket, router).await.unwrap();
         });
@@ -339,4 +329,213 @@ async fn reasoning_from_another_provider_is_left_out() {
     let messages = and_a_round(&[Message::user("What is new?")], "call_1", theirs);
     state_of(&*client, &messages).await;
     assert_eq!(kinds(&claude.received()), [CUT]);
+}
+
+/// A reply that thinks again between two calls, with text before the first
+/// and before the second.
+fn interleaved() -> Vec<Value> {
+    let call = |id: &str, path: &str| json!({"type": "tool_use", "id": id, "name": "look", "input": {"at": path}});
+    let progress =
+        json!({"type": "thinking", "thinking": "Now the other.", "signature": "bW9yZQ=="});
+    vec![
+        thinking(),
+        json!({"type": "text", "text": "I'll look – "}),
+        call("a", "one"),
+        progress,
+        json!({"type": "text", "text": "twice."}),
+        call("b", "two"),
+    ]
+}
+
+/// `blocks` as a stream sends them.
+fn as_events(blocks: &[Value]) -> String {
+    let mut events = vec![
+        json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 1}}}),
+    ];
+    for (index, block) in blocks.iter().enumerate() {
+        let (start, deltas) = match block["type"].as_str().unwrap() {
+            "thinking" => (
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+                vec![
+                    json!({"type": "thinking_delta", "thinking": block["thinking"]}),
+                    json!({"type": "signature_delta", "signature": block["signature"]}),
+                ],
+            ),
+            "redacted_thinking" => (block.clone(), Vec::new()),
+            "text" => (
+                json!({"type": "text", "text": ""}),
+                vec![json!({"type": "text_delta", "text": block["text"]})],
+            ),
+            _ => {
+                let mut start = block.clone();
+                start["input"] = json!({});
+                let input = block["input"].to_string();
+                (
+                    start,
+                    vec![json!({"type": "input_json_delta", "partial_json": input})],
+                )
+            }
+        };
+        events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
+        events.extend(
+            deltas.into_iter().map(
+                |delta| json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            ),
+        );
+        events.push(json!({"type": "content_block_stop", "index": index}));
+    }
+    events.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                       "usage": {"output_tokens": 2}}),
+    );
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+/// The message a runtime keeps of a reply, read in either response mode.
+async fn reply_to(client: &dyn LLMClient, messages: &[Message], streams: bool) -> Message {
+    let tools = [look()];
+    let request = ClientRequest::new(messages).tools(&tools);
+    let (mut text, mut calls, mut state) = (String::new(), Vec::new(), None);
+    if streams {
+        let mut stream = client.send_streaming_request(request).await.unwrap();
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                LLMStreamEvent::Token { text: more } => text.push_str(&more),
+                LLMStreamEvent::ToolCall { tool_call } => calls.push(tool_call),
+                LLMStreamEvent::ReasoningState { state: kept } => state = Some(kept),
+                _ => {}
+            }
+        }
+    } else {
+        let reply = client.send_request(request).await.unwrap();
+        (text, calls, state) = (reply.content, reply.tool_calls, reply.reasoning_state);
+    }
+    Message::assistant(text)
+        .with_tool_calls(calls)
+        .with_reasoning_state(state.expect("it thought"))
+}
+
+#[tokio::test]
+async fn thinking_between_two_calls_goes_back_where_it_stood() {
+    for streams in [false, true] {
+        let mut claude = Claude::answering(|_| Ok(interleaved())).await;
+        let client = claude.client("claude-opus-5-6");
+        let mut messages = vec![Message::user("What is new?")];
+        let reply = reply_to(&*client, &messages, streams).await;
+        assert_eq!(reply.content.to_text(), "I'll look – twice.");
+        claude.received();
+        messages.extend([
+            reply,
+            Message::tool("a", "Nothing."),
+            Message::tool("b", "Nothing."),
+        ]);
+        state_of(&*client, &messages).await;
+        let body = claude.received();
+        assert_eq!(body["messages"][1]["content"], json!(interleaved()));
+
+        // A call was taken out, so the place of what follows is lost.
+        let mut fewer = messages.clone();
+        fewer[1].tool_calls.as_mut().unwrap().pop();
+        fewer.pop();
+        state_of(&*client, &fewer).await;
+        assert_eq!(kinds(&claude.received()), [["text", "tool_use"]]);
+
+        // So is it when the text is another.
+        let mut reworded = messages.clone();
+        reworded[1].content = "(cut)".into();
+        state_of(&*client, &reworded).await;
+        assert_eq!(
+            kinds(&claude.received()),
+            [["text", "tool_use", "tool_use"]]
+        );
+    }
+}
+
+const BOUND: &str = "messages.1.content.0: Invalid `signature` in `thinking` block. The block is \
+                     bound to a different conversation.";
+
+fn thinks(body: &Value) -> bool {
+    kinds(body).concat().contains(&"thinking")
+}
+
+#[tokio::test]
+async fn refused_thinking_is_left_out_once_and_stays_out() {
+    for streams in [false, true] {
+        // The service will not have the first two rounds' thinking.
+        let mut claude = Claude::answering(|body| {
+            let first = &body["messages"][1]["content"][0]["type"];
+            if first == "thinking" {
+                Err(BOUND)
+            } else {
+                Ok(vec![thinking(), interleaved()[2].clone()])
+            }
+        })
+        .await;
+        let client = claude.client("claude-opus-5-6");
+        let mut messages = vec![Message::user("What is new?")];
+        messages.push(reply_to(&*client, &messages, streams).await);
+        messages.push(Message::tool("a", "Nothing."));
+        claude.received();
+
+        let answered = reply_to(&*client, &messages, streams).await;
+        let state = answered.reasoning_state.as_ref().unwrap();
+        assert_eq!(state.earlier_refused(), Some(BOUND));
+        assert!(thinks(&claude.received()));
+        assert!(!thinks(&claude.received()), "sent again without");
+
+        // What came after the refusal goes back, and nothing older, so the
+        // service has nothing to refuse again.
+        messages.extend([answered, Message::tool("a", "Nothing.")]);
+        let next = reply_to(&*client, &messages, streams).await;
+        assert_eq!(next.reasoning_state.unwrap().earlier_refused(), None);
+        assert_eq!(
+            kinds(&claude.received()),
+            [vec!["tool_use"], vec!["thinking", "tool_use"]]
+        );
+        assert!(claude.bodies.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn no_other_refusal_is_tried_again() {
+    for refusal in [
+        "max_tokens: 1 is too low",
+        "thinking.type: `disabled` is not supported on this model",
+        "messages.0.content.0: text content blocks must be non-empty",
+    ] {
+        let mut claude = Claude::answering(move |body| {
+            if body["messages"].as_array().unwrap().len() > 1 {
+                Err(refusal)
+            } else {
+                Ok(vec![thinking(), interleaved()[2].clone()])
+            }
+        })
+        .await;
+        let client = claude.client("claude-opus-5-6");
+        let mut messages = vec![Message::user("What is new?")];
+        messages.push(reply_to(&*client, &messages, false).await);
+        messages.push(Message::tool("a", "Nothing."));
+        claude.received();
+        let refused = client
+            .send_request(ClientRequest::new(&messages))
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains(refusal));
+        claude.received();
+        assert!(claude.bodies.try_recv().is_err(), "sent once");
+    }
+
+    // Nor one of thinking when none was sent.
+    let mut claude = Claude::answering(|_| Err(BOUND)).await;
+    let messages = [Message::user("What is new?")];
+    let client = claude.client("claude-opus-5-6");
+    client
+        .send_request(ClientRequest::new(&messages))
+        .await
+        .expect_err("refused");
+    claude.received();
+    assert!(claude.bodies.try_recv().is_err(), "sent once");
 }

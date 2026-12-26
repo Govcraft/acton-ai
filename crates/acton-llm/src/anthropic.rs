@@ -9,7 +9,7 @@ mod thinking;
 use cache::CacheControl;
 
 use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
-use crate::config::{ProviderConfig, ReasoningEffort, SamplingParams};
+use crate::config::{ProviderConfig, ReasoningEffort, SamplingParams, ANTHROPIC_ORIGIN};
 use crate::content::{Content, ContentPart, ImageSource};
 use crate::error::LLMError;
 use crate::limits::ModelLimits;
@@ -130,6 +130,16 @@ impl ContentBlock {
     fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
+            cache_control: None,
+        }
+    }
+
+    /// A tool call with no cache mark.
+    fn tool_use(call: &ToolCall) -> Self {
+        Self::ToolUse {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: call.arguments.clone(),
             cache_control: None,
         }
     }
@@ -526,6 +536,7 @@ impl AnthropicClient {
         &self,
         request: ClientRequest<'_>,
         stream: bool,
+        thinking_back: ThinkingBack,
     ) -> Result<(MessagesRequest, u64), LLMError> {
         let mut extra_body = self.config.extra_body.for_request(request.sampling);
         let max_tokens = self.reply_limit(&request, &extra_body);
@@ -551,6 +562,9 @@ impl AnthropicClient {
             &mut api_messages,
             &returned,
         );
+        if thinking_back == ThinkingBack::LeftOut {
+            thinking::take_out(&mut api_messages);
+        }
 
         let mut body = MessagesRequest {
             model: self.config.model.clone(),
@@ -640,25 +654,50 @@ impl AnthropicClient {
     }
 
     /// Sends a request in either response mode. Beside the response comes
-    /// the fingerprint of what was sent, for the reasoning in the reply.
+    /// what the reply answers, for the reasoning in it.
+    ///
+    /// The service can refuse the thinking of earlier replies, for reasons
+    /// it alone knows. The request then goes out once more without any.
     async fn send(
         &self,
         request: ClientRequest<'_>,
         stream: bool,
-    ) -> Result<(reqwest::Response, u64), LLMError> {
-        let (request_body, fingerprint) = self.request_body(request, stream)?;
+    ) -> Result<(reqwest::Response, thinking::Asked), LLMError> {
+        let (body, fingerprint) = self.request_body(request, stream, ThinkingBack::Sent)?;
+        let asked = |refused| thinking::Asked {
+            fingerprint,
+            refused,
+        };
+        let error = match self.post(&body).await {
+            Ok(response) => return Ok((response, asked(None))),
+            Err(error) => error,
+        };
+        let refused = thinking::refused(&error).filter(|_| thinking::any_in(&body.messages));
+        let Some(refused) = refused.map(str::to_string) else {
+            return Err(error);
+        };
+        let (body, _) = self.request_body(request, stream, ThinkingBack::LeftOut)?;
+        let response = self.post(&body).await?;
+        Ok((response, asked(Some(refused))))
+    }
 
+    /// Posts `body`, and reads what the service says when it refuses it.
+    async fn post(&self, body: &MessagesRequest) -> Result<reqwest::Response, LLMError> {
         let response = self
             .client
             .post(self.config.messages_endpoint())
             .header("x-api-key", &self.config.api_key)
             .header("anthropic-version", &self.config.api_version)
             .header("content-type", "application/json")
-            .json(&request_body)
+            .json(body)
             .send()
             .await
             .map_err(|e| self.map_reqwest_error(e))?;
-        Ok((response, fingerprint))
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(self.parse_error_response(response).await)
+        }
     }
 
     /// Sends a messages request to the Anthropic API (non-streaming).
@@ -691,9 +730,13 @@ impl AnthropicClient {
     async fn messages(
         &self,
         request: ClientRequest<'_>,
-    ) -> Result<(MessagesResponse, u64), LLMError> {
-        let (response, fingerprint) = self.send(request, false).await?;
-        Ok((self.handle_response(response).await?, fingerprint))
+    ) -> Result<(MessagesResponse, thinking::Asked), LLMError> {
+        let (response, asked) = self.send(request, false).await?;
+        let response = response
+            .json::<MessagesResponse>()
+            .await
+            .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))?;
+        Ok((response, asked))
     }
 
     /// Sends a streaming messages request to the Anthropic API.
@@ -729,16 +772,11 @@ impl AnthropicClient {
     ) -> Result<
         (
             impl futures::Stream<Item = Result<StreamEvent, LLMError>>,
-            u64,
+            thinking::Asked,
         ),
         LLMError,
     > {
-        let (response, fingerprint) = self.send(request, true).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let error = self.parse_error_response(response).await;
-            return Err(error);
-        }
+        let (response, asked) = self.send(request, true).await?;
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
@@ -752,7 +790,7 @@ impl AnthropicClient {
                 Err(e) => vec![Err(e)],
             })
         });
-        Ok((events, fingerprint))
+        Ok((events, asked))
     }
 
     /// Converts internal messages to API format.
@@ -768,8 +806,8 @@ impl AnthropicClient {
     ///   same-role messages are therefore coalesced rather than pushed
     ///   individually.
     ///
-    /// Claude's own thinking goes first in the message it came with. The
-    /// last value names those messages, for [`thinking::settle`].
+    /// Claude's own thinking stands where it stood in the reply it came
+    /// with. The last value names those messages, for [`thinking::settle`].
     fn convert_messages(
         &self,
         messages: &[Message],
@@ -788,39 +826,37 @@ impl AnthropicClient {
                     push_or_coalesce(&mut api_messages, "user", user_content(&msg.content));
                 }
                 MessageRole::Assistant => {
-                    let content = if let Some(tool_calls) = &msg.tool_calls {
-                        let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
-                        // An empty text block is rejected outright, and a
-                        // tool call with no preamble text is the common case.
-                        if !msg.content.is_blank() {
-                            blocks.push(ContentBlock::text(msg.content.to_text()));
-                        }
-                        blocks.extend(tool_calls.iter().map(|tc| ContentBlock::ToolUse {
-                            id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            input: tc.arguments.clone(),
-                            cache_control: None,
-                        }));
-                        ApiContent::Blocks(blocks)
-                    } else {
-                        ApiContent::Text(msg.content.to_text().into_owned())
-                    };
-
-                    // Thinking stands at the head of a message, so it is
-                    // left out where the reply joins one already there.
+                    // Thinking is left out where the reply joins one
+                    // already there: the two were never one reply.
                     let joins = api_messages
                         .last()
                         .is_some_and(|last| last.role == "assistant");
-                    let thought = msg.reasoning_state.as_ref().filter(|_| !joins);
-                    let blocks = thought.map(thinking::blocks).unwrap_or_default();
-                    let content = match thought {
-                        Some(state) if !blocks.is_empty() => {
-                            returned.push(thinking::Returned::new(api_messages.len(), state));
-                            let mut whole = ApiContent::Blocks(blocks);
-                            append_content(&mut whole, content);
-                            whole
+                    let state = msg
+                        .reasoning_state
+                        .as_ref()
+                        .filter(|state| state.provider == ANTHROPIC_ORIGIN);
+                    let whole = state
+                        .filter(|_| !joins)
+                        .and_then(|state| thinking::laid_out(msg, state));
+                    if let Some(state) = state {
+                        let place = api_messages.len() - usize::from(joins);
+                        let kept = whole.is_some();
+                        returned.push(thinking::Returned::new(place, state, kept));
+                    }
+                    let content = match (whole, &msg.tool_calls) {
+                        (Some(blocks), _) => ApiContent::Blocks(blocks),
+                        (None, Some(tool_calls)) => {
+                            let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
+                            // An empty text block is rejected outright, and a
+                            // tool call with no preamble text is the common
+                            // case.
+                            if !msg.content.is_blank() {
+                                blocks.push(ContentBlock::text(msg.content.to_text()));
+                            }
+                            blocks.extend(tool_calls.iter().map(ContentBlock::tool_use));
+                            ApiContent::Blocks(blocks)
                         }
-                        _ => content,
+                        (None, None) => ApiContent::Text(msg.content.to_text().into_owned()),
                     };
                     push_or_coalesce(&mut api_messages, "assistant", content);
                 }
@@ -858,23 +894,6 @@ impl AnthropicClient {
                 cache_control: None,
             })
             .collect()
-    }
-
-    /// Handles a successful API response.
-    async fn handle_response(
-        &self,
-        response: reqwest::Response,
-    ) -> Result<MessagesResponse, LLMError> {
-        let status = response.status();
-
-        if status.is_success() {
-            response
-                .json::<MessagesResponse>()
-                .await
-                .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))
-        } else {
-            Err(self.parse_error_response(response).await)
-        }
     }
 
     /// Parses an error response from the API.
@@ -1025,6 +1044,15 @@ impl AnthropicClient {
     }
 }
 
+/// What a request does with the thinking of earlier replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingBack {
+    /// It goes back, where what came before it is unchanged.
+    Sent,
+    /// None goes back: the service has just refused it.
+    LeftOut,
+}
+
 /// The parts of a request as [`ClientRequest`] carries them.
 fn request_of<'a>(
     messages: &'a [Message],
@@ -1045,7 +1073,7 @@ impl LLMClient for AnthropicClient {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
-        let (response, fingerprint) = self.messages(request).await?;
+        let (response, asked) = self.messages(request).await?;
         let stop_reason = response
             .stop_reason
             .as_ref()
@@ -1055,7 +1083,7 @@ impl LLMClient for AnthropicClient {
             .with_tool_calls(extract_tool_calls(&response))
             .with_usage(response.usage.to_usage());
         reply.reasoning = extract_reasoning(&response);
-        reply.reasoning_state = thinking::state(reasoning_blocks(&response), fingerprint);
+        reply.reasoning_state = thinking::Collected::of(&response.content).take(&asked);
         Ok(reply)
     }
 
@@ -1063,8 +1091,8 @@ impl LLMClient for AnthropicClient {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
-        let (stream, fingerprint) = self.messages_streaming(request).await?;
-        Ok(Box::pin(convert_anthropic_stream(stream, fingerprint)))
+        let (stream, asked) = self.messages_streaming(request).await?;
+        Ok(Box::pin(convert_anthropic_stream(stream, asked)))
     }
 
     async fn model_limits(&self) -> Option<ModelLimits> {
@@ -1088,10 +1116,10 @@ impl LLMClient for AnthropicClient {
 ///   so a tool call is only whole at `content_block_stop`. So is thinking,
 ///   which goes out in one piece just before the end.
 ///
-/// `fingerprint` is that of the request this answers.
+/// `asked` is what the reply answers.
 fn convert_anthropic_stream(
     stream: impl futures::Stream<Item = Result<StreamEvent, LLMError>> + Send + 'static,
-    fingerprint: u64,
+    asked: thinking::Asked,
 ) -> impl futures::Stream<Item = Result<LLMStreamEvent, LLMError>> + Send {
     stream
         .scan(StreamState::default(), move |state, result| {
@@ -1099,7 +1127,7 @@ fn convert_anthropic_stream(
             // when an event happens to carry nothing worth emitting.
             let event = convert_one_event(state, result);
             let thought = match &event {
-                Some(Ok(LLMStreamEvent::End { .. })) => state.thinking.take(fingerprint),
+                Some(Ok(LLMStreamEvent::End { .. })) => state.reply.take(&asked),
                 _ => None,
             };
             let events = thought
@@ -1168,8 +1196,8 @@ struct StreamState {
     /// Tool blocks open right now, keyed by their content-block index.
     /// Anthropic may interleave blocks, so this cannot be a single slot.
     tools: std::collections::HashMap<usize, ToolBlock>,
-    /// The thinking of this reply, to send back with its tool calls.
-    thinking: thinking::Collected,
+    /// The parts of this reply, to send its thinking back in their midst.
+    reply: thinking::Collected,
 }
 
 /// Folds one Anthropic event into the running stream state and maps it onto
@@ -1195,7 +1223,7 @@ fn convert_one_event(
             reasoning_block: Some(block),
             ..
         } => {
-            state.thinking.begin(index, block);
+            state.reply.begin(index, block);
             thinking
                 .filter(|text| !text.is_empty())
                 .map(|text| Ok(LLMStreamEvent::Reasoning { text }))
@@ -1207,7 +1235,7 @@ fn convert_one_event(
             ..
         } if delta_type == "thinking_delta" => {
             let text = thinking.filter(|text| !text.is_empty())?;
-            state.thinking.add(index, "thinking", &text);
+            state.reply.add(index, "thinking", &text);
             Some(Ok(LLMStreamEvent::Reasoning { text }))
         }
         StreamEvent::ContentBlockDelta {
@@ -1215,7 +1243,7 @@ fn convert_one_event(
             signature: Some(signature),
             ..
         } => {
-            state.thinking.add(index, "signature", &signature);
+            state.reply.add(index, "signature", &signature);
             None
         }
         StreamEvent::ContentBlockStart {
@@ -1259,10 +1287,12 @@ fn convert_one_event(
             if delta_type != "text_delta" {
                 return None;
             }
-            text.map(|t| Ok(LLMStreamEvent::Token { text: t }))
+            let text = text?;
+            state.reply.text(index, &text);
+            Some(Ok(LLMStreamEvent::Token { text }))
         }
         StreamEvent::ContentBlockStop { index } => {
-            state.thinking.end(index);
+            state.reply.end(index);
             // The close of a tool block is the only point at which its
             // arguments are complete enough to parse.
             let block = state.tools.remove(&index)?;
@@ -1281,13 +1311,13 @@ fn convert_one_event(
                     }
                 }
             };
-            Some(Ok(LLMStreamEvent::ToolCall {
-                tool_call: ToolCall {
-                    id: block.id,
-                    name: block.name,
-                    arguments,
-                },
-            }))
+            let tool_call = ToolCall {
+                id: block.id,
+                name: block.name,
+                arguments,
+            };
+            state.reply.tool_call(index, &tool_call);
+            Some(Ok(LLMStreamEvent::ToolCall { tool_call }))
         }
         StreamEvent::MessageDelta { stop_reason, usage } => {
             usage.apply_to(&mut state.usage);
@@ -1353,30 +1383,6 @@ fn extract_reasoning(response: &MessagesResponse) -> Option<String> {
     (!reasoning.is_empty()).then_some(reasoning)
 }
 
-/// The thinking blocks of a response as they were sent.
-fn reasoning_blocks(response: &MessagesResponse) -> Vec<serde_json::Value> {
-    let whole = |kind: &str, rest: &serde_json::Map<String, serde_json::Value>| {
-        let mut block = rest.clone();
-        block.insert("type".to_string(), json!(kind));
-        block
-    };
-    response
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ResponseContentBlock::Thinking { thinking, rest } => {
-                let mut block = whole("thinking", rest);
-                block.insert("thinking".to_string(), json!(thinking));
-                Some(serde_json::Value::Object(block))
-            }
-            ResponseContentBlock::RedactedThinking { rest } => {
-                Some(serde_json::Value::Object(whole("redacted_thinking", rest)))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Extracts tool calls from a response.
 #[must_use]
 pub fn extract_tool_calls(response: &MessagesResponse) -> Vec<ToolCall> {
@@ -1422,7 +1428,9 @@ mod tests {
     /// The `max_tokens` a client configured with `config` sends for `request`.
     fn wire_limit(config: ProviderConfig, request: ClientRequest<'_>) -> serde_json::Value {
         let client = AnthropicClient::new(config).unwrap();
-        let (body, _) = client.request_body(request, false).unwrap();
+        let (body, _) = client
+            .request_body(request, false, ThinkingBack::Sent)
+            .unwrap();
         serde_json::to_value(&body).unwrap()["max_tokens"].clone()
     }
 

@@ -211,7 +211,7 @@ top_k = 64
 reasoning_effort = "high"
 ```
 
-The `chat` and `run-job` commands inherit the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels [depend on the model](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#reasoning-effort). One that the model is known to lack is refused by name, never changed to another.
+The `chat` and `run-job` commands inherit the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels [depend on the model](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#reasoning-effort). That page also says what happens with a level the model lacks.
 
 In 0.41 and later, [override sampling and configuration per call](/docs/running-jobs#change-one-invocation) with options such as `--seed 43`, `--reasoning-effort none` or `--set providers.judge.timeout_secs=90`. Jobs can supply defaults for the same sampling fields.
 

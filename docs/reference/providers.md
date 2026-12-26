@@ -133,23 +133,33 @@ Which levels there are depends on the model:
 | `anthropic`, Claude 4.7 and later | `low`, `medium`, `high`, `xhigh`, `max`. Several also take `none`. |
 | `anthropic`, Claude Opus 4.6 and Sonnet 4.6 | `none`, `low`, `medium`, `high`, `max` |
 | `anthropic`, Claude Opus 4.5 | `none`, `low`, `medium`, `high` |
-| `anthropic`, older models, Haiku 4.5 and Sonnet 4.5 | none of them: leave the setting out |
+| `anthropic`, older models, Haiku 4.5 and Sonnet 4.5 | none of them |
 | `openai` and `chatgpt` | the levels on the model's own page, such as `none` to `xhigh` for GPT-5.5 and `low` to `max` for GPT-6 Astra |
 | `ollama` | what the server names for the model. Where it names none, every level but `none` means thinking on. |
 | `openai-compatible` | all seven are passed on, and the server decides |
 
-A level the model is known to lack is refused by name, with the ones it
-takes: when the program starts for a provider's own setting, and before the
-request is sent for one prompt's. It is never changed to another level. The
-lists for Anthropic and OpenAI are kept in this library, so a model newer than
+What happens with a level that the model is known to lack:
+
+- **On the provider, and the model has other levels:** the program does not
+  start, and the error names the levels there are.
+- **On the provider, and the model takes none:** the program starts, says so,
+  and sends none.
+- **With a `fallback_model` that lacks it:** the fallback gets the highest
+  level it has below yours, or none. The program says which when it starts.
+- **For one prompt or one chat:** the request is refused before it is sent,
+  with the levels there are.
+
+The lists for Anthropic and OpenAI are kept in this library, so a model newer than
 your version is offered every level its family could have, and the service has
 the last word.
 
 For Claude the level is sent as `output_config.effort`, and a model that has
 adaptive thinking is asked to think. `max_tokens` covers the thinking as well
 as the answer, so leave room for both. While one turn runs its tools, Claude's
-thinking blocks go back to it with their signatures. They are kept in memory
-for that turn only, and written nowhere. Reasoning is billed as output.
+thinking blocks go back to it with their signatures, each where it stood. They
+are kept in memory for that turn only, and written nowhere. If Anthropic
+refuses one, the request is sent once more without any and the log has a
+warning. Reasoning is billed as output.
 
 ## Override settings for one call
 

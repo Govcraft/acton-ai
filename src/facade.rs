@@ -806,9 +806,14 @@ impl ActonAI {
         name: &str,
         request: Option<&crate::llm::SamplingParams>,
     ) -> Option<crate::llm::SamplingParams> {
-        match (self.inner.limits.borrow().sampling.get(name), request) {
+        let mut base = self.inner.limits.borrow().sampling.get(name).cloned();
+        let facts = self.inner.provider_facts.get(name);
+        if let (Some(base), true) = (&mut base, facts.is_some_and(|of| of.leaves_effort_out)) {
+            base.reasoning_effort = None;
+        }
+        match (base, request) {
             (Some(base), Some(request)) => Some(base.merge_with(request)),
-            (Some(base), None) => Some(base.clone()),
+            (base, None) => base.filter(|base| !base.is_empty()),
             (None, request) => request.cloned(),
         }
     }
@@ -1503,10 +1508,11 @@ impl ActonAI {
             .map(|(_, source)| *source)
     }
 
-    /// Returns what the launch announced about the named provider's context
-    /// window, in the order it was announced: that a smaller window was
-    /// loaded than the runtime would have liked, that the server did not
-    /// settle one in time, or that the window is small to work in.
+    /// Returns what the launch announced about the named provider, in the
+    /// order it was announced: that its reasoning effort is not sent as it
+    /// is configured, that a smaller context window was loaded than the
+    /// runtime would have liked, that the server did not settle one in
+    /// time, or that the window is small to work in.
     ///
     /// These are the texts of the launch's
     /// [`LaunchEvent::Notice`](crate::launch::LaunchEvent::Notice)s, kept
@@ -4867,6 +4873,7 @@ impl ActonAIBuilder {
         let mut provider_models = HashMap::new();
         let mut provider_facts = HashMap::new();
         let mut provider_sampling = HashMap::new();
+        let mut effort_notices: Vec<(String, Vec<String>)> = Vec::new();
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
@@ -4948,13 +4955,14 @@ impl ActonAIBuilder {
         );
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
-            provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
+            let mut facts = crate::providers::ProviderFacts::of(&config);
             // A supplied client decides for itself what it sends.
             if !self.provider_clients.contains_key(&name) {
-                config
-                    .check_reasoning_effort()
-                    .map_err(|error| effort_refused(&name, error))?;
+                let checked = CheckedEffort::of(&name, &config)?;
+                facts.leaves_effort_out = checked.left_out;
+                effort_notices.push((name.clone(), checked.notices));
             }
+            provider_facts.insert(name.clone(), facts);
             if !config.sampling.is_empty() {
                 provider_sampling.insert(name.clone(), config.sampling.clone());
             }
@@ -5492,6 +5500,7 @@ impl ActonAIBuilder {
             },
             window_seeds,
             &providers,
+            effort_notices,
             &announcer,
         )
         .await?;
@@ -5508,6 +5517,7 @@ impl ActonAIBuilder {
                 .as_ref()
                 .and_then(|answer| answer.reasoning_efforts.clone());
             if let (Some(facts), Some(levels)) = (provider_facts.get_mut(name), levels) {
+                facts.leaves_effort_out = acton_llm::takes_no_effort(&levels);
                 facts.reasoning_efforts = levels;
             }
         }
@@ -6694,13 +6704,49 @@ struct WindowSeed {
     effort: Option<crate::llm::ReasoningEffort>,
 }
 
-/// A provider's reasoning effort is one its model does not have.
-fn effort_refused(provider: &str, error: crate::llm::LLMError) -> ActonAIError {
-    let reason = match error.kind {
-        crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
-        _ => error.to_string(),
-    };
-    ActonAIError::configuration(format!("providers.{provider}.reasoning_effort"), reason)
+/// What becomes of the reasoning effort a provider is configured with.
+#[derive(Default)]
+struct CheckedEffort {
+    /// What the person is told, where it is not sent as it is.
+    notices: Vec<String>,
+    /// Whether the model takes none, so that it is not sent at all.
+    left_out: bool,
+}
+
+impl CheckedEffort {
+    /// Checks the effort of `config` against the levels its service is
+    /// known to hold a model to.
+    fn of(provider: &str, config: &ProviderConfig) -> Result<Self, ActonAIError> {
+        let Some(effort) = config.sampling.reasoning_effort else {
+            return Ok(Self::default());
+        };
+        let known = |model| (model, config.certain_efforts(model, None));
+        let fallback = config.fallback_model.as_deref().map(known);
+        Self::against(provider, effort, known(&config.model), fallback)
+    }
+
+    fn against(
+        provider: &str,
+        effort: crate::llm::ReasoningEffort,
+        model: acton_llm::ModelEfforts<'_>,
+        fallback: Option<acton_llm::ModelEfforts<'_>>,
+    ) -> Result<Self, ActonAIError> {
+        let notices =
+            acton_llm::check_configured_effort(effort, model, fallback).map_err(|error| {
+                let reason = match error.kind {
+                    crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
+                    _ => error.to_string(),
+                };
+                ActonAIError::configuration(
+                    format!("providers.{provider}.reasoning_effort"),
+                    reason,
+                )
+            })?;
+        Ok(Self {
+            notices,
+            left_out: model.1.is_some_and(acton_llm::takes_no_effort),
+        })
+    }
 }
 
 impl WindowSeed {
@@ -6724,20 +6770,21 @@ impl WindowSeed {
 
     /// Checks the configured reasoning effort against the levels the server
     /// said its models take.
-    fn check_effort(&self, described: &ModelDescription) -> Result<(), crate::llm::LLMError> {
+    fn check_effort(
+        &self,
+        provider: &str,
+        described: &ModelDescription,
+    ) -> Result<CheckedEffort, ActonAIError> {
         let Some(effort) = self.effort else {
-            return Ok(());
+            return Ok(CheckedEffort::default());
         };
-        [
-            (Some(&self.model), &described.reasoning_efforts),
-            (
-                self.fallback_model.as_ref(),
-                &described.fallback_reasoning_efforts,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(model, levels)| model.zip(levels.as_deref()))
-        .try_for_each(|(model, levels)| acton_llm::check_effort(model, levels, effort))
+        let fallback = self.fallback_model.as_deref();
+        CheckedEffort::against(
+            provider,
+            effort,
+            (&self.model, described.reasoning_efforts.as_deref()),
+            fallback.map(|model| (model, described.fallback_reasoning_efforts.as_deref())),
+        )
     }
 
     /// Whether only the server can say how much this provider takes.
@@ -6847,6 +6894,7 @@ async fn resolve_context_windows(
     settings: WindowSettings<'_>,
     seeds: HashMap<String, WindowSeed>,
     providers: &HashMap<String, ActorHandle>,
+    earlier: Vec<(String, Vec<String>)>,
     announcer: &Announcer,
 ) -> Result<ResolvedWindows, ActonAIError> {
     let asked = seeds
@@ -6873,6 +6921,12 @@ async fn resolve_context_windows(
         .map(|(name, (wanted, answer))| (name, limits::Asked { wanted, answer }))
         .collect();
     let mut notices: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, earlier) in earlier {
+        for notice in &earlier {
+            announcer.notice(&name, notice);
+        }
+        notices.entry(name).or_default().extend(earlier);
+    }
 
     for (name, described) in &described {
         let Some(described) = described else {
@@ -6884,11 +6938,11 @@ async fn resolve_context_windows(
                 refusal.clone(),
             ));
         }
-        if let Some(seed) = seeds.get(name) {
-            seed.check_effort(described)
-                .map_err(|error| effort_refused(name, error))?;
-        }
-        for notice in &described.notices {
+        let effort = match seeds.get(name) {
+            Some(seed) => seed.check_effort(name, described)?.notices,
+            None => Vec::new(),
+        };
+        for notice in effort.iter().chain(&described.notices) {
             announcer.notice(name, notice);
             notices
                 .entry(name.clone())

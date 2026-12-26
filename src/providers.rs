@@ -169,6 +169,9 @@ pub(crate) struct ProviderFacts {
     pub(crate) location: ProviderLocation,
     pub(crate) reasoning_efforts: Vec<ReasoningEffort>,
     pub(crate) chatgpt_plan: bool,
+    /// Whether the configured reasoning effort is left out, because the
+    /// model takes none.
+    pub(crate) leaves_effort_out: bool,
     /// Which reasoning goes back to this provider.
     reasoning: ReasoningTaken,
 }
@@ -196,6 +199,7 @@ impl ProviderFacts {
             location: ProviderLocation::of(config),
             reasoning_efforts: config.reasoning_efforts(),
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
+            leaves_effort_out: false,
             reasoning: match config.provider_type {
                 crate::llm::ProviderType::Custom => ReasoningTaken::ByItsClient,
                 _ => ReasoningTaken::From(config.reasoning_origin()),

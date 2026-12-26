@@ -1183,6 +1183,9 @@ fn dispatch_request(
         (Some(retry_after), Some(client), Some(model)) => Some((client, model, retry_after)),
         _ => None,
     };
+    let sampling = actor
+        .model
+        .effort_settled(sampling, &request, degraded.is_some());
 
     let (context_window, reasoning_efforts) = if degraded.is_some() {
         (
@@ -1300,6 +1303,48 @@ fn degradation_window(
     fallback_client?;
     let until = rate_limited_until?;
     (until > now).then(|| until.saturating_duration_since(now))
+}
+
+impl LLMProvider {
+    /// `sampling` with the reasoning effort the model gets.
+    ///
+    /// The one the provider is configured with is left out for a model that
+    /// takes none, and a fallback model gets the nearest it has: launch
+    /// said both. One that a request asks for itself goes to the client as
+    /// it is, which refuses it by name when the model lacks it.
+    fn effort_settled(
+        &self,
+        mut sampling: Option<SamplingParams>,
+        request: &LLMRequest,
+        degraded: bool,
+    ) -> Option<SamplingParams> {
+        // A supplied client decides for itself what it sends.
+        let config = self.config.as_ref().filter(|_| !self.client_supplied);
+        let (Some(config), Some(asked)) = (config, sampling.as_mut()) else {
+            return sampling;
+        };
+        let Some(effort) = asked.reasoning_effort else {
+            return sampling;
+        };
+        if degraded {
+            let model = config.fallback_model.as_deref().unwrap_or_default();
+            let named = self.fallback_request_efforts.as_deref();
+            if let Some(levels) = config.certain_efforts(model, named) {
+                asked.reasoning_effort = acton_llm::fallback_effort(levels, effort);
+            }
+        } else if request
+            .sampling
+            .as_ref()
+            .is_none_or(|own| own.reasoning_effort.is_none())
+        {
+            let named = self.request_efforts.as_deref();
+            let levels = config.certain_efforts(&config.model, named);
+            if levels.is_some_and(acton_llm::takes_no_effort) {
+                asked.reasoning_effort = None;
+            }
+        }
+        sampling
+    }
 }
 
 /// Merges provider-level sampling defaults with per-request overrides.
@@ -1582,6 +1627,25 @@ fn reasoning_is_wanted(state: &acton_llm::ReasoningState, stop_reason: StopReaso
         StopReason::ToolUse => true,
         StopReason::Error => false,
         _ => state.kept == acton_llm::ReasoningKept::Chat,
+    }
+}
+
+/// Logs that the provider refused the reasoning it was sent back, and
+/// answered without it.
+fn warn_of_refusal(
+    ctx: &DispatchContext,
+    correlation_id: &CorrelationId,
+    state: &acton_llm::ReasoningState,
+) {
+    if let Some(reason) = state.earlier_refused() {
+        tracing::warn!(
+            provider = %ctx.configured_name,
+            model = %ctx.model,
+            correlation_id = %correlation_id,
+            reason = %reason,
+            "the provider refused the model's earlier reasoning, so the request was sent once \
+             more without it"
+        );
     }
 }
 
@@ -1940,6 +2004,7 @@ async fn process_streaming_request(
                             // Kept for the next request of the turn, and
                             // told to nobody but whoever runs the turn.
                             LLMStreamEvent::ReasoningState { state } => {
+                                warn_of_refusal(ctx, correlation_id, &state);
                                 // How many, and nothing of what they hold.
                                 tracing::debug!(
                                     correlation_id = %correlation_id,
@@ -2174,6 +2239,9 @@ async fn process_non_streaming_request(
         Ok(response) => {
             let usage = response.usage;
             let stop_reason = response.stop_reason;
+            if let Some(state) = &response.reasoning_state {
+                warn_of_refusal(ctx, correlation_id, state);
+            }
             let reasoning_state = response
                 .reasoning_state
                 .filter(|state| reasoning_is_wanted(state, stop_reason));
