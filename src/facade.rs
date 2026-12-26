@@ -203,6 +203,9 @@ pub(crate) struct ActonAIInner {
     /// How many rounds in a row a turn may repeat itself, seeded into every
     /// new `PromptBuilder`. Zero is no limit.
     pub(crate) default_max_repeated_rounds: usize,
+    /// Whether a prompt's system message ends with today's date, seeded
+    /// into every new `PromptBuilder`.
+    pub(crate) default_date_in_prompt: bool,
     /// How long one tool call may run, seeded into every new `PromptBuilder`.
     pub(crate) default_tool_timeout: Option<Duration>,
     /// The default provider's context window, applied to every
@@ -612,6 +615,13 @@ impl ActonAI {
     #[must_use]
     pub fn default_max_repeated_rounds(&self) -> usize {
         self.inner.default_max_repeated_rounds
+    }
+
+    /// Returns whether a prompt's system message ends with today's date
+    /// unless the prompt says otherwise.
+    #[must_use]
+    pub fn default_date_in_prompt(&self) -> bool {
+        self.inner.default_date_in_prompt
     }
 
     /// Returns how long one tool call may run unless its prompt says
@@ -1960,6 +1970,8 @@ pub struct ActonAIBuilder {
     default_max_tool_rounds: Option<usize>,
     /// How many rounds in a row a turn may repeat itself. Builder beats TOML.
     default_max_repeated_rounds: Option<usize>,
+    /// Whether prompts are told today's date. Builder beats TOML.
+    default_date_in_prompt: Option<bool>,
     /// How long one tool call may run. Builder beats TOML.
     default_tool_timeout: Option<Duration>,
     /// Context-window settings loaded from `[context]` in the TOML via
@@ -2274,6 +2286,23 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_repeated_rounds(mut self, max: usize) -> Self {
         self.default_max_repeated_rounds = Some(max);
+        self
+    }
+
+    /// Sets whether every prompt's system message ends with today's date.
+    ///
+    /// Off unless set, so a prompt is sent as its caller wrote it. Turn it
+    /// on for an agent that talks to people or reads the news: a model
+    /// otherwise takes the end of its training data for the present.
+    ///
+    /// Takes precedence over `date_in_prompt` under `[defaults]` in a config
+    /// file, and
+    /// [`PromptBuilder::date_in_prompt`](crate::prompt::PromptBuilder::date_in_prompt)
+    /// overrides it for one prompt. That method says what the line is and
+    /// where the day comes from.
+    #[must_use]
+    pub fn date_in_prompt(mut self, enabled: bool) -> Self {
+        self.default_date_in_prompt = Some(enabled);
         self
     }
 
@@ -3115,6 +3144,9 @@ impl ActonAIBuilder {
             }
             if self.default_max_repeated_rounds.is_none() {
                 self.default_max_repeated_rounds = defaults.max_repeated_rounds;
+            }
+            if self.default_date_in_prompt.is_none() {
+                self.default_date_in_prompt = defaults.date_in_prompt;
             }
             if self.usage_tracking.is_none() {
                 self.usage_tracking = defaults.usage_tracking;
@@ -4243,6 +4275,7 @@ impl ActonAIBuilder {
                 withheld_env,
                 default_max_tool_rounds,
                 default_max_repeated_rounds,
+                default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
                 context_window,
                 context_windows,

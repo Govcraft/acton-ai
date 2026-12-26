@@ -88,6 +88,13 @@ pub struct RunJobArgs {
     /// run record names the facts under `settings.memory`.
     #[arg(long)]
     pub memory: bool,
+
+    /// Tell the job today's date, in a line after its system prompt.
+    /// Without this a job is not told, so it is sent the same prompt
+    /// whatever day it runs. `date_in_prompt` under `[defaults]` does not
+    /// apply to a job.
+    #[arg(long)]
+    pub date: bool,
 }
 
 /// Parse a KEY=VALUE parameter.
@@ -248,6 +255,8 @@ pub(crate) struct JobSetup<'a> {
     pub(crate) tools: Option<&'a Path>,
     /// Whether the job is told the facts saved about its project.
     pub(crate) memory: bool,
+    /// Whether the job, and any agent it hands work to, is told the date.
+    pub(crate) date: bool,
 }
 
 /// A job that is set up and ready to be given input.
@@ -345,6 +354,13 @@ impl JobPlan {
             Some(names) => trust.with_only(names.iter().copied()),
             None => trust,
         };
+        // A job is sent the same prompt on any day unless the run asks for
+        // the date. Settled on the config so that it holds for the agents
+        // the job hands work to, and shows in the record's configuration.
+        loaded_config
+            .defaults
+            .get_or_insert_with(Default::default)
+            .date_in_prompt = Some(setup.date);
         let rt = CliRuntime::from_config(
             loaded_config,
             source.explicit,
@@ -518,6 +534,7 @@ pub async fn execute<'a>(
             schema: args.schema.as_deref(),
             tools: args.tools.as_deref(),
             memory: args.memory,
+            date: args.date,
         },
         config_path.into(),
         provider_override,

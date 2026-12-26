@@ -1474,6 +1474,16 @@ pub struct ActonAIDefaults {
     #[serde(default)]
     pub max_repeated_rounds: Option<usize>,
 
+    /// Whether every prompt's system message ends with a line naming
+    /// today's date. **Off when unset for a program that embeds the
+    /// library; the `acton-ai` command turns it on when unset.**
+    ///
+    /// See
+    /// [`PromptBuilder::date_in_prompt`](crate::prompt::PromptBuilder::date_in_prompt)
+    /// for what the line is and where the day comes from.
+    #[serde(default)]
+    pub date_in_prompt: Option<bool>,
+
     /// Whether to tally token usage. **On when unset.**
     ///
     /// Turning it off stops the runtime spawning the cost accountant, after
@@ -1507,6 +1517,13 @@ impl ActonAIDefaults {
     #[must_use]
     pub fn with_max_repeated_rounds(mut self, max: usize) -> Self {
         self.max_repeated_rounds = Some(max);
+        self
+    }
+
+    /// Sets whether prompts are told today's date.
+    #[must_use]
+    pub fn with_date_in_prompt(mut self, enabled: bool) -> Self {
+        self.date_in_prompt = Some(enabled);
         self
     }
 
@@ -1908,6 +1925,15 @@ pub struct CliFileConfig {
     /// Default: true
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
+
+    /// The most the records of every chat's turns may take together, in
+    /// mebibytes. Past it the oldest are removed, a turn at a time, after
+    /// each turn. A chat never removes a record of its own conversation.
+    /// `0` means no limit.
+    ///
+    /// Default: 1024
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_chat_max_mb: Option<u64>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

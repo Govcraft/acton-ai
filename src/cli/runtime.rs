@@ -151,8 +151,9 @@ impl CliRuntime {
         .await
     }
 
-    /// The launch behind every constructor.
-    async fn from_config_with(
+    /// The launch behind every constructor. `customize` has the last word
+    /// on the builder.
+    pub(super) async fn from_config_with(
         mut config: config::ActonAIConfig,
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,
@@ -194,6 +195,17 @@ impl CliRuntime {
                 tracing::debug!(path = %p.display(), "skill path");
             }
         }
+
+        // The command tells the model what day it is unless the config says
+        // not to: the people it talks to ask about the present. A program
+        // that embeds the library decides that for itself, so the library's
+        // own default is off. `run-job` and `eval` settle it before they get
+        // here.
+        config
+            .defaults
+            .get_or_insert_with(Default::default)
+            .date_in_prompt
+            .get_or_insert(true);
 
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.

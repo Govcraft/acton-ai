@@ -240,6 +240,10 @@ fn records(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|conversation| std::fs::read_dir(conversation.path()).ok())
         .flat_map(|turns| turns.flatten().map(|turn| turn.path()))
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "json")
+        })
         .collect();
     files.sort();
     files
@@ -394,4 +398,39 @@ async fn a_chat_taken_up_again_with_another_model_says_its_setup_changed() {
         ever.contains(&format!("another-model · setup {}", tail(&now))),
         "{ever:?}"
     );
+}
+
+#[tokio::test]
+async fn records_past_the_size_limit_go_oldest_first_and_the_chat_says_so() {
+    let server = MockServer::start(vec![Round::text("an answer").with_usage(100, 10)]).await;
+    let dir = project(&server, "record_chat_max_mb = 1");
+    // An earlier conversation left a record of 2 MiB, and a file of the
+    // person's own beside it.
+    let old = dir
+        .path()
+        .join(".data")
+        .join("acton-ai")
+        .join("turns")
+        .join("conv_01aaaaaaaaaaaaaaaaaaaaaaaa");
+    std::fs::create_dir_all(&old).expect("a folder");
+    let old_record = old.join("turn_01aaaaaaaaaaaaaaaaaaaaaaaa.json");
+    std::fs::write(&old_record, vec![b' '; 2 * 1024 * 1024]).expect("an old record");
+    let notes = old.join("notes.txt");
+    std::fs::write(&notes, "mine").expect("a file");
+
+    let shown = on_a_terminal(dir.path(), person_with_one_message)
+        .await
+        .left;
+    assert!(
+        shown.contains(
+            "Removed 1 older turn record, 2 MB, to keep the records under 1 MB (record_chat_max_mb)."
+        ),
+        "{shown}"
+    );
+    assert!(!old_record.exists(), "the old record went");
+    assert!(notes.exists(), "nothing else in its folder did");
+    // The turn that was just recorded is kept.
+    let files = records(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(setup_of(&files[0]).starts_with("setup_"));
 }

@@ -14,6 +14,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the one used last. The row at the bottom of a chat starts with the
   session's name. See
   [Several chats at once](docs/reference/cli.md#chat).
+- The model is told what day it is. A model takes the end of its training
+  data for the present: asked the date it gave a year that had passed, and
+  it argued with news newer than itself. `chat`, `heartbeat` and `serve` now
+  end the system prompt with one line that names today's date and says that
+  what the model remembers may be out of date. Only the day is named, so a
+  provider's prompt cache keeps working through the day, and a chat that
+  runs past midnight is told the new day on its next turn. Turn it off with
+  `date_in_prompt = false` under `[defaults]`. `run-job` and `eval` are not
+  told, so a job is sent the same prompt on any day, unless the run passes
+  `--date`. In the library it is off unless asked for:
+  `ActonAIBuilder::date_in_prompt` for every prompt and
+  `PromptBuilder::date_in_prompt` for one. The day comes from the runtime's
+  `TimeSource`, so a driven time source gives the same line on every run.
+  See [Today's date](docs/reference/cli.md#todays-date).
 - `/settings` in a chat lists the settings it runs with and where each value
   came from: a flag, the environment, the configuration file or the default.
   An API key is never shown. A setting is changed from the list or in one
@@ -40,7 +54,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   named by the turn's id, in a directory per conversation under `turns`
   beside the session database, with provider keys replaced and readable by
   its owner only. Turns that fail and turns you stop are recorded too.
-  `record_chat = false` under `[cli]` keeps none.
+  `record_chat = false` under `[cli]` keeps none. Once the records of all
+  chats together take more than 1,024 MB, the oldest are removed after a
+  turn until they fit, and the chat says how many went. A chat never removes
+  a record of its own conversation. `record_chat_max_mb` under `[cli]` sets the
+  limit, and `0` means none.
 - Every run record names the setup its run was made with as one id,
   `meta.setup.id`: the same wherever the version of acton-ai, the provider's
   type and address, the model, the system prompt, the tools offered, the
@@ -813,6 +831,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - While a local server loads the model, and when the model ended up
+    with a smaller context window than asked for, the chat says so in a
+    plain dim line above its banner. It used to show as a raw log line
+    with a timestamp. A run with nobody at the terminal still gets the
+    log line.
   - A first run asks which model to use instead of refusing to start. With
     no configuration file and no Anthropic key, `acton-ai chat` in a
     terminal lists what the machine has (an Ollama server and its models,

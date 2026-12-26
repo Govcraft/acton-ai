@@ -133,7 +133,16 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
 
-A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Nothing removes old records, so they add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB. Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
+A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
+
+**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. A chat that is open in another terminal is not spared by this one: its oldest records can go, and it goes on writing new ones. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. Copy a record elsewhere to keep it for good.
+
+```toml
+[cli]
+record_chat_max_mb = 4096
+```
+
+Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
 
 `acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
 
@@ -274,6 +283,35 @@ acton-ai memory export -o memory.json
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
+## Today's date
+
+A model takes the end of its training data for the present. Asked the date it
+gives a year that has passed, and it doubts news that is newer than it is. So
+a chat ends its system prompt with one line, after your `AGENTS.md` files and
+the project's facts:
+
+```text
+Today's date is Saturday, 2026-12-26. Your training data ends before this date, so what you remember of recent events may be out of date.
+```
+
+The day is the one in this machine's time zone. Only the day is named, so
+every turn of a day sends the same system prompt and a provider's prompt
+cache keeps working. A chat that runs past midnight is told the new day on
+its next turn. `heartbeat` and `serve` are told the same way.
+
+Turn it off under `[defaults]`:
+
+```toml
+[defaults]
+date_in_prompt = false
+```
+
+**Jobs and evals.** `run-job` and `eval` are not told the date, whatever
+`date_in_prompt` says, so a job is sent the same prompt on any day and an
+eval's scores don't move with the calendar. Pass `--date` to tell a job. The
+line is then in the messages of its [run record](#record-a-run), and
+`meta.config` shows `date_in_prompt = true`.
 
 ## Jobs
 
