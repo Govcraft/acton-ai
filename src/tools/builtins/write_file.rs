@@ -96,6 +96,14 @@ impl ToolExecutorTrait for WriteFileTool {
                 ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
             })?;
 
+            // A call that ran its arguments together would put its own
+            // syntax at the end of the file.
+            if let Some(why) =
+                super::edit_feedback::garbled_end("content", &args.content, &["path", "content"])
+            {
+                return Err(ToolError::execution_failed("write_file", why));
+            }
+
             // Relative to the root for a confined tool; absolute otherwise.
             let path = super::named_path("write_file", root.as_deref(), &args.path)?;
             let path = path.as_path();
@@ -184,6 +192,31 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, "hello world");
+    }
+
+    #[tokio::test]
+    async fn content_that_ends_with_the_start_of_the_next_argument_is_not_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("page.html");
+
+        let tool = WriteFileTool::new();
+        let error = tool
+            .execute(json!({
+                "path": path.to_str().unwrap(),
+                "content": "<p>hello</p>\",\"path\":\""
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ran two arguments together"), "{error}");
+        assert!(!path.parent().unwrap().exists(), "nothing was created");
+
+        // A file about the tool's arguments is written as it is.
+        let content = "fields:\n  - path: where to write\n  - content: what to write\npath:\n";
+        tool.execute(json!({"path": path.to_str().unwrap(), "content": content}))
+            .await
+            .expect("the file is written");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 
     #[tokio::test]

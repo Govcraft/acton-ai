@@ -38,7 +38,8 @@ use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
-    inject_context_state, mark_unchanged_plan, GET_CONTEXT_REMAINING_TOOL,
+    inject_context_state, mark_repeated_edit, mark_unchanged_plan, EDIT_FILE_TOOL,
+    GET_CONTEXT_REMAINING_TOOL,
 };
 use crate::tools::plan::{plan_from_tool_result, Plan, UPDATE_PLAN_TOOL};
 use crate::types::CorrelationId;
@@ -987,6 +988,12 @@ impl TurnMachine {
             call.arguments =
                 mark_unchanged_plan(std::mem::take(&mut call.arguments), self.plan.as_ref());
         }
+        // So is what the turn has already tried: an edit sent again as it
+        // was is counted, so the tool can answer the repeat differently.
+        if call.name == EDIT_FILE_TOOL {
+            call.arguments =
+                mark_repeated_edit(std::mem::take(&mut call.arguments), &self.messages);
+        }
         let correlation_id = round.correlation_id.clone();
         self.phase = Phase::RunningTools(round);
         Step::perform(Command::RunTool {
@@ -1490,6 +1497,50 @@ mod tests {
         // A plan that moved is new again.
         let third = update("3", "completed");
         assert_eq!(run_with(&mut machine, &third), third.arguments);
+    }
+
+    #[test]
+    fn an_edit_sent_again_as_it_was_reaches_the_tool_with_its_count() {
+        let edit = |id: &str, new: &str| ToolCall {
+            id: id.to_string(),
+            name: EDIT_FILE_TOOL.to_string(),
+            arguments: json!({"path": "/tmp/a", "old_string": "same", "new_string": new}),
+        };
+        #[track_caller]
+        fn run_with(machine: &mut TurnMachine, sent: &ToolCall) -> serde_json::Value {
+            let step = machine.step(round("", StopReason::ToolUse, vec![sent.clone()]));
+            match command(step) {
+                Command::RunTool { call, .. } => call.arguments,
+                other => panic!("expected the tool to run, got {other:?}"),
+            }
+        }
+        let refused = json!({"error": "old_string and new_string are the same text"});
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        let first = edit("1", "same");
+        assert_eq!(run_with(&mut machine, &first), first.arguments);
+        machine.step(ran(0, &first, refused.clone()));
+        admit(&mut machine);
+
+        let second = edit("2", "same");
+        assert_eq!(run_with(&mut machine, &second)["_sent_before"], 1);
+        machine.step(ran(0, &second, refused.clone()));
+        let messages = admit(&mut machine);
+        assert_eq!(
+            messages[3],
+            Message::assistant_with_tools("", vec![second]),
+            "the history keeps the call the model made, without the count"
+        );
+
+        let third = edit("3", "same");
+        assert_eq!(run_with(&mut machine, &third)["_sent_before"], 2);
+        machine.step(ran(0, &third, refused));
+        admit(&mut machine);
+
+        // An edit that differs is new.
+        let other = edit("4", "different");
+        assert_eq!(run_with(&mut machine, &other), other.arguments);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! to act on; those answers are written in [`edit_feedback`](super::edit_feedback).
 
 use super::edit_feedback;
+use crate::messages::Message;
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
@@ -41,6 +42,49 @@ struct EditFileArgs {
     /// Replace all occurrences (default: false)
     #[serde(default)]
     replace_all: bool,
+    /// Set by the prompt loop, never by the model: how often this very
+    /// call has been made before in the turn.
+    #[serde(rename = "_sent_before", default)]
+    sent_before: u32,
+}
+
+/// The tool's name, as the model calls it.
+pub(crate) const EDIT_FILE_TOOL: &str = "edit_file";
+
+/// The argument key the prompt loop counts an edit sent again under.
+///
+/// Underscore-prefixed so it reads as internal: the model never supplies it,
+/// and the input schema does not advertise it.
+pub(crate) const EDIT_SENT_BEFORE_ARG: &str = "_sent_before";
+
+/// The names of the tool's arguments, as a garbled call can leave them at
+/// the end of a text.
+const ARGUMENTS: [&str; 4] = ["old_string", "new_string", "replace_all", "path"];
+
+/// Returns the call's arguments, marked with how often the turn has
+/// already made this very call.
+///
+/// Pure. `messages` is the turn so far. The tool keeps nothing between
+/// calls, and the turn is what knows that an edit is a repeat: with the
+/// count the tool can answer a repeat differently from the first time. The
+/// mark is the prompt loop's alone: one that arrives in the model's own
+/// arguments is removed.
+pub(crate) fn mark_repeated_edit(mut arguments: Value, messages: &[Message]) -> Value {
+    if let Value::Object(map) = &mut arguments {
+        map.remove(EDIT_SENT_BEFORE_ARG);
+    }
+    let before = messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter(|call| call.name == EDIT_FILE_TOOL && call.arguments == arguments)
+        .count();
+    if before > 0 {
+        if let Value::Object(map) = &mut arguments {
+            map.insert(EDIT_SENT_BEFORE_ARG.to_string(), json!(before));
+        }
+    }
+    arguments
 }
 
 impl EditFileTool {
@@ -149,10 +193,19 @@ impl ToolExecutorTrait for EditFileTool {
             // Each refusal says what the file holds, not only that the edit
             // could not be made.
             if args.old_string == args.new_string {
-                return Err(ToolError::execution_failed(
-                    "edit_file",
-                    edit_feedback::identical(&content, &args.old_string),
-                ));
+                let answer = match args.sent_before {
+                    0 => edit_feedback::identical(&content, &args.old_string),
+                    before => edit_feedback::identical_again(&content, &args.old_string, before),
+                };
+                return Err(ToolError::execution_failed("edit_file", answer));
+            }
+
+            // A call that ran two arguments together would put its own
+            // syntax in the file.
+            if let Some(why) =
+                edit_feedback::garbled_end("new_string", &args.new_string, &ARGUMENTS)
+            {
+                return Err(ToolError::execution_failed("edit_file", why));
             }
 
             // Count occurrences
@@ -359,6 +412,93 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn the_same_no_change_edit_again_is_answered_with_the_count_and_the_lines() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.txt");
+        fs::write(&path, "one\nhello world\nthree\n").unwrap();
+        let sent = json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "hello world",
+            "new_string": "hello world"
+        });
+        let call = |id: &str| crate::messages::ToolCall {
+            id: id.to_string(),
+            name: "edit_file".to_string(),
+            arguments: sent.clone(),
+        };
+        let tool = EditFileTool::new();
+
+        // The first time, nothing in the turn matches and nothing is marked.
+        assert_eq!(mark_repeated_edit(sent.clone(), &[]), sent);
+        let first = tool.execute(sent.clone()).await.unwrap_err().to_string();
+        assert!(first.contains("would change nothing"), "{first}");
+
+        // Sent again, the turn holds the call once, then twice.
+        let mut turn = vec![Message::assistant_with_tools("", vec![call("1")])];
+        let marked = mark_repeated_edit(sent.clone(), &turn);
+        assert_eq!(marked[EDIT_SENT_BEFORE_ARG], 1);
+        let second = tool.execute(marked).await.unwrap_err().to_string();
+        assert!(second.contains("refused 2 times now"), "{second}");
+        assert!(second.contains("   2\thello world"), "{second}");
+
+        turn.push(Message::assistant_with_tools("", vec![call("2")]));
+        let third = tool
+            .execute(mark_repeated_edit(sent.clone(), &turn))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(third.contains("refused 3 times now"), "{third}");
+
+        // Another edit, or another tool with the same arguments, is no repeat.
+        let mut other = sent.clone();
+        other["new_string"] = json!("hello there");
+        assert_eq!(mark_repeated_edit(other.clone(), &turn), other);
+        let read = crate::messages::ToolCall {
+            name: "read_file".to_string(),
+            ..call("3")
+        };
+        let turn = [Message::assistant_with_tools("", vec![read])];
+        assert_eq!(mark_repeated_edit(sent.clone(), &turn), sent);
+
+        // A model cannot set the count itself.
+        let mut claimed = sent.clone();
+        claimed[EDIT_SENT_BEFORE_ARG] = json!(9);
+        assert_eq!(mark_repeated_edit(claimed, &[]), sent);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ran_two_arguments_together_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.html");
+        let page = "<tr><td>plain</td></tr>\n";
+        fs::write(&path, page).unwrap();
+
+        let tool = EditFileTool::new();
+        let error = tool
+            .execute(json!({
+                "path": path.to_str().unwrap(),
+                "old_string": "<td>plain</td>",
+                "new_string": "<td>creative</td>,old_string:"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ran two arguments together"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), page);
+
+        // Code that names the tool's arguments is text like any other.
+        let code = "let edit = json!({\"path\": p, \"old_string\": a, \"new_string\": b});";
+        tool.execute(json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "<td>plain</td>",
+            "new_string": code
+        }))
+        .await
+        .expect("the edit is made");
+        assert!(fs::read_to_string(&path).unwrap().contains(code));
     }
 
     #[tokio::test]

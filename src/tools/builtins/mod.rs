@@ -96,6 +96,7 @@ pub use execution::BuiltinExecutor;
 pub use bash::BashTool;
 pub use calculate::CalculateTool;
 pub use edit_file::EditFileTool;
+pub(crate) use edit_file::{mark_repeated_edit, EDIT_FILE_TOOL};
 pub(crate) use get_context_remaining::inject_context_state;
 pub use get_context_remaining::{GetContextRemainingTool, GET_CONTEXT_REMAINING_TOOL};
 pub use glob::GlobTool;
