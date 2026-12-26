@@ -150,7 +150,8 @@ fn save_definition() -> ToolDefinition {
              convention, how to build or test, a habit or preference the user states (\"I \
              always\", \"I prefer\"), anything they ask you to remember. Not secrets, not \
              what only this chat needs or a project file already says. One thing per fact, as \
-             a plain sentence that stands on its own, at most {MAX_FACT_CHARS} characters."
+             a plain sentence that stands on its own, at most {MAX_FACT_CHARS} characters. \
+             Never say something is noted or remembered unless a memory tool saved it."
         ),
         input_schema: json!({
             "type": "object",
@@ -241,21 +242,20 @@ fn search_definition() -> ToolDefinition {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Words to look for."
+                    "description": "Words."
                 },
                 "tags": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only facts with all of these tags."
+                    "description": "All of these."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SEARCH_LIMIT,
-                    "description": "Most to return."
+                    "description": "Most."
                 }
-            },
-            "required": []
+            }
         }),
         idempotent: true,
         parallel: true,
@@ -703,6 +703,12 @@ mod tests {
         assert!(
             update.contains("keep every part that still holds"),
             "{update}"
+        );
+        // It said "I've noted that" and called no tool, so nothing changed
+        // and the next chat was told the old fact.
+        assert!(
+            save.contains("Never say something is noted or remembered unless a memory tool"),
+            "{save}"
         );
     }
 

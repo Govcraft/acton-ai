@@ -567,6 +567,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nextest here", is worth saving. A correction replaces the whole fact, so
   it has to keep every part that still holds, and one fact holds one thing.
   The cost of memory per request is unchanged.
+- The approval question for `memory_update` names the two texts `fact was`
+  and `fact will be`. It showed the old one as "the fact now reads" above
+  the new one, which could be taken for the new text. The memory tools also
+  tell the model never to say something is noted or remembered unless a
+  memory tool saved it: a live model said "I've noted that" and saved
+  nothing.
 - The approval question for `memory_forget` and `memory_update` shows what
   the fact says now. It showed only the id the model gave, which does not
   tell a person what they are agreeing to remove or replace.
