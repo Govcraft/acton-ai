@@ -303,6 +303,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) tool_policy: Option<crate::policy::ToolPolicy>,
     /// Who rules on a tool call, as launch resolved it.
     pub(crate) approval_in_force: crate::safe_defaults::ApprovalInForce,
+    /// The approval desk, when calls go through one.
+    pub(crate) approvals: Option<crate::approval::desk::Approvals>,
     /// Handle to the audit log, when a trail was configured.
     pub(crate) audit: Option<ActorHandle>,
     /// The checkpoint store and resume policy, when checkpointing was
@@ -1613,6 +1615,17 @@ impl ActonAI {
     #[must_use]
     pub fn approval_in_force(&self) -> crate::safe_defaults::ApprovalInForce {
         self.inner.approval_in_force
+    }
+
+    /// The approval desk that rules on this runtime's tool calls, for
+    /// whoever can put a question to a person.
+    ///
+    /// `None` unless the runtime was built with
+    /// [`SafeDefaults::ask_through`](crate::safe_defaults::SafeDefaults::ask_through),
+    /// and when an `allow` list or another hook rules instead.
+    #[must_use]
+    pub fn approvals(&self) -> Option<&crate::approval::desk::Approvals> {
+        self.inner.approvals.as_ref()
     }
 
     /// Returns the sandbox configuration this runtime is enforcing.
@@ -4658,7 +4671,16 @@ impl ActonAIBuilder {
         // enforcing anything in the meantime. `resolve_audit` also creates the
         // trail's directory, so an unwritable path fails the launch rather
         // than silently dropping every entry.
-        let (tool_policy, approval_in_force) = self.resolve_tool_policy()?;
+        let (tool_policy, approval_in_force, approvals) = self.resolve_tool_policy()?;
+        // The desk's mode is a setting like any other: the configuration's
+        // keeper holds the one in force, so that a change is judged and
+        // announced against it.
+        let approval_mode = approvals
+            .as_ref()
+            .map(|approvals| approvals.mode_under(&self.config_kept.shown));
+        if let Some(mode) = approval_mode {
+            self.config_kept.approval_is(mode);
+        }
         let audit_config = self.resolve_audit()?;
         let checkpoint_config = self.resolve_checkpoint();
 
@@ -5209,6 +5231,11 @@ impl ActonAIBuilder {
             std::mem::take(&mut self.config_kept),
         )
         .await;
+        // Open before anything can call a tool, and listening before
+        // anything can change a setting.
+        if let (Some(approvals), Some(mode)) = (&approvals, approval_mode) {
+            approvals.open(&mut runtime, mode).await;
+        }
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,
             time.clone(),
@@ -5371,6 +5398,7 @@ impl ActonAIBuilder {
                 introspection,
                 tool_policy,
                 approval_in_force,
+                approvals,
                 audit,
                 audit_config,
                 checkpoint,
@@ -5541,6 +5569,7 @@ impl ActonAIBuilder {
         (
             Option<crate::policy::ToolPolicy>,
             crate::safe_defaults::ApprovalInForce,
+            Option<crate::approval::desk::Approvals>,
         ),
         ActonAIError,
     > {
@@ -5561,10 +5590,22 @@ impl ActonAIBuilder {
         let has_allowlist = rules
             .as_ref()
             .is_some_and(|policy| policy.allowlist().is_some());
+        let mut desk = None;
         let (hook, in_force) = match (self.tool_approval_hook.take(), self.safe_approval.take()) {
             (Some(hook), _) => (Some(hook), ApprovalInForce::Asked),
             (None, Some(_)) if has_allowlist => (None, ApprovalInForce::Allowlist),
             (None, Some(Approval::Ask(hook))) => (Some(hook), ApprovalInForce::Asked),
+            (None, Some(Approval::Desk(approvals))) => {
+                desk = Some(approvals.clone());
+                let hook = move |invocation| {
+                    let approvals = approvals.clone();
+                    async move { approvals.decide(invocation).await }
+                };
+                (
+                    Some(Arc::new(hook) as Arc<dyn crate::policy::ApprovalHookFn>),
+                    ApprovalInForce::Asked,
+                )
+            }
             (None, Some(Approval::Refuse)) => (
                 Some(Arc::new(crate::safe_defaults::refuse_changes)
                     as Arc<dyn crate::policy::ApprovalHookFn>),
@@ -5586,7 +5627,7 @@ impl ActonAIBuilder {
             }
             (None, None) => None,
         };
-        Ok((policy, in_force))
+        Ok((policy, in_force, desk))
     }
 
     /// Resolves the effective audit settings: builder first, then `[audit]`

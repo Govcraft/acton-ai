@@ -843,6 +843,7 @@ mod tests {
             called_as: "helper".to_string(),
             delegation: crate::prompt::Delegation {
                 by: TurnId::new(),
+                conversation: None,
                 depth: 1,
                 call: caller.clone(),
                 keeper: None,
