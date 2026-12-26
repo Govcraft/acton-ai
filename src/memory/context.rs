@@ -2725,4 +2725,32 @@ mod tests {
         assert!(!fitted.is_empty(), "at least the newest must survive");
         assert_eq!(fitted.last().unwrap().content, "new");
     }
+    #[test]
+    fn tool_work_left_by_a_turn_that_did_not_answer_stays_whole_when_it_fits() {
+        use crate::messages::ToolCall;
+
+        let window = ContextWindow::new(ContextWindowConfig {
+            max_tokens: 4_000,
+            reserved_for_response: 0,
+            ..ContextWindowConfig::default()
+        });
+        let call = ToolCall {
+            id: "call_01h455vb4pex5vsknk084sn02q".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({ "path": "a.txt" }),
+        };
+        // A turn that was stopped: its question, the round it had done, and
+        // no answer. Then the next question.
+        let history = vec![
+            Message::user("Read a.txt"),
+            Message::assistant_with_tools("Reading.", vec![call.clone()]),
+            Message::tool(
+                &call.id,
+                "stopped before it finished; it may have partly run",
+            ),
+            Message::user("What happened?"),
+        ];
+
+        assert_eq!(window.fit_messages(&history), history);
+    }
 }

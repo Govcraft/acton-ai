@@ -1703,7 +1703,12 @@ async fn process_streaming_request(
                                     })
                                     .await;
                             }
-                            LLMStreamEvent::ToolCall { tool_call } => {
+                            LLMStreamEvent::ToolCall { mut tool_call } => {
+                                // Named before anyone hears of it, so the
+                                // call has one id everywhere.
+                                if request.own_call_ids {
+                                    tool_call.id = crate::types::ToolCallId::new().to_string();
+                                }
                                 // Broadcast tool call
                                 broker
                                     .broadcast(LLMStreamToolCall {
@@ -1906,14 +1911,20 @@ async fn process_non_streaming_request(
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
 
+            let mut tool_calls = response.tool_calls;
+            if request.own_call_ids {
+                for call in &mut tool_calls {
+                    call.id = crate::types::ToolCallId::new().to_string();
+                }
+            }
             broker
                 .broadcast(LLMResponse {
                     correlation_id: correlation_id.clone(),
                     content: response.content,
-                    tool_calls: if response.tool_calls.is_empty() {
+                    tool_calls: if tool_calls.is_empty() {
                         None
                     } else {
-                        Some(response.tool_calls)
+                        Some(tool_calls)
                     },
                     stop_reason,
                 })
@@ -2387,6 +2398,7 @@ mod tests {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            own_call_ids: false,
         };
 
         let tokens = estimate_tokens(&request);
@@ -2514,6 +2526,7 @@ mod tests {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            own_call_ids: false,
         };
         let correlation_id = request.correlation_id.clone();
 
