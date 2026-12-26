@@ -808,7 +808,10 @@ mod tests {
             tags: Vec::new(),
             author: by_person(),
         };
-        facts::save_fact(conn, &new, now()).await.unwrap().fact
+        facts::save_fact(conn, &new, false, now())
+            .await
+            .unwrap()
+            .fact
     }
 
     async fn texts(conn: &Connection) -> Vec<String> {

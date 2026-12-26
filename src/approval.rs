@@ -152,6 +152,17 @@ pub mod refusal {
         format!("`{tool}`{UNAVAILABLE}")
     }
 
+    /// The call is too long for a person to be shown in full, so nobody was
+    /// asked. `bytes` is the size of its arguments and `most` what a call
+    /// may take. See [`too_long_to_ask`](super::too_long_to_ask).
+    #[must_use]
+    pub fn too_long(tool: &str, bytes: usize, most: usize) -> String {
+        format!(
+            "`{tool}` was called with {bytes} bytes of arguments, and a person can be shown \
+             {most} at most{TOO_LONG}"
+        )
+    }
+
     /// Whether `reason` is one of this module's refusals: a whole message
     /// to the model, which says what did not happen and what to do next.
     ///
@@ -166,6 +177,7 @@ pub mod refusal {
             BY_MODE,
             UNANSWERED,
             UNAVAILABLE,
+            TOO_LONG,
         ]
         .iter()
         .any(|rest| reason.ends_with(rest))
@@ -195,6 +207,9 @@ pub mod refusal {
 
     const UNAVAILABLE: &str = " could not be approved, so it did not run. Do not retry it. \
         Continue without it, or say what you could not do.";
+
+    const TOO_LONG: &str = ". So nobody was asked, and it did not run. Do the same in several \
+        smaller calls: write the first part of a long file, then add the rest in further calls.";
 }
 
 /// Longest stretch of one argument shown before a question.
@@ -299,8 +314,8 @@ pub enum Showing {
     Shortened,
     /// Not all of it, and [`Extent::Whole`] would not give it either: the
     /// arguments take this many bytes, more than [`Limits::whole_bytes`].
-    /// A front end that lets nobody allow what they cannot read refuses
-    /// the call here.
+    /// A call that waits for a yes is refused then: see
+    /// [`too_long_to_ask`].
     TooLong {
         /// The size of the arguments.
         bytes: usize,
@@ -575,6 +590,37 @@ pub fn call_parts(
         },
         long: cutter.long,
     }
+}
+
+/// The refusal for a call nobody can be asked about, because no front end
+/// would show all of it: its arguments take more than
+/// [`Limits::whole_bytes`]. `None` for every other call.
+///
+/// Ask this before putting a call to a person, and deny the call with the
+/// answer. A person who cannot read what they allow has not allowed it. The
+/// text tells the model to make smaller calls, and does not count as the
+/// person's no.
+///
+/// ```
+/// use acton_ai::approval::{refusal, too_long_to_ask, Limits};
+/// use serde_json::json;
+///
+/// let limits = Limits::default();
+/// let write = |bytes: usize| json!({ "path": "a.txt", "content": "x".repeat(bytes) });
+/// assert_eq!(too_long_to_ask("write_file", &write(100_000), &limits), None);
+///
+/// let refused = too_long_to_ask("write_file", &write(250_000), &limits).unwrap();
+/// assert!(!refusal::is_declined(&refused));
+/// ```
+#[must_use]
+pub fn too_long_to_ask(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    limits: &Limits,
+) -> Option<String> {
+    let bytes = size(arguments);
+    (bytes > limits.whole_bytes)
+        .then(|| refusal::too_long(&on_one_line(tool_name), bytes, limits.whole_bytes))
 }
 
 /// How many bytes a call's arguments take as text.

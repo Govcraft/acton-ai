@@ -299,6 +299,23 @@ async fn a_call_nobody_can_answer_is_refused_and_says_so() {
     app.done().await;
 }
 
+/// A call nobody could read all of never reaches the window, and the
+/// record says why it did not run.
+#[tokio::test]
+async fn a_call_too_long_to_read_is_refused_without_a_question() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    app.approvals.staff(&app.window).await;
+    let mut long = invocation("write_file");
+    long.arguments = json!({"path": "a", "content": "x".repeat(250_000)});
+
+    let approvals = app.approvals.clone();
+    let told = refusal(tokio::spawn(async move { approvals.decide(long).await })).await;
+    assert!(told.contains("smaller calls"), "{told}");
+    assert!(app.asked.try_recv().is_err());
+    assert_eq!(app.decided().await, [(DecidedBy::TooLong, false)]);
+    app.done().await;
+}
+
 /// Another window takes over while a question is open: it is put to the
 /// new one, and the old one closing takes nothing down.
 #[tokio::test]

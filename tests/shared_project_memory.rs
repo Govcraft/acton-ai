@@ -81,6 +81,7 @@ async fn writer() {
                 tags: Vec::new(),
                 author: author.clone(),
             },
+            refuse_nearly_the_same: false,
         });
         saved.await.expect("an answer").result.expect("it is saved");
         count_one(&store, &author).await;

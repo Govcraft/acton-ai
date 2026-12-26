@@ -152,7 +152,9 @@ impl SafeDefaults {
     /// record of them. [`needs_approval`] says which calls can change
     /// something, [`question_parts`](crate::approval::question_parts) gives
     /// what to show for one, and [`refusal`] has the sentences to refuse
-    /// with.
+    /// with. Before asking a person, deny a call that
+    /// [`too_long_to_ask`](crate::approval::too_long_to_ask) names a reason
+    /// for: nobody could read all of it.
     ///
     /// **The hook is left out when an `allow` list is in force**, whether
     /// from `[tool_policy]` or from
