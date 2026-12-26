@@ -72,6 +72,11 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all -- --check
 
+      # Reads changelog.d/ and changes nothing. An entry file that cannot be
+      # folded into CHANGELOG.md is found here, not when a release is cut.
+      - name: Check the changelog entries
+        run: python3 scripts/fold-changelog.py --check
+
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 

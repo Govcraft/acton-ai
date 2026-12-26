@@ -12,6 +12,11 @@ name: Release
 #   are named after the branch and stay on the run's page.
 #
 # Nothing is published unless every test lane passed for the same commit.
+#
+# A release tag must have its changelog ready: changelog.d/ folded into
+# CHANGELOG.md, which then has a section for the version. See
+# changelog.d/README.md. A release candidate and a rehearsal may leave the
+# entry files in place.
 on:
   push:
     tags:
@@ -25,6 +30,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Seconds long, and first: a release tag with an unfinished changelog fails
+  # here, before the builds are worth looking at. For a release candidate and
+  # a rehearsal it only checks that the entry files are well formed.
+  changelog:
+    name: Changelog is ready
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the changelog
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          IS_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+        run: |
+          if [ "$IS_RELEASE" = "true" ]; then
+            python3 scripts/fold-changelog.py --check-release "${REF_NAME#v}"
+          else
+            python3 scripts/fold-changelog.py --check
+          fi
+
   # Lint and test on Linux, and the Harbor adapter's tests.
   ci:
     name: CI
@@ -172,7 +200,7 @@ jobs:
   release:
     name: Create GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, ci, matrix]
+    needs: [changelog, build, ci, matrix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -306,7 +334,7 @@ jobs:
     name: Publish to crates.io
     # Not for a release candidate: a tag with a hyphen.
     if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [build, ci, matrix]
+    needs: [changelog, build, ci, matrix]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
