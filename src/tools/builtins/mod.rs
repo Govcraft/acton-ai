@@ -193,7 +193,7 @@ pub(crate) fn beside_a_kept_out_folder(
         return None;
     }
     Some(format!(
-        "A sign-in is kept below this folder, and no command may read it. Because of that, \
+        "A folder no command may read, such as a sign-in's, is below this one. Because of that, \
          a command here cannot list these folders or create, replace or delete an entry \
          directly in them: {}. Files and folders already in them can be read and changed, \
          and anything can be created inside their subfolders. If the refusal was for one \
@@ -273,11 +273,24 @@ pub fn confined_executor(
     root: Option<&std::path::Path>,
     kept_out: &[std::path::PathBuf],
 ) -> Option<BoxedToolExecutor> {
+    shielded_executor(name, root, kept_out, &[])
+}
+
+/// What [`confined_executor`] gives, with a file tool that refuses the
+/// `shielded` folders too. The shell is given nothing of those: it can
+/// reach them.
+pub(crate) fn shielded_executor(
+    name: &str,
+    root: Option<&std::path::Path>,
+    kept_out: &[std::path::PathBuf],
+    shielded: &[std::path::PathBuf],
+) -> Option<BoxedToolExecutor> {
     let kept = kept_out.to_vec();
+    let both = [kept_out, shielded].concat();
     /// Builds one tool with its root and the folders it is kept out of.
     macro_rules! confined {
-        ($tool:ty) => {{
-            let tool = <$tool>::new().with_kept_out(kept);
+        ($tool:expr) => {{
+            let tool = $tool;
             Some(Box::new(match root {
                 Some(root) => tool.with_root(root.to_path_buf()),
                 None => tool,
@@ -285,13 +298,17 @@ pub fn confined_executor(
         }};
     }
     match name {
-        "read_file" => confined!(ReadFileTool),
-        "write_file" => confined!(WriteFileTool),
-        "edit_file" => confined!(EditFileTool),
-        "list_directory" => confined!(ListDirectoryTool),
-        "glob" => confined!(GlobTool),
-        "grep" => confined!(GrepTool),
-        "bash" => confined!(BashTool),
+        "read_file" => confined!(ReadFileTool::new().with_kept_out(both)),
+        "write_file" => confined!(WriteFileTool::new()
+            .with_kept_out(kept)
+            .with_shielded(shielded.to_vec())),
+        "edit_file" => confined!(EditFileTool::new()
+            .with_kept_out(kept)
+            .with_shielded(shielded.to_vec())),
+        "list_directory" => confined!(ListDirectoryTool::new().with_kept_out(both)),
+        "glob" => confined!(GlobTool::new().with_kept_out(both)),
+        "grep" => confined!(GrepTool::new().with_kept_out(both)),
+        "bash" => confined!(BashTool::new().with_kept_out(kept)),
         _ => None,
     }
 }
@@ -676,10 +693,7 @@ mod tests {
             &denied,
         );
         assert!(said.starts_with("failed to write file: "), "{said}");
-        assert!(
-            said.contains("A sign-in is kept below this folder"),
-            "{said}"
-        );
+        assert!(said.contains("A folder no command may read"), "{said}");
         assert!(said.contains("work in a subfolder"), "{said}");
 
         // In a subfolder beside it, a refusal has some other cause.

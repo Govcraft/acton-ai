@@ -204,6 +204,8 @@ pub(crate) struct ActonAIInner {
     /// Folders no builtin may read or change, wherever they lie: where a
     /// sign-in is kept.
     pub(crate) kept_out: Vec<PathBuf>,
+    /// Folders the file tools refuse and a shell command can reach.
+    pub(crate) shielded: Vec<PathBuf>,
     /// Whether nothing but a person keeps a shell command out of the
     /// sign-in, so that each one must be asked about.
     pub(crate) shell_needs_asking: bool,
@@ -1703,11 +1705,11 @@ impl ActonAI {
     pub fn builtin_executor(&self, name: &str) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let kept_out = &self.inner.kept_out;
-        let confined = if kept_out.is_empty() {
+        let (kept_out, shielded) = (&self.inner.kept_out, &self.inner.shielded);
+        let confined = if kept_out.is_empty() && shielded.is_empty() {
             None
         } else {
-            crate::tools::builtins::confined_executor(name, None, kept_out)
+            crate::tools::builtins::shielded_executor(name, None, kept_out, shielded)
         };
         let executor = match self.shell_without_keys(name, None).or(confined) {
             Some(shell) => Arc::new(shell),
@@ -1751,7 +1753,12 @@ impl ActonAI {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
         let executor = match self.shell_without_keys(name, Some(root)).or_else(|| {
-            crate::tools::builtins::confined_executor(name, Some(root), &self.inner.kept_out)
+            crate::tools::builtins::shielded_executor(
+                name,
+                Some(root),
+                &self.inner.kept_out,
+                &self.inner.shielded,
+            )
         }) {
             Some(scoped) => Arc::new(scoped),
             None => builtins.get_executor(name)?,
@@ -2592,6 +2599,8 @@ pub struct ActonAIBuilder {
     shell_asked_each_time: bool,
     /// Folders no builtin may read or change.
     kept_out: Vec<PathBuf>,
+    /// The same, for folders that never stop a launch.
+    shielded: Vec<PathBuf>,
     /// Audit settings set programmatically with [`audit`](Self::audit).
     audit: Option<crate::audit::AuditConfig>,
     /// The `[audit]` section, used only when the builder sets none.
@@ -3425,9 +3434,45 @@ impl ActonAIBuilder {
     /// asking, on every run, whichever provider the run uses. Tools that
     /// run outside the sandbox (an MCP server, a tool of your own) are not
     /// covered.
+    ///
+    /// This has a price where the workspace holds `folder`, such as a home
+    /// folder: no tool can then create a file directly in the workspace.
+    /// Use [`shield_from_tools`](Self::shield_from_tools) for a folder that
+    /// is not worth that.
     #[must_use]
     pub fn keep_tools_out_of(mut self, folder: impl Into<PathBuf>) -> Self {
         self.kept_out.push(folder.into());
+        self
+    }
+
+    /// Has the built-in file tools refuse `folder`, wherever it lies and
+    /// whether or not it exists yet. A shell command can still reach it.
+    ///
+    /// For what a tool should not change and costs little if it does, such
+    /// as the folder of
+    /// [`agreements::shared_file`](crate::agreements::shared_file). Choose
+    /// [`keep_tools_out_of`](Self::keep_tools_out_of) for what a tool must
+    /// not read, such as a credential.
+    ///
+    /// The two differ where the workspace is a folder that holds `folder`,
+    /// such as a home folder:
+    ///
+    /// - `keep_tools_out_of` also closes `folder` to sandboxed commands, once
+    ///   it exists. Then no command and no file tool can create, replace or
+    ///   delete an entry directly in the workspace, or in the folders
+    ///   between the two. Files that are there can still be changed. The
+    ///   launch says so, and it fails where nothing can hold a command back.
+    /// - `shield_from_tools` limits nothing else and never fails a launch. A
+    ///   command the model runs there can write in `folder`, as it can in a
+    ///   shell's start-up file.
+    ///
+    /// In a project's own folder the two are alike while the sandbox is on:
+    /// it keeps commands inside the workspace. Tools that run outside the
+    /// sandbox (an MCP server, a tool of your own) are not covered by
+    /// either.
+    #[must_use]
+    pub fn shield_from_tools(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.shielded.push(folder.into());
         self
     }
 
@@ -4954,8 +4999,11 @@ impl ActonAIBuilder {
                 .filter(|folder| folder.is_dir())
                 .find_map(|folder| reaches(&reach, folder).map(|root| (folder.clone(), root)))
         };
+        let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
+        let shielded = std::mem::take(&mut self.shielded);
         if let SandboxMode::Process(cfg) = &mut self.sandbox_mode {
             cfg.kept_out_paths.extend(kept_out.iter().cloned());
+            cfg.shielded_paths.extend(shielded.iter().cloned());
         }
 
         // Initialize sandbox if configured.
@@ -5007,7 +5055,7 @@ impl ActonAIBuilder {
             }
         };
 
-        // A sign-in inside what the shell is given: the sandbox has to keep
+        // Such a folder inside what the shell is given: the sandbox has to keep
         // the shell out of it, and here it is asked whether it does. Where
         // it does not, only a person reading each command is left.
         let announcer = Announcer::new(self.launch_reporter.take());
@@ -5024,8 +5072,8 @@ impl ActonAIBuilder {
                     return Err(ActonAIError::configuration(
                         "sandbox",
                         format!(
-                            "a sign-in is kept in '{}', or will be once someone signs in, \
-                             inside '{}', and nothing here \
+                            "no tool may read '{}', where a sign-in or something as private is \
+                             kept. It is inside '{}', and nothing here \
                              keeps a shell command out of it: the sandbox is off or cannot \
                              confine a process on this system, and commands run without \
                              being asked about. Turn the sandbox on, ask before each command, \
@@ -5037,25 +5085,26 @@ impl ActonAIBuilder {
                 }
                 if held {
                     announcer.safeguard(&format!(
-                        "A sign-in is kept inside this folder, or will be once someone signs \
-                         in, so commands cannot create or \
-                         list entries directly in '{}' or the folders between it and the \
-                         sign-in. Start in a project folder to work without that limit.",
+                        "No tool may read '{}', which is inside this folder, so commands \
+                         cannot create or list entries directly in '{}' or the folders \
+                         between the two. Start in a project folder to work without that \
+                         limit.",
+                        folder.display(),
                         root.display()
                     ));
                 } else {
-                    announcer.safeguard(
-                        "A sign-in is kept inside this folder, or will be once someone signs \
-                         in, and the sandbox does not keep commands out of it here, so every \
-                         shell command will be asked about.",
-                    );
+                    announcer.safeguard(&format!(
+                        "No tool may read '{}', which is inside this folder, and the sandbox \
+                         does not keep commands out of it here, so every shell command will be \
+                         asked about.",
+                        folder.display()
+                    ));
                 }
                 !held
             }
             _ => {
                 // Outside the workspace the sandbox keeps commands away
                 // from it. Without one, nothing does, anywhere.
-                let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
                 if has_shell && sign_in_exists && sandbox_factory.is_none() {
                     // A host that asks about each command is told too: the
                     // question is the only guard, and "always" ends it.
@@ -5501,6 +5550,7 @@ impl ActonAIBuilder {
                 workspace,
                 withheld_env,
                 kept_out,
+                shielded,
                 shell_needs_asking,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),

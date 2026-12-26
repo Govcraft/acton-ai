@@ -7,6 +7,7 @@
 //! [`Conversation::send_streaming`] API.
 
 mod again;
+mod agents_md;
 mod ansi;
 pub mod banner;
 mod composer;
@@ -31,6 +32,7 @@ pub mod tool_render;
 mod tool_view;
 mod viewer;
 
+pub(crate) use agents_md::{left_out, AgentsDesk, Around};
 use std::io::Write;
 use std::path::PathBuf;
 pub(crate) use text::printable;
@@ -175,9 +177,9 @@ pub struct RunOptions<'a> {
     pub facts: Facts,
     /// The chat's settings, for `/settings`.
     pub settings: Option<SettingsDesk>,
-    /// The instruction files whose text is in the chat's system prompt, for
-    /// each turn's entry in the audit trail.
-    pub context_sources: Vec<crate::audit::ContextSource>,
+    /// The project's `AGENTS.md` files, which the person is asked about.
+    /// `None` in a chat that uses none.
+    pub(crate) agents: Option<AgentsDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
     /// What `/case` needs to keep a turn as a test case.
@@ -380,7 +382,7 @@ pub async fn run(
         approvals,
         facts: _,
         settings,
-        context_sources,
+        mut agents,
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
@@ -540,6 +542,10 @@ pub async fn run(
         DefaultPromptSegment::Empty,
     );
 
+    // Asked before anything is written, so that the first message goes out
+    // with what the person decided.
+    settle_files(&mut agents, &theme).await;
+
     let mut last_user_message: Option<String> = None;
     // Index of the next history message to flush. Reset to 0 on /clear.
     let mut saved = Saved::all_of(&conv.history());
@@ -609,7 +615,6 @@ pub async fn run(
             token_handle: &token_handle,
             theme: &theme,
             render_markdown,
-            context_sources: &context_sources,
             memory: memory.as_ref(),
         };
 
@@ -628,7 +633,9 @@ pub async fn run(
         match slash::parse(trimmed) {
             slash::SlashAction::NotSlash => {
                 last_user_message = Some(trimmed.to_string());
-                match take_turn(&turn_ctx, Sent::new(trimmed), &persist, &mut saved).await {
+                let sent = Sent::new(trimmed);
+                let saved = &mut saved;
+                match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
                     Ok(Next::Prompt) => {}
                     Ok(Next::Exit) => break Ok(()),
                     Err(error) => break Err(error),
@@ -677,12 +684,14 @@ pub async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
+            slash::SlashAction::Agents => ask_about_files_again(&mut agents).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
                     let sent = Sent::again(conv, &prev, &saved);
-                    match take_turn(&turn_ctx, sent, &persist, &mut saved).await {
+                    let saved = &mut saved;
+                    match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
                         Ok(Next::Prompt) => {}
                         Ok(Next::Exit) => break Ok(()),
                         Err(error) => break Err(error),
@@ -896,6 +905,42 @@ async fn tell_memory_news(
     }
 }
 
+/// Asks about each instruction file that waits for the person's word.
+async fn settle_files(agents: &mut Option<AgentsDesk>, theme: &Theme) {
+    let Some(desk) = agents else { return };
+    while let Some((shown, file)) = desk.next().await {
+        let said = question::ask_about_file(file).await;
+        if let Some(note) = desk.answered(shown, said).await {
+            println!("{}{note}{}", theme.dim_open, theme.dim_close);
+        }
+    }
+}
+
+/// `/agents` at the line prompt: asks about the project's files again,
+/// those the person has answered about included.
+async fn ask_about_files_again(agents: &mut Option<AgentsDesk>) {
+    let Some(desk) = agents else {
+        println!("{}", agents_md::NOT_USED);
+        return;
+    };
+    let files = match desk.all().await {
+        Ok(files) => files,
+        Err(why) => {
+            println!("{why}");
+            return;
+        }
+    };
+    if files.is_empty() {
+        println!("{}", agents_md::NO_FILES);
+    }
+    for (shown, file) in files {
+        let said = question::ask_about_file(file).await;
+        if let Some(note) = desk.answered(shown, said).await {
+            println!("{note}");
+        }
+    }
+}
+
 /// Where the loop goes after a turn.
 enum Next {
     /// Back to the prompt for the next message.
@@ -915,11 +960,23 @@ async fn take_turn(
     sent: Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
+    agents: &mut Option<AgentsDesk>,
 ) -> Result<Next, ActonAIError> {
+    settle_files(agents, ctx.theme).await;
+    let files = match agents {
+        Some(desk) => {
+            let (files, said) = desk.give(ctx.conv).await;
+            for line in said {
+                println!("{}{line}{}", ctx.theme.dim_open, ctx.theme.dim_close);
+            }
+            files
+        }
+        None => Vec::new(),
+    };
     if let Some(said) = tell_memory_news(ctx.conv, ctx.memory, sent, persist, saved).await? {
         println!("{}{said}{}", ctx.theme.dim_open, ctx.theme.dim_close);
     }
-    let outcome = match send_turn(ctx, sent).await {
+    let outcome = match send_turn(ctx, sent, files).await {
         Ok(outcome) => outcome,
         Err(failure) => {
             // The message, and any tool calls that finished before the
@@ -979,12 +1036,15 @@ struct TurnContext<'a> {
     token_handle: &'a ActorHandle,
     theme: &'a Theme,
     render_markdown: bool,
-    context_sources: &'a [crate::audit::ContextSource],
     /// Whom to ask what changed in the project's memory.
     memory: Option<&'a ActorHandle>,
 }
 
-async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome, ActonAIError> {
+async fn send_turn(
+    ctx: &TurnContext<'_>,
+    sent: Sent<'_>,
+    files: Vec<crate::audit::ContextSource>,
+) -> Result<TurnOutcome, ActonAIError> {
     // Reset the screen for this turn: the label is due again, a previous
     // cancel no longer silences output, and the spinner goes up.
     ctx.token_handle.send(TurnBegan).await;
@@ -996,9 +1056,7 @@ async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome,
     // In render mode we use the non-streaming `send` path so tokens never
     // reach the actor (nothing to display live). Tool-call events still
     // broadcast and render inline via the existing subscriber.
-    let options = sent
-        .options()
-        .context_sources(ctx.context_sources.iter().cloned());
+    let options = sent.options().context_sources(files);
     let outcome = if ctx.render_markdown {
         tokio::select! {
             res = ctx.conv.send_with(sent.text, options) => TurnSelectResult::Done(Box::new(res)),

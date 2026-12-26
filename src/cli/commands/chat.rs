@@ -182,11 +182,14 @@ pub async fn execute<'a>(
     let trust = Trust::resolve(trust, Some(&defaults), interactive)?;
     // Approvals can be changed from `/settings`, so a chat that starts
     // without them still has a desk to turn them on at.
-    let trust = if interactive {
+    let mut trust = if interactive {
         trust.adjustable()
     } else {
         trust
     };
+    // With a person here, a project's AGENTS.md is shown before it is used,
+    // and the chat's loop sees to that. The runtime then reads none.
+    let ask_about_files = interactive && std::mem::take(&mut trust.agents_md);
     if interactive {
         // An image belongs to one message, and in the interactive loop
         // there is not one yet. Refusing is better than attaching it to
@@ -549,6 +552,29 @@ pub async fn execute<'a>(
     // terminate the session via the `exit_conversation` tool.
     // The project's AGENTS.md files are read fresh on every run and never
     // stored with the session, so editing one takes effect on the next start.
+    let agents = match crate::agreements::shared_file().filter(|_| ask_about_files) {
+        Some(answers) => {
+            let around = crate::cli::chat_ui::Around {
+                prompt: system,
+                memory: memory.clone(),
+            };
+            let mut runtime = rt.ai.runtime().clone();
+            Some(
+                crate::cli::chat_ui::AgentsDesk::open(
+                    &mut runtime,
+                    &trust.workspace,
+                    answers,
+                    around,
+                )
+                .await,
+            )
+        }
+        None => None,
+    };
+    let agents_note = (ask_about_files && agents.is_none()).then(|| {
+        "AGENTS.md files are left out: there is no configuration folder to keep your answers in."
+            .to_string()
+    });
     let mut conv = rt
         .ai
         .conversation()
@@ -723,7 +749,10 @@ pub async fn execute<'a>(
                 workspace: &trust.workspace,
                 approval: trust.approval,
                 sandboxed: rt.ai.sandbox_config().is_some(),
-                instruction_files: rt.context_sources().len(),
+                instruction_files: match &agents {
+                    Some(agents) => agents.in_force().await,
+                    None => 0,
+                },
             };
             crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
@@ -751,11 +780,15 @@ pub async fn execute<'a>(
                          https://chatgpt.com/settings/usage shows. They cost no dollars here."
                     .to_string(),
             });
-            let left_out = rt.instructions_left_out();
-            for note in [&which_chat_note, &unprotected_note, &moved_note, &plan_note]
-                .into_iter()
-                .flatten()
-                .chain(&left_out)
+            for note in [
+                &which_chat_note,
+                &unprotected_note,
+                &moved_note,
+                &plan_note,
+                &agents_note,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if !output.is_quiet() {
                     output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
@@ -845,7 +878,7 @@ pub async fn execute<'a>(
                     again: Some(again.clone()),
                 },
                 memory: project_memory.clone(),
-                context_sources: rt.context_sources(),
+                agents,
                 records,
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
