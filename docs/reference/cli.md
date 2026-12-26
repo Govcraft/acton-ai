@@ -1056,7 +1056,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
-| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
+| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, the sign-in ended while the run was going, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 
