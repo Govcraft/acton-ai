@@ -29,7 +29,7 @@ Use `.with_builtin_tools(&["read_file", "glob"])` on the builder to select indiv
 
 `web_search` is how a model finds something it has no address for. It returns `{query, provider, results: [{title, url, snippet, published?}]}`, and the model reads a result in full with `web_fetch`. It asks Brave or Tavily when their key is in the environment, the service `[web_search]` names when there is one, and otherwise DuckDuckGo, which refuses programs after a few searches; see [Web search](cli.md#web-search). The model's queries are sent to that service.
 
-`web_fetch` does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help.
+`web_fetch` does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help and not to answer as if the page had been read. So does one with fewer than 1,000 readable characters when they ask for JavaScript or are under a hundredth of the download. The result gives the address the request ended at as `url`, and of the response's headers only `content-type`, `last-modified`, `location` and `retry-after`.
 
 `update_plan` records a complete plan as `{steps: [{title, status}], note?}`. Provide at least two steps and mark at most one as `in_progress`. The runtime broadcasts `PlanUpdated` for each valid change. Chat displays a checklist, and `CollectedResponse::plan` holds the final plan.
 
