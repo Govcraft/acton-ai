@@ -315,12 +315,14 @@ mod tests {
                 content: "hello".into(),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_state: None,
             },
             Message {
                 role: MessageRole::Assistant,
                 content: "hi there".into(),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_state: None,
             },
         ];
 
@@ -337,6 +339,7 @@ mod tests {
                 content: format!("message {i}").into(),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_state: None,
             })
             .collect();
 

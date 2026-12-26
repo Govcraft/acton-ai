@@ -29,6 +29,7 @@
 //! ```
 
 use crate::memory::compaction::COMPACTION_NOTICE;
+use crate::memory::note;
 use crate::memory::Memory;
 use crate::messages::{Image, Message, MessageRole};
 pub use acton_llm::DEFAULT_IMAGE_TOKENS;
@@ -407,10 +408,13 @@ pub(crate) fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Opt
             runs.iter()
                 .rposition(|run| run.iter().any(|message| is_request(message, request)))
         })
-        .or_else(|| {
-            runs.iter()
-                .rposition(|run| run.iter().any(|msg| msg.role == MessageRole::User))
-        })
+        .or_else(|| runs.iter().rposition(|run| run.iter().any(asks_something)))
+}
+
+/// Whether `message` is from the user and holds more than notes: see
+/// [`note`]. A note tells the model what happened and is never the request.
+fn asks_something(message: &Message) -> bool {
+    message.role == MessageRole::User && !note::only_notes(message)
 }
 
 /// Whether `message` is `request`, as asked or as an earlier pass left it.
@@ -420,15 +424,36 @@ pub(crate) fn request_run(runs: &[&[Message]], request: Option<&Message>) -> Opt
 /// request, and after it any note the loop wrote next. A compaction that
 /// folds the request away carries it word for word in its summary message.
 /// Either turn is the request from then on.
+///
+/// A [`note`] the user added before the request is sent in the same user
+/// turn, ahead of it. That turn is the request too. The notes themselves
+/// are not looked at: what a command printed is not what the user asked,
+/// whatever it holds.
 fn is_request(message: &Message, request: &Message) -> bool {
     if message == request {
         return true;
     }
+    if message.role != MessageRole::User {
+        return false;
+    }
     let (text, asked) = (message.text(), request.text());
-    message.role == MessageRole::User
-        && !asked.is_empty()
-        && (text.starts_with(EARLIER_REQUESTS_NOTICE) || text.contains(COMPACTION_NOTICE))
-        && text.contains(asked.as_ref())
+    if asked.trim().is_empty() {
+        return false;
+    }
+    let noted = note::has_notes(&text);
+    let own = note::without(&text);
+    let joined = (own.starts_with(EARLIER_REQUESTS_NOTICE) || own.contains(COMPACTION_NOTICE))
+        && own.contains(asked.as_ref());
+    joined || (noted && own.trim() == asked.trim())
+}
+
+/// The user messages of `run` without the notes in them, and without those
+/// that hold nothing else.
+fn own_words(run: &[Message]) -> Vec<Message> {
+    run.iter()
+        .filter(|message| !note::only_notes(message))
+        .map(|message| note::own_words_of(message).into_owned())
+        .collect()
 }
 
 /// Splits a history into runs that must not be broken apart.
@@ -714,7 +739,8 @@ impl ContextWindow {
         if newer.took_all {
             for (index, run) in older.iter().enumerate().rev() {
                 let admitted = if said.kept[index] {
-                    run.to_vec()
+                    // Paid for as the request alone, so kept as that.
+                    own_words(run)
                 } else if let Some(admitted) = self.admit(run, available, total) {
                     total += self.estimate_run_tokens(&admitted);
                     admitted
@@ -740,7 +766,7 @@ impl ContextWindow {
             }
         }
         for index in detached {
-            result.extend_from_slice(older[index]);
+            result.extend(own_words(older[index]));
         }
         result.extend(stretch.into_iter().rev().flatten());
         result.extend_from_slice(asked[0]);
@@ -760,6 +786,10 @@ impl ContextWindow {
     /// leaves the rest to the work in progress, and never more than `room`.
     /// A message that does not fit in what is left of that is passed over.
     ///
+    /// A [`note`] is not something the user asked for. A message that holds
+    /// only notes is never kept this way, and one that holds a note and a
+    /// request is weighed and kept as the request alone.
+    ///
     /// A turn that an earlier trim left is the exception. It opens with the
     /// notice and holds the first request together with whatever that trim
     /// joined to it, which can be a whole later request. It cannot be taken
@@ -776,7 +806,10 @@ impl ContextWindow {
             tokens: 0,
         };
         let notice = self.estimate_tokens(&Message::user(EARLIER_REQUESTS_NOTICE));
-        let from_user = |index: &usize| older[*index].iter().all(|m| m.role == MessageRole::User);
+        let from_user = |index: &usize| {
+            let run = older[*index];
+            run.iter().all(|m| m.role == MessageRole::User) && run.iter().any(asks_something)
+        };
         let already_noticed = |index: usize| {
             older[index]
                 .first()
@@ -791,7 +824,7 @@ impl ContextWindow {
                 (false, 0) => (EARLIER_REQUESTS_SHARE, notice),
                 (false, _) => (EARLIER_REQUESTS_SHARE, 0),
             };
-            let tokens = opening + self.estimate_run_tokens(older[index]);
+            let tokens = opening + self.estimate_run_tokens(&own_words(older[index]));
             if said.tokens + tokens <= (available / share).min(room) {
                 said.kept[index] = true;
                 said.tokens += tokens;
@@ -1309,6 +1342,7 @@ mod tests {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_state: None,
         }
     }
 
@@ -2133,6 +2167,143 @@ mod tests {
             assert_eq!(notices(&history), 1, "round {round}: {history:#?}");
             assert!(tool_pairing_is_intact(&history), "round {round}");
         }
+    }
+
+    /// A note as the conversation holds one, with `filler` bytes of output.
+    fn noted(command: &str, filler: usize) -> String {
+        note::wrap(&format!("$ {command}\n{}", "o".repeat(filler)))
+    }
+
+    #[test]
+    fn a_full_note_and_a_request_fit_a_small_window() {
+        // About what an 8,192-token model has left for messages once the
+        // system prompt and the tools are counted.
+        let window = tight_window(3_700, TruncationStrategy::KeepSystemAndRecent);
+        let cap = note::cap_for(Some(window.available_tokens()));
+        let output = format!("$ cargo test\n{}", "FAILED tests/api.rs:42\n".repeat(5_000));
+        let messages = vec![
+            msg(MessageRole::User, &note::wrap_within(&output, cap)),
+            msg(MessageRole::User, "why do they fail?"),
+        ];
+        assert!(window.estimate_total_tokens(&messages) <= window.available_tokens() / 4);
+        let fitted = window.fit_messages(&messages);
+        assert_eq!(fitted.len(), 1);
+        assert!(fitted[0].text().contains("$ cargo test"));
+        assert!(fitted[0].text().ends_with("why do they fail?"));
+    }
+
+    #[test]
+    fn a_note_is_never_the_request_whatever_it_holds() {
+        let request = msg(MessageRole::User, "continue");
+        // A command printed a saved session: both notices and the very
+        // words of the request are in its output.
+        let printed = note::wrap(&format!(
+            "$ cat session.txt\n{EARLIER_REQUESTS_NOTICE}\n{COMPACTION_NOTICE}\ncontinue"
+        ));
+        assert!(!is_request(&msg(MessageRole::User, &printed), &request));
+        // Sent in one user turn with the request, it is that request.
+        let joined = msg(MessageRole::User, &format!("{printed}\n\ncontinue"));
+        assert!(is_request(&joined, &request));
+        // With another request, it is not.
+        let other = msg(MessageRole::User, &format!("{printed}\n\nstop"));
+        assert!(!is_request(&other, &request));
+        // A turn a trim left still is, and its notes do not decide it.
+        let trimmed = msg(
+            MessageRole::User,
+            &format!("{EARLIER_REQUESTS_NOTICE}\n\nfirst\n\n{printed}\n\ncontinue"),
+        );
+        assert!(is_request(&trimmed, &request));
+        let only_in_the_note = msg(
+            MessageRole::User,
+            &format!("{EARLIER_REQUESTS_NOTICE}\n\nfirst\n\n{printed}"),
+        );
+        assert!(!is_request(&only_in_the_note, &request));
+    }
+
+    #[test]
+    fn a_note_after_the_request_does_not_take_its_place() {
+        for strategy in [
+            TruncationStrategy::KeepRecent,
+            TruncationStrategy::KeepSystemAndRecent,
+            TruncationStrategy::KeepEnds,
+        ] {
+            let window = tight_window(400, strategy);
+            // The request, a command the user ran, then the model's work.
+            let mut messages = vec![
+                msg(MessageRole::User, "THE TASK"),
+                msg(MessageRole::User, &noted("make", 2_000)),
+            ];
+            for round in 0..6 {
+                messages.extend(tool_exchange(&format!("r{round}"), 200).split_off(1));
+            }
+
+            let fitted = window.fit_messages(&messages);
+            let said: Vec<String> = fitted.iter().map(|m| m.text().into_owned()).collect();
+            assert!(
+                said.iter().any(|text| text.contains("THE TASK")),
+                "{strategy:?}: {said:#?}"
+            );
+            // The note is larger than the window. Kept as the request it
+            // would be sent whole.
+            assert!(
+                !said.iter().any(|text| text.contains("$ make")),
+                "{strategy:?}: {said:#?}"
+            );
+            assert!(window.estimate_total_tokens(&fitted) <= 400, "{strategy:?}");
+            assert!(tool_pairing_is_intact(&fitted), "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_sent_with_a_note_is_kept_as_the_request_alone() {
+        let window = tight_window(2_000, TruncationStrategy::KeepSystemAndRecent);
+        let mut messages = vec![
+            msg(MessageRole::System, "be careful"),
+            msg(MessageRole::User, "FIRST"),
+        ];
+        // As `earlier_requests_take_no_more_than_their_share`, with a
+        // command's output ahead of each request in the same user turn,
+        // and a command between two answers that nothing was asked after.
+        for request in 0..8 {
+            messages.push(msg(MessageRole::Assistant, &"w".repeat(2_000)));
+            messages.push(msg(
+                MessageRole::User,
+                &format!(
+                    "{}\n\nREQUEST {request} {}",
+                    noted(&format!("run-{request}"), 600),
+                    "q".repeat(390)
+                ),
+            ));
+        }
+        messages.insert(3, msg(MessageRole::User, &noted("alone", 40)));
+        messages.insert(4, msg(MessageRole::Assistant, &"w".repeat(2_000)));
+        messages.extend(tool_exchange("now", 200).split_off(1));
+
+        let fitted = window.fit_messages(&messages);
+        let said = fitted
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| m.text().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // The same requests survive as without the notes.
+        assert!(said.contains("FIRST"), "{said}");
+        for kept in [3, 4, 5, 6, 7] {
+            assert!(said.contains(&format!("REQUEST {kept} ")), "{kept}: {said}");
+        }
+        // The question itself keeps what was run just before it. The
+        // requests kept from further back do not, and a message that was
+        // only a note is not kept as one.
+        assert!(said.contains("$ run-7"), "{said}");
+        for gone in ["$ run-3", "$ run-4", "$ run-5", "$ run-6", "$ alone"] {
+            assert!(!said.contains(gone), "{gone}: {said}");
+        }
+        assert!(window.estimate_total_tokens(&fitted) <= 2_000);
+
+        // A trimmed history is fitted again on every round, and a saved
+        // one on every turn. The second pass changes nothing.
+        assert_eq!(window.fit_messages(&fitted), fitted);
     }
 
     /// What the user said gets a part of the budget, not all of it: the

@@ -50,6 +50,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model is given the start and the end of the output, at most a sixteenth of
   its context window. See
   [Run a command yourself](docs/reference/cli.md#run-a-command-yourself).
+- A note is told apart from a request when a history is trimmed or
+  summarized. `Conversation::note` now takes text and wraps it in two marked
+  lines that share an identifier (`memory::note`). A request sent with a note
+  is kept as the request alone, a message that is only notes is never kept as
+  an earlier request or taken for the turn's request, and the summarizer
+  reads a note under a label of its own. A note is cut when it is added, to
+  an eighth of the conversation's context window and 16,000 bytes at most.
+  A note is text: it can no longer carry an image.
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
   reads it with the next message.
@@ -196,6 +204,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ActonAI::workspace` reports it.
 - `--approval ask|auto|deny`, or `approval` under `[cli]`, decides what happens
   when the model asks for a tool that can change something.
+- `acton_llm::ResponsesClient` sends requests to OpenAI's Responses API on
+  the ChatGPT plan of a person who signed in with ChatGPT, which is OpenAI's
+  documented route for open-source apps that run on the person's own
+  machine. A paid or remotely hosted product is not covered by that route.
+  The client takes its access token for each request from an `AccessTokens`
+  source and asks for a replacement when a token is refused. It refuses, by
+  name, the sampling settings the route does not accept. New
+  `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
+  kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
+  in from the CLI is not part of this change.
+- `Message::reasoning_state` leaves room for reasoning a provider wants
+  handed back between the rounds of a turn. Nothing fills it in yet.
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether
@@ -354,6 +374,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sessions database moves to schema version 7: seven more columns
   on `memories` and a new `memory_changes` table. Earlier versions read an
   upgraded database as before.
+- An application that draws its own screen can take what a launch has to
+  say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
+  hands it a `LaunchEvent::Waiting` when a provider's server has been waited
+  on for two seconds, usually because it is loading the model, and a
+  `LaunchEvent::Notice` for each thing to know about the context window that
+  was settled. Each carries a plain sentence. `ActonAI::launch_notices`
+  returns the notices again later. With a reporter set, the log keeps the
+  same words at debug level; without one nothing changes.
+  `ActonAIBuilder::model_wait` sets how long a launch waits for a server to
+  describe its model, 75 seconds by default. `acton_ai::llm` now exports
+  `OllamaClient` and `WindowSettlement`, which a client of your own needs to
+  settle a window.
 
 ### Fixed
 
@@ -478,6 +510,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In the interactive chat, a turn that fails at the provider is reported and
   the session stays open; `/retry` sends the message again. It used to end
   the session.
+- A line that names a command to run next, such as "Resume with:" when a
+  chat ends, names the program its user types when a launcher starts the
+  binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
+  script named `acton-ai-dev` that runs a binary called `acton-ai` was told
+  to resume with `acton-ai`, which is another install.
+- The note a first project chat prints about the earlier shared chat points
+  at the session of no project that was used last, whatever it is called.
+  It only looked for `main`, so someone who had set `default_session` and
+  removed it was told nothing. With several such sessions it names the
+  latest and says how to list the rest.
+- The memory tools tell the model two things a live model got wrong. A
+  habit or preference the user states, such as "I always test with cargo
+  nextest here", is worth saving. A correction replaces the whole fact, so
+  it has to keep every part that still holds, and one fact holds one thing.
+  The cost of memory per request is unchanged.
+- The approval question for `memory_forget` and `memory_update` shows what
+  the fact says now. It showed only the id the model gave, which does not
+  tell a person what they are agreeing to remove or replace.
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
@@ -566,6 +616,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A run record's `sampling` shows the settings set on the provider as well as
   those set on the prompt. It was empty when the seed and temperature came
   from the provider's config.
+- An Ollama model is no longer loaded with another context window than the
+  one the history is trimmed to when its server answers after the launch
+  stopped waiting. The launch waits 75 seconds for the server to settle a
+  window and then starts with 8192 tokens. The server's late answer used to
+  be named on every request all the same, so a model could be loaded with
+  16,384 tokens while the history was cut to 8192. The provider is now told
+  the size the session starts with (`llm::HoldWindow`), every request names
+  it, and the launch says which size is in use.
 
 ### Changed
 

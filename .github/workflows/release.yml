@@ -1,12 +1,21 @@
 name: Release
 
+# Every run tests the commit in full (the quick check, and every target in
+# full-matrix.yml) and builds, checks and packages every target. What it
+# publishes depends on how it was started:
+#
+# - A release tag, v1.2.3: a GitHub release, the AUR package and crates.io.
+# - A release candidate, any tag with a hyphen such as v1.2.3-rc.1: a GitHub
+#   pre-release that holds the archives and leaves the latest release as it
+#   is. Nothing goes to the AUR or crates.io.
+# - By hand, on any branch: a rehearsal that publishes nothing. The archives
+#   are named after the branch and stay on the run's page.
+#
+# Nothing is published unless every test lane passed for the same commit.
 on:
   push:
     tags:
       - "v*"
-  # A rehearsal: builds, checks and packages every target, and publishes
-  # nothing. The jobs that publish run only for a tag. The archives are
-  # named after the branch and stay on the run's page.
   workflow_dispatch:
 
 permissions:
@@ -16,6 +25,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Lint and test on Linux, and the Harbor adapter's tests.
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  # Compile + test on all seven targets. Pull requests do not run these, so
+  # this is where a change that only breaks on Windows, macOS, musl or arm64
+  # is caught.
+  matrix:
+    name: Full matrix
+    uses: ./.github/workflows/full-matrix.yml
+    permissions:
+      contents: read
+
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -147,7 +172,7 @@ jobs:
   release:
     name: Create GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, ci, matrix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -179,6 +204,10 @@ jobs:
         with:
           name: acton-ai v${{ steps.version.outputs.version }}
           generate_release_notes: true
+          # A release candidate is a pre-release, and the latest release
+          # stays the one install scripts and package managers resolve.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             release/*.tar.gz
             release/*.zip
@@ -186,7 +215,8 @@ jobs:
 
   aur:
     name: Update AUR package
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # Not for a release candidate: a tag with a hyphen.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
     needs: release
     runs-on: ubuntu-latest
     steps:
@@ -274,8 +304,9 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    # Not for a release candidate: a tag with a hyphen.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: [build, ci, matrix]
     runs-on: ubuntu-latest
     permissions:
       id-token: write

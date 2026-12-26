@@ -36,9 +36,28 @@ const DEFAULT_PROGRAM_NAME: &str = "acton-ai";
 /// A copy installed beside the released one, as `acton-ai-dev` say, has its
 /// own config and sessions. Telling its user to run `acton-ai chat` would
 /// send them to the other install.
+///
+/// A launcher that starts the binary under another name than its own, a
+/// script named `acton-ai-dev` that runs `~/.local/share/acton-ai-dev/acton-ai`
+/// say, sets [`PROGRAM_NAME_ENV`] to the name its user types.
 #[must_use]
 pub(crate) fn program_name() -> String {
-    invoked_as(std::env::args_os().next().as_deref())
+    named(
+        std::env::var_os(PROGRAM_NAME_ENV).as_deref(),
+        std::env::args_os().next().as_deref(),
+    )
+}
+
+/// The environment variable a launcher sets to the name its user types.
+pub(crate) const PROGRAM_NAME_ENV: &str = "ACTON_AI_PROGRAM_NAME";
+
+/// The name to print: the one a launcher gave when it can be typed back,
+/// otherwise the one the program was started as.
+fn named(given: Option<&std::ffi::OsStr>, arg0: Option<&std::ffi::OsStr>) -> String {
+    match given.map(|given| invoked_as(Some(given))) {
+        Some(name) if given.is_some_and(|given| given == name.as_str()) => name,
+        _ => invoked_as(arg0),
+    }
 }
 
 /// The name to print for a program started as `arg0`.
@@ -483,6 +502,34 @@ mod tests {
 
         for (arg0, name) in cases {
             assert_eq!(invoked_as(Some(OsStr::new(arg0))), name, "{arg0}");
+        }
+    }
+
+    #[test]
+    fn a_launcher_says_the_name_its_user_types() {
+        use std::ffi::OsStr;
+        let started = Some(OsStr::new("/home/me/.local/share/acton-ai-dev/acton-ai"));
+
+        assert_eq!(named(None, started), "acton-ai");
+        assert_eq!(
+            named(Some(OsStr::new("acton-ai-dev")), started),
+            "acton-ai-dev"
+        );
+        // The name is repeated only as it was given: one word to type.
+        // Anything else, a path included, gives way to how it was started.
+        for given in [
+            "",
+            "my agent",
+            "/usr/bin/acton-ai-dev",
+            "x\u{1b}[2Krm",
+            "a;b",
+            "dev.exe",
+        ] {
+            assert_eq!(
+                named(Some(OsStr::new(given)), started),
+                "acton-ai",
+                "{given:?}"
+            );
         }
     }
 
