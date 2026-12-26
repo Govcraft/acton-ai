@@ -105,6 +105,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
 
+**Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
+
 ### What a turn took
 
 The interactive chat keeps a record of every turn and says so on the line under it:

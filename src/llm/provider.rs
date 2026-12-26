@@ -1387,6 +1387,7 @@ fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
         | acton_llm::LLMErrorKind::InvalidRequest { .. }
         | acton_llm::LLMErrorKind::ModelOverloaded { .. }
         | acton_llm::LLMErrorKind::PlanLimitReached { .. }
+        | acton_llm::LLMErrorKind::QuotaExhausted { .. }
         | acton_llm::LLMErrorKind::PlanNotEligible { .. }
         | acton_llm::LLMErrorKind::SignInRequired { .. } => RoundOutcome::NotServed,
         _ => RoundOutcome::Unknown,
@@ -1525,6 +1526,9 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
             "your ChatGPT plan has no usage left for now; see {} for when it resets",
             acton_llm::CHATGPT_USAGE_URL
         ),
+        Kind::QuotaExhausted { .. } => "the provider says the account has no quota left; \
+            check the plan and billing of the account this key belongs to"
+            .to_string(),
         Kind::PlanNotEligible { message } => {
             format!("this ChatGPT account cannot use its plan in other apps: {message}")
         }
