@@ -36,9 +36,9 @@
 
 use super::bench::{self, Trial, Trials};
 use super::case::RecordedTurn;
-use super::dataset::Case;
 use super::results::Scored;
 use super::trial::Work;
+use crate::case::Case;
 use crate::cli::commands::run_job::{AsRecorded, Beside, JobPlan, JobSetup, CHAT_JOB};
 use crate::cli::commands::sampling::SamplingArgs;
 use crate::cli::error::CliError;
@@ -79,11 +79,11 @@ impl Rerun {
     /// Makes the case from the turn's record, with `expect` as its check
     /// when there is one.
     pub(crate) fn of(turn: &RecordedTurn, expect: Option<&Value>) -> Result<Self, String> {
-        let (case, live) = turn.as_a_case(expect)?;
+        let made = turn.as_a_case(expect)?;
         Ok(Self {
-            checked: !case.expect.is_empty(),
-            case,
-            live,
+            checked: !made.case.expect.is_empty(),
+            case: made.case,
+            live: made.origin.live_tools,
         })
     }
 }

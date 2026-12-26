@@ -879,7 +879,6 @@ pub async fn execute<'a>(
                         Ok(here) if here == trust.workspace => PathBuf::from("cases.jsonl"),
                         _ => trust.workspace.join("cases.jsonl"),
                     },
-                    keys: provider_keys.clone(),
                     suggest: defaults.suggestions.unwrap_or(true),
                     again: Some(again.clone()),
                 },
