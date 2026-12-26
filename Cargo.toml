@@ -121,6 +121,10 @@ chrono = "0.4.43"
 # Built-in tools
 glob = "0.3"
 regex = "1"
+# Ranks file names against what was typed after `@`. MPL-2.0.
+nucleo-matcher = { version = "0.3.1", default-features = false, features = ["unicode-normalization", "unicode-casefold"] }
+# Tells whether two paths or open files are one file.
+same-file = "1"
 url = "2.5.9"
 
 agent-skills = "0.2.0"

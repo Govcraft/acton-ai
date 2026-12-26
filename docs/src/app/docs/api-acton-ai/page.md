@@ -739,6 +739,35 @@ if let Some(next) = queue.pop() {
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
 
+### Pointing at a file with `@`
+
+`acton_ai::mention` lists a project's files while a person types, and sends the pictures they name. `ProjectFiles` is an actor for one folder. It walks and ranks beside its mailbox, so typing never waits for it:
+
+```rust
+use acton_ai::mention::{mention_at, FindFiles, PrepareMessage, ProjectFiles, StopFinding};
+
+// `panel` is your actor that draws the list. It handles `FilesFound`.
+let config = runtime.project_files().showing_to(&panel);
+let files = ProjectFiles::start(&mut actors, config).await;
+
+// After each keystroke. `cursor` is a byte offset into `text`.
+match mention_at(&text, cursor) {
+    Some(mention) => files.send(FindFiles { typed: mention.typed, at_most: 12 }).await,
+    None => files.send(StopFinding).await,
+}
+
+// Before sending.
+let ready = files.ask(PrepareMessage { text }).await?;
+conversation.send(ready.content).await?;
+```
+
+- **A match** has `shown`, which is safe to draw, and `insert`, which replaces the mention's `range`: `@src/main.rs`, or `@"my notes.md"` for a name with a space. `letters` says which characters of `shown` matched.
+- **A folder's `insert`** ends in `/` with no closing quote. Ask again after putting it in, and the list shows what is inside. After a file, close the list and add a space.
+- **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.
+- **Left out:** what git ignores, cache folders, links to folders, and whatever the file tools refuse. A file that an ignore rule matches is left out even if git tracks it. The person can still type its path.
+- **Only the path is sent.** The model reads the file with its tools. A picture goes along as a picture, up to 20 MB, and `left_out` names each one that did not with the reason. A name with no file behind it stays text.
+- **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take, so tell the person when that happens.
+
 ## Common patterns
 
 ### Minimal setup with Ollama

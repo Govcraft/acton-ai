@@ -95,6 +95,7 @@ pub mod llm;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+pub mod mention;
 pub mod messages;
 mod owner_only;
 pub mod policy;

@@ -122,3 +122,5 @@ devices/agent/run.sh native
 See the [development setup](https://govcraft.github.io/acton-ai/docs/development-setup). Please [open an issue](https://github.com/Govcraft/acton-ai/issues) to discuss substantial changes before sending a pull request.
 
 The [acton-ai crate](https://crates.io/crates/acton-ai) is published under the [MIT license](https://github.com/Govcraft/acton-ai/blob/main/LICENSE-MIT).
+
+A built binary contains two crates under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/), both unchanged. Their source is on crates.io: [nucleo-matcher](https://crates.io/crates/nucleo-matcher) and [option-ext](https://crates.io/crates/option-ext).

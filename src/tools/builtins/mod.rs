@@ -82,6 +82,8 @@ mod list_directory;
 mod public_only;
 mod read_file;
 mod search;
+
+pub(crate) use search::has_cache_tag;
 mod update_plan;
 mod web_fetch;
 mod web_search;
