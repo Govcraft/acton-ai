@@ -30,6 +30,23 @@ pub(crate) struct Context {
     /// started with, as they are shown. A request that sets neither is
     /// sent with these, so a running chat cannot go back to sending none.
     pub(crate) started_with: Vec<(Id, String)>,
+    /// What a chat needs to know of each provider to say what moving to
+    /// it means. Empty outside a chat.
+    pub(crate) providers: Vec<ProviderFacts>,
+}
+
+/// A configured provider, as a chat that may move to it sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderFacts {
+    pub(crate) name: String,
+    pub(crate) model: String,
+    /// The size of its model's context window, when it is known.
+    pub(crate) window: Option<usize>,
+    /// Where requests go when that is not this machine or a private
+    /// network: the host, as a person would recognise it.
+    pub(crate) hosted_at: Option<String>,
+    /// Whether its requests carry a reasoning effort.
+    pub(crate) takes_effort: bool,
 }
 
 /// A change that takes away something that holds the model back.
@@ -173,6 +190,17 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
             .find(|choice| choice.value.eq_ignore_ascii_case(text))
             // Names of providers keep the case they were written in.
             .map(|choice| Wanted::Word(choice.value.clone()))
+            // A provider can be named by its model, when only one has it.
+            .or_else(|| {
+                let mut with_model = choices
+                    .iter()
+                    .filter(|choice| entry.id == Id::Provider && choice.note == text);
+                let only = with_model.next()?;
+                with_model
+                    .next()
+                    .is_none()
+                    .then(|| Wanted::Word(only.value.clone()))
+            })
             .or_else(|| {
                 let switch = choices.iter().any(|choice| choice.value == "on");
                 match lowered.as_str() {
@@ -319,6 +347,61 @@ impl Sheet {
         })
     }
 
+    /// What a person is told before a running chat moves to another
+    /// provider, when the move does more than change who answers. `None`
+    /// when it does not, or outside a chat, where nothing moves.
+    fn moving(&self, to: &str, keep: Keep) -> Option<Loosening> {
+        if !self.in_chat {
+            return None;
+        }
+        let facts = |name: &str| self.context.providers.iter().find(|p| p.name == name);
+        let (now, next) = (facts(&self.context.provider)?, facts(to)?);
+        let mut means = Vec::new();
+        // The conversation so far leaves the machine with the next message.
+        if let (None, Some(host)) = (&now.hosted_at, &next.hosted_at) {
+            means.push(format!(
+                "Your next message sends this whole conversation to {host}. Until now it \
+                 stayed on this machine or your own network."
+            ));
+        }
+        if let (Some(has), Some(gets)) = (now.window, next.window) {
+            if gets < has {
+                means.push(format!(
+                    "{} has room for {} tokens, less than the {} this chat has now. A \
+                     conversation longer than that is summarised or cut to fit on your next \
+                     message.",
+                    next.model,
+                    super::catalog::grouped(gets as u64),
+                    super::catalog::grouped(has as u64),
+                ));
+            }
+        }
+        let effort = self.entry(Id::Effort).filter(|entry| {
+            matches!(
+                entry.source,
+                super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
+            )
+        });
+        if let (Some(effort), false) = (effort, next.takes_effort) {
+            means.push(format!(
+                "Reasoning effort {} is not sent to this provider. It is kept, and is sent \
+                 again when you move to a model that takes it.",
+                effort.shown
+            ));
+        }
+        if means.is_empty() {
+            return None;
+        }
+        means.push(match keep {
+            Keep::ThisChat => "This session remembers the choice. Nothing is saved.".to_string(),
+            Keep::Saved => "For this session and, saved, for every new chat.".to_string(),
+        });
+        Some(Loosening {
+            means,
+            word: to.to_string(),
+        })
+    }
+
     /// The new value as it would be typed, and as the list would show it.
     fn outcome(&self, entry: &Entry, wanted: &Wanted) -> (Option<String>, String) {
         let value = match wanted {
@@ -407,6 +490,9 @@ impl Sheet {
             }
             (Keep::Saved, false) => "Saved for every chat from now on.".to_string(),
         };
+        if entry.id == Id::Provider {
+            return self.moving(value?, keep);
+        }
         let means = match (entry.id, value) {
             (Id::Approval, Some("auto")) => {
                 let sandbox = match (context.sandboxed, &context.workspace) {
@@ -471,6 +557,7 @@ fn toml_value(wanted: &Wanted) -> toml::Value {
 fn live(id: Id, value: Option<&str>) -> Option<Live> {
     match id {
         Id::Approval => value?.parse().ok().map(Live::Approval),
+        Id::Provider => value.map(|name| Live::Provider(name.to_string())),
         Id::Effort => match value {
             None => Some(Live::Effort(None)),
             Some(level) => effort(level).map(|level| Live::Effort(Some(level))),
@@ -502,6 +589,91 @@ mod tests {
 
     fn in_chat() -> Sheet {
         sheet_of(FILE, Some(&running()))
+    }
+
+    /// Moving a running chat to another provider is said before it is
+    /// done when it does more than change who answers: the conversation
+    /// leaves the machine, the window gets smaller, or a setting of the
+    /// session's is not sent any more.
+    #[test]
+    fn a_move_to_another_provider_says_what_it_means_first() {
+        use super::super::catalog::tests::relist;
+        let relist = relist();
+        let mut sheet = sheet_of(FILE, Some(&relist.on("local")));
+        let provider = sheet.entry(Id::Provider).expect("listed");
+        assert_eq!(provider.when, When::AtOnce);
+
+        let moving = sheet
+            .propose("provider", "claude", Keep::ThisChat)
+            .expect("a configured provider");
+        assert_eq!(moving.live, Some(Live::Provider("claude".to_string())));
+        let said = moving.loosens.expect("it is said first");
+        assert_eq!(said.word, "claude");
+        assert_eq!(said.means.len(), 3, "{:#?}", said.means);
+        assert!(
+            said.means[0].contains("sends this whole conversation to the anthropic service"),
+            "{}",
+            said.means[0]
+        );
+        assert!(
+            said.means[1].contains("room for 64,000 tokens, less than the 131,072"),
+            "{}",
+            said.means[1]
+        );
+        assert!(said.means[2].contains("This session remembers the choice"));
+
+        // By its model's name too, when only one provider has it.
+        let by_model = sheet
+            .propose("provider", "claude-opus-5-6", Keep::ThisChat)
+            .expect("the model names its provider");
+        assert_eq!(by_model.value.as_deref(), Some("claude"));
+
+        // An effort the session set is not sent to a provider that takes
+        // none, and the person hears that before the move.
+        let high = sheet
+            .propose("effort", "high", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&high, Keep::ThisChat);
+        let said = sheet
+            .propose("provider", "claude", Keep::ThisChat)
+            .expect("a configured provider")
+            .loosens
+            .expect("it is said first");
+        assert!(
+            said.means
+                .iter()
+                .any(|line| line.contains("Reasoning effort high is not sent")),
+            "{:#?}",
+            said.means
+        );
+
+        // Outside a chat nothing moves: it is a saved default like any other.
+        let outside = sheet_of(FILE, None);
+        let saved = outside
+            .propose("provider", "claude", Keep::Saved)
+            .expect("a configured provider");
+        assert_eq!((saved.live, saved.loosens), (None, None));
+    }
+
+    /// From a hosted model to one on this machine, with room to spare,
+    /// there is nothing to warn of.
+    #[test]
+    fn a_move_that_only_changes_who_answers_needs_no_word() {
+        use super::super::catalog::tests::relist;
+        let relist = relist();
+        let mut chat = relist.on("claude");
+        chat.remembered.provider = Some("claude".to_string());
+        let sheet = sheet_of(FILE, Some(&chat));
+        let provider = sheet.entry(Id::Provider).expect("listed");
+        assert_eq!(
+            (provider.shown.as_str(), provider.source.shown().as_str()),
+            ("claude", "this session")
+        );
+        let back = sheet
+            .propose("provider", "local", Keep::ThisChat)
+            .expect("a configured provider");
+        assert_eq!(back.loosens, None);
+        assert_eq!(back.live, Some(Live::Provider("local".to_string())));
     }
 
     /// The file after a proposal's edits.

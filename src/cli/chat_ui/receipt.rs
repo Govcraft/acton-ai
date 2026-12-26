@@ -352,7 +352,7 @@ fn row(label: &str, said: Line) -> Line {
 /// The tokens of a turn in full, as a record is read: `14,210 in · 1,932
 /// out`, or `23,480 in (21,172 from cache) · 310 out` when a provider read
 /// part of the prompt from its cache.
-fn tokens(usage: &Usage) -> String {
+pub(super) fn tokens(usage: &Usage) -> String {
     // "In" is everything the model was sent. A provider counts what it
     // read from its cache apart, and left out, the figure would read as a
     // prompt a fraction of its size.
