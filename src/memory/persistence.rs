@@ -581,8 +581,8 @@ pub enum SchemaState {
 ///
 /// For an application that wants to know, before it launches the store,
 /// whether opening the database will upgrade it: on
-/// [`SchemaState::Behind`] it can copy the database first, with `VACUUM INTO`
-/// or after a checkpoint, since a plain copy of the file can miss what is
+/// [`SchemaState::Behind`] it can copy the database first, with
+/// [`backup_database`], since a plain copy of the file can miss what is
 /// still in the `-wal` file beside it. A database that is
 /// not there is not created.
 ///
@@ -622,6 +622,93 @@ pub async fn schema_state(config: &PersistenceConfig) -> Result<SchemaState, Per
             found: found.min(SCHEMA_VERSION.saturating_sub(1)),
         },
     })
+}
+
+/// Copies a session database to `to`, as it is, without opening the store.
+///
+/// For an application that found [`SchemaState::Behind`] and wants the
+/// database as it was before opening it upgrades it. The copy is made by
+/// SQLite itself (`VACUUM INTO`), so it holds what is still in the `-wal`
+/// file beside the database, which a copy of the file alone can miss, and
+/// it is one whole file with no companions. The source is only read: its
+/// schema is not set up or upgraded.
+///
+/// The copy is readable and writable by its owner only, since it holds
+/// whole chats. Nothing is written over: `to` must not exist.
+///
+/// # Errors
+///
+/// Returns an error when there is no database file to copy (an in-memory
+/// database, a `file:` name, or a path with nothing at it), when `to`
+/// already exists or cannot be created, and when the database cannot be
+/// opened or read, also because another process holds it for longer than
+/// the wait. After an error nothing is left at `to` that was not there
+/// before.
+pub async fn backup_database(
+    config: &PersistenceConfig,
+    to: &Path,
+) -> Result<(), PersistenceError> {
+    const BACKUP: &str = "back up the database";
+    if config.is_in_memory()
+        || config.db_path.starts_with("file:")
+        || !Path::new(&config.db_path).exists()
+    {
+        return Err(PersistenceError::database_open(
+            &config.db_path,
+            "there is no database file here to copy",
+        ));
+    }
+    // Made here, empty and private, and only if nothing is there: SQLite
+    // writes into an empty file, so the copy is never anyone else's to
+    // read and never replaces a file.
+    owner_only::options()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|error| {
+            let why = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "there is already a file there, and it was left as it is".to_string()
+            } else {
+                error.to_string()
+            };
+            PersistenceError::query_failed(
+                BACKUP,
+                format!("cannot write the copy to {}: {why}", to.display()),
+            )
+        })?;
+
+    let copied = copy_into(config, to).await;
+    if copied.is_err() {
+        // The empty file made above is this call's own to take away.
+        let _ = std::fs::remove_file(to);
+    }
+    copied
+}
+
+/// The copy itself, into the empty file [`backup_database`] made.
+async fn copy_into(config: &PersistenceConfig, to: &Path) -> Result<(), PersistenceError> {
+    let db = libsql::Builder::new_local(&config.db_path)
+        .build()
+        .await
+        .map_err(|e| PersistenceError::database_open(&config.db_path, e.to_string()))?;
+    let conn = db
+        .connect()
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+    conn.busy_timeout(BUSY_WAIT)
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+    let target = to.to_str().ok_or_else(|| {
+        PersistenceError::query_failed(
+            "back up the database",
+            format!("{} is not a name SQLite can be given", to.display()),
+        )
+    })?;
+    conn.execute("VACUUM INTO ?1", [target])
+        .await
+        .map_err(|e| {
+            PersistenceError::query_failed("back up the database", e.to_string())
+                .in_database(&config.db_path)
+        })?;
+    Ok(())
 }
 
 /// Initializes the database schema.
@@ -4384,5 +4471,122 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(versions(&conn).await, [i64::from(SCHEMA_VERSION)]);
         assert!(!table_columns(&conn, "turn_notes").await.unwrap().is_empty());
         assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Current);
+    }
+
+    /// The whole use: an app finds a database an older build left, copies
+    /// it, and only then opens the store, which upgrades the original.
+    #[tokio::test]
+    async fn an_older_database_is_copied_as_it_was_before_it_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+        let older = i64::from(SCHEMA_VERSION) - 1;
+        // A connection that stays open, as another run's would, so what it
+        // wrote may still be in the journal beside the file.
+        let db = open_database(&config).await.unwrap();
+        let held = db.connect().unwrap();
+        {
+            let (_db, _conn) = connect(&config).await.unwrap();
+        }
+        held.execute("UPDATE schema_version SET version = ?1", [older])
+            .await
+            .unwrap();
+        held.execute("DROP TABLE turn_notes", ()).await.unwrap();
+        held.execute("CREATE TABLE kept (word TEXT)", ())
+            .await
+            .unwrap();
+        held.execute("INSERT INTO kept (word) VALUES ('still here')", ())
+            .await
+            .unwrap();
+
+        let copy = dir.path().join("chats.before-upgrade.db");
+        backup_database(&config, &copy).await.expect("copied");
+
+        // The source was only read.
+        assert_eq!(
+            schema_state(&config).await.unwrap(),
+            SchemaState::Behind {
+                found: SCHEMA_VERSION - 1
+            }
+        );
+        // The copy is one whole file with the older schema and the data.
+        let copied = PersistenceConfig::new(copy.to_string_lossy());
+        assert_eq!(
+            schema_state(&copied).await.unwrap(),
+            SchemaState::Behind {
+                found: SCHEMA_VERSION - 1
+            }
+        );
+        {
+            let db = libsql::Builder::new_local(&copy).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            assert_eq!(versions(&conn).await, [older]);
+            let mut rows = conn.query("SELECT word FROM kept", ()).await.unwrap();
+            let row = rows.next().await.unwrap().expect("the row came along");
+            assert_eq!(row.get::<String>(0).unwrap(), "still here");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the copy holds whole chats");
+        }
+
+        // Opening the store upgrades the original and leaves the copy.
+        drop(held);
+        drop(db);
+        let (_db, conn) = connect(&config).await.unwrap();
+        assert_eq!(versions(&conn).await, [i64::from(SCHEMA_VERSION)]);
+        assert_eq!(
+            schema_state(&copied).await.unwrap(),
+            SchemaState::Behind {
+                found: SCHEMA_VERSION - 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backup_writes_over_nothing_and_leaves_nothing_behind_when_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+        {
+            let (_db, _conn) = connect(&config).await.unwrap();
+        }
+
+        // A file that is there stays as it is, also an empty one.
+        for already in [&b"somebody's notes"[..], &b""[..]] {
+            let taken = dir.path().join("taken.db");
+            std::fs::write(&taken, already).unwrap();
+            let refused = backup_database(&config, &taken).await.expect_err("refused");
+            assert!(
+                refused.to_string().contains("already a file there"),
+                "{refused}"
+            );
+            assert_eq!(std::fs::read(&taken).unwrap(), already);
+            std::fs::remove_file(&taken).unwrap();
+        }
+
+        // Nothing to copy: no file is made for it.
+        let copy = dir.path().join("copy.db");
+        for nothing in [
+            PersistenceConfig::in_memory(),
+            PersistenceConfig::new(dir.path().join("absent.db").to_string_lossy()),
+        ] {
+            assert!(backup_database(&nothing, &copy).await.is_err());
+            assert!(!copy.exists());
+        }
+        assert!(!dir.path().join("absent.db").exists());
+
+        // A source that is not a database: the copy it started is removed.
+        let damaged = dir.path().join("damaged.db");
+        std::fs::write(&damaged, vec![0x5a_u8; 8192]).unwrap();
+        let config = PersistenceConfig::new(damaged.to_string_lossy());
+        assert!(backup_database(&config, &copy).await.is_err());
+        assert!(!copy.exists());
+
+        // A folder that is not there.
+        let nowhere = dir.path().join("no-such-folder").join("copy.db");
+        assert!(backup_database(&config, &nowhere).await.is_err());
     }
 }

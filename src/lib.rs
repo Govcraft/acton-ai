@@ -90,6 +90,7 @@ pub mod memory;
 pub mod messages;
 mod owner_only;
 pub mod policy;
+pub mod project;
 pub mod prompt;
 pub mod providers;
 pub mod record;
