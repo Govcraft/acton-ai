@@ -1,6 +1,6 @@
 [package]
 name = "acton-ai"
-version = "0.43.0"
+version = "0.44.0-dev"
 rust-version = "1.91"
 edition = "2021"
 description = "Rust framework and CLI for building AI agents with supervised tool calls, MCP, and structured output"
