@@ -65,8 +65,8 @@ pub mod refusal {
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!(
-            "The user declined this `{tool}` call, so it did not run and nothing was \
-             changed. If you said it was done, tell them it was not. Do not retry it \
+            "The user declined this `{tool}` call, so it did not run and changed \
+             nothing. If you said it was done, tell them it was not. Do not retry it \
              unless they ask. Continue another way, or ask them what to do instead."
         )
     }
