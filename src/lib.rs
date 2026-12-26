@@ -101,6 +101,7 @@ pub mod prompt;
 pub mod providers;
 pub mod record;
 pub mod safe_defaults;
+pub mod session;
 pub mod shell;
 pub use prompt::portable;
 pub mod stream;
