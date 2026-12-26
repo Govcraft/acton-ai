@@ -384,6 +384,9 @@ pub(crate) struct Kept {
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
+    /// Which of the runtime's limits follow the configuration while it
+    /// runs: windows, summaries, round limits.
+    pub(crate) limits_live: crate::config::list::LimitsLive,
 }
 
 impl Kept {
@@ -395,6 +398,7 @@ impl Kept {
             save_to: None,
             turns: None,
             caps_live: false,
+            limits_live: crate::config::list::LimitsLive::default(),
         }
     }
 }
@@ -426,6 +430,8 @@ pub(crate) struct ConfigKeeper {
     by_program: BTreeSet<Vec<String>>,
     /// Whether a change to a cap counts at once.
     caps_live: bool,
+    /// Which limits follow a change at once.
+    limits_live: crate::config::list::LimitsLive,
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -513,6 +519,7 @@ impl ConfigKeeper {
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
+        keeper.model.limits_live = kept.limits_live;
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
@@ -819,6 +826,7 @@ impl ConfigKeeper {
             this_run: self.this_run.clone(),
             by_program: self.by_program.clone(),
             caps_live: self.caps_live,
+            limits_live: self.limits_live,
         }
     }
 
@@ -958,6 +966,7 @@ struct View {
     this_run: BTreeSet<Vec<String>>,
     by_program: BTreeSet<Vec<String>>,
     caps_live: bool,
+    limits_live: crate::config::list::LimitsLive,
 }
 
 /// What the file at `path` says, with its credentials taken out. `None`
@@ -1007,6 +1016,7 @@ impl View {
                 this_run: &self.this_run,
                 by_program: &self.by_program,
                 caps_live: self.caps_live,
+                limits_live: self.limits_live,
                 is_set: &is_set,
             }),
         }

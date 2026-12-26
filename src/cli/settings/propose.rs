@@ -317,7 +317,10 @@ impl Sheet {
         // chat every change is a saved one.
         // Nor one the runtime takes from the saved configuration only.
         let cap = matches!(entry.id, Id::SpendCap | Id::TokenCap);
-        if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap) {
+        // What the runtime follows from the saved configuration by itself.
+        let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
+        if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap || limit)
+        {
             return Err(Refusal::NeedsSaving { name: entry.name });
         }
 
@@ -402,7 +405,10 @@ impl Sheet {
                 .filter(|_| self.in_chat && held.is_none())
                 // A cap changes under a chat whose runtime follows the
                 // configuration's caps.
-                .or((cap && self.in_chat && entry.when == When::AtOnce).then_some(Live::Caps)),
+                .or((cap && self.in_chat && entry.when == When::AtOnce).then_some(Live::Caps))
+                // So does a limit under a chat whose runtime follows the
+                // configuration's limits.
+                .or((limit && self.in_chat && entry.when == When::AtOnce).then_some(Live::Limits)),
             loosens: self.loosening(entry, value.as_deref(), &to, keep),
             to,
             value,

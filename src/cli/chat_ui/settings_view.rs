@@ -686,6 +686,7 @@ approval = "ask"
             windows: Vec::new(),
             signed_in: None,
             caps_live: false,
+            limits_live: crate::config::list::LimitsLive::default(),
         };
         sheet(
             Launch {

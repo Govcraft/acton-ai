@@ -279,6 +279,20 @@ pub struct FileDifferences {
     pub unreadable: Option<String>,
 }
 
+/// Which of a runtime's limits follow the configuration while it runs.
+/// The rest was fixed in code, on the builder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LimitsLive {
+    /// Each provider's context window.
+    pub(crate) windows: bool,
+    /// Whether a long history is summarized, and when.
+    pub(crate) summaries: bool,
+    /// How many rounds a turn may take.
+    pub(crate) tool_rounds: bool,
+    /// How many rounds in a row a turn may repeat itself.
+    pub(crate) repeated_rounds: bool,
+}
+
 /// What the list is read from.
 pub(crate) struct Facts<'a> {
     /// The configuration in force.
@@ -295,6 +309,9 @@ pub(crate) struct Facts<'a> {
     /// Whether the runtime's caps follow the configuration while it
     /// runs.
     pub(crate) caps_live: bool,
+    /// Which of the runtime's limits follow the configuration while it
+    /// runs.
+    pub(crate) limits_live: LimitsLive,
     /// Whether an environment variable holds something.
     pub(crate) is_set: &'a dyn Fn(&str) -> bool,
 }
@@ -674,6 +691,16 @@ impl Facts<'_> {
         }
     }
 
+    /// When a change to a limit counts: at once where the runtime's
+    /// limits keeper follows it, for the turns that start afterwards.
+    const fn limit_when(live: bool) -> SettingWhen {
+        if live {
+            SettingWhen::AtOnce
+        } else {
+            SettingWhen::NextStart
+        }
+    }
+
     fn default_provider(&self, names: &[String]) -> SettingEntry {
         let key = key(["default_provider"]);
         let choices = names
@@ -937,7 +964,7 @@ impl Facts<'_> {
                     least: 1024,
                     most: 100_000_000,
                 },
-                when: SettingWhen::NextStart,
+                when: Self::limit_when(self.limits_live.windows),
                 resets: true,
             },
             Some(mark),
@@ -1011,7 +1038,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
                 "an extra request to the model writes the summary",
                 "the oldest messages are left out",
             ),
-            when: SettingWhen::NextStart,
+            when: Facts::limit_when(facts.limits_live.summaries),
             resets: true,
         },
         None,
@@ -1058,7 +1085,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
                 least: 1,
                 most: 100_000,
             },
-            when: SettingWhen::NextStart,
+            when: Facts::limit_when(facts.limits_live.tool_rounds),
             resets: true,
         },
         None,

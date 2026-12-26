@@ -805,7 +805,7 @@ pub struct SkillsFileConfig {
 ///
 /// Per-provider `context_window_tokens` on `[providers.<name>]` overrides
 /// `max_tokens` here for runtimes whose default provider sets it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextFileConfig {
     /// Global default token budget. Overridden by per-provider
     /// `context_window_tokens` when the active provider sets it.

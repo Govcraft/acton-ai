@@ -115,8 +115,13 @@ pub fn plan_resume(
         )));
     }
 
+    // A record written before the round ceiling was left out of the
+    // fingerprint names its turn with it, and is the same turn under the
+    // ceiling it was written with.
     let fingerprint = TurnFingerprint::of(inputs);
-    if fingerprint != record.fingerprint {
+    if fingerprint != record.fingerprint
+        && TurnFingerprint::with_round_ceiling(inputs) != record.fingerprint
+    {
         return Err(refuse(CheckpointError::inputs_changed(
             record.fingerprint.as_str(),
             fingerprint.as_str(),
@@ -610,15 +615,51 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_round_ceiling_refuses_before_it_can_look_exhausted() {
-        // `max_tool_rounds` is part of the fingerprint, so raising it to make
-        // room is refused as an input change rather than silently honoured.
+    fn a_raised_round_ceiling_lets_a_turn_that_spent_its_rounds_go_on() {
+        // What `RoundsExhausted` tells the caller to do. The ceiling is not
+        // part of the fingerprint, so the same turn resumes under it.
         let tools = tool_names();
         let mut record = in_progress(&tools);
         record.rounds_completed = 8;
         let mut roomier = inputs(&tools);
         roomier.max_tool_rounds = 16;
 
+        assert!(matches!(
+            plan_resume(Some(&record), &roomier).unwrap(),
+            ResumePlan::Resume { .. }
+        ));
+    }
+
+    #[test]
+    fn a_lowered_round_ceiling_holds_what_was_spent_against_it() {
+        let tools = tool_names();
+        let mut record = in_progress(&tools);
+        record.rounds_completed = 5;
+        let mut tighter = inputs(&tools);
+        tighter.max_tool_rounds = 4;
+
+        assert!(matches!(
+            plan_resume(Some(&record), &tighter).unwrap_err().kind(),
+            CheckpointErrorKind::RoundsExhausted {
+                rounds_completed: 5,
+                max_tool_rounds: 4,
+            }
+        ));
+    }
+
+    #[test]
+    fn a_record_fingerprinted_with_its_ceiling_resumes_under_that_ceiling() {
+        // Records written before the ceiling was left out.
+        let tools = tool_names();
+        let mut record = in_progress(&tools);
+        record.fingerprint = TurnFingerprint::with_round_ceiling(&inputs(&tools));
+
+        assert!(matches!(
+            plan_resume(Some(&record), &inputs(&tools)).unwrap(),
+            ResumePlan::Resume { .. }
+        ));
+        let mut roomier = inputs(&tools);
+        roomier.max_tool_rounds = 16;
         assert!(matches!(
             plan_resume(Some(&record), &roomier).unwrap_err().kind(),
             CheckpointErrorKind::InputsChanged { .. }

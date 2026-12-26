@@ -236,6 +236,10 @@ pub(crate) enum Live {
     /// A cap, which the runtime's accountant takes from the saved
     /// configuration by itself. The chat has nothing more to do.
     Caps,
+    /// A context window, the summaries or the tool rounds, which the
+    /// runtime's limits keeper takes from the saved configuration by
+    /// itself, for the turns that start afterwards.
+    Limits,
 }
 
 /// Every setting, and the file a saved change goes to.

@@ -539,3 +539,124 @@ async fn a_size_the_model_cannot_have_leaves_a_running_provider_its_window() {
     assert_eq!(windows_named(&machine), [json!(16_384), json!(16_384)]);
     ai.shutdown().await.unwrap();
 }
+
+// =============================================================================
+// A window set while the runtime runs
+// =============================================================================
+
+/// Hears what the limits keeper says about a window and hands it to the
+/// test: that it changed, or that the provider keeps the one it had.
+#[acton_actor]
+struct Listener {
+    changed: Option<tokio::sync::mpsc::UnboundedSender<LimitsChanged>>,
+    kept: Option<tokio::sync::mpsc::UnboundedSender<WindowKept>>,
+}
+
+type Hears<T> = tokio::sync::mpsc::UnboundedReceiver<T>;
+
+async fn listen(ai: &ActonAI) -> (ActorHandle, Hears<LimitsChanged>, Hears<WindowKept>) {
+    let (changed, hears_changed) = tokio::sync::mpsc::unbounded_channel();
+    let (kept, hears_kept) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<Listener>();
+    listener.model.changed = Some(changed);
+    listener.model.kept = Some(kept);
+    listener.mutate_on_sync::<LimitsChanged>(|actor, envelope| {
+        if let Some(changed) = &actor.model.changed {
+            let _ = changed.send(envelope.message().clone());
+        }
+    });
+    listener.mutate_on_sync::<WindowKept>(|actor, envelope| {
+        if let Some(kept) = &actor.model.kept {
+            let _ = kept.send(envelope.message().clone());
+        }
+    });
+    listener.handle().subscribe::<LimitsChanged>().await;
+    listener.handle().subscribe::<WindowKept>().await;
+    (listener.start().await, hears_changed, hears_kept)
+}
+
+async fn set_window(ai: &ActonAI, tokens: i64) {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+    let outcome = ai
+        .change_settings(ChangeSettings::for_this_run(
+            [SettingChange::set(
+                ["providers", "local", "context_window_tokens"],
+                tokens,
+            )],
+            Caller::Person,
+        ))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(outcome, SettingsOutcome::Changed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_set_while_running_is_loaded_and_named_from_the_next_request() {
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("one"), says("two")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    assert!(ai.windows_follow_configuration());
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    let (listener, mut changed, _kept) = listen(&ai).await;
+
+    set_window(&ai, 32_768).await;
+    // The server is asked from a task. The window moves when it has
+    // loaded the model with the new one.
+    let heard = changed.recv().await.expect("the limits changed");
+    assert_eq!(heard.windows, ["local"]);
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 32_768);
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::ProviderSetting)
+    );
+    assert_eq!(loads(&machine), [None, Some(16_384), Some(32_768)]);
+
+    assert_eq!(ai.prompt("second").collect().await.unwrap().text, "two");
+    assert_eq!(windows_named(&machine), [json!(16_384), json!(32_768)]);
+
+    listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_window_set_while_running_that_does_not_fit_leaves_the_one_in_use() {
+    let (root, machine) = ollama(4_096, 16_384, vec![says("one")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    let (listener, _changed, mut kept) = listen(&ai).await;
+
+    set_window(&ai, 65_536).await;
+    let heard = kept.recv().await.expect("the window was kept");
+    assert_eq!(heard.provider, "local");
+    assert!(
+        heard.reason.contains("insufficient memory"),
+        "the server's words: {}",
+        heard.reason
+    );
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 16_384);
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::Server)
+    );
+
+    // The model still answers, in the window it was loaded with.
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    assert_eq!(windows_named(&machine), [json!(16_384)]);
+
+    listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
