@@ -303,6 +303,8 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 - `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.
 
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
+- `ActonAIErrorKind` has another new variant, `SignInRequired { provider, reason }`. A turn on a single provider whose sign-in is missing or has ended, such as a ChatGPT plan nobody is signed in to, now fails with it where it failed with `ProviderError`. Test for it with `ActonAIError::is_sign_in_required` and ask the person to sign in again: no retry helps. In a failover chain the round still passes to the next provider.
+- `LLMStreamEnd` has a new public field, `sign_in_required`. Add `sign_in_required: false` if you build the message with a struct literal.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
 - `ActonAIBuilder::spend_on(&other)` launches a runtime that keeps no books of its own: its requests are counted by `other`'s accountant against `other`'s budget. For a runtime that does part of another's work in the same process.
