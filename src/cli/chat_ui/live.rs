@@ -1476,7 +1476,10 @@ impl Chat<'_> {
             .and_then(std::path::Path::parent)
             .unwrap_or(&records.directory)
             .join("again")
-            .join(turn.id());
+            .join(turn.id())
+            // Each `/again` keeps its own records, in the order they
+            // were made.
+            .join(again::batch());
         // From here Ctrl+C stops the runs, and does not leave the chat.
         self.screen.send(Working).await;
         let (stop, stopped) = watch::channel(false);
@@ -1500,7 +1503,7 @@ impl Chat<'_> {
             tokio::select! {
                 finished = &mut running => break finished,
                 Some(run) = comes_in.recv() => {
-                    self.say(vec![super::again::row(&run, checked)]).await;
+                    self.say(super::again::row(&run, checked)).await;
                 }
                 signal = heard.recv(), if !stopping => match signal {
                     Some(Signal::Interrupt) => {
@@ -1520,7 +1523,7 @@ impl Chat<'_> {
         };
         // Rows that came in as the last run did.
         while let Ok(run) = comes_in.try_recv() {
-            self.say(vec![super::again::row(&run, checked)]).await;
+            self.say(super::again::row(&run, checked)).await;
         }
         // The runs' spend is on this chat's books.
         self.screen
@@ -1602,6 +1605,7 @@ impl Chat<'_> {
                 Some(proposed) if proposed.turn == turn.id() => {
                     self.keep(turn, Some(proposed.check.id), proposed.check.expect)
                         .await
+                        .1
                 }
                 _ => vec![Line::dim(
                     "  Nothing is proposed for the last turn. /case asks the model for a check.",
@@ -1615,8 +1619,14 @@ impl Chat<'_> {
                         .take()
                         .filter(|proposed| proposed.turn == turn.id())
                         .map(|proposed| proposed.check.id);
-                    carried.check = Some((turn.id().to_string(), expect.clone()));
-                    self.keep(turn, id, expect).await
+                    // `/again` holds its runs to a check only once it is
+                    // kept.
+                    let checked = (turn.id().to_string(), expect.clone());
+                    let (kept, lines) = self.keep(turn, id, expect).await;
+                    if kept {
+                        carried.check = Some(checked);
+                    }
+                    lines
                 }
                 _ => vec![refused(
                     "After /case comes nothing, keep, or the checks as JSON, such as \
@@ -1770,17 +1780,23 @@ impl Chat<'_> {
         turn: RecordedTurn,
         id: Option<String>,
         expect: serde_json::Value,
-    ) -> Vec<Line> {
+    ) -> (bool, Vec<Line>) {
         let (dataset, keys) = (self.cases.dataset.clone(), self.cases.keys.clone());
         let id = id.filter(|id| !id.is_empty());
         let kept =
             on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, &keys)).await;
         match kept {
-            Ok(notes) => notes
-                .into_iter()
-                .map(|note| Line::dim(format!("  {note}")))
-                .collect(),
-            Err(why) => vec![refused(format!("The case was not kept: {why}"))],
+            Ok(notes) => (
+                true,
+                notes
+                    .into_iter()
+                    .map(|note| Line::dim(format!("  {note}")))
+                    .collect(),
+            ),
+            Err(why) => (
+                false,
+                vec![refused(format!("The case was not kept: {why}"))],
+            ),
         }
     }
 
