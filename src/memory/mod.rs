@@ -100,16 +100,18 @@ pub use persistence::{
 pub use persistence::{
     complete_entry, create_heartbeat_entry, create_session, delete_session, free_session_name,
     list_due_entries, list_entries_for_session, list_sessions, open_project_session,
-    project_sessions, resolve_project_session, resolve_session, save_session_turn, touch_session,
-    update_entry_after_run, update_session_metadata, HeartbeatEntry, NewProjectSession,
-    ProjectSession, SessionInfo, SessionTurn,
+    project_sessions, resolve_project_session, resolve_session, save_session_turn,
+    session_settings, touch_session, update_entry_after_run, update_session_metadata,
+    update_session_settings, HeartbeatEntry, NewProjectSession, ProjectSession, SessionInfo,
+    SessionTurn,
 };
 
 // Re-export session store messages
 pub use store::{
     ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions, LoadConversationHistory,
-    OpenProjectSession, ProjectSessionOpened, ResolveSession, SaveSessionTurn, SessionCreated,
-    SessionList, SessionResolved, SessionTurnSaved, TouchSession, UpdateSessionMetadata,
+    LoadSessionSettings, OpenProjectSession, ProjectSessionOpened, ResolveSession,
+    SaveSessionSettings, SaveSessionTurn, SessionCreated, SessionList, SessionResolved,
+    SessionSettingsLoaded, SessionTurnSaved, TouchSession, UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages
