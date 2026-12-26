@@ -40,6 +40,22 @@ pub enum ProviderType {
     /// reaches a model. [`build_client`](crate::build_client) cannot build
     /// one and says so.
     Custom,
+    /// OpenAI's Responses API, paid for by the ChatGPT plan of a person who
+    /// signed in with ChatGPT.
+    ///
+    /// This is OpenAI's route for open-source apps that run on the person's
+    /// own machine. A paid or remotely hosted product is not covered by it
+    /// and needs its own agreement with OpenAI.
+    ///
+    /// There is no API key: each request carries an access token from the
+    /// person's sign-in, which the application supplies as an
+    /// [`AccessTokens`](crate::AccessTokens) source to
+    /// [`ResponsesClient::new`](crate::ResponsesClient::new).
+    /// [`build_client`](crate::build_client) cannot build one and says so.
+    ChatGptPlan {
+        /// Base URL for the API, `https://api.openai.com/v1`.
+        base_url: String,
+    },
 }
 
 impl ProviderType {
@@ -92,10 +108,21 @@ impl ProviderType {
     #[must_use]
     pub fn openai() -> Self {
         Self::OpenAI {
-            base_url: "https://api.openai.com/v1".to_string(),
+            base_url: OPENAI_API_URL.to_string(),
+        }
+    }
+
+    /// OpenAI's Responses API on a signed-in person's ChatGPT plan.
+    #[must_use]
+    pub fn chatgpt_plan() -> Self {
+        Self::ChatGptPlan {
+            base_url: OPENAI_API_URL.to_string(),
         }
     }
 }
+
+/// Where OpenAI's API lives.
+const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
 /// Reasoning budget requested from a compatible OpenAI endpoint.
 /// Support depends on the model/server. Ollama maps `None` to disabled thinking.
@@ -675,6 +702,34 @@ impl ProviderConfig {
         }
     }
 
+    /// Creates a configuration for OpenAI's Responses API on a signed-in
+    /// person's ChatGPT plan. See [`ProviderType::ChatGptPlan`].
+    ///
+    /// The model is one the account lists, see
+    /// [`ResponsesClient::list_models`](crate::ResponsesClient::list_models).
+    /// The API key stays empty: the access token comes from the sign-in.
+    ///
+    /// This route does not let a request cap the length of a reply, so
+    /// [`max_tokens`](Self::max_tokens) is never sent. It still says how
+    /// much room a runtime keeps free for the reply.
+    ///
+    /// ```
+    /// use acton_llm::{ProviderConfig, ProviderType};
+    ///
+    /// let config = ProviderConfig::chatgpt_plan("gpt-5.2");
+    /// assert!(config.api_key.is_empty());
+    /// assert_eq!(config.provider_type, ProviderType::chatgpt_plan());
+    /// ```
+    #[must_use]
+    pub fn chatgpt_plan(model: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::chatgpt_plan(),
+            api_key: String::new(),
+            model: model.into(),
+            ..Self::openai("")
+        }
+    }
+
     /// Creates a configuration for a custom OpenAI-compatible endpoint.
     ///
     /// # Arguments
@@ -748,7 +803,9 @@ impl ProviderConfig {
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         match &mut self.provider_type {
-            ProviderType::OpenAI { base_url } => base_url.clone_from(&self.base_url),
+            ProviderType::OpenAI { base_url } | ProviderType::ChatGptPlan { base_url } => {
+                base_url.clone_from(&self.base_url);
+            }
             ProviderType::Ollama { base_url } => {
                 self.base_url = ollama_root(&self.base_url).to_string();
                 base_url.clone_from(&self.base_url);
