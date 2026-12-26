@@ -302,7 +302,8 @@ pub(super) fn garbled_end(argument: &str, text: &str, fields: &[&str]) -> Option
         "{argument} ends with `{tail}`, which is the start of this tool's next argument \
          and not text for the file: the call ran two arguments together, so nothing was \
          changed. Send the call again with {argument} holding only the text for the file \
-         and `{field}` as an argument of its own."
+         and `{field}` as an argument of its own. If the file really must end the text \
+         with `{tail}`, send this same call again and it will be applied."
     ))
 }
 

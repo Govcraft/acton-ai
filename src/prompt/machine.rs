@@ -38,8 +38,8 @@ use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
-    inject_context_state, mark_repeated_edit, mark_unchanged_plan, EDIT_FILE_TOOL,
-    GET_CONTEXT_REMAINING_TOOL,
+    inject_context_state, mark_repeated_edit, mark_sent_before, mark_unchanged_plan,
+    EDIT_FILE_TOOL, GET_CONTEXT_REMAINING_TOOL, WRITE_FILE_TOOL,
 };
 use crate::tools::plan::{plan_from_tool_result, Plan, UPDATE_PLAN_TOOL};
 use crate::types::CorrelationId;
@@ -993,6 +993,13 @@ impl TurnMachine {
         if call.name == EDIT_FILE_TOOL {
             call.arguments =
                 mark_repeated_edit(std::mem::take(&mut call.arguments), &self.messages);
+        }
+        if call.name == WRITE_FILE_TOOL {
+            call.arguments = mark_sent_before(
+                WRITE_FILE_TOOL,
+                std::mem::take(&mut call.arguments),
+                &self.messages,
+            );
         }
         let correlation_id = round.correlation_id.clone();
         self.phase = Phase::RunningTools(round);

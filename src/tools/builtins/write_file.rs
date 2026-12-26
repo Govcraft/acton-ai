@@ -29,7 +29,14 @@ struct WriteFileArgs {
     path: String,
     /// Content to write to the file
     content: String,
+    /// Set by the prompt loop, never by the model: how often this very
+    /// call has been made before in the turn.
+    #[serde(rename = "_sent_before", default)]
+    sent_before: u32,
 }
+
+/// The tool's name, as the model calls it.
+pub(crate) const WRITE_FILE_TOOL: &str = "write_file";
 
 impl WriteFileTool {
     /// Creates a new write file tool.
@@ -97,11 +104,16 @@ impl ToolExecutorTrait for WriteFileTool {
             })?;
 
             // A call that ran its arguments together would put its own
-            // syntax at the end of the file.
-            if let Some(why) =
-                super::edit_feedback::garbled_end("content", &args.content, &["path", "content"])
-            {
-                return Err(ToolError::execution_failed("write_file", why));
+            // syntax at the end of the file. A file can really end that
+            // way, so it is refused once: sent again, it is written.
+            if args.sent_before == 0 {
+                if let Some(why) = super::edit_feedback::garbled_end(
+                    "content",
+                    &args.content,
+                    &["path", "content"],
+                ) {
+                    return Err(ToolError::execution_failed("write_file", why));
+                }
             }
 
             // Relative to the root for a confined tool; absolute otherwise.
@@ -210,6 +222,25 @@ mod tests {
             .to_string();
         assert!(error.contains("ran two arguments together"), "{error}");
         assert!(!path.parent().unwrap().exists(), "nothing was created");
+
+        // A file can really end that way. Sent again, it is written.
+        let sent = json!({"path": path.to_str().unwrap(), "content": "see also, path:"});
+        assert!(tool.execute(sent.clone()).await.is_err());
+        let call = crate::messages::ToolCall {
+            id: "1".to_string(),
+            name: WRITE_FILE_TOOL.to_string(),
+            arguments: sent.clone(),
+        };
+        let turn = [crate::messages::Message::assistant_with_tools(
+            "",
+            vec![call],
+        )];
+        let again = super::super::edit_file::mark_sent_before(WRITE_FILE_TOOL, sent, &turn);
+        assert_eq!(again["_sent_before"], 1);
+        tool.execute(again)
+            .await
+            .expect("the second time it is written");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "see also, path:");
 
         // A file about the tool's arguments is written as it is.
         let content = "fields:\n  - path: where to write\n  - content: what to write\npath:\n";

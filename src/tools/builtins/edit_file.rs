@@ -69,7 +69,13 @@ const ARGUMENTS: [&str; 4] = ["old_string", "new_string", "replace_all", "path"]
 /// count the tool can answer a repeat differently from the first time. The
 /// mark is the prompt loop's alone: one that arrives in the model's own
 /// arguments is removed.
-pub(crate) fn mark_repeated_edit(mut arguments: Value, messages: &[Message]) -> Value {
+pub(crate) fn mark_repeated_edit(arguments: Value, messages: &[Message]) -> Value {
+    mark_sent_before(EDIT_FILE_TOOL, arguments, messages)
+}
+
+/// [`mark_repeated_edit`] for the tool called `tool`: `write_file` is
+/// counted the same way.
+pub(crate) fn mark_sent_before(tool: &str, mut arguments: Value, messages: &[Message]) -> Value {
     if let Value::Object(map) = &mut arguments {
         map.remove(EDIT_SENT_BEFORE_ARG);
     }
@@ -77,7 +83,7 @@ pub(crate) fn mark_repeated_edit(mut arguments: Value, messages: &[Message]) -> 
         .iter()
         .filter_map(|message| message.tool_calls.as_ref())
         .flatten()
-        .filter(|call| call.name == EDIT_FILE_TOOL && call.arguments == arguments)
+        .filter(|call| call.name == tool && call.arguments == arguments)
         .count();
     if before > 0 {
         if let Value::Object(map) = &mut arguments {
@@ -201,11 +207,17 @@ impl ToolExecutorTrait for EditFileTool {
             }
 
             // A call that ran two arguments together would put its own
-            // syntax in the file.
-            if let Some(why) =
-                edit_feedback::garbled_end("new_string", &args.new_string, &ARGUMENTS)
+            // syntax in the file. Text can really end that way, so it is
+            // refused once: not when the text it replaces ends the same
+            // way, and not when the model sends the call again.
+            if args.sent_before == 0
+                && edit_feedback::garbled_end("old_string", &args.old_string, &ARGUMENTS).is_none()
             {
-                return Err(ToolError::execution_failed("edit_file", why));
+                if let Some(why) =
+                    edit_feedback::garbled_end("new_string", &args.new_string, &ARGUMENTS)
+                {
+                    return Err(ToolError::execution_failed("edit_file", why));
+                }
             }
 
             // Count occurrences
@@ -488,6 +500,40 @@ mod tests {
             .to_string();
         assert!(error.contains("ran two arguments together"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), page);
+
+        // Text can really end that way. Sent again, the edit is made.
+        let garbled = json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "<td>plain</td>",
+            "new_string": "<td>creative</td>,old_string:"
+        });
+        let call = crate::messages::ToolCall {
+            id: "1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: garbled.clone(),
+        };
+        let turn = [Message::assistant_with_tools("", vec![call])];
+        assert!(
+            error.contains("send this same call again and it will be applied"),
+            "{error}"
+        );
+        tool.execute(mark_repeated_edit(garbled, &turn))
+            .await
+            .expect("the second time it is applied");
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("</td>,old_string:"));
+
+        // So is an edit of text that already ends that way: the first time.
+        fs::write(&path, "call(a, path:\n").unwrap();
+        tool.execute(json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "call(a, path:",
+            "new_string": "call(b, path:"
+        }))
+        .await
+        .expect("the edit is made");
+        fs::write(&path, page).unwrap();
 
         // Code that names the tool's arguments is text like any other.
         let code = "let edit = json!({\"path\": p, \"old_string\": a, \"new_string\": b});";
