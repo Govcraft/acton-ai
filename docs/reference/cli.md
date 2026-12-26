@@ -257,7 +257,7 @@ acton-ai memory export -o memory.json
 
 **What a chat is told.** The project's facts follow the system prompt and the `AGENTS.md` files, under a heading that says they are notes and not instructions. They take at most a twentieth of the model's context window, never less than 200 tokens or more than 2,000. When they don't all fit, the newest are kept and the model is told how many are not shown, which `memory_search` finds. A chat prints one line at the start saying how many facts the model was given.
 
-**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 450 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
+**What it costs.** Memory adds about 500 tokens to every request of a chat before anything is saved: about 460 for the four tool definitions and about 50 for the heading. Each saved fact adds its own length, up to the share above. A chat whose model has a context window under 8,000 tokens leaves memory out and says so at the start, because the built-in tools and the reply already take most of a window that size.
 
 **What you control.**
 

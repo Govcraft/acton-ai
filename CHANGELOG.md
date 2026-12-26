@@ -388,7 +388,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   interactive chat shows the fact and asks, and a one-shot chat refuses
   unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
   and `memory = false` under `[cli]` turn memory off. Memory adds about 500
-  tokens to every request of a chat before anything is saved, about 450 of
+  tokens to every request of a chat before anything is saved, about 460 of
   them the four tool definitions, so a chat whose model has a context
   window under 8,000 tokens leaves memory out and says so. A fact is plain
   text of at most 400 characters: one with a control character or a
@@ -572,7 +572,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the new one, which could be taken for the new text. The memory tools also
   tell the model never to say something is noted or remembered unless a
   memory tool saved it: a live model said "I've noted that" and saved
-  nothing.
+  nothing. That sentence takes the four definitions from about 450 tokens
+  to about 460.
 - The approval question for `memory_forget` and `memory_update` shows what
   the fact says now. It showed only the id the model gave, which does not
   tell a person what they are agreeing to remove or replace.
