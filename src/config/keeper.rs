@@ -1003,7 +1003,6 @@ fn leaves_of(key: &[String], value: &toml::Value, found: &mut Vec<Vec<String>>) 
     }
 }
 
-/// The keys a change gives a value to.
 /// The value `change` gives `key`, when it gives one: its own, or one
 /// inside the table it sets.
 fn value_set<'a>(change: &'a SettingChange, key: &[String]) -> Option<&'a toml::Value> {
@@ -1015,6 +1014,7 @@ fn value_set<'a>(change: &'a SettingChange, key: &[String]) -> Option<&'a toml::
     (!at.is_table()).then_some(at)
 }
 
+/// The keys a change gives a value to.
 fn set_leaves(change: &SettingChange) -> Vec<Vec<String>> {
     let mut found = Vec::new();
     if let Some(value) = &change.value {
