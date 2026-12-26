@@ -295,6 +295,10 @@ CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_conversation
 pub struct PersistenceConfig {
     /// Path to the database file
     pub db_path: String,
+    /// The folder where sessions are locked, so that one store at a time
+    /// writes to each. `None` is a folder of the database's own, beside it:
+    /// see [`with_session_locks`](Self::with_session_locks).
+    pub session_locks: Option<PathBuf>,
 }
 
 impl PersistenceConfig {
@@ -303,6 +307,7 @@ impl PersistenceConfig {
     pub fn new(db_path: impl Into<String>) -> Self {
         Self {
             db_path: db_path.into(),
+            session_locks: None,
         }
     }
 
@@ -311,6 +316,7 @@ impl PersistenceConfig {
     pub fn in_memory() -> Self {
         Self {
             db_path: ":memory:".to_string(),
+            session_locks: None,
         }
     }
 
@@ -321,7 +327,21 @@ impl PersistenceConfig {
             .join(format!("{}.db", agent_id))
             .to_string_lossy()
             .to_string();
-        Self { db_path }
+        Self::new(db_path)
+    }
+
+    /// Locks sessions in `folder` and not in `session-locks` beside the
+    /// database.
+    ///
+    /// Two stores keep out of each other's sessions only when they lock
+    /// them in the same folder. The default follows the database, so any
+    /// two programs on one database do. Name a folder only for a database
+    /// that no store with another folder opens, or for one given as a
+    /// `file:` address, which has no default.
+    #[must_use]
+    pub fn with_session_locks(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.session_locks = Some(folder.into());
+        self
     }
 
     /// Returns true if this is an in-memory database.
@@ -3201,6 +3221,40 @@ fn parse_checkpoint_row(row: &libsql::Row) -> Result<CheckpointRecord, Persisten
     };
 
     decode_row(&columns).map_err(|e| PersistenceError::deserialization_failed(e.to_string()))
+}
+
+/// The turn a session is in: one more than the user messages it has kept.
+///
+/// `None` when there is no such session.
+///
+/// A chat keeps a turn's messages when the turn ends, so while a turn is
+/// running the session holds the turns before it. A row that stands for a
+/// summary of earlier messages is not a turn.
+///
+/// # Errors
+///
+/// When the query fails.
+pub async fn session_turn(
+    conn: &Connection,
+    session: &str,
+) -> Result<Option<u32>, PersistenceError> {
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(m.id) FROM sessions s
+             LEFT JOIN messages m ON m.conversation_id = s.conversation_id
+                  AND m.role = 'user' AND m.elided_prefix IS NULL
+             WHERE s.name = ?1 GROUP BY s.name",
+            [session.to_string()],
+        )
+        .await
+        .map_err(failed("session_turn"))?;
+    let Some(row) = rows.next().await.map_err(failed("session_turn"))? else {
+        return Ok(None);
+    };
+    let kept: i64 = row
+        .get(0)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    Ok(u32::try_from(kept.saturating_add(1)).ok())
 }
 
 #[cfg(test)]

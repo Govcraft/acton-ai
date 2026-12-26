@@ -28,7 +28,7 @@ use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
-use crate::memory::PersistenceConfig;
+use crate::memory::{FactStore, FactStoreConfig, PersistenceConfig};
 use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
@@ -42,6 +42,8 @@ pub struct CliRuntime {
     pub ai: ActonAI,
     /// Database path for direct connection access.
     db_path: String,
+    /// Where project facts are kept.
+    fact_store: FactStoreConfig,
     /// The workspace's `AGENTS.md` files, when the run uses them and any
     /// exist, those that were left out among them.
     instructions: Option<crate::instructions::AgentInstructions>,
@@ -246,6 +248,7 @@ impl CliRuntime {
         }
 
         let db_path = resolve_db_path(config_path, &config);
+        let fact_store = FactStoreConfig::shared(&config, config_path.map(PathBuf::as_path));
 
         // The three defaults that make a fresh CLI safe to point at a
         // project: tools confined to the workspace, shell commands and file
@@ -377,6 +380,7 @@ impl CliRuntime {
         Ok(Self {
             ai,
             db_path,
+            fact_store,
             instructions: discover_instructions(trust),
             effective,
             secrets,
@@ -485,12 +489,6 @@ impl CliRuntime {
         beside.join("turns").join(conversation.to_string())
     }
 
-    /// Where a session of this run's database is taken for one process.
-    #[must_use]
-    pub(crate) fn session_locks(&self) -> crate::cli::session_lock::SessionLocks {
-        crate::cli::session_lock::SessionLocks::beside(std::path::Path::new(&self.db_path))
-    }
-
     /// Opens a database connection and ensures the schema is initialized.
     ///
     /// Each call opens a fresh connection — callers should hold the
@@ -514,30 +512,26 @@ impl CliRuntime {
     /// When the database cannot be opened, or another process kept it busy
     /// for longer than the store waits.
     pub async fn open_store(&self) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
-        use acton_reactive::prelude::ActorHandleInterface as _;
-
         let mut runtime = self.ai.runtime().clone();
-        let store = crate::memory::MemoryStore::spawn_with_time_source(
-            &mut runtime,
-            self.ai.time_source().clone(),
-        )
-        .await;
-        store
-            .ask_with_timeout(
-                crate::memory::InitMemoryStore {
-                    config: PersistenceConfig::new(&self.db_path),
-                },
-                crate::cli::chat_session::STORE_REPLY,
-            )
+        let time = self.ai.time_source().clone();
+        crate::cli::chat_session::start_store(&mut runtime, time, &self.db_path).await
+    }
+
+    /// Starts the actor that keeps project facts for this run. It is ready
+    /// when this returns, and stops with the runtime.
+    ///
+    /// # Errors
+    ///
+    /// When the file of facts cannot be opened, or a newer acton-ai set it
+    /// up in a way this one may not write to.
+    pub(crate) async fn open_facts(
+        &self,
+    ) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
+        let mut runtime = self.ai.runtime().clone();
+        let time = self.ai.time_source().clone();
+        FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
             .await
-            .map_err(|error| {
-                CliError::request(format!(
-                    "the session store did not come up for '{}': {error}",
-                    self.db_path
-                ))
-            })?
-            .result?;
-        Ok(store)
+            .map_err(|error| CliError::request(format!("project memory: {error}")))
     }
 
     /// Gracefully shut down the runtime.
@@ -620,26 +614,14 @@ pub(crate) fn resolve_db_path(
     config_path: Option<&PathBuf>,
     config: &config::ActonAIConfig,
 ) -> String {
-    if let Some(path) = config.persistence.as_ref().and_then(|p| p.db_path.as_ref()) {
-        return path.clone();
-    }
-    // If a config path is given, put the DB next to it
-    if let Some(path) = config_path {
-        if let Some(parent) = path.parent() {
-            return parent.join("acton-ai.db").to_string_lossy().to_string();
+    let path = config::session_database(config, config_path.map(PathBuf::as_path));
+    // The folder in the person's data directory may not be there yet.
+    if let Some(folder) = dirs::data_dir().map(|data| data.join("acton-ai")) {
+        if std::path::Path::new(&path).parent() == Some(folder.as_path()) {
+            let _ = crate::owner_only::create_dir_all(&folder);
         }
     }
-
-    // Use XDG data directory
-    if let Some(data_dir) = dirs::data_dir() {
-        let acton_dir = data_dir.join("acton-ai");
-        // Ensure directory exists
-        let _ = crate::owner_only::create_dir_all(&acton_dir);
-        return acton_dir.join("acton-ai.db").to_string_lossy().to_string();
-    }
-
-    // Fallback
-    "acton-ai.db".to_string()
+    path
 }
 
 /// Where log lines go once the chat screen owns the terminal. Set once, by

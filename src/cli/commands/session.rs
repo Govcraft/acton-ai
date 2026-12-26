@@ -2,15 +2,18 @@
 //!
 //! Subcommands for listing, inspecting, and deleting sessions.
 
+use crate::actor_host::ActorHost;
+use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::session_lock::{Claim, SessionLocks};
 use crate::cli::ConfigSource;
+use crate::clock::TimeSource;
 use crate::memory::persistence::{
     self, list_sessions, load_conversation_messages, resolve_session, SessionInfo,
 };
 use crate::memory::PersistenceConfig;
 use crate::messages::Message;
+use acton_reactive::prelude::ActorHandle;
 use libsql::Connection;
 use serde::Serialize;
 
@@ -76,15 +79,13 @@ pub async fn execute<'a>(
     _provider_override: Option<&str>,
 ) -> Result<(), CliError> {
     let db_path = config_path.into().session_db()?;
-    let conn = open_session_db(&db_path).await?;
 
     match &args.command {
-        SessionCommand::List => execute_list(&conn, output).await,
-        SessionCommand::Show { name } => execute_show(&conn, output, name).await,
-        SessionCommand::Delete { name, force } => {
-            let locks = SessionLocks::beside(std::path::Path::new(&db_path));
-            execute_delete(&conn, &locks, output, name, *force).await
+        SessionCommand::List => execute_list(&open_session_db(&db_path).await?, output).await,
+        SessionCommand::Show { name } => {
+            execute_show(&open_session_db(&db_path).await?, output, name).await
         }
+        SessionCommand::Delete { name, force } => delete(&db_path, output, name, *force).await,
     }
 }
 
@@ -207,42 +208,45 @@ async fn execute_show(
 }
 
 /// Delete a session after verifying it exists.
-async fn execute_delete(
-    conn: &Connection,
-    locks: &SessionLocks,
+///
+/// The store deletes it, so the rule on sessions that are open elsewhere
+/// is the store's and the same for every program on the database.
+async fn delete(
+    db_path: &str,
     output: &OutputWriter,
     name: &str,
     force: bool,
 ) -> Result<(), CliError> {
-    // Verify the session exists
-    let _session = resolve_session(conn, name).await?.ok_or_else(|| {
-        // `ok_or_else` is sync, so we can't run the async list_sessions
-        // here. Pass an empty available list — the hint still tells the
-        // user how to list sessions.
-        CliError::session_not_found(name, Vec::new())
-    })?;
+    let (_host, mut runtime) = ActorHost::launch().await?;
+    let deleted = async {
+        let store = chat_session::start_store(&mut runtime, TimeSource::system(), db_path).await?;
+        delete_from(&store, name, force).await
+    }
+    .await;
+    let stopped = runtime.shutdown_all().await;
+    deleted?;
+    output.status(&format!("Deleted session '{name}'."))?;
+    stopped.map_err(|error| {
+        CliError::request(format!(
+            "the session is deleted, but the session store did not stop cleanly: {error}"
+        ))
+    })
+}
 
+/// Has the store delete `name`, once it is known to exist and `force` says
+/// to go ahead.
+async fn delete_from(store: &ActorHandle, name: &str, force: bool) -> Result<(), CliError> {
+    if chat_session::find(store, name).await?.is_none() {
+        // An empty list of what there is: the hint still tells the person
+        // how to list sessions.
+        return Err(CliError::session_not_found(name, Vec::new()));
+    }
     if !force {
         return Err(CliError::request(format!(
             "refusing to delete session '{name}' without --force; pass --force to delete it"
         )));
     }
-
-    // A chat that has the session open would go on writing into a
-    // conversation that is gone. Held until the row is.
-    let _held = match locks.claim(name) {
-        Claim::OpenElsewhere => {
-            return Err(CliError::request(format!(
-                "session '{name}' is open in another terminal. Close it there before deleting it"
-            )))
-        }
-        Claim::Held(lock) => Some(lock),
-        Claim::Unprotected(_) => None,
-    };
-    persistence::delete_session(conn, name).await?;
-    output.status(&format!("Deleted session '{name}'."))?;
-
-    Ok(())
+    chat_session::delete(store, name).await
 }
 
 /// Truncate a string for terminal display, appending "..." if truncated.

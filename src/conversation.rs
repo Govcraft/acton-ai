@@ -229,6 +229,7 @@ pub struct TurnOptions {
     recorder: Option<RunRecorder>,
     turn_id: Option<TurnId>,
     again: bool,
+    context_sources: Vec<crate::audit::ContextSource>,
 }
 
 impl TurnOptions {
@@ -276,6 +277,23 @@ impl TurnOptions {
     #[must_use]
     pub fn turn_id(mut self, id: TurnId) -> Self {
         self.turn_id = Some(id);
+        self
+    }
+
+    /// Names the instruction files that steer this turn, for its entry in
+    /// the audit trail: scope, path and fingerprint, never the text.
+    ///
+    /// They are given for each turn, because a chat can change them on the
+    /// way. Give those whose text is in the system prompt the turn is sent
+    /// with, as
+    /// [`AgentInstructions::context_sources`](crate::instructions::AgentInstructions::context_sources)
+    /// lists them.
+    #[must_use]
+    pub fn context_sources(
+        mut self,
+        sources: impl IntoIterator<Item = crate::audit::ContextSource>,
+    ) -> Self {
+        self.context_sources = sources.into_iter().collect();
         self
     }
 
@@ -730,6 +748,7 @@ impl Conversation {
                 recorder: options.recorder,
                 turn_id: Some(turn_id.clone()),
                 again: options.again,
+                context_sources: options.context_sources,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -751,6 +770,7 @@ impl Conversation {
                 recorder: options.recorder,
                 turn_id: options.turn_id,
                 again: options.again,
+                context_sources: options.context_sources,
                 asker: Asker::Waiting(caller),
             }))
             .await;

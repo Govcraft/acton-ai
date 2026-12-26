@@ -85,6 +85,7 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 | `Agent` | Individual AI agent actor. Owns its conversation history, state and tools. Runs on an `ActonAI` runtime. |
 | `LLMProvider` | LLM API client actor. Handles rate limiting, retries, streaming. |
 | `MemoryStore` | Persistent conversation storage and semantic memory retrieval actor. |
+| `FactStore` | Actor that keeps the facts of project memory, which several applications share. |
 | `LLMRequest` / `LLMStreamToken` / etc. | The raw messages that flow between actors. |
 
 ### A complete low-level example

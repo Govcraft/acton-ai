@@ -215,9 +215,13 @@ pub async fn execute<'a>(
             crate::cli::chat_ui::start_on_an_empty_window();
         }
     }
-    // What a run beside the chat is launched from: the same configuration.
+    // What a run beside the chat is launched from: the same configuration,
+    // with the chat's own section that was taken out of it above.
     let again = std::sync::Arc::new(crate::cli::chat_ui::AgainDesk {
-        config: config.clone(),
+        config: crate::config::ActonAIConfig {
+            cli: Some(defaults.clone()),
+            ..config.clone()
+        },
         config_dir,
         config_file: config_file.clone(),
     });
@@ -266,15 +270,13 @@ pub async fn execute<'a>(
         args.create,
         defaults.default_session.as_deref(),
     );
-    // Held until the command returns: the session is this process's alone
+    // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
     let chat_session::Held {
         session: opened,
-        lock: _session_lock,
         unprotected,
     } = chat_session::open(
         &store,
-        &rt.session_locks(),
         &choice,
         &project,
         args.system
@@ -423,10 +425,13 @@ pub async fn execute<'a>(
     let window_tokens = window.as_ref().map(|window| window.config().max_tokens);
     let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
     let memory = if memory_wanted && window_holds_memory(window_tokens) {
-        Some(ProjectMemory::load(&store, &project, window.as_ref()).await?)
+        let facts = rt.open_facts().await?;
+        let memory = ProjectMemory::load(&facts, &project, window.as_ref()).await?;
+        Some((facts, memory))
     } else {
         None
     };
+    let (facts, memory) = memory.unzip();
     let memory_note = match (&memory, window_tokens) {
         (Some(memory), _) => memory.note(&crate::cli::program_name()),
         // Left out for want of room, not because anyone turned it off:
@@ -553,16 +558,18 @@ pub async fn execute<'a>(
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);
     }
-    if let Some(memory) = &memory {
+    if let (Some(facts), Some(memory)) = (&facts, &memory) {
         // The tools act for this project and this session and nothing
         // else. Each call is a request to the store actor, and is checked,
         // asked about and audited like any other tool call.
-        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
+        conv = MemoryTools::new(facts.clone(), memory.project.clone(), session_name.clone())
+            .in_app(crate::cli::APP_NAME)
+            .counting_turns_in(store.clone())
             .install(conv)?;
         // A question about forgetting or correcting a fact shows what
         // the fact says, which the id the model gives does not.
         if let Some(approvals) = rt.approvals() {
-            approvals.show_facts_of(&store, &memory.project);
+            approvals.show_facts_of(facts, &memory.project);
         }
     }
     if let Some(keeper) = &keeper {
@@ -636,7 +643,8 @@ pub async fn execute<'a>(
                 Some(records) => Some(records.begin(&msg).await),
                 None => None,
             };
-            let mut options = crate::conversation::TurnOptions::new();
+            let mut options =
+                crate::conversation::TurnOptions::new().context_sources(rt.context_sources());
             if let Some(recording) = &recording {
                 options = options
                     .record(&recording.recorder)
@@ -851,6 +859,7 @@ pub async fn execute<'a>(
                     again: Some(again.clone()),
                 },
                 memory: memory.is_some(),
+                context_sources: rt.context_sources(),
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,
                     trust: &trust,

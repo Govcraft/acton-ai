@@ -34,6 +34,8 @@ Use `.with_builtin_tools(&["read_file", "glob"])` on the builder to select indiv
 
 `web_fetch` returns a page's main content without its menus, 20,000 characters at a time: `read` says `whole` or `part`, and `next_start` is the `start` for the next piece. It does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help and not to answer as if the page had been read. So does one with fewer than 1,000 readable characters when they ask for JavaScript or are under a hundredth of the download. The result gives the address the request ended at as `url`, and of the response's headers only `content-type`, `last-modified`, `location` and `retry-after`.
 
+`web_fetch` reaches only public addresses. A host that is, or whose name leads to, this machine, a private network or a cloud machine's metadata address is refused, and so is a redirect to one. Behind a proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the proxy looks names up, so there only addresses and `localhost` names are refused, and the proxy has to refuse the rest.
+
 `update_plan` records a complete plan as `{steps: [{title, status}], note?}`. Provide at least two steps and mark at most one as `in_progress`. The runtime broadcasts `PlanUpdated` for each valid change. Chat displays a checklist, and `CollectedResponse::plan` holds the final plan.
 
 ## Tool approval policy
@@ -146,7 +148,30 @@ runtime
     .await?;
 ```
 
-`context_sources` adds each layer's scope, resolved path, and content hash to the audit entry. The entry omits the file contents. To record a refusal before a prompt starts, call `record_refused_turn` with the size of the rejected prompt.
+`context_sources` adds each layer's scope, resolved path, and content hash to the audit entry. The entry omits the file contents. In a conversation, give them for each turn with `TurnOptions::context_sources`.
+
+A project's instructions come from whoever wrote the project. To ask the person before they are used, keep the answers with the `Agreements` actor. An answer covers the path, the text, and where a linked file leads, so a change to any of them asks again.
+
+```rust
+use acton_ai::agreements::{Agreements, Answer, CheckAgreement, FileShown};
+
+// A file the project cannot write to. Several programs may share it.
+let agreements = Agreements::spawn(&mut actors, config_folder.join("agreed-instructions")).await;
+
+let mut agreed = Vec::new();
+for layer in instructions.layers() {
+    let shown = FileShown::from(layer);
+    let state = agreements.ask(CheckAgreement { shown }).await?.result?;
+    if layer.scope == InstructionScope::User || state.answer() == Some(Answer::Use) {
+        agreed.push(layer.path.clone());
+    }
+}
+let instructions = instructions.keeping(|layer| agreed.contains(&layer.path));
+```
+
+A state without an answer is `NeverAsked` or `ChangedSince`, which has the earlier answer and its date. Show the layer's text, and `leads_to` when it is a link, then send `RecordAnswer`. The library supplies no wording. The CLI uses `AGENTS.md` files without asking.
+
+To record a refusal before a prompt starts, call `record_refused_turn` with the size of the rejected prompt.
 
 ```rust
 let prompt = "Review this change";

@@ -67,6 +67,7 @@
 pub mod accounting;
 pub mod actor_host;
 pub mod agent;
+pub mod agreements;
 pub mod approval;
 pub mod audit;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
@@ -84,6 +85,7 @@ pub mod error;
 pub mod extract;
 pub mod facade;
 pub mod fips;
+pub mod first_model;
 pub mod instructions;
 pub mod introspection;
 pub mod launch;
@@ -99,6 +101,7 @@ pub mod prompt;
 pub mod providers;
 pub mod record;
 pub mod safe_defaults;
+pub mod shell;
 pub use prompt::portable;
 pub mod stream;
 pub mod telemetry;
@@ -240,8 +243,8 @@ pub mod prelude {
     #[cfg(feature = "derive")]
     pub use crate::tool;
     pub use crate::types::{
-        AgentId, CheckpointId, ConversationId, CorrelationId, InvalidTaskId, MemoryId, MessageId,
-        SetupId, TaskId, ToolName, TrailId, TurnId,
+        AgentId, CheckpointId, CommandId, ConversationId, CorrelationId, InvalidTaskId, MemoryId,
+        MessageId, SetupId, TaskId, ToolName, TrailId, TurnId,
     };
 
     // Re-export acton-reactive prelude
