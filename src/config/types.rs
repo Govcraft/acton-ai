@@ -1181,17 +1181,44 @@ pub struct NamedProviderConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PricingFileConfig {
     /// Dollars per million uncached input tokens.
+    #[serde(deserialize_with = "rate")]
     pub input_per_mtok: f64,
     /// Dollars per million output tokens.
+    #[serde(deserialize_with = "rate")]
     pub output_per_mtok: f64,
     /// Dollars per million cache-read input tokens. Defaults to the input
     /// rate; `0` makes them free.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_rate",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cache_read_per_mtok: Option<f64>,
     /// Dollars per million cache-written input tokens. Defaults to the
     /// input rate; `0` makes them free.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_rate",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cache_creation_per_mtok: Option<f64>,
+}
+
+/// Reads a price. One below zero, or one that is no number, would count as
+/// nothing at all, and a cap in dollars would let everything past.
+fn rate<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+    let dollars = f64::deserialize(from)?;
+    if dollars.is_finite() && dollars >= 0.0 {
+        Ok(dollars)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "a price is an amount in dollars that is zero or more, and {dollars} is not"
+        )))
+    }
+}
+
+fn some_rate<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<f64>, D::Error> {
+    rate(from).map(Some)
 }
 
 impl PricingFileConfig {
