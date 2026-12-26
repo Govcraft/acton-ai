@@ -63,13 +63,13 @@ const READ_REPLY: Duration = Duration::from_secs(5);
 
 /// How long a person has to answer a proposal: as long as they like, as
 /// for a call that waits for their yes.
-const PERSON_REPLY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub(crate) const PERSON_REPLY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// How often an open question checks that its asker is still there.
 const ASKER_CHECK: Duration = Duration::from_secs(5);
 
 /// The longest reason shown, in characters.
-const REASON_MAX_CHARS: usize = 120;
+pub(crate) const REASON_MAX_CHARS: usize = 120;
 
 /// What a model is told when the person said no.
 pub(crate) const DECLINED: &str = "The person said no. Nothing changed. Do not propose this \
@@ -88,7 +88,40 @@ pub(crate) const DECLINED_TWICE: &str = "The person said no to two values for th
 
 /// How many times the person says no to one setting before every value
 /// for it is turned away, until they have spoken.
-pub(crate) const NOES_PER_SETTING: usize = 2;
+const NOES_PER_SETTING: usize = 2;
+
+/// What the person said no to since they last spoke, by setting and the
+/// value they were shown.
+#[derive(Debug, Clone)]
+pub(crate) struct Noes<S>(Vec<(S, String)>);
+
+impl<S> Default for Noes<S> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<S: Copy + PartialEq> Noes<S> {
+    /// Why the person is not asked about this value again, if they are
+    /// not. One value after another is one question after another, so two
+    /// noes to a setting close it until the person has spoken.
+    pub(crate) fn why_not(&self, setting: S, shown: &str) -> Option<&'static str> {
+        let noes = self.0.iter().filter(|(of, _)| *of == setting);
+        if noes.clone().any(|(_, value)| value == shown) {
+            return Some(DECLINED_ALREADY);
+        }
+        (noes.count() >= NOES_PER_SETTING).then_some(DECLINED_TWICE)
+    }
+
+    pub(crate) fn add(&mut self, setting: S, shown: String) {
+        self.0.push((setting, shown));
+    }
+
+    /// The person spoke: what they said no to may be asked again.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 const NOBODY_TO_ASK: &str = "Nobody could be asked, so nothing changed. Tell the person that \
                              you could not ask them here.";
@@ -564,7 +597,7 @@ impl SettingsTool {
             words: self.words,
             also: self.also,
             check_asker_every: self.check_asker_every,
-            declined: Vec::new(),
+            declined: Noes::default(),
             open: None,
             reading: Vec::new(),
             stopping: watch::Sender::new(()),
@@ -741,7 +774,7 @@ impl ToolExecutorTrait for Executor {
 
 /// The proposal a call carries, when it carries one: the setting, the
 /// value and the reason.
-fn proposal_in(args: &Value) -> Option<Result<(String, String, String), ToolError>> {
+pub(crate) fn proposal_in(args: &Value) -> Option<Result<(String, String, String), ToolError>> {
     let propose = args.get("propose").filter(|propose| !propose.is_null())?;
     let text = |field: &str| match propose.get(field) {
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_string()),
@@ -865,7 +898,7 @@ struct SettingProposals {
     also: Vec<(String, String)>,
     check_asker_every: Duration,
     /// What the person said no to since they last spoke.
-    declined: Vec<(Proposable, String)>,
+    declined: Noes<Proposable>,
     open: Option<Open>,
     /// The reads waiting for the keeper's list.
     reading: Vec<OutboundEnvelope>,
@@ -975,18 +1008,8 @@ impl SettingProposals {
         if !allowed {
             return Err(Unjudged::ThePersons(Some(key)));
         }
-        if self.declined.contains(&(setting, shown.clone())) {
-            return Err(Unjudged::Say(DECLINED_ALREADY.to_string()));
-        }
-        // One value after another is one question after another. Two
-        // noes to a setting close it until the person has spoken.
-        let noes = self
-            .declined
-            .iter()
-            .filter(|(declined, _)| *declined == setting)
-            .count();
-        if noes >= NOES_PER_SETTING {
-            return Err(Unjudged::Say(DECLINED_TWICE.to_string()));
+        if let Some(why) = self.declined.why_not(setting, &shown) {
+            return Err(Unjudged::Say(why.to_string()));
         }
         Ok(Judged {
             setting,
@@ -1249,7 +1272,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                 actor
                     .model
                     .declined
-                    .push((judged.setting, judged.shown.clone()));
+                    .add(judged.setting, judged.shown.clone());
                 close(actor, Proposed::unchanged(DECLINED))
             }
             ProposalAnswer::Withdrawn => close(actor, Proposed::unchanged(WITHDRAWN)),
