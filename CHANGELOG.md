@@ -713,6 +713,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Changed behaviour:** input a provider reads from its cache or writes to
+  it is priced at the input rate when `[providers.NAME.pricing]` gives it no
+  rate of its own. It was priced as free, so spend read low and a `[budget]`
+  cap could be passed unseen with a provider that caches, llama.cpp's server
+  and OpenAI among them. A rate that is written is used as written, and
+  `cache_read_per_mtok = 0` keeps cached input free. The amount set aside
+  before a request uses the same rule. A provider that charges more than the
+  input rate to write to its cache still needs `cache_creation_per_mtok`. A
+  provider with no prices stays unpriced. `ModelPricing::from_dollars_per_mtok`
+  sets both cache rates to the input rate. See
+  [Upgrading to 0.43](docs/src/app/docs/upgrading-to-0-43/page.md).
+- `/receipt` counts everything the model was sent as `in` and names the part
+  read from a cache: `23,480 in (21,172 from cache) · 310 out`. It showed
+  only the part that was not cached, which read as a far smaller prompt.
 - **Breaking:** `StreamToken` has a new field, `turn_id`, and is
   `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
   builds one calls `StreamToken::new(turn_id, text)`.
