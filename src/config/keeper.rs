@@ -63,10 +63,13 @@
 //! The keeper holds the new value and announces it. Whether it is in
 //! force depends on the actor that uses it. In a chat, the approval mode,
 //! temperature, reasoning effort and provider change at once, through
-//! `/settings` and `/model`. No other actor replaces its value on
-//! [`ConfigChanged`] yet, so every other setting is held and announced
-//! only: a saved one is in force from the next start, and one changed for
-//! the run alone is in force nowhere until its actor listens.
+//! `/settings` and `/model`. The cost accountant takes the `[budget]`
+//! section when the runtime started with caps from the configuration:
+//! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
+//! No other actor replaces its value yet, so every other setting is held
+//! and announced only: a saved one is in force from the next start, and
+//! one changed for the run alone is in force nowhere until its actor
+//! listens.
 //!
 //! # No credential in what is held
 //!
@@ -90,6 +93,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 
@@ -358,6 +362,9 @@ pub(crate) struct Kept {
     /// Where a save takes its turn behind another process. The person's
     /// own directory of locks when unset.
     pub(crate) turns: Option<Turns>,
+    /// Whether the runtime's caps follow the configuration while it
+    /// runs, which makes a change to one count at once.
+    pub(crate) caps_live: bool,
 }
 
 impl Kept {
@@ -368,6 +375,7 @@ impl Kept {
             file,
             save_to: None,
             turns: None,
+            caps_live: false,
         }
     }
 }
@@ -397,6 +405,8 @@ pub(crate) struct ConfigKeeper {
     /// The keys the program started the runtime with at another value
     /// than the file's: a flag, an override, a section it took out.
     by_program: BTreeSet<Vec<String>>,
+    /// Whether a change to a cap counts at once.
+    caps_live: bool,
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -466,6 +476,7 @@ impl ConfigKeeper {
         keeper.model.save_to = kept.save_to.or_else(|| kept.file.clone());
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
+        keeper.model.caps_live = kept.caps_live;
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
@@ -575,7 +586,7 @@ impl ConfigKeeper {
                         actor,
                         writing.asker,
                         SettingsOutcome::Changed {
-                            revision: announced.revision,
+                            revision: announced.changed.revision,
                             note: note.clone(),
                         },
                         Some(announced),
@@ -652,6 +663,7 @@ impl ConfigKeeper {
         // What is held, listed and announced holds no credential, also
         // when the new value does.
         let after = scrubbed(&after)?;
+        budget_holds(&self.text, &after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
             KeepSetting::Saved => match &self.save_to {
@@ -705,15 +717,23 @@ impl ConfigKeeper {
             save_to: self.save_to.clone(),
             this_run: self.this_run.clone(),
             by_program: self.by_program.clone(),
+            caps_live: self.caps_live,
         }
     }
 
     /// Counts `change` as made: the keeper holds `after` from now on.
-    fn apply(&mut self, change: &ChangeSettings, after: String) -> ConfigChanged {
+    fn apply(&mut self, change: &ChangeSettings, after: String) -> Announced {
         let before: toml::Table = self.text.parse().unwrap_or_default();
+        let was = crate::config::from_str(&self.text).unwrap_or_default();
+        let now = crate::config::from_str(&after).unwrap_or_default();
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
+        let held = ConfigHeld {
+            revision: self.revision,
+            before: Arc::new(was),
+            after: Arc::new(now),
+        };
         let touched: Vec<Vec<String>> = change
             .changes
             .iter()
@@ -733,7 +753,7 @@ impl ConfigKeeper {
         let mut keys: Vec<String> = touched.iter().map(|key| key.join(".")).collect();
         keys.sort_unstable();
         keys.dedup();
-        ConfigChanged {
+        let changed = ConfigChanged {
             revision: self.revision,
             // Each value is read back from what is held, which was
             // scrubbed. A key that is no longer there was taken out.
@@ -750,8 +770,83 @@ impl ConfigKeeper {
                 .collect(),
             keep: change.keep,
             by: change.by,
-        }
+        };
+        Announced { held, changed }
     }
+}
+
+/// Refuses a change that leaves a `[budget]` section no runtime would
+/// start with: one that sets no cap or a cap that is no amount, or a cap
+/// in dollars over a provider it cannot see, which has no prices and no
+/// cap in tokens of its own. A budget that was already so is not held
+/// against a change to something else.
+fn budget_holds(before: &str, after: &str) -> Result<(), String> {
+    let read = |text: &str| crate::config::from_str(text).unwrap_or_default();
+    let (before, after) = (read(before), read(after));
+    if let Some(Err(error)) = after
+        .budget
+        .as_ref()
+        .filter(|_| before.budget != after.budget)
+        .map(crate::config::BudgetFileConfig::to_budget)
+    {
+        return Err(format!("The budget would not be one: {error}."));
+    }
+    let unseen = |config: &ActonAIConfig| -> Vec<String> {
+        let Some(budget) = config.budget.as_ref() else {
+            return Vec::new();
+        };
+        let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
+        if !in_dollars || budget.allow_unpriced == Some(true) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = config
+            .providers
+            .iter()
+            .filter(|(name, provider)| {
+                provider.pricing.is_none() && !budget.provider_tokens.contains_key(name.as_str())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let was = unseen(&before);
+    let new: Vec<String> = unseen(&after)
+        .into_iter()
+        .filter(|name| !was.contains(name))
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let them = if new.len() == 1 { "it" } else { "them" };
+    Err(format!(
+        "A cap in dollars is counted with prices, and {} would have none and no cap in \
+         tokens, so what is used there would not be counted. Give {them} prices under \
+         [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or \
+         set allow_unpriced under [budget].",
+        new.join(" and "),
+    ))
+}
+
+/// What a change that was made is announced with.
+struct Announced {
+    held: ConfigHeld,
+    changed: ConfigChanged,
+}
+
+/// The configuration the keeper holds after a change, and the one it
+/// held before, for the actors of the runtime that own a setting. Sent
+/// to them through the broker just before [`ConfigChanged`]. Neither
+/// holds a credential.
+///
+/// An actor that owns a value subscribes to this, compares the part of
+/// the two that is its own, and takes the new one when it differs. It
+/// asks the keeper nothing.
+#[acton_message]
+pub(crate) struct ConfigHeld {
+    pub(crate) revision: u64,
+    pub(crate) before: Arc<ActonAIConfig>,
+    pub(crate) after: Arc<ActonAIConfig>,
 }
 
 /// The keeper's state as one answer about the settings needs it.
@@ -761,6 +856,7 @@ struct View {
     save_to: Option<PathBuf>,
     this_run: BTreeSet<Vec<String>>,
     by_program: BTreeSet<Vec<String>>,
+    caps_live: bool,
 }
 
 /// What the file at `path` says, with its credentials taken out. `None`
@@ -809,6 +905,7 @@ impl View {
                 file,
                 this_run: &self.this_run,
                 by_program: &self.by_program,
+                caps_live: self.caps_live,
                 is_set: &is_set,
             }),
         }
@@ -970,7 +1067,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                     continue;
                 }
                 let announced = actor.model.apply(&change, after);
-                let revision = announced.revision;
+                let revision = announced.changed.revision;
                 done.push(answer(
                     actor,
                     asker,
@@ -1081,13 +1178,15 @@ fn answer(
     actor: &ManagedActor<Started, ConfigKeeper>,
     asker: OutboundEnvelope,
     outcome: SettingsOutcome,
-    announced: Option<ConfigChanged>,
+    announced: Option<Announced>,
 ) -> Doing {
     let broker = actor.broker().clone();
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        if let Some(changed) = announced {
+        if let Some(Announced { held, changed }) = announced {
+            // The actors that own a setting first, then everyone else.
+            broker.broadcast(held).await;
             broker.broadcast(changed).await;
         }
         asker.send(outcome).await;
@@ -1873,6 +1972,52 @@ temperature = 1.0
         let gone = compared().await;
         assert_eq!((gone.keys.len(), &gone.unreadable), (0, &None), "{gone:?}");
         assert!(!listed(&keeper).await.file_exists);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A budget the next start would refuse is refused when it is asked
+    /// for: a cap in dollars over a provider with no prices, and a
+    /// `[budget]` section left with no cap in it.
+    #[tokio::test]
+    async fn a_budget_no_runtime_would_start_with_is_refused() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), LISTED).await;
+        let asked = |change: SettingChange| ChangeSettings::saved([change], Caller::Person);
+
+        // No provider in this file has prices; `local` has a token cap.
+        let blind = keeper
+            .ask(asked(SettingChange::set(["budget", "total_usd"], 5.0)))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Refused { why } = blind else {
+            panic!("a cap that cannot see claude is refused: {blind:?}");
+        };
+        assert!(why.contains("claude would have none"), "{why}");
+        assert!(!why.contains("local"), "{why}");
+
+        // The only cap there is, taken out of a section that stays.
+        let empty = keeper
+            .ask(asked(SettingChange::unset([
+                "budget",
+                "provider_tokens",
+                "local",
+            ])))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = empty else {
+            panic!("taking a cap away is held first: {empty:?}");
+        };
+        let confirmed = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(confirmed, SettingsOutcome::Changed { .. }),
+            "with the cap gone the section is gone too: {confirmed:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(!written.contains("budget"), "{written}");
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
