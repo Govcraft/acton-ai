@@ -1398,9 +1398,16 @@ pub(crate) mod tests {
 
         // The sandbox is read when a chat starts, so the chat cannot
         // take it, and switching it off is not saved without being asked.
+        // Where there is no sandbox unless the file sets one up, there is
+        // nothing to switch off, and the refusal says that instead.
         let outcome = ask(&keeper, plain("sandbox", "off")).await;
+        let refused_with = if crate::safe_defaults::SANDBOX_BY_DEFAULT {
+            "Add --save"
+        } else {
+            "On this system the sandbox is off"
+        };
         assert!(
-            matches!(&outcome, Outcome::Refused(why) if why.contains("Add --save")),
+            matches!(&outcome, Outcome::Refused(why) if why.contains(refused_with)),
             "{outcome:?}"
         );
         let text = std::fs::read_to_string(&file).expect("there");
