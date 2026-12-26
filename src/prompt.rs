@@ -76,6 +76,7 @@ mod machine;
 mod origin;
 pub mod portable;
 mod progress;
+mod today;
 mod tool_call;
 mod turn;
 pub(crate) use background::BackgroundTurn;
@@ -527,6 +528,8 @@ pub struct PromptBuilder {
     user_content: Content,
     /// Optional system prompt
     system_prompt: Option<String>,
+    /// Whether the system message ends with today's date.
+    date_in_prompt: bool,
     /// Optional conversation history (replaces user_content when set)
     conversation_history: Option<Vec<Message>>,
     /// Callbacks and token target shared across this prompt's rounds.
@@ -586,10 +589,12 @@ impl PromptBuilder {
         let max_tool_rounds = runtime.default_max_tool_rounds();
         let tool_timeout = runtime.default_tool_timeout();
         let max_repeated_rounds = runtime.default_max_repeated_rounds();
+        let date_in_prompt = runtime.default_date_in_prompt();
         Self {
             runtime,
             user_content,
             system_prompt: None,
+            date_in_prompt,
             conversation_history: None,
             callbacks: StreamCallbacks::default(),
             tools: Vec::new(),
@@ -1104,6 +1109,31 @@ impl PromptBuilder {
     #[must_use]
     pub fn max_repeated_rounds(mut self, max: usize) -> Self {
         self.max_repeated_rounds = max;
+        self
+    }
+
+    /// Sets whether this prompt's system message ends with today's date.
+    ///
+    /// A model takes the end of its training data for the present: asked
+    /// the date, it gives a year that has passed, and it doubts anything
+    /// newer. With this on, one line after the system prompt names the day
+    /// and says that what the model remembers may be out of date. Without a
+    /// system prompt the line is the system message.
+    ///
+    /// The day is read from the runtime's
+    /// [`TimeSource`](crate::clock::TimeSource) when the turn starts, in
+    /// this machine's time zone, so a
+    /// [driven](crate::clock::TimeSource::driven) time source gives the same
+    /// line on every run. Only the day is named, so every turn of a day
+    /// sends the same system message and a provider's prompt cache keeps
+    /// hitting.
+    ///
+    /// Overrides the runtime's
+    /// [`date_in_prompt`](crate::facade::ActonAIBuilder::date_in_prompt),
+    /// which is off unless set.
+    #[must_use]
+    pub fn date_in_prompt(mut self, enabled: bool) -> Self {
+        self.date_in_prompt = enabled;
         self
     }
 
@@ -1758,6 +1788,7 @@ impl PromptBuilder {
             runtime,
             user_content,
             system_prompt,
+            date_in_prompt,
             conversation_history,
             // Still with the caller.
             callbacks: _,
@@ -1828,8 +1859,18 @@ impl PromptBuilder {
             turn_user_content(conversation_history.as_deref(), &user_content).into_owned();
 
         // Build the initial messages
+        // The date goes on the message, not on `system_prompt`: the
+        // checkpoint fingerprint below is taken from what the caller wrote,
+        // so a turn retried after midnight is still the same turn.
         let mut messages = Vec::new();
-        if let Some(ref system) = system_prompt {
+        if date_in_prompt {
+            let now = runtime.now();
+            let note = today::date_note(now, today::local_offset(now));
+            messages.push(Message::system(today::with_date(
+                system_prompt.as_deref(),
+                &note,
+            )));
+        } else if let Some(ref system) = system_prompt {
             messages.push(Message::system(system));
         }
 

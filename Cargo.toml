@@ -74,7 +74,7 @@ ipc = []
 #
 # Model and tool requests use ring. The MCP transport uses rmcp’s own
 # reqwest TLS defaults unless the application supplies a FIPS provider.
-tls-ring = ["reqwest/rustls-tls", "reqwest-otlp?/rustls", "acton-llm/tls-ring", "acton-mcp/tls"]
+tls-ring = ["reqwest/rustls-tls", "reqwest-otlp?/rustls", "acton-llm/tls-ring", "acton-mcp/tls", "dep:rustls", "rustls/ring"]
 # Routes every TLS connection through aws-lc-rs in FIPS mode.
 #
 # Off by default and deliberately not in CI: aws-lc-fips-sys builds the AWS-LC
@@ -92,7 +92,7 @@ tls-ring = ["reqwest/rustls-tls", "reqwest-otlp?/rustls", "acton-llm/tls-ring", 
 # picks it up rather than reaching for ring. Release builds only: a debug
 # build fails AWS-LC's integrity self-test, which hashes the loaded module and
 # is defeated by the relocations a debug build carries.
-fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest-otlp?/rustls-no-provider", "reqwest/rustls-tls-webpki-roots-no-provider"]
+fips = ["acton-llm/fips", "acton-mcp/tls-custom", "reqwest-otlp?/rustls-no-provider", "reqwest/rustls-tls-webpki-roots-no-provider", "dep:rustls", "rustls/fips"]
 
 [dependencies]
 # Serialization
@@ -159,6 +159,12 @@ jsonschema = { version = "0.66.1", default-features = false, features = ["idna"]
 serde_ignored = "0.1.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
+# Sign in with ChatGPT checks an ID token's signature and makes its PKCE
+# challenge with the crypto library the TLS stack already links: ring under
+# `tls-ring`, AWS-LC under `fips`. No second crypto library is added.
+rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+base64 = "0.22"
+
 # Actor framework, and its bridge to Tokio's I/O and timers
 acton-reactive = "12.0.0"
 acton-tokio = "12.0.0"
@@ -172,6 +178,8 @@ anyhow = "1.0.100"
 axum = "0.8.9"
 colored = "3.1.1"
 opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+# Signs ID tokens for the stand-in sign-in server in tests/chatgpt_sign_in.rs.
+ring = "0.17"
 rmcp = { version = "3.1.2", features = ["server", "transport-async-rw"] }
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread"] }
 tokio-test = "0.4"

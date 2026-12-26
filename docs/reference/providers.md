@@ -60,6 +60,30 @@ runtime.prompt("Summarize this").collect().await?;
 runtime.prompt("Analyze this code").provider("cloud").collect().await?;
 ```
 
+## Use your ChatGPT plan
+
+A provider of `type = "chatgpt"` sends its requests on your ChatGPT plan. It needs no API key. You sign in once:
+
+```sh
+acton-ai login chatgpt
+```
+
+Your browser opens OpenAI's sign-in page, where you approve acton-ai by name. The command waits, then prints the account that signed in and the models on your plan. Pass `--no-browser` to get the address to open yourself. The browser has to run on the same machine, because OpenAI sends it back to an address on `127.0.0.1`.
+
+```toml
+[providers.chatgpt]
+type = "chatgpt"
+model = "gpt-5.2"   # one of the models `login` listed
+```
+
+- **Who can use it.** This is OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) for open-source apps that run on your own machine. It is a preview, and OpenAI names ChatGPT Plus and Pro as the plans that qualify. A paid or remotely hosted product built on acton-ai is not covered and needs its own agreement with OpenAI.
+- **What it uses.** Requests count against your plan's limits, which you can see at <https://chatgpt.com/settings/usage>. When the limit is reached the run fails and says so.
+- **Where the sign-in is kept.** In `chatgpt` under the user configuration folder (`~/.config/acton-ai` on Linux), in files only you can read. It is never written to a config file, a log, a run record or a receipt. Every copy of the CLI on the machine shares it.
+- **Signing out.** `acton-ai logout chatgpt` ends the session at OpenAI and removes it from the machine.
+- **Runs without a person.** Only `login` opens a browser. A job, an eval or a chat that needs the sign-in and finds none stops with exit code 10, `sign_in_required`.
+- **Settings it does not take.** `temperature`, `top_p`, `top_k`, the penalties, `seed` and `stop_sequences` are refused by name, and `max_tokens` is not sent. Set `reasoning_effort` to steer the model.
+- **`base_url` is refused.** The token goes to OpenAI's API and nowhere else. A config file is not always written by the person who runs the program: a cloned repository can carry one.
+
 ## Sampling and rate limits
 
 For llama-server, vLLM or a similar endpoint, choose `type = "openai-compatible"`.
@@ -142,6 +166,8 @@ Acton AI checks a budget before sending each request. Configure prices per milli
 
 Add the following tables to the two-provider configuration above. Replace the illustrative prices with your actual rates.
 
+Input that a provider reads from its cache or writes to it has rates of its own, `cache_read_per_mtok` and `cache_creation_per_mtok`. A rate you leave out is the input rate, so cached input is never counted as free by accident and a cap stops early, not late. Write `0` for a provider that does not charge for it. Where a provider charges more than the input rate to write to its cache, set `cache_creation_per_mtok`, or the figure for those requests is too low.
+
 ```toml
 [providers.ollama.pricing]
 input_per_mtok = 0.0
@@ -150,6 +176,8 @@ output_per_mtok = 0.0
 [providers.claude.pricing]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
+cache_read_per_mtok = 0.30       # the input rate when left out
+cache_creation_per_mtok = 3.75   # the input rate when left out
 
 [budget]
 total_usd = 5.00

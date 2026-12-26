@@ -7,6 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The model is told what day it is. A model takes the end of its training
+  data for the present: asked the date it gave a year that had passed, and
+  it argued with news newer than itself. `chat`, `heartbeat` and `serve` now
+  end the system prompt with one line that names today's date and says that
+  what the model remembers may be out of date. Only the day is named, so a
+  provider's prompt cache keeps working through the day, and a chat that
+  runs past midnight is told the new day on its next turn. Turn it off with
+  `date_in_prompt = false` under `[defaults]`. `run-job` and `eval` are not
+  told, so a job is sent the same prompt on any day, unless the run passes
+  `--date`. In the library it is off unless asked for:
+  `ActonAIBuilder::date_in_prompt` for every prompt and
+  `PromptBuilder::date_in_prompt` for one. The day comes from the runtime's
+  `TimeSource`, so a driven time source gives the same line on every run.
+  See [Today's date](docs/reference/cli.md#todays-date).
 - `/settings` in a chat lists the settings it runs with and where each value
   came from: a flag, the environment, the configuration file or the default.
   An API key is never shown. A setting is changed from the list or in one
@@ -275,6 +289,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in from the CLI is not part of this change.
 - `Message::reasoning_state` leaves room for reasoning a provider wants
   handed back between the rounds of a turn. Nothing fills it in yet.
+- `acton-ai login chatgpt` signs in with ChatGPT, so that a provider with
+  `type = "chatgpt"` sends its requests on your ChatGPT plan and needs no API
+  key. It opens your browser at OpenAI's sign-in page, waits for you to finish
+  there, and lists the models on your plan. `logout chatgpt` ends the session
+  at OpenAI for every account that signed in and removes them from the
+  machine. The sign-in is kept in the user
+  configuration folder (`~/.config/acton-ai/chatgpt` on Linux) in files only
+  you can read, and never in a config file, a log, a record or a receipt.
+  This is OpenAI's Sign in with ChatGPT for open-source apps that run on your
+  own machine; a paid or remotely hosted product built on acton-ai is not
+  covered by it. No other command opens a browser: a run that needs the
+  sign-in and finds none stops with the new exit code 10, `sign_in_required`.
+  See [Use your ChatGPT plan](docs/reference/providers.md#use-your-chatgpt-plan).
+- The `chatgpt` module is the same sign-in for an application built on the
+  library. `ChatGptApp::new(name, credential_folder)` names the app and where
+  it keeps its sign-in, `ActonAIBuilder::chatgpt` registers it, and
+  `ActonAI::chatgpt()` gives the service: `status`, `begin_sign_in` (returns
+  the address to open, so no terminal is needed), `sign_out` and `models`.
+  Nobody has to be signed in at launch. An app signs in as itself and keeps
+  its own credentials. A ChatGPT token is sent to OpenAI's API only: a
+  `base_url` on such a provider is refused at launch, since a configuration
+  file in a cloned repository could otherwise send the token elsewhere.
+- A ChatGPT plan that has run out and a sign-in that has ended do not count
+  against a provider's circuit breaker. `LLMError::is_account_state` tells
+  them apart from a provider that is failing. A refusal the model streams
+  on a ChatGPT plan is shown as its answer.
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether
@@ -691,6 +731,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Changed behaviour:** input a provider reads from its cache or writes to
+  it is priced at the input rate when `[providers.NAME.pricing]` gives it no
+  rate of its own. It was priced as free, so spend read low and a `[budget]`
+  cap could be passed unseen with a provider that caches, llama.cpp's server
+  and OpenAI among them. A rate that is written is used as written, and
+  `cache_read_per_mtok = 0` keeps cached input free. The amount set aside
+  before a request uses the same rule. A provider that charges more than the
+  input rate to write to its cache still needs `cache_creation_per_mtok`. A
+  provider with no prices stays unpriced. `ModelPricing::from_dollars_per_mtok`
+  sets both cache rates to the input rate. See
+  [Upgrading to 0.43](docs/src/app/docs/upgrading-to-0-43/page.md).
+- `/receipt` counts everything the model was sent as `in` and names the part
+  read from a cache: `23,480 in (21,172 from cache) · 310 out`. It showed
+  only the part that was not cached, which read as a far smaller prompt.
 - `launch()` fails with a configuration error when the process sandbox is
   on and `main` has not called
   `tools::sandbox::process::runner::run_if_sandbox_child()`. Such a program
@@ -811,6 +865,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - With `NO_COLOR` the model is now told how the chat shows things too:
+    its answers as plain text, and only the first and last lines of a
+    command's long output until the person presses Ctrl+O. It used to be
+    told nothing there, and would say "as shown above" about lines the
+    screen had left out.
+  - The line prompt (`ACTON_AI_CHAT_UI=classic`, `TERM=dumb`) no longer
+    passes a model's instructions to the terminal on: a code that clears
+    the window, moves the cursor or renames the window is left out of an
+    answer, also when it arrives cut in two, and the text stays. A piped
+    run and `--message` still print the answer as the model wrote it.
   - While a local server loads the model, and when the model ended up
     with a smaller context window than asked for, the chat says so in a
     plain dim line above its banner. It used to show as a raw log line

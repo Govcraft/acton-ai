@@ -129,6 +129,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
              in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
 ```
 
+`in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
+
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
 
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
@@ -281,6 +283,35 @@ acton-ai memory export -o memory.json
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
+## Today's date
+
+A model takes the end of its training data for the present. Asked the date it
+gives a year that has passed, and it doubts news that is newer than it is. So
+a chat ends its system prompt with one line, after your `AGENTS.md` files and
+the project's facts:
+
+```text
+Today's date is Saturday, 2026-12-26. Your training data ends before this date, so what you remember of recent events may be out of date.
+```
+
+The day is the one in this machine's time zone. Only the day is named, so
+every turn of a day sends the same system prompt and a provider's prompt
+cache keeps working. A chat that runs past midnight is told the new day on
+its next turn. `heartbeat` and `serve` are told the same way.
+
+Turn it off under `[defaults]`:
+
+```toml
+[defaults]
+date_in_prompt = false
+```
+
+**Jobs and evals.** `run-job` and `eval` are not told the date, whatever
+`date_in_prompt` says, so a job is sent the same prompt on any day and an
+eval's scores don't move with the calendar. Pass `--date` to tell a job. The
+line is then in the messages of its [run record](#record-a-run), and
+`meta.config` shows `date_in_prompt = true`.
 
 ## Jobs
 
@@ -746,6 +777,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
+| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 

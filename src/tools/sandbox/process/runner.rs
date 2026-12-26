@@ -52,7 +52,11 @@ pub fn child_guard_was_called() -> bool {
 }
 
 /// What to tell someone whose program has not made the call.
-pub(crate) const GUARD_MISSING: &str = "the sandbox runs a second copy of this program, and     this program has not said it can be one. Call     `acton_ai::tools::sandbox::process::runner::run_if_sandbox_child()` as the first line of     `main`, or switch the sandbox off with `[sandbox] enabled = false`";
+pub(crate) const GUARD_MISSING: &str = concat!(
+    "the sandbox runs a second copy of this program, and this program has not said it can be one. ",
+    "Call `acton_ai::tools::sandbox::process::runner::run_if_sandbox_child()` as the first line ",
+    "of `main`, or switch the sandbox off with `[sandbox] enabled = false`",
+);
 
 /// Whether the sandbox runner can dispatch `tool_name`.
 ///

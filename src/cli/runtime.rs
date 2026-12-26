@@ -196,6 +196,17 @@ impl CliRuntime {
             }
         }
 
+        // The command tells the model what day it is unless the config says
+        // not to: the people it talks to ask about the present. A program
+        // that embeds the library decides that for itself, so the library's
+        // own default is off. `run-job` and `eval` settle it before they get
+        // here.
+        config
+            .defaults
+            .get_or_insert_with(Default::default)
+            .date_in_prompt
+            .get_or_insert(true);
+
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.
         let effective = crate::cli::commands::config::scrub_secrets(config.clone());
@@ -207,6 +218,14 @@ impl CliRuntime {
             .collect();
         secrets.sort();
         secrets.dedup();
+
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        let chatgpt_providers: Vec<String> = config
+            .providers
+            .iter()
+            .filter(|(_, provider)| provider.provider_type.eq_ignore_ascii_case("chatgpt"))
+            .map(|(name, _)| name.clone())
+            .collect();
 
         let mut builder = ActonAI::builder().app_name("acton-ai");
 
@@ -265,9 +284,31 @@ impl CliRuntime {
         // has already run a tool has already changed the world. Nothing here
         // needs a socket — the gate is in-process state.
         builder = builder.drain_on_sigterm();
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if !chatgpt_providers.is_empty() {
+            builder = builder.chatgpt(crate::cli::chatgpt_app()?);
+        }
         builder = customize(builder);
 
         let ai = builder.launch().await?;
+
+        // A run that would use a ChatGPT plan with nobody signed in stops
+        // here, before any work, and says how to sign in. Nothing but
+        // `login` opens a browser: a job or an eval has nobody to finish
+        // a sign-in.
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if chatgpt_providers
+            .iter()
+            .any(|name| name == ai.default_provider_name())
+        {
+            if let Some(reason) = chatgpt_not_ready(&ai).await {
+                let provider = ai.default_provider_name().to_string();
+                ai.shutdown().await?;
+                return Err(CliError::sign_in_required(format!(
+                    "provider '{provider}' uses your ChatGPT plan, and {reason}"
+                )));
+            }
+        }
 
         // The hook above reaches a desk that needs the runtime to live on.
         if let Some(approvals) = &approvals {
@@ -468,6 +509,23 @@ fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInst
             None
         }
     }
+}
+
+/// Why the ChatGPT plan cannot be used right now, or `None` when it can.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+async fn chatgpt_not_ready(ai: &ActonAI) -> Option<String> {
+    let status = ai.chatgpt()?.status().await.ok()?;
+    if status.can_use_plan() {
+        return None;
+    }
+    Some(
+        match status.account {
+            None => "nobody is signed in",
+            Some(account) if !account.signed_in => "the sign-in has ended or was signed out",
+            Some(_) => "the sign-in does not include permission to use the plan",
+        }
+        .to_string(),
+    )
 }
 
 /// Resolve the database path from config or XDG data directory.

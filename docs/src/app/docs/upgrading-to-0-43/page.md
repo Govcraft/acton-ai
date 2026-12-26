@@ -149,7 +149,9 @@ Two endings that used to pass for a finished or a long turn are now reported for
 - **An empty answer is a failure.** When the model ends its turn with no text and no tool call, it is asked to answer, up to twice. If it still says nothing, `collect()` returns an error for which `is_empty_answer()` is true, and the CLI exits with code 7. Before, `collect()` returned a response with an empty `text` and the CLI exited 0. If your code treats an empty `response.text` as "nothing to say", handle the error instead.
 - **A turn that repeats itself is stopped.** When a turn makes the same tool calls and gets the same results six rounds in a row, after the model has been told that nothing is changing, `collect()` returns an error for which `is_no_progress()` is true, and the CLI exits with the new code 9. Such a turn used to run to `max_tool_rounds`. Set the limit with `max_repeated_rounds` on the prompt, the runtime builder or under `[defaults]`; 0 turns the check off. See [When a turn repeats itself](/docs/tools-and-streaming#when-a-turn-repeats-itself).
 
-`ActonAIDefaults` has a new public field, `max_repeated_rounds`. Add it to any literal that lists every field.
+`ActonAIDefaults` has two new public fields, `max_repeated_rounds` and `date_in_prompt`. Add them to any literal that lists every field.
+
+**The `acton-ai` command tells the model the date.** `chat`, `heartbeat` and `serve` now end the system prompt with a line naming today's date, because a model otherwise takes the end of its training data for the present. Set `date_in_prompt = false` under `[defaults]` to send the prompt as before. `run-job` and `eval` are not told unless you pass `--date`. A program that uses the library is not told either, unless it calls `ActonAIBuilder::date_in_prompt(true)`. See [Today's date](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#todays-date).
 
 ## A chat for each project
 
@@ -221,6 +223,16 @@ let token = StreamToken::new(turn_id, "Hello");
 ```
 
 Compare `turn_id` with the turn your actor is showing, and a token of a turn that was cancelled a moment ago is never taken for the next turn's. An actor that only did that relaying can go: see [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
+## Cached input is priced at the input rate unless you price it
+
+A `[providers.NAME.pricing]` table that leaves out `cache_read_per_mtok` or `cache_creation_per_mtok` used to price that input as free. It is now priced at `input_per_mtok`. Costs and spend against a `[budget]` cap come out higher for a provider that caches, llama.cpp's server and OpenAI among them, and a cap is reached sooner. The amount set aside before each request follows the same rule.
+
+- To keep cached input free, write `cache_read_per_mtok = 0` and `cache_creation_per_mtok = 0`. A rate you write is used as written.
+- If your provider charges less for cached input, write its rate.
+- If your provider charges more than the input rate to write to its cache, write `cache_creation_per_mtok`. Without it those requests are still priced too low.
+- A provider with no pricing table is unpriced, as before.
+- In code, `ModelPricing::from_dollars_per_mtok` sets both cache rates to the input rate. Call `with_cache_read_per_mtok(0.0)` and `with_cache_creation_per_mtok(0.0)` to price them as free.
 
 ## Smaller changes
 

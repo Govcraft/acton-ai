@@ -789,9 +789,15 @@ mod tests {
     #[test]
     fn the_model_is_told_how_much_of_a_commands_output_the_person_sees() {
         let told = format!("more than {OUTPUT_ROWS} lines");
-        assert!(
-            crate::cli::chat_ui::SCREEN_NOTE.contains(&told),
-            "the note to the model must say {told:?}"
-        );
+        for note in [
+            crate::cli::chat_ui::SCREEN_NOTE,
+            crate::cli::chat_ui::PLAIN_SCREEN_NOTE,
+        ] {
+            assert!(
+                note.contains(&told),
+                "the note to the model must say {told:?}"
+            );
+            assert!(note.contains("Ctrl+O"));
+        }
     }
 }

@@ -33,6 +33,10 @@ async fn a_program_without_the_guard_is_told_so_and_no_copy_of_it_starts() {
     let error = builder().launch().await.expect_err("launch refuses");
     let message = error.to_string();
     assert!(message.contains("run_if_sandbox_child()"), "{message}");
+    assert!(
+        !message.contains("  "),
+        "one sentence, single spaces: {message}"
+    );
 
     // A sandbox handle made without a runtime refuses at the call, before
     // any process is started. Were a copy of this test binary started, it

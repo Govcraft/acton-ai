@@ -12,6 +12,7 @@ acton-ai supports multiple LLM providers and can be configured programmatically,
 | **OpenAI** (GPT) | `ProviderConfig::openai(key)` | Yes | Default model: `gpt-4o` |
 | **Ollama** (local) | `ProviderConfig::ollama(model)` | No | Default URL: `http://localhost:11434`. Speaks Ollama's own API: see [Ollama](#ollama). |
 | **OpenAI-compatible** | `ProviderConfig::openai_compatible(url, model)` | No | Works with vLLM, LocalAI, LiteLLM, etc. |
+| **ChatGPT plan** | `ProviderConfig::chatgpt_plan(model)` with `chatgpt(..)` | No | A person signs in. For open-source apps that run locally: see [Use a ChatGPT plan](#use-a-chatgpt-plan). |
 | **Your own client** | `ProviderConfig::custom(model)` with `provider_client(..)` | No | Any `LLMClient` you implement. See [Custom Model Clients](/docs/custom-model-clients). |
 
 All providers use the same streaming and tool-calling interface. You can switch between them without changing your application code.
@@ -434,6 +435,55 @@ model = "my-model"
 The same configuration with `base_url = "http://localhost:11434/v1"` reaches Ollama through its OpenAI-compatible endpoint. The window is then whatever the server loads the model with, and the runtime only reads it.
 
 An address ending in `/v1` on a `type = "ollama"` provider, as earlier releases wanted it, names the same server and keeps working.
+
+## Use a ChatGPT plan
+
+A person who signs in with ChatGPT can let an open-source app that runs on their own machine use their plan, with no API key. OpenAI documents this as [Sign in with ChatGPT: ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source). It is a preview, and it names ChatGPT Plus and Pro as the plans that qualify.
+
+{% callout type="warning" title="Open-source, locally run apps only" %}
+OpenAI offers this route to open-source apps that run on the person's own machine. A paid product, or one hosted for its users, is not covered and needs its own agreement with OpenAI. That holds for a product built on acton-ai too.
+{% /callout %}
+
+From the CLI, run `acton-ai login chatgpt` once and give a provider `type = "chatgpt"`:
+
+```toml
+[providers.chatgpt]
+type = "chatgpt"
+model = "gpt-5.2"
+```
+
+In an application, name your app and the folder it keeps its sign-in in. Both are required: the person sees the name when they approve, and two apps must not share a folder.
+
+```rust
+use acton_ai::chatgpt::ChatGptApp;
+use acton_ai::prelude::*;
+
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .provider_named("chatgpt", ProviderConfig::chatgpt_plan("gpt-5.2"))
+    .chatgpt(ChatGptApp::new("My App", credential_folder))
+    .launch()
+    .await?;
+
+let chatgpt = runtime.chatgpt().expect("a ChatGPT provider is configured");
+if !chatgpt.status().await?.can_use_plan() {
+    let sign_in = chatgpt.begin_sign_in().await?;
+    open_in_browser(sign_in.url());      // yours: a button, a web view, a printed link
+    let account = sign_in.finished().await?;
+    println!("signed in as {:?}", account.email);
+}
+```
+
+Launching does not need anyone to be signed in. Until someone is, a request to that provider fails with `LLMErrorKind::SignInRequired`, and `status()` reports no account, which an app shows as "not signed in". One actor owns the tokens and renews them before they expire; a `SessionEnded` broadcast says when a sign-in can no longer be renewed.
+
+What to know:
+
+- The label OpenAI asks for on the button is "Continue with ChatGPT". Tell the person once, before the first request, that the app uses their ChatGPT plan: `AccountStatus::first_time` says whether that is still owed, and `mark_welcomed()` records that it was said.
+- The address from `begin_sign_in` can carry a token as a hint. Open it or show it; do not log it.
+- The sign-in returns to an address on `127.0.0.1`, so the browser has to run on the same machine.
+- The token is sent to OpenAI's API only. A `base_url` on a ChatGPT provider is refused at launch.
+- `temperature`, `top_p`, `top_k`, the penalties, `seed` and `stop_sequences` are refused by name, and `max_tokens` is not sent.
+- A plan that has run out fails the request with `LLMErrorKind::PlanLimitReached`. It does not count against the provider's circuit breaker.
 
 ## Context window size
 

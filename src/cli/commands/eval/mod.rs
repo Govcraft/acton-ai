@@ -128,6 +128,13 @@ pub struct EvalArgs {
     /// every trial's record names them under `settings.memory`.
     #[arg(long)]
     pub memory: bool,
+
+    /// Tell every trial today's date, in a line after the system prompt.
+    /// Without this no trial is told, so scores do not move with the
+    /// calendar. `date_in_prompt` under `[defaults]` does not apply to an
+    /// eval.
+    #[arg(long)]
+    pub date: bool,
 }
 
 fn at_least_one(text: &str) -> Result<usize, String> {
@@ -188,6 +195,7 @@ pub async fn execute<'a>(
             schema: args.schema.as_deref(),
             tools: args.tools.as_deref(),
             memory: args.memory,
+            date: args.date,
         },
         config_path.into(),
         provider_override,
