@@ -224,10 +224,18 @@ fn question(about: &About) -> String {
         )),
         (None, None) => asked.push_str("The assistant did not answer.\n\n"),
     }
-    if !about.tools.is_empty() {
+    // A tool the turn only looked around with is not shown: a check is
+    // not to be written about it.
+    let tools: Vec<&str> = about
+        .tools
+        .iter()
+        .map(String::as_str)
+        .filter(|tool| !only_looks_around(tool))
+        .collect();
+    if !tools.is_empty() {
         asked.push_str(&format!(
             "Tools the assistant called: {}\n\n",
-            about.tools.join(", ")
+            tools.join(", ")
         ));
     }
     asked.push_str(
@@ -238,7 +246,10 @@ fn question(about: &About) -> String {
          - \"contains\": text a right answer contains, or a list of such texts\n\
          - \"not_contains\": text a right answer does not contain, or a list\n\
          - \"regex\": a pattern a right answer matches\n\
-         - \"tools_called\": names of tools a right run calls\n\
+         - \"tools_called\": names of tools without which the answer cannot be trusted, \
+         such as the command that had to run. Leave it out when the answer shows the fact. \
+         Do not name a tool only because this turn called it: another right run may take \
+         a shorter way\n\
          - \"tools_not_called\": names of tools a right run does not call\n\
          Check the fact that makes an answer right, in as few characters as show it: a \
          number, a name, a path. Do not check wording that could differ between two right \
@@ -281,12 +292,58 @@ fn read(reply: &str) -> Result<Check, String> {
         }
         _ => return Err("the model's reply named no check".to_string()),
     };
+    let expect = without_looking_around(expect)
+        .ok_or("the model's reply checked only which tools the turn looked around with")?;
     let id = object
         .get("id")
         .and_then(Value::as_str)
         .map(named)
         .unwrap_or_default();
     Ok(Check { id, expect })
+}
+
+/// Tools a turn looks around with on its way to an answer. Which of them
+/// a run calls, and whether it calls any, differs between two right runs:
+/// one lists the folder first, the next opens the file directly. A check
+/// that demands one fails the better run, so no proposal keeps one.
+const LOOKS_AROUND: &[&str] = &[
+    "list_directory",
+    "glob",
+    "update_plan",
+    "list_skills",
+    "activate_skill",
+    crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL,
+];
+
+fn only_looks_around(tool: &str) -> bool {
+    LOOKS_AROUND.contains(&tool)
+}
+
+/// The proposed checks without a demand that a look-around tool be called.
+/// `None` when that was all the proposal checked.
+fn without_looking_around(mut expect: Value) -> Option<Value> {
+    let checks = expect.as_object_mut()?;
+    let kept: Option<Vec<Value>> = match checks.get("tools_called") {
+        Some(Value::String(tool)) => Some(vec![Value::String(tool.clone())]),
+        Some(Value::Array(tools)) => Some(tools.clone()),
+        _ => None,
+    }
+    .map(|tools| {
+        tools
+            .into_iter()
+            .filter(|tool| !tool.as_str().is_some_and(only_looks_around))
+            .collect()
+    });
+    match kept {
+        Some(kept) if kept.is_empty() => {
+            checks.remove("tools_called");
+        }
+        Some(kept) => {
+            checks.insert("tools_called".to_string(), Value::Array(kept));
+        }
+        None => {}
+    }
+    (!checks.is_empty()).then_some(expect)
 }
 
 /// A case id from what the model called it: lowercase words joined by
@@ -324,6 +381,51 @@ mod tests {
 
         assert_eq!(check.id, "comment-count");
         assert_eq!(check.expect, json!({ "contains": "3" }));
+    }
+
+    #[test]
+    fn a_proposal_does_not_demand_the_tools_a_turn_looked_around_with() {
+        // The turn listed the folder before it read the file. A run that
+        // opens the file directly is as right.
+        let reply = r#"{"id": "rust-edition", "expect": {"contains": ["2024"],
+            "tools_called": ["list_directory", "read_file"]}}"#;
+        let check = read(reply).expect("a check");
+        assert_eq!(
+            check.expect,
+            json!({ "contains": ["2024"], "tools_called": ["read_file"] })
+        );
+
+        // Nothing but looking around: the demand goes, the fact stays.
+        let reply = r#"{"id": "x", "expect": {"contains": "2024", "tools_called": "glob"}}"#;
+        assert_eq!(
+            read(reply).expect("a check").expect,
+            json!({ "contains": "2024" })
+        );
+
+        // A check of nothing else is no check.
+        let reply = r#"{"id": "x", "expect": {"tools_called": ["list_directory", "update_plan"]}}"#;
+        assert!(read(reply).is_err());
+
+        // What a run must not call is left as the model wrote it.
+        let reply = r#"{"id": "x", "expect": {"tools_not_called": ["glob"]}}"#;
+        assert_eq!(
+            read(reply).expect("a check").expect,
+            json!({ "tools_not_called": ["glob"] })
+        );
+    }
+
+    #[test]
+    fn the_question_does_not_show_the_tools_a_turn_looked_around_with() {
+        let about = About {
+            tools: vec!["list_directory".to_string(), "read_file".to_string()],
+            ..About::default()
+        };
+        let asked = question(&about);
+        assert!(
+            asked.contains("Tools the assistant called: read_file\n"),
+            "{asked}"
+        );
+        assert!(asked.contains("Do not name a tool only because this turn called it"));
     }
 
     #[test]
