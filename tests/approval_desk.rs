@@ -134,6 +134,14 @@ impl App {
         tokio::spawn(async move { approvals.decide(call).await })
     }
 
+    /// The same from a conversation.
+    fn call_from(&self, from: &ConversationId, tool: &str) -> JoinHandle<ApprovalDecision> {
+        let approvals = self.approvals.clone();
+        let mut call = invocation(tool);
+        call.conversation = Some(from.clone());
+        tokio::spawn(async move { approvals.decide(call).await })
+    }
+
     async fn asked(&mut self) -> Asked {
         self.asked.recv().await.expect("a question")
     }
@@ -501,4 +509,106 @@ async fn a_written_deny_comes_before_the_list_without_a_desk_too() {
             ai.shutdown().await.expect("a clean shutdown");
         }
     }
+}
+
+/// Each conversation has somebody of its own. Both have a question open at
+/// once, and when one of them leaves, only that one's questions are refused.
+#[tokio::test]
+async fn each_conversation_asks_its_own_person() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    let mut elsewhere = App::launch("", Approvals::as_configured()).await;
+    let (first, second) = (ConversationId::new(), ConversationId::new());
+    let (here, leash) = watch::channel(());
+    let approvals = app.approvals.clone();
+    approvals
+        .staff_conversation(&first, &app.window, leash)
+        .await;
+    let (_there, leash) = watch::channel(());
+    approvals
+        .staff_conversation(&second, &elsewhere.window, leash)
+        .await;
+
+    let from_first = app.call_from(&first, "bash");
+    let of_first = app.asked().await;
+    let from_second = app.call_from(&second, "bash");
+    let of_second = elsewhere.asked().await;
+    let conversation = |asked: &Asked| asked.question.invocation.conversation.clone();
+    assert_eq!(conversation(&of_first), Some(first.clone()));
+    assert_eq!(conversation(&of_second), Some(second.clone()));
+
+    drop(here);
+    let told = refusal(from_first).await;
+    assert!(told.contains("nobody"), "{told}");
+    // Nobody is left for it, and the other person is not asked instead.
+    refusal(app.call_from(&first, "bash")).await;
+    refusal(app.call("bash")).await;
+
+    of_second.answer(Answer::Yes).await;
+    let ran = from_second.await.expect("decided");
+    assert_eq!(ran, ApprovalDecision::Approve);
+    assert!(elsewhere.asked.try_recv().is_err(), "asked once");
+    elsewhere.done().await;
+    app.done().await;
+}
+
+/// "Always" in one conversation says nothing about another, also where one
+/// person answers for both.
+#[tokio::test]
+async fn always_counts_for_the_conversation_it_was_said_in() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    app.approvals.staff(&app.window).await;
+    let (first, second) = (ConversationId::new(), ConversationId::new());
+
+    let call = app.call_from(&first, "bash");
+    app.asked().await.answer(Answer::Always).await;
+    call.await.expect("decided");
+    let again = app.call_from(&first, "bash").await.expect("decided");
+    assert_eq!(again, ApprovalDecision::Approve);
+
+    let other = app.call_from(&second, "bash");
+    app.asked().await.answer(Answer::No).await;
+    refusal(other).await;
+    assert_eq!(
+        app.decided().await,
+        [
+            (DecidedBy::Person, true),
+            (DecidedBy::PersonAlways, true),
+            (DecidedBy::Declined, false)
+        ]
+    );
+    app.done().await;
+}
+
+/// A question in front of the runtime's staff moves to the conversation's
+/// own when somebody opens it, and the next one behind it goes up.
+#[tokio::test]
+async fn open_questions_move_to_a_conversation_that_gets_its_own_person() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    let mut elsewhere = App::launch("", Approvals::as_configured()).await;
+    app.approvals.staff(&app.window).await;
+    let (first, second) = (ConversationId::new(), ConversationId::new());
+
+    let from_first = app.call_from(&first, "bash");
+    let before = app.asked().await;
+    let from_second = app.call_from(&second, "bash");
+    // Lets the second call get in line behind the first. Should it come
+    // later instead, what follows holds all the same.
+    app.approvals.mode().await;
+
+    let (_here, leash) = watch::channel(());
+    app.approvals
+        .staff_conversation(&first, &elsewhere.window, leash)
+        .await;
+    let moved = elsewhere.asked().await;
+    assert_eq!(moved.question.ticket, before.question.ticket);
+    let next = app.asked().await;
+    assert_eq!(next.question.invocation.conversation, Some(second));
+
+    moved.answer(Answer::Yes).await;
+    next.answer(Answer::Yes).await;
+    for call in [from_first, from_second] {
+        assert_eq!(call.await.expect("decided"), ApprovalDecision::Approve);
+    }
+    elsewhere.done().await;
+    app.done().await;
 }

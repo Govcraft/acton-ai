@@ -188,7 +188,7 @@ pub mod prelude {
     pub use crate::launch::{LaunchEvent, LaunchReporter};
     pub use crate::mcp::{
         EventError, EventMode, EventOccurrence, EventSubscription, EventUpdate, McpError,
-        McpErrorKind, McpEvent, McpTools, WebhookConfig,
+        McpErrorKind, McpEvent, McpOrigin, McpTools, WebhookConfig,
     };
     pub use crate::policy::{
         ApprovalDecision, ApprovalFuture, ApprovalHookFn, Decider, DenialReason,

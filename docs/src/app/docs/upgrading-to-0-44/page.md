@@ -66,6 +66,12 @@ A change the model proposes to a setting is shown in full too. `ProposeSetting::
 
 New: `Approvals::staff_while` refuses what is open when the person leaves, `never_unasked` asks where the mode is `auto`, and `CallAnswered` is broadcast with who decided each call. See [The approval desk](/docs/tools-and-streaming#the-approval-desk).
 
+## Approvals with several conversations
+
+An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+
+An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
+
 ## A written `deny` comes first
 
 **Breaking.** With the approval mode `deny`, a tool in a `[tool_policy] allow` list or in a job's `tools` used to run all the same. A `deny` that somebody wrote now refuses it: `--approval deny`, `approval = "deny"` under `[cli]`, a change made while a chat runs, or `Approvals::new` with that mode. The model is told that the approval mode refused the call.

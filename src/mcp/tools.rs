@@ -278,6 +278,30 @@ impl ToolExecutorTrait for McpToolExecutor {
     }
 }
 
+/// Where an MCP tool comes from.
+///
+/// See [`McpTools::origin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct McpOrigin {
+    /// The server's name, as in the configuration.
+    pub server: String,
+    /// The tool's own name, as its server calls it.
+    pub tool: String,
+}
+
+impl McpOrigin {
+    /// The tool `tool` of the server `server`. For a front end's own tests:
+    /// the library makes the ones it hands out.
+    #[must_use]
+    pub fn new(server: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            tool: tool.into(),
+        }
+    }
+}
+
 /// The MCP tools available to every prompt, mirroring
 /// [`BuiltinTools`](crate::tools::builtins::BuiltinTools).
 ///
@@ -290,6 +314,7 @@ impl ToolExecutorTrait for McpToolExecutor {
 pub struct McpTools {
     configs: BTreeMap<String, ToolConfig>,
     executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
+    origins: BTreeMap<String, McpOrigin>,
     servers: BTreeMap<String, SupervisedChild>,
     /// The actor that supervises the servers, once they are up.
     supervisor: Option<SupervisorHandle>,
@@ -361,7 +386,10 @@ impl McpTools {
             .with_sandbox(false)
             .with_timeout(executor.timeout());
 
+        let origin = McpOrigin::new(&executor.server_name, &executor.remote_name);
+
         self.configs.insert(name.clone(), config);
+        self.origins.insert(name.clone(), origin);
         self.executors
             .insert(name, Arc::new(Box::new(executor) as BoxedToolExecutor));
     }
@@ -376,6 +404,19 @@ impl McpTools {
     #[must_use]
     pub fn get_executor(&self, name: &str) -> Option<Arc<BoxedToolExecutor>> {
         self.executors.get(name).cloned()
+    }
+
+    /// Which server a registered tool belongs to, and what that server
+    /// calls it. `None` for a tool that is not an MCP tool.
+    ///
+    /// `name` is the one the model uses, as in
+    /// [`ToolStarted::tool_name`](crate::conversation::ToolStarted::tool_name).
+    /// Ask here rather than take that name apart: characters a provider does
+    /// not allow were replaced in it, and a server's name may itself hold
+    /// the separator.
+    #[must_use]
+    pub fn origin(&self, name: &str) -> Option<&McpOrigin> {
+        self.origins.get(name)
     }
 
     /// Iterates every registered tool configuration, in name order.
