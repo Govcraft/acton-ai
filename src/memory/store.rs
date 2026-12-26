@@ -1289,7 +1289,8 @@ fn configure_init_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
                     // The connection goes back to the actor as a message,
                     // and it is in the mailbox before the answer below is
                     // sent: whatever the asker sends next is behind it.
-                    actor_handle.send(SetConnection { conn }).await;
+                    actor_handle.send(SetConnection { conn: conn.clone() }).await;
+                    clear_unused_locks(&config, &conn).await;
                     tracing::info!(db_path = %config.db_path, "Memory Store initialized with database");
                     Ok(())
                 }
@@ -1306,6 +1307,22 @@ fn configure_init_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
                 .await;
         })
     });
+}
+
+/// Removes the lock files that sessions which were never created left.
+///
+/// Done before the store takes its first claim, so it is never in the way
+/// of one of its own. A store that cannot tell which sessions there are
+/// leaves every file.
+async fn clear_unused_locks(config: &PersistenceConfig, conn: &Connection) {
+    match persistence::list_sessions(conn).await {
+        Ok(sessions) => {
+            let kept = sessions.into_iter().map(|session| session.name).collect();
+            let cleared = SessionLocks::of(config).clear(kept).await;
+            tracing::debug!(cleared, "unused session locks cleared");
+        }
+        Err(e) => tracing::debug!(error = %e, "unused session locks stay"),
+    }
 }
 
 /// Helper function to initialize database outside of actor context.
