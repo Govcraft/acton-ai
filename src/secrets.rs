@@ -45,6 +45,20 @@ const SHORTEST: usize = 8;
 /// The longest key that can still be a word somebody made up.
 const LONGEST_MADE_UP: usize = 24;
 
+/// What people and the guides of local servers write where a key is asked
+/// for and none is needed. Shorter ones, such as `ollama` or `none`, are
+/// never looked for.
+const PLACEHOLDERS: [&str; 8] = [
+    "lm-studio",
+    "no-key-needed",
+    "no-key-required",
+    "not-needed",
+    "not-required",
+    "not_needed",
+    "placeholder",
+    "sk-no-key-required",
+];
+
 /// Keys and tokens that must not be written down. See the
 /// [module documentation](self).
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -184,17 +198,23 @@ impl Secrets {
 /// server asks for none, such as `lm-studio` or `not-needed`.
 ///
 /// Such a word is no secret, and people use it when they talk about the
-/// server. It counts as one only for a server on this machine or network,
-/// and only when it is short and made of lowercase letters, dashes and
-/// underscores: a key that was generated has a digit or a capital in it.
+/// server. On this machine it is any short one made of lowercase letters,
+/// dashes and underscores: a key that was generated has a digit or a
+/// capital in it. On a private network it is only one of [`PLACEHOLDERS`],
+/// because a server there can check its key, and somebody may have chosen a
+/// plain word for it. Anywhere else every key is a secret.
 fn is_made_up(key: &str, location: &ProviderLocation) -> bool {
-    matches!(
-        location,
-        ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. }
-    ) && key.len() <= LONGEST_MADE_UP
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_'))
+    match location {
+        ProviderLocation::ThisMachine => {
+            PLACEHOLDERS.contains(&key)
+                || (key.len() <= LONGEST_MADE_UP
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_')))
+        }
+        ProviderLocation::PrivateNetwork { .. } => PLACEHOLDERS.contains(&key),
+        _ => false,
+    }
 }
 
 /// Applies `clean` to every text in a value: each text, and each name of
@@ -263,13 +283,17 @@ mod tests {
             Secrets::at_launch([&provider(address, key)], Some(&search)).to_vec()
         };
         let near = "http://127.0.0.1:1234/v1";
-        for word in ["lm-studio", "not-needed", "sk-no-key-required"] {
-            for address in [near, "http://192.168.1.20:8080/v1"] {
+        let network = "http://192.168.1.20:8080/v1";
+        for word in PLACEHOLDERS {
+            for address in [near, network] {
                 assert!(known(address, word).is_empty(), "{word} at {address}");
             }
             // Beyond one's own network somebody checks it.
             assert_eq!(known("https://api.example.com/v1", word), [word]);
         }
+        // A server on the network may check the plain word it was given.
+        assert!(known(near, "open-sesame").is_empty());
+        assert_eq!(known(network, "open-sesame"), ["open-sesame"]);
         // A key that was generated is one, wherever it is used.
         for key in [
             KEY,
@@ -277,7 +301,9 @@ mod tests {
             "abcdefghI",
             "correct-horse-battery-staple",
         ] {
-            assert_eq!(known(near, key), [key]);
+            for address in [near, network] {
+                assert_eq!(known(address, key), [key]);
+            }
         }
     }
 

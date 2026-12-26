@@ -515,7 +515,8 @@ impl ActonAI {
     /// They are read from the disk.
     ///
     /// A key that is only a word somebody made up for a server on this
-    /// machine or network, such as `lm-studio`, is not among them.
+    /// machine is not among them, and neither is a well-known placeholder
+    /// such as `lm-studio` for a server on a private network.
     #[must_use = "the secrets are taken out of nothing by themselves"]
     pub async fn secrets(&self) -> crate::secrets::Secrets {
         let live = crate::record::writer::LiveSecrets::of(self).now().await;

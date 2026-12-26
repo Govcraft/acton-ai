@@ -394,7 +394,7 @@ if !added.is_empty() {
 - When you send a message again with `TurnOptions::again()`, ask `saved.awaits_answer(..)` first. If it says yes, pass `Attempt::Again`, and the message isn't saved a second time.
 - `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`.
 
-**Keys.** `ActonAI::secrets` gives the provider keys and sign-in tokens the runtime knows, and `cleaned` replaces them with `[redacted]` in what the person sent, the summaries, the tool work and the answer. Another secret that a command printed or a file held is stored as it is. A key that is only a word made up for a server on this machine or network, such as `lm-studio`, isn't a secret and stays.
+**Keys.** `ActonAI::secrets` gives the provider keys and sign-in tokens the runtime knows, and `cleaned` replaces them with `[redacted]` in what the person sent, the summaries, the tool work and the answer. Another secret that a command printed or a file held is stored as it is. A key that is only a word made up for a server on this machine isn't a secret and stays. For a server on a private network only a well-known placeholder such as `lm-studio` stays, because a server there can check its key.
 
 `acton-ai chat` saves this way. The file behind the Up key keeps what you typed as you typed it, like a shell's history, so a key you typed into the input box is in there. Only you can read the file.
 
