@@ -108,6 +108,23 @@ impl Request for WhenIdle {
     type Response = ProviderIdle;
 }
 
+/// Tells a provider to send nothing more, because the runtime is stopping.
+///
+/// What still waits its turn is dropped and settled as never sent, and a
+/// request that arrives from here on is refused. Requests with the server go
+/// on. Sent before the books close, so that a ledger gets back what it set
+/// aside for a request that will not be sent.
+#[acton_message]
+pub(crate) struct SendNothingMore;
+
+/// The provider's queue is empty and stays so.
+#[acton_message]
+pub(crate) struct QueueClosed;
+
+impl Request for SendNothingMore {
+    type Response = QueueClosed;
+}
+
 /// Internal message carrying what a [`DescribeModel`] question found, from
 /// the task that asked the server back to the provider.
 ///
@@ -306,7 +323,7 @@ pub struct LLMProvider {
     waiting_for_idle: Vec<OutboundEnvelope>,
     /// The number the next dispatch takes.
     next_dispatch: DispatchId,
-    /// Whether the provider is shutting down
+    /// Whether the provider was told to send nothing more
     shutting_down: bool,
     /// The queue-drain timer currently armed, if any.
     ///
@@ -758,6 +775,24 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         answer_when_idle(actor)
     });
 
+    builder.mutate_on::<SendNothingMore>(|actor, envelope| {
+        actor.model.shutting_down = true;
+        let never_sent = std::mem::take(&mut actor.model.queue);
+        let model = configured_model(actor);
+        let idle = answer_when_idle(actor);
+        let broker = actor.broker().clone();
+        let reply = envelope.reply_envelope();
+        Reply::pending(async move {
+            for waiting in never_sent {
+                let end = failed_round(waiting.request.correlation_id, model.clone());
+                settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
+                broker.broadcast(end).await;
+            }
+            reply.send(QueueClosed).await;
+            idle.await;
+        })
+    });
+
     // Handle queue processing
     builder.mutate_on::<ProcessQueue>(|actor, _envelope| {
         // The timer that delivered this message has fired; a later queue
@@ -789,6 +824,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let now = Instant::now();
         let drop_reason = match actor.model.config.clone() {
             _ if cancelled => Some("cancelled"),
+            _ if actor.model.shutting_down => Some("the runtime is stopping"),
             None => Some("provider not configured"),
             Some(config) if attempts >= config.retry.max_retries => Some("max retries exceeded"),
             Some(config) => {
@@ -1465,7 +1501,8 @@ fn in_band_error_is_transient(error_type: &str) -> bool {
 
 /// Why a request stopped before it finished.
 enum Halted {
-    /// Its caller cancelled it. Says nothing about the provider's health.
+    /// Its caller cancelled it, or the provider actor stopped. Says nothing
+    /// about the provider's health.
     Cancelled,
     /// It failed.
     Failed(LLMError),
@@ -1497,11 +1534,9 @@ async fn await_http<T>(
         }
     };
     tokio::select! {
-        signal = cancelled => Err(match signal {
-            Ok(()) => Halted::Cancelled,
-            // The provider dropped its end, so it is gone.
-            Err(_) => Halted::Failed(LLMError::shutting_down()),
-        }),
+        // Either way the request was under way. An error here means that the
+        // provider dropped its end, so it is gone.
+        _ = cancelled => Err(Halted::Cancelled),
         () = deadline => Err(Halted::Failed(LLMError::timeout(
             ctx.deadline.map_or(Duration::ZERO, |(_, allowed)| allowed),
         ))),
@@ -1532,10 +1567,9 @@ async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outc
 /// connection that could not be made, because then nothing was sent. A
 /// timeout or a connection lost after the request went out says nothing
 /// either way: the provider may have received it and worked on it. So does
-/// a client that panicked, which may have sent the request first, and a
-/// provider that stopped while the request was under way.
+/// a client that panicked, which may have sent the request first.
 fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
-    if error.never_sent() && error.kind != acton_llm::LLMErrorKind::ShuttingDown {
+    if error.never_sent() {
         return RoundOutcome::NotServed;
     }
     match error.kind {
@@ -2905,10 +2939,11 @@ mod tests {
             outcome_of_failure(&LLMError::client_panicked("a bug")),
             RoundOutcome::Unknown
         );
-        // The provider went away while the request was under way.
+        // What a ChatGPT client answers when it finds no session to ask for
+        // a token, before it sends anything.
         assert_eq!(
             outcome_of_failure(&LLMError::shutting_down()),
-            RoundOutcome::Unknown
+            RoundOutcome::NotServed
         );
         // An error the provider answered with still cost nothing.
         assert_eq!(
