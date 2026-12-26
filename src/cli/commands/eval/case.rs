@@ -424,7 +424,21 @@ impl RecordedTurn {
             )
         })?;
         let cases = add(path, &line).map_err(|error| error.to_string())?;
-        Ok(notes(Some(path), &made, Some(cases)))
+        let mut notes = notes(Some(path), &made, Some(cases));
+        let called_tools = self.record["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty());
+        if called_tools {
+            // In the chat somebody could say yes. In `eval` nobody can.
+            notes.insert(
+                1,
+                "this turn called tools. `eval` has nobody to ask, so a tool that can change \
+                 something is refused there unless you pass --approval auto or your \
+                 [tool_policy] allows it"
+                    .to_string(),
+            );
+        }
+        Ok(notes)
     }
 }
 

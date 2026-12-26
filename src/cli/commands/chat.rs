@@ -646,7 +646,12 @@ pub async fn execute<'a>(
                     workspace: Some(trust.workspace.clone()),
                 },
                 cases: crate::cli::chat_ui::CaseDesk {
-                    dataset: trust.workspace.join("cases.jsonl"),
+                    // Named as the person would type it, when the chat was
+                    // started in the workspace.
+                    dataset: match std::env::current_dir() {
+                        Ok(here) if here == trust.workspace => PathBuf::from("cases.jsonl"),
+                        _ => trust.workspace.join("cases.jsonl"),
+                    },
                     keys: provider_keys.clone(),
                     suggest: defaults.suggestions.unwrap_or(true),
                 },
