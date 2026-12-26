@@ -376,6 +376,14 @@ pub(crate) fn denial_feedback(reason: &DenialReason) -> String {
              rest of this session. Read-only tools remain available. Tell the user \
              what you could not do."
         ),
+        // A refusal that is already a whole message to the model says what
+        // to do next, and may mean one call or the whole run. Advice added
+        // here would speak over it: "do not retry" after a person declined
+        // one call reads as the tool being off for good. A bare reason from
+        // another hook still gets the advice below.
+        DenialReason::Callback { reason } if crate::approval::refusal::is_whole_message(reason) => {
+            format!("This tool call was not executed. {reason}")
+        }
         _ => format!(
             "This tool call was not executed: {reason}. Do not retry it. \
              Continue using the tools that remain available to you, or tell the \
@@ -632,6 +640,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A refusal that is a whole message is what the model is told, alone:
+    /// nothing is added that could contradict it. A bare reason from a
+    /// hook keeps the gate's advice.
+    #[test]
+    fn a_whole_refusal_reaches_the_model_alone_and_a_bare_reason_is_wrapped() {
+        use crate::approval::refusal;
+        for whole in [refusal::not_approved("bash"), refusal::unavailable("bash")] {
+            let feedback = denial_feedback(&DenialReason::Callback {
+                reason: whole.clone(),
+            });
+            assert_eq!(
+                feedback,
+                format!("This tool call was not executed. {whole}")
+            );
+        }
+        let bare = denial_feedback(&DenialReason::Callback {
+            reason: "not on Fridays".to_string(),
+        });
+        assert_eq!(
+            bare,
+            "This tool call was not executed: the approval hook refused this call: not on \
+             Fridays. Do not retry it. Continue using the tools that remain available to \
+             you, or tell the user what you could not do."
+        );
+
+        let declined = crate::approval::refusal::declined("bash");
+        let feedback = denial_feedback(&DenialReason::Callback {
+            reason: declined.clone(),
+        });
+        assert_eq!(
+            feedback,
+            format!("This tool call was not executed. {declined}")
+        );
+        assert!(!feedback.contains("Do not retry"), "{feedback}");
+        assert!(!feedback.contains("could not do."), "{feedback}");
     }
 
     #[test]
