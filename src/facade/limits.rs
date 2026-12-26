@@ -32,6 +32,7 @@ use super::{
     describe_model, resolve_compaction, resolve_context_window, CompactionPolicy, WindowSeed,
     WindowSettings,
 };
+use crate::accounting::{prices, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::config::{ActonAIConfig, ContextFileConfig};
 use crate::launch::Announcer;
@@ -60,6 +61,9 @@ pub(crate) struct Limits {
     /// What each provider sends with a request that names nothing else, as
     /// a turn's record states it. A provider that sends nothing is absent.
     pub(crate) sampling: HashMap<String, SamplingParams>,
+    /// What each provider's tokens cost. A turn's record is priced with
+    /// the ones in force when the turn started.
+    pub(crate) pricing: PricingTable,
 }
 
 impl Limits {
@@ -86,8 +90,8 @@ impl Limits {
 /// A runtime's limits changed while it was running.
 ///
 /// Broadcast after a change to the configuration moved a context window,
-/// the summaries policy, a round limit, or what a provider sends for
-/// reasoning effort and temperature. A turn that had already started keeps
+/// the summaries policy, a round limit, a provider's price, or what a
+/// provider sends for reasoning effort and temperature. A turn that had already started keeps
 /// the limits it started with, and the next one takes these. Effort and
 /// temperature are the exception: they count from the provider's next
 /// request, also in a turn that has started. Read the new limits from the runtime:
@@ -111,6 +115,11 @@ pub struct LimitsChanged {
     /// It counts from the next request, also in a turn that has started. A
     /// value a conversation or a prompt sets for itself still comes first.
     pub sampling: Vec<String>,
+    /// The providers whose tokens cost something else now, or whose price
+    /// was given or taken away. What the runtime has spent is counted with
+    /// the new prices, also for what was used before. A finished turn's
+    /// record keeps the cost it was written with.
+    pub prices: Vec<String>,
     /// What there is to say about the new windows, by provider: that one
     /// is small to work in, or that a smaller one was loaded than was
     /// asked for.
@@ -148,6 +157,9 @@ pub(crate) struct Asked {
 pub(crate) struct Founding {
     pub(crate) limits: Limits,
     pub(crate) follows: Follows,
+    /// The prices that are the program's own, when the others follow the
+    /// configuration.
+    pub(crate) own_prices: Option<PricingTable>,
     pub(crate) seeds: HashMap<String, WindowSeed>,
     pub(crate) asked: HashMap<String, Asked>,
     pub(crate) providers: HashMap<String, ActorHandle>,
@@ -170,6 +182,8 @@ pub(crate) struct LimitsKeeper {
     publish: watch::Sender<Arc<Limits>>,
     current: Limits,
     follows: Follows,
+    /// The prices that are the program's own, when the others follow.
+    own_prices: Option<PricingTable>,
     seeds: HashMap<String, WindowSeed>,
     asked: HashMap<String, Asked>,
     providers: HashMap<String, ActorHandle>,
@@ -191,11 +205,13 @@ impl Default for LimitsKeeper {
             max_tool_rounds: crate::prompt::DEFAULT_MAX_TOOL_ROUNDS,
             max_repeated_rounds: crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS,
             sampling: HashMap::new(),
+            pricing: PricingTable::new(),
         };
         Self {
             publish: watch::Sender::new(Arc::new(current.clone())),
             current,
             follows: Follows::default(),
+            own_prices: None,
             seeds: HashMap::new(),
             asked: HashMap::new(),
             providers: HashMap::new(),
@@ -214,12 +230,17 @@ struct Moved {
     summaries: bool,
     rounds: bool,
     sampling: Vec<String>,
+    prices: Vec<String>,
     notices: Vec<(String, String)>,
 }
 
 impl Moved {
     fn anything(&self) -> bool {
-        !self.windows.is_empty() || self.summaries || self.rounds || !self.sampling.is_empty()
+        !self.windows.is_empty()
+            || self.summaries
+            || self.rounds
+            || !self.sampling.is_empty()
+            || !self.prices.is_empty()
     }
 }
 
@@ -288,6 +309,7 @@ impl LimitsKeeper {
             publish,
             current: founding.limits,
             follows: founding.follows,
+            own_prices: founding.own_prices,
             seeds: founding.seeds,
             asked: founding.asked,
             providers: founding.providers,
@@ -418,6 +440,13 @@ impl LimitsKeeper {
             self.current
                 .sampling
                 .retain(|_, sampling| !sampling.is_empty());
+        }
+
+        if let Some(own) = &self.own_prices {
+            moved.prices = prices::moved(own, before, after);
+            if !moved.prices.is_empty() {
+                self.current.pricing = prices::with_config(own, after);
+            }
         }
 
         let context_changed =
@@ -633,6 +662,7 @@ impl LimitsKeeper {
             summaries: moved.summaries,
             rounds: moved.rounds,
             sampling: moved.sampling,
+            prices: moved.prices,
             notices: moved.notices,
         })
     }
