@@ -475,3 +475,92 @@ async fn a_job_is_told_the_facts_only_when_asked_and_its_record_says_which() {
     assert_eq!(memory["content_hash"].as_str().map(str::len), Some(64));
     assert_eq!(fixture.facts(&api).await, [fact]);
 }
+
+/// A session database as 0.43 left it, with one fact about `project`.
+async fn older_database(path: &Path, project: &str, content: &str) {
+    let place = acton_ai::memory::PersistenceConfig::new(path.to_string_lossy());
+    let (_database, conn) = acton_ai::memory::persistence::connect(&place)
+        .await
+        .expect("a database");
+    let id = acton_ai::types::MemoryId::new().to_string();
+    let line = acton_ai::types::MemoryChangeId::new().to_string();
+    conn.execute(
+        "INSERT INTO memories (id, agent_id, content, project, origin, created_at, revision)
+         VALUES (?1, '', ?2, ?3, 'person', '2026-12-25 21:00:00', 1)",
+        [id.clone(), content.to_string(), project.to_string()],
+    )
+    .await
+    .expect("a fact");
+    conn.execute(
+        "INSERT INTO memory_changes
+             (id, memory_id, project, action, content, tags, origin, revision, created_at)
+         VALUES (?1, ?2, ?3, 'saved', ?4, '[]', 'person', 1, '2026-12-25 21:00:00')",
+        [line, id, project.to_string(), content.to_string()],
+    )
+    .await
+    .expect("its history");
+}
+
+/// A second copy of the program, always started with `--config`, keeps its
+/// chats beside that file. Told where the shared memory is, it uses that,
+/// and takes there what it knew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_a_config_of_its_own_joins_the_shared_memory_and_brings_its_facts() {
+    let root = tempfile::tempdir().unwrap();
+    let api = root.path().join("work/api");
+    let dev = root.path().join("dev");
+    for folder in [&api.join(".git"), &dev] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(
+        dev.join("config.toml"),
+        "[persistence]\nmemory_path = \"~/data/acton-ai/project-memory.db\"\n",
+    )
+    .unwrap();
+    let chats = dev.join("acton-ai.db");
+    older_database(&chats, &resolved(&api), "The copy knew this").await;
+    let run = |config: Option<&Path>, args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
+        command
+            .current_dir(&api)
+            .arg("--json")
+            .args(args)
+            .env_remove("ACTON_SESSION")
+            .env_remove("ACTON_PROVIDER")
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .stdin(Stdio::null());
+        async move {
+            let output = command.output().await.expect("the command runs");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).expect("the output is text")
+        }
+    };
+    let contents = |listed: String| -> Vec<String> {
+        let listed: Vec<Value> = serde_json::from_str(&listed).expect("a list of facts");
+        let content = |fact: &Value| fact["content"].as_str().expect("a text").to_string();
+        listed.iter().map(content).collect()
+    };
+    let config = dev.join("config.toml");
+
+    // The person's ordinary program was there first.
+    run(None, &["memory", "add", "Everyone may know"]).await;
+    let mut here = contents(run(Some(&config), &["memory", "list"]).await);
+    here.sort();
+    assert_eq!(here, ["Everyone may know", "The copy knew this"]);
+    assert!(!dev.join("project-memory.db").exists());
+
+    // Both have the same facts from then on, whichever saves one.
+    run(Some(&config), &["memory", "add", "Said to the copy"]).await;
+    let there = contents(run(None, &["memory", "list"]).await);
+    assert_eq!(there.len(), 3, "{there:?}");
+    assert!(there.contains(&"The copy knew this".to_string()));
+    // The copy's own database still has its fact, for the older version.
+    let still = std::fs::read(&chats).unwrap();
+    let text = b"The copy knew this";
+    assert!(still.windows(text.len()).any(|bytes| bytes == text));
+}
