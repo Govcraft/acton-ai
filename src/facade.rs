@@ -2163,15 +2163,17 @@ impl ActonAI {
     /// conversation, is waited for as well.
     ///
     /// ```rust,ignore
-    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await;
+    /// if let Err(error) = &last.stopped {
+    ///     tracing::warn!(%error, "the runtime did not stop cleanly");
+    /// }
     /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
     /// ```
     ///
-    /// # Errors
-    ///
-    /// What [`shutdown`](Self::shutdown) returns when the actors do not
-    /// stop cleanly. An error loses the usage: nothing is returned with it.
-    pub async fn shutdown_with_usage(self, limit: Duration) -> Result<FinalUsage, ActonAIError> {
+    /// What was read is handed back even when the stop fails:
+    /// [`FinalUsage::stopped`] holds what [`shutdown`](Self::shutdown)
+    /// would have returned, so look at it.
+    pub async fn shutdown_with_usage(self, limit: Duration) -> FinalUsage {
         // No new work: a prompt started from here on is refused.
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
@@ -2184,8 +2186,14 @@ impl ActonAI {
             Some(accountant) => accountant.ask(GetUsage).await.ok(),
             None => None,
         };
-        self.shutdown().await?;
-        Ok(FinalUsage { usage, settled })
+        // The count is read by now, and a stop that fails does not take
+        // it back: it travels with the stop's own result.
+        let stopped = self.shutdown().await;
+        FinalUsage {
+            usage,
+            settled,
+            stopped,
+        }
     }
 
     /// Waits, for at most `limit`, until no turn is open and no provider
@@ -2277,6 +2285,7 @@ impl ActonAI {
 /// Returned by [`ActonAI::shutdown_with_usage`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[must_use = "`stopped` says whether the runtime stopped cleanly"]
 pub struct FinalUsage {
     /// The last snapshot of the runtime's books. `None` when usage tracking
     /// is off. With [`spend_on`](ActonAIBuilder::spend_on) it is the
@@ -2286,6 +2295,9 @@ pub struct FinalUsage {
     /// the snapshot was read. `false` when the limit passed first: the
     /// figures may then lack what was still running.
     pub settled: bool,
+    /// How the stop itself went: what [`ActonAI::shutdown`] returns. The
+    /// usage above was read before the stop and stands either way.
+    pub stopped: Result<(), ActonAIError>,
 }
 
 /// Configuration for built-in tools.
@@ -2990,7 +3002,10 @@ impl ActonAIBuilder {
     /// [`UsageSnapshot::to_carry`] and give it to the next:
     ///
     /// ```rust,ignore
-    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await;
+    /// if let Err(error) = &last.stopped {
+    ///     tracing::warn!(%error, "the runtime did not stop cleanly");
+    /// }
     /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
     /// let second = ActonAI::builder()
     ///     .from_config()?

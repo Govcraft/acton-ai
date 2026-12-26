@@ -287,7 +287,7 @@ ActonAI::builder().budget(Budget::usd(5.00).ledger("spend.db"))
 - A request that was sent and then cancelled, cut off, or answered without usage is charged the whole amount set aside, because what the provider billed is not known. A request the provider refused costs nothing. A request in flight when the process dies is charged in full when the file is next opened.
 - If the file cannot be opened the launch fails. If a write to it fails later, no further requests are sent.
 
-An application that starts one runtime after another in the same process can hand the count on without a file: stop the first with `shutdown_with_usage(limit)`, which waits until every request it sent has ended and returns its last usage, call `to_carry()` on that, and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
+An application that starts one runtime after another in the same process can hand the count on without a file: stop the first with `shutdown_with_usage(limit)`, which waits until every request it sent has ended and returns its last usage, call `to_carry()` on that (the usage is returned even when the stop fails; `stopped` says how the stop went), and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
 
 A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. `usage()` says how many requests were counted that way in `estimated_requests`.
 
