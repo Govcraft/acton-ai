@@ -91,7 +91,7 @@ pub(crate) struct Proposal {
     pub(crate) back_to_file: bool,
     /// Why the saved value is not, or will not be, the one in use, when
     /// something else comes first: a value the chat was started with, a
-    /// flag, or the environment.
+    /// flag, or the environment. For a first cap, what it counts.
     pub(crate) comes_first: Option<String>,
 }
 
@@ -417,7 +417,20 @@ impl Sheet {
             back_to_file: false,
             comes_first: (keep == Keep::Saved)
                 .then(|| self.comes_first(entry, held.map(|(_, held)| held.as_str())))
-                .flatten(),
+                .flatten()
+                .or_else(|| self.first_cap(entry)),
+        })
+    }
+
+    /// What a first cap counts in a chat that is running, in a sentence.
+    fn first_cap(&self, entry: &Entry) -> Option<String> {
+        let first = match entry.id {
+            Id::SpendCap => !self.context.capped,
+            Id::TokenCap => !self.context.capped && self.context.saved_token_cap.is_none(),
+            _ => false,
+        };
+        (first && self.in_chat && entry.when == When::AtOnce).then(|| {
+            "It counts everything since you opened this chat, not only what comes next.".to_string()
         })
     }
 
@@ -1371,6 +1384,27 @@ total_usd = 5.0
         assert_eq!(proposal.loosens, None);
     }
 
+    /// A first cap in a running chat says that it counts what was spent
+    /// before it was set. Outside a chat there is nothing to say.
+    #[test]
+    fn a_first_cap_says_what_it_counts() {
+        let running = crate::cli::settings::Running {
+            caps_live: true,
+            ..crate::cli::settings::catalog::tests::running()
+        };
+        let uncapped = PRICED.replace("[budget]\ntotal_usd = 5.0\n", "");
+        for name in ["cap", "token-cap"] {
+            let first = sheet_of(&uncapped, Some(&running))
+                .propose(name, "5", Keep::Saved)
+                .expect("every provider is priced");
+            assert_eq!(first.live, Some(Live::Caps));
+            let said = first.comes_first.expect("it says what it counts");
+            assert!(said.contains("since you opened this chat"), "{said}");
+        }
+        let outside = sheet_of(&uncapped, None).propose("cap", "5", Keep::Saved);
+        assert_eq!(outside.expect("allowed").comes_first, None);
+    }
+
     /// In a chat whose runtime follows the configuration's caps, a saved
     /// cap counts from the next request and is said to. It is still not
     /// one a chat keeps to itself.
@@ -1393,8 +1427,9 @@ total_usd = 5.0
             Err(Refusal::NeedsSaving { .. })
         ));
 
-        // A chat that started with no cap from the file checks nothing
-        // before a request, so a cap is for the next chat.
+        assert_eq!(lowered.comes_first, None, "a cap was there before");
+
+        // Where the program set the caps, the file's is for the next chat.
         let sheet = sheet_of(
             PRICED,
             Some(&crate::cli::settings::catalog::tests::running()),
