@@ -151,8 +151,9 @@ impl CliRuntime {
         .await
     }
 
-    /// The launch behind every constructor.
-    async fn from_config_with(
+    /// The launch behind every constructor. `customize` has the last word
+    /// on the builder.
+    pub(super) async fn from_config_with(
         mut config: config::ActonAIConfig,
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,

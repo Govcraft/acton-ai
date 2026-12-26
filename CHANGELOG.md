@@ -783,6 +783,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - While a local server loads the model, and when the model ended up
+    with a smaller context window than asked for, the chat says so in a
+    plain dim line above its banner. It used to show as a raw log line
+    with a timestamp. A run with nobody at the terminal still gets the
+    log line.
   - A first run asks which model to use instead of refusing to start. With
     no configuration file and no Anthropic key, `acton-ai chat` in a
     terminal lists what the machine has (an Ollama server and its models,

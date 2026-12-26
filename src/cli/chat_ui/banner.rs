@@ -367,6 +367,11 @@ fn left_lines(program: &str, width: usize, colors: bool) -> Vec<String> {
         "No model chosen, so there is no chat yet. Run `{program} chat` to choose again, or \
          `{program} init --help` to write the settings yourself."
     );
+    said_lines(&said, width, colors)
+}
+
+/// A sentence as dim lines no wider than the window.
+fn said_lines(said: &str, width: usize, colors: bool) -> Vec<String> {
     let words = said
         .split(' ')
         .map(|word| Row::default().with(Ink::Dim, word))
@@ -375,6 +380,23 @@ fn left_lines(program: &str, width: usize, colors: bool) -> Vec<String> {
         .iter()
         .map(|row| row.render(colors))
         .collect()
+}
+
+/// What a launch says while the chat waits for it.
+fn launch_text(event: &crate::launch::LaunchEvent) -> &str {
+    use crate::launch::LaunchEvent;
+    match event {
+        LaunchEvent::Waiting { text, .. } | LaunchEvent::Notice { text, .. } => text,
+    }
+}
+
+/// Print what a launch has to say, above the banner and in its style: that
+/// a local server is still loading the model, or what context window the
+/// model ended up with. Without this the same words come as a log line.
+pub fn print_launch(event: &crate::launch::LaunchEvent) {
+    for line in said_lines(launch_text(event), window().0, OutputWriter::use_colors()) {
+        eprintln!("{line}");
+    }
 }
 
 /// Print what someone who left a first run without choosing is told.
@@ -733,5 +755,27 @@ mod tests {
         let said = lines.join(" ");
         assert!(said.contains("`acton-ai-dev chat`"), "{said}");
         assert!(said.contains("`acton-ai-dev init --help`"), "{said}");
+    }
+    #[test]
+    fn what_a_launch_says_is_wrapped_to_the_window_without_a_log_prefix() {
+        use crate::launch::LaunchEvent;
+
+        let waiting = LaunchEvent::Waiting {
+            provider: "ollama".to_string(),
+            model: "qwen3".to_string(),
+            text: "Waiting for the server to load the model, which can take a minute.".to_string(),
+        };
+        let text = launch_text(&waiting);
+        let lines = said_lines(text, 40, false);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.width() <= 40), "{lines:?}");
+        assert_eq!(lines.join(" "), text);
+        assert!(said_lines(text, 40, true)[0].starts_with(DIM));
+
+        let notice = LaunchEvent::Notice {
+            provider: "ollama".to_string(),
+            text: "A smaller window was loaded.".to_string(),
+        };
+        assert_eq!(launch_text(&notice), "A smaller window was loaded.");
     }
 }

@@ -196,13 +196,25 @@ pub async fn execute<'a>(
             crate::cli::chat_ui::start_on_an_empty_window();
         }
     }
-    let rt = CliRuntime::from_config(
+    let rt = CliRuntime::from_config_with(
         config,
         source.explicit,
         provider_override,
         &args.skill_dirs,
         None,
         &trust,
+        |builder| {
+            if interactive {
+                // What the launch has to say while a local model loads, or
+                // about the window it was loaded with, goes above the
+                // banner in the banner's style and not as a log line.
+                builder.launch_reporter(|event| {
+                    crate::cli::chat_ui::banner::print_launch(&event);
+                })
+            } else {
+                builder
+            }
+        },
     )
     .await?;
 
