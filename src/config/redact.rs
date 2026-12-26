@@ -909,3 +909,45 @@ mod tests {
         assert_eq!(super::stored(&round, &[]), round);
     }
 }
+
+/// A value that is used as it is and never printed.
+///
+/// The word a person types to let a loosening through is for their eyes
+/// on their screen. A type that holds it derives `Debug` like any other,
+/// and a log line or a failed assertion that printed it would put it
+/// where a model, or anyone reading the log, could pick it up. Wrapped in
+/// this, it prints as `…`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Unprinted<T>(pub(crate) T);
+
+impl<T> std::fmt::Debug for Unprinted<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("…")
+    }
+}
+
+impl<T> std::ops::Deref for Unprinted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> From<T> for Unprinted<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl PartialEq<&str> for Unprinted<String> {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for Unprinted<String> {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}

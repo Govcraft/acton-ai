@@ -253,7 +253,7 @@ impl Dialogue {
                 Some(Operation::SetProvider(name)) => {
                     // Each provider has a window sized for its model.
                     if !self.window_is_own {
-                        self.context_window = self.runtime.context_window_for(&name).cloned();
+                        self.context_window = self.runtime.context_window_for(&name);
                     }
                     self.provider = Some(name);
                 }

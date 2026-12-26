@@ -1422,8 +1422,8 @@ impl ActonAI {
     /// runtime. `None` indicates the runtime was launched with
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
-    pub fn context_window(&self) -> Option<&crate::memory::ContextWindow> {
-        self.inner.context_window.as_ref()
+    pub fn context_window(&self) -> Option<crate::memory::ContextWindow> {
+        self.inner.context_window.clone()
     }
 
     /// Returns the context window that bounds requests to `provider`.
@@ -1433,11 +1433,11 @@ impl ActonAI {
     /// runtime launched with
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
-    pub fn context_window_for(&self, provider: &str) -> Option<&crate::memory::ContextWindow> {
+    pub fn context_window_for(&self, provider: &str) -> Option<crate::memory::ContextWindow> {
         self.inner
             .context_windows
             .get(provider)
-            .map(|(window, _)| window)
+            .map(|(window, _)| window.clone())
     }
 
     /// Returns where the size of `provider`'s context window came from: a

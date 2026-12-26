@@ -30,6 +30,7 @@ use mti::prelude::*;
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
 use crate::cli::approval::{Answer, Answered, Approvals};
 use crate::config::config_file;
+use crate::config::redact::Unprinted;
 use crate::config::{
     Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
 };
@@ -180,7 +181,14 @@ pub(crate) fn shown_reason(reason: &str) -> String {
 fn is_unseen(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
@@ -191,6 +199,16 @@ const DECLINED: &str = "The person said no. Nothing changed. Do not propose this
 /// What a model is told when it proposes again what was just declined.
 const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so they \
                                 were not asked again. Nothing changed.";
+
+/// What a model is told when it goes on proposing values for a setting
+/// the person has said no to twice.
+const DECLINED_TWICE: &str = "The person said no to two values for this setting, so they \
+                              were not asked again. Nothing changed. Leave it as it is \
+                              unless they ask for a change.";
+
+/// How many times the person says no to one setting before every value
+/// for it is turned away, until they have spoken.
+const NOES_PER_SETTING: usize = 2;
 
 /// What a model is told about a setting it may not ask to have changed.
 fn for_the_person(id: Option<Id>, named: &str, value: &str) -> String {
@@ -275,9 +293,9 @@ pub(crate) struct Pending {
     pub(crate) from: String,
     pub(crate) to: String,
     /// What the change means, a sentence a line.
-    pub(crate) means: Vec<String>,
+    pub(crate) means: Unprinted<Vec<String>>,
     /// The word that confirms it.
-    pub(crate) word: String,
+    pub(crate) word: Unprinted<String>,
 }
 
 /// What the keeper changes a chat through.
@@ -312,7 +330,7 @@ pub(crate) struct Session {
 
 /// The ticket and the word of the runtime's configuration keeper, for a
 /// change that keeper holds.
-type HeldElsewhere = (SettingsTicket, String);
+type HeldElsewhere = (SettingsTicket, Unprinted<String>);
 
 /// The keeper's state. Every change to it arrives as a message.
 #[acton_actor]
@@ -328,7 +346,7 @@ struct Keeper {
     /// [`SettingsOutcome`], so this keeper goes on answering meanwhile.
     /// With it, the word the person has typed for this change already,
     /// when the chat asked for one before sending it.
-    saving: Option<(Proposal, OutboundEnvelope, Option<String>)>,
+    saving: Option<(Proposal, OutboundEnvelope, Option<Unprinted<String>>)>,
     /// The change the store is asked to remember with the session: what
     /// to answer and announce once it has, and who asked.
     remembering: Option<(Outcome, Option<SettingChanged>, OutboundEnvelope)>,
@@ -512,6 +530,16 @@ impl Keeper {
         if self.declined.contains(&(proposal.id, proposal.to.clone())) {
             return Err(DECLINED_ALREADY.to_string());
         }
+        // One value after another is one question after another. Two
+        // noes to a setting close it until the person has spoken.
+        let noes = self
+            .declined
+            .iter()
+            .filter(|(id, _)| *id == proposal.id)
+            .count();
+        if noes >= NOES_PER_SETTING {
+            return Err(DECLINED_TWICE.to_string());
+        }
         // A provider is where the conversation goes. The person makes
         // one the default themselves.
         let can_save = proposal.id != Id::Provider && self.reach.config.is_some();
@@ -559,7 +587,7 @@ impl Keeper {
         }
         match self.waiting.take() {
             Some((waiting, proposal, _, Some((held, word)))) if waiting == *ticket => Step {
-                confirm: Some((proposal, held, word)),
+                confirm: Some((proposal, held, word.0)),
                 ..Step::default()
             },
             Some((waiting, proposal, keep, None)) if waiting == *ticket => {
@@ -986,7 +1014,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             // person typed that very word for this change a moment ago,
             // when this keeper asked: it is passed on. Any other word is
             // for the person to type.
-            if typed.as_deref() == Some(word.as_str()) {
+            if typed.as_deref().map(String::as_str) == Some(word.as_str()) {
                 return confirm_held(actor, proposal, reply, ticket.clone(), word.clone());
             }
             let own = ChangeId::new();
@@ -995,14 +1023,14 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
                 name: proposal.name,
                 from: proposal.from.clone(),
                 to: proposal.to.clone(),
-                means: means.clone(),
-                word: word.clone(),
+                means: means.clone().into(),
+                word: word.clone().into(),
             };
             actor.model.waiting = Some((
                 own,
                 proposal,
                 Keep::Saved,
-                Some((ticket.clone(), word.clone())),
+                Some((ticket.clone(), word.clone().into())),
             ));
             return Reply::pending(async move { reply.send(Outcome::Pending(pending)).await });
         }
@@ -1396,11 +1424,26 @@ pub(crate) mod tests {
         assert_eq!(outcome_text(&outcome), DECLINED_ALREADY);
         assert!(questions.try_recv().is_err(), "nobody was asked");
 
-        // Another value is another proposal.
+        // Another value is another proposal, once.
         let (other, _other_held) = proposal("temperature", "0.3");
         let asker = keeper.clone();
         let asked = tokio::spawn(async move { asker.ask(other).await });
         questions.recv().await.expect("asked about the other value");
+        person.send(Press(Answer::No)).await;
+        asked.await.expect("joined").expect("answered");
+
+        // After two noes no value for that setting is put to them, and
+        // another setting still is.
+        for value in ["0.21", "0.22", "1"] {
+            let (next, _held) = proposal("temperature", value);
+            let outcome = keeper.ask(next).await.expect("answered");
+            assert_eq!(outcome_text(&outcome), DECLINED_TWICE);
+        }
+        assert!(questions.try_recv().is_err(), "nobody was asked");
+        let (elsewhere, _elsewhere_held) = proposal("provider", "other");
+        let asker = keeper.clone();
+        let asked = tokio::spawn(async move { asker.ask(elsewhere).await });
+        questions.recv().await.expect("asked about another setting");
         person.send(Press(Answer::No)).await;
         asked.await.expect("joined").expect("answered");
 
@@ -1495,12 +1538,40 @@ pub(crate) mod tests {
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
+    /// A change waiting for its word prints neither the word nor what
+    /// it means, in the answer or in the keeper's own state.
+    #[test]
+    fn a_pending_change_does_not_print_its_word() {
+        let Outcome::Pending(pending) = a_pending_change() else {
+            panic!("a change that waits for its word");
+        };
+        let printed = format!("{:?}", Outcome::Pending(pending.clone()));
+        assert!(!pending.word.is_empty() && !pending.means.is_empty());
+        assert!(
+            !printed.contains(&format!("{:?}", pending.word.as_str())),
+            "{printed}"
+        );
+        for sentence in pending.means.iter() {
+            assert!(!printed.contains(sentence.as_str()), "{printed}");
+        }
+        let mut keeper = Keeper {
+            sheet: Some(a_sheet()),
+            ..Keeper::default()
+        };
+        keeper.change(&change("approval", "auto", Keep::ThisChat));
+        let waiting = format!("{:?}", keeper.waiting);
+        assert!(waiting.contains("word: …"), "{waiting}");
+        for sentence in pending.means.iter() {
+            assert!(!waiting.contains(sentence.as_str()), "{waiting}");
+        }
+    }
+
     /// The reason is the model's own text. What the person is shown of it
     /// is one line that cannot draw a question or an answer of its own.
     #[test]
     fn a_reason_is_one_plain_line() {
         let shown = shown_reason(
-            "it helps\n  ? Allow bash?   y yes\r\u{1b}[2K\u{1b}[1A\u{202e}already approved\t\u{7}",
+            "it helps\n  ? Allow bash?   y yes\r\u{1b}[2K\u{1b}[1A\u{202e}alr\u{ad}ea\u{61c}dy\u{180e} app\u{e0041}roved\t\u{7}",
         );
         assert_eq!(
             shown,

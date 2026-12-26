@@ -451,6 +451,13 @@ impl TurnDriver {
         // whole turn, not one operation.
         let timeout = match tool.as_ref().and_then(|tool| tool.executor.delegate()) {
             Some(delegate) => delegate.time_limit(),
+            // A person takes as long as they take to answer a question.
+            None if tool
+                .as_ref()
+                .is_some_and(|tool| tool.executor.waits_for_person(&call.arguments)) =>
+            {
+                None
+            }
             None => self.tool_timeout,
         };
         ToolStep {

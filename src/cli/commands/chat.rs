@@ -431,10 +431,10 @@ pub async fn execute<'a>(
     // the session, so one that is corrected or forgotten is gone from the
     // next start.
     let window = rt.ai.context_window_for(&provider);
-    let window_tokens = window.map(|window| window.config().max_tokens);
+    let window_tokens = window.as_ref().map(|window| window.config().max_tokens);
     let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
     let memory = if memory_wanted && window_holds_memory(window_tokens) {
-        Some(ProjectMemory::load(&store, &project, window).await?)
+        Some(ProjectMemory::load(&store, &project, window.as_ref()).await?)
     } else {
         None
     };

@@ -427,18 +427,18 @@ fn confirm(proposal: &Proposal, asker: &dyn Asker) -> Result<(), CliError> {
         format!("  ! {}  {} → {}", proposal.name, proposal.from, proposal.to),
         String::new(),
     ];
-    for sentence in &loosening.means {
+    for sentence in loosening.means.iter() {
         lines.extend(wrapped(sentence, "    ", 78));
     }
     lines.push(String::new());
     lines.push(format!(
         "  Type {} and press Enter to confirm. Anything else leaves it as it is.",
-        loosening.word
+        loosening.word.as_str()
     ));
     let typed = asker
         .ask(&lines)
         .map_err(|error| CliError::request(format!("could not read the answer: {error}")))?;
-    if typed.trim() == loosening.word {
+    if typed.trim() == loosening.word.as_str() {
         Ok(())
     } else {
         Err(CliError::request(format!(

@@ -187,7 +187,7 @@ impl Screen {
             KeyCode::Enter if self.burst => {}
             KeyCode::Enter if plain => {
                 let typed = self.composer.take().unwrap_or_default();
-                if typed.trim() == pending.word {
+                if typed.trim() == pending.word.as_str() {
                     let ticket = pending.ticket.clone();
                     self.settings.confirming = None;
                     self.settings_asked(Ask::Confirm(ticket));

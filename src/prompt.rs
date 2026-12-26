@@ -255,6 +255,19 @@ pub trait ToolExecutorFn: Send + Sync {
         None
     }
 
+    /// Whether a call with these arguments puts a question to a person
+    /// and waits for their answer.
+    ///
+    /// Such a call is not held to the turn's time limit for tools: the
+    /// limit is for an operation that hangs, and a person reading a
+    /// question is not one. A question asked before a call runs, as an
+    /// approval is, is outside the limit already. Every other tool leaves
+    /// this as it is.
+    fn waits_for_person(&self, args: &serde_json::Value) -> bool {
+        let _ = args;
+        false
+    }
+
     /// Runs a call the turn has already made `sent_before` times with the
     /// same arguments.
     ///
@@ -470,6 +483,10 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
             executor.validate_args(&args)?;
             executor.execute(args).await
         })
+    }
+
+    fn waits_for_person(&self, args: &serde_json::Value) -> bool {
+        self.executor.waits_for_person(args)
     }
 }
 
@@ -1963,7 +1980,7 @@ impl PromptBuilder {
         // against the model's window like the messages do.
         let window = runtime
             .context_window_for(&billed_provider)
-            .map(|window| with_tool_overhead(window, &tool_definitions));
+            .map(|window| with_tool_overhead(&window, &tool_definitions));
         // Summaries go to the provider the turn itself uses, under the same
         // budget, and are sized by the same window.
         let compaction = CompactionGate::resolve(
@@ -2108,7 +2125,7 @@ impl PromptBuilder {
                     .map(|(name, _)| {
                         runtime
                             .context_window_for(name)
-                            .map(|window| with_tool_overhead(window, &tool_definitions))
+                            .map(|window| with_tool_overhead(&window, &tool_definitions))
                     })
                     .collect(),
                 compacts: compaction.is_some(),
