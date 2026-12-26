@@ -1624,7 +1624,7 @@ impl ActonAI {
     ///
     /// `None` unless the runtime was built with
     /// [`SafeDefaults::ask_through`](crate::safe_defaults::SafeDefaults::ask_through),
-    /// and when an `allow` list or another hook rules instead.
+    /// and when a hook of the program's own rules instead.
     #[must_use]
     pub fn approvals(&self) -> Option<&crate::approval::desk::Approvals> {
         self.inner.approvals.as_ref()
@@ -4679,10 +4679,17 @@ impl ActonAIBuilder {
         // announced against it.
         let approval_mode = approvals
             .as_ref()
-            .map(|approvals| approvals.mode_under(&self.config_kept.shown));
+            .and_then(|approvals| approvals.named_under(&self.config_kept.shown));
         if let Some(mode) = approval_mode {
             self.config_kept.approval_is(mode);
         }
+        self.config_kept.refuses_by_default = approvals
+            .as_ref()
+            .is_some_and(crate::approval::desk::Approvals::refuses_by_default);
+        let listed_tools = tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allowlist())
+            .map(<[String]>::to_vec);
         let audit_config = self.resolve_audit()?;
         let checkpoint_config = self.resolve_checkpoint();
 
@@ -5235,8 +5242,10 @@ impl ActonAIBuilder {
         .await;
         // Open before anything can call a tool, and listening before
         // anything can change a setting.
-        if let (Some(approvals), Some(mode)) = (&approvals, approval_mode) {
-            approvals.open(&mut runtime, mode).await;
+        if let Some(approvals) = &approvals {
+            approvals
+                .open(&mut runtime, approval_mode, listed_tools)
+                .await;
         }
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,
@@ -5596,9 +5605,34 @@ impl ActonAIBuilder {
         let mut desk = None;
         let (hook, in_force) = match (self.tool_approval_hook.take(), self.safe_approval.take()) {
             (Some(hook), _) => (Some(hook), ApprovalInForce::Asked),
-            (None, Some(_)) if has_allowlist => (None, ApprovalInForce::Allowlist),
+            // Everything is the program's own word, given knowing the
+            // mode. For the others a mode that refuses comes before the
+            // list. The desk below knows that by itself.
+            (None, Some(Approval::Everything)) if has_allowlist => {
+                (None, ApprovalInForce::Allowlist)
+            }
+            (None, Some(Approval::Ask(_) | Approval::Refuse)) if has_allowlist => {
+                if self
+                    .config_kept
+                    .shown
+                    .cli
+                    .as_ref()
+                    .and_then(|cli| cli.approval)
+                    == Some(crate::config::ApprovalMode::Deny)
+                {
+                    (
+                        Some(Arc::new(crate::safe_defaults::refused_by_mode)
+                            as Arc<dyn crate::policy::ApprovalHookFn>),
+                        ApprovalInForce::ChangesRefused,
+                    )
+                } else {
+                    (None, ApprovalInForce::Allowlist)
+                }
+            }
             (None, Some(Approval::Ask(hook))) => (Some(hook), ApprovalInForce::Asked),
             (None, Some(Approval::Desk(approvals))) => {
+                let refuses = approvals.named_under(&self.config_kept.shown)
+                    == Some(crate::config::ApprovalMode::Deny);
                 desk = Some(approvals.clone());
                 let hook = move |invocation| {
                     let approvals = approvals.clone();
@@ -5606,7 +5640,11 @@ impl ActonAIBuilder {
                 };
                 (
                     Some(Arc::new(hook) as Arc<dyn crate::policy::ApprovalHookFn>),
-                    ApprovalInForce::Asked,
+                    match (refuses, has_allowlist) {
+                        (true, true) => ApprovalInForce::ChangesRefused,
+                        (false, true) => ApprovalInForce::Allowlist,
+                        (_, false) => ApprovalInForce::Asked,
+                    },
                 )
             }
             (None, Some(Approval::Refuse)) => (

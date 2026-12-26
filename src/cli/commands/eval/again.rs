@@ -96,6 +96,8 @@ pub(crate) enum ToolsRun {
     Unasked,
     /// The config's allowlist decides, as it does for the chat.
     Allowlist,
+    /// The chat refuses changes, which comes before any list.
+    Refused,
     /// A sandbox is configured and was not shown to keep a command's
     /// writes to the copy, so a changing call is refused.
     Unproven,
@@ -301,6 +303,9 @@ impl Launch {
     /// How the runs' tools will be ruled on. Makes one copy and one
     /// runtime to find out, where automatic approval is possible at all.
     pub(crate) async fn tools(&self) -> ToolsRun {
+        if self.chat_refuses().await {
+            return ToolsRun::Refused;
+        }
         if self
             .config
             .tool_policy
@@ -316,6 +321,15 @@ impl Launch {
             ToolsRun::Unasked
         } else {
             ToolsRun::Unproven
+        }
+    }
+
+    /// Whether the person has this chat refuse changes. That comes before
+    /// any list of tools, so it holds for the runs too.
+    async fn chat_refuses(&self) -> bool {
+        match self.chat.approvals() {
+            Some(approvals) => approvals.mode().await == Some(ApprovalMode::Deny),
+            None => false,
         }
     }
 
@@ -368,14 +382,17 @@ impl Launch {
                 || self.workspace.clone(),
                 |copy| copy.workspace().to_path_buf(),
             )),
-            // Nobody is asked, so nothing runs that is not approved in
-            // writing: by the list below, or by the config's allowlist.
-            // The chat's own `approval` setting is not the runs'.
-            approval: Some(ApprovalMode::Deny),
             // The config was read, and what its folder may decide was
             // settled, when the chat started. No file is read here.
             ..TrustArgs::default()
         };
+        // Nobody is asked, so nothing runs that is not approved in writing:
+        // by the list below, or by the config's allowlist. That is what a
+        // run refuses by default. Of the chat's own mode only a `deny`
+        // holds here, which refuses what is on a list too.
+        let mut config = self.config.clone();
+        config.cli.get_or_insert_with(Default::default).approval =
+            self.chat_refuses().await.then_some(ApprovalMode::Deny);
         // Only a copy that was shown to hold its commands has any.
         let unasked = match (&copy, tools) {
             (Some(_), ToolsRun::Unasked) => unasked_tools(),
@@ -396,11 +413,7 @@ impl Launch {
         };
         let plan = JobPlan::prepare_loaded(
             &setup,
-            (
-                self.config.clone(),
-                self.config_dir.clone(),
-                self.config_file.clone(),
-            ),
+            (config, self.config_dir.clone(), self.config_file.clone()),
             None,
             self.provider.as_deref(),
             &trust,

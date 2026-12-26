@@ -1,31 +1,11 @@
 //! What a run knows about its project from earlier chats.
 //!
-//! The facts are in a file every application shares, kept by the store actor. This
-//! module is the command's side: it asks the store for the project's facts
-//! when a run starts, lays them out within the part of the window set
-//! aside for them, and says what was loaded, for the screen and for the run
-//! record.
+//! The library's [`ProjectMemory`](crate::memory::ProjectMemory) answers with
+//! what the model was told, as data. This module is the command's side: it
+//! says so to the person, and in the run record.
 
-use crate::cli::chat_session::STORE_REPLY;
-use crate::cli::error::CliError;
-use crate::cli::project::Project;
-use crate::memory::facts::{facts_for_prompt, prompt_fact_budget, PromptFacts, PROMPT_FACTS_RULE};
-use crate::memory::{ContextWindow, Fact, ListFacts};
-use acton_reactive::prelude::*;
+use crate::memory::{MemoryNews, MemoryTold};
 use serde::{Deserialize, Serialize};
-
-/// A project's facts as one run was told them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProjectMemory {
-    /// The project's root directory, as the database knows it.
-    pub(crate) project: String,
-    /// The text added to the system prompt, and which facts are in it.
-    pub(crate) prompt: PromptFacts,
-    /// How many facts the project has, in the prompt or not.
-    pub(crate) saved: usize,
-    /// How many tokens the facts were allowed.
-    pub(crate) budget: usize,
-}
 
 /// What a run record says about the memory a run used.
 ///
@@ -48,126 +28,74 @@ pub struct MemoryUse {
     pub writable: bool,
 }
 
-impl ProjectMemory {
-    /// Asks the store for the project's facts and lays them out for a
-    /// system prompt bounded by `window`.
-    ///
-    /// # Errors
-    ///
-    /// When the store does not answer or cannot read the facts.
-    pub(crate) async fn load(
-        store: &ActorHandle,
-        project: &Project,
-        window: Option<&ContextWindow>,
-    ) -> Result<Self, CliError> {
-        let project = project.key();
-        let facts = store
-            .ask_with_timeout(
-                ListFacts {
-                    project: project.clone(),
-                },
-                STORE_REPLY,
-            )
-            .await
-            .map_err(|error| {
-                CliError::request(format!(
-                    "the fact store did not answer when asked for the project's memory: \
-                     {error}"
-                ))
-            })?
-            .result
-            .map_err(|error| CliError::request(format!("project memory: {error}")))?;
-        Ok(Self::of(project, &facts, window))
-    }
-
-    /// Lays `facts` out for a system prompt bounded by `window`.
-    pub(crate) fn of(project: String, facts: &[Fact], window: Option<&ContextWindow>) -> Self {
-        let budget = prompt_fact_budget(window.map(|window| window.config().max_tokens));
-        let prompt = facts_for_prompt(facts, budget, |text| match window {
-            Some(window) => window.estimate_string_tokens(text),
-            // No window to measure with: four characters to a token.
-            None => text.chars().count().div_ceil(4),
-        });
+impl MemoryUse {
+    /// What the run record says about what a run was told.
+    #[must_use]
+    pub(crate) fn of(told: &MemoryTold) -> Self {
         Self {
-            project,
-            prompt,
-            saved: facts.len(),
-            budget,
+            project: told.project.clone(),
+            facts: told.facts.iter().map(|fact| fact.id.to_string()).collect(),
+            omitted: told.left_out,
+            content_hash: told.content_hash.clone(),
+            writable: told.writable,
         }
     }
+}
 
-    /// What the system prompt gains: the facts, and for a run that can
-    /// change them the rule about doing so.
-    #[must_use]
-    pub(crate) fn told(&self, writable: bool) -> String {
-        if writable {
-            format!("{}\n{PROMPT_FACTS_RULE}", self.prompt.text)
-        } else {
-            self.prompt.text.clone()
-        }
+const fn facts(n: usize) -> &'static str {
+    if n == 1 {
+        "fact"
+    } else {
+        "facts"
     }
+}
 
-    /// `base` with the facts after it. `writable` says whether the run has
-    /// the tools that change them.
-    #[must_use]
-    pub(crate) fn after(&self, base: &str, writable: bool) -> String {
-        let told = self.told(writable);
-        if base.trim().is_empty() {
-            told
-        } else {
-            format!("{base}\n\n{told}")
-        }
+/// One line for the person about what the model was told, or `None` when
+/// nothing is saved for the project.
+#[must_use]
+pub(crate) fn note(told: &MemoryTold, program: &str) -> Option<String> {
+    let (shown, saved) = (told.facts.len(), told.saved);
+    if saved == 0 {
+        return None;
     }
+    Some(if told.left_out == 0 {
+        format!(
+            "Memory: {shown} {} about this project. See them with: {program} memory list",
+            facts(shown)
+        )
+    } else {
+        format!(
+            "Memory: {shown} of {saved} {} about this project fit. See them with: {program} \
+             memory list",
+            facts(saved)
+        )
+    })
+}
 
-    /// One line for the person about what the model was told, or `None`
-    /// when nothing is saved for the project.
-    #[must_use]
-    pub(crate) fn note(&self, program: &str) -> Option<String> {
-        if self.saved == 0 {
-            return None;
-        }
-        let told = self.prompt.included.len();
-        let facts = |n: usize| if n == 1 { "fact" } else { "facts" };
-        Some(if told == self.saved {
-            format!(
-                "Memory: {told} {} about this project. See them with: {program} memory list",
-                facts(told)
-            )
-        } else {
-            format!(
-                "Memory: {told} of {} {} about this project fit. See them with: {program} \
-                 memory list",
-                self.saved,
-                facts(self.saved)
-            )
-        })
-    }
-
-    /// What the run record says about it.
-    #[must_use]
-    pub(crate) fn used(&self, writable: bool) -> MemoryUse {
-        MemoryUse {
-            project: self.project.clone(),
-            facts: self
-                .prompt
-                .included
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            omitted: self.prompt.omitted,
-            content_hash: blake3::hash(self.told(writable).as_bytes())
-                .to_hex()
-                .to_string(),
-            writable,
+/// One line for the person about changes the model is told of with the
+/// message they just sent.
+#[must_use]
+pub(crate) fn news(news: &MemoryNews) -> String {
+    let mut what = Vec::new();
+    for (n, done) in [
+        (news.saved.len(), "saved"),
+        (news.changed.len(), "corrected"),
+        (news.forgotten.len(), "forgotten"),
+    ] {
+        if n > 0 {
+            what.push(format!("{n} {} {done}", facts(n)));
         }
     }
+    format!(
+        "Memory has changed: {}. The model is told with your message.",
+        what.join(", ")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::facts::{FactOrigin, FactSource, PROMPT_FACTS_HEADER};
-    use crate::memory::ContextWindowConfig;
+    use crate::memory::{Fact, FactOrigin, FactSource};
     use crate::types::MemoryId;
 
     fn fact(content: &str) -> Fact {
@@ -189,94 +117,28 @@ mod tests {
         }
     }
 
-    fn window(max_tokens: usize) -> ContextWindow {
-        ContextWindow::new(ContextWindowConfig::with_max_tokens(max_tokens))
-    }
-
-    #[test]
-    fn the_facts_follow_the_prompt_the_operator_wrote() {
-        let facts = [fact("Tests need cargo nextest")];
-        let memory = ProjectMemory::of("/work/api".to_string(), &facts, Some(&window(32_000)));
-
-        let prompt = memory.after("Be brief.", false);
-
-        assert!(prompt.starts_with("Be brief.\n\n## Project memory\n"));
-        assert!(prompt.ends_with("Tests need cargo nextest"));
-        assert_eq!(memory.after("  ", false), memory.prompt.text);
-        assert_eq!(memory.budget, 1_600);
-    }
-
-    #[test]
-    fn a_small_window_gives_memory_a_small_share_and_says_what_was_left_out() {
-        let facts: Vec<Fact> = (0..60)
-            .map(|n| fact(&format!("Fact number {n:02} takes some room in a prompt")))
-            .collect();
-        let small = window(4_096);
-
-        let memory = ProjectMemory::of("/work/api".to_string(), &facts, Some(&small));
-
-        assert_eq!(memory.budget, 204);
-        assert_eq!(memory.saved, 60);
-        assert!(memory.prompt.omitted > 0);
-        assert!(!memory.prompt.included.is_empty());
-        // What the facts take is within the share, the closing line aside.
-        let listed = memory
-            .prompt
-            .text
-            .rsplit_once("\n(")
-            .map_or("", |(listed, _)| listed);
-        assert!(small.estimate_string_tokens(listed) <= memory.budget);
-        let note = memory.note("acton-ai").expect("there are facts to mention");
-        assert!(
-            note.starts_with(&format!(
-                "Memory: {} of 60 facts about this project fit.",
-                memory.prompt.included.len()
-            )),
-            "{note}"
-        );
+    fn told(facts: &[Fact]) -> MemoryTold {
+        MemoryTold::of("/work/api".to_string(), facts, None, false)
     }
 
     #[test]
     fn the_person_is_told_how_many_facts_the_model_was_given() {
-        let none = ProjectMemory::of("/work/api".to_string(), &[], None);
-        assert_eq!(none.note("acton-ai"), None);
-        assert!(none.prompt.text.starts_with(PROMPT_FACTS_HEADER));
+        let none = told(&[]);
+        assert_eq!(note(&none, "acton-ai"), None);
 
-        let one = ProjectMemory::of("/work/api".to_string(), &[fact("One")], None);
+        let one = told(&[fact("One")]);
         assert_eq!(
-            one.note("acton-ai-dev").as_deref(),
+            note(&one, "acton-ai-dev").as_deref(),
             Some("Memory: 1 fact about this project. See them with: acton-ai-dev memory list")
-        );
-    }
-
-    #[test]
-    fn only_a_run_that_can_change_the_facts_is_told_how_they_change() {
-        let facts = [fact("Tests need cargo nextest")];
-        let memory = ProjectMemory::of("/work/api".to_string(), &facts, Some(&window(32_000)));
-
-        // The rule follows the list it speaks of.
-        let chat = memory.after("Be brief.", true);
-        assert!(chat.ends_with(&format!("Tests need cargo nextest\n{PROMPT_FACTS_RULE}")));
-        assert_eq!(
-            memory.after("", true),
-            format!("{}\n{PROMPT_FACTS_RULE}", memory.prompt.text)
-        );
-        // A job is told the facts and has no memory tool to be sent to.
-        let job = memory.after("Be brief.", false);
-        assert!(!job.contains("memory_update"), "{job}");
-        // The fingerprint is of the text that was sent.
-        assert_ne!(
-            memory.used(true).content_hash,
-            memory.used(false).content_hash
         );
     }
 
     #[test]
     fn the_run_record_names_the_facts_and_fingerprints_the_text() {
         let facts = [fact("One"), fact("Two")];
-        let memory = ProjectMemory::of("/work/api".to_string(), &facts, None);
+        let memory = told(&facts);
 
-        let used = memory.used(false);
+        let used = MemoryUse::of(&memory);
 
         assert_eq!(used.project, "/work/api");
         assert_eq!(
@@ -288,10 +150,24 @@ mod tests {
         assert!(!used.writable);
         // The same facts give the same fingerprint, and a change to one
         // gives another.
-        assert_eq!(memory.used(false).content_hash, used.content_hash);
+        assert_eq!(MemoryUse::of(&memory).content_hash, used.content_hash);
         let mut changed = facts.clone();
         changed[1].content = "Two, corrected".to_string();
-        let other = ProjectMemory::of("/work/api".to_string(), &changed, None);
-        assert_ne!(other.used(false).content_hash, used.content_hash);
+        let other = told(&changed);
+        assert_ne!(MemoryUse::of(&other).content_hash, used.content_hash);
+    }
+
+    #[test]
+    fn news_is_said_in_one_line_that_counts_what_there_is() {
+        let changes = MemoryNews {
+            saved: vec![fact("One"), fact("Two")],
+            forgotten: vec![MemoryId::new()],
+            ..MemoryNews::default()
+        };
+        assert_eq!(
+            news(&changes),
+            "Memory has changed: 2 facts saved, 1 fact forgotten. The model is told with your \
+             message."
+        );
     }
 }
