@@ -304,6 +304,9 @@ impl CliRuntime {
         {
             builder = builder.shield_from_tools(folder);
         }
+        if let Some(file) = crate::config::project_config::agreed_file() {
+            builder = builder.shield_from_tools(file);
+        }
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);

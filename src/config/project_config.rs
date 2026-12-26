@@ -853,13 +853,14 @@ pub(crate) fn mark(path: &Path, content: &str) -> blake3::Hash {
     hasher.finalize()
 }
 
-fn store() -> Option<PathBuf> {
+/// The file the agreements are kept in.
+pub(crate) fn agreed_file() -> Option<PathBuf> {
     crate::config::xdg_config_dir().map(|folder| folder.join(AGREED_FILE))
 }
 
 /// Whether the person agreed to this file as it reads now.
 pub(crate) fn is_agreed(path: &Path, content: &str) -> bool {
-    store().is_some_and(|store| is_agreed_in(&store, path, content))
+    agreed_file().is_some_and(|store| is_agreed_in(&store, path, content))
 }
 
 fn is_agreed_in(store: &Path, path: &Path, content: &str) -> bool {
@@ -892,7 +893,7 @@ fn shown(path: &Path, content: &str) -> FileShown {
 ///
 /// When the agreement cannot be written.
 pub(crate) fn remember(path: &Path, content: &str) -> std::io::Result<()> {
-    let store = store().ok_or_else(|| {
+    let store = agreed_file().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "there is no configuration folder to keep the agreement in",
