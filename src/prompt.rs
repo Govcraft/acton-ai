@@ -2715,6 +2715,40 @@ pub(crate) async fn reserve_budget(
 /// its own, so this overstates most requests. It is an estimate: text made
 /// mostly of digits, symbols or some scripts can run to more tokens.
 pub(crate) fn input_token_estimate(request: &LLMRequest) -> u64 {
+    u64::try_from(request_bytes(request).div_ceil(3)).unwrap_or(u64::MAX)
+}
+
+/// Estimates the input tokens to count for a request whose provider
+/// reported no usage.
+///
+/// The rule of [`input_token_estimate`], except for images. An image
+/// travels in the request as base64, so by its bytes a picture of one
+/// megabyte would count as some 450,000 tokens. That is only strict for a
+/// worst case set aside and given back. Here the figure is counted for
+/// good, so each image counts as
+/// [`DEFAULT_IMAGE_TOKENS`](acton_llm::DEFAULT_IMAGE_TOKENS), the
+/// runtime's own estimate for one.
+pub(crate) fn counted_input_estimate(request: &LLMRequest) -> u64 {
+    let mut image_bytes = 0usize;
+    let mut images = 0u64;
+    for image in request
+        .messages
+        .iter()
+        .flat_map(|message| message.content.images())
+    {
+        image_bytes += serde_json::to_vec(image).map_or(0, |json| json.len());
+        images += 1;
+    }
+    let text_bytes = request_bytes(request).saturating_sub(image_bytes);
+    let per_image = u64::try_from(acton_llm::DEFAULT_IMAGE_TOKENS).unwrap_or(u64::MAX);
+    u64::try_from(text_bytes.div_ceil(3))
+        .unwrap_or(u64::MAX)
+        .saturating_add(images.saturating_mul(per_image))
+}
+
+/// The size of a request as JSON, in bytes: its messages, its tools and its
+/// sampling settings.
+fn request_bytes(request: &LLMRequest) -> usize {
     let messages = serde_json::to_vec(&request.messages).map_or(0, |json| json.len());
     let tools = request
         .tools
@@ -2726,8 +2760,7 @@ pub(crate) fn input_token_estimate(request: &LLMRequest) -> u64 {
         .as_ref()
         .and_then(|sampling| serde_json::to_vec(sampling).ok())
         .map_or(0, |json| json.len());
-    let bytes = messages + tools + sampling;
-    u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX)
+    messages + tools + sampling
 }
 
 /// Turns a refusal from the accountant into the error a caller sees.

@@ -1302,7 +1302,7 @@ fn usage_or_estimate(
     };
     let output_bytes = text.len().saturating_add(calls);
     let estimate = Usage {
-        input_tokens: crate::prompt::input_token_estimate(request),
+        input_tokens: crate::prompt::counted_input_estimate(request),
         output_tokens: u64::try_from(output_bytes.div_ceil(3)).unwrap_or(u64::MAX),
         ..Usage::default()
     };
@@ -2086,9 +2086,44 @@ mod tests {
         assert_eq!(usage.output_tokens, 4, "one token for every three bytes");
         assert_eq!(
             usage.input_tokens,
-            crate::prompt::input_token_estimate(&request)
+            crate::prompt::input_token_estimate(&request),
+            "without an image, the rule a hold uses"
         );
         assert!(usage.input_tokens > 0);
+    }
+
+    #[test]
+    fn an_image_is_counted_as_one_image_and_not_by_its_bytes() {
+        // A megabyte of picture is some 450,000 tokens by its base64.
+        let picture = crate::messages::Image::from_bytes("image/png", &vec![7u8; 1_000_000]);
+        let with_picture = LLMRequest::builder()
+            .message(crate::messages::Message::user(
+                crate::messages::Content::default()
+                    .text("What is this?")
+                    .image(picture),
+            ))
+            .build();
+        let without = LLMRequest::builder()
+            .message(crate::messages::Message::user("What is this?"))
+            .build();
+
+        let (usage, estimated) =
+            usage_or_estimate(&with_picture, Usage::default(), "A square.", &[]);
+        let (plain, _) = usage_or_estimate(&without, Usage::default(), "A square.", &[]);
+
+        assert!(estimated);
+        let image_tokens = u64::try_from(acton_llm::DEFAULT_IMAGE_TOKENS).unwrap();
+        assert!(
+            usage.input_tokens >= plain.input_tokens + image_tokens
+                && usage.input_tokens <= plain.input_tokens + image_tokens + 50,
+            "the text as before and one image: {} against {}",
+            usage.input_tokens,
+            plain.input_tokens
+        );
+        assert!(
+            crate::prompt::input_token_estimate(&with_picture) > 400_000,
+            "a hold still sets the whole request aside"
+        );
     }
 
     #[test]
