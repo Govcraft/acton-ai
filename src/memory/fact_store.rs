@@ -1,15 +1,25 @@
-//! The [`MemoryStore`] messages for a project's facts.
+//! The [`FactStore`] actor, which keeps what is known about projects, and
+//! its messages.
 //!
-//! The store is the one writer of facts, as it is of sessions: a chat's
-//! tools, and the `memory` command when a person edits by hand, all send it
-//! these messages. Saving, changing and forgetting are `mutate_on`, so they
-//! land in the order they were sent, each finished before the next message
-//! is taken. The lists are `act_on`, like the store's other reads: one sent
-//! after a write is handled after it, so it includes the write, and several
-//! lists may overlap each other.
+//! It owns the connection to the file that every application on the machine
+//! shares. In one process it is the one writer: a chat's tools, a front
+//! end's list of facts, and the `memory` command all send it messages.
+//! Saving, changing and forgetting are `mutate_on`, so they land in the order
+//! they were sent, each finished before the next message is taken. The lists
+//! are `act_on`: one sent after a write is handled after it, so it includes
+//! the write, and several lists may overlap each other.
+//!
+//! Another process has a store of its own on the same file, and the
+//! database's write lock puts their changes in an order. So that neither
+//! overwrites what it has not seen, a change can name the revision of the
+//! fact it was decided on, and is refused with
+//! [`FactError::ChangedSince`] when the fact reads otherwise by then.
 //!
 //! What a fact is, and the rules about one, are in [`facts`](super::facts).
 
+use crate::clock::TimeSource;
+use crate::memory::error::PersistenceError;
+use crate::memory::fact_file::{self, FactStoreConfig};
 use crate::memory::facts::{
     self, Fact, FactAuthor, FactChange, FactError, FactEvent, NewFact, SavedFact,
 };
@@ -17,7 +27,64 @@ use crate::memory::store::{reply_now, MemoryStore, ReplyFuture};
 use acton_reactive::prelude::*;
 use libsql::Connection;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
+
+// =============================================================================
+// The actor
+// =============================================================================
+
+/// Keeps the facts that are known about projects.
+#[acton_actor]
+pub struct FactStore {
+    /// Set before the actor starts.
+    connection: Option<Connection>,
+    time: TimeSource,
+}
+
+impl FactStore {
+    /// Opens the store's file, copies what an older version kept elsewhere,
+    /// and starts the actor. It is ready when this returns.
+    ///
+    /// ```rust,ignore
+    /// // The memory this person's applications share.
+    /// let place = FactStoreConfig::shared(&config, None);
+    /// let facts = FactStore::start(&mut runtime, &place).await?;
+    /// let project = Project::of_folder(&folder)?.key();
+    /// let known = facts.ask(ListFacts { project }).await?.result?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`FactError::Store`] when the file cannot be opened, was set up by a
+    /// version this one may not write after, or is kept busy by another
+    /// program for longer than the store waits.
+    pub async fn start(
+        runtime: &mut ActorRuntime,
+        config: &FactStoreConfig,
+    ) -> Result<ActorHandle, FactError> {
+        Self::start_with_time_source(runtime, config, TimeSource::system()).await
+    }
+
+    /// Starts the store, dating what it writes from `time`, such as a
+    /// runtime's own [`time_source`](crate::facade::ActonAI::time_source).
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start).
+    pub async fn start_with_time_source(
+        runtime: &mut ActorRuntime,
+        config: &FactStoreConfig,
+        time: TimeSource,
+    ) -> Result<ActorHandle, FactError> {
+        let connection = fact_file::open(config).await?;
+        let mut builder = runtime.new_actor_with_name::<Self>("fact_store".to_string());
+        builder.model.connection = Some(connection);
+        builder.model.time = time;
+        configure_fact_handlers(&mut builder);
+        Ok(builder.start().await)
+    }
+}
 
 // =============================================================================
 // Messages
@@ -51,6 +118,10 @@ pub struct UpdateFact {
     pub reference: String,
     /// What to change.
     pub change: FactChange,
+    /// The revision of the fact this was decided on. When the fact is at
+    /// another by then, nothing is written and the reply is
+    /// [`FactError::ChangedSince`]. `None` changes it whatever it says.
+    pub expected_revision: Option<u32>,
     /// Who is changing it.
     pub author: FactAuthor,
 }
@@ -73,6 +144,9 @@ pub struct ForgetFact {
     pub project: String,
     /// The fact's ID, or the end of it.
     pub reference: String,
+    /// The revision of the fact this was decided on, as in
+    /// [`UpdateFact::expected_revision`].
+    pub expected_revision: Option<u32>,
     /// Who is removing it.
     pub author: FactAuthor,
 }
@@ -98,13 +172,28 @@ pub struct EraseFactHistory {
     pub project: String,
     /// The forgotten fact's ID, or the end of it.
     pub reference: String,
+    /// The person, and where they asked for it.
+    pub author: FactAuthor,
 }
 
 /// Reply to [`EraseFactHistory`].
 #[acton_message]
 pub struct FactHistoryErased {
-    /// How many lines of history held the text, or why none was erased.
-    pub result: Result<usize, FactError>,
+    /// How many lines of history held the text and which copies are left, or
+    /// why none was erased.
+    pub result: Result<ErasedHistory, FactError>,
+}
+
+/// What an erase came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ErasedHistory {
+    /// How many lines of history held the text.
+    pub lines: usize,
+    /// Older session databases that still hold a copy of the text, because
+    /// they could not be reached. The store erases them when it next starts.
+    /// Tell the person: until then the text is still on the disk.
+    pub copies_left: Vec<PathBuf>,
 }
 
 impl Request for EraseFactHistory {
@@ -174,7 +263,7 @@ type FactWork<T> = Pin<Box<dyn Future<Output = Result<T, FactError>> + Send>>;
 /// came of it. A store that is not ready, or is shutting down, replies with
 /// that and does no work.
 fn fact_operation<T, R>(
-    store: &MemoryStore,
+    store: &FactStore,
     reply: OutboundEnvelope,
     operation: &'static str,
     answer: fn(Result<T, FactError>) -> R,
@@ -184,9 +273,9 @@ where
     T: Send + 'static,
     R: ActonMessage + 'static,
 {
-    let conn = match store.ready_connection() {
-        Ok(conn) => conn,
-        Err(e) => return reply_now(reply, answer(Err(FactError::Store(e)))),
+    let Some(conn) = store.connection.clone() else {
+        let error = PersistenceError::not_initialized();
+        return reply_now(reply, answer(Err(error.into())));
     };
 
     Reply::pending(async move {
@@ -194,14 +283,14 @@ where
         // A refused fact or an unknown reference is an answer. Only the
         // database failing is something to log.
         if let Err(FactError::Store(e)) = &result {
-            tracing::error!(operation, error = %e, "Memory store operation failed");
+            tracing::error!(operation, error = %e, "Fact store operation failed");
         }
         reply.send(answer(result)).await;
     })
 }
 
 /// Configures the handlers for a project's facts.
-pub(super) fn configure_fact_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
+fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
     builder.mutate_on::<SaveFact>(|actor, envelope| {
         let new = envelope.message().fact.clone();
         let now = actor.model.time.now();
@@ -229,6 +318,7 @@ pub(super) fn configure_fact_handlers(builder: &mut ManagedActor<Idle, MemorySto
                         &request.project,
                         &request.reference,
                         &request.change,
+                        request.expected_revision,
                         &request.author,
                         now,
                     )
@@ -252,6 +342,7 @@ pub(super) fn configure_fact_handlers(builder: &mut ManagedActor<Idle, MemorySto
                         &conn,
                         &request.project,
                         &request.reference,
+                        request.expected_revision,
                         &request.author,
                         now,
                     )
@@ -271,8 +362,16 @@ pub(super) fn configure_fact_handlers(builder: &mut ManagedActor<Idle, MemorySto
             |result| FactHistoryErased { result },
             move |conn| {
                 Box::pin(async move {
-                    facts::erase_fact_history(&conn, &request.project, &request.reference, now)
-                        .await
+                    let lines = facts::erase_fact_history(
+                        &conn,
+                        &request.project,
+                        &request.reference,
+                        &request.author,
+                        now,
+                    )
+                    .await?;
+                    let copies_left = fact_file::finish_erases(&conn).await?;
+                    Ok(ErasedHistory { lines, copies_left })
                 })
             },
         )
@@ -310,5 +409,39 @@ pub(super) fn configure_fact_handlers(builder: &mut ManagedActor<Idle, MemorySto
             |result| FactProjectList { result },
             |conn| Box::pin(async move { Ok(facts::list_fact_projects(&conn).await?) }),
         )
+    });
+}
+
+/// Answers messages about facts that were sent to a [`MemoryStore`], which
+/// kept them up to 0.43. A handle does not say which actor it is for, so
+/// without this the sender would wait for an answer that never comes.
+pub(super) fn refuse_fact_messages(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.act_on::<SaveFact>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactSaved { result })
+    });
+    builder.act_on::<UpdateFact>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactUpdated { result })
+    });
+    builder.act_on::<ForgetFact>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactForgotten { result })
+    });
+    builder.act_on::<EraseFactHistory>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactHistoryErased { result })
+    });
+    builder.act_on::<ListFacts>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactList { result })
+    });
+    builder.act_on::<ListFactEvents>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactEventList { result })
+    });
+    builder.act_on::<ListFactProjects>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactProjectList { result })
     });
 }

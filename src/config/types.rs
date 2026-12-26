@@ -1956,13 +1956,23 @@ pub struct PersistenceFileConfig {
     /// Default: `~/.local/share/acton-ai/acton-ai.db`
     #[serde(default)]
     pub db_path: Option<String>,
+
+    /// Path to the file that holds what is known about projects, which every
+    /// application of this person shares.
+    ///
+    /// Default: `project-memory.db` beside the database file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_path: Option<String>,
 }
 
 impl PersistenceFileConfig {
     /// Resolve relative paths from the selected TOML directory. SQLite's
     /// in-memory database uses a special name rather than a path.
     pub(crate) fn resolve_path(&mut self, config_dir: &std::path::Path) {
-        if let Some(path) = &mut self.db_path {
+        for path in [&mut self.db_path, &mut self.memory_path]
+            .into_iter()
+            .flatten()
+        {
             if path != ":memory:" {
                 let expanded = expand_home(std::path::Path::new(path));
                 *path = config_dir.join(expanded).to_string_lossy().into_owned();

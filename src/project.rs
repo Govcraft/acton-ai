@@ -6,14 +6,14 @@
 //! starting in a subdirectory finds the same chat as starting at the top.
 //!
 //! An application that keeps chats per project finds the project the same
-//! way, so that it and the command line agree on which chat is a folder's:
+//! way, so that it and the command line agree on which chat is a folder's,
+//! and on which facts are its project's:
 //!
 //! ```
 //! use acton_ai::project::Project;
 //!
 //! # fn main() -> std::io::Result<()> {
-//! let folder = std::env::current_dir()?.canonicalize()?;
-//! let project = Project::containing(&folder);
+//! let project = Project::of_folder(std::env::current_dir()?)?;
 //! // What `NewProjectSession` takes as `project` and `preferred_name`.
 //! let (key, name) = (project.key(), project.session_name());
 //! # let _ = (key, name);
@@ -50,6 +50,20 @@ impl Project {
         Self {
             root: crate::instructions::find_workspace_root(workspace),
         }
+    }
+
+    /// The project a folder is in, however the folder was named: through a
+    /// link, with `..` in it, or from the current directory.
+    ///
+    /// This is the way to ask for a folder a person picked. Two applications
+    /// that ask it about one folder get one project. Show the person the
+    /// project's [`root`](Self::root), which may be above the folder.
+    ///
+    /// # Errors
+    ///
+    /// When the folder is not there or cannot be resolved.
+    pub fn of_folder(folder: impl AsRef<Path>) -> std::io::Result<Self> {
+        Ok(Self::containing(&folder.as_ref().canonicalize()?))
     }
 
     /// The project's root directory.
