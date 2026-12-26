@@ -704,8 +704,8 @@ impl Facts<'_> {
     }
 
     /// When a change to a cap counts: at once in a runtime whose
-    /// accountant follows the configuration, which is one that started
-    /// with a cap from it.
+    /// accountant follows the configuration, which is any whose caps the
+    /// program did not set itself.
     fn caps_when(&self) -> SettingWhen {
         if self.caps_live {
             SettingWhen::AtOnce
@@ -974,7 +974,7 @@ impl Facts<'_> {
                 name: "token cap",
                 group: SettingGroup::Safety,
                 about: "The most tokens a run may use on this provider, for one that is paid \
-                        for by plan and not by price.",
+                        for by plan and not by price. What it has used since it started counts.",
                 kind: SettingKind::Tokens,
                 when: self.caps_when(),
                 resets: true,
@@ -1044,7 +1044,8 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             what: What::SpendCap,
             name: "spend cap",
             group: SettingGroup::Safety,
-            about: "The most a run may spend, in dollars, at the prices in the configuration.",
+            about: "The most a run may spend, in dollars, at the prices in the configuration. \
+                    What it has spent since it started counts.",
             kind: SettingKind::Dollars,
             when: facts.caps_when(),
             resets: true,
