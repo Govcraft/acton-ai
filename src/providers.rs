@@ -48,6 +48,10 @@ pub struct ProviderInfo {
     /// This is what the client sends, not what the model honours: a server
     /// that knows nothing of reasoning effort ignores it.
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    /// Whether it is a person's ChatGPT plan, reached with a sign-in. Its
+    /// requests count against the plan's limits and have no price, so a
+    /// front end shows tokens for it, not dollars.
+    pub uses_chatgpt_plan: bool,
 }
 
 /// Where a conversation sent to a provider goes.
@@ -184,6 +188,7 @@ pub fn reasoning_efforts(provider_type: &ProviderType) -> Vec<ReasoningEffort> {
 pub(crate) struct ProviderFacts {
     pub(crate) location: ProviderLocation,
     pub(crate) reasoning_efforts: Vec<ReasoningEffort>,
+    pub(crate) chatgpt_plan: bool,
 }
 
 impl ProviderFacts {
@@ -191,6 +196,7 @@ impl ProviderFacts {
         Self {
             location: ProviderLocation::of(config),
             reasoning_efforts: reasoning_efforts(&config.provider_type),
+            chatgpt_plan: config.provider_type.is_chatgpt_plan(),
         }
     }
 }

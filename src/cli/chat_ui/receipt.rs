@@ -8,8 +8,14 @@
 //!
 //! A cost is shown only when the record has one, which takes a price for
 //! every provider that answered. Without one the tokens stand in its place.
+//!
+//! A ChatGPT plan has no price at all. What it used is said in tokens, with
+//! the cap on them when the person set one.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use crate::accounting::UsageSnapshot;
 
 use crate::cli::approval::Answer;
 use crate::cli::setup::Setup;
@@ -61,6 +67,75 @@ impl Spend {
         }
     }
 }
+
+/// What one provider that is a ChatGPT plan has used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlanUse {
+    /// The tokens it has used: what its cap counts when it has one, which
+    /// can be more than this chat's own, and else what this chat used.
+    pub used_tokens: u64,
+    /// The person's cap on it, in tokens, when they set one.
+    pub cap_tokens: Option<u64>,
+}
+
+/// Every provider of this chat that is a ChatGPT plan, by name.
+pub(crate) type Plans = BTreeMap<String, PlanUse>;
+
+impl PlanUse {
+    /// What each of `plans` has used, read from the books.
+    pub(crate) fn of<'a>(usage: &UsageSnapshot, plans: impl IntoIterator<Item = &'a str>) -> Plans {
+        plans
+            .into_iter()
+            .map(|name| {
+                let capped = usage
+                    .budget
+                    .as_ref()
+                    .and_then(|budget| budget.provider_tokens.get(name));
+                let used = match capped {
+                    Some(standing) => standing.spent_tokens,
+                    None => usage.provider(name).map_or(0, |provider| {
+                        acton_inference_accounting::counted_tokens(&provider.usage)
+                    }),
+                };
+                let plan = Self {
+                    used_tokens: used,
+                    cap_tokens: capped.map(|standing| standing.limit_tokens),
+                };
+                (name.to_string(), plan)
+            })
+            .collect()
+    }
+
+    /// Whether the cap is used up, so that the next request is refused.
+    pub(crate) fn at_cap(self) -> bool {
+        self.cap_tokens.is_some_and(|cap| self.used_tokens >= cap)
+    }
+
+    /// `412k of 2.0M tokens`, `412k tokens` without a cap, and nothing
+    /// before the first request without one.
+    pub(crate) fn tokens(self) -> Option<String> {
+        match self.cap_tokens {
+            Some(cap) => Some(format!(
+                "{} of {} tokens",
+                count(self.used_tokens),
+                count(cap)
+            )),
+            None if self.used_tokens > 0 => Some(format!("{} tokens", count(self.used_tokens))),
+            None => None,
+        }
+    }
+
+    /// The same after the words that say what is being used.
+    pub(crate) fn said(self) -> String {
+        match self.tokens() {
+            Some(tokens) => format!("{PLAN} · {tokens}"),
+            None => PLAN.to_string(),
+        }
+    }
+}
+
+/// What a ChatGPT plan is called wherever the chat names it.
+pub(crate) const PLAN: &str = "ChatGPT plan";
 
 /// One tool call of the turn, as far as who decided it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,13 +261,24 @@ impl Receipt {
 
     /// The whole receipt, for `/receipt`. `spend` is where the session's
     /// spending stands now.
-    pub(crate) fn lines(&self, spend: Option<Spend>) -> Vec<Line> {
-        self.lines_from(spend, dirs::home_dir())
+    pub(crate) fn lines(&self, spend: Option<Spend>, plans: &Plans) -> Vec<Line> {
+        self.lines_from(spend, plans, dirs::home_dir())
+    }
+
+    /// The plan that answered this turn, when every provider that answered
+    /// is one. `None` for a turn a priced or unpriced provider had a part
+    /// in: its cost is then a matter of prices.
+    fn on_plan(&self, plans: &Plans) -> Option<PlanUse> {
+        let mut answered = self.answered_by.iter().map(|(_, provider)| provider);
+        let first = plans.get(answered.next()?)?;
+        answered
+            .all(|provider| plans.contains_key(provider))
+            .then_some(*first)
     }
 
     /// [`lines`](Self::lines), with the home directory that paths are
     /// shortened against.
-    fn lines_from(&self, spend: Option<Spend>, home: Option<PathBuf>) -> Vec<Line> {
+    fn lines_from(&self, spend: Option<Spend>, plans: &Plans, home: Option<PathBuf>) -> Vec<Line> {
         let mut head = Line::plain("  ").with(Tone::Strong, self.turn.clone());
         let requests = match self.requests {
             1 => "1 request".to_string(),
@@ -241,10 +327,29 @@ impl Receipt {
                 }
                 lines.push(row("cost", said));
             }
-            (None, false) => lines.push(row(
-                "cost",
-                Line::dim("not known: a provider that answered has no price in your config"),
-            )),
+            (None, false) => match self.on_plan(plans) {
+                // A plan has no price to be missing. What it has used in
+                // all is said in tokens, against the cap when there is one.
+                Some(plan) => {
+                    let mut said = Line::plain(PLAN);
+                    said.push(
+                        Tone::Dim,
+                        " · counts against your plan's limits, not dollars",
+                    );
+                    lines.push(row("cost", said));
+                    if let Some(tokens) = plan.tokens() {
+                        let what = match plan.cap_tokens {
+                            Some(_) => format!("{tokens} cap"),
+                            None => format!("{tokens} this session"),
+                        };
+                        lines.push(row("", Line::dim(what)));
+                    }
+                }
+                None => lines.push(row(
+                    "cost",
+                    Line::dim("not known: a provider that answered has no price in your config"),
+                )),
+            },
             (None, true) => {}
         }
         match &self.record {
@@ -573,7 +678,7 @@ mod tests {
             .join("turns")
             .join("conv_01abc");
         assert_eq!(
-            text(&receipt.lines_from(Some(spend), Some(home()))),
+            text(&receipt.lines_from(Some(spend), &Plans::new(), Some(home()))),
             [
                 "  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s",
                 "    model    sonnet from provider claude",
@@ -596,7 +701,7 @@ mod tests {
             "backup".to_string(),
             "setup_5h3q0c2n8x9j7m4k6t1v0w2y3z".to_string(),
         ));
-        let lines = text(&failed_over.lines_from(None, Some(home())));
+        let lines = text(&failed_over.lines_from(None, &Plans::new(), Some(home())));
         assert_eq!(
             lines[2..4],
             [
@@ -606,7 +711,11 @@ mod tests {
         );
 
         // A record somewhere else is shown where it is.
-        let elsewhere = receipt.lines_from(None, Some(PathBuf::from("other").join("home")));
+        let elsewhere = receipt.lines_from(
+            None,
+            &Plans::new(),
+            Some(PathBuf::from("other").join("home")),
+        );
         assert_eq!(
             elsewhere.last().map(Line::text),
             Some(format!("             in {}", turns().display()))
@@ -617,7 +726,7 @@ mod tests {
     fn a_turn_without_a_price_says_so_and_shows_no_dollars() {
         let mut receipt = receipt(&[]);
         receipt.cost_microusd = None;
-        let lines = text(&receipt.lines(None));
+        let lines = text(&receipt.lines(None, &Plans::new()));
         assert!(
             lines.contains(
                 &"    cost     not known: a provider that answered has no price in your config"
@@ -628,11 +737,158 @@ mod tests {
         assert!(lines.iter().all(|line| !line.contains('$')), "{lines:?}");
     }
 
+    fn plan(used_tokens: u64, cap_tokens: Option<u64>) -> Plans {
+        Plans::from([(
+            "claude".to_string(),
+            PlanUse {
+                used_tokens,
+                cap_tokens,
+            },
+        )])
+    }
+
+    #[test]
+    fn a_plan_is_said_in_tokens_and_against_its_cap_when_it_has_one() {
+        let said = |used, cap| {
+            PlanUse {
+                used_tokens: used,
+                cap_tokens: cap,
+            }
+            .said()
+        };
+        assert_eq!(said(0, None), "ChatGPT plan");
+        assert_eq!(said(412_000, None), "ChatGPT plan · 412k tokens");
+        assert_eq!(
+            said(412_000, Some(2_000_000)),
+            "ChatGPT plan · 412k of 2.0M tokens"
+        );
+        // A cap is shown from the start: it is what the person set.
+        assert_eq!(said(0, Some(2_000_000)), "ChatGPT plan · 0 of 2.0M tokens");
+
+        let at = |used, cap| {
+            PlanUse {
+                used_tokens: used,
+                cap_tokens: cap,
+            }
+            .at_cap()
+        };
+        assert!(!at(1_999_999, Some(2_000_000)));
+        assert!(at(2_000_000, Some(2_000_000)));
+        assert!(!at(u64::MAX, None));
+    }
+
+    #[test]
+    fn what_a_plan_used_is_what_its_cap_counts_or_else_what_this_chat_used() {
+        use crate::accounting::{BudgetStatus, ProviderUsage, TokenStatus};
+
+        let mut usage = UsageSnapshot {
+            totals: Usage::default(),
+            requests: 2,
+            cost: None,
+            providers: BTreeMap::new(),
+            budget: None,
+        };
+        usage.providers.insert(
+            "plan".to_string(),
+            ProviderUsage {
+                usage: Usage {
+                    input_tokens: 900,
+                    output_tokens: 100,
+                    cache_read_tokens: 50,
+                    ..Usage::default()
+                },
+                requests: 2,
+                ..ProviderUsage::default()
+            },
+        );
+
+        // No cap: every token this chat's requests reported.
+        let plans = PlanUse::of(&usage, ["plan", "unused"]);
+        assert_eq!(
+            plans["plan"],
+            PlanUse {
+                used_tokens: 1_050,
+                cap_tokens: None
+            }
+        );
+        assert_eq!(
+            plans["unused"],
+            PlanUse {
+                used_tokens: 0,
+                cap_tokens: None
+            }
+        );
+        // A provider that is no plan is not in it, whatever it used.
+        assert_eq!(plans.len(), 2);
+
+        // A cap that outlives the process has counted more than this chat.
+        let mut budget = BudgetStatus::default();
+        budget.provider_tokens.insert(
+            "plan".to_string(),
+            TokenStatus {
+                limit_tokens: 2_000_000,
+                spent_tokens: 700_000,
+            },
+        );
+        usage.budget = Some(budget);
+        assert_eq!(
+            PlanUse::of(&usage, ["plan"])["plan"],
+            PlanUse {
+                used_tokens: 700_000,
+                cap_tokens: Some(2_000_000)
+            }
+        );
+    }
+
+    #[test]
+    fn a_turn_on_a_plan_says_so_where_a_cost_would_be() {
+        let mut receipt = receipt(&[]);
+        receipt.cost_microusd = None;
+
+        let lines = text(&receipt.lines(None, &plan(412_000, Some(2_000_000))));
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("    cost "))
+            .expect("a cost row");
+        assert_eq!(
+            lines[at],
+            "    cost     ChatGPT plan · counts against your plan's limits, not dollars"
+        );
+        assert_eq!(lines[at + 1], "             412k of 2.0M tokens cap");
+        assert!(
+            lines.iter().all(|line| !line.contains("no price")),
+            "{lines:?}"
+        );
+
+        // Without a cap the tokens are this session's.
+        let lines = text(&receipt.lines(None, &plan(412_000, None)));
+        assert!(
+            lines.contains(&"             412k tokens this session".to_string()),
+            "{lines:?}"
+        );
+
+        // A turn another provider had a part in is a matter of prices.
+        receipt
+            .answered_by
+            .push(("m".to_string(), "local".to_string()));
+        let lines = text(&receipt.lines(None, &plan(412_000, None)));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("no price in your config")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("ChatGPT")),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn a_turn_that_was_not_recorded_says_why() {
         let turn = TurnId::new();
         let receipt = Receipt::unrecorded(&turn, "no place to keep it".to_string());
-        let lines = text(&receipt.lines(None));
+        let lines = text(&receipt.lines(None, &Plans::new()));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains(&turn.to_string()));
         assert_eq!(lines[1], "    record   none: no place to keep it");
