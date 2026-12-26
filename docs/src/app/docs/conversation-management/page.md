@@ -160,7 +160,7 @@ session.mutate_on_sync::<ToolEnded>(|actor, ctx| {
 });
 ```
 
-A call the approval gate refuses gets both too, with `success` false. The arguments are the ones the model proposed, with the audit trail's redaction applied when a trail is configured.
+A call the approval gate refuses gets both too, with `success` false. A call that is still running when its turn is cancelled may get no `ToolEnded`, so close whatever is still open for a turn when its `TurnEnded` arrives. The arguments are the ones the model proposed, with the audit trail's redaction applied when a trail is configured.
 
 To stop a turn, broadcast `CancelTurn::new(turn_id)` from any actor, or call `runtime.cancel_turn(&turn_id).await`.
 

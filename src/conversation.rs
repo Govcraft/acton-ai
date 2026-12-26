@@ -386,6 +386,10 @@ impl StreamToken {
 /// Sent before the approval gate runs, so a call that goes on to be
 /// refused is announced too and ends with a [`ToolEnded`] whose `success`
 /// is false.
+///
+/// A call that is still running when its turn is cancelled may get no
+/// [`ToolEnded`]. Close whatever is still open for a turn when its
+/// [`TurnEnded`] arrives.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ToolStarted {

@@ -719,3 +719,64 @@ async fn a_refused_tool_call_is_reported_as_started_and_ended_without_success() 
 
     ai.shutdown().await.expect("shutdown");
 }
+
+/// A turn of a conversation keeps the same order: it reports on the same
+/// line a single prompt does.
+#[tokio::test]
+async fn a_conversations_turn_reports_its_tool_call_in_place_too() {
+    let server = MockServer::start(vec![
+        Round::text_chunks(["One ", "moment."]).with_tool_call(
+            "call_1",
+            "calculate",
+            serde_json::json!({ "expression": "3 * 3" }),
+        ),
+        Round::text_chunks(["It is ", "9."]),
+    ])
+    .await;
+    let ai = ActonAI::builder()
+        .app_name("turn-reports-conversation-tools")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_builtin_tools(&["calculate"])
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+
+    let turn = conv
+        .start(
+            "What is three times three?",
+            TurnOptions::new().report_to(&session),
+        )
+        .await
+        .expect("started");
+
+    let mut order = Vec::new();
+    loop {
+        let kind = match next(&mut log).await {
+            Seen::Token(turn_id, _) if turn_id == turn => "words",
+            Seen::ToolStarted(started) if started.turn_id == turn => "tool started",
+            Seen::ToolEnded(ended) if ended.turn_id == turn => "tool ended",
+            Seen::Ended {
+                turn_id, result, ..
+            } if turn_id == turn => {
+                assert_eq!(result.expect("answered").text, "It is 9.");
+                order.push("the end");
+                break;
+            }
+            _ => continue,
+        };
+        if order.last() != Some(&kind) {
+            order.push(kind);
+        }
+    }
+    assert_eq!(
+        order,
+        ["words", "tool started", "tool ended", "words", "the end"]
+    );
+
+    ai.shutdown().await.expect("shutdown");
+}
