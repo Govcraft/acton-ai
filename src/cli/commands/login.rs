@@ -49,6 +49,29 @@ pub struct LoginArgs {
     pub no_setup: bool,
 }
 
+/// What a first run that chose the ChatGPT plan settled on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanChosen {
+    /// The model the provider was given.
+    pub(crate) model: String,
+    /// The file it was written to.
+    pub(crate) file: std::path::PathBuf,
+}
+
+/// Signs someone in with ChatGPT on a first run and writes the provider
+/// that uses their plan. `None` when they are signed in and the file was
+/// left as it was.
+///
+/// # Errors
+///
+/// Fails when the sign-in does not finish, or the file cannot be written.
+pub(crate) async fn first_run(
+    output: &OutputWriter,
+    source: ConfigSource<'_>,
+) -> Result<Option<PlanChosen>, CliError> {
+    imp::first_run(output, source).await
+}
+
 /// Options for `logout`.
 #[derive(Debug, clap::Args)]
 pub struct LogoutArgs {
@@ -202,6 +225,13 @@ mod imp {
     }
 
     pub(super) async fn logout(_: &LogoutArgs, _: &OutputWriter) -> Result<(), CliError> {
+        Err(CliError::request(NO_TLS))
+    }
+
+    pub(super) async fn first_run(
+        _: &OutputWriter,
+        _: super::ConfigSource<'_>,
+    ) -> Result<Option<super::PlanChosen>, CliError> {
         Err(CliError::request(NO_TLS))
     }
 }
@@ -494,6 +524,35 @@ mod imp {
         }))
     }
 
+    /// The sign-in of a first run: someone at a terminal with no provider
+    /// chose their ChatGPT plan. Signs them in, asks which model, and
+    /// writes the provider down as `login` does.
+    pub(super) async fn first_run(
+        output: &OutputWriter,
+        source: ConfigSource<'_>,
+    ) -> Result<Option<super::PlanChosen>, CliError> {
+        let args = LoginArgs {
+            account: super::Account::Chatgpt,
+            no_browser: std::env::var_os("ACTON_AI_NO_BROWSER").is_some(),
+            another_account: false,
+            model: None,
+            make_default: false,
+            token_cap: None,
+            no_setup: false,
+        };
+        let (_host, mut runtime, chatgpt) = service().await?;
+        let result = async {
+            let (_, models) = signed_in(&args, output, &chatgpt).await?;
+            set_up(&args, output, source, &models).await
+        }
+        .await;
+        let _ = runtime.shutdown_all().await;
+        Ok(result?.map(|written| super::PlanChosen {
+            model: written.model,
+            file: written.file,
+        }))
+    }
+
     async fn sign_in(
         args: &LoginArgs,
         output: &OutputWriter,
@@ -501,6 +560,41 @@ mod imp {
         source: ConfigSource<'_>,
     ) -> Result<(), CliError> {
         let program = crate::cli::program_name();
+        let (account, models) = signed_in(args, output, chatgpt).await?;
+        if output.mode() == OutputMode::Json {
+            let provider = if args.no_setup {
+                None
+            } else {
+                set_up(args, output, source, &models).await?
+            };
+            output.write_json(&LoginReport {
+                signed_in: account.signed_in,
+                email: account.email,
+                plan_enabled: account.plan_enabled,
+                models,
+                provider,
+            })?;
+            return Ok(());
+        }
+        let who = account.email.as_deref().unwrap_or("your ChatGPT account");
+        output.write_line(&format!("Signed in as {who}."))?;
+        output.write_line(&format!(
+            "You're using your ChatGPT plan. Requests from {program} count against your plan's \
+             limits: {CHATGPT_USAGE_URL}"
+        ))?;
+        if !models.is_empty() {
+            output.write_line(&format!("Models on your plan: {}", models.join(", ")))?;
+        }
+        after_sign_in(args, output, source, &models).await
+    }
+
+    /// Opens the browser, waits for the person, and lists the models on
+    /// their plan. Returns once the sign-in is saved.
+    async fn signed_in(
+        args: &LoginArgs,
+        output: &OutputWriter,
+        chatgpt: &ChatGpt,
+    ) -> Result<(crate::chatgpt::AccountStatus, Vec<String>), CliError> {
         let begun = if args.another_account {
             chatgpt.begin_sign_in_as_another_account().await
         } else {
@@ -539,33 +633,19 @@ mod imp {
             }
         };
         chatgpt.mark_welcomed().await;
+        Ok((account, models))
+    }
 
-        if output.mode() == OutputMode::Json {
-            let provider = if args.no_setup {
-                None
-            } else {
-                set_up(args, output, source, &models).await?
-            };
-            output.write_json(&LoginReport {
-                signed_in: account.signed_in,
-                email: account.email,
-                plan_enabled: account.plan_enabled,
-                models,
-                provider,
-            })?;
-            return Ok(());
-        }
-        let who = account.email.as_deref().unwrap_or("your ChatGPT account");
-        output.write_line(&format!("Signed in as {who}."))?;
-        output.write_line(&format!(
-            "You're using your ChatGPT plan. Requests from {program} count against your plan's \
-             limits: {CHATGPT_USAGE_URL}"
-        ))?;
-        if !models.is_empty() {
-            output.write_line(&format!("Models on your plan: {}", models.join(", ")))?;
-        }
+    /// What `login` does to the config file and says about it.
+    async fn after_sign_in(
+        args: &LoginArgs,
+        output: &OutputWriter,
+        source: ConfigSource<'_>,
+        models: &[String],
+    ) -> Result<(), CliError> {
+        let program = crate::cli::program_name();
         if !args.no_setup {
-            if let Some(written) = set_up(args, output, source, &models).await? {
+            if let Some(written) = set_up(args, output, source, models).await? {
                 output.write_line(&format!(
                     "Provider `{}` now uses your plan with model {}, in {}.",
                     written.name,

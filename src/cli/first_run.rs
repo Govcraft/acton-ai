@@ -97,16 +97,23 @@ pub(crate) fn can_ask(explicit_config: bool, provider_named: bool) -> bool {
 ///
 /// Fails when the terminal cannot show the question or the file cannot
 /// be written.
-pub(crate) async fn ask() -> Result<bool, CliError> {
+pub(crate) async fn ask(
+    output: &crate::cli::output::OutputWriter,
+    source: crate::cli::overrides::ConfigSource<'_>,
+) -> Result<bool, CliError> {
     // A choice for every project goes where no file is yet. One that is
     // there and names no provider is the person's, and is left alone.
     let everywhere = init::target_path(true).ok().filter(|path| !path.exists());
     chat_ui::start_on_an_empty_window();
     banner::print_welcome();
     let found = setup::look_around(everywhere.as_deref().map(banner::from_home)).await;
-    let setup::Outcome::Chosen(chosen) = setup::run(found).await? else {
-        banner::print_left(&crate::cli::program_name());
-        return Ok(false);
+    let chosen = match setup::run(found).await? {
+        setup::Outcome::Chosen(chosen) => chosen,
+        setup::Outcome::SignIn => return with_the_plan(output, source).await,
+        setup::Outcome::Left => {
+            banner::print_left(&crate::cli::program_name());
+            return Ok(false);
+        }
     };
     let wrote = init::write_starter(&starter(&chosen), chosen.everywhere)?;
     // The chat draws on an empty window, with this line above its banner.
@@ -115,6 +122,30 @@ pub(crate) async fn ask() -> Result<bool, CliError> {
         &chosen.model,
         chosen.provider.title(),
         &file_named(&wrote, chosen.everywhere),
+    );
+    Ok(true)
+}
+
+/// The person chose their ChatGPT plan. The sign-in is `login chatgpt`'s,
+/// on the terminal as it is: it prints an address that has to be copied
+/// when no browser opens, and asks which model.
+///
+/// Returns `false` when they are signed in and no provider was written,
+/// so there is still nothing to chat with.
+async fn with_the_plan(
+    output: &crate::cli::output::OutputWriter,
+    source: crate::cli::overrides::ConfigSource<'_>,
+) -> Result<bool, CliError> {
+    chat_ui::start_on_an_empty_window();
+    let Some(chosen) = crate::cli::commands::login::first_run(output, source).await? else {
+        banner::print_left(&crate::cli::program_name());
+        return Ok(false);
+    };
+    chat_ui::start_on_an_empty_window();
+    banner::print_chosen(
+        &chosen.model,
+        "your ChatGPT plan",
+        &banner::from_home(&chosen.file),
     );
     Ok(true)
 }

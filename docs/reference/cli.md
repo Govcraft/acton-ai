@@ -8,6 +8,8 @@ With `ANTHROPIC_API_KEY` set, `acton-ai chat` works with no config file and uses
 
 With no config file and no Anthropic key, `acton-ai chat` in a terminal asks which model to use before it starts. It lists what the machine has: an Ollama server and its models (at `OLLAMA_HOST`, or `localhost:11434`), and whether `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are set. It can also take the address of any server that speaks OpenAI's API, and asks that server for its models without sending it a key. The arrow keys choose, Enter selects, and Esc goes back a step or leaves. The answer is written to `./acton-ai.toml`, or to `~/.config/acton-ai/config.toml` for every project, and the chat starts with it. A file that exists is never changed.
 
+The list also has **ChatGPT**, which needs no API key: it signs you in with your ChatGPT Plus or Pro plan, as [`login chatgpt`](providers.md#use-your-chatgpt-plan) does. Your browser opens OpenAI's page, or the address is printed for you to open, then you choose one of the models on your plan and the chat starts. The provider is added to `~/.config/acton-ai/config.toml`, because the sign-in is for the whole machine; if that file exists, the provider is added to it and the rest is kept. Requests count against your plan's limits.
+
 The question is asked only of a person: a piped run, `--message`, `--json`, `--config`, `--provider` and `ACTON_AI_CHAT_UI=classic` get the error that names `init` instead. To write the file without the question:
 
 ```bash
