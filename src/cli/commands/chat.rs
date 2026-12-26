@@ -871,9 +871,6 @@ pub async fn execute<'a>(
                         Ok(here) if here == trust.workspace => PathBuf::from("cases.jsonl"),
                         _ => trust.workspace.join("cases.jsonl"),
                     },
-                    // A case made from a turn must not hold a provider's
-                    // key, wherever the conversation repeated it.
-                    keys: rt.record_secrets().await,
                     suggest: defaults.suggestions.unwrap_or(true),
                     again: Some(again.clone()),
                 },

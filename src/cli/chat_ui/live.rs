@@ -1564,8 +1564,8 @@ impl Chat<'_> {
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let (id, record, file) = (last.turn, last.record, last.file);
-        let turn = match on_a_blocking_thread(move || RecordedTurn::read(&file)).await {
+        let (id, record) = (last.turn, last.record);
+        let turn = match RecordedTurn::of(record.clone()) {
             Ok(turn) => turn,
             Err(why) => {
                 return vec![refused(format!(
@@ -1800,12 +1800,12 @@ impl Chat<'_> {
                  record_chat is off under [cli] in your config.",
             )];
         };
-        let Some(StoredRecord { file, .. }) = records.last().await else {
+        let Some(StoredRecord { record, .. }) = records.last().await else {
             return vec![Line::dim(
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let turn = match on_a_blocking_thread(move || RecordedTurn::read(&file)).await {
+        let turn = match RecordedTurn::of(record) {
             Ok(turn) => turn,
             Err(why) => {
                 return vec![refused(format!(
@@ -1996,10 +1996,12 @@ impl Chat<'_> {
         id: Option<String>,
         expect: serde_json::Value,
     ) -> (bool, Vec<Line>) {
-        let (dataset, keys) = (self.cases.dataset.clone(), self.cases.keys.clone());
+        let dataset = self.cases.dataset.clone();
+        let secrets = self.ai.secrets().await;
         let id = id.filter(|id| !id.is_empty());
         let kept =
-            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, &keys)).await;
+            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, secrets))
+                .await;
         match kept {
             Ok(notes) => (
                 true,

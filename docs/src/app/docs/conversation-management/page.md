@@ -964,6 +964,30 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
 - **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
 
+## Making a test case of a turn
+
+A turn that went wrong is worth a test. `acton_ai::case` makes one from its record: a line of the dataset that [`acton-ai eval`](/docs/running-jobs#evaluate-a-job) runs, with what the turn was asked, what was said before it and the checks a right answer has to pass.
+
+```rust
+use acton_ai::case::{Case, CaseOptions, Dataset, Expect, Observed, TakenId};
+
+let expect = Expect::from_json(&json!({ "contains": "5 days" }))?;
+let missed = expect.failures(&Observed::of(&record));
+
+let options = CaseOptions::new().checking(expect).without_secrets(runtime.secrets().await);
+let made = Case::from_record(&record, options)?;
+let kept = tokio::task::spawn_blocking(move || {
+    Dataset::keep(Path::new("cases.jsonl"), &made, TakenId::Number)
+})
+.await??;
+```
+
+- **The checks** are held against the turn's own answer first. A turn that went wrong should miss one, and a check it passes would not have caught the mistake. Each `CheckFailure` is data to show in your own words.
+- **What stays behind:** the answer, the tool results, the system prompt and the configuration. People who never saw the record will read the dataset.
+- **Credentials** are replaced with `[redacted]` as the case is made. `MadeCase` counts them in `removed`, and in `generated` the values that could be an ID, a hash or a key and were kept. Private data is not recognised, so show the person the case before they share it.
+- **What a test cannot repeat** is in `MadeCase` too: `images` the turn was sent, tools in `asks_first` that wait for a yes, and `origin.live_tools` whose answers change from day to day.
+- **`TakenId`** says what happens when the dataset has a case of that name: the new one gets a number after it, or nothing is kept.
+
 ---
 
 ## Next steps

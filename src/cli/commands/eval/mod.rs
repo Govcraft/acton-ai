@@ -5,10 +5,9 @@
 //! against its case, the rates are added up, and the command fails when
 //! they miss the bar: a pass rate, or a comparison with an earlier run.
 //!
-//! The parts:
+//! The cases and their checks are [`crate::case`]. The parts here:
 //!
-//! - [`dataset`] reads the cases.
-//! - [`trial`] makes one run and checks its answer with [`checks`].
+//! - [`trial`] makes one run and holds its answer against its case.
 //! - [`bench`] is the actor that runs trials side by side.
 //! - [`results`] adds the trials up and compares them with a baseline.
 //! - [`report`] prints what was found.
@@ -16,14 +15,13 @@
 pub(crate) mod again;
 mod bench;
 pub mod case;
-mod checks;
-mod dataset;
 mod report;
 mod results;
 mod trial;
 
 use super::run_job::{JobPlan, JobSetup};
 use super::sampling::SamplingArgs;
+use crate::case::{Case, Dataset};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::run_record::{write_whole, ProviderMeta};
@@ -345,15 +343,11 @@ pub async fn execute<'a>(
 /// a tool whose answers change from day to day, and the job does not
 /// have it: such a case is not run as its turn was. `None` when there is
 /// nothing to say.
-fn runs_without(
-    cases: &[dataset::Case],
-    job: &str,
-    names: impl Fn(&str) -> bool,
-) -> Option<String> {
+fn runs_without(cases: &[Case], job: &str, names: impl Fn(&str) -> bool) -> Option<String> {
     let mut tools: Vec<&str> = Vec::new();
     let mut from = 0usize;
     for case in cases {
-        let missing: Vec<&str> = case.written["meta"]["live_tools"]
+        let missing: Vec<&str> = case.written()["meta"]["live_tools"]
             .as_array()
             .into_iter()
             .flatten()
@@ -390,7 +384,7 @@ fn runs_without(
 }
 
 /// Reads the dataset and says which file it was.
-fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliError> {
+fn read_dataset(path: &Path) -> Result<(Vec<Case>, DatasetInfo), CliError> {
     let bytes = std::fs::read(path).map_err(|error| {
         CliError::request(format!(
             "could not read the dataset '{}': {error}",
@@ -403,8 +397,9 @@ fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliErr
             path.display()
         ))
     })?;
-    let cases = dataset::parse(text)
-        .map_err(|problem| CliError::request(format!("dataset '{}': {problem}", path.display())))?;
+    let cases = Dataset::parse(text)
+        .map_err(|problem| CliError::request(format!("dataset '{}': {problem}", path.display())))?
+        .cases;
     let info = DatasetInfo {
         path: path.display().to_string(),
         blake3: blake3::hash(&bytes).to_hex().to_string(),
@@ -415,7 +410,7 @@ fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliErr
 
 /// Reads an earlier run's results and checks they can be compared with
 /// this dataset.
-fn read_baseline(path: &Path, cases: &[dataset::Case]) -> Result<Baseline, CliError> {
+fn read_baseline(path: &Path, cases: &[Case]) -> Result<Baseline, CliError> {
     let unusable = |problem: &dyn std::fmt::Display| {
         CliError::request(format!("baseline '{}': {problem}", path.display()))
     };
@@ -454,10 +449,12 @@ fn sampling_asked_for(plan: &JobPlan) -> serde_json::Value {
 
 #[cfg(test)]
 mod live_tools {
-    use super::{dataset, runs_without};
+    use super::{runs_without, Case, Dataset};
 
-    fn cases(lines: &[&str]) -> Vec<dataset::Case> {
-        dataset::parse(&lines.join("\n")).expect("the dataset reads")
+    fn cases(lines: &[&str]) -> Vec<Case> {
+        Dataset::parse(&lines.join("\n"))
+            .expect("the dataset reads")
+            .cases
     }
 
     #[test]

@@ -3445,8 +3445,9 @@ impl ActonAIBuilder {
         self
     }
 
-    /// Has the built-in file tools refuse `folder`, wherever it lies and
-    /// whether or not it exists yet. A shell command can still reach it.
+    /// Has the built-in file tools refuse `folder`, or a single file,
+    /// wherever it lies and whether or not it exists yet. A shell command
+    /// can still reach it.
     ///
     /// For what a tool should not change and costs little if it does, such
     /// as the folder of
