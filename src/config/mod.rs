@@ -89,6 +89,28 @@ pub(crate) mod keeper;
 pub(crate) mod list;
 mod loosening;
 pub(crate) mod project_config;
+/// Where the `acton-ai` command keeps its chats: `[persistence] db_path`
+/// where it is set, otherwise beside a configuration file chosen by name,
+/// otherwise in the person's data folder.
+///
+/// Makes nothing. `config` has its paths resolved already, as a loaded
+/// configuration does.
+#[must_use]
+pub fn session_database(config: &ActonAIConfig, named_file: Option<&std::path::Path>) -> String {
+    const FILE_NAME: &str = "acton-ai.db";
+
+    let set = config.persistence.as_ref().and_then(|p| p.db_path.as_ref());
+    if let Some(path) = set {
+        return path.clone();
+    }
+    let folder = named_file
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| dirs::data_dir().map(|data| data.join("acton-ai")))
+        .unwrap_or_default();
+    folder.join(FILE_NAME).to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod project_config_probe;
 pub(crate) mod redact;

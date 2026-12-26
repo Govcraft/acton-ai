@@ -60,6 +60,8 @@ pub(super) struct SendTurn {
     /// Whether this is a message sent again, which takes the place of the
     /// same message left unanswered at the end of the history.
     pub(super) again: bool,
+    /// The instruction files that steer the turn, for the audit trail.
+    pub(super) context_sources: Vec<crate::audit::ContextSource>,
     pub(super) asker: Asker,
 }
 
@@ -268,6 +270,7 @@ impl Dialogue {
             recorder,
             turn_id,
             again,
+            context_sources,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
@@ -283,7 +286,9 @@ impl Dialogue {
 
         let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
-        let mut turn = turn.turn_id(turn_id.clone());
+        let mut turn = turn
+            .turn_id(turn_id.clone())
+            .context_sources(context_sources);
         if let Asker::Actor(receiver) = &asker {
             turn = turn.report_to(receiver);
         }

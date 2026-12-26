@@ -77,7 +77,7 @@ The write job now inherits the provider's token limit. Setting `providers.local.
 
 Use TOML booleans, numbers, arrays and inline tables. Plain strings work too. Quote the entire assignment in the shell to preserve TOML quotes, for example `--set 'providers.local.model="001"'`. Quote dotted names inside a path, as in `--set 'providers."local.dev".seed=43'`. Keep secrets out of shell history and process arguments. Use `api_key_env` or `api_key_file` for provider credentials.
 
-`chat`, `run-job`, `heartbeat` and `config` load these edits. `session` accepts edits to `persistence.db_path`. Use `--file` for audit queries and `--socket` for runtime controls.
+`chat`, `run-job`, `heartbeat` and `config` load these edits. `session` and `memory` accept edits to `persistence.db_path` and `persistence.memory_path`. Use `--file` for audit queries and `--socket` for runtime controls.
 
 ## Send images with a job
 

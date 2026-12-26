@@ -104,7 +104,6 @@ pub async fn execute<'a>(
         }
     })
     .await?;
-    rt.warn_of_instructions_left_out();
 
     let (Some(socket), Some(serve)) = (
         rt.ai.introspection_socket().map(ToOwned::to_owned),
