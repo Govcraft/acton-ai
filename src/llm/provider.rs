@@ -1700,6 +1700,12 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
     }
 }
 
+/// What a caller is told about a reply that the provider could not make fit
+/// its schema. The reply is discarded and the request sent again, which is
+/// what the provider documents.
+const SCHEMA_NOT_MET: &str = "the provider could not make its reply fit the schema. The prompt \
+     and the schema may ask for different things, or the input may lack a value the schema requires";
+
 /// Whether a round's reasoning is sent back later. A round that failed has
 /// no message to keep it on, and one that ends the turn needs it only where
 /// the provider wants it for the whole chat.
@@ -2062,6 +2068,9 @@ async fn process_streaming_request(
             // What the caller may be told about a failure, if anything.
             let mut told: Option<String> = None;
             let mut sign_in_required = false;
+            // Whether the provider did its work although the round failed:
+            // its reply was whole, and could not be used.
+            let mut answered = false;
             let mut reasoning_state = None;
             let mut was_cancelled = false;
             // For an estimate of what the round cost, should one be needed.
@@ -2140,6 +2149,16 @@ async fn process_streaming_request(
                             } => {
                                 stop_reason = reason;
                                 usage = reported;
+                                if reason == StopReason::SchemaEnforcementFailed {
+                                    tracing::warn!(
+                                        correlation_id = %correlation_id,
+                                        "the reply could not be made to fit its schema"
+                                    );
+                                    answered = true;
+                                    transient_error = Some(SCHEMA_NOT_MET.to_string());
+                                    told = Some(SCHEMA_NOT_MET.to_string());
+                                    stop_reason = StopReason::Error;
+                                }
                                 break;
                             }
                             LLMStreamEvent::Error {
@@ -2212,7 +2231,7 @@ async fn process_streaming_request(
             let model_fault = transient_error
                 .as_deref()
                 .is_some_and(crate::llm::describes_model_tool_fault);
-            let succeeded = stop_reason != StopReason::Error || model_fault;
+            let succeeded = stop_reason != StopReason::Error || model_fault || answered;
 
             // The books are settled before anyone hears the round is over, so
             // a caller that asks what its request cost gets an answer that
@@ -2231,7 +2250,7 @@ async fn process_streaming_request(
             report_usage(ctx, request, counted, estimated).await;
             // A stream that was cut short may be billed for more than it
             // reported, so only a clean end counts as a known cost.
-            let outcome = if stop_reason == StopReason::Error {
+            let outcome = if stop_reason == StopReason::Error && !answered {
                 RoundOutcome::Unknown
             } else {
                 RoundOutcome::Served
@@ -2255,6 +2274,11 @@ async fn process_streaming_request(
                 })
                 .await;
 
+            if answered {
+                // Nobody is to use any of it.
+                accumulated_text.clear();
+                tool_calls.clear();
+            }
             // Also broadcast the complete response for non-streaming consumers
             broker
                 .broadcast(LLMResponse {
@@ -2335,7 +2359,13 @@ async fn process_non_streaming_request(
     {
         Ok(response) => {
             let usage = response.usage;
-            let stop_reason = response.stop_reason;
+            let discarded = response.stop_reason == StopReason::SchemaEnforcementFailed;
+            let stop_reason = if discarded {
+                StopReason::Error
+            } else {
+                response.stop_reason
+            };
+            let told = discarded.then(|| SCHEMA_NOT_MET.to_string());
             if let Some(state) = &response.reasoning_state {
                 warn_of_refusal(ctx, correlation_id, state);
             }
@@ -2382,8 +2412,8 @@ async fn process_non_streaming_request(
                     stop_reason,
                     usage,
                     model: ctx.model.clone(),
-                    transient_error: None,
-                    failure_reason: None,
+                    transient_error: told.clone(),
+                    failure_reason: told,
                     sign_in_required: false,
                     reasoning_state,
                 })

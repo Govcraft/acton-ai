@@ -15,6 +15,7 @@
 //! - **Ollama** says it itself, for each model: see
 //!   [`efforts_from_ollama_show`].
 
+use crate::claude::{claude_name, ClaudeName};
 use crate::config::ReasoningEffort::{self, High, Low, Max, Medium, Minimal, None as Off, XHigh};
 use crate::config::{ProviderConfig, ProviderType};
 use crate::error::LLMError;
@@ -32,32 +33,19 @@ pub(crate) struct ClaudeEffort {
     pub(crate) adaptive: bool,
 }
 
-/// Reads a Claude model's name, which a cloud platform or a gateway may
-/// have put something in front of.
+/// Which levels a Claude model takes.
 ///
 /// A name that says nothing of a version gets every level the service has.
 /// The service then refuses what the model lacks.
 pub(crate) fn claude_effort(model: &str) -> ClaudeEffort {
     let takes = |levels, adaptive| ClaudeEffort { levels, adaptive };
-    let unknown = takes(&[Off, Low, Medium, High, XHigh, Max], false);
-    let Some((_, name)) = model.rsplit_once("claude-") else {
-        return unknown;
+    let (family, version) = match claude_name(model) {
+        ClaudeName::Unknown => return takes(&[Off, Low, Medium, High, XHigh, Max], false),
+        ClaudeName::Old => return takes(&[], false),
+        ClaudeName::MythosPreview => return takes(&[Low, Medium, High, Max], true),
+        ClaudeName::Version(family, version) => (family, version),
     };
-    let mut parts = name.split(['-', '.', '@', ':']);
-    let family = parts.next().unwrap_or_default();
-    if family.parse::<u32>().is_ok() {
-        // `claude-3-7-sonnet` and older are named the other way round.
-        return takes(&[], false);
-    }
-    if name == "mythos-preview" {
-        return takes(&[Low, Medium, High, Max], true);
-    }
-    // A date is no part of the version.
-    let mut number = || parts.next()?.parse::<u32>().ok().filter(|part| *part < 100);
-    let Some(major) = number() else {
-        return unknown;
-    };
-    match (family, (major, number().unwrap_or(0))) {
+    match (family, version) {
         ("opus", (4, 5)) => takes(&[Off, Low, Medium, High], false),
         (_, version) if version < (4, 6) => takes(&[], false),
         (_, (4, 6)) => takes(&[Off, Low, Medium, High, Max], true),
