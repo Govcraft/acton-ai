@@ -139,8 +139,10 @@ impl Brief {
     }
 }
 
-/// One run's row: its number, how it ended, and what it took.
-pub(crate) fn row(run: &Run, checked: bool) -> Line {
+/// One run's row: its number, how it ended, and what it took. Why a run
+/// failed is never cut short: a reason too long for the row is given whole
+/// on the lines under it.
+pub(crate) fn row(run: &Run, checked: bool) -> Vec<Line> {
     let mut took = vec![match run.tool_calls {
         1 => "1 tool call".to_string(),
         calls => format!("{calls} tool calls"),
@@ -154,7 +156,7 @@ pub(crate) fn row(run: &Run, checked: bool) -> Line {
     }
     let took = took.join(" · ");
 
-    let (mark, tone, said) = match &run.ending {
+    let (mark, tone, mut said) = match &run.ending {
         Ending::Passed if checked => ("✓", Tone::Good, "passed".to_string()),
         Ending::Passed => (
             "·",
@@ -170,12 +172,54 @@ pub(crate) fn row(run: &Run, checked: bool) -> Line {
     let head = format!("    {:>2}  ", run.number);
     // What it took keeps its place at the right; what it said gives way.
     let room = ROW.saturating_sub(width(&head) + 2 + 2 + width(&took));
-    let said = truncate(&said, room.max(8));
+    let mut under = Vec::new();
+    match &run.ending {
+        // What was missing is the point of a failed row.
+        Ending::Failed(_) | Ending::Errored(_) if width(&said) > room => {
+            let whole = std::mem::replace(
+                &mut said,
+                if matches!(run.ending, Ending::Failed(_)) {
+                    "failed".to_string()
+                } else {
+                    "did not finish".to_string()
+                },
+            );
+            let whole = whole
+                .strip_prefix("did not finish: ")
+                .unwrap_or(&whole)
+                .to_string();
+            let indent = " ".repeat(width(&head) + 2);
+            under.extend(
+                wrapped(&whole, ROW.saturating_sub(width(&indent)))
+                    .into_iter()
+                    .map(|part| Line::dim(format!("{indent}{part}"))),
+            );
+        }
+        _ => said = truncate(&said, room.max(8)),
+    }
     let gap = ROW.saturating_sub(width(&head) + 2 + width(&said) + width(&took));
-    Line::dim(head)
+    let mut lines = vec![Line::dim(head)
         .with(tone, format!("{mark} "))
         .with(Tone::Plain, said)
-        .with(Tone::Dim, format!("{}{took}", " ".repeat(gap.max(2))))
+        .with(Tone::Dim, format!("{}{took}", " ".repeat(gap.max(2))))];
+    lines.append(&mut under);
+    lines
+}
+
+/// `text` broken at spaces into lines no wider than `room`. A word wider
+/// than that has a line to itself.
+fn wrapped(text: &str, room: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if width(line) + 1 + width(word) <= room => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
 }
 
 /// What the runs add up to.
@@ -213,8 +257,8 @@ pub(crate) fn summary(
             .filter(|run| run.ending == Ending::Passed)
             .count();
         match pass_rate(passed, finished.len()) {
-            Some((rate, error)) if finished.len() > 1 => format!(
-                "  {passed} of {} passed, pass rate {rate:.1}% (standard error {error:.1} points)",
+            Some((rate, Some(trust))) if finished.len() > 1 => format!(
+                "  {passed} of {} passed, pass rate {rate:.1}% ({trust})",
                 finished.len()
             ),
             _ => format!("  {passed} of {} passed", finished.len()),
@@ -255,6 +299,14 @@ pub(crate) fn summary(
         }
     };
     lines.push(Line::dim(format!("  {spent}")));
+    if stopped > 0 {
+        // A request cut off may have been served, so the books keep the
+        // most it could have cost rather than nothing.
+        lines.push(Line::dim(
+            "  a stopped run's request counts at the most it could have cost, since the \
+             provider may bill it",
+        ));
+    }
     lines.push(Line::dim(format!(
         "  records in {}",
         super::receipt::from_home(records, home)
@@ -352,18 +404,26 @@ mod tests {
 
     #[test]
     fn a_row_keeps_what_the_run_took_at_the_right() {
-        let passed = row(&run(1, Ending::Passed, "It has 16 lines."), true).text();
+        let passed = row(&run(1, Ending::Passed, "It has 16 lines."), true)[0].text();
         assert!(passed.contains("✓ passed"), "{passed}");
         assert!(passed.ends_with("2 tool calls · 48s · $0.09"), "{passed}");
 
-        let long = "the answer does not contain \"16\" ".repeat(6);
-        let failed = row(&run(12, Ending::Failed(long), "x"), true).text();
-        assert!(failed.contains("12  ✗ the answer does not contain"));
-        assert!(failed.ends_with("$0.09"), "{failed}");
-        assert!(width(&failed) <= ROW, "{failed}");
+        // A reason that fits stays in the row.
+        let short = row(&run(3, Ending::Failed("no \"16\"".to_string()), "x"), true);
+        assert_eq!(short.len(), 1);
+        assert!(short[0].text().contains("3  ✗ no \"16\""));
+
+        // One that does not is given whole under it, never cut.
+        let long = "the answer does not contain \"the config file has sixteen lines in all\"";
+        let failed = text(&row(&run(12, Ending::Failed(long.to_string()), "x"), true));
+        assert!(failed[0].contains("12  ✗ failed"), "{failed:#?}");
+        assert!(failed[0].ends_with("$0.09"), "{failed:#?}");
+        assert!(failed.iter().all(|line| width(line) <= ROW), "{failed:#?}");
+        let under: Vec<&str> = failed[1..].iter().map(|line| line.trim()).collect();
+        assert_eq!(under.join(" "), long);
 
         // Without a check the answer's first line stands where the verdict would.
-        let shown = row(&run(2, Ending::Passed, "It has 16 lines."), false).text();
+        let shown = row(&run(2, Ending::Passed, "It has 16 lines."), false)[0].text();
         assert!(shown.contains("· It has 16 lines."), "{shown}");
     }
 
@@ -383,7 +443,21 @@ mod tests {
         );
         assert!(checked[0].ends_with("1 stopped"));
         assert!(checked[1].contains("$0.27 · counted in what you have spent"));
-        assert!(checked[2].contains("records in ~/again/t"), "{checked:#?}");
+        assert!(
+            checked[2].contains("a stopped run's request counts at the most it could have cost"),
+            "{checked:#?}"
+        );
+        assert!(checked[3].contains("records in ~/again/t"), "{checked:#?}");
+
+        // Five of five is not certainty.
+        let all: Vec<Run> = (1..=5).map(|n| run(n, Ending::Passed, "16")).collect();
+        let said = text(&summary(&all, true, Path::new("/x"), None));
+        assert!(
+            said[0].contains(
+                "5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)"
+            ),
+            "{said:#?}"
+        );
 
         let unchecked = text(&summary(&runs, false, Path::new("/data/again/t"), None));
         assert!(unchecked[0].contains("2 of 3 answers began the same way"));

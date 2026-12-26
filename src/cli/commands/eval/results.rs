@@ -501,6 +501,42 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / count(values.len())
 }
 
+/// How far a pass rate can be trusted, in words, for `eval`'s report and
+/// the chat's `/again` alike. `None` when nothing can be said.
+///
+/// A standard error computed from the runs is zero when all of them went
+/// one way, and "0.0 points" after five runs reads as certainty. So at
+/// the two ends the standard error is not shown. What is shown is how far
+/// from the end the true rate can still be: the Wilson 95% bound for
+/// `units` independent observations that all agreed. Five passes of five
+/// are consistent with a true rate of 57%.
+pub(crate) fn trust(
+    passed: usize,
+    of: usize,
+    (units, unit): (usize, &str),
+    standard_error: Option<f64>,
+) -> Option<String> {
+    if of == 0 || units == 0 {
+        return None;
+    }
+    // z for 95%, squared.
+    let z2 = 1.96_f64.powi(2);
+    let n = count(units);
+    if passed == of {
+        let low = 100.0 * n / (n + z2);
+        Some(format!(
+            "{units} {unit}: the true rate may be as low as {low:.0}%"
+        ))
+    } else if passed == 0 {
+        let high = 100.0 * z2 / (n + z2);
+        Some(format!(
+            "{units} {unit}: the true rate may be as high as {high:.0}%"
+        ))
+    } else {
+        standard_error.map(|error| format!("standard error {:.1} points", error * 100.0))
+    }
+}
+
 /// The standard error of the mean of `values`: their sample deviation over
 /// the root of how many there are. `None` with fewer than two.
 fn standard_error(values: &[f64]) -> Option<f64> {
@@ -524,6 +560,26 @@ fn count(n: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_at_either_end_says_how_far_off_it_may_be_and_not_zero_error() {
+        // Between the ends, the standard error as it was computed.
+        assert_eq!(
+            trust(2, 4, (2, "cases"), Some(0.5)).as_deref(),
+            Some("standard error 50.0 points")
+        );
+        assert_eq!(trust(2, 4, (1, "trials"), None), None);
+        // At the ends a computed error of zero is not shown.
+        assert_eq!(
+            trust(24, 24, (12, "cases"), Some(0.0)).as_deref(),
+            Some("12 cases: the true rate may be as low as 76%")
+        );
+        assert_eq!(
+            trust(0, 5, (5, "runs"), Some(0.0)).as_deref(),
+            Some("5 runs: the true rate may be as high as 43%")
+        );
+        assert_eq!(trust(0, 0, (0, "runs"), None), None);
+    }
 
     fn trial(number: usize, passed: bool) -> TrialResult {
         TrialResult {

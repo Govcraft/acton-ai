@@ -50,6 +50,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
+/// A name for the folder one `/again` keeps its records in. Sorts by
+/// when it was made, so a turn's batches list in order.
+pub(crate) fn batch() -> String {
+    "again".create_type_id::<V7>().to_string()
+}
+
 /// The most runs one `/again` makes.
 pub(crate) const MOST: usize = 20;
 
@@ -459,16 +465,18 @@ fn unfinished(trial: Trial, error: &CliError, started: Instant) -> Scored {
     super::trial::unfinished(trial, error, started)
 }
 
-/// The pass rate of `passed` runs out of `of`, in percent, and its
-/// standard error in points: each run is one draw of pass or fail.
-pub(crate) fn pass_rate(passed: usize, of: usize) -> Option<(f64, f64)> {
-    let (passed, of) = (u32::try_from(passed).ok()?, u32::try_from(of).ok()?);
-    if of == 0 {
+/// The pass rate of `passed` runs out of `of`, in percent, and how far
+/// it can be trusted, in the words `eval` uses. Each run is one draw of
+/// pass or fail.
+pub(crate) fn pass_rate(passed: usize, of: usize) -> Option<(f64, Option<String>)> {
+    let (hits, draws) = (u32::try_from(passed).ok()?, u32::try_from(of).ok()?);
+    if draws == 0 {
         return None;
     }
-    let rate = f64::from(passed) / f64::from(of);
-    let error = (rate * (1.0 - rate) / f64::from(of)).sqrt();
-    Some((rate * 100.0, error * 100.0))
+    let rate = f64::from(hits) / f64::from(draws);
+    let error = (rate * (1.0 - rate) / f64::from(draws)).sqrt();
+    let trust = super::results::trust(passed, of, (of, "runs"), Some(error));
+    Some((rate * 100.0, trust))
 }
 
 #[cfg(test)]
@@ -551,11 +559,25 @@ mod tests {
 
     #[test]
     fn the_pass_rate_comes_with_how_far_it_can_be_trusted() {
-        let (rate, error) = pass_rate(3, 5).expect("five runs");
+        let (rate, trust) = pass_rate(3, 5).expect("five runs");
         assert!((rate - 60.0).abs() < 1e-9);
-        assert!((error - 21.908_902).abs() < 1e-3, "{error}");
-        // Every run alike: no spread to speak of in these runs.
-        assert_eq!(pass_rate(5, 5), Some((100.0, 0.0)));
+        assert_eq!(trust.as_deref(), Some("standard error 21.9 points"));
+        // Every run alike is not certainty after five runs: the figure
+        // says how far off the true rate can still be.
+        assert_eq!(
+            pass_rate(5, 5),
+            Some((
+                100.0,
+                Some("5 runs: the true rate may be as low as 57%".to_string())
+            ))
+        );
+        assert_eq!(
+            pass_rate(0, 5),
+            Some((
+                0.0,
+                Some("5 runs: the true rate may be as high as 43%".to_string())
+            ))
+        );
         assert_eq!(pass_rate(0, 0), None);
     }
 }

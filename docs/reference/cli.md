@@ -211,6 +211,7 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
 - `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
 - A proposal names a tool under `tools_called` only when the answer cannot be trusted without it. Tools a turn merely looked around with (`list_directory`, `glob`, `update_plan`, the skill tools) are never kept in one, whatever the model proposed: a run that opens the right file directly is as right as one that listed the folder first. A check you write yourself is kept as written.
+- A second case for the same turn is kept under the same name with a number after it (`refund-policy-2`), and `/again` holds its runs to the check you kept last.
 - `suggestions = false` under `[cli]` turns the proposals off. `/case` then takes only the checks you write.
 - The case holds what `acton-ai case` would put in it, with the same replacing of credentials and the same warnings about private data.
 
@@ -233,11 +234,12 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
   Running, 3 at a time. Ctrl+C stops the runs.
      1  ✓ passed                                      1 tool call · 4s · $0.14
      2  ✓ passed                                      1 tool call · 4s · $0.14
-     3  ✗ the answer does not contain "16 lines"      1 tool call · 5s · $0.15
+     3  ✗ failed                                      1 tool call · 5s · $0.15
      4  ✓ passed                                      1 tool call · 4s · $0.14
+         the answer does not contain "16 lines"
   3 of 4 passed, pass rate 75.0% (standard error 21.7 points)
   $0.57 · counted in what you have spent
-  records in ~/.local/share/acton-ai/again/turn_01mar6580se9bbqm1t3cqxjbnk
+  records in ~/.local/share/acton-ai/again/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
 ```
 
 - **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
@@ -247,8 +249,10 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **Approval**: nobody is asked during a run, so a tool call that could change something runs only when it is approved beforehand. Commands and the file tools are approved in a copy where the sandbox is proven to hold: before the runs start, a command in a run's own sandbox tries to write a file in your real workspace, and only its refusal counts. A sandbox that is configured but cannot enforce anything, as on macOS or with `hardening = "off"`, proves nothing, and neither does a probe that could not run. Without that proof, with the sandbox off, or outside a copy, such a call is refused. A `[tool_policy]` allow list, where you have one, decides instead, as it does for the chat. The chat's own `approval` setting and the folders under `[sandbox.paths] read_write` are not carried into the runs.
 - **The network is not confined.** The sandbox keeps a command away from your files, not from the network: a command in a run can still reach a server, and several runs would reach it several times. So runs whose commands go unasked are always described first and start with `/again go`, also for a model without a price, unless the chat itself is already set to make changes without asking. `web_fetch` can post to any address and is never approved this way: it runs only where `[tool_policy]` allows it.
 - **Cost**: the runs' requests are counted on the chat's own books, so a `[budget]` cap holds for the chat and every run together, and the status row shows them. A model with a price is described first and starts with `/again go`; the screen says what the turn cost and what is left of the cap. A model without a price runs one at a time, since a model on your machine answers one request at a time, and starts at once unless its commands would run unasked.
-- **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate.
-- Each run's record is kept in an `again/<turn id>/records` folder beside the turn records. These are not removed by the size limit on turn records.
+- **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate. The request a stopped run was in the middle of counts on your budget at the most it could have cost, since the provider may still bill it.
+- **How far to trust the rate**: beside a rate that is neither 0% nor 100% stands its standard error. When every run went the same way that figure would be zero, which reads as certainty, so the line says instead how far off the true rate can still be after that many runs: `5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)`. That is the 95% Wilson bound, and [`eval`](#evaluate-a-job) prints the same thing, counting cases when there are several.
+- **A failed run** says why in the row when it fits and on the lines under it when it does not. The reason is never cut short.
+- Each `/again` keeps its runs' records in a folder of its own, `again/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records.
 
 ### What the model no longer has
 
@@ -760,7 +764,7 @@ trial and the evaluation goes on.
 
 The pass rate is the mean of the cases' pass rates. Its standard error takes
 each case as one observation, so more trials of the same few cases do not
-make it look more certain than it is.
+make it look more certain than it is. When every trial passed, or none did, the standard error is not printed: it would be zero, and zero reads as certainty. The line says instead how far off the true rate can still be, as the 95% Wilson bound over the cases (over the trials when there is one case): `(12 cases: the true rate may be as low as 76%)`.
 
 The tokens line counts input as the run record does. `in` is uncached input.
 When the provider's prompt cache served or stored input, `cache read` and

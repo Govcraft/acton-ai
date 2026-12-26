@@ -467,7 +467,7 @@ impl RecordedTurn {
         path: &Path,
         known: &[String],
     ) -> Result<Vec<String>, String> {
-        let made = from_record(
+        let mut made = from_record(
             &self.record,
             &Shape {
                 id,
@@ -475,6 +475,9 @@ impl RecordedTurn {
                 credentials: Some(known),
             },
         )?;
+        // A second check for the same turn is a second case, not a clash:
+        // it is kept under the same name with a number after it.
+        made.case.id = free_id(&made.case.id, &ids_in(path));
         let line = serde_json::to_string(&made.case).map_err(|error| error.to_string())?;
         dataset::parse(&line).map_err(|problem| {
             format!(
@@ -513,6 +516,29 @@ fn provider_keys(source: ConfigSource<'_>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The ids of the cases in the dataset at `path`. None when there is no
+/// such file or it cannot be read as a dataset; adding to it then says why.
+fn ids_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| dataset::parse(&text).ok())
+        .map(|cases| cases.into_iter().map(|case| case.id).collect())
+        .unwrap_or_default()
+}
+
+/// `wanted`, or `wanted-2`, `wanted-3` and so on: the first that is not
+/// among `used`.
+fn free_id(wanted: &str, used: &[String]) -> String {
+    let taken = |id: &str| used.iter().any(|used| used == id);
+    if !taken(wanted) {
+        return wanted.to_string();
+    }
+    (2_usize..)
+        .map(|n| format!("{wanted}-{n}"))
+        .find(|id| !taken(id))
+        .unwrap_or_else(|| wanted.to_string())
 }
 
 /// Adds `line` to the dataset at `path` and returns how many cases it then
@@ -607,6 +633,14 @@ fn values(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_case_for_a_turn_is_kept_under_a_number() {
+        let used = vec!["refund".to_string(), "refund-2".to_string()];
+        assert_eq!(free_id("cancel", &used), "cancel");
+        assert_eq!(free_id("refund", &used), "refund-3");
+        assert_eq!(free_id("refund", &[]), "refund");
+    }
     use serde_json::json;
 
     fn record() -> Value {
