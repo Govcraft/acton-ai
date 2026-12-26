@@ -255,12 +255,49 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
-/// A page with fewer readable characters than this may be nearly empty.
+/// A page with fewer readable characters than this is nearly empty.
 const NEARLY_EMPTY_TEXT_CHARS: usize = 200;
+
+/// A page with fewer readable characters than this is nearly empty when
+/// what it does say asks for JavaScript, or when under a hundredth of the
+/// download is text.
+const THIN_TEXT_CHARS: usize = 1_000;
 
 /// A download smaller than this is taken at its word: a short page that says
 /// little is a short page, not a failed one.
 const NEARLY_EMPTY_MIN_BYTES: usize = 2_000;
+
+/// The response headers the model is given. A server sends dozens, and in
+/// one live run they were 9,000 of a result's 9,500 characters.
+const HEADERS_SHOWN: [&str; 4] = ["content-type", "last-modified", "location", "retry-after"];
+
+/// The few of a response's headers the model is given.
+fn shown_headers(all: &reqwest::header::HeaderMap) -> HashMap<String, String> {
+    HEADERS_SHOWN
+        .iter()
+        .filter_map(|name| {
+            let value = all.get(*name)?.to_str().ok()?;
+            Some(((*name).to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Whether what little a page says is that it needs JavaScript.
+fn asks_for_javascript(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("javascript")
+        && [
+            "enable",
+            "not available",
+            "disabled",
+            "required",
+            "requires",
+            "turn on",
+            "need",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
 
 /// What to tell the model about an HTML page that came back with almost
 /// nothing to read, or `None` when the page is not one.
@@ -270,20 +307,28 @@ const NEARLY_EMPTY_MIN_BYTES: usize = 2_000;
 /// a program is the usual case: 114 readable characters out of 93,643 bytes
 /// in the run that prompted this. Reported as a plain success, it had a
 /// model fetch the same address again and again and then conclude that what
-/// it was looking for did not exist. So the result says what happened, that
-/// fetching again will not help, and what would.
+/// it was looking for did not exist. In a later run a post came back as 350
+/// characters that said "JavaScript is not available", and the model
+/// answered from a search excerpt without saying the page had failed. So
+/// the result says what happened, that fetching again will not help, what
+/// would, and not to answer as if the page had been read.
 fn nearly_empty_note(downloaded_bytes: usize, text: &str) -> Option<String> {
     let readable = text.chars().count();
-    if downloaded_bytes < NEARLY_EMPTY_MIN_BYTES || readable >= NEARLY_EMPTY_TEXT_CHARS {
+    if downloaded_bytes < NEARLY_EMPTY_MIN_BYTES {
+        return None;
+    }
+    let thin = readable < THIN_TEXT_CHARS
+        && (asks_for_javascript(text) || readable.saturating_mul(100) < downloaded_bytes);
+    if readable >= NEARLY_EMPTY_TEXT_CHARS && !thin {
         return None;
     }
     Some(format!(
-        "This page came back nearly empty: {readable} readable characters out of \
+        "This page could not be read: {readable} readable characters out of \
          {downloaded_bytes} bytes. It is most likely drawn by JavaScript, which this tool does \
          not run, or it refuses programs. Fetching it again will give the same result, and \
-         it says nothing about whether what you are looking for exists. To look something up, \
-         use a web search tool if you have one. Otherwise fetch a different address, or tell \
-         the user that this page could not be read."
+         it says nothing about whether what you are looking for exists. Open a different \
+         page, or search for one if you have a web search tool. Do not answer as if you had \
+         read this page: if you cannot open another, tell the user this one could not be read."
     ))
 }
 
@@ -527,15 +572,10 @@ impl ToolExecutorTrait for WebFetchTool {
 
             let status = response.status();
             let status_code = status.as_u16();
-            let headers: HashMap<String, String> = response
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|s| (k.as_str().to_string(), s.to_string()))
-                })
-                .collect();
+            // Where the request ended up, which is not where it was sent
+            // when the server redirected it.
+            let final_url = response.url().to_string();
+            let headers = shown_headers(response.headers());
 
             // Get content type
             let content_type = headers
@@ -573,6 +613,7 @@ impl ToolExecutorTrait for WebFetchTool {
 
             let mut result = json!({
                 "status_code": status_code,
+                "url": final_url,
                 "success": status.is_success() && nearly_empty.is_none(),
                 "content_type": content_type,
                 "body": body,
@@ -712,6 +753,56 @@ mod tests {
         );
         assert!(note.contains("JavaScript"), "{note}");
         assert!(note.contains("again will give the same result"), "{note}");
+        assert!(note.contains("Do not answer as if you had read"), "{note}");
+    }
+
+    #[test]
+    fn only_the_headers_that_say_something_about_the_page_are_shown() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let mut all = HeaderMap::new();
+        all.insert("content-type", HeaderValue::from_static("text/html"));
+        all.insert(
+            "last-modified",
+            HeaderValue::from_static("Thu, 24 Dec 2026 10:00:00 GMT"),
+        );
+        all.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'none'"),
+        );
+        all.insert("set-cookie", HeaderValue::from_static("session=abc"));
+
+        let shown = shown_headers(&all);
+
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(shown["content-type"], "text/html");
+        assert_eq!(shown["last-modified"], "Thu, 24 Dec 2026 10:00:00 GMT");
+    }
+
+    #[test]
+    fn a_page_that_only_asks_for_javascript_is_nearly_empty() {
+        // What a post on a site drawn in the browser sent in a live run.
+        let said = format!(
+            "JavaScript is not available. We've detected that JavaScript is disabled in this \
+             browser. Please enable JavaScript or switch to a supported browser.{}",
+            " Help Center Terms of Service Privacy Policy".repeat(4)
+        );
+        assert!(said.chars().count() > 300);
+
+        assert!(nearly_empty_note(250_000, &said).is_some());
+        // The same few words on a page that is mostly words are an article.
+        let article = format!(
+            "How to enable JavaScript in your browser. {}",
+            "x".repeat(990)
+        );
+        assert_eq!(nearly_empty_note(250_000, &article), None);
+    }
+
+    #[test]
+    fn a_big_download_that_is_under_a_hundredth_text_is_nearly_empty() {
+        assert!(nearly_empty_note(250_000, &"x".repeat(350)).is_some());
+        // A small page with the same text is a small page.
+        assert_eq!(nearly_empty_note(20_000, &"x".repeat(350)), None);
     }
 
     #[test]
@@ -719,7 +810,9 @@ mod tests {
         // A small page that says little is a small page.
         assert_eq!(nearly_empty_note(1_999, "OK"), None);
         // A big page with a paragraph to read was read.
-        assert_eq!(nearly_empty_note(93_643, &"x".repeat(200)), None);
+        assert_eq!(nearly_empty_note(93_643, &"x".repeat(1_000)), None);
+        // So was a modest page with a paragraph on it.
+        assert_eq!(nearly_empty_note(15_000, &"x".repeat(200)), None);
     }
 
     #[test]

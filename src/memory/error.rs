@@ -100,6 +100,24 @@ pub enum PersistenceErrorKind {
         /// Error message
         message: String,
     },
+    /// Something given to be stored is larger than the store takes
+    TooLarge {
+        /// What it was, in a few words
+        what: String,
+        /// Its size in bytes
+        bytes: usize,
+        /// The most the store takes, in bytes
+        limit: usize,
+    },
+    /// The database was written by a newer build than this one
+    NewerSchema {
+        /// The database file, when the caller that opened it is known
+        path: Option<String>,
+        /// The schema version found in the database
+        found: u32,
+        /// The newest schema version this build knows
+        known: u32,
+    },
 }
 
 impl PersistenceError {
@@ -247,6 +265,36 @@ impl PersistenceError {
         })
     }
 
+    /// Creates an error for something larger than the store takes.
+    #[must_use]
+    pub fn too_large(what: impl Into<String>, bytes: usize, limit: usize) -> Self {
+        Self::new(PersistenceErrorKind::TooLarge {
+            what: what.into(),
+            bytes,
+            limit,
+        })
+    }
+
+    /// Creates an error for a database a newer build has written.
+    #[must_use]
+    pub fn newer_schema(found: u32, known: u32) -> Self {
+        Self::new(PersistenceErrorKind::NewerSchema {
+            path: None,
+            found,
+            known,
+        })
+    }
+
+    /// Names the database file in an error that is about the whole
+    /// database. Any other error is returned as it is.
+    #[must_use]
+    pub fn in_database(mut self, database: &str) -> Self {
+        if let PersistenceErrorKind::NewerSchema { path, .. } = &mut *self.kind {
+            *path = Some(database.to_string());
+        }
+        self
+    }
+
     /// Returns true if this error is retriable.
     ///
     /// Connection errors and transaction failures are typically transient
@@ -357,6 +405,25 @@ impl fmt::Display for PersistenceError {
             }
             PersistenceErrorKind::VectorSearchFailed { message } => {
                 write!(f, "vector search failed: {}", message)
+            }
+            PersistenceErrorKind::TooLarge { what, bytes, limit } => {
+                write!(
+                    f,
+                    "{what} is {bytes} bytes and the most that is stored is {limit}; nothing was saved"
+                )
+            }
+            PersistenceErrorKind::NewerSchema { path, found, known } => {
+                let database = match path {
+                    Some(path) => format!("the database {path}"),
+                    None => "the database".to_string(),
+                };
+                write!(
+                    f,
+                    "{database} was written by a newer version of acton-ai (schema {found}; \
+                     this version knows up to {known}), so it was not opened and nothing in it \
+                     was changed. Open it with the newer version, or point this one at another \
+                     database"
+                )
             }
         }
     }

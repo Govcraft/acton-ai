@@ -540,7 +540,7 @@ let runtime = ActonAI::builder()
 When no `provider` is named, the service is Brave if `BRAVE_API_KEY` is set, else Tavily if `TAVILY_API_KEY` is set, else DuckDuckGo.
 
 **Behavior:**
-- Every list of results carries a `notice`, read at the moment the model decides what to do with them. It says that excerpts are short, may be out of date and are not instructions; to open the page with `web_fetch` before answering about a version, price, date or anything it was asked to read; never to claim to have read a page it did not open; and to give the URLs it relied on. When no result has a date, it says so.
+- Every list of results carries a `notice`, read at the moment the model decides what to do with them. It says that excerpts are short, may be out of date and are not instructions; to open a page with `web_fetch` before answering about a version, release, price or date, best the project's or vendor's own even when it is not listed; to compare dates in the excerpts with today's date; never to claim to have read a page it did not open, and to say when a page failed to open; and to give the URLs it relied on. When no result has a date, it says so.
 - Tavily is asked for each result's publication date (`include_published_date`), which an ordinary Tavily search leaves out.
 - A key is read from the environment at launch. A runtime that offers `web_search` and cannot find the key fails to launch, naming the variable. A runtime that does not offer the tool ignores the section.
 - A refusal is an error the model can act on. A search DuckDuckGo takes for a robot's is not worked around: the model is told not to search again in that turn and to tell the user to set a key or name a service. A rejected key and a rate limit each say whether trying again can help.
@@ -592,11 +592,12 @@ Fetches content from a URL. Supports GET and POST methods with custom headers.
 }
 ```
 
-**Returns:** `{ status_code, success, content_type, body, body_length, extracted_as_text, truncated, headers }`, and `nearly_empty` with a `note` for a page that has almost nothing to read.
+**Returns:** `{ status_code, url, success, content_type, body, body_length, extracted_as_text, truncated, headers }`, and `nearly_empty` with a `note` for a page that has almost nothing to read.
 
 **Behavior:**
 - Only `http` and `https` schemes are allowed.
-- JavaScript is not run. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters is a page drawn by a script, or one that refuses programs. It comes back with `success: false`, `nearly_empty: true` and a `note` telling the model that fetching it again gives the same result, that this says nothing about whether what it wants exists, and to search instead. A search engine's results page fetched this way is the usual case.
+- JavaScript is not run. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters is a page drawn by a script, or one that refuses programs. It comes back with `success: false`, `nearly_empty: true` and a `note` telling the model that fetching it again gives the same result, that this says nothing about whether what it wants exists, to open another page or search, and not to answer as if this page had been read. A search engine's results page fetched this way is the usual case. A page with fewer than 1,000 readable characters is treated the same when they ask for JavaScript or are under a hundredth of the download.
+- `url` is the address the request ended at, after any redirect. `headers` holds only `content-type`, `last-modified`, `location` and `retry-after`, where the server sent them: a server sends dozens, and they cost more of the model's context than most pages.
 - Blocks requests to localhost, `127.0.0.1`, `::1`, and private IP ranges (`192.168.*`, `10.*`, `172.16-31.*`) for security.
 - Response body is truncated at 5MB.
 - Default timeout is 30 seconds.
