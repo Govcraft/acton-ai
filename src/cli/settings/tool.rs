@@ -50,8 +50,9 @@ fn definition() -> ToolDefinition {
                       running on, the session, provider, model, approval mode, sandbox and the \
                       rest, each with where its value came from. Use it for any question about \
                       acton-ai's settings or its config file, instead of searching for files: \
-                      a config file in the workspace may not be the one in use. With `propose` \
-                      it asks the person to change effort, temperature or the provider."
+                      a config file in the workspace may not be the one in use. To change \
+                      any setting the person asks about, call it with `propose`: it asks \
+                      them, or tells you the command for them to type."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -195,8 +196,9 @@ fn told(sheet: &Sheet) -> Value {
         "to_change": "The person changes a setting by typing `/settings NAME VALUE` in the \
                       chat, which writes it to the config file, with `--session` to keep \
                       it to this session, or `/model NAME` for another model. A change \
-                      that loosens safety is kept to the chat unless they add `--save`. You \
-                      cannot change one. Call this tool with `propose` to ask them for \
+                      that loosens safety is kept to the chat unless they add `--save`, and \
+                      one to a setting that is read when a chat starts needs `--save` then. \
+                      You cannot change one. Call this tool with `propose` to ask them for \
                       another reasoning effort, temperature or local provider. For anything \
                       else, tell them the command.",
     })

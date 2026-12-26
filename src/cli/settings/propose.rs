@@ -609,13 +609,17 @@ impl Sheet {
         let context = &self.context;
         let kept = match (keep, self.in_chat) {
             (Keep::ThisChat, _) => "For this chat only. Nothing is saved.".to_string(),
+            // Said before the person has confirmed, so nothing is saved yet.
             (Keep::Saved, true) if entry.when == When::AtOnce && value.is_some() => {
-                "For this chat and, saved, for every chat after it.".to_string()
+                "Once you confirm, it counts in this chat and is saved for every chat after it."
+                    .to_string()
             }
-            (Keep::Saved, true) => {
-                "Saved for your next chat. This chat keeps what it started with.".to_string()
+            (Keep::Saved, true) => "Once you confirm, it is saved for your next chat. This chat \
+                                    keeps what it started with."
+                .to_string(),
+            (Keep::Saved, false) => {
+                "Once you confirm, it is saved for every chat from now on.".to_string()
             }
-            (Keep::Saved, false) => "Saved for every chat from now on.".to_string(),
         };
         if entry.id == Id::Provider {
             return self.moving(value?, keep);
