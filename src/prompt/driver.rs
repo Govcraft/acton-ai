@@ -386,7 +386,7 @@ impl TurnDriver {
                 recorder,
                 provider: facts,
                 correlation_id: correlation_id.clone(),
-                expected_model,
+                noted_for: expected_model.to_string(),
                 messages: request.messages.clone(),
             });
             recorder

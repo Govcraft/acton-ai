@@ -199,8 +199,9 @@ pub(super) struct RecordedRequest<'a> {
     /// What is known of the provider the request goes to.
     pub(super) provider: Option<&'a ProviderFacts>,
     pub(super) correlation_id: CorrelationId,
-    /// The model the record takes it to go to.
-    pub(super) expected_model: &'a str,
+    /// The model whose messages the record holds: the configured one until
+    /// the provider names another.
+    pub(super) noted_for: String,
     /// The request's messages, with the reasoning of every model of the
     /// provider that may serve it.
     pub(super) messages: Vec<Message>,
@@ -208,12 +209,17 @@ pub(super) struct RecordedRequest<'a> {
 
 impl RecordedRequest<'_> {
     /// Notes the model the request goes to, and what that model is sent
-    /// when it is not what the expected one would have been.
-    async fn sent_to(&self, model: String) {
+    /// when the record holds what another one was sent.
+    ///
+    /// One request can go out several times, and not only from the main
+    /// model to the fallback: a fallback that is refused for a limit that is
+    /// over at once hands it back to the main model.
+    async fn sent_to(&mut self, model: String) {
         let messages = self
             .provider
-            .filter(|_| model != self.expected_model)
+            .filter(|_| model != self.noted_for)
             .map(|provider| provider.messages_for(&model, self.messages.clone()));
+        self.noted_for.clone_from(&model);
         self.recorder
             .round_sent(self.correlation_id.to_string(), model, messages)
             .await;
@@ -235,7 +241,7 @@ pub(super) async fn run_stream_round(
     turn_id: &TurnId,
     line: Option<&Line>,
     hold: Option<Hold>,
-    noted: Option<RecordedRequest<'_>>,
+    mut noted: Option<RecordedRequest<'_>>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
@@ -260,7 +266,7 @@ pub(super) async fn run_stream_round(
     while let Some(event) = receiver.recv().await {
         match event {
             RoundEvent::SentTo(model) => {
-                if let Some(noted) = &noted {
+                if let Some(noted) = &mut noted {
                     noted.sent_to(model).await;
                 }
             }

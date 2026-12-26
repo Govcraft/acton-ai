@@ -236,6 +236,50 @@ async fn a_record_holds_what_the_fallback_model_was_sent() {
 }
 
 #[tokio::test]
+async fn a_request_that_comes_back_to_the_main_model_is_recorded_as_that_model_got_it() {
+    // The second request goes to the main model, to the fallback, and to the
+    // main model again, because the fallback's limit is over at once.
+    let server = MockServer::start(vec![
+        Round::tool_call("call-1", "look", json!({})).with_reasoning("from the main model", 3),
+        Round::rate_limited(60),
+        Round::rate_limited(0),
+        Round::text("done"),
+    ])
+    .await;
+    let ai = launch(
+        "reasoning-fallback-and-back",
+        provider(
+            "main",
+            &server,
+            "reasoning_field = \"reasoning_content\"\nfallback_model = \"cheap\"",
+        ),
+    )
+    .await;
+
+    let conversation = chat(&ai, Vec::new()).await;
+    let recorder = ai.record_run().await;
+    conversation
+        .send_with("go", TurnOptions::new().record(&recorder))
+        .await
+        .expect("an answer");
+    let record = recorder.finish().await.expect("a record");
+
+    assert_eq!(server.models_requested(), ["main", "main", "cheap", "main"]);
+    assert_eq!(
+        sent_back(&server.requests()[3]),
+        [Some("from the main model")]
+    );
+    assert_eq!(record.rounds[1].model, "main");
+    let recorded: Vec<_> = record
+        .request_messages(1)
+        .expect("the request is recorded")
+        .into_iter()
+        .filter_map(|message| Some(message.reasoning_state?.text))
+        .collect();
+    assert_eq!(recorded, ["from the main model"]);
+}
+
+#[tokio::test]
 async fn a_record_names_the_model_while_the_request_is_still_running() {
     let server = MockServer::start(vec![
         Round::text_by_word(&"word ".repeat(400)).paced(std::time::Duration::from_millis(50))
