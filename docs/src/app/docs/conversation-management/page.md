@@ -162,6 +162,27 @@ session.mutate_on_sync::<ToolEnded>(|actor, ctx| {
 
 A call the approval gate refuses gets both too, with `success` false. A call that is still running when its turn is cancelled may get no `ToolEnded`, so close whatever is still open for a turn when its `TurnEnded` arrives. The arguments are the ones the model proposed, with the audit trail's redaction applied when a trail is configured.
 
+`ToolEnded::output` is what the tool returned, whole, or the full error of a call that failed. It is `None` for a call that never ran. Unlike the arguments, **it is not redacted**: a tool that read a file with a password in it returns the password. Pass it through a `Redactor`, such as `AuditConfig::redactor()`, before you store it or show it to anyone else. A redactor goes by the names of keys, so it does not find a secret inside a text.
+
+A turn that calls tools asks the model more than once. The actor is sent a `RoundStarted` when each request begins, before its first token and after the last `ToolEnded` of the round before. Its `correlation_id` is the one on the provider's broadcasts about that request, such as `LLMStreamEnd`.
+
+### Know when nothing of a turn runs any more
+
+`TurnEnded` is sent at once when a turn is cancelled, so that a screen can show it. A tool may still be running down then: a shell command that is being killed, or a delegated agent. When all of it has stopped, the actor is sent one `TurnSettled`:
+
+```rust
+session.mutate_on_sync::<TurnSettled>(|actor, ctx| {
+    // Nothing of the turn touches the workspace any more.
+    actor.model.may_start_next(&ctx.message().turn_id);
+});
+```
+
+Wait for it before you start work that must not run beside the turn's tools, or before you close the turn's record. It comes exactly once for every turn that was sent a `TurnEnded`, always after it, also when the turn failed or was cancelled while it waited in line.
+
+{% callout type="warning" title="A tool can leave work behind" %}
+A cancelled tool is stopped by dropping its future. What the tool started and does not tie to that future is out of reach: a blocking closure, a task or thread of its own, a program it does not kill when dropped, or the work an MCP server goes on with. `TurnSettled` does not wait for any of these. The built-in `bash` tool kills its command.
+{% /callout %}
+
 To stop a turn, broadcast `CancelTurn::new(turn_id)` from any actor, or call `runtime.cancel_turn(&turn_id).await`.
 
 What you can rely on:
@@ -172,7 +193,9 @@ What you can rely on:
 - **Order.** `TurnEnded` follows the turn's last `StreamToken`, and no token of that turn follows it, also after a cancel. Tokens of the next turn in line can arrive before the `TurnEnded` of the one before, so tell them apart by `turn_id`.
 - **After a cancel.** The history keeps your message without an answer, as it does when a caller of `send` stops waiting, and the next message is sent as if it had not been asked. The turn's spend is settled and it is recorded as interrupted.
 - **What a stopped turn had said.** When a turn ends in an error after text was streamed, `TurnEnded::partial` holds that text, the same as the `StreamToken`s put together. The history does not get it. It is `None` for a turn that answered and for one that ended before its first token.
-- **Tool calls in their place.** Tokens, `ToolStarted`, `ToolEnded` and `TurnEnded` reach the actor on one line, in the order they happened. The words the model said before a call arrive before its `ToolStarted`, and its `ToolEnded` arrives before the words after it. The `TurnLifecycle` broadcasts still go out, but they travel another way and keep no order with the tokens, so draw a turn from the messages sent to the actor.
+- **Tool calls in their place.** Tokens, `RoundStarted`, `ToolStarted`, `ToolEnded` and `TurnEnded` reach the actor on one line, in the order they happened. The words the model said before a call arrive before its `ToolStarted`, and its `ToolEnded` arrives before the words after it. The `TurnLifecycle` broadcasts still go out, but they travel another way and keep no order with the tokens, so draw a turn from the messages sent to the actor.
+- **The end before the settling.** `TurnSettled` follows `TurnEnded`. The next turn in line may start before it.
+- **A conversation that stops.** When the conversation's own actor stops in the middle of a turn, as it does when the runtime shuts down, the turn ends without a `TurnEnded` or a `TurnSettled`.
 - **An actor that stops.** If the actor has stopped when a token or a tool event is due, the turn is cancelled. A tool that is already running finishes first.
 
 Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.

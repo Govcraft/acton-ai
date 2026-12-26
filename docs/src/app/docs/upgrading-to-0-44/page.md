@@ -16,6 +16,32 @@ New, for an application that asks a person before it uses a file somebody else w
 - `agreements::Agreements` is an actor that keeps the answers. Ask it with `CheckAgreement`, tell it with `RecordAnswer`. An answer covers the path, the text and where a link leads, so a file that changes is asked about again.
 - `AgentInstructions::keeping` drops the layers a person left out.
 - `TurnOptions::context_sources` names the files a turn was told of in the audit trail.
+- `instructions::InstructionFiles` is an actor for one chat that does all of this but the showing. It reads the files again before each message, so an edit is not used until the person has seen it.
+
+```rust
+let agreements = Agreements::spawn(&mut runtime, &answers_file).await;
+let files = InstructionFiles::start(
+    &mut runtime,
+    InstructionFilesConfig::new(agreements)
+        .for_folder(&folder)
+        .with_own_file(home.join(".agents/AGENTS.md"))
+        .showing_to(&panel),
+)
+.await;
+
+// Before each message. When no answer comes in time, send it without any file.
+let given = files.ask_with_timeout(InForceNow, Duration::from_secs(2)).await;
+let given = given.map(|said| said.in_force).unwrap_or_default();
+conversation.set_system_prompt(given.after("Be brief.")).await;
+let options = TurnOptions::new().context_sources(given.sources);
+```
+
+- `InForce::waiting` names the files that were left out because the person was not asked yet.
+- The actor given to `showing_to` gets an `InstructionsChanged` after the first look and after each change. `InstructionsView::next` is the file to ask about. `LookNow` gives the same view on request, and `publishing_to` puts it in a `watch` channel for a window outside the actors.
+- `AnswerAbout` keeps what the person said. Its reply is the new view, or an `AnswerError` when the file has changed since they were shown it. `AskAgain` brings back a file they left out.
+- A supervisor can run it: call `InstructionFiles::configure` in the child's setup.
+
+**Keep the answers file where the model's tools can't write.** A tool that can write there could answer for the person. The library can't check this, because it doesn't know which folders your tools reach.
 
 ## Approval questions
 
@@ -31,6 +57,12 @@ A person can now read all of a call before they allow it, and a call that no fro
 - A `ToolInvocation` has a `conversation`: the one the call came from, also through delegations.
 
 New: `Approvals::staff_while` refuses what is open when the person leaves, `never_unasked` asks where the mode is `auto`, and `CallAnswered` is broadcast with who decided each call. See [The approval desk](/docs/tools-and-streaming#the-approval-desk).
+
+## Approvals with several conversations
+
+An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+
+An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
 
 ## A written `deny` comes first
 
@@ -112,16 +144,14 @@ Programs that share a database share its claims, because the locks are in `sessi
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
 
-## Setting up a first model
-
-New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
-
 ## Settings of one conversation
 
 New: `acton_ai::config::conversation::ConversationSettings` holds the provider, reasoning effort and temperature that a person chose for one conversation, reads and writes them as the text a saved session keeps, and says which provider answers when that session is opened again. Sessions saved by 0.43 are read as they are. A settings list made for one conversation can have the source `SettingSource::Conversation`. See [What one conversation chose for itself](/docs/api-acton-ai#what-one-conversation-chose-for-itself).
 
-## Several conversations and one desk
+## Setting up a first model
 
-An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
 
-An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
+## Turns that report to an actor
+
+New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
