@@ -785,7 +785,7 @@ approval = "ask"
         assert_eq!(rows.len(), 9);
         assert!(rows[0].contains("↑"), "{rows:#?}");
         assert!(
-            rows.iter().any(|row| row.contains("› tool rounds")),
+            rows.iter().any(|row| row.contains("› latest releases")),
             "{rows:#?}"
         );
     }

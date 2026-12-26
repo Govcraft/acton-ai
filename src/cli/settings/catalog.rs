@@ -201,12 +201,18 @@ pub(crate) fn sheet(
         book.token_cap(),
         book.window(),
         book.summaries(),
+        book.date_line(),
         book.agents_md(),
         book.tool_rounds(),
+        book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
+        book.plain(["cli", "suggestions"], Id::Suggestions, "suggestions"),
+        book.plain(["web_search", "latest_release"], Id::Releases, "releases"),
     ];
     if let Some(running) = running {
+        // The workspace closes the rows on safety, and the session opens
+        // those on the chat, after the date line that closes the context.
         entries.insert(10, book.workspace(running));
-        entries.insert(13, book.session(running));
+        entries.insert(14, book.session(running));
     }
 
     let budget = config.budget.as_ref();
@@ -763,6 +769,40 @@ impl Book<'_> {
         }
     }
 
+    /// A row that is all the library's list says of it.
+    fn plain<const N: usize>(&self, parts: [&str; N], id: Id, word: &'static str) -> Entry {
+        let key = key(parts);
+        Entry {
+            source: self.source(&key),
+            ..self.base(&key, id, word)
+        }
+    }
+
+    /// The library leaves the date line off when nothing sets it, for a
+    /// program that embeds it. This command turns it on in a chat.
+    fn date_line(&self) -> Entry {
+        let key = key(["defaults", "date_in_prompt"]);
+        let base = self.base(&key, Id::DateLine, "date");
+        let set = self
+            .launch
+            .config
+            .defaults
+            .as_ref()
+            .is_some_and(|defaults| defaults.date_in_prompt.is_some());
+        if set {
+            return Entry {
+                source: self.source(&key),
+                ..base
+            };
+        }
+        Entry {
+            value: Some("on".to_string()),
+            shown: "on".to_string(),
+            source: self.source(&key),
+            ..base
+        }
+    }
+
     fn tool_rounds(&self) -> Entry {
         let key = key(["defaults", "max_tool_rounds"]);
         let base = self.base(&key, Id::ToolRounds, "rounds");
@@ -996,6 +1036,24 @@ approval = "ask"
         );
         assert_eq!(said(Id::Session), pair("stats", "this project"));
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
+        assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
+        assert_eq!(said(Id::Suggestions), pair("on", "default"));
+        // The library leaves the date line off when nothing sets it; this
+        // command turns it on, and the list says what the chat does.
+        assert_eq!(said(Id::DateLine), pair("on", "default"));
+        assert_eq!(said(Id::Releases), pair("on", "default"));
+
+        // `FILE` ends in its `[cli]` table.
+        let set = format!(
+            "{FILE}record_chat_max_mb = 0\nsuggestions = false\n\
+             [defaults]\ndate_in_prompt = false\n[web_search]\nlatest_release = false\n"
+        );
+        let sheet = sheet_of(&set, None);
+        let said = |id| shown(&sheet, id);
+        assert_eq!(said(Id::RecordsLimit), pair("no limit", "config file"));
+        assert_eq!(said(Id::Suggestions), pair("off", "config file"));
+        assert_eq!(said(Id::DateLine), pair("off", "config file"));
+        assert_eq!(said(Id::Releases), pair("off", "config file"));
     }
 
     #[test]
