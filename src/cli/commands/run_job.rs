@@ -298,6 +298,8 @@ pub(crate) struct JobPlan {
     pub(crate) config_file: Option<PathBuf>,
     /// The system prompt as the job wrote it.
     pub(crate) system_prompt: String,
+    /// Whether that prompt is a recorded one, which is sent as it is.
+    recorded_prompt: bool,
     template: Option<String>,
     sampling: crate::llm::SamplingParams,
     tools: Option<Vec<String>>,
@@ -320,6 +322,23 @@ pub(crate) struct Beside<'a> {
     /// that could change something is refused, unless the config's own
     /// allowlist names it.
     pub(crate) unasked: &'a [&'a str],
+    /// What the turn it repeats was sent with.
+    pub(crate) sent: &'a AsRecorded,
+}
+
+/// What a turn was sent with besides its conversation, read from its record,
+/// so that the turn can be sent again the same way. `None` is what the
+/// record does not hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AsRecorded {
+    /// The whole system prompt: the operator's text with everything the
+    /// chat added to it, the date included. Empty when none was sent.
+    pub(crate) system: Option<String>,
+    /// Every sampling setting of the turn's first request. A setting that
+    /// is unset here was not sent.
+    pub(crate) sampling: Option<crate::llm::SamplingParams>,
+    /// The most tool rounds the turn could take.
+    pub(crate) max_rounds: Option<usize>,
 }
 
 impl JobPlan {
@@ -354,7 +373,8 @@ impl JobPlan {
     /// `beside` is set for a run made beside a chat, on a copy of its
     /// files: the run's spend goes on that runtime's books, no MCP server
     /// and no skill is started, and the sandbox is given no folder to
-    /// write in beyond the run's own workspace.
+    /// write in beyond the run's own workspace. What the record of the turn
+    /// it repeats holds goes before what the config says.
     pub(crate) async fn prepare_loaded(
         setup: &JobSetup<'_>,
         loaded: (crate::config::ActonAIConfig, PathBuf, Option<PathBuf>),
@@ -392,14 +412,23 @@ impl JobPlan {
             None if setup.name == CHAT_JOB => chat_job(&loaded_config),
             None => return Err(CliError::job_not_found(setup.name, available)),
         };
-        let sampling = job
-            .sampling()
-            .merge_with(&setup.sampling.params(setup.extra_body));
+        let recorded = beside.map(|beside| beside.sent);
+        let recorded_sampling = recorded.and_then(|sent| sent.sampling.clone());
+        let sampling = match &recorded_sampling {
+            Some(sampling) => sampling.clone(),
+            None => job
+                .sampling()
+                .merge_with(&setup.sampling.params(setup.extra_body)),
+        };
 
         let answer = answer_spec(setup, &job, &config_dir).await?;
         // Config parsing guarantees exactly one prompt source. Read a file only
         // once so the model and a new session receive identical text.
-        let system_prompt = if let Some(file) = &job.system_prompt_file {
+        let recorded_prompt = recorded.and_then(|sent| sent.system.clone());
+        let is_recorded = recorded_prompt.is_some();
+        let system_prompt = if let Some(recorded) = recorded_prompt {
+            recorded
+        } else if let Some(file) = &job.system_prompt_file {
             let path = config_dir.join(file);
             tokio::fs::read_to_string(&path).await.map_err(|error| {
                 CliError::configuration(format!(
@@ -421,6 +450,14 @@ impl JobPlan {
             provider.as_deref(),
             setup.sampling.max_tokens.or(job.max_tokens),
         );
+        if recorded_sampling.is_some() {
+            // The record's settings are all the turn was sent with. A
+            // default the provider has got since, or that the chat had
+            // taken out, would be laid under them.
+            for provider in loaded_config.providers.values_mut() {
+                provider.clear_sampling();
+            }
+        }
 
         let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
             // A proposal is data. Avoid launching external programs or loading
@@ -434,7 +471,10 @@ impl JobPlan {
         // A job runs with nobody to ask. The tools its definition names are the
         // operator's approval in writing; anything else that can change
         // something is refused unless the run or the config says otherwise.
-        let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
+        let mut trust =
+            crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
+        // A recorded prompt holds the instruction files as they were read.
+        trust.agents_md &= !is_recorded;
         let trust = match &tools {
             Some(names) => trust.with_only(names.iter().copied()),
             None => trust,
@@ -544,11 +584,15 @@ impl JobPlan {
             config_dir,
             config_file,
             system_prompt,
+            recorded_prompt: is_recorded,
             template: job.message_template.clone(),
             sampling,
             tools: tools.map(|names| names.into_iter().map(str::to_string).collect()),
             answer,
-            max_rounds: setup.max_rounds.or(job.max_tool_rounds),
+            max_rounds: setup
+                .max_rounds
+                .or(recorded.and_then(|sent| sent.max_rounds))
+                .or(job.max_tool_rounds),
             memory,
             names_live,
         })
@@ -591,8 +635,16 @@ impl JobPlan {
             .rt
             .ai
             .prompt(message)
-            .system(self.system_prompt_sent())
             .context_sources(self.rt.context_sources());
+        if self.recorded_prompt {
+            // It has the date it was sent with. The agents the run hands
+            // work to are still told today's.
+            prompt = prompt.date_in_prompt(false);
+        }
+        let system = self.system_prompt_sent();
+        if !(self.recorded_prompt && system.is_empty()) {
+            prompt = prompt.system(system);
+        }
         if !self.sampling.is_empty() {
             prompt = prompt.sampling(self.sampling.clone());
         }
