@@ -510,15 +510,44 @@ async fn schema_is_current(conn: &Connection) -> bool {
     counts == [1, 0]
 }
 
-/// The newest schema version a database says it has, when it says any.
-async fn newest_schema_version(conn: &Connection) -> Option<u32> {
+/// The newest schema version a database says it has. `None` when nothing
+/// has set it up: it has no `schema_version` table, or an empty one.
+///
+/// A read that fails for any other reason is an error and not `None`. A
+/// busy or damaged database is not one with nothing in it, and a caller
+/// that took it for one would go on to set it up.
+async fn newest_schema_version(conn: &Connection) -> Result<Option<u32>, PersistenceError> {
+    let mut tables = conn
+        .query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+            (),
+        )
+        .await
+        .map_err(|e| schema_error(&e))?;
+    let has_table = match tables.next().await.map_err(|e| schema_error(&e))? {
+        Some(row) => row.get::<i64>(0).map_err(|e| schema_error(&e))? > 0,
+        None => false,
+    };
+    if !has_table {
+        return Ok(None);
+    }
     let mut rows = conn
         .query("SELECT MAX(version) FROM schema_version", ())
         .await
-        .ok()?;
-    let row = rows.next().await.ok()??;
-    let found: Option<i64> = row.get(0).ok()?;
-    found.and_then(|found| u32::try_from(found).ok())
+        .map_err(|e| schema_error(&e))?;
+    let Some(row) = rows.next().await.map_err(|e| schema_error(&e))? else {
+        return Ok(None);
+    };
+    let found: Option<i64> = row.get(0).map_err(|e| schema_error(&e))?;
+    found
+        .map(|found| {
+            u32::try_from(found).map_err(|_| {
+                PersistenceError::schema_init(format!(
+                    "the database's schema version is {found}, which is not a version number"
+                ))
+            })
+        })
+        .transpose()
 }
 
 /// Where a database's schema stands against this build's.
@@ -548,12 +577,17 @@ pub enum SchemaState {
 ///
 /// For an application that wants to know, before it launches the store,
 /// whether opening the database will upgrade it: on
-/// [`SchemaState::Behind`] it can copy the file first. A database that is
+/// [`SchemaState::Behind`] it can copy the database first, with `VACUUM INTO`
+/// or after a checkpoint, since a plain copy of the file can miss what is
+/// still in the `-wal` file beside it. A database that is
 /// not there is not created.
 ///
 /// # Errors
 ///
-/// Returns an error if the database is there and cannot be opened.
+/// Returns an error if the database is there and cannot be opened or
+/// read. Only a database nothing has set up answers
+/// [`SchemaState::Absent`]: one that is busy or damaged is an error, so
+/// that it is never taken for one with nothing to copy.
 pub async fn schema_state(config: &PersistenceConfig) -> Result<SchemaState, PersistenceError> {
     if config.is_in_memory()
         || config.db_path.starts_with("file:")
@@ -571,7 +605,10 @@ pub async fn schema_state(config: &PersistenceConfig) -> Result<SchemaState, Per
     conn.busy_timeout(BUSY_WAIT)
         .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
 
-    Ok(match newest_schema_version(&conn).await {
+    let found = newest_schema_version(&conn)
+        .await
+        .map_err(|error| error.in_database(&config.db_path))?;
+    Ok(match found {
         None => SchemaState::Absent,
         Some(found) if found > SCHEMA_VERSION => SchemaState::Ahead { found },
         Some(_) if schema_is_current(&conn).await => SchemaState::Current,
@@ -604,8 +641,9 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     // A newer build's database is not this one's to set up: its tables may
     // mean things this build does not know. Refused before the write lock
     // is asked for, so nothing in it changes.
+    // A read that failed is an error here, not a database to set up.
     if let Some(found) = newest_schema_version(conn)
-        .await
+        .await?
         .filter(|v| *v > SCHEMA_VERSION)
     {
         return Err(PersistenceError::newer_schema(found, SCHEMA_VERSION));
@@ -4109,6 +4147,31 @@ CREATE TABLE IF NOT EXISTS sessions (
         let db = open_database(&config).await.unwrap();
         let conn = db.connect().unwrap();
         assert_eq!(versions(&conn).await, [newer]);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A file nothing has set up: there is nothing in it to copy.
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let config = PersistenceConfig::new(empty.to_string_lossy());
+        assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Absent);
+
+        // A file that is not a database. "Absent" would tell an app there
+        // is nothing to copy before the store is opened on it.
+        let damaged = dir.path().join("damaged.db");
+        std::fs::write(&damaged, vec![0x5a_u8; 8192]).unwrap();
+        let config = PersistenceConfig::new(damaged.to_string_lossy());
+        let refused = schema_state(&config).await;
+        assert!(refused.is_err(), "{refused:?}");
+
+        // The setup does not go on to it either, and leaves it as it was.
+        let db = libsql::Builder::new_local(&damaged).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        assert!(initialize_schema(&conn).await.is_err());
+        assert_eq!(std::fs::read(&damaged).unwrap(), vec![0x5a_u8; 8192]);
     }
 
     #[tokio::test]
