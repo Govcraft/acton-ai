@@ -56,7 +56,8 @@ timeout_secs = 300
 # # "ask" (the default in an interactive chat), "auto", or "deny" (the default
 # # for run-job, heartbeat and one-shot chat). --approval overrides it.
 # approval = "ask"
-# # Add the project's AGENTS.md files to the system prompt. Default: true.
+# # Add the project's AGENTS.md files to the system prompt. A chat you type
+# # into shows each file and asks first. Default: true.
 # agents_md = true
 # # Let chats keep facts about a project and tell them to later chats there.
 # # Default: true. `chat --no-memory` turns it off for one chat. See and edit

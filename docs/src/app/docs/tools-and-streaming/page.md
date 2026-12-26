@@ -314,7 +314,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             config,
             SafeDefaults::new("/path/to/project").ask(|call| async move {
                 // Show the call to a person and wait for the answer.
-                ApprovalDecision::deny(acton_ai::approval::refusal::declined(&call.tool_name))
+                ApprovalDecision::Declined { words: None }
             }),
         )?
         .launch()
@@ -341,7 +341,10 @@ The hook from `ask` is given every call. `acton_ai::approval` has the parts that
 - `call_parts(name, &arguments, extent, &limits)` gives the same parts for any call, waiting, finished or read back from a saved conversation. `Extent::Whole` gives all of it, and `Limits` says where `Extent::Short` cuts. What is cut is there as data too, in `Field::cut` and `ChangeRow::cut`, for an application with its own words for it.
 - `Change::added` and `Change::removed` count the lines, those left out among them. `Change::looks_the_same` is set when a line that goes and a line that comes read the same on screen and differ in a tab, a space at the end or a line break.
 - `headline(&arguments)` returns the argument that says what a call does, and `outcome(&arguments, success, summary, output)` what came of it: an exit code, lines added and removed, matches found. Both are data, and the words are yours.
-- `refusal::declined`, `refusal::not_approved` and `refusal::unavailable` are the sentences the command line gives the model when a call does not run. Use them as the reason of `ApprovalDecision::deny` so the model reacts the same in your application.
+- `ApprovalDecision::Declined { words }` is a person's no. With `words`, what they wrote with it, the model acts on that at once, and may come back to the same call later and ask again. Without, the same call is refused for the rest of the turn without asking.
+- `refusal::not_approved` and `refusal::unavailable` are the sentences the command line gives the model when a call does not run. Use them as the reason of `ApprovalDecision::deny` so the model reacts the same in your application.
+
+A call that was refused ends like any other, with `success: false`. `refused` on `LLMStreamToolResult` and `ToolEnded` says why as data: `Refused::Declined { words }` for a person's no, `DeclinedAlready` for the same call sent again after it, and `Other` for a rule, a mode or a limit. Draw your own words from it: `summary` is written for a log.
 
 ### The approval desk
 
@@ -368,10 +371,10 @@ approvals.staff_while(&window, leash).await;
 - **The mode** is `[cli] approval` from the configuration: `ask`, `auto` or `deny`. A change made with `runtime.change_settings(..)` counts for the calls that come after it. `Approvals::new(ApprovalRules::new(mode))` starts with a mode of the program's own instead.
 - **Too long to read.** A call that needs a yes and has more than 200,000 bytes of arguments is refused without a question. `CallAnswered::by` is then `DecidedBy::TooLong`.
 - **Stricter than the mode.** `never_unasked()` asks where the mode is `auto`. `ask_each_time(tool)` asks about every call of one tool, with no "always". Nothing makes the desk looser than the mode.
-- **A question** arrives as a `Question` message. Its `invocation` says which conversation and which turn the call came from. Answer with `Answered { ticket, answer }` through the reply envelope. Take the question down when its `leash` closes: the turn was cancelled.
+- **A question** arrives as a `Question` message. Its `invocation` says which conversation and which turn the call came from. Answer with `Answered::new(ticket, answer)` through the reply envelope. Add `.saying(words)` to a no when the person wrote why, or what to do instead: the model reads it, and the turn's record and the audit trail keep it. The desk takes the runtime's provider keys out of it. Take the question down when its `leash` closes: the turn was cancelled.
 - **Nobody there.** `staff_while` names the actor that answers until `open` is dropped. Then the open question, the calls behind it and every later one are refused, and the model is told that nobody could be asked, not that the person said no.
 - **Several conversations.** `staff_conversation(conversation.id(), &window, leash)` names who answers for one conversation and the agents it delegates to. Each conversation then has its own open question, and dropping `open` refuses the questions of that one only.
-- **Who decided** each call is broadcast as `CallAnswered`, before the call runs.
+- **Who decided** each call is broadcast as `CallAnswered`, before the call runs. `words` has what the person said with a no.
 
 "Always" covers one tool in the conversation it was said in, and `deny` takes back every "always". With a `[tool_policy] allow` list in force, the listed tools run without a question under `ask` and `auto`. Under `deny` they are refused too.
 

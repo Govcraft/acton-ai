@@ -655,6 +655,10 @@ pub struct LLMStreamToolResult {
     /// screen and not for a log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
+    /// Why the call did not run, when the gate refused it. `None` for a
+    /// call that ran, whether or not it then failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<crate::policy::Refused>,
 }
 
 impl LLMStreamToolResult {
@@ -680,6 +684,7 @@ impl LLMStreamToolResult {
             success,
             summary: summary.into(),
             output: None,
+            refused: None,
         }
     }
 }

@@ -279,7 +279,7 @@ async fn a_first_cap_set_while_running_counts_what_was_spent_before() {
     let list = ai.list_settings().await.expect("listed");
     let listed = list.get("budget.total_usd").expect("in the list");
     assert_eq!(listed.when, SettingWhen::AtOnce);
-    assert!(listed.about.contains("since it started counts"));
+    assert!(listed.about.contains("before the cap was set counts too"));
 
     // Three dollars, with nothing to hold them against.
     ai.prompt("first").collect().await.expect("no cap");

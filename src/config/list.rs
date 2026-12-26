@@ -974,7 +974,7 @@ impl Facts<'_> {
                 name: "token cap",
                 group: SettingGroup::Safety,
                 about: "The most tokens a run may use on this provider, for one that is paid \
-                        for by plan and not by price. What it has used since it started counts.",
+                        for by plan and not by price. What it used before the cap was set counts too.",
                 kind: SettingKind::Tokens,
                 when: self.caps_when(),
                 resets: true,
@@ -1045,7 +1045,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             name: "spend cap",
             group: SettingGroup::Safety,
             about: "The most a run may spend, in dollars, at the prices in the configuration. \
-                    What it has spent since it started counts.",
+                    What it spent before the cap was set counts too.",
             kind: SettingKind::Dollars,
             when: facts.caps_when(),
             resets: true,
@@ -1100,7 +1100,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             group: SettingGroup::Chat,
             about: "Whether the workspace's AGENTS.md files are given to the model as \
                     instructions.",
-            kind: switch("read at the start of each chat", "ignored"),
+            kind: switch("used", "ignored"),
             when: SettingWhen::NextStart,
             resets: true,
         },
@@ -1129,7 +1129,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             name: "turn records",
             group: SettingGroup::Chat,
             about: "The most the records of every chat's turns may take together, in \
-                    mebibytes. Past it the oldest are removed, never those of a chat that is \
+                    MB. Past it the oldest are removed, never those of a chat that is \
                     open. 0 means no limit.",
             kind: SettingKind::Whole {
                 least: 0,

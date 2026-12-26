@@ -84,8 +84,8 @@ impl fmt::Display for PathValidationError {
             Self::KeptOut { path } => {
                 write!(
                     f,
-                    "path '{}' is in a folder where a sign-in is kept, which no tool may \
-                     read or change; nothing there is needed for the task",
+                    "path '{}' is in a private folder, such as one a sign-in is kept in, which \
+                     no tool may read or change; nothing there is needed for the task",
                     path.display()
                 )
             }
@@ -192,6 +192,11 @@ impl PathValidator {
     /// allowed root: the folder a sign-in is stored in, say. A path is
     /// compared by where it really is, so a link into such a folder is
     /// refused as the folder is.
+    ///
+    /// The part of a path that does not exist yet is compared by its exact
+    /// letters. On a file system that takes `Private` and `private` for one
+    /// folder, a folder that is not there yet can be made by another
+    /// spelling.
     #[must_use]
     pub fn with_kept_out<I, P>(mut self, folders: I) -> Self
     where
@@ -474,7 +479,10 @@ impl PathValidator {
                             reason: e.to_string(),
                         }
                     })?;
-                    self.refuse_kept_out(&canonical_ancestor, path)?;
+                    // Where the file would be, once the folders on the way
+                    // are made: a kept-out folder may be one of them.
+                    let below = path.strip_prefix(next_parent).unwrap_or(path);
+                    self.refuse_kept_out(&canonical_ancestor.join(below), path)?;
 
                     if !roots.contain(&canonical_ancestor) {
                         return Err(PathValidationError::OutsideAllowedRoots {
@@ -943,6 +951,24 @@ mod tests {
                 ),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_parent_refuses_a_kept_out_folder_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let validator =
+            PathValidator::scoped(root.clone()).with_kept_out([root.join("config/app/private")]);
+
+        for refused in ["config/app/private/file", "config/app/private/deeper/file"] {
+            assert!(matches!(
+                validator.validate_parent(&root.join(refused)),
+                Err(PathValidationError::KeptOut { .. })
+            ));
+        }
+        for allowed in ["config/app/file", "config/app/private-notes/file"] {
+            assert!(validator.validate_parent(&root.join(allowed)).is_ok());
         }
     }
 

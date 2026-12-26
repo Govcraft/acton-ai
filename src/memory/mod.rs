@@ -132,9 +132,9 @@ pub use store::{
     ClaimSession, ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions,
     LoadConversationHistory, LoadSessionSettings, OpenProjectSession, ProjectSessionOpened,
     ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn, SessionClaimed,
-    SessionCreated, SessionList, SessionReleased, SessionResolved, SessionSettingsLoaded,
-    SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle, TouchSession,
-    UpdateSessionMetadata,
+    SessionCreated, SessionDeleted, SessionList, SessionReleased, SessionResolved,
+    SessionSettingsLoaded, SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle,
+    TouchSession, UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages
@@ -158,7 +158,7 @@ pub use facts::{
 pub(crate) use project_memory::MEMORY_REPLY;
 pub use project_memory::{
     CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryNews, MemoryTold,
-    NewsForTurn, NewsFound, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
+    NewsForTurn, NewsFound, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
 
 // Re-export memory graph types

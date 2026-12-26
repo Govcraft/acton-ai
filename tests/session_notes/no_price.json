@@ -1,0 +1,1 @@
+{"app":"acton-ai-desktop","v":1,"turn":3,"ending":"complete","answered_by":{"provider":"app","model":"small","place":{"kind":"built_in"}},"receipt":{"elapsed_ms":900,"input_tokens":12,"cached_tokens":0,"output_tokens":3,"bill":{"cost":"no_price"}}}

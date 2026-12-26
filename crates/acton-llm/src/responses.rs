@@ -467,7 +467,7 @@ fn flush_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>) {
 }
 
 /// What this client calls itself, and what marks reasoning as its own.
-const PROVIDER_NAME: &str = "chatgpt";
+const PROVIDER_NAME: &str = crate::config::CHATGPT_ORIGIN;
 
 /// Turns a history into the `instructions` and `input` of a request.
 ///

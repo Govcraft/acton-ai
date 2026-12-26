@@ -101,14 +101,25 @@ pub enum ApprovalDecision {
     ///
     /// The call is recorded as the rules' decision and not the hook's.
     AsListed,
+    /// A person was asked and said no.
+    ///
+    /// With no `words`, the turn remembers the call, and refuses the same
+    /// tool with the same arguments without asking the hook again until the
+    /// person's next message. What a person says with their no is such a
+    /// message: the model reads it at once and acts on it, and may then come
+    /// back to the call, so the person is asked about it again.
+    Declined {
+        /// What they said with it, in their own words: why not, or what to
+        /// do instead. The model reads it, and the turn's record and the
+        /// audit trail keep it as it is given here.
+        words: Option<String>,
+    },
     /// Do not run the tool. The reason is fed back to the model.
     ///
-    /// When a person was asked and said no, answer with
-    /// [`refusal::declined`](crate::approval::refusal::declined) as the
-    /// reason. The turn then remembers the call, and refuses the same tool
-    /// with the same arguments without asking the hook again until the
-    /// person's next message. With any other reason the hook is asked every
-    /// time the call is sent.
+    /// For a person's no, answer [`Declined`](Self::Declined). A `Deny` with
+    /// [`refusal::declined`](crate::approval::refusal::declined) as its
+    /// reason is taken for one without words. With any other reason the hook
+    /// is asked every time the call is sent.
     Deny {
         /// Why the call was refused, in words the model can act on.
         reason: String,

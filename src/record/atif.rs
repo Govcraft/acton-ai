@@ -590,6 +590,7 @@ mod tests {
             decision: ToolDecision::Approved,
             decided_by: "policy".to_string(),
             answered: None,
+            words: None,
             started_at: "2026-01-02T03:04:05.100Z".to_string(),
             duration_ms: 7,
             result,

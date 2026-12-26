@@ -105,11 +105,28 @@ pub mod refusal {
     ///
     /// That check is triggered by this text: a front end whose approval hook
     /// answers a person's no with `ApprovalDecision::deny(declined(tool))`
-    /// gets it, and the person is asked once per call in a turn. A hook that
-    /// refuses with any other reason is asked every time.
+    /// gets it, as one that answers `ApprovalDecision::Declined` does, and
+    /// the person is asked once per call in a turn. A hook that refuses with
+    /// any other reason is asked every time.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!("The user declined this one `{tool}`{DECLINED}")
+    }
+
+    /// The person said no and wrote why, or what to do instead.
+    ///
+    /// Not [`declined`] with the words behind it. That text tells the model
+    /// to wait for the person's next message, and replayed against a small
+    /// live model it did wait, and never did what they had written. With
+    /// this one it acted on their words in the same turn. Keep the wording
+    /// unless another does better in such a replay.
+    pub(crate) fn declined_saying(tool: &str, words: &str) -> String {
+        format!(
+            "This `{tool}` call did not run and changed nothing: the user said no to it as it \
+             was, and told you what to do instead. Their message is below. Follow it now and go \
+             on with the task, making a new, changed call where one is needed. They are asked \
+             about each call.\n\nThe user's message: {words}"
+        )
     }
 
     /// The model sent again, in the same turn, the call the person had just

@@ -56,8 +56,8 @@ pub use setup::{Setup, SetupPart};
 pub use turns::{
     ConversationKept, KeepConversation, LetGo, LetGone, ListRecords, ReadRecord, RecordFile,
     RecordKept, RecordRead, Recorded, RecordsConfig, RecordsError, RecordsErrorKind, RecordsListed,
-    StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder, TurnRecords,
-    WhenKept,
+    RecordsRemoved, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder,
+    TurnRecords, WhenKept,
 };
 
 use crate::accounting::{CostBreakdown, PricingTable};
@@ -214,14 +214,17 @@ impl RunRecorder {
                 provider,
                 dispatch,
                 correlation_id: request.correlation_id.to_string(),
-                // Reasoning a provider wants back is for that provider and
-                // is written nowhere: the record has the request without it.
+                // Reasoning that goes back to a provider is part of what it
+                // is sent. The items only that provider reads are counted.
                 messages: request
                     .messages
                     .iter()
                     .cloned()
                     .map(|mut message| {
-                        message.reasoning_state = None;
+                        message.reasoning_state = message
+                            .reasoning_state
+                            .as_ref()
+                            .map(acton_llm::ReasoningState::for_record);
                         message
                     })
                     .collect(),
@@ -545,6 +548,7 @@ impl Recording {
             decision: finished.decision,
             decided_by: finished.decided_by.clone(),
             answered: None,
+            words: None,
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
@@ -868,6 +872,10 @@ pub struct ToolCallRecord {
     /// [`TurnRecords`], and absent from a record made without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DecidedBy>,
+    /// What the person said with their no, in their own words. Kept by
+    /// [`TurnRecords`], and only with a no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
     /// When the call was taken up, approval included.
     pub started_at: String,
     /// How long it took from then until its result was known.

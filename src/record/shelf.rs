@@ -102,6 +102,53 @@ pub(crate) fn leave(folder: &Path, mark: &OpenMark) {
     }
 }
 
+/// Removes every record in a conversation's `folder`, and the folder with
+/// them, because the conversation is gone. Returns how many there were.
+///
+/// `held` is this process's own mark on it, when it has one. Without one
+/// the folder is marked first, so that nothing opens the conversation
+/// meanwhile, and nothing goes when another process has it open. A file
+/// that is not a record stays, and so does a folder that holds one.
+pub(crate) fn remove(folder: &Path, held: Option<&OpenMark>) -> std::io::Result<usize> {
+    match std::fs::symlink_metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+        // What a link leads to is not this program's to remove.
+        Ok(about) if !about.is_dir() => {
+            return Err(std::io::Error::other("it is not a folder"));
+        }
+        Ok(_) => {}
+    }
+    let taken = if held.is_none() {
+        OpenMark::take(folder)
+    } else {
+        None
+    };
+    if held.is_none() && taken.is_none() && open_elsewhere(folder) {
+        return Err(std::io::Error::other(
+            "the conversation is open in another program",
+        ));
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // A record that was being written when its program was killed has
+        // the name of its turn too.
+        if name.starts_with("turn_") && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed += usize::from(is_a_record(&name));
+        }
+    }
+    if let Some(mark) = held.or(taken.as_ref()) {
+        leave(folder, mark);
+    } else {
+        forget(folder);
+    }
+    Ok(removed)
+}
+
 /// Whether a chat in another process has `folder` open: its mark is
 /// there and the lock on it is held.
 fn open_elsewhere(folder: &Path) -> bool {
@@ -461,6 +508,33 @@ mod tests {
         drop(mark);
         assert!(record.exists());
         assert!(!open_elsewhere(&busy));
+    }
+
+    #[test]
+    fn removing_a_conversations_records_leaves_what_is_not_one() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let gone = dir.path().join("conv_a");
+        write(dir.path(), "conv_a", "turn_01", 10);
+        write(dir.path(), "conv_a", "turn_02", 10);
+        std::fs::write(gone.join("turn_03.json.partial"), "{").expect("a file");
+        let other = write(dir.path(), "conv_b", "turn_04", 10);
+        let notes = dir.path().join("conv_b").join("notes.txt");
+        std::fs::write(&notes, "mine").expect("a file");
+
+        assert_eq!(remove(&gone, None).expect("removed"), 2);
+        assert!(!gone.exists());
+        // Nothing is there any more, which is what was wanted.
+        assert_eq!(remove(&gone, None).expect("removed"), 0);
+        assert!(!gone.exists(), "nor is a folder made for the mark");
+
+        // One that another program has open keeps everything.
+        let folder = dir.path().join("conv_b");
+        let held = OpenMark::take(&folder).expect("the mark is taken");
+        assert!(remove(&folder, None).is_err());
+        assert!(other.exists());
+        // Its own program removes the records and leaves the person's file.
+        assert_eq!(remove(&folder, Some(&held)).expect("removed"), 1);
+        assert!(!other.exists() && notes.exists());
     }
 
     #[test]

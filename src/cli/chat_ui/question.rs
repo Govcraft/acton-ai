@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::agents_md::{outcome, FileQuestion, Said};
 use super::text::{Line, Tone};
 use crate::approval::desk::Answer;
 use crate::approval::{
@@ -200,12 +201,15 @@ fn drawn(row: &ChangeRow) -> Line {
     line
 }
 
+/// What the person answered, and what they wrote with a no.
+pub(super) type WithWords = (Answer, Option<String>);
+
 /// Shows one call on the controlling terminal and waits for a key.
 ///
 /// Returns as soon as `leash` closes, which is how an abandoned call takes
 /// its question down. The terminal is back in its normal mode by the time
 /// this returns, whichever way it ends.
-pub(super) async fn ask(invocation: &ToolInvocation, mut leash: watch::Receiver<()>) -> Answer {
+pub(super) async fn ask(invocation: &ToolInvocation, mut leash: watch::Receiver<()>) -> WithWords {
     let tool = make_safe(&invocation.tool_name).replace('\n', " ");
     let preview = describe(invocation);
     let whole = whole_text(invocation);
@@ -221,12 +225,12 @@ pub(super) async fn ask(invocation: &ToolInvocation, mut leash: watch::Receiver<
     tokio::select! {
         biased;
         _ = leash.changed() => {}
-        answer = &mut read => return answer.unwrap_or(Answer::No),
+        answer = &mut read => return answer.unwrap_or((Answer::No, None)),
     }
     stop.store(true, Ordering::Relaxed);
     // Wait for the thread to leave raw mode before anything else draws.
     let _ = read.await;
-    Answer::No
+    (Answer::No, None)
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -324,14 +328,15 @@ fn whole_text(invocation: &ToolInvocation) -> Option<String> {
 /// of a call that was shortened.
 fn choices(shortened: bool) -> &'static str {
     if shortened {
-        "  [y] yes   [a] always this session   [n] no   [w] show the whole call  "
+        "  [y] yes   [a] always this session   [n] no   [tab] no, and say why   \
+         [w] show the whole call  "
     } else {
-        "  [y] yes   [a] always this session   [n] no  "
+        "  [y] yes   [a] always this session   [n] no   [tab] no, and say why  "
     }
 }
 
-fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool) -> Answer {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool) -> WithWords {
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     let mut stderr = std::io::stderr();
     let indented = preview.replace('\n', "\n    ");
@@ -341,30 +346,27 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
 
     if crossterm::terminal::enable_raw_mode().is_err() {
         let _ = writeln!(stderr, "no (cannot read the terminal)");
-        return Answer::No;
+        return (Answer::No, None);
     }
     discard_typed_ahead();
     let answer = loop {
-        if stop.load(Ordering::Relaxed) {
+        let Some(key) = next_key(stop) else {
             break Answer::No;
-        }
-        match event::poll(Duration::from_millis(100)) {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(_) => break Answer::No,
-        }
-        let Ok(Event::Key(key)) = event::read() else {
-            continue;
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'd') if control => break Answer::No,
             KeyCode::Char('y' | 'Y') => break Answer::Yes,
             KeyCode::Char('a' | 'A') => break Answer::Always,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => break Answer::No,
+            KeyCode::Tab => {
+                let _ = write!(stderr, "no\r\n  What should the model do instead?  ");
+                let _ = stderr.flush();
+                let words = read_words(&mut stderr, stop);
+                let _ = crossterm::terminal::disable_raw_mode();
+                let _ = writeln!(stderr);
+                return (Answer::No, words);
+            }
             KeyCode::Char('w' | 'W') if !control => {
                 let Some(whole) = whole else { continue };
                 // Raw mode would leave each line where the last one ended.
@@ -377,7 +379,7 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
                 let _ = stderr.flush();
                 if crossterm::terminal::enable_raw_mode().is_err() {
                     let _ = writeln!(stderr, "no (cannot read the terminal)");
-                    return Answer::No;
+                    return (Answer::No, None);
                 }
                 // Only a key pressed after all of it was shown answers.
                 discard_typed_ahead();
@@ -395,7 +397,134 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
             Answer::No => "no",
         }
     );
-    answer
+    (answer, None)
+}
+
+/// Reads one line in raw mode, up to Enter. `None` when the person left it
+/// empty, or left it with Escape or Ctrl+C: the no stands without words.
+fn read_words(stderr: &mut std::io::Stderr, stop: &AtomicBool) -> Option<String> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut words = String::new();
+    while let Some(key) = next_key(stop) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => {
+                let words = words.trim();
+                return (!words.is_empty()).then(|| words.to_string());
+            }
+            KeyCode::Esc => return None,
+            KeyCode::Char('c' | 'd') if control => return None,
+            KeyCode::Backspace => {
+                if let Some(c) = words.pop() {
+                    let cells = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                    let back = "\u{8} \u{8}".repeat(cells);
+                    let _ = write!(stderr, "{back}");
+                }
+            }
+            KeyCode::Char(c) if !control && !c.is_control() => {
+                words.push(c);
+                let _ = write!(stderr, "{c}");
+            }
+            _ => {}
+        }
+        let _ = stderr.flush();
+    }
+    None
+}
+
+/// The next key pressed, or `None` when `stop` is set or the terminal
+/// cannot be read.
+fn next_key(stop: &AtomicBool) -> Option<crossterm::event::KeyEvent> {
+    use crossterm::event::{self, Event, KeyEventKind};
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match event::poll(Duration::from_millis(100)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => return None,
+        }
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => return Some(key),
+            _ => {}
+        }
+    }
+}
+
+/// Shows a project's instruction file on the controlling terminal and waits
+/// for a key. Without a terminal to read, the file is left for later.
+pub(super) async fn ask_about_file(file: FileQuestion) -> Said {
+    let stop = Arc::new(AtomicBool::new(false));
+    let _release = StopOnDrop(Arc::clone(&stop));
+    let reader = Arc::clone(&stop);
+    let read = tokio::task::spawn_blocking(move || read_word(&file, &reader));
+    read.await.unwrap_or(Said::Later)
+}
+
+fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut stderr = std::io::stderr();
+    let keys = if file.whole.is_some() {
+        "  Use it? [y] yes   [n] leave it out   [esc] later   [w] show the whole file  "
+    } else {
+        "  Use it? [y] yes   [n] leave it out   [esc] later  "
+    };
+    let _ = write!(stderr, "\n  AGENTS.md {}\n", file.why);
+    for place in &file.places {
+        let _ = writeln!(stderr, "    {place}");
+    }
+    for line in &file.text {
+        let _ = writeln!(stderr, "    | {line}");
+    }
+    if file.whole.is_some() {
+        let _ = writeln!(stderr, "    This is not all of it.");
+    }
+    let _ = write!(stderr, "{keys}");
+    let _ = stderr.flush();
+
+    if crossterm::terminal::enable_raw_mode().is_err() {
+        let _ = writeln!(stderr, "later (cannot read the terminal)");
+        return Said::Later;
+    }
+    discard_typed_ahead();
+    let said = loop {
+        let Some(key) = next_key(stop) else {
+            break Said::Later;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => break Said::Later,
+            KeyCode::Char('c' | 'd') if control => break Said::Later,
+            KeyCode::Char(_) if control => {}
+            KeyCode::Char('y' | 'Y') => break Said::Use,
+            KeyCode::Char('n' | 'N') => break Said::LeaveOut,
+            KeyCode::Char('w' | 'W') => {
+                let Some(whole) = &file.whole else { continue };
+                // Raw mode would leave each line where the last one ended.
+                let _ = crossterm::terminal::disable_raw_mode();
+                let _ = writeln!(stderr, "whole file\n");
+                for line in whole {
+                    let _ = writeln!(stderr, "    | {line}");
+                }
+                let _ = write!(stderr, "\n{keys}");
+                let _ = stderr.flush();
+                if crossterm::terminal::enable_raw_mode().is_err() {
+                    let _ = writeln!(stderr, "later (cannot read the terminal)");
+                    return Said::Later;
+                }
+                // Only a key pressed after all of it was shown answers.
+                discard_typed_ahead();
+            }
+            _ => {}
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = writeln!(stderr, "\n  {}", outcome(said, file.answered));
+    said
 }
 
 #[cfg(test)]

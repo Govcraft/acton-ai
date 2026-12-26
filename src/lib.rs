@@ -103,6 +103,7 @@ pub mod prompt;
 pub mod providers;
 pub mod record;
 pub mod safe_defaults;
+pub mod session;
 pub mod shell;
 pub use prompt::portable;
 pub mod stream;
@@ -209,8 +210,8 @@ pub mod prelude {
         DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
         LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
         LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, ProviderConfig,
-        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
-        RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField,
+        ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,
@@ -225,8 +226,8 @@ pub mod prelude {
         ListSessions, LoadCheckpoint, LoadMemories, MemoriesLoaded, Memory, MemorySearchResults,
         MemoryStore, MemoryStoreMetrics, MemoryStoreMetricsSnapshot, MemoryStored,
         OperationCompleted, PersistenceConfig, PersistenceError, ResolveSession, SaveCheckpoint,
-        ScoredMemory, SearchMemories, SessionCreated, SessionInfo, SessionList, SessionResolved,
-        StoreMemory, StubEmbeddingProvider, TouchSession, TruncationStrategy,
+        ScoredMemory, SearchMemories, SessionCreated, SessionDeleted, SessionInfo, SessionList,
+        SessionResolved, StoreMemory, StubEmbeddingProvider, TouchSession, TruncationStrategy,
         UpdateSessionMetadata,
     };
     pub use crate::messages::*;

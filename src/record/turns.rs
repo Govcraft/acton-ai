@@ -13,6 +13,7 @@ use crate::audit::ContextSource;
 use crate::config::keeper::{ConfigNow, ReadConfig};
 use crate::config::ApprovalMode;
 use crate::facade::ActonAI;
+use crate::memory::SessionDeleted;
 use crate::messages::StopReason;
 use crate::policy::Decider;
 use crate::record::meta::{
@@ -70,7 +71,10 @@ impl RecordsConfig {
 #[acton_message]
 #[non_exhaustive]
 pub struct KeepConversation {
-    /// The conversation. Its records are in the folder of this name.
+    /// The conversation, by the ID its messages are saved under: the
+    /// session's when it has one, and
+    /// [`Conversation::id`](crate::conversation::Conversation::id)
+    /// otherwise. Its records are in the folder of this name.
     pub conversation: ConversationId,
     /// The folder its tools work in.
     pub workspace: PathBuf,
@@ -399,6 +403,18 @@ impl RecordKept {
     }
 }
 
+/// A session was deleted, and this became of the records of its
+/// conversation. Broadcast. Tell the person when they could not all be
+/// removed: what is left still holds what was said.
+#[acton_message]
+#[non_exhaustive]
+pub struct RecordsRemoved {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// How many there were, or why they are not all gone.
+    pub result: Result<usize, RecordsError>,
+}
+
 /// Asks for the records of a conversation, kept or not. Answered with
 /// [`RecordsListed`].
 #[acton_message]
@@ -524,6 +540,13 @@ pub enum RecordsErrorKind {
         /// Why.
         why: String,
     },
+    /// The records of a deleted session could not all be removed.
+    NotRemoved {
+        /// The folder that is left.
+        folder: PathBuf,
+        /// Why.
+        why: String,
+    },
     /// A stored record could not be read.
     NotRead {
         /// The file.
@@ -549,6 +572,9 @@ impl std::fmt::Display for RecordsError {
             RecordsErrorKind::NotBegun => f.write_str("the turn is not being recorded"),
             RecordsErrorKind::NotTaken { why } | RecordsErrorKind::NotWritten { why } => {
                 f.write_str(why)
+            }
+            RecordsErrorKind::NotRemoved { folder, why } => {
+                write!(f, "'{}' could not be removed: {why}", folder.display())
             }
             RecordsErrorKind::NotRead { file, why } => {
                 write!(f, "'{}' could not be read: {why}", file.display())
@@ -610,6 +636,9 @@ impl std::error::Error for RecordsError {}
 /// conversation they belong to. A conversation that is kept by this actor or
 /// by another program is spared, for as long as it is.
 ///
+/// When a `MemoryStore` of the same runtime deletes a session, the records
+/// of its conversation are removed too, and [`RecordsRemoved`] is broadcast.
+///
 /// # Several conversations at once
 ///
 /// No handler waits for a disk, a service or a person. Each turn has its own
@@ -640,6 +669,8 @@ struct Kept {
     last_kept: Option<RecordKept>,
     /// Who asked to let go, once nothing is being written.
     leaving: Vec<OutboundEnvelope>,
+    /// Whether its session was deleted, and its records go with it.
+    deleted: bool,
 }
 
 /// One turn, from the request for its recorder to its last write.
@@ -649,7 +680,7 @@ struct Turn {
     stage: Stage,
     /// Who decided each of its calls, by the call's ID, as the approval
     /// desk said.
-    answered: HashMap<String, DecidedBy>,
+    answered: HashMap<String, Ruled>,
     /// Who asked to hear when its record is written.
     waiting: Vec<OutboundEnvelope>,
 }
@@ -693,6 +724,14 @@ struct Began {
     asked: OutboundEnvelope,
 }
 
+/// What the approval desk said of one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ruled {
+    by: DecidedBy,
+    /// What the person said with their no.
+    words: Option<String>,
+}
+
 /// Asks who decided the calls of a turn that is over. Sent by the turn's
 /// own task once everything the desk said has been delivered, so the answer
 /// is complete.
@@ -710,7 +749,7 @@ impl Request for WhoDecided {
 #[acton_message]
 #[derive(Default)]
 struct Decided {
-    calls: HashMap<String, DecidedBy>,
+    calls: HashMap<String, Ruled>,
 }
 
 /// Leaves the setup of a turn that is over, and asks for the one before.
@@ -762,6 +801,7 @@ impl TurnRecords {
         records.model.shelf = shelf;
         // Before it starts, so that no answer is missed.
         records.handle().subscribe::<CallAnswered>().await;
+        records.handle().subscribe::<SessionDeleted>().await;
 
         records.mutate_on_sync::<KeepConversation>(|actor, ctx| {
             open(actor, ctx.message().clone(), ctx.reply_envelope());
@@ -864,6 +904,12 @@ impl TurnRecords {
                 actor.handle().tracker().spawn(left.finish());
             }
         });
+        records.mutate_on_sync::<SessionDeleted>(|actor, ctx| {
+            let conversation = &ctx.message().conversation;
+            if let Some(left) = actor.model.deleted(conversation) {
+                actor.handle().tracker().spawn(left.finish());
+            }
+        });
         records.act_on_sync::<ListRecords>(|actor, ctx| {
             let conversation = ctx.message().conversation.clone();
             let folder = actor.model.folder_of(&conversation);
@@ -927,6 +973,8 @@ struct Left {
     /// Turns that did not end first.
     turns: Vec<Turn>,
     asked: Vec<OutboundEnvelope>,
+    /// Whom to tell what became of the records, when they are to go.
+    remove: Option<BrokerRef>,
 }
 
 impl Left {
@@ -937,6 +985,7 @@ impl Left {
             mark,
             turns,
             asked,
+            remove,
         } = self;
         for turn in turns {
             for who in turn.waiting {
@@ -951,7 +1000,24 @@ impl Left {
                 recording.abandon().await;
             }
         }
-        if let Some(mark) = mark {
+        if let Some(broker) = remove {
+            let at = folder.clone();
+            let removed = off_thread(move || shelf::remove(&at, mark.as_deref())).await;
+            let result = match removed {
+                Ok(Ok(removed)) => Ok(removed),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(why) => Err(why),
+            };
+            let result = result
+                .map_err(|why| RecordsError::new(RecordsErrorKind::NotRemoved { folder, why }));
+            let conversation = conversation.clone();
+            broker
+                .broadcast(RecordsRemoved {
+                    conversation,
+                    result,
+                })
+                .await;
+        } else if let Some(mark) = mark {
             let _ = off_thread(move || shelf::leave(&folder, &mark)).await;
         }
         for who in asked {
@@ -983,6 +1049,7 @@ impl Keeping {
                 turns: HashMap::new(),
                 last_kept: None,
                 leaving: Vec::new(),
+                deleted: false,
             });
         kept.about = opened.about.clone();
         // Marked by an earlier request already, unless that failed.
@@ -1002,7 +1069,7 @@ impl Keeping {
         let kept = self
             .kept
             .get_mut(&began.conversation)
-            .filter(|kept| kept.leaving.is_empty())
+            .filter(|kept| kept.leaving.is_empty() && !kept.deleted)
             .ok_or(RecordsError::new(RecordsErrorKind::ConversationNotKept))?;
         if kept.turns.contains_key(&began.turn) {
             return Err(RecordsError::new(RecordsErrorKind::AlreadyBegun));
@@ -1043,7 +1110,13 @@ impl Keeping {
             .values_mut()
             .find_map(|kept| kept.turns.get_mut(&answered.turn));
         if let Some(turn) = turn {
-            turn.answered.insert(answered.call.clone(), answered.by);
+            turn.answered.insert(
+                answered.call.clone(),
+                Ruled {
+                    by: answered.by,
+                    words: answered.words.clone(),
+                },
+            );
         }
     }
 
@@ -1068,7 +1141,7 @@ impl Keeping {
         }
     }
 
-    fn who_decided(&mut self, about: &WhoDecided) -> HashMap<String, DecidedBy> {
+    fn who_decided(&mut self, about: &WhoDecided) -> HashMap<String, Ruled> {
         self.turn(&about.conversation, &about.turn)
             .map(|turn| std::mem::take(&mut turn.answered))
             .unwrap_or_default()
@@ -1130,14 +1203,38 @@ impl Keeping {
             mark: None,
             turns: Vec::new(),
             asked: vec![asked],
+            remove: None,
         })
+    }
+
+    /// The conversation's session was deleted: it is let go of, and its
+    /// records are removed once none is on its way to the disk.
+    fn deleted(&mut self, conversation: &ConversationId) -> Option<Left> {
+        if let Some(kept) = self.kept.get_mut(conversation) {
+            kept.deleted = true;
+            return self.leave_if_ready(conversation);
+        }
+        Some(Left {
+            conversation: conversation.clone(),
+            folder: self.folder_of(conversation),
+            mark: None,
+            turns: Vec::new(),
+            asked: Vec::new(),
+            remove: self.broker(),
+        })
+    }
+
+    fn broker(&self) -> Option<BrokerRef> {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.ai.runtime().broker())
     }
 
     /// Takes out a conversation that is to be let go of and has no record
     /// on its way to the disk.
     fn leave_if_ready(&mut self, conversation: &ConversationId) -> Option<Left> {
         self.kept.get(conversation).filter(|kept| {
-            !kept.leaving.is_empty()
+            (kept.deleted || !kept.leaving.is_empty())
                 && !kept
                     .turns
                     .values()
@@ -1150,6 +1247,7 @@ impl Keeping {
             mark: kept.mark,
             turns: kept.turns.into_values().collect(),
             asked: kept.leaving,
+            remove: kept.deleted.then(|| self.broker()).flatten(),
         })
     }
 }
@@ -1434,11 +1532,13 @@ impl Runtime {
 /// a desk, by the application's own hook.
 fn say_who_decided(
     record: &mut RunRecord,
-    answered: &HashMap<String, DecidedBy>,
+    answered: &HashMap<String, Ruled>,
     desk: Option<&Approvals>,
 ) {
     for call in &mut record.tool_calls {
-        call.answered = answered.get(&call.id).copied().or_else(|| {
+        let ruled = answered.get(&call.id);
+        call.words = ruled.and_then(|ruled| ruled.words.clone());
+        call.answered = ruled.map(|ruled| ruled.by).or_else(|| {
             let decider = Decider::named(&call.decided_by)?;
             let program = decider == Decider::Callback && desk.is_none();
             receipt::by_rule(decider).or(program.then_some(DecidedBy::Program))
