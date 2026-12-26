@@ -9,6 +9,7 @@
 //! - [`MemoryStore`]: Actor that manages all database operations asynchronously
 //! - [`FactStore`]: Actor that keeps what is known about projects, in a file
 //!   several applications share
+//! - [`ProjectMemory`]: Actor that owns what one chat's model was told of them
 //! - [`PersistenceConfig`]: Configuration for database connections
 //! - [`AgentStateSnapshot`]: Serializable agent state for persistence
 //! - [`Embedding`]: Vector embeddings for semantic memory search
@@ -61,9 +62,11 @@ mod error;
 mod fact_file;
 mod fact_store;
 mod fact_tools;
+mod fact_watch;
 pub mod facts;
 pub mod note;
 pub mod persistence;
+mod project_memory;
 mod store;
 
 // Re-export compaction types
@@ -135,17 +138,24 @@ pub use store::{
 pub use claims::{claims_a_change_it_did_not_make, says_memory_changed, MEMORY_UNCHANGED_NOTE};
 pub use fact_file::FactStoreConfig;
 pub use fact_store::{
-    EraseFactHistory, ErasedHistory, FactEventList, FactForgotten, FactHistoryErased, FactList,
-    FactProjectList, FactSaved, FactStore, FactUpdated, ForgetFact, ListFactEvents,
-    ListFactProjects, ListFacts, SaveFact, UpdateFact,
+    ChangesFound, ChangesSince, EraseFactHistory, ErasedHistory, FactChanges, FactEventList,
+    FactForgotten, FactHistoryErased, FactList, FactPosition, FactProjectList, FactSaved,
+    FactStore, FactUpdated, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, SaveFact,
+    UpdateFact,
 };
 pub use fact_tools::{
     changed_nothing, MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL,
     MEMORY_UPDATE_TOOL, MEMORY_WRITE_TOOLS,
 };
+pub use fact_watch::{FactWatch, ProjectMemoryChanged};
 pub use facts::{
     Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin, FactSource,
     NewFact, PromptFacts, SavedFact,
+};
+pub(crate) use project_memory::{changes_noted, MEMORY_REPLY};
+pub use project_memory::{
+    CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryNews, MemoryTold,
+    NewsForTurn, NewsFound, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
 
 // Re-export memory graph types

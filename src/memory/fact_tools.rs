@@ -7,27 +7,21 @@
 //! the run record, and shown on the chat screen, like a call to any other
 //! tool.
 //!
-//! A tool owns nothing. Each call is one request to the
-//! [`FactStore`](super::FactStore) actor, which is the one writer of
-//! facts, and the answer is what the model is told. The project and the
-//! session are fixed when the tools are made, so a model cannot save into
-//! another project or under another session's name by passing an argument.
+//! A tool owns nothing. Each call is one request to the chat's
+//! [`ProjectMemory`](super::ProjectMemory) actor, and the answer is what the
+//! model is told. The project and the session are that actor's and fixed when
+//! it starts, so a model cannot save into another project or under another
+//! session's name by passing an argument.
 
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
-use crate::memory::fact_store::{ForgetFact, ListFacts, SaveFact, UpdateFact};
-use crate::memory::facts::{
-    find_fact, says_nearly_the_same, search_facts, Fact, FactAuthor, FactChange, FactError,
-    NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
-};
-use crate::memory::persistence::BUSY_WAIT;
-use crate::memory::store::SessionTurnNow;
+use crate::memory::facts::{Fact, FactChange, FactError, MAX_FACT_CHARS, MAX_FACT_TAGS};
+use crate::memory::project_memory::{Call, CallMemory, Did, MEMORY_REPLY};
 use crate::messages::ToolDefinition;
 use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use acton_reactive::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 /// The tool that saves a fact.
 pub const MEMORY_SAVE_TOOL: &str = "memory_save";
@@ -48,52 +42,19 @@ const DEFAULT_SEARCH_LIMIT: usize = 10;
 /// The most facts one search returns.
 const MAX_SEARCH_LIMIT: usize = 25;
 
-/// How long the store gets to answer. A write waits up to [`BUSY_WAIT`] for
-/// another process to let go of the database, so the tool waits a little
-/// longer than that before it reports that nothing came back.
-const STORE_REPLY: Duration = Duration::from_secs(BUSY_WAIT.as_secs().saturating_add(5));
-
-/// The memory tools of one chat: which store they ask, and the project and
-/// session they act for.
+/// The memory tools of one chat, which send the model's calls to the chat's
+/// [`ProjectMemory`](super::ProjectMemory).
 #[derive(Debug, Clone)]
 pub struct MemoryTools {
-    store: ActorHandle,
-    project: String,
-    session: String,
-    app: Option<String>,
-    sessions: Option<ActorHandle>,
+    memory: ActorHandle,
 }
 
 impl MemoryTools {
-    /// Tools that keep the facts of `project` in `store`, a
-    /// [`FactStore`](super::FactStore), on behalf of the chat saved as
-    /// `session`.
+    /// Tools that send their calls to `memory`, the
+    /// [`ProjectMemory`](super::ProjectMemory) of the chat they are for.
     #[must_use]
-    pub fn new(store: ActorHandle, project: impl Into<String>, session: impl Into<String>) -> Self {
-        Self {
-            store,
-            project: project.into(),
-            session: session.into(),
-            app: None,
-            sessions: None,
-        }
-    }
-
-    /// Has each fact say that it was saved in the application `app`.
-    /// Applications share a project's facts, and each can have a chat of the
-    /// same name.
-    #[must_use]
-    pub fn in_app(mut self, app: impl Into<String>) -> Self {
-        self.app = Some(app.into());
-        self
-    }
-
-    /// Has each fact name the turn it was saved in, as `sessions`, the
-    /// [`MemoryStore`](super::MemoryStore) that keeps the chat, counts it.
-    #[must_use]
-    pub fn counting_turns_in(mut self, sessions: ActorHandle) -> Self {
-        self.sessions = Some(sessions);
-        self
+    pub const fn new(memory: ActorHandle) -> Self {
+        Self { memory }
     }
 
     /// Gives a conversation the four tools.
@@ -112,58 +73,16 @@ impl MemoryTools {
             .with_tool_executor(forget_definition(), ForgetTool(self))
     }
 
-    async fn author(&self) -> FactAuthor {
-        let mut author = FactAuthor::model(self.session.clone()).at_turn(self.turn().await);
-        author.app.clone_from(&self.app);
-        author
-    }
-
-    /// The turn the chat is in. A fact is worth saving without it, so no
-    /// answer is not a failure.
-    async fn turn(&self) -> Option<u32> {
-        let request = SessionTurnNow {
-            name: self.session.clone(),
-        };
-        let sessions = self.sessions.as_ref()?;
-        let counted = sessions.ask_with_timeout(request, STORE_REPLY).await.ok()?;
-        counted.result.ok()?
-    }
-
-    /// The fact a reference names, as it stands. `None` when there is no
-    /// such fact or the store did not say: the change that follows gives
-    /// the model the reason.
-    async fn before(&self, reference: &str) -> Option<Fact> {
-        let request = ListFacts {
-            project: self.project.clone(),
-        };
-        let held = self
-            .store
-            .ask_with_timeout(request, STORE_REPLY)
+    async fn call(&self, call: Call) -> Result<Did, FactError> {
+        let called = self
+            .memory
+            .ask_with_timeout(CallMemory { call }, MEMORY_REPLY);
+        called
             .await
-            .ok()?
-            .result
-            .ok()?;
-        find_fact(&held, reference).ok().cloned()
-    }
-
-    /// The project's fact that says nearly what `content` says in other
-    /// words, when there is one. A fact with the very same text is not
-    /// one: the store answers that itself.
-    async fn says_nearly(&self, content: &str) -> Option<Fact> {
-        let request = ListFacts {
-            project: self.project.clone(),
-        };
-        let held = self
-            .store
-            .ask_with_timeout(request, STORE_REPLY)
-            .await
-            .ok()?
-            .result
-            .ok()?;
-        held.into_iter().find(|fact| {
-            !fact.content.eq_ignore_ascii_case(content.trim())
-                && says_nearly_the_same(&fact.content, content)
-        })
+            .map_err(|error| FactError::Unanswered {
+                reason: error.to_string(),
+            })?
+            .outcome
     }
 }
 
@@ -222,9 +141,9 @@ fn refused(tool: &'static str, error: &FactError) -> ToolError {
     ToolError::execution_failed(tool, error.to_string())
 }
 
-/// The store did not answer in time, or is gone.
-fn unanswered(tool: &'static str, error: &impl std::fmt::Display) -> ToolError {
-    ToolError::execution_failed(tool, format!("the memory store did not answer: {error}"))
+/// The memory answered another call than was asked. It does not.
+fn mixed_up(tool: &'static str) -> ToolError {
+    ToolError::execution_failed(tool, "the memory store answered another call")
 }
 
 fn arguments<T: for<'de> Deserialize<'de>>(
@@ -288,44 +207,22 @@ impl ToolExecutorTrait for SaveTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
-            let args: SaveArgs = arguments(MEMORY_SAVE_TOOL, args)?;
-            // The same thing in other words would be a second fact. The
-            // one that is there is shown instead, for the model to correct
-            // if the new wording is the better one.
-            if let Some(near) = tools.says_nearly(&args.content).await {
-                let mut answer = told(&near);
-                if let Value::Object(map) = &mut answer {
-                    map.insert("result".to_string(), json!(NEARLY_SAVED));
-                    map.insert("next".to_string(), json!(NEARLY_SAVED_NEXT));
+            let SaveArgs { content, tags } = arguments(MEMORY_SAVE_TOOL, args)?;
+            let (fact, result, next) = match tools.call(Call::Save { content, tags }).await {
+                Ok(Did::Saved(saved)) if saved.created => (saved.fact, "saved", None),
+                Ok(Did::Saved(saved)) => (saved.fact, ALREADY_SAVED, None),
+                Err(FactError::NearlySaved { fact }) => {
+                    (*fact, NEARLY_SAVED, Some(NEARLY_SAVED_NEXT))
                 }
-                return Ok(answer);
-            }
-            let request = SaveFact {
-                fact: NewFact {
-                    project: tools.project.clone(),
-                    content: args.content,
-                    tags: args.tags,
-                    author: tools.author().await,
-                },
+                Ok(_) => return Err(mixed_up(MEMORY_SAVE_TOOL)),
+                Err(error) => return Err(refused(MEMORY_SAVE_TOOL, &error)),
             };
-            let saved = tools
-                .store
-                .ask_with_timeout(request, STORE_REPLY)
-                .await
-                .map_err(|e| unanswered(MEMORY_SAVE_TOOL, &e))?
-                .result
-                .map_err(|e| refused(MEMORY_SAVE_TOOL, &e))?;
-
-            let mut answer = told(&saved.fact);
+            let mut answer = told(&fact);
             if let Value::Object(map) = &mut answer {
-                map.insert(
-                    "result".to_string(),
-                    json!(if saved.created {
-                        "saved"
-                    } else {
-                        ALREADY_SAVED
-                    }),
-                );
+                map.insert("result".to_string(), json!(result));
+                if let Some(next) = next {
+                    map.insert("next".to_string(), json!(next));
+                }
             }
             Ok(answer)
         })
@@ -390,29 +287,25 @@ impl ToolExecutorTrait for SearchTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
-            let args: SearchArgs = arguments(MEMORY_SEARCH_TOOL, args)?;
-            let limit = args
-                .limit
+            let SearchArgs { query, tags, limit } = arguments(MEMORY_SEARCH_TOOL, args)?;
+            let limit = limit
                 .unwrap_or(DEFAULT_SEARCH_LIMIT)
                 .clamp(1, MAX_SEARCH_LIMIT);
-            let facts = tools
-                .store
-                .ask_with_timeout(
-                    ListFacts {
-                        project: tools.project.clone(),
-                    },
-                    STORE_REPLY,
-                )
+            let search = Call::Search { query, tags, limit };
+            let Did::Found {
+                facts,
+                saved_in_project,
+            } = tools
+                .call(search)
                 .await
-                .map_err(|e| unanswered(MEMORY_SEARCH_TOOL, &e))?
-                .result
-                .map_err(|e| refused(MEMORY_SEARCH_TOOL, &e))?;
-
-            let found = search_facts(&facts, &args.query, &args.tags, limit);
+                .map_err(|error| refused(MEMORY_SEARCH_TOOL, &error))?
+            else {
+                return Err(mixed_up(MEMORY_SEARCH_TOOL));
+            };
             Ok(json!({
-                "facts": found.iter().map(|fact| told(fact)).collect::<Vec<_>>(),
-                "found": found.len(),
-                "saved_in_project": facts.len(),
+                "facts": facts.iter().map(told).collect::<Vec<_>>(),
+                "found": facts.len(),
+                "saved_in_project": saved_in_project,
             }))
         })
     }
@@ -474,30 +367,17 @@ impl ToolExecutorTrait for UpdateTool {
         let tools = self.0.clone();
         Box::pin(async move {
             let args: UpdateArgs = arguments(MEMORY_UPDATE_TOOL, args)?;
-            // What the fact says now, for the hint below. Only a new text
-            // can leave a tag behind, so only then is it looked up. Another
-            // writer between this and the change costs the hint, no more.
-            let before = match &args.content {
-                Some(_) => tools.before(&args.id).await,
-                None => None,
+            let UpdateArgs { id, content, tags } = args;
+            let call = Call::Update {
+                reference: id,
+                change: FactChange { content, tags },
             };
-            let request = UpdateFact {
-                project: tools.project.clone(),
-                reference: args.id,
-                expected_revision: None,
-                change: FactChange {
-                    content: args.content,
-                    tags: args.tags,
-                },
-                author: tools.author().await,
+            let updated = tools.call(call).await;
+            let Did::Updated { before, fact } =
+                updated.map_err(|error| refused(MEMORY_UPDATE_TOOL, &error))?
+            else {
+                return Err(mixed_up(MEMORY_UPDATE_TOOL));
             };
-            let fact = tools
-                .store
-                .ask_with_timeout(request, STORE_REPLY)
-                .await
-                .map_err(|e| unanswered(MEMORY_UPDATE_TOOL, &e))?
-                .result
-                .map_err(|e| refused(MEMORY_UPDATE_TOOL, &e))?;
 
             let mut answer = told(&fact);
             if let Value::Object(map) = &mut answer {
@@ -557,21 +437,13 @@ impl ToolExecutorTrait for ForgetTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
-            let args: ForgetArgs = arguments(MEMORY_FORGET_TOOL, args)?;
-            let request = ForgetFact {
-                project: tools.project.clone(),
-                reference: args.id,
-                expected_revision: None,
-                author: tools.author().await,
+            let ForgetArgs { id } = arguments(MEMORY_FORGET_TOOL, args)?;
+            let forgotten = tools.call(Call::Forget { reference: id }).await;
+            let Did::Forgotten(fact) =
+                forgotten.map_err(|error| refused(MEMORY_FORGET_TOOL, &error))?
+            else {
+                return Err(mixed_up(MEMORY_FORGET_TOOL));
             };
-            let fact = tools
-                .store
-                .ask_with_timeout(request, STORE_REPLY)
-                .await
-                .map_err(|e| unanswered(MEMORY_FORGET_TOOL, &e))?
-                .result
-                .map_err(|e| refused(MEMORY_FORGET_TOOL, &e))?;
-
             Ok(json!({
                 "result": "forgotten",
                 "id": fact.handle(),
@@ -592,6 +464,7 @@ mod tests {
     use crate::memory::facts::{FactAction, FactOrigin};
     use crate::memory::{
         CreateSession, FactStore, FactStoreConfig, InitMemoryStore, MemoryStore, PersistenceConfig,
+        ProjectMemory, ProjectMemoryConfig,
     };
     use crate::prelude::ActorHost;
     use crate::types::AgentId;
@@ -606,8 +479,19 @@ mod tests {
         (host, runtime, store)
     }
 
-    fn tools(store: &ActorHandle) -> MemoryTools {
-        MemoryTools::new(store.clone(), "/work/api", "api")
+    /// The tools of the chat `api` about one project.
+    async fn tools_in(
+        runtime: &mut ActorRuntime,
+        store: &ActorHandle,
+        project: &str,
+    ) -> MemoryTools {
+        let config = ProjectMemoryConfig::new(store.clone(), project).for_session("api");
+        let memory = ProjectMemory::start(runtime, config).await;
+        MemoryTools::new(memory.expect("the facts are read"))
+    }
+
+    async fn tools(runtime: &mut ActorRuntime, store: &ActorHandle) -> MemoryTools {
+        tools_in(runtime, store, "/work/api").await
     }
 
     #[tokio::test]
@@ -622,13 +506,6 @@ mod tests {
             .expect("the store answers")
             .result
             .expect("the database opens");
-        let tool = |name: &str| {
-            SaveTool(
-                MemoryTools::new(store.clone(), "/work/api", name)
-                    .in_app("desk")
-                    .counting_turns_in(sessions.clone()),
-            )
-        };
         sessions
             .ask(CreateSession {
                 name: "api".to_string(),
@@ -643,7 +520,12 @@ mod tests {
             .expect("the session is created");
 
         for (chat, content) in [("api", "Tests need nextest"), ("gone", "CI runs on Linux")] {
-            tool(chat)
+            let config = ProjectMemoryConfig::new(store.clone(), "/work/api")
+                .in_app("desk")
+                .for_session(chat)
+                .counting_turns_in(sessions.clone());
+            let memory = ProjectMemory::start(&mut runtime, config).await;
+            SaveTool(MemoryTools::new(memory.expect("the facts are read")))
                 .execute(json!({ "content": content }))
                 .await
                 .expect("the fact saves");
@@ -673,7 +555,7 @@ mod tests {
     #[tokio::test]
     async fn a_correction_says_the_tags_were_kept_only_when_it_left_them() {
         let (_host, mut runtime, store) = started().await;
-        let tools = tools(&store);
+        let tools = tools(&mut runtime, &store).await;
         let id = SaveTool(tools.clone())
             .execute(json!({ "content": "The next release is Blue Heron", "tags": ["blue-heron"] }))
             .await
@@ -732,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn a_saved_fact_is_found_changed_and_forgotten_through_the_tools() {
         let (_host, mut runtime, store) = started().await;
-        let tools = tools(&store);
+        let tools = tools(&mut runtime, &store).await;
 
         let saved = SaveTool(tools.clone())
             .execute(json!({ "content": "Tests need cargo test", "tags": ["Testing"] }))
@@ -805,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn saving_a_fact_in_other_words_points_at_the_one_that_is_there() {
         let (_host, mut runtime, store) = started().await;
-        let tool = SaveTool(tools(&store));
+        let tool = SaveTool(tools(&mut runtime, &store).await);
 
         let first = tool
             .execute(json!({ "content": "The user always tests with cargo nextest" }))
@@ -830,7 +712,7 @@ mod tests {
             .unwrap();
         assert_eq!(other["result"], "saved");
 
-        let held = SearchTool(tools(&store))
+        let held = SearchTool(tools(&mut runtime, &store).await)
             .execute(Value::Null)
             .await
             .unwrap();
@@ -842,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn saving_the_same_fact_again_says_so_and_adds_nothing() {
         let (_host, mut runtime, store) = started().await;
-        let tool = SaveTool(tools(&store));
+        let tool = SaveTool(tools(&mut runtime, &store).await);
 
         let first = tool
             .execute(json!({ "content": "The release is cut from main" }))
@@ -863,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_tells_the_model_what_to_do_instead() {
         let (_host, mut runtime, store) = started().await;
-        let tools = tools(&store);
+        let tools = tools(&mut runtime, &store).await;
 
         let long = SaveTool(tools.clone())
             .execute(json!({ "content": "x".repeat(MAX_FACT_CHARS + 1) }))
@@ -898,8 +780,8 @@ mod tests {
     #[tokio::test]
     async fn tools_of_one_project_cannot_reach_another_projects_facts() {
         let (_host, mut runtime, store) = started().await;
-        let api = tools(&store);
-        let web = MemoryTools::new(store.clone(), "/work/web", "api");
+        let api = tools(&mut runtime, &store).await;
+        let web = tools_in(&mut runtime, &store, "/work/web").await;
 
         let saved = SaveTool(api)
             .execute(json!({ "content": "The API listens on port 8080" }))
@@ -926,7 +808,7 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_is_gone_is_reported_and_not_waited_on_forever() {
         let (_host, mut runtime, store) = started().await;
-        let tool = SearchTool(tools(&store));
+        let tool = SearchTool(tools(&mut runtime, &store).await);
         store.stop().await.expect("the store stops");
 
         let error = tool.execute(json!({})).await.unwrap_err();

@@ -199,7 +199,7 @@ impl Fact {
     /// tell a project's facts apart.
     #[must_use]
     pub fn handle(&self) -> String {
-        handle_of(&self.id.to_string())
+        handle_of(&self.id)
     }
 
     /// When the fact last became what it says now.
@@ -209,9 +209,12 @@ impl Fact {
     }
 }
 
-fn handle_of(id: &str) -> String {
+/// The short reference of the fact with this ID, as [`Fact::handle`] gives
+/// it.
+pub(super) fn handle_of(id: &MemoryId) -> String {
+    let id = id.to_string();
     let start = id.len().saturating_sub(HANDLE_CHARS);
-    id.get(start..).unwrap_or(id).to_string()
+    id.get(start..).unwrap_or(&id).to_string()
 }
 
 /// A fact to save.
@@ -363,6 +366,17 @@ pub enum FactError {
         /// The fact as it reads now.
         now: Box<Fact>,
     },
+    /// A fact of the project says nearly the same in other words. Nothing
+    /// was written.
+    NearlySaved {
+        /// The fact that is there.
+        fact: Box<Fact>,
+    },
+    /// The store did not answer in time, or has stopped.
+    Unanswered {
+        /// What happened to the question.
+        reason: String,
+    },
     /// The message went to a [`MemoryStore`](super::MemoryStore). Facts are
     /// kept by a [`FactStore`](super::FactStore).
     WrongStore,
@@ -375,6 +389,17 @@ impl FactError {
         Self::Invalid {
             reason: reason.into(),
         }
+    }
+
+    /// Whether this says that a call to change a fact cannot go through as it
+    /// was made: the fact is gone, is not named clearly, or was changed since.
+    /// Nobody needs to be asked about such a call.
+    #[must_use]
+    pub const fn refuses_the_call(&self) -> bool {
+        matches!(
+            self,
+            Self::NotFound { .. } | Self::Ambiguous { .. } | Self::ChangedSince { .. }
+        )
     }
 }
 
@@ -398,10 +423,20 @@ impl fmt::Display for FactError {
             ),
             Self::ChangedSince { now } => write!(
                 f,
-                "the fact [{}] was changed since and now reads: {}",
+                "nothing was done: the fact [{}] was changed elsewhere in the meantime and now \
+                 reads: {}",
                 now.handle(),
                 now.content
             ),
+            Self::NearlySaved { fact } => write!(
+                f,
+                "not saved: the fact [{}] already says nearly the same: {}",
+                fact.handle(),
+                fact.content
+            ),
+            Self::Unanswered { reason } => {
+                write!(f, "the memory store did not answer: {reason}")
+            }
             Self::WrongStore => f.write_str(
                 "the memory store does not keep facts; send the message to a fact store",
             ),
@@ -609,6 +644,13 @@ fn bare_reference(reference: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether `reference`, as [`find_fact`] takes one, names the fact with this
+/// ID.
+pub(super) fn is_named_by(id: &MemoryId, reference: &str) -> bool {
+    let wanted = bare_reference(reference);
+    wanted.chars().count() >= MIN_REFERENCE_CHARS && id.to_string().ends_with(&wanted)
+}
+
 /// Finds the one fact a reference names.
 ///
 /// A reference is a fact's whole ID or the end of it, as short as the
@@ -626,9 +668,7 @@ pub fn find_fact<'a>(facts: &'a [Fact], reference: &str) -> Result<&'a Fact, Fac
     if wanted.chars().count() < MIN_REFERENCE_CHARS {
         return Err(not_found());
     }
-    let mut matching = facts
-        .iter()
-        .filter(|fact| fact.id.to_string().ends_with(&wanted));
+    let mut matching = facts.iter().filter(|fact| is_named_by(&fact.id, reference));
     match (matching.next(), matching.count()) {
         (None, _) => Err(not_found()),
         (Some(fact), 0) => Ok(fact),
@@ -759,7 +799,7 @@ pub struct PromptFacts {
 }
 
 /// One fact as a line of the prompt.
-fn prompt_line(fact: &Fact) -> String {
+pub(super) fn prompt_line(fact: &Fact) -> String {
     if fact.tags.is_empty() {
         format!("- [{}] {}", fact.handle(), fact.content)
     } else {
@@ -1151,6 +1191,50 @@ pub async fn list_fact_events(
     Ok(events)
 }
 
+/// Every change to a project's facts after `position`, oldest first, and how
+/// far the history goes with them. With no position there are no changes, only
+/// how far it goes now.
+///
+/// The position counts lines in the order they were committed. The ID of a
+/// line would not do: two processes make them from clocks of their own, so
+/// the later line can have the earlier ID.
+///
+/// # Errors
+///
+/// When the query fails or a stored line does not read back.
+pub(super) async fn changes_since(
+    conn: &Connection,
+    project: &str,
+    position: Option<i64>,
+) -> Result<(Vec<FactEvent>, i64), PersistenceError> {
+    let Some(position) = position else {
+        let mut rows = conn
+            .query("SELECT COALESCE(MAX(seq), 0) FROM fact_changes", ())
+            .await
+            .map_err(failed("fact_changes_since"))?;
+        let row = rows.next().await.map_err(failed("fact_changes_since"))?;
+        let last = row.map(|row| row.get(0).map_err(unreadable)).transpose()?;
+        return Ok((Vec::new(), last.unwrap_or(0)));
+    };
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT id, fact_id, {EVENT_COLUMNS}, app, seq FROM fact_changes
+                 WHERE project = ?1 AND seq > ?2 ORDER BY seq"
+            ),
+            libsql::params![project.to_string(), position],
+        )
+        .await
+        .map_err(failed("fact_changes_since"))?;
+    let mut events = Vec::new();
+    let mut last = position;
+    while let Some(row) = rows.next().await.map_err(failed("fact_changes_since"))? {
+        last = row.get(12).map_err(unreadable)?;
+        events.push(parse_event(&row)?);
+    }
+    Ok((events, last))
+}
+
 /// Makes this connection overwrite what it removes with zeros.
 ///
 /// SQLite leaves the bytes of a deleted or rewritten row in the file until
@@ -1195,14 +1279,19 @@ pub(super) async fn empty_the_log(conn: &Connection) {
 /// reads: two chats in one project cannot save past the limit between them
 /// or store the same fact twice.
 ///
+/// With `refuse_nearly_the_same`, a fact that says the same in other words is
+/// not saved either.
+///
 /// # Errors
 ///
 /// [`FactError::Invalid`] for text or tags that are not acceptable,
+/// [`FactError::NearlySaved`] when asked to look for one,
 /// [`FactError::LimitReached`] for a project that is full, and
 /// [`FactError::Store`] when the database fails.
 pub async fn save_fact(
     conn: &Connection,
     new: &NewFact,
+    refuse_nearly_the_same: bool,
     now: EventTime,
 ) -> Result<SavedFact, FactError> {
     let content = fact_text(&new.content)?;
@@ -1218,6 +1307,14 @@ pub async fn save_fact(
         return Ok(SavedFact {
             fact: same.clone(),
             created: false,
+        });
+    }
+    if let Some(near) = held
+        .iter()
+        .find(|fact| refuse_nearly_the_same && says_nearly_the_same(&fact.content, &content))
+    {
+        return Err(FactError::NearlySaved {
+            fact: Box::new(near.clone()),
         });
     }
     if held.len() >= MAX_FACTS_PER_PROJECT {
@@ -1323,7 +1420,10 @@ pub async fn update_fact(
 ///
 /// Asked inside the transaction that makes the change, so nothing can come
 /// between the question and the write.
-fn unchanged_since(fact: &Fact, expected_revision: Option<u32>) -> Result<(), FactError> {
+pub(super) fn unchanged_since(
+    fact: &Fact,
+    expected_revision: Option<u32>,
+) -> Result<(), FactError> {
     match expected_revision {
         Some(expected) if expected != fact.revision => Err(FactError::ChangedSince {
             now: Box::new(fact.clone()),
@@ -1810,7 +1910,7 @@ mod tests {
         let mut new = new_fact("Tests need  cargo nextest.", &["Testing"]);
         new.author = FactAuthor::model("api").in_app("desk").at_turn(Some(3));
 
-        let saved = save_fact(&conn, &new, at("2026-12-25T21:00:00Z"))
+        let saved = save_fact(&conn, &new, false, at("2026-12-25T21:00:00Z"))
             .await
             .expect("the fact saves");
 
@@ -1897,6 +1997,7 @@ mod tests {
         let first = save_fact(
             &conn,
             &new_fact("Tests need nextest", &[]),
+            false,
             at("2026-12-25T21:00:00Z"),
         )
         .await
@@ -1905,6 +2006,7 @@ mod tests {
         let again = save_fact(
             &conn,
             &new_fact("tests need NEXTEST", &["testing"]),
+            false,
             at("2026-12-26T09:00:00Z"),
         )
         .await
@@ -1919,12 +2021,12 @@ mod tests {
     async fn facts_belong_to_their_project() {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
-        save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
+        save_fact(&conn, &new_fact("Tests need nextest", &[]), false, now)
             .await
             .unwrap();
         let mut elsewhere = new_fact("Tests need nextest", &[]);
         elsewhere.project = "/work/web".to_string();
-        let other = save_fact(&conn, &elsewhere, now).await.unwrap();
+        let other = save_fact(&conn, &elsewhere, false, now).await.unwrap();
 
         // The same words in another project are another fact.
         assert!(other.created);
@@ -1955,6 +2057,7 @@ mod tests {
         let saved = save_fact(
             &conn,
             &new_fact("Tests need cargo test", &["testing"]),
+            false,
             at("2026-12-25T21:00:00Z"),
         )
         .await
@@ -1994,6 +2097,7 @@ mod tests {
         let saved = save_fact(
             &conn,
             &new_fact("Tests need nextest", &["testing"]),
+            false,
             at("2026-12-25T21:00:00Z"),
         )
         .await
@@ -2038,11 +2142,11 @@ mod tests {
     async fn a_fact_cannot_be_changed_into_a_copy_of_another() {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
-        let one = save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
+        let one = save_fact(&conn, &new_fact("Tests need nextest", &[]), false, now)
             .await
             .unwrap()
             .fact;
-        let two = save_fact(&conn, &new_fact("CI runs on Windows", &[]), now)
+        let two = save_fact(&conn, &new_fact("CI runs on Windows", &[]), false, now)
             .await
             .unwrap()
             .fact;
@@ -2069,10 +2173,15 @@ mod tests {
     async fn a_forgotten_fact_is_gone_with_its_tags() {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
-        let saved = save_fact(&conn, &new_fact("Tests need nextest", &["testing"]), now)
-            .await
-            .unwrap()
-            .fact;
+        let saved = save_fact(
+            &conn,
+            &new_fact("Tests need nextest", &["testing"]),
+            false,
+            now,
+        )
+        .await
+        .unwrap()
+        .fact;
 
         let person = FactAuthor::person();
         let forgotten = forget_fact(&conn, "/work/api", &saved.handle(), None, &person, now)
@@ -2099,7 +2208,7 @@ mod tests {
         let conn = database().await;
         let mut new = new_fact("Deploys go out on Fridays", &["release"]);
         new.author = FactAuthor::model("api").in_app("desk").at_turn(Some(1));
-        let saved = save_fact(&conn, &new, at("2026-12-25T21:00:00Z"))
+        let saved = save_fact(&conn, &new, false, at("2026-12-25T21:00:00Z"))
             .await
             .unwrap()
             .fact;
@@ -2172,12 +2281,12 @@ mod tests {
     async fn what_writes_nothing_adds_no_line_to_the_history() {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
-        let saved = save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
+        let saved = save_fact(&conn, &new_fact("Tests need nextest", &[]), false, now)
             .await
             .unwrap()
             .fact;
         // The same fact again, and a change that changes nothing.
-        save_fact(&conn, &new_fact("tests need nextest", &[]), now)
+        save_fact(&conn, &new_fact("tests need nextest", &[]), false, now)
             .await
             .unwrap();
         update_fact(
@@ -2204,11 +2313,16 @@ mod tests {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let person = FactAuthor::person();
-        let secret = save_fact(&conn, &new_fact("The token is hunter2", &["auth"]), now)
-            .await
-            .unwrap()
-            .fact;
-        let other = save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
+        let secret = save_fact(
+            &conn,
+            &new_fact("The token is hunter2", &["auth"]),
+            false,
+            now,
+        )
+        .await
+        .unwrap()
+        .fact;
+        let other = save_fact(&conn, &new_fact("Tests need nextest", &[]), false, now)
             .await
             .unwrap()
             .fact;
@@ -2270,13 +2384,13 @@ mod tests {
         let now = at("2026-12-25T21:00:00Z");
         let mut first = None;
         for n in 0..MAX_FACTS_PER_PROJECT {
-            let saved = save_fact(&conn, &new_fact(&format!("Fact {n}"), &[]), now)
+            let saved = save_fact(&conn, &new_fact(&format!("Fact {n}"), &[]), false, now)
                 .await
                 .unwrap();
             first.get_or_insert(saved.fact);
         }
 
-        let refused = save_fact(&conn, &new_fact("One too many", &[]), now)
+        let refused = save_fact(&conn, &new_fact("One too many", &[]), false, now)
             .await
             .unwrap_err();
         assert_eq!(
@@ -2286,7 +2400,7 @@ mod tests {
             }
         );
         // Saving what is already there is still answered, since it adds nothing.
-        assert!(save_fact(&conn, &new_fact("Fact 7", &[]), now)
+        assert!(save_fact(&conn, &new_fact("Fact 7", &[]), false, now)
             .await
             .is_ok());
 
@@ -2301,7 +2415,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            save_fact(&conn, &new_fact("One too many", &[]), now)
+            save_fact(&conn, &new_fact("One too many", &[]), false, now)
                 .await
                 .unwrap()
                 .created
@@ -2312,10 +2426,15 @@ mod tests {
     async fn a_change_decided_on_what_a_fact_no_longer_says_is_refused() {
         let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
-        let saved = save_fact(&conn, &new_fact("Deploys go out on Fridays", &[]), now)
-            .await
-            .unwrap()
-            .fact;
+        let saved = save_fact(
+            &conn,
+            &new_fact("Deploys go out on Fridays", &[]),
+            false,
+            now,
+        )
+        .await
+        .unwrap()
+        .fact;
         let id = saved.handle();
         let person = FactAuthor::person();
         let to = |text: &str| FactChange {

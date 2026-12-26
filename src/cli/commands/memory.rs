@@ -286,6 +286,7 @@ async fn add(
             tags: tags.to_vec(),
             author: person(),
         },
+        refuse_nearly_the_same: false,
     };
     let saved = ask(&desk.store, request, "save the fact")
         .await?

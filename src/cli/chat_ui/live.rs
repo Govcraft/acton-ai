@@ -34,7 +34,9 @@ use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{claims_a_change_it_did_not_make, note, ContextWindow, MEMORY_UNCHANGED_NOTE};
+use crate::memory::{
+    changes_noted, claims_a_change_it_did_not_make, note, ContextWindow, MEMORY_UNCHANGED_NOTE,
+};
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
@@ -53,7 +55,8 @@ use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
 use super::{
-    flush_new_messages, question, slash, PersistCtx, RunOptions, Sent, SettingsDesk, Turn,
+    flush_new_messages, question, slash, tell_memory_news, PersistCtx, RunOptions, Sent,
+    SettingsDesk, Turn,
 };
 use crate::cli::settings::keeper::{
     Confirm, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed, Withdraw,
@@ -972,8 +975,9 @@ struct Chat<'a> {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
-    /// Whether the model can change project memory in this chat.
-    memory: bool,
+    /// Who owns what the model was told of the project's memory, when it
+    /// can change that memory.
+    memory: Option<ActorHandle>,
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
     /// Who rules on this chat's tool calls, when anyone has to.
@@ -1078,7 +1082,7 @@ impl Chat<'_> {
                     Next::Go
                 }
                 slash::SlashAction::Clear => {
-                    self.conv.clear().await;
+                    super::clear(self.conv, self.memory.as_ref()).await;
                     last_message = None;
                     // The database keeps the earlier messages; deleting
                     // them would be a surprise. New ones start afresh.
@@ -1284,6 +1288,16 @@ impl Chat<'_> {
     ) -> Result<Next, ActonAIError> {
         let content = sent.text;
         self.screen.send(TurnBegan).await;
+        let news = tell_memory_news(
+            self.conv,
+            self.memory.as_ref(),
+            sent,
+            &self.persist,
+            &mut carried.saved,
+        );
+        if let Some(said) = news.await? {
+            self.say(vec![Line::dim(format!("  {said}"))]).await;
+        }
 
         let recording = match &self.records {
             Some(records) => Some(records.begin(content).await),
@@ -1366,7 +1380,7 @@ impl Chat<'_> {
             .collect();
         // What the turn did is known from its calls, whatever its answer
         // says of them.
-        if let (true, Some(Ok(response))) = (self.memory, &outcome) {
+        if let (Some(_), Some(Ok(response))) = (&self.memory, &outcome) {
             if claims_a_change_it_did_not_make(response) {
                 notes.push(Line::dim(format!("  {MEMORY_UNCHANGED_NOTE}")));
             }
@@ -2257,12 +2271,19 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
             let text = message.content.to_transcript();
             // A command the person ran is listed as that, without the
             // lines and words its note has for the model.
-            let ran = note::only_notes(message)
-                .then(|| note::inside(&text))
-                .and_then(|notes| notes.first()?.strip_prefix(shell::NOTE_OPENING));
-            let (who, text) = match ran {
-                Some(ran) => ("command".to_string(), ran),
-                None => (message.role.to_string(), &text[..]),
+            let notes = if note::only_notes(message) {
+                note::inside(&text)
+            } else {
+                Vec::new()
+            };
+            let ran = notes
+                .first()
+                .and_then(|noted| noted.strip_prefix(shell::NOTE_OPENING));
+            let changed = notes.first().and_then(|noted| changes_noted(noted));
+            let (who, text) = match (ran, changed) {
+                (Some(ran), _) => ("command".to_string(), ran),
+                (None, Some(changed)) => ("memory".to_string(), changed),
+                (None, None) => (message.role.to_string(), &text[..]),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))

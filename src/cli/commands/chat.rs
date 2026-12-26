@@ -10,7 +10,7 @@ use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::project::Project;
-use crate::cli::project_memory::ProjectMemory;
+use crate::cli::project_memory::MemoryUse;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::settings::keeper::{self, Reach};
 use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Source};
@@ -18,7 +18,7 @@ use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
-use crate::memory::{MemoryTools, SessionTurn};
+use crate::memory::{MemoryTools, ProjectMemoryConfig, SessionTurn};
 use crate::messages::Message;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
@@ -438,15 +438,18 @@ pub async fn execute<'a>(
     let window_tokens = window.as_ref().map(|window| window.config().max_tokens);
     let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
     let memory = if memory_wanted && window_holds_memory(window_tokens) {
-        let facts = rt.open_facts().await?;
-        let memory = ProjectMemory::load(&facts, &project, window.as_ref()).await?;
-        Some((facts, memory))
+        let config = ProjectMemoryConfig::new(rt.open_facts().await?, project.key())
+            .in_app(crate::cli::APP_NAME)
+            .for_session(&session_name)
+            .counting_turns_in(store.clone())
+            .within(window);
+        Some(rt.open_memory(config).await?)
     } else {
         None
     };
-    let (facts, memory) = memory.unzip();
+    let (project_memory, memory) = memory.unzip();
     let memory_note = match (&memory, window_tokens) {
-        (Some(memory), _) => memory.note(&crate::cli::program_name()),
+        (Some(memory), _) => crate::cli::project_memory::note(memory, &crate::cli::program_name()),
         // Left out for want of room, not because anyone turned it off:
         // say so, or facts saved earlier seem to have been lost.
         (None, Some(tokens)) if memory_wanted => Some(format!(
@@ -456,10 +459,9 @@ pub async fn execute<'a>(
         (None, _) => None,
     };
     let instructed = rt.system_prompt(&system);
-    let system_prompt = memory.as_ref().map_or_else(
-        || instructed.clone(),
-        |memory| memory.after(&instructed, true),
-    );
+    let system_prompt = memory
+        .as_ref()
+        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
 
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
@@ -567,23 +569,23 @@ pub async fn execute<'a>(
         .conversation()
         .system(system_prompt)
         .sampling(sampling)
-        .restore(history)
+        .restore(match &memory {
+            Some(told) => told.resume(history),
+            None => history,
+        })
         .with_exit_tool();
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);
     }
-    if let (Some(facts), Some(memory)) = (&facts, &memory) {
+    if let Some(memory) = &project_memory {
         // The tools act for this project and this session and nothing
-        // else. Each call is a request to the store actor, and is checked,
-        // asked about and audited like any other tool call.
-        conv = MemoryTools::new(facts.clone(), memory.project.clone(), session_name.clone())
-            .in_app(crate::cli::APP_NAME)
-            .counting_turns_in(store.clone())
-            .install(conv)?;
+        // else. Each call is a request to the chat's memory actor, and is
+        // checked, asked about and audited like any other tool call.
+        conv = MemoryTools::new(memory.clone()).install(conv)?;
         // A question about forgetting or correcting a fact shows what
         // the fact says, which the id the model gives does not.
         if let Some(approvals) = rt.approvals() {
-            approvals.show_facts_of(facts, &memory.project);
+            approvals.show_facts_of(memory);
         }
     }
     if let Some(keeper) = &keeper {
@@ -647,7 +649,7 @@ pub async fn execute<'a>(
                     directory: turns,
                     session: &session_name,
                     config_file: config_file.as_deref(),
-                    memory: memory.as_ref().map(|memory| memory.used(true)),
+                    memory: memory.as_ref().map(MemoryUse::of),
                     tool_history: conv.keeps_tool_rounds(),
                 })
             } else {
@@ -872,7 +874,7 @@ pub async fn execute<'a>(
                     suggest: defaults.suggestions.unwrap_or(true),
                     again: Some(again.clone()),
                 },
-                memory: memory.is_some(),
+                memory: project_memory.clone(),
                 context_sources: rt.context_sources(),
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,
@@ -882,7 +884,7 @@ pub async fn execute<'a>(
                     config_file: config_file.as_deref(),
                     shelf,
                     // A chat has the tools to change what is saved.
-                    memory: memory.as_ref().map(|memory| memory.used(true)),
+                    memory: memory.as_ref().map(MemoryUse::of),
                     tool_history: conv.keeps_tool_rounds(),
                 }),
             };

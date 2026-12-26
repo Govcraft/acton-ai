@@ -6,7 +6,7 @@
 use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
-use crate::cli::project_memory::ProjectMemory;
+use crate::cli::project_memory::MemoryUse;
 use crate::cli::run_record::{
     ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
     Written,
@@ -14,6 +14,7 @@ use crate::cli::run_record::{
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
 use crate::extract::{AnswerSpec, StructuredSpec};
+use crate::memory::{MemoryTold, ProjectMemoryConfig};
 use crate::prompt::PromptBuilder;
 use crate::stream::CollectedResponse;
 use crate::tools::builtins::BuiltinTools;
@@ -306,7 +307,7 @@ pub(crate) struct JobPlan {
     answer: Option<AnswerSpec>,
     max_rounds: Option<usize>,
     /// The project's facts as this job is told them, when it asked to be.
-    memory: Option<ProjectMemory>,
+    memory: Option<MemoryTold>,
     /// Which of the [tools whose answers change from day to
     /// day](crate::tools::builtins::CHANGES_BY_THE_DAY) the job named, and
     /// so has.
@@ -560,14 +561,18 @@ impl JobPlan {
             let window = rt
                 .ai
                 .context_window_for(provider.as_deref().unwrap_or(rt.ai.default_provider_name()));
-            let loaded = ProjectMemory::load(
-                &store,
-                &crate::cli::project::Project::containing(&trust.workspace),
-                window.as_ref(),
-            )
-            .await;
+            let project = crate::cli::project::Project::containing(&trust.workspace);
+            let config = ProjectMemoryConfig::new(store.clone(), project.key())
+                .within(window)
+                .read_only();
+            let opened = rt.open_memory(config).await;
+            if let Ok((memory, _)) = &opened {
+                // It has said all this run asks of it. Should it not stop
+                // now, it stops with the runtime.
+                let _stopped = memory.stop().await;
+            }
             let stopped = store.stop().await;
-            let loaded = loaded?;
+            let (_, loaded) = opened?;
             stopped.map_err(|error| {
                 CliError::request(format!("the fact store did not stop: {error}"))
             })?;
@@ -624,7 +629,7 @@ impl JobPlan {
     pub(crate) fn system_prompt_sent(&self) -> String {
         let instructed = self.rt.system_prompt(&self.system_prompt);
         match &self.memory {
-            Some(memory) => memory.after(&instructed, false),
+            Some(memory) => memory.after(&instructed),
             None => instructed,
         }
     }
@@ -688,7 +693,7 @@ impl JobPlan {
                 ran.max_tool_rounds,
                 // A job is only told the facts. It has no tool to change
                 // them.
-                self.memory.as_ref().map(|memory| memory.used(false)),
+                self.memory.as_ref().map(MemoryUse::of),
             ),
             input: ran.input,
             eval: ran.eval,

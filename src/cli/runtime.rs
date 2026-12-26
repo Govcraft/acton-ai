@@ -28,7 +28,10 @@ use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
-use crate::memory::{FactStore, FactStoreConfig, PersistenceConfig};
+use crate::memory::{
+    FactStore, FactStoreConfig, MemoryTold, PersistenceConfig, ProjectMemory, ProjectMemoryConfig,
+    WhatWasTold,
+};
 use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
@@ -570,6 +573,29 @@ impl CliRuntime {
         FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
             .await
             .map_err(|error| CliError::request(format!("project memory: {error}")))
+    }
+
+    /// Starts the actor that owns what one run's model is told of its
+    /// project's memory, and gives that.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer or cannot read the facts.
+    pub(crate) async fn open_memory(
+        &self,
+        config: ProjectMemoryConfig,
+    ) -> Result<(acton_reactive::prelude::ActorHandle, MemoryTold), CliError> {
+        use acton_reactive::prelude::ActorHandleInterface as _;
+        let failed = |error: String| CliError::request(format!("project memory: {error}"));
+        let mut runtime = self.ai.runtime().clone();
+        let memory = ProjectMemory::start(&mut runtime, config)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let told = memory
+            .ask(WhatWasTold)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok((memory, told))
     }
 
     /// Gracefully shut down the runtime.
