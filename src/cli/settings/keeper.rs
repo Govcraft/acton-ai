@@ -26,16 +26,16 @@ use tokio::sync::watch;
 use acton_reactive::prelude::*;
 use mti::prelude::*;
 
-use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
+use super::{ConversationSettings, Id, Keep, Live, Proposal, Sheet, Source, When};
 use crate::approval::desk::{Answer, Answered, Approvals};
 use crate::config::config_file;
+use crate::config::conversation::{ChosenProvider, ConversationChoice};
 use crate::config::redact::Unprinted;
 use crate::config::tool::{reason_in_full, said_back, Noes, DECLINED};
 use crate::config::{
     Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
 };
 use crate::conversation::Conversation;
-use crate::llm::SamplingParams;
 use crate::memory::{OperationCompleted, SaveSessionSettings};
 use crate::types::SettingsTicket;
 
@@ -268,14 +268,15 @@ pub(crate) struct Reach {
     pub(crate) approvals: Option<Approvals>,
     /// The chat's conversation.
     pub(crate) conversation: Option<Conversation>,
-    /// How the conversation was told to sample when it started.
-    pub(crate) sampling: SamplingParams,
+    /// What the conversation has chosen for itself, over the
+    /// configuration: what it is on, how it samples, and what of that is
+    /// kept with its session.
+    pub(crate) own: ConversationSettings,
     /// The runtime's configuration keeper, which writes every saved
     /// change to the file and announces it. `None` where nothing can be
     /// saved.
     pub(crate) config: Option<ActorHandle>,
-    /// The chat's session, and what it remembers of the settings changed
-    /// in it. `None` where nothing is kept with a session.
+    /// The chat's session. `None` where nothing is kept with a session.
     pub(crate) session: Option<Session>,
     /// What the list is made from again when the chat moves to another
     /// provider.
@@ -291,7 +292,6 @@ pub(crate) struct Session {
     /// The store that keeps the session.
     pub(crate) store: ActorHandle,
     pub(crate) name: String,
-    pub(crate) remembered: Remembered,
 }
 
 /// The ticket and the word of the runtime's configuration keeper, for a
@@ -639,11 +639,8 @@ impl Keeper {
         sheet.accept(proposal, keep);
 
         let live = proposal.live.clone();
-        match &live {
-            Some(Live::Effort(level)) => self.reach.sampling.reasoning_effort = *level,
-            Some(Live::Temperature(value)) => self.reach.sampling.temperature = *value,
-            Some(Live::Provider(name)) => self.moved_to(name),
-            Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => {}
+        if let Some(Live::Provider(name)) = &live {
+            self.moved_to(name);
         }
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
@@ -668,18 +665,24 @@ impl Keeper {
                 "From your next message this conversation is sent to {host}."
             ))
         });
-        let remember =
-            self.reach
-                .session
-                .as_mut()
-                .zip(live.as_ref())
-                .and_then(|(session, live)| {
-                    let changed = session.remembered.take(live, own);
-                    if session.remembered.provider.is_some() {
-                        session.remembered.provider_hosted_at.clone_from(&host);
-                    }
-                    changed.then(|| session.remembered.written())
-                });
+        // An approval mode is the runtime's. It is never kept with a
+        // session, and neither is anything else here.
+        let choice = match &live {
+            Some(Live::Provider(name)) => Some(ConversationChoice::Provider(Some(
+                ChosenProvider::new(name, host),
+            ))),
+            Some(Live::Effort(level)) => Some(ConversationChoice::Effort(*level)),
+            Some(Live::Temperature(value)) => Some(ConversationChoice::Temperature(*value)),
+            Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => None,
+        };
+        let changed = choice.is_some_and(|choice| {
+            if own {
+                self.reach.own.keep(choice)
+            } else {
+                self.reach.own.follow(choice)
+            }
+        });
+        let remember = (changed && self.reach.session.is_some()).then(|| self.reach.own.written());
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
         let key = sheet
             .entry(proposal.id)
@@ -949,7 +952,7 @@ fn finish(
             },
             Some(Live::Effort(_) | Live::Temperature(_)) => {
                 if let Some(conversation) = &reach.conversation {
-                    conversation.set_sampling(reach.sampling.clone()).await;
+                    conversation.set_sampling(reach.own.sampling()).await;
                 }
             }
             Some(Live::Provider(name)) => {
@@ -1267,7 +1270,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals.clone()),
             conversation: None,
-            sampling: SamplingParams::default(),
+            own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: None,
             relist: None,
@@ -1327,7 +1330,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals),
             conversation: None,
-            sampling: SamplingParams::default(),
+            own: ConversationSettings::default(),
             config: Some(ConfigKeeper::spawn(runtime, kept).await),
             session: None,
             relist: None,
@@ -1772,12 +1775,11 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals),
             conversation: None,
-            sampling: SamplingParams::default(),
+            own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: Some(Session {
                 store: store.clone(),
                 name: kept.to_string(),
-                remembered: Remembered::default(),
             }),
             relist: Some(super::super::catalog::tests::relist()),
             runtime: None,
@@ -1806,7 +1808,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: None,
             conversation: None,
-            sampling: SamplingParams::default(),
+            own: ConversationSettings::default(),
             config: None,
             session: None,
             relist: None,
@@ -2018,12 +2020,11 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: None,
             conversation: None,
-            sampling: SamplingParams::default(),
+            own: ConversationSettings::default(),
             config: Some(config_keeper(&mut runtime, &file, &folder.path().join("locks")).await),
             session: Some(Session {
                 store: silent,
                 name: "api".to_string(),
-                remembered: Remembered::default(),
             }),
             relist: None,
             runtime: None,
