@@ -40,7 +40,7 @@ fn server(variable: &str, seen: &Path) -> McpServerConfig {
 async fn launch(key: &str, server: McpServerConfig) -> (String, Vec<String>) {
     let notices = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::clone(&notices);
-    let error = ActonAI::builder()
+    let launched = ActonAI::builder()
         .app_name("mcp-env")
         .provider(
             ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "mock-model")
@@ -54,10 +54,11 @@ async fn launch(key: &str, server: McpServerConfig) -> (String, Vec<String>) {
             }
         })
         .launch()
-        .await
-        .err()
-        .expect("a script that speaks no MCP cannot be a server")
-        .to_string();
+        .await;
+    let Err(error) = launched else {
+        panic!("a script that speaks no MCP cannot be a server");
+    };
+    let error = error.to_string();
     let notices = notices.lock().unwrap().clone();
     (error, notices)
 }
