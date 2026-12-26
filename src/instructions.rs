@@ -39,15 +39,40 @@ pub enum InstructionScope {
 
 /// One discovered instruction document and its place in the merged stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InstructionLayer {
     /// Whether the document came from the project or the user.
     pub scope: InstructionScope,
     /// Absolute path from which the document was loaded.
     pub path: PathBuf,
+    /// The file that `path` leads to, when `path` is a link. Show it to a
+    /// person who is asked about the document: the text is that file's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads_to: Option<PathBuf>,
     /// The document's Markdown content.
     pub content: String,
     /// Zero-based precedence; larger values override smaller values.
     pub precedence: usize,
+}
+
+impl InstructionLayer {
+    /// A layer of a front end's own, or of a test. Discovery makes the
+    /// others.
+    #[must_use]
+    pub fn new(
+        scope: InstructionScope,
+        path: impl Into<PathBuf>,
+        content: impl Into<String>,
+        precedence: usize,
+    ) -> Self {
+        Self {
+            scope,
+            path: path.into(),
+            leads_to: None,
+            content: content.into(),
+            precedence,
+        }
+    }
 }
 
 /// An instruction file that is there and was not used.
@@ -185,15 +210,13 @@ impl AgentInstructions {
         &mut self,
         path: PathBuf,
         scope: InstructionScope,
-        read: Result<Option<String>, LeftOutReason>,
+        read: Result<Option<Opened<String>>, LeftOutReason>,
     ) {
         match read {
             Ok(None) => {}
-            Ok(Some(content)) => self.layers.push(InstructionLayer {
-                scope,
-                path,
-                content,
-                precedence: self.layers.len(),
+            Ok(Some(Opened { what, at })) => self.layers.push(InstructionLayer {
+                leads_to: at.filter(|at| *at != path),
+                ..InstructionLayer::new(scope, path, what, self.layers.len())
             }),
             Err(reason) => self.left_out.push(LeftOutInstructions {
                 scope,
@@ -219,6 +242,19 @@ impl AgentInstructions {
     #[must_use]
     pub fn layers(&self) -> &[InstructionLayer] {
         &self.layers
+    }
+
+    /// Keeps the layers that `wanted` says yes to, in their order, for a
+    /// front end that lets the person choose. The fragment, the fingerprints
+    /// and the layers are then those of the chosen files only, and of the
+    /// text that was read, not of the files as they may be by now.
+    ///
+    /// A layer that is not kept is gone from here. It is not one of the
+    /// [left-out](Self::left_out) files, which could not be used.
+    #[must_use]
+    pub fn keeping(mut self, wanted: impl FnMut(&InstructionLayer) -> bool) -> Self {
+        self.layers.retain(wanted);
+        self
     }
 
     /// Returns the instruction files that are there and were not used, each
@@ -357,6 +393,13 @@ fn directories_from_root(root: &Path, working_directory: &Path) -> Vec<PathBuf> 
     directories
 }
 
+/// Something read by way of a path, and the file that path led to.
+struct Opened<T> {
+    what: T,
+    /// `None` when it is not known.
+    at: Option<PathBuf>,
+}
+
 /// The text of the instruction file at `path`, opened by `open`, or `None`
 /// when there is no such file.
 ///
@@ -364,8 +407,8 @@ fn directories_from_root(root: &Path, working_directory: &Path) -> Vec<PathBuf> 
 /// so what was checked is what is read.
 fn read_if_present(
     path: &Path,
-    open: impl FnOnce(&Path) -> Result<File, LeftOutReason>,
-) -> Result<Option<String>, LeftOutReason> {
+    open: impl FnOnce(&Path) -> Result<Opened<File>, LeftOutReason>,
+) -> Result<Option<Opened<String>>, LeftOutReason> {
     // Asked of the entry itself: a link that leads nowhere is there, and is
     // worth a word.
     match path.symlink_metadata() {
@@ -380,7 +423,7 @@ fn read_if_present(
         }
         Err(error) => return Err(error.into()),
     }
-    let file = open(path)?;
+    let Opened { what: file, at } = open(path)?;
     if !file.metadata()?.is_file() {
         return Err(LeftOutReason::NotAFile);
     }
@@ -395,12 +438,12 @@ fn read_if_present(
         });
     }
     String::from_utf8(bytes)
-        .map(Some)
+        .map(|what| Some(Opened { what, at }))
         .map_err(|_| LeftOutReason::NotText)
 }
 
 /// Opens the user's own file, wherever a link leads.
-fn open_anywhere(path: &Path) -> Result<File, LeftOutReason> {
+fn open_anywhere(path: &Path) -> Result<Opened<File>, LeftOutReason> {
     let mut open = File::options();
     open.read(true);
     #[cfg(unix)]
@@ -413,7 +456,11 @@ fn open_anywhere(path: &Path) -> Result<File, LeftOutReason> {
     if !path.metadata()?.is_file() {
         return Err(LeftOutReason::NotAFile);
     }
-    Ok(open.open(path)?)
+    let is_link = path.symlink_metadata()?.is_symlink();
+    Ok(Opened {
+        what: open.open(path)?,
+        at: is_link.then(|| path.canonicalize().ok()).flatten(),
+    })
 }
 
 /// Opens a project's file, if what it leads to is inside `root`.
@@ -423,9 +470,12 @@ fn open_anywhere(path: &Path) -> Result<File, LeftOutReason> {
 /// no link followed. A link put in its place after the check is therefore
 /// refused and not opened.
 #[cfg(unix)]
-fn open_inside(root: &Path, path: &Path) -> Result<File, LeftOutReason> {
+fn open_inside(root: &Path, path: &Path) -> Result<Opened<File>, LeftOutReason> {
     let inside = resolved_inside(root, path)?;
-    Ok(open_steps(root, &inside)?)
+    Ok(Opened {
+        what: open_steps(root, &inside)?,
+        at: Some(root.join(inside)),
+    })
 }
 
 /// Opens `inside` from `root` one step at a time, following no link.
@@ -460,14 +510,17 @@ fn open_steps(root: &Path, inside: &Path) -> io::Result<File> {
 /// once the file is open. That finds a link that was changed in between and
 /// stayed changed, and not one that was changed back at once.
 #[cfg(not(unix))]
-fn open_inside(root: &Path, path: &Path) -> Result<File, LeftOutReason> {
+fn open_inside(root: &Path, path: &Path) -> Result<Opened<File>, LeftOutReason> {
     let target = root.join(resolved_inside(root, path)?);
     if !target.symlink_metadata()?.is_file() {
         return Err(LeftOutReason::NotAFile);
     }
     let file = File::open(&target)?;
     resolved_inside(root, &target)?;
-    Ok(file)
+    Ok(Opened {
+        what: file,
+        at: Some(target),
+    })
 }
 
 /// Where `path` leads once its links are resolved, as a path from `root`.

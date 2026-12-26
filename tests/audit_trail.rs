@@ -365,6 +365,62 @@ async fn host_refusal_uses_the_single_writer_and_returns_a_receipt() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// A chat names the files for each turn, so a turn sent without them, or
+/// with others, says so.
+#[tokio::test]
+async fn each_turn_of_a_chat_names_the_instruction_files_it_was_sent_with() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path().canonicalize().expect("a folder");
+    let package = root.join("api");
+    std::fs::create_dir(&package).expect("a folder");
+    std::fs::write(root.join("AGENTS.md"), "Be brief.").expect("a file");
+    std::fs::write(package.join("AGENTS.md"), "Use tabs.").expect("a file");
+    let found = AgentInstructions::discover_with_root(&package, &root, None).expect("found");
+    let chosen = found
+        .clone()
+        .keeping(|layer| layer.path.starts_with(&package));
+    assert!(!chosen.context_fragment().contains("Be brief."));
+    let server = MockServer::start(vec![
+        Round::text("one"),
+        Round::text("two"),
+        Round::text("three"),
+    ])
+    .await;
+    let path = dir.path().join("audit.jsonl");
+    let ai = ActonAI::builder()
+        .app_name("audit-chat-sources")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .audit_to(&path)
+        .launch()
+        .await
+        .expect("runtime launches");
+    let conv = ai.conversation().build().await;
+
+    let with =
+        |from: &AgentInstructions| TurnOptions::new().context_sources(from.context_sources());
+    conv.send_with("a", with(&found)).await.expect("an answer");
+    conv.send_with("b", with(&chosen)).await.expect("an answer");
+    conv.send("c").await.expect("an answer");
+    ai.audit_head().await.expect("the turns reach the trail");
+
+    let named: Vec<Vec<std::path::PathBuf>> = read_trail(&path)
+        .iter()
+        .map(|entry| {
+            let sources = entry.context_sources.iter();
+            sources.map(|source| source.path.clone()).collect()
+        })
+        .collect();
+    let (of_root, of_package) = (root.join("AGENTS.md"), package.join("AGENTS.md"));
+    assert_eq!(
+        named,
+        [vec![of_root, of_package.clone()], vec![of_package], vec![]]
+    );
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 #[tokio::test]
 async fn turn_records_instruction_fingerprints_without_instruction_content() {
     let dir = tempfile::tempdir().expect("a temp dir");

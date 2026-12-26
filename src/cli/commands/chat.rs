@@ -648,7 +648,8 @@ pub async fn execute<'a>(
                 Some(records) => Some(records.begin(&msg).await),
                 None => None,
             };
-            let mut options = crate::conversation::TurnOptions::new();
+            let mut options =
+                crate::conversation::TurnOptions::new().context_sources(rt.context_sources());
             if let Some(recording) = &recording {
                 options = options
                     .record(&recording.recorder)
@@ -863,6 +864,7 @@ pub async fn execute<'a>(
                     again: Some(again.clone()),
                 },
                 memory: memory.is_some(),
+                context_sources: rt.context_sources(),
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,
                     trust: &trust,
