@@ -335,8 +335,9 @@ machine unasked; `deny = ["web_search"]` under `[tool_policy]` turns that
 off. `web_fetch` still asks.
 
 **The key.** A search key is treated like a provider's key: shell commands
-the model runs are not given the variable that holds it, a run record does
-not hold its value, and a search that carries it does not follow a redirect.
+the model runs and [MCP servers the runtime starts](mcp.md#what-a-local-server-is-given)
+are not given the variable that holds it, a run record does not hold its
+value, and a search that carries it does not follow a redirect.
 
 **Jobs and evals.** A job is not offered `web_search` unless its `tools`
 list names it, because what a search returns changes from day to day.
