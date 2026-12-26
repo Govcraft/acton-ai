@@ -557,6 +557,29 @@ pub fn needs_tool_call(&self) -> bool  // true if stop_reason is ToolUse
 pub fn has_tool_calls(&self) -> bool   // true if any tools were called
 ```
 
+### The pages a turn drew on
+
+`acton_ai::tools::sources` reads a turn's `tool_calls` and lists the web pages behind the answer, each once, with how far it was really read. Show the list under the answer in your own words: a model writes "based on the release notes" whether or not it opened them.
+
+```rust
+use acton_ai::tools::{sources, HowRead};
+
+for source in sources(&response.tool_calls) {
+    let name = source.title.as_deref().unwrap_or(&source.url);
+    println!("{name} ({}) {}", source.how, source.url);
+}
+```
+
+| `HowRead` | Prints as | Meaning |
+|---|---|---|
+| `Read` | `read` | A `web_fetch` returned the whole page, or a search sent its whole text |
+| `ReadInPart` | `read in part` | A fetch stopped at its limit, or a search sent the start of the page |
+| `FailedToOpen` | `failed to open` | A fetch failed, or came back with nothing to read |
+| `ExcerptOnly` | `excerpt only` | A search listed the page and nothing opened it |
+
+A page that appears more than once is listed with the most that happened to it, in that order. Addresses that differ only by a fragment or a closing slash are one page. `sources_recorded` gives the same list from a run record's `tool_calls`, for a turn shown again later. Only the built-in `web_search` and `web_fetch` are read; tools from MCP servers are not. `Source` and `HowRead` serialize, with `how` as `read`, `read_in_part`, `failed_to_open` or `excerpt_only`.
+
+
 ---
 
 ## ExecutedToolCall
