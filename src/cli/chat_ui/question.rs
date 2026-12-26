@@ -461,29 +461,26 @@ mod tests {
         // What the desk adds to a call that names a fact by its id.
         let forget = rows(&call(
             "memory_forget",
-            json!({ "id": "k3x9qd", "the fact now reads": longest }),
+            json!({ "id": "k3x9qd", "fact": longest }),
         ));
         assert_eq!(
             texts(&forget.rows),
-            [
-                "id: k3x9qd".to_string(),
-                format!("the fact now reads: {longest}")
-            ]
+            [format!("fact: {longest}"), "id: k3x9qd".to_string()]
         );
         let update = rows(&call(
             "memory_update",
             json!({
                 "id": "k3x9qd",
-                "content": "The release is cut on Fridays",
-                "the fact now reads": "The release is cut on Tuesdays",
+                "fact was": "The release is cut on Tuesdays",
+                "fact will be": "The release is cut on Fridays",
             }),
         ));
         assert_eq!(
             texts(&update.rows),
             [
+                "fact was: The release is cut on Tuesdays",
+                "fact will be: The release is cut on Fridays",
                 "id: k3x9qd",
-                "the fact now reads: The release is cut on Tuesdays",
-                "+ The release is cut on Fridays",
             ]
         );
     }

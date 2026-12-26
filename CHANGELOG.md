@@ -7,13 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A turn of the interactive chat can become a test. `acton-ai case` takes a
-  chat turn's record and writes a case that holds what was said before the
-  turn as `history`, with credentials replaced as in the input. `acton-ai
-  eval chat --dataset FILE` runs such cases with the chat's system prompt
-  and every tool; a job named `chat` in the configuration runs instead when
-  there is one. A dataset line may carry `history` for any job. See
-  [A turn of a chat as a case](docs/reference/cli.md#a-turn-of-a-chat-as-a-case).
+- Several chats can run side by side. A session is open in one process at a
+  time: a second `acton-ai chat` in a project whose chat is open in another
+  terminal gets the project's next chat (`api-2` beside `api`) and says so,
+  and a project can now have several chats. With none open, `chat` continues
+  the one used last. The row at the bottom of a chat starts with the
+  session's name. See
+  [Several chats at once](docs/reference/cli.md#chat).
 - The model is told what day it is. A model takes the end of its training
   data for the present: asked the date it gave a year that had passed, and
   it argued with news newer than itself. `chat`, `heartbeat` and `serve` now
@@ -439,7 +439,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   interactive chat shows the fact and asks, and a one-shot chat refuses
   unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
   and `memory = false` under `[cli]` turn memory off. Memory adds about 500
-  tokens to every request of a chat before anything is saved, about 450 of
+  tokens to every request of a chat before anything is saved, about 460 of
   them the four tool definitions, so a chat whose model has a context
   window under 8,000 tokens leaves memory out and says so. A fact is plain
   text of at most 400 characters: one with a control character or a
@@ -618,6 +618,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nextest here", is worth saving. A correction replaces the whole fact, so
   it has to keep every part that still holds, and one fact holds one thing.
   The cost of memory per request is unchanged.
+- The approval question for `memory_update` names the two texts `fact was`
+  and `fact will be`. It showed the old one as "the fact now reads" above
+  the new one, which could be taken for the new text. The memory tools also
+  tell the model never to say something is noted or remembered unless a
+  memory tool saved it: a live model said "I've noted that" and saved
+  nothing. That sentence takes the four definitions from about 450 tokens
+  to about 460.
 - The approval question for `memory_forget` and `memory_update` shows what
   the fact says now. It showed only the id the model gave, which does not
   tell a person what they are agreeing to remove or replace.
@@ -734,6 +741,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/receipt` counts everything the model was sent as `in` and names the part
   read from a cache: `23,480 in (21,172 from cache) · 310 out`. It showed
   only the part that was not cached, which read as a far smaller prompt.
+- A session that is open in another process is refused when it is asked for
+  by name: `chat --session NAME`, `run-job --session NAME` and `session
+  delete NAME` say that it is open in another terminal instead of writing
+  into it. Before, two processes could mix their turns in one history.
+  Chats started at the same moment in a project with no chat used to share
+  one session and now each get their own.
+- The session database is at schema version 8, which lets a project have
+  more than one chat. No table or column changed, and the upgrade happens on
+  first use. **Do not use an older `acton-ai` on a database this version
+  has opened.** An older version knows nothing of the lock that keeps a
+  session to one terminal, so it writes into a session that is open
+  elsewhere, and it expects one chat for a project. When a project has two
+  chats, an older version stops at startup with a schema error that names
+  `sessions.project`. Otherwise it runs as before.
+- **Breaking:** `NewProjectSession` has a new public field,
+  `open_elsewhere`, and `ProjectSession` a new one, `others`. Code that
+  builds either by name needs the field: an empty list keeps the earlier
+  behaviour. `resolve_project_session` answers with the project's chat that
+  was used last, now that there can be several.
+- Two saves to the configuration file made at the same moment, from two
+  chats or two `settings set` commands, now take turns, so neither is lost.
+  A save waits up to three seconds for another to finish and is then
+  refused with nothing changed.
 - **Breaking:** `StreamToken` has a new field, `turn_id`, and is
   `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
   builds one calls `StreamToken::new(turn_id, text)`.
@@ -848,6 +878,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the name in the banner, on a terminal that says it has 256 colours.
     On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
     Everything else keeps the terminal's own colours.
+  - An OpenAI account that is out of quota now fails at once. The API
+    answers it like a rate limit (HTTP 429, `insufficient_quota`), so the
+    request used to be waited out and sent again before it failed with
+    "the account may be out of quota". It is now sent once and the error
+    says the account has no quota left and to check its plan and billing.
+    Library: `LLMErrorKind::QuotaExhausted`, `LLMError::quota_exhausted`;
+    it counts as account state, so the provider's health is not marked
+    down for it.
   - With `NO_COLOR` the model is now told how the chat shows things too:
     its answers as plain text, and only the first and last lines of a
     command's long output until the person presses Ctrl+O. It used to be

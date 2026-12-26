@@ -17,7 +17,7 @@ use std::io::{BufRead as _, IsTerminal as _, Write as _};
 
 use serde::Serialize;
 
-use crate::cli::config_file;
+use crate::cli::config_file::{self, Turns};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::settings::{self, tilde, Flags, Keep, Kind, Launch, Proposal, Sheet, When};
@@ -102,7 +102,7 @@ struct Saved {
 ///
 /// Fails when the configuration cannot be read, the change is refused, or
 /// the file cannot be written.
-pub fn execute<'a>(
+pub async fn execute<'a>(
     args: &SettingsArgs,
     output: &OutputWriter,
     config_path: impl Into<ConfigSource<'a>>,
@@ -133,11 +133,11 @@ pub fn execute<'a>(
         None | Some(SettingsAction::List) => list(output, &sheet),
         Some(SettingsAction::Set { name, value }) => {
             let asker = Terminal;
-            change(output, &sheet, name, value, &asker)
+            change(output, &Turns::own(), &sheet, name, value, &asker).await
         }
         Some(SettingsAction::Unset { name }) => {
             let asker = Terminal;
-            change(output, &sheet, name, "default", &asker)
+            change(output, &Turns::own(), &sheet, name, "default", &asker).await
         }
     }
 }
@@ -325,8 +325,9 @@ impl Asker for Terminal {
     }
 }
 
-fn change(
+async fn change(
     output: &OutputWriter,
+    turns: &Turns,
     sheet: &Sheet,
     name: &str,
     value: &str,
@@ -336,7 +337,10 @@ fn change(
         .propose(name, value, Keep::Saved)
         .map_err(|refusal| CliError::request(format!("{} Nothing was changed.", refusal.said())))?;
     confirm(&proposal, asker)?;
-    config_file::apply(&sheet.file, &proposal.edits)?;
+    let note = config_file::apply(turns, &sheet.file, &proposal.edits).await?;
+    if let Some(note) = note {
+        output.status(&format!("warning: {note}"))?;
+    }
 
     let file = tilde(&sheet.file);
     match output.mode() {
@@ -477,6 +481,11 @@ approval = "ask"
         .expect("a sheet")
     }
 
+    /// Where these tests keep their locks: not the person's own folder.
+    fn turns() -> Turns {
+        Turns::kept_in(&std::env::temp_dir().join("acton-ai-test-config-locks"))
+    }
+
     fn quiet() -> OutputWriter {
         OutputWriter::new(OutputMode::Plain).with_quiet(true)
     }
@@ -537,32 +546,50 @@ approval = "ask"
         );
     }
 
-    #[test]
-    fn a_change_is_checked_and_saved_with_the_comments_kept() {
+    #[tokio::test]
+    async fn a_change_is_checked_and_saved_with_the_comments_kept() {
         let folder = tempfile::tempdir().expect("a folder");
         let sheet = sheet_in(folder.path());
 
-        let refused = change(&quiet(), &sheet, "temperature", "hot", &Scripted::nobody())
-            .expect_err("not a number");
+        let refused = change(
+            &quiet(),
+            &turns(),
+            &sheet,
+            "temperature",
+            "hot",
+            &Scripted::nobody(),
+        )
+        .await
+        .expect_err("not a number");
         assert!(refused.to_string().contains("takes a number"), "{refused}");
         assert_eq!(std::fs::read_to_string(&sheet.file).expect("there"), FILE);
 
-        change(&quiet(), &sheet, "temperature", "0.2", &Scripted::nobody()).expect("saved");
+        change(
+            &quiet(),
+            &turns(),
+            &sheet,
+            "temperature",
+            "0.2",
+            &Scripted::nobody(),
+        )
+        .await
+        .expect("saved");
         let text = std::fs::read_to_string(&sheet.file).expect("there");
         assert!(text.contains("temperature = 0.2"), "{text}");
         assert!(text.contains("# My setup."), "{text}");
         assert!(text.contains("# runs on archie"), "{text}");
     }
 
-    #[test]
-    fn loosening_is_refused_when_nobody_is_at_a_terminal() {
+    #[tokio::test]
+    async fn loosening_is_refused_when_nobody_is_at_a_terminal() {
         let folder = tempfile::tempdir().expect("a folder");
         let sheet = sheet_in(folder.path());
 
         // Where there is no sandbox by default there is none to switch off.
         let sandbox = cfg!(unix).then_some(("sandbox", "off"));
         for (name, value) in [("approval", "auto")].into_iter().chain(sandbox) {
-            let refused = change(&quiet(), &sheet, name, value, &Scripted::nobody())
+            let refused = change(&quiet(), &turns(), &sheet, name, value, &Scripted::nobody())
+                .await
                 .expect_err("nobody to confirm it");
             assert!(
                 refused
@@ -573,17 +600,27 @@ approval = "ask"
         }
         assert_eq!(std::fs::read_to_string(&sheet.file).expect("there"), FILE);
         // Tightening needs nobody.
-        change(&quiet(), &sheet, "approval", "deny", &Scripted::nobody()).expect("saved");
+        change(
+            &quiet(),
+            &turns(),
+            &sheet,
+            "approval",
+            "deny",
+            &Scripted::nobody(),
+        )
+        .await
+        .expect("saved");
     }
 
-    #[test]
-    fn loosening_takes_its_word_typed_and_nothing_else() {
+    #[tokio::test]
+    async fn loosening_takes_its_word_typed_and_nothing_else() {
         let folder = tempfile::tempdir().expect("a folder");
         let sheet = sheet_in(folder.path());
 
         let person = Scripted::types("yes");
-        let refused =
-            change(&quiet(), &sheet, "approval", "auto", &person).expect_err("not the word");
+        let refused = change(&quiet(), &turns(), &sheet, "approval", "auto", &person)
+            .await
+            .expect_err("not the word");
         assert!(refused.to_string().contains("stays asks before changes"));
         assert!(
             person
@@ -598,23 +635,34 @@ approval = "ask"
 
         change(
             &quiet(),
+            &turns(),
             &sheet,
             "approval",
             "auto",
             &Scripted::types("auto"),
         )
+        .await
         .expect("saved");
         let text = std::fs::read_to_string(&sheet.file).expect("there");
         assert!(text.contains(r#"approval = "auto""#), "{text}");
     }
 
-    #[test]
-    fn unsetting_takes_the_line_out_of_the_file_and_leaves_the_rest() {
+    #[tokio::test]
+    async fn unsetting_takes_the_line_out_of_the_file_and_leaves_the_rest() {
         let folder = tempfile::tempdir().expect("a folder");
         let file = folder.path().join("acton-ai.toml");
         let sheet = sheet_in(folder.path());
         assert_eq!(sheet.find("approval").expect("listed").source, Source::File);
-        change(&quiet(), &sheet, "effort", "high", &Scripted::nobody()).expect("saved");
+        change(
+            &quiet(),
+            &turns(),
+            &sheet,
+            "effort",
+            "high",
+            &Scripted::nobody(),
+        )
+        .await
+        .expect("saved");
         let with_effort = std::fs::read_to_string(&file).expect("there");
         assert!(
             with_effort.contains(r#"reasoning_effort = "high""#),
@@ -637,7 +685,16 @@ approval = "ask"
             None,
         )
         .expect("a sheet");
-        change(&quiet(), &sheet, "effort", "default", &Scripted::nobody()).expect("saved");
+        change(
+            &quiet(),
+            &turns(),
+            &sheet,
+            "effort",
+            "default",
+            &Scripted::nobody(),
+        )
+        .await
+        .expect("saved");
 
         assert_eq!(std::fs::read_to_string(&file).expect("there"), FILE);
     }

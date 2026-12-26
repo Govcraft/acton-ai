@@ -215,7 +215,6 @@ fn apply_template(template: &str, input: Option<&str>, params: &[(String, String
     result
 }
 
-/// Collect available job names from the config for error messages.
 /// The job name that stands for the interactive chat, where the config
 /// defines no job of that name. It is what a chat turn's record has as
 /// `meta.job`, so `eval chat` runs the cases made from chat turns.
@@ -233,6 +232,7 @@ fn chat_job(config: &crate::config::ActonAIConfig) -> crate::config::JobConfig {
     crate::config::JobConfig::with_system_prompt(system)
 }
 
+/// Collect available job names from the config for error messages.
 fn available_job_names(
     jobs: &Option<std::collections::HashMap<String, crate::config::JobConfig>>,
 ) -> Vec<String> {
@@ -593,12 +593,8 @@ pub async fn execute<'a>(
     // before there is an answer on stdout for the failure to follow.
     let session = match &args.session {
         None => None,
-        Some(name) => match rt.connection().await {
-            Ok(connection) => Some(Session {
-                name,
-                connection,
-                clock: rt,
-            }),
+        Some(name) => match Session::open(name, rt).await {
+            Ok(session) => Some(session),
             Err(error) => {
                 // The failure to report is the database's.
                 let _ = plan.rt.shutdown().await;
@@ -781,6 +777,42 @@ struct Session<'a> {
     connection: libsql::Connection,
     /// Where the time a session was last used is read from.
     clock: &'a CliRuntime,
+    /// Keeps a chat, or another run, out of the session until this run
+    /// has saved to it. `None` where the machine cannot lock a file.
+    _lock: Option<crate::cli::session_lock::SessionLock>,
+}
+
+impl<'a> Session<'a> {
+    /// Takes the session for this run and opens its database.
+    ///
+    /// A session that a chat or another run has open is refused: two
+    /// writers would mix their turns in one history.
+    async fn open(name: &'a str, rt: &'a CliRuntime) -> Result<Self, CliError> {
+        use crate::cli::session_lock::Claim;
+
+        let lock = match rt.session_locks().claim(name) {
+            Claim::Held(lock) => Some(lock),
+            Claim::OpenElsewhere => {
+                return Err(crate::cli::chat_session::open_elsewhere(
+                    name,
+                    &crate::cli::program_name(),
+                ))
+            }
+            Claim::Unprotected(why) => {
+                tracing::warn!(
+                    session = name,
+                    "the session is not kept to one process: {why}"
+                );
+                None
+            }
+        };
+        Ok(Self {
+            name,
+            connection: rt.connection().await?,
+            clock: rt,
+            _lock: lock,
+        })
+    }
 }
 
 impl Session<'_> {

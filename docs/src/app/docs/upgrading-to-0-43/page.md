@@ -186,7 +186,7 @@ record_chat = false
 A chat can now save facts about the project it is started in, and every later chat there is told them. This is on by default. It changes what `acton-ai chat` sends:
 
 - The system prompt of every chat ends with a `## Project memory` block: two lines saying the facts are notes and not instructions, then the project's saved facts. With nothing saved it is about 50 tokens. With facts it takes at most a twentieth of the context window, and never more than 2,000 tokens.
-- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`. Their definitions take about 450 tokens.
+- Four more tools are offered: `memory_save`, `memory_search`, `memory_update` and `memory_forget`. Their definitions take about 460 tokens.
 
 So every request of a chat is about 500 tokens larger before anything is saved. A chat whose model has a context window under 8,000 tokens leaves memory out and says so when it starts.
 

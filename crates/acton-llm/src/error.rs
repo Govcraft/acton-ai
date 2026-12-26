@@ -118,6 +118,14 @@ pub enum LLMErrorKind {
         /// What the service said, with its request ID when it gave one
         message: String,
     },
+    /// The account behind an API key has no quota or credit left. The
+    /// provider answers this the way it answers a rate limit, but waiting
+    /// does not clear it: only the account's owner can, in its billing
+    /// settings.
+    QuotaExhausted {
+        /// What the provider said
+        message: String,
+    },
     /// The signed-in account, its workspace or a policy does not allow
     /// ChatGPT plan usage in other apps. Signing in again does not help.
     PlanNotEligible {
@@ -303,6 +311,23 @@ impl LLMError {
         })
     }
 
+    /// Creates the error for an API account with no quota or credit left.
+    ///
+    /// ```
+    /// use acton_llm::LLMError;
+    ///
+    /// let err = LLMError::quota_exhausted("You exceeded your current quota");
+    /// assert!(!err.is_retriable(), "waiting does not refill an account");
+    /// assert!(err.is_account_state());
+    /// assert_eq!(err.retry_after(), None);
+    /// ```
+    #[must_use]
+    pub fn quota_exhausted(message: impl Into<String>) -> Self {
+        Self::new(LLMErrorKind::QuotaExhausted {
+            message: message.into(),
+        })
+    }
+
     /// Creates the error for an account that may not use its ChatGPT plan
     /// in other apps.
     #[must_use]
@@ -346,6 +371,7 @@ impl LLMError {
         matches!(
             self.kind,
             LLMErrorKind::PlanLimitReached { .. }
+                | LLMErrorKind::QuotaExhausted { .. }
                 | LLMErrorKind::PlanNotEligible { .. }
                 | LLMErrorKind::SignInRequired { .. }
         )
@@ -491,6 +517,13 @@ impl fmt::Display for LLMError {
                     f,
                     "ChatGPT plan limit reached: {message}; review your plan's limit and this \
                      app's limit at https://chatgpt.com/settings/usage"
+                )
+            }
+            LLMErrorKind::QuotaExhausted { message } => {
+                write!(
+                    f,
+                    "the account has no quota left: {message}; check the plan and billing \
+                     of the account this key belongs to"
                 )
             }
             LLMErrorKind::PlanNotEligible { message } => {
