@@ -505,6 +505,10 @@ impl JobPlan {
             },
         )
         .await?;
+        // A chat has said so already, and has the screen.
+        if beside.is_none() {
+            rt.warn_of_instructions_left_out();
+        }
 
         // A job is told what earlier chats saved only when the run asks for
         // it, and is told once: every trial of an eval gets the same facts.
