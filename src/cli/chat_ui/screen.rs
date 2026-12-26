@@ -3726,6 +3726,7 @@ mod tests {
                 spent_microusd: 310_000,
                 cap_microusd: Some(5_000_000),
                 estimated: false,
+                unpriced: false,
             }));
             screen.set_up(Some("rtbpvd".to_string()));
             status(&screen, now)
@@ -3785,6 +3786,7 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
             estimated: false,
+            unpriced: false,
         }));
         let row = status(&screen, now);
         assert!(
@@ -3798,6 +3800,7 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: None,
             estimated: false,
+            unpriced: false,
         }));
         assert!(status(&screen, now).ends_with("$0.31 · 41% context · /help"));
 
@@ -3871,6 +3874,7 @@ mod tests {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
             estimated: false,
+            unpriced: false,
         });
         let row_at = |width: usize| {
             let mut screen = wide(width);
