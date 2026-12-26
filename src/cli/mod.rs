@@ -13,7 +13,7 @@ mod files_copy;
 mod first_run;
 pub mod output;
 mod overrides;
-mod project;
+use crate::project;
 pub(crate) mod project_config;
 #[cfg(test)]
 mod project_config_probe;
