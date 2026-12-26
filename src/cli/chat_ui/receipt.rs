@@ -334,7 +334,7 @@ impl Receipt {
 }
 
 /// A directory as a person would write it: `~` for their home.
-fn from_home(directory: &Path, home: Option<&Path>) -> String {
+pub(super) fn from_home(directory: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| directory.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),

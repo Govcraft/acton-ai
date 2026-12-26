@@ -55,6 +55,18 @@ pub fn render_tool_result(tool_name: &str, success: bool, summary: &str, theme: 
     }
 }
 
+/// Under a web search that failed for want of setup: what happened and what
+/// fixes it, said to the person and not left to the model to pass on.
+pub fn render_search_hint(hint: &crate::tools::builtins::SetupHint, theme: &Theme) {
+    println!("    {}", sanitize_line(&hint.what));
+    println!(
+        "    {dim}{fix}{reset}",
+        dim = theme.dim_open,
+        reset = theme.dim_close,
+        fix = sanitize_line(&hint.fix),
+    );
+}
+
 /// Render the model's current plan as an indented checklist.
 ///
 /// Printed whenever a `PlanUpdated` broadcast lands: a header line with the

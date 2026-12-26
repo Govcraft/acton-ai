@@ -304,6 +304,9 @@ pub(crate) struct ActonAIInner {
     pub(crate) time: crate::clock::TimeSource,
     /// The clock actor: the one entry point for ticks.
     pub(crate) clock: ActorHandle,
+    /// The configuration keeper: what the configuration said and the file
+    /// it came from.
+    pub(crate) config_keeper: ActorHandle,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -587,6 +590,39 @@ impl ActonAI {
     #[must_use]
     pub fn provider_model(&self, name: &str) -> Option<&str> {
         self.inner.provider_models.get(name).map(String::as_str)
+    }
+
+    /// What this runtime's configuration said, and the file it was read
+    /// from.
+    ///
+    /// Asked of the runtime's configuration keeper, so it describes the
+    /// configuration in use and not a file that happens to be nearby. Every
+    /// credential is listed as `[redacted]`. See
+    /// [`config::Settings`](crate::config::Settings).
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn settings(&self) -> Result<crate::config::Settings, ActonAIError> {
+        self.inner
+            .config_keeper
+            .ask(crate::config::ReadSettings)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
+    /// The runtime's configuration keeper, for an actor that sends it
+    /// [`ReadSettings`](crate::config::ReadSettings) and handles the
+    /// [`Settings`](crate::config::Settings) it answers with as a message.
+    #[must_use]
+    pub fn config_keeper(&self) -> &ActorHandle {
+        &self.inner.config_keeper
     }
 
     /// Every configured provider, as someone choosing between them sees it:
@@ -2145,6 +2181,10 @@ pub struct ActonAIBuilder {
     /// [`apply_config`](Self::apply_config), so `.budget(..)` wins whether it
     /// is called before or after `.from_config()`.
     budget_file: Option<crate::config::BudgetFileConfig>,
+    /// Another runtime's accountant and budget, set with
+    /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
+    /// its own.
+    shared_spend: Option<(ActorHandle, Option<BudgetConfig>)>,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
     /// Callback registered with [`on_failover_event`](Self::on_failover_event).
@@ -2226,6 +2266,9 @@ pub struct ActonAIBuilder {
     /// Actors of the crate's own to start before the clock; see
     /// [`spawn_before_clock`](Self::spawn_before_clock).
     early_actors: Vec<EarlyActor>,
+    /// What the configuration said, for the runtime's configuration
+    /// keeper: without its credentials, and with the file it came from.
+    config_kept: crate::config::keeper::Kept,
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -2645,6 +2688,29 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Counts this runtime's spend on `other`'s books, against `other`'s
+    /// budget.
+    ///
+    /// For a runtime that does part of another's work, such as one run of
+    /// several made side by side: one accountant sees every request, so a
+    /// cap holds across all of them and what was spent is one figure. This
+    /// runtime's own `[budget]` and usage tracking settings are set aside.
+    /// Both runtimes must name their providers alike, since a request is
+    /// priced by its provider's name. Does nothing when `other` tracks no
+    /// usage.
+    ///
+    /// `other` must outlive this runtime's requests. Shutting this runtime
+    /// down leaves `other`'s books open.
+    #[must_use]
+    pub fn spend_on(mut self, other: &ActonAI) -> Self {
+        self.shared_spend = other
+            .inner
+            .accountant
+            .clone()
+            .map(|accountant| (accountant, other.inner.budget.clone()));
         self
     }
 
@@ -3333,7 +3399,19 @@ impl ActonAIBuilder {
     /// ```
     pub fn from_config_file(self, path: impl AsRef<Path>) -> Result<Self, ActonAIError> {
         let config = config::from_path(path.as_ref())?;
-        self.apply_config(config)
+        Ok(self.apply_config(config)?.config_file(path.as_ref()))
+    }
+
+    /// Names the file the applied configuration was read from.
+    ///
+    /// For a program that loads the file itself and hands the result to
+    /// [`apply_config`](Self::apply_config): the runtime's
+    /// [`settings`](ActonAI::settings) then say which file is in use.
+    /// [`from_config_file`](Self::from_config_file) does this by itself.
+    #[must_use]
+    pub fn config_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_kept.file = Some(path.into());
+        self
     }
 
     /// Attempts to load from config file, ignoring errors if no config exists.
@@ -3360,6 +3438,10 @@ impl ActonAIBuilder {
     /// This is useful when you've already loaded the configuration and want
     /// to apply it to the builder without going through file loading again.
     pub fn apply_config(mut self, config: ActonAIConfig) -> Result<Self, ActonAIError> {
+        // Kept for the runtime's configuration keeper before the sections
+        // below take the configuration apart. The file's name, if one was
+        // given, stays.
+        self.config_kept = crate::config::keeper::Kept::of(&config, self.config_kept.file.take());
         // Convert and add each provider
         for (name, provider_config) in config.providers {
             if let Some(tokens) = provider_config.context_window_tokens {
@@ -4091,8 +4173,12 @@ impl ActonAIBuilder {
         // Budgets are settled before anything is spawned. Every failure here
         // is a cap that would not have held, and discovering that after the
         // first request is discovering it too late.
-        let budget = self.resolve_budget()?;
-        let budget_ledger = self.resolve_budget_ledger();
+        let shared_spend = self.shared_spend.take();
+        let (budget, budget_ledger) = match &shared_spend {
+            // The books are another runtime's, and so is the cap.
+            Some((_, budget)) => (budget.clone(), None),
+            None => (self.resolve_budget()?, self.resolve_budget_ledger()),
+        };
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -4101,7 +4187,8 @@ impl ActonAIBuilder {
             .iter()
             .map(|(name, config)| (name.clone(), u64::from(config.max_tokens)))
             .collect();
-        if let Some(ref budget) = budget {
+        // A shared budget was checked when its own runtime launched.
+        if let (Some(budget), None) = (&budget, &shared_spend) {
             if !self.usage_tracking.unwrap_or(true) {
                 return Err(ActonAIError::configuration(
                     "budget",
@@ -4552,7 +4639,10 @@ impl ActonAIBuilder {
         // very totals it exists to keep.
         let pricing = self.pricing.clone();
         let mut spend_journal = None;
-        let accountant = if self.usage_tracking.unwrap_or(true) {
+        let accountant = if let Some((accountant, _)) = shared_spend {
+            crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone()).await;
+            Some(accountant)
+        } else if self.usage_tracking.unwrap_or(true) {
             // A budget that keeps a ledger file reads it back here, before
             // the accountant exists, so the first budget check already
             // counts what earlier processes spent. A file that cannot be
@@ -4632,6 +4722,13 @@ impl ActonAIBuilder {
         for spawn in std::mem::take(&mut self.early_actors) {
             spawn(&mut runtime).await;
         }
+        // Before everything the configuration shapes, so that whatever
+        // comes to depend on a setting finds its keeper running.
+        let config_keeper = crate::config::keeper::ConfigKeeper::spawn(
+            &mut runtime,
+            std::mem::take(&mut self.config_kept),
+        )
+        .await;
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,
             time.clone(),
@@ -4762,6 +4859,7 @@ impl ActonAIBuilder {
                 admission,
                 time,
                 clock,
+                config_keeper,
                 introspection,
                 tool_policy,
                 approval_in_force,

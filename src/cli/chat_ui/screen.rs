@@ -18,6 +18,7 @@ use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
+use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
 use crate::types::TurnId;
 
@@ -282,6 +283,10 @@ pub(crate) struct Screen {
     turn: Option<Turn>,
     /// The command of the person's own that is running.
     command: Option<Shelling>,
+    /// A command of the chat's own is at work on something that can be
+    /// stopped, as `/case` is while the model is asked. Holds whether the
+    /// person has asked for it to stop.
+    working: Option<bool>,
     /// Whether the person has run a command of their own in this chat.
     ran_own: bool,
     /// After a turn is stopped, what its stream still sends stays hidden
@@ -365,6 +370,7 @@ impl Screen {
             busy: false,
             turn: None,
             command: None,
+            working: None,
             ran_own: false,
             muted: false,
             running: Vec::new(),
@@ -442,6 +448,7 @@ impl Screen {
     /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
+        self.working = None;
         // A message typed before `/settings` was answered waits until the
         // person is done there: it is not sent under a panel.
         if self.held || self.settings.holds_the_box() {
@@ -450,6 +457,12 @@ impl Screen {
         if let Some(next) = self.queued.pop_front() {
             self.submit(next);
         }
+    }
+
+    /// A command of the chat's own has started work that Ctrl+C or Esc
+    /// stops. It is over when the loop is ready again.
+    pub(crate) fn work_began(&mut self) {
+        self.working = Some(false);
     }
 
     /// The loop has something to say: the outcome of a command, or why a
@@ -924,6 +937,7 @@ impl Screen {
             &result.summary,
             result.output.as_ref(),
         );
+        let view = searched_without_setup(result).unwrap_or(view);
         let (mark, tone) = if view.failed {
             ("✗", Tone::Bad)
         } else {
@@ -1370,7 +1384,7 @@ impl Screen {
     }
 
     fn control_c(&mut self, at: Instant) {
-        if self.turn.is_some() || self.command.is_some() {
+        if self.turn.is_some() || self.command.is_some() || self.working.is_some() {
             self.interrupt();
         } else if !self.composer.is_empty() {
             self.composer.clear();
@@ -1398,6 +1412,11 @@ impl Screen {
         } else if let Some(command) = self.command.as_mut() {
             if !command.stopping {
                 command.stopping = true;
+                self.effects.push(Effect::Interrupt);
+            }
+        } else if let Some(stopping) = self.working.as_mut() {
+            if !*stopping {
+                *stopping = true;
                 self.effects.push(Effect::Interrupt);
             }
         } else if self.writing_command() {
@@ -2126,6 +2145,37 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
     parts.join(" · ")
 }
 
+/// What to show under a web search that only the person can make work: a
+/// refusal for want of a key, or a key that was refused.
+///
+/// The tool's own words are for the model, which is asked to pass them on
+/// and may not. The person is told here, in words meant for them: what
+/// happened, and what fixes it.
+fn searched_without_setup(result: &LLMStreamToolResult) -> Option<tool_view::View> {
+    let hint = search_setup_hint(result)?;
+    Some(tool_view::View {
+        failed: true,
+        note: String::new(),
+        body: vec![Line::of(Tone::Bad, hint.what), Line::dim(hint.fix)],
+        prose: true,
+        whole: None,
+    })
+}
+
+/// The hint for a finished call, when it is a web search that failed for a
+/// reason setup fixes.
+pub(crate) fn search_setup_hint(result: &LLMStreamToolResult) -> Option<SetupHint> {
+    if result.success || result.tool_name != WEB_SEARCH_TOOL {
+        return None;
+    }
+    let error = result
+        .output
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&result.summary);
+    setup_hint(error)
+}
+
 /// How far the rows a said line wraps onto are set in: under its text,
 /// past its indent and past a mark such as `✗` when it begins with one.
 fn hang_of(line: &Line) -> usize {
@@ -2392,6 +2442,21 @@ mod tests {
         // A command that never ran has nothing for the model to see.
         let missing = ended(Ending::Failed("no such shell".to_string()), all);
         assert_eq!(missing, "  ✗ did not run: no such shell · 3s");
+    }
+
+    #[test]
+    fn control_c_stops_a_command_of_the_chats_own_at_work_and_does_not_leave() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.work_began();
+        screen.key(control('c'), now);
+        screen.key(control('c'), now);
+        assert_eq!(screen.take_effects(), [Effect::Interrupt]);
+        // Once the loop is ready there is nothing to stop, and Ctrl+C is
+        // the first of the two that leave.
+        screen.ready();
+        screen.key(control('c'), now);
+        assert!(screen.take_effects().is_empty());
     }
 
     #[test]
@@ -2980,6 +3045,55 @@ mod tests {
         let row = status(&screen, start + Duration::from_secs(246));
         assert!(row.contains("Nothing from the model for 45s"), "{row}");
         assert!(row.contains("esc to stop"), "{row}");
+    }
+
+    /// The model is asked to tell the person how to set a search service
+    /// up, and may not. The chat says it itself, under the call, in words
+    /// for the person and without the model's instructions.
+    #[test]
+    fn a_search_that_needs_setting_up_tells_the_person_how() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.take_effects();
+        let refused = "Tool 'web_search' execution failed: DuckDuckGo refused this search \
+                       because it took it for a robot's. This is not a search that found \
+                       nothing. Do not search again in this turn: it will be refused again.";
+        screen.tool_finished(
+            &LLMStreamToolResult {
+                success: false,
+                summary: "DuckDuckGo refused".to_string(),
+                ..finished("1", "web_search", Some(serde_json::json!(refused)))
+            },
+            now,
+        );
+
+        let said = printed(&screen.take_effects()).join("\n");
+        assert!(said.contains("✗ web_search"), "{said}");
+        assert!(said.contains("Nothing was searched."), "{said}");
+        assert!(
+            said.contains("set TAVILY_API_KEY or BRAVE_API_KEY"),
+            "{said}"
+        );
+        assert!(said.contains("[web_search]"), "{said}");
+        assert!(!said.contains("Do not search again"), "{said}");
+
+        // Any other failure is shown as the tool gave it.
+        screen.tool_finished(
+            &LLMStreamToolResult {
+                success: false,
+                summary: "down".to_string(),
+                ..finished(
+                    "2",
+                    "web_search",
+                    Some(serde_json::json!("the service is down")),
+                )
+            },
+            now,
+        );
+        let said = printed(&screen.take_effects()).join("\n");
+        assert!(said.contains("the service is down"), "{said}");
+        assert!(!said.contains("TAVILY_API_KEY"), "{said}");
     }
 
     #[test]

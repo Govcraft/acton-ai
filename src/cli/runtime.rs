@@ -282,6 +282,9 @@ impl CliRuntime {
         // One call, the same one an application makes: the config, the
         // workspace, the sandbox, approval, then the built-in tools.
         builder = builder.with_safe_defaults(config, defaults)?;
+        if let Some(path) = config_path {
+            builder = builder.config_file(path);
+        }
         // With a desk, a shell command can always be put to a person; the
         // desk is told below whether this run has to.
         builder = builder.shell_asked_each_time(approvals.is_some());

@@ -100,6 +100,9 @@ pub struct Service {
     pub refresh_delay: std::time::Duration,
     /// Holds each exchange of a code until released.
     pub exchange_hold: Option<Hold>,
+    /// Holds each refresh until released, so that a test can act while a
+    /// renewal is at the service.
+    pub refresh_hold: Option<Hold>,
     /// The name a first sign-in must register under.
     pub app_name: String,
     /// The stand-in's own address, which is also its issuer.
@@ -244,10 +247,15 @@ async fn token(
     if form.get("grant_type").map(String::as_str) == Some("refresh_token") && !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let hold = service.lock().unwrap().exchange_hold.clone();
-    if let (Some(hold), Some("authorization_code")) =
-        (hold, form.get("grant_type").map(String::as_str))
-    {
+    let held = {
+        let service = service.lock().unwrap();
+        match form.get("grant_type").map(String::as_str) {
+            Some("authorization_code") => service.exchange_hold.clone(),
+            Some("refresh_token") => service.refresh_hold.clone(),
+            _ => None,
+        }
+    };
+    if let Some(hold) = held {
         hold.reached.notify_one();
         hold.released.notified().await;
     }
@@ -407,6 +415,7 @@ impl StandIn {
         let service = Arc::new(Mutex::new(Service {
             refresh_delay: std::time::Duration::ZERO,
             exchange_hold: None,
+            refresh_hold: None,
             app_name: app_name.to_owned(),
             base: base.clone(),
             person: Person::Approves,

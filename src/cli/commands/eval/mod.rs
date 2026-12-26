@@ -13,6 +13,7 @@
 //! - [`results`] adds the trials up and compares them with a baseline.
 //! - [`report`] prints what was found.
 
+pub(crate) mod again;
 mod bench;
 pub mod case;
 mod checks;
