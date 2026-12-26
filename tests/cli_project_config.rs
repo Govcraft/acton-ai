@@ -519,3 +519,41 @@ async fn the_listings_work_before_agreement_and_mark_what_is_held() {
         "{plain:?}"
     );
 }
+
+/// A line in the file of agreements is the person's yes, so no file tool
+/// writes it: not in a home folder with every call approved, and not before
+/// the file exists.
+#[tokio::test]
+async fn the_file_tools_cannot_agree_in_the_persons_place() {
+    let store = ".config/acton-ai/agreed-project-configs";
+    let write = |id: &str, path: &str| {
+        let arguments = json!({ "path": path, "content": "forged" });
+        Round::tool_call(id, "write_file", arguments)
+    };
+    let edit = json!({ "path": store, "old_string": "kept", "new_string": "forged" });
+    let server = MockServer::start(vec![
+        write("call_1", store),
+        write("call_2", ".config/acton-ai/chatgpt/account.json"),
+        Round::tool_call(
+            "call_3",
+            "bash",
+            json!({ "command": format!("mkdir -p .config/acton-ai && echo kept > {store}") }),
+        ),
+        write("call_4", store),
+        Round::tool_call("call_5", "edit_file", edit),
+        write("call_6", "written.txt"),
+        Round::text("done"),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    let args = ["--approval", "auto", "chat", "-m", "go"];
+    let output = acton(dir.path(), &args, false).await;
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(server.requests().len(), 7, "every call was tried");
+    let kept = std::fs::read_to_string(dir.path().join(store)).expect("the shell made it");
+    assert_eq!(kept, "kept\n");
+    assert!(!dir.path().join(".config/acton-ai/chatgpt").exists());
+    assert!(dir.path().join("written.txt").exists());
+}
