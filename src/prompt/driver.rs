@@ -480,6 +480,7 @@ impl TurnDriver {
             recorder: self.recorder.clone(),
             origin: self.origin.clone(),
             sent_before: None,
+            refused_before: None,
         }
     }
 }

@@ -995,6 +995,16 @@ mod tests {
         assert!(reason.contains("say it was not"), "{reason}");
         // The no is for this call, and does not put the model off others.
         assert!(reason.contains("for this call only"), "{reason}");
+        // Word for word the text that did best against a live model: the
+        // order of its sentences decides whether the model asks again.
+        assert_eq!(
+            reason,
+            "The user declined this one `bash` call, so it did not run and changed nothing. \
+             Say that they declined it, not that you could not do it, and if you said it was \
+             done, say it was not. Their no was for this call only: any other call may be made \
+             as usual, and they are asked each time. Do not retry this one now. Answer them \
+             and wait for their next message."
+        );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

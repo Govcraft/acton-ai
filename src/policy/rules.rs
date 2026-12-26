@@ -204,6 +204,59 @@ impl TurnCounts {
     }
 }
 
+/// The calls the person has declined so far this turn.
+///
+/// A model that is told no often sends the very same call again at once.
+/// The person has already answered for that call, so the turn refuses it
+/// again without asking and tells the model so. A different call, even to
+/// the same tool, is asked about as usual.
+///
+/// Only a person's no is kept, which a hook gives with
+/// [`refusal::declined`](crate::approval::refusal::declined). A hook that
+/// refuses for another reason may answer differently a moment later ("run
+/// the tests first"), so it is asked every time.
+///
+/// Owned by the turn that keeps the [`TurnCounts`], so it lasts exactly as
+/// long as one message from the person: their next message starts a turn
+/// that remembers nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TurnRefusals(Vec<Refused>);
+
+/// One call the person declined: what the model proposed and what it was told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refused {
+    tool_name: String,
+    arguments: serde_json::Value,
+    reason: String,
+}
+
+impl TurnRefusals {
+    /// Records that the person declined this call, with what the model was told.
+    ///
+    /// The arguments are the ones the model proposed. Two calls are the same
+    /// call when their tool and their arguments are equal as JSON, whatever
+    /// order an object's keys came in.
+    pub(crate) fn record(&mut self, tool_name: &str, arguments: &serde_json::Value, reason: &str) {
+        if self.refused(tool_name, arguments).is_some() {
+            return;
+        }
+        self.0.push(Refused {
+            tool_name: tool_name.to_string(),
+            arguments: arguments.clone(),
+            reason: reason.to_string(),
+        });
+    }
+
+    /// What the model was told when the person declined this very call
+    /// earlier in the turn, or `None` when they have not.
+    pub(crate) fn refused(&self, tool_name: &str, arguments: &serde_json::Value) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|refused| refused.tool_name == tool_name && refused.arguments == *arguments)
+            .map(|refused| refused.reason.as_str())
+    }
+}
+
 /// Matches a tool name against a policy pattern.
 ///
 /// Exact match, or a single trailing `*` acting as a prefix wildcard. That is
@@ -302,6 +355,27 @@ pub(crate) fn evaluate_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_call_is_known_by_its_tool_and_its_arguments() {
+        use serde_json::json;
+        let mut refusals = TurnRefusals::default();
+        let call = json!({"command": "rm -rf build", "timeout": 5});
+        assert_eq!(refusals.refused("bash", &call), None);
+
+        refusals.record("bash", &call, "no");
+        // The first answer is the one that stands.
+        refusals.record("bash", &call, "still no");
+
+        assert_eq!(refusals.refused("bash", &call), Some("no"));
+        // The order of an object's keys is not part of the call.
+        let reordered = json!({"timeout": 5, "command": "rm -rf build"});
+        assert_eq!(refusals.refused("bash", &reordered), Some("no"));
+        // Another command, or the same arguments to another tool, is
+        // another call.
+        assert_eq!(refusals.refused("bash", &json!({"command": "ls"})), None);
+        assert_eq!(refusals.refused("shell", &call), None);
+    }
 
     fn caps(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {
         pairs

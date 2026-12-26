@@ -53,6 +53,7 @@ mod hook;
 mod rules;
 
 pub use hook::{ApprovalDecision, ApprovalFuture, ApprovalHookFn, ToolInvocation};
+pub(crate) use rules::TurnRefusals;
 pub use rules::{name_matches, Decider, DenialReason, TurnCounts};
 
 pub(crate) use rules::evaluate_rules;
@@ -675,8 +676,24 @@ mod tests {
             feedback,
             format!("This tool call was not executed. {declined}")
         );
-        assert!(!feedback.contains("Do not retry"), "{feedback}");
+        // The one thing it asks the model to leave is this call, for now.
+        assert!(!feedback.contains("Do not retry it"), "{feedback}");
+        assert!(
+            feedback.contains("Do not retry this one now."),
+            "{feedback}"
+        );
         assert!(!feedback.contains("could not do."), "{feedback}");
+
+        // Sent again in the same turn, the call is refused from memory, and
+        // that too reaches the model alone.
+        let again = crate::approval::refusal::declined_already("bash");
+        let feedback = denial_feedback(&DenialReason::Callback {
+            reason: again.clone(),
+        });
+        assert_eq!(
+            feedback,
+            format!("This tool call was not executed. {again}")
+        );
     }
 
     #[test]

@@ -479,3 +479,156 @@ async fn a_toml_policy_is_in_force_at_launch() {
 
     ai.shutdown().await.expect("clean shutdown");
 }
+
+/// Counts how often it is asked, and says no the way a person does.
+fn declining_hook(
+    asked: &Arc<std::sync::Mutex<Vec<Value>>>,
+) -> impl Fn(ToolInvocation) -> std::future::Ready<ApprovalDecision> + Send + Sync + 'static {
+    let asked = asked.clone();
+    move |call: ToolInvocation| {
+        asked.lock().expect("not poisoned").push(call.arguments);
+        std::future::ready(ApprovalDecision::deny(
+            acton_ai::approval::refusal::declined(&call.tool_name),
+        ))
+    }
+}
+
+/// A model that is told no often sends the same call again at once. The
+/// person has answered for that call, so the turn refuses it without asking
+/// them again, and says so. A different call is asked about as usual, and so
+/// is the same call once the person has spoken again.
+#[tokio::test]
+async fn a_declined_call_is_not_asked_about_again_until_the_person_speaks() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "echo", json!({"value": "x", "note": "n"})),
+        // The same call, with its keys the other way round.
+        Round::tool_call("call_2", "echo", json!({"note": "n", "value": "x"})),
+        Round::tool_call("call_3", "echo", json!({"value": "y"})),
+        Round::text("You declined that."),
+        // The person's next message.
+        Round::tool_call("call_4", "echo", json!({"value": "x", "note": "n"})),
+        Round::text("You declined that again."),
+    ])
+    .await;
+    let asked: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    let ai = ActonAI::builder()
+        .app_name("policy-declined-again")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .on_tool_approval(declining_hook(&asked))
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+
+    for message in ["echo x", "please echo x"] {
+        let ran = ran.clone();
+        ai.prompt(message)
+            .with_tool(tool_definition("echo"), move |args| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(args) }
+            })
+            .collect()
+            .await
+            .expect("a declined call must not fail the turn");
+    }
+
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "nothing was approved");
+    assert_eq!(
+        *asked.lock().expect("not poisoned"),
+        [
+            json!({"value": "x", "note": "n"}),
+            json!({"value": "y"}),
+            json!({"value": "x", "note": "n"}),
+        ],
+        "asked once for the call, once for a different one, and once more after the \
+         person's next message"
+    );
+
+    let requests = server.requests();
+    let first = &tool_results(&requests[1])[0];
+    assert!(
+        first.contains("The user declined this one `echo` call"),
+        "{first}"
+    );
+    let again = &tool_results(&requests[2])[1];
+    assert_eq!(
+        again,
+        "This tool call was not executed. The user declined this same `echo` call a moment \
+         ago, so they were not asked again and it did not run. Their no stands until their \
+         next message. Answer them and wait for it."
+    );
+    let different = &tool_results(&requests[3])[2];
+    assert!(
+        different.contains("The user declined this one `echo` call"),
+        "{different}"
+    );
+    let next_message = tool_results(&requests[5]);
+    let asked_afresh = next_message.last().expect("the call has a result");
+    assert!(
+        asked_afresh.contains("The user declined this one `echo` call"),
+        "{asked_afresh}"
+    );
+
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A hook that refuses for a reason of its own may say yes a moment later,
+/// so it is asked every time: only a person's no is remembered for the turn.
+#[tokio::test]
+async fn a_hook_with_its_own_reason_is_asked_again_for_the_same_call() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "echo", json!({"value": "commit"})),
+        // The model does what the hook asked for, then sends the same call.
+        Round::tool_call("call_2", "echo", json!({"value": "commit"})),
+        Round::text("committed"),
+    ])
+    .await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let runs = ran.clone();
+
+    let ai = ActonAI::builder()
+        .app_name("policy-hook-asked-again")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .on_tool_approval(move |_invocation| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    ApprovalDecision::deny("run the tests first")
+                } else {
+                    ApprovalDecision::Approve
+                }
+            }
+        })
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+
+    ai.prompt("commit")
+        .with_tool(tool_definition("echo"), move |args| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(args) }
+        })
+        .collect()
+        .await
+        .expect("the turn must complete");
+
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "the hook is asked both times"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "its second answer is a yes");
+    let results = tool_results(&server.requests()[1]);
+    assert!(results[0].contains("run the tests first"), "{}", results[0]);
+
+    ai.shutdown().await.expect("clean shutdown");
+}

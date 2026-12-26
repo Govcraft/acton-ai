@@ -81,9 +81,33 @@ pub mod refusal {
     /// different call many turns later, and it then says the person declined
     /// something they were never asked about. Unlike [`not_approved`], which
     /// does hold for the run, this says that other calls go ahead.
+    ///
+    /// The order of the sentences is the one that did best when the text was
+    /// replayed against a live model: with "do not retry" near the start the
+    /// model asked again for the call it had just been refused. The turn
+    /// does not rely on that. It refuses the same call again without asking,
+    /// and then the model reads [`declined_already`].
+    ///
+    /// That check is triggered by this text: a front end whose approval hook
+    /// answers a person's no with `ApprovalDecision::deny(declined(tool))`
+    /// gets it, and the person is asked once per call in a turn. A hook that
+    /// refuses with any other reason is asked every time.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!("The user declined this one `{tool}`{DECLINED}")
+    }
+
+    /// The model sent again, in the same turn, the call the person had just
+    /// declined. They were not asked a second time.
+    #[must_use]
+    pub fn declined_already(tool: &str) -> String {
+        format!("The user declined this same `{tool}`{DECLINED_ALREADY}")
+    }
+
+    /// Whether `reason` is [`declined`]: the person was asked and said no.
+    #[must_use]
+    pub fn is_declined(reason: &str) -> bool {
+        reason.ends_with(DECLINED)
     }
 
     /// The call needs a yes and this run has nobody to ask.
@@ -106,15 +130,20 @@ pub mod refusal {
     /// another hook ("not on Fridays") gets the gate's own advice around it.
     #[must_use]
     pub fn is_whole_message(reason: &str) -> bool {
-        [DECLINED, NOT_APPROVED, UNAVAILABLE]
+        [DECLINED, DECLINED_ALREADY, NOT_APPROVED, UNAVAILABLE]
             .iter()
             .any(|rest| reason.ends_with(rest))
     }
 
     const DECLINED: &str = " call, so it did not run and changed nothing. Say that they \
         declined it, not that you could not do it, and if you said it was done, say it was \
-        not. Their no was for this call only: make any other call as usual, and this one \
-        again if they ask for it. They are asked each time.";
+        not. Their no was for this call only: any other call may be made as usual, and they \
+        are asked each time. Do not retry this one now. Answer them and wait for their next \
+        message.";
+
+    const DECLINED_ALREADY: &str = " call a moment ago, so they were not asked again and \
+        it did not run. Their no stands until their next message. Answer them and wait for \
+        it.";
 
     const NOT_APPROVED: &str = " is not approved for this run and there is nobody to ask, so \
         it did not run and will not later in this run. Do not retry it. Continue without it, \

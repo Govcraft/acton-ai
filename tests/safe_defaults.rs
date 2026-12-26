@@ -184,8 +184,11 @@ async fn the_application_is_asked_and_its_no_reaches_the_model() {
     // being off: a result stays in the chat's history and would keep the
     // model from a different call later.
     assert!(told.contains("Their no was for this call only"), "{told}");
-    assert!(told.contains("make any other call as usual"), "{told}");
-    assert!(!told.contains("Do not retry"), "{told}");
+    assert!(
+        told.contains("any other call may be made as usual"),
+        "{told}"
+    );
+    assert!(!told.contains("Do not retry it"), "{told}");
     assert!(!told.contains("what you could not do"), "{told}");
     assert_ne!(
         refusal::declined("bash"),

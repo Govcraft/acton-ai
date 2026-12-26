@@ -38,7 +38,7 @@ use crate::checkpoint::CheckpointSink;
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
 use crate::messages::{CancelTurn, TurnLifecycle, TurnOutcome, Usage};
-use crate::policy::TurnCounts;
+use crate::policy::{TurnCounts, TurnRefusals};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
@@ -552,6 +552,10 @@ struct Run {
     /// policy. Kept here for this turn and for every turn delegated below
     /// it: each call claims its place by message before its gate decides.
     counts: TurnCounts,
+    /// The calls the person has declined in this turn or a turn
+    /// delegated below it. The same call is refused again without asking.
+    /// Gone with the run, so the person's next message starts afresh.
+    refusals: TurnRefusals,
     /// Watches for the caller hanging up.
     caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
@@ -650,14 +654,28 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
         };
         // The call decides against what was used before it, and is counted
         // from now, so the next claim sees it whichever turn it comes from.
+        let claim = ctx.message();
         let counts = run.counts.clone();
-        run.counts.record(&ctx.message().tool);
+        run.counts.record(&claim.tool);
+        let refused_before = run
+            .refusals
+            .refused(&claim.tool, &claim.arguments)
+            .map(str::to_string);
         let call = ctx.reply_envelope();
-        Reply::pending(async move { call.send(Claimed { counts }).await })
+        let claimed = Claimed {
+            counts,
+            refused_before,
+        };
+        Reply::pending(async move { call.send(claimed).await })
     });
     turn.mutate_on_sync::<Release>(|actor, ctx| {
-        if let Some(run) = actor.model.run.as_mut() {
-            run.counts.forget(&ctx.message().tool);
+        let Some(run) = actor.model.run.as_mut() else {
+            return;
+        };
+        let release = ctx.message();
+        run.counts.forget(&release.tool);
+        if let Some((arguments, reason)) = &release.refused {
+            run.refusals.record(&release.tool, arguments, reason);
         }
     });
     turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
@@ -745,6 +763,7 @@ fn begin(
         called: 0,
         news: VecDeque::new(),
         counts: TurnCounts::new(),
+        refusals: TurnRefusals::default(),
         caller,
         closing: AtomicBool::new(false),
     });

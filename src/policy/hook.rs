@@ -90,6 +90,13 @@ pub enum ApprovalDecision {
         arguments: serde_json::Value,
     },
     /// Do not run the tool. The reason is fed back to the model.
+    ///
+    /// When a person was asked and said no, answer with
+    /// [`refusal::declined`](crate::approval::refusal::declined) as the
+    /// reason. The turn then remembers the call, and refuses the same tool
+    /// with the same arguments without asking the hook again until the
+    /// person's next message. With any other reason the hook is asked every
+    /// time the call is sent.
     Deny {
         /// Why the call was refused, in words the model can act on.
         reason: String,
