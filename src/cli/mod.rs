@@ -9,6 +9,7 @@ pub mod chat_ui;
 pub mod commands;
 mod config_file;
 pub mod error;
+mod files_copy;
 mod first_run;
 pub mod output;
 mod overrides;

@@ -2077,6 +2077,10 @@ pub struct ActonAIBuilder {
     /// [`apply_config`](Self::apply_config), so `.budget(..)` wins whether it
     /// is called before or after `.from_config()`.
     budget_file: Option<crate::config::BudgetFileConfig>,
+    /// Another runtime's accountant and budget, set with
+    /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
+    /// its own.
+    shared_spend: Option<(ActorHandle, Option<BudgetConfig>)>,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
     /// Callback registered with [`on_failover_event`](Self::on_failover_event).
@@ -2573,6 +2577,29 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Counts this runtime's spend on `other`'s books, against `other`'s
+    /// budget.
+    ///
+    /// For a runtime that does part of another's work, such as one run of
+    /// several made side by side: one accountant sees every request, so a
+    /// cap holds across all of them and what was spent is one figure. This
+    /// runtime's own `[budget]` and usage tracking settings are set aside.
+    /// Both runtimes must name their providers alike, since a request is
+    /// priced by its provider's name. Does nothing when `other` tracks no
+    /// usage.
+    ///
+    /// `other` must outlive this runtime's requests. Shutting this runtime
+    /// down leaves `other`'s books open.
+    #[must_use]
+    pub fn spend_on(mut self, other: &ActonAI) -> Self {
+        self.shared_spend = other
+            .inner
+            .accountant
+            .clone()
+            .map(|accountant| (accountant, other.inner.budget.clone()));
         self
     }
 
@@ -3982,8 +4009,12 @@ impl ActonAIBuilder {
         // Budgets are settled before anything is spawned. Every failure here
         // is a cap that would not have held, and discovering that after the
         // first request is discovering it too late.
-        let budget = self.resolve_budget()?;
-        let budget_ledger = self.resolve_budget_ledger();
+        let shared_spend = self.shared_spend.take();
+        let (budget, budget_ledger) = match &shared_spend {
+            // The books are another runtime's, and so is the cap.
+            Some((_, budget)) => (budget.clone(), None),
+            None => (self.resolve_budget()?, self.resolve_budget_ledger()),
+        };
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -3992,7 +4023,8 @@ impl ActonAIBuilder {
             .iter()
             .map(|(name, config)| (name.clone(), u64::from(config.max_tokens)))
             .collect();
-        if let Some(ref budget) = budget {
+        // A shared budget was checked when its own runtime launched.
+        if let (Some(budget), None) = (&budget, &shared_spend) {
             if !self.usage_tracking.unwrap_or(true) {
                 return Err(ActonAIError::configuration(
                     "budget",
@@ -4370,7 +4402,10 @@ impl ActonAIBuilder {
         // very totals it exists to keep.
         let pricing = self.pricing.clone();
         let mut spend_journal = None;
-        let accountant = if self.usage_tracking.unwrap_or(true) {
+        let accountant = if let Some((accountant, _)) = shared_spend {
+            crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone()).await;
+            Some(accountant)
+        } else if self.usage_tracking.unwrap_or(true) {
             // A budget that keeps a ledger file reads it back here, before
             // the accountant exists, so the first budget check already
             // counts what earlier processes spent. A file that cannot be

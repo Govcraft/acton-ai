@@ -944,3 +944,68 @@ async fn unpriced_usage_reaching_the_accountant_refuses_the_next_request() {
 
     ai.shutdown().await.expect("clean shutdown");
 }
+
+// =============================================================================
+// One budget for two runtimes
+// =============================================================================
+
+#[tokio::test]
+async fn a_runtime_that_spends_on_anothers_books_is_held_to_the_same_cap() {
+    let server = MockServer::start(vec![
+        Round::text("from the second runtime").with_usage(1_000_000, 0),
+        Round::text("never sent"),
+    ])
+    .await;
+    let first = runtime_from_toml(
+        &toml_with_budget(&server, "[budget]\ntotal_usd = 2.00\n"),
+        "budget-shared-first",
+    )
+    .await;
+    // The second runtime has no budget of its own in its config.
+    let config =
+        acton_ai::config::from_str(&toml_with_budget(&server, "")).expect("the config must parse");
+    let second = ActonAI::builder()
+        .app_name("budget-shared-second")
+        .apply_config(config)
+        .expect("the config must apply")
+        .spend_on(&first)
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    assert!(second.is_budget_enforced());
+
+    // $3.00 spent through the second runtime, against the first's $2.00.
+    second
+        .prompt("go")
+        .collect()
+        .await
+        .expect("under the cap when it is checked");
+    flush_broadcasts(&second).await;
+    // The relay passes the request on after it hears of it, so the first
+    // runtime's books show it a moment later.
+    let mut seen = 0;
+    for _ in 0..200 {
+        seen = spent(&first).await;
+        if seen > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(seen, 3_000_000);
+
+    // Both are over the cap now, and neither sends another request.
+    for ai in [&first, &second] {
+        let error = ai
+            .prompt("again")
+            .collect()
+            .await
+            .expect_err("the cap is passed");
+        assert!(error.is_budget_exceeded(), "error = {error}");
+    }
+    assert_eq!(server.request_count(), 1);
+
+    // The books are the first runtime's, and stay open when the second
+    // one stops.
+    second.shutdown().await.expect("the second runtime stops");
+    assert_eq!(spent(&first).await, 3_000_000);
+}
