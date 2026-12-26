@@ -600,10 +600,15 @@ mod tests {
 
         let note = beside_a_kept_out_folder(std::slice::from_ref(&kept), home.path())
             .expect("the sign-in is below the folder");
-        for above in ["", "/.config", "/.config/app"] {
+        // Built with `join`, so the separators are the system's own.
+        for above in [
+            real.clone(),
+            real.join(".config"),
+            real.join(".config").join("app"),
+        ] {
             assert!(
-                note.contains(&format!("{}{above},", real.display()))
-                    || note.contains(&format!("{}{above}.", real.display())),
+                note.contains(&format!("{},", above.display()))
+                    || note.contains(&format!("{}.", above.display())),
                 "{note}"
             );
         }
