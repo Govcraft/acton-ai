@@ -30,10 +30,10 @@ use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::ContextWindow;
+use crate::memory::{note, ContextWindow};
 use crate::messages::{
-    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
-    PlanUpdated, TurnLifecycle,
+    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
+    TurnLifecycle,
 };
 
 use super::composer::{append_history, load_history};
@@ -1253,10 +1253,13 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
         .map(|(index, message)| {
             let text = message.content.to_transcript();
             // A command the person ran is listed as that, without the
-            // words its note opens with for the model.
-            let (who, text) = match text.strip_prefix(shell::NOTE_OPENING) {
-                Some(ran) if message.role == MessageRole::User => ("command".to_string(), ran),
-                _ => (message.role.to_string(), &text[..]),
+            // lines and words its note has for the model.
+            let ran = note::only_notes(message)
+                .then(|| note::inside(&text))
+                .and_then(|notes| notes.first()?.strip_prefix(shell::NOTE_OPENING));
+            let (who, text) = match ran {
+                Some(ran) => ("command".to_string(), ran),
+                None => (message.role.to_string(), &text[..]),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))

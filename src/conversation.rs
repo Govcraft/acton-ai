@@ -692,6 +692,14 @@ impl Conversation {
     /// model reads the note with the next message that is sent, ahead of
     /// it in the same user turn.
     ///
+    /// The history holds the note between two marked lines, as
+    /// [`memory::note`](crate::memory::note) describes. They are how
+    /// trimming and compaction know it from something the user asked for:
+    /// a note is never kept as a request. Nothing shortens a user message
+    /// later, so a note is cut when it is added, to what
+    /// [`cap_for`](crate::memory::note::cap_for) gives this conversation's
+    /// window. A note is text; it cannot carry an image.
+    ///
     /// Awaiting this call enqueues the note. Like [`clear`](Self::clear), it
     /// is applied after a send already in flight and before anything sent
     /// afterwards; use [`sync`](Self::sync) to observe it in
@@ -703,8 +711,8 @@ impl Conversation {
     /// conv.note("I ran `cargo test` myself: 3 tests failed.").await;
     /// let response = conv.send("Why would they fail?").await?;
     /// ```
-    pub async fn note(&self, content: impl Into<Content>) {
-        self.handle.send(Operation::Note(content.into())).await;
+    pub async fn note(&self, text: impl Into<String>) {
+        self.handle.send(Operation::Note(text.into())).await;
     }
 
     /// Returns a snapshot of the conversation history.
