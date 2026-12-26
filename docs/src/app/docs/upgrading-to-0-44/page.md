@@ -33,3 +33,19 @@ Facts about projects move out of the sessions database into a file of their own,
 - `PersistenceFileConfig` has a new field, `memory_path`.
 
 Also new: `Project::of_folder` finds the project of a folder a person picked, `config::session_database` says where the command line keeps its chats, and `SessionTurnNow` asks a `MemoryStore` which turn a chat is in.
+
+## Saved sessions
+
+**Breaking.** `PersistenceConfig` has a new public field, `session_locks`. Code that lists every field has to name it. `PersistenceConfig::new` and `Default` do not change.
+
+A `MemoryStore` says who may write to a session. Send `ClaimSession` before you read a session you are going to write to, and `ReleaseSession` when you are done:
+
+- `Held` and `HeldHere`: this store has the session, and no other program gets it.
+- `OpenElsewhere`: another program has it. Read nothing and write nothing.
+- `Unprotected`: the lock could not be taken, for example because the file system has none. You can go on, but say so to the person.
+
+`DeleteSession` refuses a session that another store has claimed. The error's `is_session_open_elsewhere()` is then true.
+
+Programs that share a database share its claims, because the locks are in `session-locks` beside it. Name another folder with `with_session_locks` only for a database that no other program uses.
+
+New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
