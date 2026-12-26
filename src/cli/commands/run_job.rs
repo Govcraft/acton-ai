@@ -215,6 +215,23 @@ fn apply_template(template: &str, input: Option<&str>, params: &[(String, String
     result
 }
 
+/// The job name that stands for the interactive chat, where the config
+/// defines no job of that name. It is what a chat turn's record has as
+/// `meta.job`, so `eval chat` runs the cases made from chat turns.
+pub(crate) const CHAT_JOB: &str = "chat";
+
+/// The interactive chat as a job: its system prompt, every tool, and no
+/// template. What the chat adds for a screen is left out, since nothing is
+/// drawn.
+fn chat_job(config: &crate::config::ActonAIConfig) -> crate::config::JobConfig {
+    let system = config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.default_system_prompt.as_deref())
+        .unwrap_or(crate::conversation::DEFAULT_SYSTEM_PROMPT);
+    crate::config::JobConfig::with_system_prompt(system)
+}
+
 /// Collect available job names from the config for error messages.
 fn available_job_names(
     jobs: &Option<std::collections::HashMap<String, crate::config::JobConfig>>,
@@ -301,12 +318,17 @@ impl JobPlan {
         let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
 
         let available = available_job_names(&loaded_config.jobs);
-        let job = loaded_config
+        let job = match loaded_config
             .jobs
             .as_ref()
             .and_then(|jobs| jobs.get(setup.name))
-            .ok_or_else(|| CliError::job_not_found(setup.name, available))?
-            .clone();
+        {
+            Some(job) => job.clone(),
+            // The interactive chat is no job in the config, and a case made
+            // from one of its turns still has to run.
+            None if setup.name == CHAT_JOB => chat_job(&loaded_config),
+            None => return Err(CliError::job_not_found(setup.name, available)),
+        };
         let sampling = job
             .sampling()
             .merge_with(&setup.sampling.params(setup.extra_body));

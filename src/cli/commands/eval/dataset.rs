@@ -4,6 +4,14 @@
 //! {"id": "refund", "input": "Where is my refund?", "expect": {"contains": "5 days"}}
 //! ```
 //!
+//! A case made from a turn of a chat also holds what was said before it:
+//!
+//! ```json
+//! {"id": "followup", "history": [{"role": "user", "content": "Count the lines."},
+//!  {"role": "assistant", "content": "15 lines."}], "input": "And the comments?",
+//!  "expect": {"contains": "3"}}
+//! ```
+//!
 //! A case is read strictly. A misspelled check would otherwise be a check
 //! that never runs, and a case that passes for that reason is worse than
 //! one that fails to load.
@@ -22,10 +30,34 @@ pub(super) struct Case {
     pub(super) input: Option<String>,
     /// Template parameters, as `run-job --param` passes them.
     pub(super) params: Vec<(String, String)>,
+    /// What was said before the input, oldest first. Empty for a case that
+    /// stands alone.
+    pub(super) history: Vec<Said>,
     /// What the answer has to satisfy.
     pub(super) expect: Expect,
     /// The whole case as written, for a grader to read.
     pub(super) written: Value,
+}
+
+/// One earlier message of the conversation a case goes on from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Said {
+    /// Who said it.
+    pub(super) role: Speaker,
+    /// What was said.
+    pub(super) content: String,
+}
+
+/// Who said an earlier message. The system prompt is the setup's, not the
+/// case's, so it is no part of a case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Speaker {
+    /// The person.
+    User,
+    /// The model.
+    Assistant,
 }
 
 /// The checks one case makes on its answer. Every one that is set has to
@@ -109,6 +141,8 @@ struct Line {
     #[serde(default)]
     params: serde_json::Map<String, Value>,
     #[serde(default)]
+    history: Vec<Said>,
+    #[serde(default)]
     expect: Expect,
     /// Anything a grader wants to find with the case. Nothing here reads it.
     #[serde(default, rename = "meta")]
@@ -137,6 +171,12 @@ pub(super) fn parse(text: &str) -> Result<Vec<Case>, String> {
         if !seen.insert(id.clone()) {
             return Err(format!("line {number}: the id '{id}' is used twice"));
         }
+        if !parsed.history.is_empty() && parsed.input.is_none() {
+            return Err(format!(
+                "line {number}: a case with history needs an input, the message the \
+                 conversation goes on with"
+            ));
+        }
         // A grader is handed the case with the id it has in the results.
         written["id"] = Value::String(id.clone());
         cases.push(Case {
@@ -147,6 +187,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Case>, String> {
                 .into_iter()
                 .map(|(name, value)| (name, as_parameter(value)))
                 .collect(),
+            history: parsed.history,
             expect: parsed.expect,
             written,
         });

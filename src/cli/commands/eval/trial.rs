@@ -6,12 +6,13 @@
 
 use super::bench::{Trial, Trials};
 use super::checks::{self, Observed};
-use super::dataset::Case;
+use super::dataset::{Case, Speaker};
 use super::results::{Scored, TrialError, TrialResult};
 use crate::cli::commands::run_job::{JobPlan, Ran, Structured};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::run_record::{EvalRef, Input, Recording};
+use crate::messages::Message;
 use crate::record::RunRecord;
 use crate::stream::CollectedResponse;
 use futures::future::BoxFuture;
@@ -113,11 +114,20 @@ impl Work {
         let recording = Recording::of_one(record_path.clone(), &self.plan.rt).await;
         // The trial takes its turn's id, as a `run-job` run does, so the
         // record, the audit trail and the lifecycle events name it alike.
-        let prompt = self
+        let mut prompt = self
             .plan
             .prompt(&message)
             .record(&recording.recorder)
             .turn_id(recording.id.clone());
+        if !case.history.is_empty() {
+            // A case made from a turn of a chat goes on from what was said
+            // before it. The system prompt is still the plan's.
+            let said = case.history.iter().map(|said| match said.role {
+                Speaker::User => Message::user(said.content.clone()),
+                Speaker::Assistant => Message::assistant(said.content.clone()),
+            });
+            prompt = prompt.messages(said.chain([Message::user(message.clone())]));
+        }
         let max_tool_rounds = prompt.current_max_tool_rounds();
         // What the trial's record says of it, at whatever point it is written.
         let id = recording.id.to_string();

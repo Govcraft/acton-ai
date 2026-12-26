@@ -146,7 +146,7 @@ record_chat_max_mb = 4096
 
 Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
 
-`acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
 ### The setup a turn was made with
 
@@ -497,7 +497,8 @@ The dataset is a JSON Lines file with one case per line.
 ```
 
 `input` is what `run-job` reads from stdin and `params` are its `--param`
-values. A case needs `input` unless the job has a `message_template`. `id`
+values. `history` is an earlier conversation the input goes on from, see
+[a turn of a chat as a case](#a-turn-of-a-chat-as-a-case). A case needs `input` unless the job has a `message_template`. `id`
 names the case in the results and defaults to its line number. `meta` holds
 anything else you want to keep with a case. Any other field is an error, so a
 misspelled check stops the run before a model is called.
@@ -648,6 +649,42 @@ commit the dataset.
 
 A run that was sent images becomes a case without them, with a warning: a
 case holds text only.
+
+### A turn of a chat as a case
+
+`case` also takes the record of a [chat turn](#what-a-turn-took). The turn
+answered a conversation, so the case holds what was said before it as
+`history`, and the turn's own message as `input`:
+
+```console
+$ acton-ai case ~/.local/share/acton-ai/turns/conv_01maq…/turn_01maq….json \
+    --expect '{"contains": "3"}' --id comments --dataset cases.jsonl
+{"id":"comments","input":"And how many are comments?","history":[{"role":"user","content":"How many lines does the config have?"},{"role":"assistant","content":"15 lines."}],"expect":{"contains":"3"},"meta":{"from_run":"turn_01maq…","job":"chat","run_status":"completed"}}
+$ acton-ai eval chat --dataset cases.jsonl
+```
+
+`history` is the messages of the person and the model, oldest first, as the
+turn's first request carried them. Each is `{"role": "user" | "assistant",
+"content": "text"}`, and you can write one by hand for any job. Credentials
+are replaced in it as in the input, and the same warnings apply: an earlier
+message can hold private data, and a long history makes a long line. The
+system prompt stays out, because it belongs to the setup you are testing.
+
+`eval chat` runs such cases as the chat would: with the chat's system prompt
+(`default_system_prompt` under `[cli]`, or the built-in one) and every tool.
+If your configuration has a job named `chat`, that job runs instead. These
+things differ from the chat the turn came from:
+
+- Nobody is there to approve a tool. As with any job, a tool that can change
+  something is refused unless `--approval auto` or your `[tool_policy]`
+  allows it.
+- The files are as they are now. A case does not hold the state of the
+  workspace at the time of the turn.
+- Tool calls and results of earlier turns are not in `history`, as they are
+  not in a chat's own history either. The project's facts are told only with
+  `--memory`.
+- The model is not told today's date, as a chat is, unless you pass
+  `--date`.
 
 ## Let the model propose an action
 
