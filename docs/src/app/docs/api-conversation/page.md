@@ -101,7 +101,7 @@ pub async fn start(
 ) -> Result<TurnId, ActonAIError>
 ```
 
-Sends a message and returns its turn's id at once. The actor named with `TurnOptions::report_to` is sent a `StreamToken` for each token and one `TurnEnded { turn_id, result }` when the turn is over. Stop the turn with `CancelTurn` or `ActonAI::cancel_turn`. Returns an error, with nothing sent, when the options name no actor. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor) for what is guaranteed.
+Sends a message and returns its turn's id at once. The actor named with `TurnOptions::report_to` is sent a `StreamToken` for each token, a `ToolStarted` and a `ToolEnded` around each tool call, and one `TurnEnded { turn_id, result }` when the turn is over, all in the order they happened. Stop the turn with `CancelTurn` or `ActonAI::cancel_turn`. Returns an error, with nothing sent, when the options name no actor. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor) for what is guaranteed.
 
 ```rust
 let turn_id = conv
