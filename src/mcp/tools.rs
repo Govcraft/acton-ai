@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_reactive::prelude::{ActorHandleInterface, SupervisedChild};
+use acton_reactive::prelude::{ActorHandleInterface, SupervisedChild, SupervisorHandle};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as RmcpTool};
 use serde_json::{Map, Value};
 
@@ -289,9 +289,46 @@ pub struct McpTools {
     configs: BTreeMap<String, ToolConfig>,
     executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
     servers: BTreeMap<String, SupervisedChild>,
+    /// The actor that supervises the servers, once they are up.
+    supervisor: Option<SupervisorHandle>,
 }
 
 impl McpTools {
+    /// Records the actor that supervises the servers, which is what stops
+    /// them in order.
+    pub(crate) fn supervised_by(&mut self, supervisor: SupervisorHandle) {
+        self.supervisor = Some(supervisor);
+    }
+
+    /// Stops every server, and then their supervisor.
+    ///
+    /// In that order, and each server through the supervisor. A child tells
+    /// its supervisor when it has stopped. Stopped together with everything
+    /// else, the supervisor closes its mailbox first and each server's last
+    /// word arrives at a closed mailbox, which the framework reports as a
+    /// failed delivery at the end of a run that went well. Taken out of
+    /// supervision one by one, each has stopped, and has been heard, before
+    /// the supervisor goes.
+    ///
+    /// [`ActonAI::shutdown`](crate::ActonAI::shutdown) does this. Call it
+    /// before `shutdown_all` when the servers were launched on a runtime of
+    /// your own. Calling it again does nothing.
+    pub async fn stop(&self) {
+        let Some(supervisor) = &self.supervisor else {
+            return;
+        };
+        // Stopped already, by an earlier call: a second word to a
+        // supervisor that has gone would be the failed delivery itself.
+        if self
+            .servers
+            .values()
+            .all(|server| server.current().is_none())
+        {
+            return;
+        }
+        stop_in_order(supervisor, self.servers.values()).await;
+    }
+
     /// Creates an empty registry.
     #[must_use]
     pub fn new() -> Self {
@@ -371,6 +408,20 @@ impl McpTools {
     pub fn is_empty(&self) -> bool {
         self.configs.is_empty()
     }
+}
+
+/// Stops `servers`, each through `supervisor`, and then the supervisor.
+///
+/// A server that is already down, or was never registered, has nothing left
+/// to say, and a supervisor that has stopped has nobody left to hear it.
+pub(crate) async fn stop_in_order<'a>(
+    supervisor: &SupervisorHandle,
+    servers: impl IntoIterator<Item = &'a SupervisedChild>,
+) {
+    for server in servers {
+        let _ = supervisor.unsupervise(server.ern()).await;
+    }
+    let _ = supervisor.stop().await;
 }
 
 #[cfg(test)]
