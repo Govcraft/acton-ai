@@ -38,8 +38,8 @@ use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
-    inject_context_state, mark_repeated_edit, mark_sent_before, mark_unchanged_plan,
-    EDIT_FILE_TOOL, GET_CONTEXT_REMAINING_TOOL, WRITE_FILE_TOOL,
+    inject_context_state, mark_unchanged_plan, sent_before, EDIT_FILE_TOOL,
+    GET_CONTEXT_REMAINING_TOOL, WRITE_FILE_TOOL,
 };
 use crate::tools::plan::{plan_from_tool_result, Plan, UPDATE_PLAN_TOOL};
 use crate::types::CorrelationId;
@@ -319,6 +319,10 @@ pub(super) enum Command {
         position: usize,
         correlation_id: CorrelationId,
         call: ToolCall,
+        /// How often the turn has made this very call before, for the two
+        /// built-in tools that answer a repeat differently. It is handed to
+        /// the tool as it runs and to nothing else.
+        sent_before: Option<usize>,
     },
     /// Store progress, so an interrupted turn resumes from here.
     SaveProgress(Box<RoundProgress>),
@@ -989,24 +993,18 @@ impl TurnMachine {
                 mark_unchanged_plan(std::mem::take(&mut call.arguments), self.plan.as_ref());
         }
         // So is what the turn has already tried: an edit sent again as it
-        // was is counted, so the tool can answer the repeat differently.
-        if call.name == EDIT_FILE_TOOL {
-            call.arguments =
-                mark_repeated_edit(std::mem::take(&mut call.arguments), &self.messages);
-        }
-        if call.name == WRITE_FILE_TOOL {
-            call.arguments = mark_sent_before(
-                WRITE_FILE_TOOL,
-                std::mem::take(&mut call.arguments),
-                &self.messages,
-            );
-        }
+        // was is counted, so the tool can answer the repeat differently. The
+        // count travels beside the call, not in it: whoever is asked about
+        // the call sees what the model sent.
+        let again = matches!(call.name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL)
+            .then(|| sent_before(&call.name, &call.arguments, &self.messages));
         let correlation_id = round.correlation_id.clone();
         self.phase = Phase::RunningTools(round);
         Step::perform(Command::RunTool {
             position,
             correlation_id,
             call,
+            sent_before: again,
         })
     }
 
@@ -1513,11 +1511,18 @@ mod tests {
             name: EDIT_FILE_TOOL.to_string(),
             arguments: json!({"path": "/tmp/a", "old_string": "same", "new_string": new}),
         };
+        /// The count the tool is handed. The call itself must be the
+        /// model's, whatever the count.
         #[track_caller]
-        fn run_with(machine: &mut TurnMachine, sent: &ToolCall) -> serde_json::Value {
+        fn run_with(machine: &mut TurnMachine, sent: &ToolCall) -> Option<usize> {
             let step = machine.step(round("", StopReason::ToolUse, vec![sent.clone()]));
             match command(step) {
-                Command::RunTool { call, .. } => call.arguments,
+                Command::RunTool {
+                    call, sent_before, ..
+                } => {
+                    assert_eq!(&call, sent, "the call is passed on as the model made it");
+                    sent_before
+                }
                 other => panic!("expected the tool to run, got {other:?}"),
             }
         }
@@ -1526,12 +1531,12 @@ mod tests {
         admit(&mut machine);
 
         let first = edit("1", "same");
-        assert_eq!(run_with(&mut machine, &first), first.arguments);
+        assert_eq!(run_with(&mut machine, &first), Some(0));
         machine.step(ran(0, &first, refused.clone()));
         admit(&mut machine);
 
         let second = edit("2", "same");
-        assert_eq!(run_with(&mut machine, &second)["_sent_before"], 1);
+        assert_eq!(run_with(&mut machine, &second), Some(1));
         machine.step(ran(0, &second, refused.clone()));
         let messages = admit(&mut machine);
         assert_eq!(
@@ -1541,13 +1546,13 @@ mod tests {
         );
 
         let third = edit("3", "same");
-        assert_eq!(run_with(&mut machine, &third)["_sent_before"], 2);
+        assert_eq!(run_with(&mut machine, &third), Some(2));
         machine.step(ran(0, &third, refused));
         admit(&mut machine);
 
         // An edit that differs is new.
         let other = edit("4", "different");
-        assert_eq!(run_with(&mut machine, &other), other.arguments);
+        assert_eq!(run_with(&mut machine, &other), Some(0));
     }
 
     #[test]

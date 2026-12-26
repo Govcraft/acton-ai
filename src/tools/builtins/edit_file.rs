@@ -61,36 +61,50 @@ pub(crate) const EDIT_SENT_BEFORE_ARG: &str = "_sent_before";
 /// the end of a text.
 const ARGUMENTS: [&str; 4] = ["old_string", "new_string", "replace_all", "path"];
 
-/// Returns the call's arguments, marked with how often the turn has
-/// already made this very call.
+/// How often the turn has already made this very call to `tool`.
 ///
 /// Pure. `messages` is the turn so far. The tool keeps nothing between
 /// calls, and the turn is what knows that an edit is a repeat: with the
-/// count the tool can answer a repeat differently from the first time. The
-/// mark is the prompt loop's alone: one that arrives in the model's own
-/// arguments is removed.
-pub(crate) fn mark_repeated_edit(arguments: Value, messages: &[Message]) -> Value {
-    mark_sent_before(EDIT_FILE_TOOL, arguments, messages)
-}
-
-/// [`mark_repeated_edit`] for the tool called `tool`: `write_file` is
-/// counted the same way.
-pub(crate) fn mark_sent_before(tool: &str, mut arguments: Value, messages: &[Message]) -> Value {
-    if let Value::Object(map) = &mut arguments {
-        map.remove(EDIT_SENT_BEFORE_ARG);
-    }
-    let before = messages
+/// count the tool can answer a repeat differently from the first time. A
+/// count the model wrote into its own arguments is not part of the call.
+pub(crate) fn sent_before(tool: &str, arguments: &Value, messages: &[Message]) -> usize {
+    let wanted = with_sent_before(arguments.clone(), 0);
+    messages
         .iter()
         .filter_map(|message| message.tool_calls.as_ref())
         .flatten()
-        .filter(|call| call.name == tool && call.arguments == arguments)
-        .count();
-    if before > 0 {
-        if let Value::Object(map) = &mut arguments {
+        .filter(|call| call.name == tool && with_sent_before(call.arguments.clone(), 0) == wanted)
+        .count()
+}
+
+/// The arguments the built-in tool is run with: the call's own, and the
+/// turn's count beside them.
+///
+/// Only the built-in `edit_file` and `write_file` are handed this, and only
+/// as they are run. The approval question, a hook, the policy, the audit
+/// trail and the run record all see the call the model made. The count is
+/// the prompt loop's alone: one that arrives in the model's own arguments is
+/// removed.
+pub(crate) fn with_sent_before(mut arguments: Value, before: usize) -> Value {
+    if let Value::Object(map) = &mut arguments {
+        map.remove(EDIT_SENT_BEFORE_ARG);
+        if before > 0 {
             map.insert(EDIT_SENT_BEFORE_ARG.to_string(), json!(before));
         }
     }
     arguments
+}
+
+/// What the tool is run with when the turn so far is `messages`.
+#[cfg(test)]
+pub(crate) fn mark_sent_before(tool: &str, arguments: Value, messages: &[Message]) -> Value {
+    let before = sent_before(tool, &arguments, messages);
+    with_sent_before(arguments, before)
+}
+
+#[cfg(test)]
+fn mark_repeated_edit(arguments: Value, messages: &[Message]) -> Value {
+    mark_sent_before(EDIT_FILE_TOOL, arguments, messages)
 }
 
 impl EditFileTool {
