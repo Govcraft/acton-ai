@@ -324,7 +324,7 @@ ActonAI::builder().budget(Budget::usd(5.00).ledger("spend.db"))
 
 An application that starts one runtime after another in the same process can hand the count on without a file: stop the first with `shutdown_with_usage(limit)`, which waits until every request it sent has ended and returns its last usage, call `to_carry()` on that (the usage is returned even when the stop fails; `stopped` says how the stop went), and give it to the next with `ActonAIBuilder::spend_carried(carried)`. Every cap goes on from there. So does `usage().spend()`, with a cap and without one: it prices what was handed on together with the new runtime's own requests, at the new runtime's rates, and sets `unpriced` when some of those tokens belong to a provider that has no price there. When a ledger file is named as well, the ledger wins and what was handed on is left out.
 
-A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. `usage()` says how many requests were counted that way in `estimated_requests`.
+A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. So is a request that was sent and never finished: cancelled, timed out or cut off, also before anything came back. One that was refused, by the provider or by a connection that could not be made, is not counted. `usage()` says how many requests were counted that way in `estimated_requests`.
 
 The [crash recovery example](../../examples/crash_recovery.rs) kills a process mid-task and checks the budget afterwards.
 
