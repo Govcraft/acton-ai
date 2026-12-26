@@ -1769,7 +1769,10 @@ temperature = 0.7   # warm on purpose
             panic!("approving everything is held: {held:?}");
         };
         assert_eq!(word, "auto");
-        assert!(means[0].contains("holds the model back less"), "{means:?}");
+        assert!(
+            means[0].contains("tools run without asking you first"),
+            "{means:?}"
+        );
         assert_eq!(std::fs::read_to_string(&file).expect("read"), COMMENTED);
         let settings = keeper.ask(ReadSettings).await.expect("answered");
         assert_eq!(settings.revision, 0);

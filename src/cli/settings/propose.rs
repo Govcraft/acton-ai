@@ -430,7 +430,8 @@ impl Sheet {
             _ => false,
         };
         (first && self.in_chat && entry.when == When::AtOnce).then(|| {
-            "It counts everything since you opened this chat, not only what comes next.".to_string()
+            "It counts everything since you last opened this chat, not only what comes next."
+                .to_string()
         })
     }
 
@@ -1399,7 +1400,7 @@ total_usd = 5.0
                 .expect("every provider is priced");
             assert_eq!(first.live, Some(Live::Caps));
             let said = first.comes_first.expect("it says what it counts");
-            assert!(said.contains("since you opened this chat"), "{said}");
+            assert!(said.contains("since you last opened this chat"), "{said}");
         }
         let outside = sheet_of(&uncapped, None).propose("cap", "5", Keep::Saved);
         assert_eq!(outside.expect("allowed").comes_first, None);
