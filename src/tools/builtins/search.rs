@@ -125,11 +125,30 @@ pub(super) struct Scope<'a> {
     pub hidden: bool,
     /// Whether to visit what `.gitignore` excludes, and cache directories.
     pub ignored: bool,
+    /// Folders the walk does not enter, as they resolve: where a sign-in
+    /// is kept.
+    pub kept_out: Vec<PathBuf>,
+}
+
+/// Whether `entry` is a kept-out folder, lies in one, or is a link into one.
+fn is_kept_out(entry: &ignore::DirEntry, kept_out: &[PathBuf]) -> bool {
+    if kept_out.is_empty() {
+        return false;
+    }
+    let path = entry.path();
+    if kept_out.iter().any(|folder| path.starts_with(folder)) {
+        return true;
+    }
+    entry.path_is_symlink()
+        && path
+            .canonicalize()
+            .is_ok_and(|real| kept_out.iter().any(|folder| real.starts_with(folder)))
 }
 
 impl Scope<'_> {
     fn walk(&self) -> WalkParallel {
         let (hidden, ignored) = (self.hidden, self.ignored);
+        let kept_out = self.kept_out.clone();
         WalkBuilder::new(self.start)
             // Off turns off every ignore file, on follows git's own rules,
             // each nested repository with its own.
@@ -141,6 +160,7 @@ impl Scope<'_> {
                 // No tool may read a repository's own files, so the walk
                 // spends no time on them.
                 entry.file_name() != GIT_DIR
+                    && !is_kept_out(entry, &kept_out)
                     && (ignored || !is_dir(entry) || !has_cache_tag(entry.path()))
             })
             .build_parallel()
@@ -293,6 +313,7 @@ mod tests {
             follow_links: false,
             hidden: false,
             ignored: false,
+            kept_out: Vec::new(),
         }
     }
 
@@ -471,5 +492,40 @@ mod tests {
     #[test]
     fn half_of_no_time_is_no_time() {
         assert!(Limits::new(Duration::ZERO).first_half().reached());
+    }
+
+    #[test]
+    fn a_walk_does_not_enter_a_kept_out_folder_or_a_link_into_it() {
+        let home = TempDir::new().unwrap();
+        let kept = home.path().join("config/sign-in");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("account.json"), "token").unwrap();
+        std::fs::write(home.path().join("config/settings"), "plain").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&kept, home.path().join("way-in")).unwrap();
+        let real = home.path().canonicalize().unwrap();
+
+        for follow_links in [false, true] {
+            let scope = Scope {
+                follow_links,
+                kept_out: vec![real.join("config/sign-in")],
+                ..everything_visible(&real)
+            };
+            let (found, _) = walk(&scope, &Limits::new(Duration::from_secs(30)), |_| true);
+            let names: Vec<String> = found
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            assert!(
+                names.iter().any(|name| name.ends_with("settings")),
+                "{names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| name.contains("sign-in")
+                    || name.contains("account")
+                    || name.ends_with("way-in/account.json")),
+                "{names:?}"
+            );
+        }
     }
 }

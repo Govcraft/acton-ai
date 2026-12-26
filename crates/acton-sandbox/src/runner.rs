@@ -51,6 +51,9 @@ pub mod env_vars {
     /// Extra directories the landlock ruleset grants read+write on, joined
     /// with the platform's `PATH` separator.
     pub const READ_WRITE_PATHS: &str = "ACTON_AI_SANDBOX_READ_WRITE_PATHS";
+    /// Directories the landlock ruleset grants nothing on, whatever else
+    /// contains them, joined with the platform's `PATH` separator.
+    pub const KEPT_OUT_PATHS: &str = "ACTON_AI_SANDBOX_KEPT_OUT_PATHS";
 }
 
 /// Handle a child invocation before starting the rest of the application.
@@ -124,6 +127,7 @@ fn load_config_from_env() -> ProcessSandboxConfig {
     // operator configured.
     cfg.read_exec_paths = parse_path_list(env_vars::READ_EXEC_PATHS);
     cfg.read_write_paths = parse_path_list(env_vars::READ_WRITE_PATHS);
+    cfg.kept_out_paths = parse_path_list(env_vars::KEPT_OUT_PATHS);
 
     cfg
 }

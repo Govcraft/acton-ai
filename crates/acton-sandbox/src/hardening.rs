@@ -123,12 +123,39 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
         }
     };
 
+    // Resolved once: a kept-out directory is compared by where it really
+    // is, so a link to it, or to a directory above it, is no way in.
+    let kept_out: Vec<std::path::PathBuf> = cfg
+        .kept_out_paths
+        .iter()
+        // One that does not exist keeps nothing out: there is nothing in
+        // it, and splitting the folders above it would cost the child the
+        // right to create files there for no gain.
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let file_access = AccessFs::from_file(abi);
+    let grant = |ruleset: &mut landlock::RulesetCreated,
+                 path: &Path,
+                 access: landlock::BitFlags<AccessFs>,
+                 label: &str|
+     -> Result<(), SandboxError> {
+        for granted in grants(path, &kept_out) {
+            let access = if granted.is_dir() {
+                access
+            } else {
+                access & file_access
+            };
+            add_landlock_rule(cfg, ruleset, &granted, access, label)?;
+        }
+        Ok(())
+    };
+
     for path in read_paths.iter().chain(proc_paths) {
         let path = Path::new(path);
         if !path.exists() {
             continue;
         }
-        add_landlock_rule(cfg, &mut ruleset, path, read_access, "read")?;
+        grant(&mut ruleset, path, read_access, "read")?;
     }
 
     for path in device_paths {
@@ -146,7 +173,7 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
         if !declared_path_exists(path, "read_exec_paths") {
             continue;
         }
-        add_landlock_rule(cfg, &mut ruleset, path, read_access, "read-exec")?;
+        grant(&mut ruleset, path, read_access, "read-exec")?;
     }
 
     let mut rw_paths: Vec<String> = Vec::new();
@@ -164,14 +191,14 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
         if !path.exists() {
             continue;
         }
-        add_landlock_rule(cfg, &mut ruleset, path, rw_access, "rw")?;
+        grant(&mut ruleset, path, rw_access, "rw")?;
     }
 
     for path in &cfg.read_write_paths {
         if !declared_path_exists(path, "read_write_paths") {
             continue;
         }
-        add_landlock_rule(cfg, &mut ruleset, path, rw_access, "read-write")?;
+        grant(&mut ruleset, path, rw_access, "read-write")?;
     }
 
     match ruleset.restrict_self() {
@@ -186,6 +213,53 @@ fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
         }
         Err(err) => hardening_failure(cfg, format!("landlock: restrict_self failed: {err}")),
     }
+}
+
+/// What to grant so that everything under `root` is reachable except the
+/// `kept_out` directories, which are given as their real paths.
+///
+/// Landlock allows a directory and all below it, and cannot take one back.
+/// So a root that contains a kept-out directory is not granted: each of its
+/// entries is, and the entry that leads to the kept-out directory is opened
+/// up the same way. A root that is a kept-out directory, or lies inside
+/// one, grants nothing.
+///
+/// A link is never granted. A rule is made by opening the path, which
+/// follows a link, so a link to a directory above a kept-out one would
+/// grant it whole. Nothing is lost: what a link points at is reached by
+/// its real path, and is granted or not there.
+///
+/// Reads the directories on the way down, and no others.
+#[must_use]
+pub fn grants(root: &std::path::Path, kept_out: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let Ok(real) = root.canonicalize() else {
+        return Vec::new();
+    };
+    if kept_out.iter().any(|kept| real.starts_with(kept)) {
+        return Vec::new();
+    }
+    if !kept_out.iter().any(|kept| kept.starts_with(&real)) {
+        return vec![real];
+    }
+    let Ok(entries) = std::fs::read_dir(&real) else {
+        return Vec::new();
+    };
+    let mut granted = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            granted.extend(grants(&path, kept_out));
+        } else {
+            granted.push(path);
+        }
+    }
+    granted
 }
 
 /// Whether a path an operator declared is actually there.

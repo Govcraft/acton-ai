@@ -186,15 +186,37 @@ pub(crate) fn named_path(
 /// host serving several workspaces builds one executor per workspace.
 #[must_use]
 pub fn scoped_executor(name: &str, root: &std::path::Path) -> Option<BoxedToolExecutor> {
-    let root = root.to_path_buf();
+    confined_executor(name, Some(root), &[])
+}
+
+/// A filesystem builtin confined to `root`, when one is given, and kept
+/// out of every folder in `kept_out` wherever it lies: the folder a
+/// sign-in is stored in, say. `None` for a name with no filesystem reach.
+#[must_use]
+pub fn confined_executor(
+    name: &str,
+    root: Option<&std::path::Path>,
+    kept_out: &[std::path::PathBuf],
+) -> Option<BoxedToolExecutor> {
+    let kept = kept_out.to_vec();
+    /// Builds one tool with its root and the folders it is kept out of.
+    macro_rules! confined {
+        ($tool:ty) => {{
+            let tool = <$tool>::new().with_kept_out(kept);
+            Some(Box::new(match root {
+                Some(root) => tool.with_root(root.to_path_buf()),
+                None => tool,
+            }))
+        }};
+    }
     match name {
-        "read_file" => Some(Box::new(ReadFileTool::new().with_root(root))),
-        "write_file" => Some(Box::new(WriteFileTool::new().with_root(root))),
-        "edit_file" => Some(Box::new(EditFileTool::new().with_root(root))),
-        "list_directory" => Some(Box::new(ListDirectoryTool::new().with_root(root))),
-        "glob" => Some(Box::new(GlobTool::new().with_root(root))),
-        "grep" => Some(Box::new(GrepTool::new().with_root(root))),
-        "bash" => Some(Box::new(BashTool::new().with_root(root))),
+        "read_file" => confined!(ReadFileTool),
+        "write_file" => confined!(WriteFileTool),
+        "edit_file" => confined!(EditFileTool),
+        "list_directory" => confined!(ListDirectoryTool),
+        "glob" => confined!(GlobTool),
+        "grep" => confined!(GrepTool),
+        "bash" => confined!(BashTool),
         _ => None,
     }
 }

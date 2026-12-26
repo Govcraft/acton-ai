@@ -15,6 +15,7 @@
 
 use super::error::{ChatGptError, ChatGptErrorKind};
 use super::oauth::{self, Attempt, Expected, Granted, Registration};
+use super::secret::Secret;
 use super::session::{blocking, AccountStatus, Context, SignedIn};
 use super::store::AccountRecord;
 use acton_reactive::prelude::*;
@@ -63,9 +64,31 @@ enum Page {
     NotOurs,
 }
 
-/// The code exchange and the checks after it finished.
+/// The code exchange and the checks after it finished. Nothing is saved
+/// yet: the actor decides whether the attempt still stands.
 #[acton_message]
-struct ExchangeSettled(Result<AccountRecord, ChatGptError>);
+struct ExchangeSettled(Result<Arc<Exchanged>, ChatGptError>);
+
+/// What an exchange that passed its checks leaves to be saved.
+struct Exchanged {
+    tokens: oauth::TokenResponse,
+    id_token: Secret,
+    identity: oauth::Identity,
+    client_id: String,
+}
+
+impl std::fmt::Debug for Exchanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Tokens are never printed.
+        f.debug_struct("Exchanged")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The account was written to the store, or could not be.
+#[acton_message]
+struct Saved(Result<AccountRecord, ChatGptError>);
 
 /// The person took too long.
 #[acton_message]
@@ -113,6 +136,9 @@ struct SignInAttempt {
     attempt: Option<Attempt>,
     /// A code is being exchanged. Later callbacks are not this attempt's.
     exchanging: bool,
+    /// The account is being written. Too late to cancel: the outcome is
+    /// the save's.
+    saving: bool,
     outcome: Option<Result<AccountStatus, ChatGptError>>,
     waiting: Vec<OutboundEnvelope>,
     deadline: Option<ScheduledSend>,
@@ -159,7 +185,34 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, plan: Plan) -> Result<Star
             })
         })
         .mutate_on::<ExchangeSettled>(|actor, ctx| {
+            let Some(plan) = actor.model.plan.clone() else {
+                return Reply::ready();
+            };
+            match ctx.message().0.clone() {
+                // Cancelled or out of time while the code was exchanged.
+                // The person was told it is over, so nothing is kept, and
+                // what OpenAI issued meanwhile is handed back.
+                Ok(exchanged) if actor.model.outcome.is_some() => {
+                    actor.handle().tracker().spawn(async move {
+                        revoke_unused(&plan, &exchanged).await;
+                    });
+                    Reply::ready()
+                }
+                Ok(exchanged) => {
+                    actor.model.saving = true;
+                    let this = actor.handle().clone();
+                    actor.handle().tracker().spawn(async move {
+                        let saved = save(&plan, &exchanged).await;
+                        this.send(Saved(saved)).await;
+                    });
+                    Reply::ready()
+                }
+                Err(error) => Reply::pending(finish(actor, Err(error)).send()),
+            }
+        })
+        .mutate_on::<Saved>(|actor, ctx| {
             let result = ctx.message().0.clone();
+            actor.model.saving = false;
             let session = actor.model.plan.as_ref().map(|plan| plan.session.clone());
             let signed_in = result.as_ref().ok().cloned();
             let answers = finish(actor, result.map(|record| AccountStatus::of(&record)));
@@ -174,10 +227,18 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, plan: Plan) -> Result<Star
             })
         })
         .mutate_on::<OutOfTime>(|actor, _| {
+            if actor.model.saving {
+                return Reply::ready();
+            }
             let answers = finish(actor, Err(ChatGptErrorKind::TimedOut.into()));
             Reply::pending(answers.send())
         })
         .mutate_on::<Cancel>(|actor, _| {
+            // Once the account is being written the sign-in has happened:
+            // the answer is the save's, and signing out undoes it.
+            if actor.model.saving {
+                return Reply::ready();
+            }
             let answers = finish(actor, Err(ChatGptErrorKind::Cancelled.into()));
             Reply::pending(answers.send())
         })
@@ -283,11 +344,24 @@ fn on_callback(
         Ok(granted) => {
             actor.model.exchanging = true;
             let this = actor.handle().clone();
-            // The network is waited on in a task the actor tracks. The
-            // outcome comes back as a message.
-            actor.handle().tracker().spawn(async move {
+            // Told when the attempt ends, by the signal that also closes
+            // the port: the caller stops this actor once it has its answer,
+            // and a message sent after that may never be read.
+            let ended = actor.model.listening.as_ref().map(watch::Sender::subscribe);
+            // The network is waited on in a task, and the outcome comes
+            // back as a message. The session tracks the task, not this
+            // actor: a cancelled attempt is stopped at once, and the
+            // exchange still has to end and hand back what it was issued.
+            plan.session.clone().tracker().spawn(async move {
                 let result = complete(&plan, &attempt, &granted).await;
-                this.send(ExchangeSettled(result)).await;
+                let called_off = ended.is_none_or(|ended| *ended.borrow());
+                match result {
+                    // Cancelled or out of time while the code was
+                    // exchanged: nothing is kept, and what was issued is
+                    // handed back.
+                    Ok(exchanged) if called_off => revoke_unused(&plan, &exchanged).await,
+                    result => this.send(ExchangeSettled(result)).await,
+                }
             });
             (Page::Continue, None)
         }
@@ -299,45 +373,88 @@ fn on_callback(
     }
 }
 
-/// Exchanges the code, checks who signed in, and saves the account.
+/// Exchanges the code and checks who signed in. Saves nothing.
+///
+/// Tokens that fail a check are handed back to OpenAI: nobody will use
+/// them.
 async fn complete(
     plan: &Plan,
     attempt: &Attempt,
     granted: &Granted,
-) -> Result<AccountRecord, ChatGptError> {
+) -> Result<Arc<Exchanged>, ChatGptError> {
     let context = &plan.context;
     let endpoints = context.http.endpoints();
     let tokens = context.http.exchange(granted, attempt).await?;
-    let Some(id_token) = tokens.id_token.clone() else {
-        return Err(ChatGptError::id_token("the sign-in returned none"));
-    };
-    let keys = context.http.jwks().await?;
-    let identity = oauth::validate_id_token(
-        id_token.expose(),
-        &keys,
-        Expected {
-            issuer: &endpoints.issuer,
-            audience: &granted.client_id,
-            nonce: &attempt.nonce,
-            now: context.now(),
-        },
-    )?;
-    if plan
-        .returning
-        .as_ref()
-        .is_some_and(|saved| saved.subject != identity.subject)
-    {
-        return Err(ChatGptErrorKind::AccountMismatch.into());
+    let checked = async {
+        let Some(id_token) = tokens.id_token.clone() else {
+            return Err(ChatGptError::id_token("the sign-in returned none"));
+        };
+        let keys = context.http.jwks().await?;
+        let identity = oauth::validate_id_token(
+            id_token.expose(),
+            &keys,
+            Expected {
+                issuer: &endpoints.issuer,
+                audience: &granted.client_id,
+                nonce: &attempt.nonce,
+                now: context.now(),
+            },
+        )?;
+        if plan
+            .returning
+            .as_ref()
+            .is_some_and(|saved| saved.subject != identity.subject)
+        {
+            return Err(ChatGptErrorKind::AccountMismatch.into());
+        }
+        Ok((id_token, identity))
     }
+    .await;
+    match checked {
+        Ok((id_token, identity)) => Ok(Arc::new(Exchanged {
+            tokens,
+            id_token,
+            identity,
+            client_id: granted.client_id.clone(),
+        })),
+        Err(error) => {
+            if let Some(refresh_token) = &tokens.refresh_token {
+                let _ = context.http.revoke(&granted.client_id, refresh_token).await;
+            }
+            Err(error)
+        }
+    }
+}
 
+/// Hands back the tokens of a sign-in that was called off before it was
+/// saved. Best effort: there is nobody left to tell.
+async fn revoke_unused(plan: &Plan, exchanged: &Exchanged) {
+    if let Some(refresh_token) = &exchanged.tokens.refresh_token {
+        if let Err(error) = plan
+            .context
+            .http
+            .revoke(&exchanged.client_id, refresh_token)
+            .await
+        {
+            tracing::warn!(%error, "a cancelled sign-in's tokens could not be revoked");
+        }
+    }
+}
+
+/// Writes the account to the store and makes it the active one.
+async fn save(plan: &Plan, exchanged: &Arc<Exchanged>) -> Result<AccountRecord, ChatGptError> {
+    let context = &plan.context;
+    let endpoints = context.http.endpoints();
+    let exchanged = Arc::clone(exchanged);
     let store = context.store.clone();
     let now = context.now();
     let issuer = endpoints.issuer.clone();
     let host_id = plan.host_id.clone();
-    let client_id = granted.client_id.clone();
+    let client_id = exchanged.client_id.clone();
     let returning = plan.returning.clone();
     blocking(move || {
         let _lock = store.lock()?;
+        let (tokens, identity) = (&exchanged.tokens, &exchanged.identity);
         // The same registration signing in again keeps its record. A
         // registration is a client ID together with the account it was
         // issued to.
@@ -353,15 +470,15 @@ async fn complete(
                 .as_ref()
                 .map_or_else(AccountRecord::new_id, |saved| saved.id.clone()),
             welcomed: existing.is_some_and(|saved| saved.welcomed),
-            email: identity.email,
+            email: identity.email.clone(),
             issuer,
-            subject: identity.subject,
+            subject: identity.subject.clone(),
             client_id,
             ext_agent_host_id: host_id,
             scopes: tokens.scopes(),
-            id_token: Some(id_token),
-            access_token: Some(tokens.access_token),
-            refresh_token: tokens.refresh_token,
+            id_token: Some(exchanged.id_token.clone()),
+            access_token: Some(tokens.access_token.clone()),
+            refresh_token: tokens.refresh_token.clone(),
             token_type: "Bearer".into(),
             expires_in: tokens.expires_in.unwrap_or(3600),
             saved_at: now,
