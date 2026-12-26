@@ -342,7 +342,7 @@ fn day_of(published: &str) -> Option<NaiveDate> {
 
 /// How long before `today` the day `day` was, in words a model need not
 /// work out. `None` for a day after today, which is a date gone wrong.
-fn age(day: NaiveDate, today: NaiveDate) -> Option<String> {
+pub(super) fn age(day: NaiveDate, today: NaiveDate) -> Option<String> {
     let days = (today - day).num_days();
     Some(match days {
         i64::MIN..=-1 => return None,
@@ -548,6 +548,9 @@ pub struct WebSearchTool {
     max_results: usize,
     /// Where today's date comes from, for the ages of results.
     time: TimeSource,
+    /// Whether the model has `latest_release` beside this tool, so that a
+    /// search for a version may say so.
+    release_tool: bool,
 }
 
 impl Default for WebSearchTool {
@@ -585,6 +588,7 @@ impl WebSearchTool {
             provider,
             max_results: DEFAULT_SEARCH_RESULTS,
             time: TimeSource::default(),
+            release_tool: false,
         }
     }
 
@@ -615,6 +619,15 @@ impl WebSearchTool {
     #[must_use]
     pub fn provider(&self) -> &SearchProvider {
         &self.provider
+    }
+
+    /// Says whether `latest_release` is offered beside this tool. When it
+    /// is, a search for the newest version or release ends with one line
+    /// that names it.
+    #[must_use]
+    pub fn with_release_tool(mut self, offered: bool) -> Self {
+        self.release_tool = offered;
+        self
     }
 
     /// Reads today's date from `time`, as the rest of the runtime does, so
@@ -685,6 +698,7 @@ impl ToolExecutorTrait for WebSearchTool {
         let provider = self.provider.clone();
         let default_results = self.max_results;
         let time = self.time.clone();
+        let release_tool = self.release_tool;
 
         Box::pin(async move {
             let args = WebSearchArgs::parse(args)?;
@@ -765,7 +779,11 @@ impl ToolExecutorTrait for WebSearchTool {
                     .collect::<Vec<_>>(),
             });
             if !results.is_empty() {
-                answer["notice"] = json!(notice_for(&results));
+                let mut notice = notice_for(&results);
+                if release_tool && asks_for_a_version(query) {
+                    notice.push_str(RELEASE_TOOL_NOTICE);
+                }
+                answer["notice"] = json!(notice);
             }
             if results.is_empty() {
                 answer["note"] = json!(
@@ -784,6 +802,19 @@ impl ToolExecutorTrait for WebSearchTool {
 }
 
 /// The notice that goes with these results.
+/// Added to the notice of a search for the newest version of something,
+/// when the release tool is offered.
+const RELEASE_TOOL_NOTICE: &str = " A search can be a release behind: for software on GitHub, \
+                                   latest_release reads the current version from GitHub.";
+
+/// Whether a search is after a version of something.
+fn asks_for_a_version(query: &str) -> bool {
+    let query = query.to_lowercase();
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "version" | "release" | "released" | "changelog"))
+}
+
 fn notice_for(results: &[SearchResult]) -> String {
     let mut notice = RESULTS_NOTICE.to_string();
     if results.iter().any(|result| result.page.is_some()) {

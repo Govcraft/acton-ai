@@ -135,6 +135,12 @@ pub(super) fn args_preview(args: &serde_json::Value) -> String {
         return truncate(&preview, ARGS_PREVIEW_MAX);
     }
 
+    // The release tool asks GitHub, and the row says so: it is the one
+    // built-in tool besides search and fetch that leaves the machine.
+    if let (1, Some(repository)) = (object.len(), text("repository")) {
+        return truncate(&format!("{repository} on GitHub"), ARGS_PREVIEW_MAX);
+    }
+
     // Common single-field shortcuts — show just the salient value.
     // `content` comes last: a file write names its path, and a fact being
     // saved has nothing else to show.
@@ -209,6 +215,14 @@ mod tests {
         assert_eq!(
             args_preview(&json!({ "path": "src", "glob": "*.rs", "pattern": "TODO" })),
             "TODO  in src"
+        );
+    }
+
+    #[test]
+    fn preview_of_a_release_lookup_names_the_repository_and_github() {
+        assert_eq!(
+            args_preview(&json!({ "repository": "tokio-rs/tokio" })),
+            "tokio-rs/tokio on GitHub"
         );
     }
 

@@ -273,6 +273,8 @@ model = {model}
 #                      # queries are sent to this service. Unset, a
 #                      # BRAVE_API_KEY or TAVILY_API_KEY chooses it, and
 #                      # without one DuckDuckGo is tried, which often refuses.
+# latest_release = false   # do not offer the tool that asks GitHub's public
+#                          # API for a project's latest release
 #
 # [sandbox]
 # enabled = false      # run shell commands without the sandbox

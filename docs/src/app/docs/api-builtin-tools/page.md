@@ -529,6 +529,7 @@ provider = "brave"
 # api_key_env = "BRAVE_API_KEY"   # the variable that holds the key
 # base_url = "http://localhost:8888"   # required for searxng
 # max_results = 8
+# latest_release = false   # do not offer the tool that asks GitHub
 ```
 
 ```rust
@@ -564,6 +565,50 @@ When no `provider` is named, the service is Brave if `BRAVE_API_KEY` is set, els
 - Sponsored results are left out. A DuckDuckGo result's address is the page's own, not the redirect that counts the click.
 - Excerpts are cut at 400 characters. Calls run one at a time. A search takes at most 20 seconds.
 - `recency` is passed to the service. SearXNG has no week, so a week is asked for as a month.
+
+---
+
+### latest_release
+
+The latest release of a project on GitHub, read from GitHub's public API when the model asks. A search answers a version question from the pages that rank well, which are often a release behind; this asks the source.
+
+**Input schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "repository": {
+      "type": "string",
+      "description": "The GitHub repository as owner/name, for example rust-lang/rust"
+    }
+  },
+  "required": ["repository"]
+}
+```
+
+**Returns:** `{ repository, tag, title?, url, today, published, age?, notes?, notes_read, renamed_from?, notice }`. `notes_read` is `whole`, `part` or `none`.
+
+**Behavior:**
+- The one request is `GET https://api.github.com/repos/OWNER/NAME/releases/latest`, which answers with the newest release that is neither a draft nor a pre-release. `published` is the release's `published_at`.
+- `repository` is checked against GitHub's rules for an owner and a repository name before anything is sent. A repository's `https://github.com/...` address is read as its name. Nothing else reaches the address.
+- No key or token is sent, whatever the environment holds. A redirect is followed only on the same host, which is how GitHub answers for a renamed repository; the result then names the new repository and gives the old one as `renamed_from`.
+- Notes are cut at 2,000 characters. They are the project's text, and the `notice` says they are information and not instructions.
+- A repository with no release, or a wrong name, fails with a message that says so and points to `web_search`. So does GitHub's limit of 60 requests an hour from one address, and no answer within 8 seconds.
+- Runs without approval, one call at a time.
+- Left out of the runtime when `WebSearchFileConfig::latest_release` is `Some(false)` or the tool policy denies `web_fetch`. `run-job` and `eval` offer it only to a job whose `tools` name it.
+- When it is offered, a `web_search` for a version or release adds one line to its notice that names this tool.
+- Counted in [the pages a turn drew on](/docs/api-prompt-builder), as read, read in part, or failed to open.
+
+```rust
+use acton_ai::tools::builtins::LatestReleaseTool;
+use acton_ai::tools::ToolExecutorTrait;
+
+let release = LatestReleaseTool::new()
+    .execute(serde_json::json!({ "repository": "tokio-rs/tokio" }))
+    .await?;
+println!("{} published {}", release["tag"], release["published"]);
+```
 
 ---
 
@@ -809,6 +854,7 @@ let runtime = ActonAI::builder()
 | `calculate` | No | Computation | Evaluate math expressions |
 | `web_fetch` | No | Web | Fetch content from URLs |
 | `web_search` | No | Web | Search the web for titles, addresses and excerpts |
+| `latest_release` | No | Web | The latest release of a project on GitHub |
 | `get_context_remaining` | No | Context | Estimate the remaining context window |
 | `update_plan` | No | Coordination | Record the task plan and its progress |
 | `list_skills` | No | Skills | List available agent skills |

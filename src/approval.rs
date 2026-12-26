@@ -41,6 +41,10 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // A search reads, and can ask only the one service the operator's
     // config names. `web_fetch` waits because it can POST to any address.
     crate::tools::builtins::WEB_SEARCH_TOOL,
+    // Reads one public route on GitHub's API for a repository the model
+    // names. That tells GitHub less than a search query tells a search
+    // service, and no key goes with it.
+    crate::tools::builtins::LATEST_RELEASE_TOOL,
     // Looking a saved fact up changes nothing. Saving, correcting and
     // forgetting one change what every later chat is told, so they wait.
     MEMORY_SEARCH_TOOL,

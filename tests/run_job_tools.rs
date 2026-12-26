@@ -26,12 +26,12 @@ async fn run_job(server: &MockServer, config: &str, name: &str) -> Output {
         .unwrap()
 }
 
-/// Every built-in but the web search, which a job gets only by naming it:
-/// what a search returns changes from day to day.
+/// Every built-in but the web search and the release lookup, which a job
+/// gets only by naming them: what they return changes from day to day.
 fn builtins_a_job_is_offered() -> Vec<&'static str> {
     BuiltinTools::available()
         .into_iter()
-        .filter(|name| *name != "web_search")
+        .filter(|name| !matches!(*name, "web_search" | "latest_release"))
         .collect()
 }
 

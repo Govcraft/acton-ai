@@ -150,7 +150,7 @@ Key types:
 The tool system. Provides infrastructure for tool registration, execution, and sandboxing. Tools can be registered runtime-wide (via `ActonAIBuilder::with_tool`), per conversation or per prompt. An agent picks its tools by name from the runtime's.
 
 Key submodules:
-- `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, web_search, get_context_remaining, update_plan)
+- `builtins/` -- pre-built tools (read_file, write_file, edit_file, list_directory, glob, grep, bash, calculate, web_fetch, web_search, latest_release, get_context_remaining, update_plan)
 - `sandbox/` -- `Sandbox`/`SandboxFactory` traits plus the `process/` implementation (re-exec + rlimits + optional landlock/seccomp). See [Process Sandbox](/docs/sandbox).
 - `security/` -- path validation and sanitization (`PathValidator`)
 - `definition.rs` -- `ToolConfig`, `ToolExecutorTrait`, and boxed executor types

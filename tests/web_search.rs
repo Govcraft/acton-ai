@@ -481,3 +481,30 @@ async fn the_search_key_is_kept_from_shell_commands_and_from_the_record() {
     let record = std::fs::read_to_string(dir.path().join("run.json")).expect("a record");
     assert!(!record.contains(KEY));
 }
+
+/// A search for a version ends with one line that names the release tool,
+/// when the runtime offers it, and no other search does.
+#[tokio::test]
+async fn a_search_for_a_version_names_the_release_tool_when_it_is_offered() {
+    let (url, _) = search_service(StatusCode::OK, searxng_answer()).await;
+    let searxng = || WebSearchTool::with_provider(SearchProvider::SearXng { url: url.clone() });
+    let notice = |tool: WebSearchTool, query: &'static str| async move {
+        let answer = tool
+            .execute(json!({ "query": query }))
+            .await
+            .expect("a search");
+        answer["notice"].as_str().expect("a notice").to_string()
+    };
+
+    let said = notice(searxng().with_release_tool(true), "latest tokio version").await;
+    assert!(
+        said.contains("latest_release reads the current version"),
+        "{said}"
+    );
+
+    let said = notice(searxng().with_release_tool(true), "headlines today").await;
+    assert!(!said.contains("latest_release"), "{said}");
+
+    let said = notice(searxng(), "latest tokio version").await;
+    assert!(!said.contains("latest_release"), "{said}");
+}
