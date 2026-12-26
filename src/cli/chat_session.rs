@@ -397,6 +397,7 @@ pub(crate) async fn open(
                         agent_id: AgentId::new(),
                         system_prompt: Some(system_prompt.to_string()),
                         metadata: None,
+                        project: None,
                     },
                     STORE_REPLY,
                 )
@@ -548,6 +549,7 @@ mod tests {
             agent_id: AgentId::new(),
             system_prompt: None,
             metadata: None,
+            project: None,
         };
         let made = |reply: crate::memory::SessionCreated| OpenedSession {
             name: "api".to_string(),
@@ -631,6 +633,7 @@ mod tests {
             message_count,
             metadata: None,
             project: project.map(str::to_string),
+            title: None,
         }
     }
 

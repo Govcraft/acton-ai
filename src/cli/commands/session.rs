@@ -274,6 +274,7 @@ mod tests {
             message_count: 4,
             metadata: None,
             project: project.map(str::to_string),
+            title: None,
         }
     }
 
