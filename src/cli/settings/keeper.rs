@@ -1583,9 +1583,11 @@ pub(crate) mod tests {
             }
         }
         // The sandbox is read when a chat starts, and turning it off takes
-        // away something that holds the model back.
-        assert!(
+        // away something that holds the model back. Where there is none
+        // unless the file sets one up, there is nothing to turn off.
+        assert_eq!(
             saved.contains(&"/settings sandbox off --save".to_string()),
+            crate::safe_defaults::SANDBOX_BY_DEFAULT,
             "{saved:?}"
         );
         // With nothing to save to, `--save` is no way out.
