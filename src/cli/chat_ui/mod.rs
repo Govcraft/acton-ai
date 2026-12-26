@@ -177,7 +177,7 @@ pub struct RunOptions<'a> {
     /// each turn's entry in the audit trail.
     pub context_sources: Vec<crate::audit::ContextSource>,
     /// What keeps a record of each turn. `None` records nothing.
-    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
+    pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
     /// The chat's [`ProjectMemory`](crate::memory::ProjectMemory), when it

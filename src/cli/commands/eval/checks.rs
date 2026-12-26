@@ -149,6 +149,7 @@ mod tests {
             arguments_run: None,
             decision,
             decided_by: "policy".to_string(),
+            answered: None,
             started_at: "2026-12-25T00:00:00Z".to_string(),
             duration_ms: 1,
             result: ToolResult::Ok(json!(null)),
