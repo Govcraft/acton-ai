@@ -47,6 +47,9 @@ async fn acton(dir: &Path, args: &[&str], stdin: &str) -> Output {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
@@ -573,6 +576,9 @@ fn unsandboxed(dir: &Path, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
     command
         .current_dir(dir)
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")

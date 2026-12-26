@@ -6,6 +6,30 @@ Acton AI 0.43.0 lets a message carry images and lets you plug in your own model 
 
 This page covers the message and client changes. The [changelog](https://github.com/Govcraft/acton-ai/blob/main/CHANGELOG.md) lists everything else in the release.
 
+## A project's `acton-ai.toml` needs your agreement
+
+**Breaking for the command line.** `./acton-ai.toml` in the current folder used to decide everything, also in a repository somebody else wrote. A project's file may now decide the model, sampling, limits, context sizes, prompts, jobs, tools to refuse and paths inside its own folder. Everything else is held back until you agree to the file:
+
+- a `[sandbox]` section, whatever it says
+- `[tool_policy] allow` and `[cli] approval = "auto"`
+- every MCP server
+- a provider or `[web_search]` with a `base_url` that isn't this machine or a private network
+- a provider or `[web_search]` that would send a key somewhere new: an `api_key_env` other than the usual one, an `api_key_file` outside the folder, or a `base_url` on a private network while the provider type's own key, such as `OPENAI_API_KEY`, is set
+- `[telemetry] otlp_endpoint` that isn't this machine
+- a path that leaves the folder: the audit record, run records, databases, the spend ledger, the control socket, skill folders and a job's files
+- `[introspection] socket_mode` that lets other accounts in
+
+The full list is in [A project's own file](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#a-projects-own-file). A file with none of these works as before. That includes the common one: a provider on `localhost` and paths inside the project.
+
+If your file has one of them:
+
+- **`acton-ai chat` in a terminal** lists them and asks once. Say yes and it is remembered for that file, until the file changes.
+- **`run-job`, `eval`, `heartbeat`, `serve` and `chat -m`** stop before anything runs, with exit code 4 (`configuration`). The message, also in the `--json` error, names each setting and how to accept it. Nothing is left out silently and no job runs with other settings than its file asks for.
+- **In CI or a script**, add `--trust-project-config` to the command, or set `ACTON_AI_TRUST_PROJECT_CONFIG=1` in the job's environment. Either accepts the file for that run.
+- **A file named with `--config`** and your own `~/.config/acton-ai/config.toml` are not affected.
+
+The library is unchanged: `from_config()` and `config::load()` apply the file as it is.
+
 ## Update Rust dependencies
 
 Run the command for each crate your project uses directly, and update them together.

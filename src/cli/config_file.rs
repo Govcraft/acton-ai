@@ -352,7 +352,19 @@ fn replace(path: &Path, text: &str, existed: bool) -> Result<(), CliError> {
             let _ = std::fs::set_permissions(draft.path(), metadata.permissions());
         }
     }
+    // A change the person made here to a file they already stand behind
+    // is theirs too. A file with settings they never agreed to stays that
+    // way: an edit of one line does not accept the others.
+    let theirs = !existed
+        || std::fs::read_to_string(path).is_ok_and(|before| {
+            let folder = crate::cli::project_config::folder_of(path);
+            crate::cli::project_config::held_in(&before, &folder).is_empty()
+                || crate::cli::project_config::is_agreed(path, &before)
+        });
     draft.persist(path).map_err(|e| failed("write", &e.error))?;
+    if theirs {
+        let _ = crate::cli::project_config::remember(path, text);
+    }
     Ok(())
 }
 

@@ -13,6 +13,9 @@ mod first_run;
 pub mod output;
 mod overrides;
 mod project;
+mod project_config;
+#[cfg(test)]
+mod project_config_probe;
 mod project_memory;
 mod redact;
 mod run_record;
@@ -362,7 +365,8 @@ where
 /// Run the CLI with the parsed arguments.
 ///
 /// Returns the process exit code.
-pub async fn run(cli: Cli) -> i32 {
+pub async fn run(mut cli: Cli) -> i32 {
+    cli.overrides.trust_project = cli.trust.trust_project_config;
     runtime::init_tracing(cli.verbose, cli.quiet);
 
     let mode = if cli.json {

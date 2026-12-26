@@ -62,6 +62,9 @@ async fn start(
     }
     let run = program
         .current_dir(dir.path())
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
