@@ -13,7 +13,7 @@ pub use acton_llm::{
     async_trait, AnthropicClient, CircuitBreakerConfig, ClientRequest, ExtraBody, JsonSchemaFormat,
     LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent,
     ModelLimits, OllamaClient, OpenAIClient, ProviderConfig, ProviderType, RateLimitConfig,
-    ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams, WindowSettlement,
+    ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams, WindowSettlement,
     DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
 pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};

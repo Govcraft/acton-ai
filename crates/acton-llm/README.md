@@ -212,8 +212,13 @@ append the `text` of each `LLMStreamEvent::Reasoning` in arrival order.
 Providers can return a summary, withhold the text, or produce no reasoning.
 In the last two cases the field is `None` and the stream has no reasoning
 events. Reasoning can contain sensitive information. `LLMClientResponse`
-and `LLMStreamEvent` omit it from debug output, and the client keeps it
-out of outgoing message history.
+and `LLMStreamEvent` omit it from debug output.
+
+Some OpenAI-compatible providers want the reasoning back in later requests,
+and others refuse it. `ProviderConfig::with_reasoning_field` names the field
+to send it in. The reply then has a `reasoning_state`: put it on the
+assistant message with `Message::with_reasoning_state`. Without the setting
+no reasoning is sent back.
 
 OpenAI-compatible endpoints may use `reasoning_content` or `reasoning`.
 The first nonempty string in that order wins. Anthropic supplies `thinking`

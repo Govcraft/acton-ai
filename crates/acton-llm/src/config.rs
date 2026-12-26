@@ -128,6 +128,20 @@ impl ProviderType {
     }
 }
 
+/// The name reasoning from a ChatGPT plan goes by.
+pub(crate) const CHATGPT_ORIGIN: &str = "chatgpt";
+
+/// The name reasoning from `model` at `base_url` goes by. An address can
+/// hold a password or a key, and this name ends up in run records.
+fn reasoning_origin(base_url: &str, model: &str) -> String {
+    let address = base_url.split(['?', '#']).next().unwrap_or_default();
+    let (scheme, rest) = address.split_once("://").unwrap_or(("", address));
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let scheme = if scheme.is_empty() { "http" } else { scheme };
+    format!("{scheme}://{host}/{path} {model}")
+}
+
 /// Where OpenAI's API lives.
 const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
@@ -157,6 +171,43 @@ impl std::fmt::Display for ReasoningEffort {
             Self::Medium => "medium",
             Self::High => "high",
         })
+    }
+}
+
+/// The field an OpenAI-compatible provider wants a model's reasoning back
+/// in, on the assistant messages of a request.
+///
+/// Providers disagree: one refuses a request that leaves the reasoning out,
+/// another refuses one that has it, and they don't agree on its name. So it
+/// is a setting, [`ProviderConfig::reasoning_field`], and nothing is sent
+/// back without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReasoningField {
+    /// `reasoning_content`, a text.
+    ReasoningContent,
+    /// `reasoning`, a text.
+    Reasoning,
+    /// `reasoning_details`, a list of objects.
+    ReasoningDetails,
+}
+
+impl ReasoningField {
+    /// The field's name, in a request and in a configuration.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ReasoningContent => "reasoning_content",
+            Self::Reasoning => "reasoning",
+            Self::ReasoningDetails => "reasoning_details",
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -451,6 +502,13 @@ pub struct ProviderConfig {
     /// returns to [`model`](Self::model) with no operator action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+    /// The field this provider wants a model's reasoning back in, for as
+    /// long as a chat goes on. `None` by default: nothing is sent back.
+    ///
+    /// Read by the OpenAI-compatible client only. Set it for a provider
+    /// that asks for it, since others refuse a request that has the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<ReasoningField>,
 }
 
 /// Serde default for [`ProviderConfig::streaming`].
@@ -579,6 +637,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -618,6 +677,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -670,6 +730,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -706,6 +767,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -772,6 +834,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -820,6 +883,33 @@ impl ProviderConfig {
             ProviderType::Anthropic | ProviderType::Custom => {}
         }
         self
+    }
+
+    /// Has the model's reasoning sent back to the provider in `field`. See
+    /// [`reasoning_field`](Self::reasoning_field).
+    #[must_use]
+    pub const fn with_reasoning_field(mut self, field: ReasoningField) -> Self {
+        self.reasoning_field = Some(field);
+        self
+    }
+
+    /// The name this provider's reasoning goes by in
+    /// [`ReasoningState::provider`](crate::ReasoningState::provider), when
+    /// its built-in client sends reasoning back. Reasoning with another
+    /// name is not sent to it.
+    ///
+    /// For an OpenAI-compatible provider that is its address, without
+    /// credentials, and the model: reasoning goes back to the model that
+    /// wrote it.
+    #[must_use]
+    pub fn reasoning_origin(&self) -> Option<String> {
+        match &self.provider_type {
+            ProviderType::OpenAI { base_url } => self
+                .reasoning_field
+                .map(|_| reasoning_origin(base_url, &self.model)),
+            ProviderType::ChatGptPlan { .. } => Some(CHATGPT_ORIGIN.to_string()),
+            ProviderType::Anthropic | ProviderType::Ollama { .. } | ProviderType::Custom => None,
+        }
     }
 
     /// Sets the API version header.

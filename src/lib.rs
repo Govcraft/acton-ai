@@ -208,8 +208,8 @@ pub mod prelude {
         DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
         LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
         LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, ProviderConfig,
-        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
-        RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField,
+        ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,

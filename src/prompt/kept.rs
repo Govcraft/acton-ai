@@ -10,7 +10,7 @@
 //! end without ending: a caller that cancels it drops it where it stands,
 //! and what it had done by then still happened.
 
-use crate::messages::{Message, ToolCall};
+use crate::messages::{Message, ReasoningState, ToolCall};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::mpsc;
 
@@ -51,6 +51,9 @@ pub(crate) enum Kept {
         /// The round, as the next request of the turn carried it.
         messages: Vec<Message>,
     },
+    /// The turn ends with this reply, and its provider wants the reasoning
+    /// behind it back for as long as the chat goes on.
+    Reasoned(ReasoningState),
 }
 
 /// Where a turn's [`Kept`] collect when it was asked to keep its rounds.
@@ -109,6 +112,9 @@ pub(crate) struct KeptWork {
     pub(crate) summarized: Vec<Message>,
     /// The rounds since, or all of them for a turn that made no summary.
     pub(crate) since: Vec<Message>,
+    /// The reasoning behind the turn's answer, when it is to be kept with
+    /// it.
+    pub(crate) reasoning: Option<ReasoningState>,
 }
 
 impl KeptWork {
@@ -140,6 +146,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
     let mut summarized = Vec::new();
     let mut messages = Vec::new();
     let mut open: Option<Open> = None;
+    let mut reasoning = None;
     for event in events {
         match event {
             Kept::Asked { text, calls } => {
@@ -170,6 +177,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
                 open = None;
                 messages.extend(round);
             }
+            Kept::Reasoned(state) => reasoning = Some(state),
         }
     }
     if let Some(unclosed) = open {
@@ -178,6 +186,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
     KeptWork {
         summarized,
         since: messages,
+        reasoning,
     }
 }
 

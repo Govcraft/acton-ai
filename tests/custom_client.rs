@@ -363,7 +363,8 @@ async fn reasoning_a_client_returns_with_its_calls_goes_back_for_the_rest_of_the
             .send_with("echo", TurnOptions::new().record(&recorder))
             .await
             .unwrap();
-        // The record of the turn has the calls and not the reasoning.
+        // The record of the turn has the calls, and says how much reasoning
+        // went back with them. Its items only the provider can read.
         let record = recorder.finish().await.expect("the recorder answers");
         let written = serde_json::to_string(&record).expect("a record is JSON");
         assert!(written.contains("call-1"), "{written}");
@@ -371,6 +372,15 @@ async fn reasoning_a_client_returns_with_its_calls_goes_back_for_the_rest_of_the
             !written.contains("only-the-provider-reads-this"),
             "{written}"
         );
+        let sent_back: Vec<&ReasoningState> = record
+            .rounds
+            .iter()
+            .flat_map(|round| &round.messages_added)
+            .filter_map(|message| message.reasoning_state.as_ref())
+            .collect();
+        assert_eq!(sent_back.len(), 1, "{written}");
+        assert_eq!(sent_back[0].provider, "mine");
+        assert_eq!(sent_back[0].not_shown.map(|size| size.items), Some(1));
 
         let seen = client.seen();
         assert_eq!(seen.len(), 3, "streaming: {streaming}");

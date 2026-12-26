@@ -65,6 +65,7 @@ LLMClientResponse::new("", StopReason::ToolUse)
 - Return `StopReason::ToolUse` with the tool calls when the model wants tools run. The runtime runs them and sends you the next request with their results as `tool` messages.
 - Report `Usage` when you know it. Budgets, cost and the run record are computed from what the client reports. A client that reports no usage spends nothing as far as the runtime can tell, so a budget never stops it.
 - Use `with_reasoning` for reasoning text the model shares.
+- Use `with_reasoning_state` when the model's server wants the reasoning back. You find the same `ReasoningState` on the assistant message in later requests of the turn, or of the whole chat after `kept_for_the_chat()`. Put what a person can read in `with_text`, since a run record shows that and only counts the items. Check `provider` before you send a state back: it can come from another model, or be missing in a chat that was opened again.
 
 ### Errors
 

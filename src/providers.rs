@@ -189,14 +189,37 @@ pub(crate) struct ProviderFacts {
     pub(crate) location: ProviderLocation,
     pub(crate) reasoning_efforts: Vec<ReasoningEffort>,
     pub(crate) chatgpt_plan: bool,
+    /// Which reasoning goes back to this provider.
+    reasoning: ReasoningTaken,
+}
+
+/// Which model's reasoning a provider is sent back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReasoningTaken {
+    /// What goes by this name, or none at all.
+    From(Option<String>),
+    /// A client the application supplied decides that itself.
+    ByItsClient,
 }
 
 impl ProviderFacts {
+    /// Whether a request to this provider carries `state` with its message.
+    pub(crate) fn takes_reasoning(&self, state: &acton_llm::ReasoningState) -> bool {
+        match &self.reasoning {
+            ReasoningTaken::From(origin) => origin.as_ref() == Some(&state.provider),
+            ReasoningTaken::ByItsClient => true,
+        }
+    }
+
     pub(crate) fn of(config: &ProviderConfig) -> Self {
         Self {
             location: ProviderLocation::of(config),
             reasoning_efforts: reasoning_efforts(&config.provider_type),
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
+            reasoning: match config.provider_type {
+                crate::llm::ProviderType::Custom => ReasoningTaken::ByItsClient,
+                _ => ReasoningTaken::From(config.reasoning_origin()),
+            },
         }
     }
 }
