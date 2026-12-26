@@ -24,7 +24,7 @@ In Acton AI 0.42, every prompt, tool call and agent runs as a supervised actor, 
 
 ## What the chat shows you
 
-`acton-ai chat` is an agent in your terminal, in your repository. Other agent CLIs answer. This one also lets you say why an answer was right, and find out whether it will be right again.
+`acton-ai chat` is an agent in your terminal, in your repository. It lets you say why an answer was right, and find out whether it will be right again.
 
 ### A turn becomes a test
 
@@ -74,7 +74,7 @@ In a long conversation a model stops seeing things without your doing anything: 
 
 {% terminal name="chat-context" alt="A terminal. The person types /context. Under the heading What the model no longer has, a row says 2 tool results were replaced by a note that the output was dropped. Below it a table lists what the last request carried: instructions, tool definitions, messages, tool results and the provider's total." /%}
 
-These pictures were captured from a real session with a scripted model standing in for a provider. The figures in them show the layout and are not measurements.
+These pictures were captured from the program itself, with a scripted model in place of a provider. The figures in them show the layout and are not measurements.
 
 ---
 

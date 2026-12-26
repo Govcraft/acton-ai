@@ -31,7 +31,7 @@ Acton AI is a Rust framework and CLI for building AI agents. Define tools as Rus
   <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-receipt-dark.png" alt="A terminal. A question about tests, two bash commands each approved by the person, and the answer. Under it one line: 2 tool calls, 2 you approved, 10 seconds, 4 cents, recorded. Then /receipt lists the turn's id, model, setup id, tools, tokens, cost against a 5 dollar cap, and the record file." width="760">
 </picture>
 
-<sub>Captured from a real session with a scripted model standing in for a provider. The figures show the layout and are not measurements.</sub>
+<sub>Captured from the program itself, with a scripted model in place of a provider. The figures show the layout and are not measurements.</sub>
 
 The chat also lists [the pages an answer drew on](https://govcraft.github.io/acton-ai/#where-an-answer-came-from) and shows [what the model no longer has](https://govcraft.github.io/acton-ai/#what-the-model-lost) in a long conversation. Install the CLI as [below](#run-a-job-from-the-command-line) and run `acton-ai chat`: the first run sets up a provider with you.
 
