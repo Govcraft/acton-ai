@@ -3,6 +3,7 @@
 //! Plain data and plain methods: the screen actor owns one of these and
 //! every key is a method call, so editing is tested without a terminal.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::input::{add_sent, Recall};
@@ -73,14 +74,13 @@ impl Composer {
 
     pub(crate) fn backspace(&mut self) {
         if let Some(previous) = self.previous_boundary() {
-            self.text.replace_range(previous..self.cursor, "");
-            self.cursor = previous;
+            self.remove(previous..self.cursor);
         }
     }
 
     pub(crate) fn delete(&mut self) {
         if let Some(next) = self.next_boundary() {
-            self.text.replace_range(self.cursor..next, "");
+            self.remove(self.cursor..next);
         }
     }
 
@@ -122,23 +122,15 @@ impl Composer {
     /// Removes back to the previous whitespace, so one press takes a whole
     /// path or flag.
     pub(crate) fn kill_word_back(&mut self) {
-        let start = self.word_start();
-        self.killed = self.text[start..self.cursor].to_string();
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.kill(self.word_start()..self.cursor);
     }
 
     pub(crate) fn kill_to_line_start(&mut self) {
-        let start = self.line_start();
-        self.killed = self.text[start..self.cursor].to_string();
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.kill(self.line_start()..self.cursor);
     }
 
     pub(crate) fn kill_to_line_end(&mut self) {
-        let end = self.line_end();
-        self.killed = self.text[self.cursor..end].to_string();
-        self.text.replace_range(self.cursor..end, "");
+        self.kill(self.cursor..self.line_end());
     }
 
     /// Puts back what the last kill key removed.
@@ -198,6 +190,24 @@ impl Composer {
     /// different for Alt+Enter.
     pub(crate) fn ends_with_continuation(&self) -> bool {
         self.cursor == self.text.len() && self.text.ends_with('\\')
+    }
+
+    /// Removes part of the text and leaves the cursor where that was. A
+    /// message from before is something new once part of it is gone, so that
+    /// the way through the earlier ones keeps it.
+    fn remove(&mut self, part: Range<usize>) {
+        if part.is_empty() {
+            return;
+        }
+        self.cursor = part.start;
+        self.text.replace_range(part, "");
+        self.recall.forget();
+    }
+
+    /// Removes part of the text and keeps it for Ctrl+Y.
+    fn kill(&mut self, part: Range<usize>) {
+        self.killed = self.text[part.clone()].to_string();
+        self.remove(part);
     }
 
     fn remember(&mut self, text: &str) {
@@ -455,6 +465,51 @@ mod tests {
         composer.down();
         composer.down();
         assert_eq!(composer.text(), "half written");
+    }
+
+    #[test]
+    fn a_message_from_before_that_part_is_deleted_of_is_a_new_draft() {
+        type Delete = fn(&mut Composer);
+        let deletes: [(&str, Delete); 5] = [
+            ("backspace", Composer::backspace),
+            ("delete", |composer| {
+                composer.left();
+                composer.delete();
+            }),
+            ("a word", Composer::kill_word_back),
+            ("to the start", |composer| {
+                composer.word_left();
+                composer.kill_to_line_start();
+            }),
+            ("to the end", |composer| {
+                composer.word_left();
+                composer.kill_to_line_end();
+            }),
+        ];
+        for (what, delete) in deletes {
+            let mut composer =
+                Composer::with_history(vec!["one first".to_string(), "two second".to_string()]);
+            composer.up();
+            composer.up();
+            delete(&mut composer);
+            let edited = composer.text().to_string();
+            assert_ne!(edited, "one first", "{what}");
+
+            composer.up();
+            assert_eq!(composer.text(), "two second", "{what}");
+            composer.down();
+            assert_eq!(composer.text(), edited, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_delete_key_with_nothing_to_delete_changes_nothing() {
+        let mut composer = Composer::with_history(vec!["one".to_string(), "two".to_string()]);
+        composer.up();
+        composer.delete();
+        composer.kill_to_line_end();
+        composer.up();
+        assert_eq!(composer.text(), "one");
     }
 
     #[test]
