@@ -31,10 +31,12 @@
 //! counting unpriced usage as `$0` — an explicit acceptance of a blind spot.
 
 use crate::error::ActonAIError;
-pub(crate) use acton_inference_accounting::budget::{crossings, decide, status, Spend};
+pub(crate) use acton_inference_accounting::budget::{
+    counted_tokens, crossings, decide, status, Spend,
+};
 use acton_inference_accounting::Budget as SpendingBudget;
 pub use acton_inference_accounting::{
-    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus,
+    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus, TokenStatus,
     DEFAULT_WARN_AT_PERCENT,
 };
 use acton_reactive::prelude::*;
@@ -83,6 +85,46 @@ impl Budget {
         Self {
             caps: SpendingBudget::usd(dollars),
             ledger: None,
+        }
+    }
+
+    /// A cap on one provider counted in tokens, with no dollar ceiling.
+    ///
+    /// For a provider whose usage has no price, such as a ChatGPT plan. See
+    /// [`Budget::provider_tokens`].
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::Budget;
+    ///
+    /// let budget = Budget::for_provider_tokens("chatgpt", 2_000_000);
+    /// assert_eq!(
+    ///     budget.to_config().unwrap().provider_token_limit("chatgpt"),
+    ///     Some(2_000_000)
+    /// );
+    /// ```
+    #[must_use]
+    pub fn for_provider_tokens(name: impl Into<String>, tokens: u64) -> Self {
+        Self {
+            caps: SpendingBudget::for_provider_tokens(name, tokens),
+            ledger: None,
+        }
+    }
+
+    /// Caps one provider at `tokens`, counted from the usage it reports:
+    /// input, cached input and output together.
+    ///
+    /// This is the cap for a provider with no price, where a dollar cap
+    /// would never be reached. The dollar caps keep covering the priced
+    /// providers only, and the token-capped provider no longer needs
+    /// [`allow_unpriced`](Self::allow_unpriced).
+    ///
+    /// What OpenAI charges a ChatGPT plan for is not something this cap
+    /// sees: it counts tokens, and a plan has limits of its own.
+    #[must_use]
+    pub fn provider_tokens(self, name: impl Into<String>, tokens: u64) -> Self {
+        Self {
+            caps: self.caps.provider_tokens(name, tokens),
+            ledger: self.ledger,
         }
     }
 

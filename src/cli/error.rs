@@ -246,9 +246,10 @@ impl CliError {
                 Kind::ProviderError { .. }
                 | Kind::StreamError { .. }
                 | Kind::AllProvidersFailed { .. } => FailureClass::Provider,
-                Kind::BudgetExceeded { .. } | Kind::ToolRoundsExceeded { .. } => {
-                    FailureClass::LimitReached
-                }
+                Kind::BudgetExceeded { .. }
+                | Kind::TokenCapReached { .. }
+                | Kind::TokenCapWouldBeExceeded { .. }
+                | Kind::ToolRoundsExceeded { .. } => FailureClass::LimitReached,
                 Kind::NoProgress { .. } => FailureClass::NoProgress,
                 Kind::Extraction { .. } | Kind::EmptyAnswer { .. } => FailureClass::NoAnswer,
                 _ => FailureClass::Runtime,

@@ -5388,7 +5388,27 @@ fn validate_budget_coverage(
         ));
     }
 
-    if budget.allow_unpriced() {
+    let unknown: Vec<&str> = budget
+        .token_capped_providers()
+        .filter(|name| !providers.contains_key(*name))
+        .collect();
+    if !unknown.is_empty() {
+        let mut configured: Vec<&str> = providers.keys().map(String::as_str).collect();
+        configured.sort_unstable();
+        return Err(ActonAIError::configuration(
+            "budget.provider_tokens",
+            format!(
+                "token-capped provider(s) {} are not configured, so those caps would never \
+                 apply; configured providers: {}",
+                quoted(&unknown),
+                quoted(&configured),
+            ),
+        ));
+    }
+
+    // Only a dollar cap can be blind to a provider with no price, and a
+    // provider with a token cap is bounded by that instead.
+    if budget.allow_unpriced() || !budget.has_dollar_cap() {
         return Ok(());
     }
 
@@ -5396,11 +5416,42 @@ fn validate_budget_coverage(
         .keys()
         .map(String::as_str)
         .filter(|name| pricing.get(name).is_none())
+        .filter(|name| budget.provider_token_limit(name).is_none())
         .collect();
     if unpriced.is_empty() {
         return Ok(());
     }
     unpriced.sort_unstable();
+
+    // A plan has no price to configure, so it gets its own advice.
+    let mut plans: Vec<&str> = unpriced
+        .iter()
+        .copied()
+        .filter(|name| {
+            providers
+                .get(*name)
+                .is_some_and(|config| config.provider_type.is_chatgpt_plan())
+        })
+        .collect();
+    plans.sort_unstable();
+    if !plans.is_empty() {
+        let caps = plans
+            .iter()
+            .map(|name| format!("{name} = 2000000"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(ActonAIError::configuration(
+            "budget",
+            format!(
+                "a dollar budget is set but provider(s) {} use a ChatGPT plan, which has no \
+                 price, so their usage would be invisible to the cap. Cap them in tokens \
+                 instead:\n\n[budget.provider_tokens]\n{caps}\n\nor call \
+                 Budget::provider_tokens(name, tokens), or accept the blind spot with \
+                 Budget::allow_unpriced() / `allow_unpriced = true` under [budget]",
+                quoted(&plans),
+            ),
+        ));
+    }
 
     let tables = unpriced
         .iter()
@@ -5415,7 +5466,8 @@ fn validate_budget_coverage(
         format!(
             "a budget is set but provider(s) {} have no pricing, so their spending would be \
              invisible to the cap. Add:\n\n{tables}\n\nor call \
-             ActonAIBuilder::pricing(name, ModelPricing::from_dollars_per_mtok(..)), or accept \
+             ActonAIBuilder::pricing(name, ModelPricing::from_dollars_per_mtok(..)), or cap \
+             them in tokens under [budget.provider_tokens], or accept \
              the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` under \
              [budget]",
             quoted(&unpriced),
@@ -7579,6 +7631,7 @@ mod tests {
                 warn_at_percent: Some(10),
                 allow_unpriced: Some(true),
                 providers: Default::default(),
+                provider_tokens: std::collections::BTreeMap::new(),
             }),
             ..priced_config()
         };
@@ -7619,6 +7672,7 @@ mod tests {
                 warn_at_percent: None,
                 allow_unpriced: None,
                 providers: Default::default(),
+                provider_tokens: std::collections::BTreeMap::new(),
             }),
             ..priced_config()
         };
