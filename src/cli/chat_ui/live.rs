@@ -1133,6 +1133,11 @@ impl Chat<'_> {
                     self.tell_settings_who_is_signed_in().await;
                     Next::Go
                 }
+                slash::SlashAction::TakesNothing(usage) => {
+                    self.say(vec![Line::plain("  ").with(Tone::Dim, usage)])
+                        .await;
+                    Next::Go
+                }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
                     self.say(vec![Line::plain("  ")

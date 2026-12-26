@@ -39,6 +39,9 @@ pub enum SlashAction<'a> {
     Login,
     /// `/logout` — sign out of ChatGPT on this machine.
     Logout,
+    /// A command that takes nothing was given something, so it is not
+    /// done. Carries the line that says what the command does.
+    TakesNothing(&'static str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -67,12 +70,25 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/case" => SlashAction::Case(rest),
         "/context" => SlashAction::Context(rest),
         "/again" => SlashAction::Again(rest),
-        "/login" => SlashAction::Login,
-        "/logout" => SlashAction::Logout,
+        // A sign-in opens a browser and a sign-out ends a grant at
+        // OpenAI, so neither starts on anything but the bare command:
+        // `/login --help` is a question, not a sign-in.
+        "/login" if rest.is_empty() => SlashAction::Login,
+        "/logout" if rest.is_empty() => SlashAction::Logout,
+        "/login" => SlashAction::TakesNothing(LOGIN_USAGE),
+        "/logout" => SlashAction::TakesNothing(LOGOUT_USAGE),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
 }
+
+/// What `/login` is told when it is given anything.
+pub const LOGIN_USAGE: &str =
+    "/login signs you in with ChatGPT, to use your plan. It takes nothing after it.";
+
+/// What `/logout` is told when it is given anything.
+pub const LOGOUT_USAGE: &str = "/logout signs you out of ChatGPT, on this machine and at OpenAI. \
+     It takes nothing after it.";
 
 /// What `/settings` is asked for by a command that shows or changes
 /// settings. `/model NAME` is `/settings provider NAME`: the provider is
@@ -179,6 +195,24 @@ mod tests {
         assert_eq!(parse("/exit"), SlashAction::Exit);
         assert_eq!(parse("/quit"), SlashAction::Exit);
         assert_eq!(parse("/q"), SlashAction::Exit);
+    }
+
+    #[test]
+    fn a_sign_in_or_sign_out_starts_only_on_the_bare_command() {
+        assert_eq!(parse("  /login  "), SlashAction::Login);
+        assert_eq!(parse("/logout "), SlashAction::Logout);
+        for asked in ["--help", "help", "-h", "chatgpt", "now please"] {
+            assert_eq!(
+                parse(&format!("/login {asked}")),
+                SlashAction::TakesNothing(LOGIN_USAGE),
+                "/login {asked}"
+            );
+            assert_eq!(
+                parse(&format!("/logout {asked}")),
+                SlashAction::TakesNothing(LOGOUT_USAGE),
+                "/logout {asked}"
+            );
+        }
     }
 
     #[test]
