@@ -183,6 +183,16 @@ Key types:
 - `ChatConfig` -- configuration for the interactive chat loop (`user_prompt`, `assistant_prompt`, `map_input`)
 - `StreamToken` -- individual streaming token message
 
+### `shell` (`src/shell.rs`)
+
+Commands the person runs themselves from a chat, such as the CLI's `!git status`. The `Shell` actor owns the one command that is running and reports to the front end's actor. It draws nothing.
+
+Key types:
+- `Shell`, `ShellOptions` -- starts the actor, one for each chat
+- `RunCommand`, `StopCommand`, `OutputShown` -- what a front end sends
+- `CommandStarted`, `CommandPrinted`, `CommandEnded` -- what it is sent
+- `OutputLine`, `OutputSpan`, `Paint` -- output as text and colours, with every other terminal instruction left out
+
 ### `prompt` (`src/prompt.rs`)
 
 The fluent `PromptBuilder` API for constructing single LLM requests. Supports system prompts, message history, tool definitions, streaming callbacks, and provider selection. The builder pattern makes it easy to construct complex requests step by step.

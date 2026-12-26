@@ -39,17 +39,18 @@ use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
 };
+use crate::shell::{
+    self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
+    ShellOptions, StopCommand,
+};
 use crate::types::TurnId;
 
+use super::ansi::line_of;
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::receipt::{Brief, PlanUse, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
-use super::shell::{
-    self, CommandBegan, CommandEnded, CommandId, CommandPrinted, Ending, OutputShown, RunCommand,
-    StopCommand,
-};
 use super::text::{Line, Tone};
 use super::{
     flush_new_messages, question, slash, PersistCtx, RunOptions, Sent, SettingsDesk, Turn,
@@ -108,6 +109,8 @@ struct LiveScreen {
     opening: Option<String>,
     /// What the screen has for the settings keeper that is not sent yet.
     to_ask: Vec<Ask>,
+    /// Where the loop waits for the end of the person's running command.
+    command_over: Option<mpsc::Sender<CommandEnded>>,
 }
 
 impl Default for LiveScreen {
@@ -123,6 +126,7 @@ impl Default for LiveScreen {
             settings: None,
             opening: None,
             to_ask: Vec::new(),
+            command_over: None,
         }
     }
 }
@@ -234,6 +238,13 @@ impl LiveScreen {
             }
         }
     }
+}
+
+/// From the loop: it is about to have a command of the person's run, and
+/// waits for its end at `over`.
+#[acton_message]
+struct AwaitsCommand {
+    over: mpsc::Sender<CommandEnded>,
 }
 
 /// What the terminal reported since the screen was last told: keys, pastes
@@ -502,7 +513,11 @@ pub(super) async fn run(
     crate::cli::runtime::divert_logs();
     let mode = TerminalMode::enter()?;
     let screen = screen.start().await;
-    let shell = shell::start(&mut runtime, &screen, workspace).await;
+    let mut commands = ShellOptions::new();
+    if let Some(workspace) = workspace {
+        commands = commands.dir(workspace);
+    }
+    let shell = Shell::start(&mut runtime, commands).await;
     if let Some(approvals) = &approvals {
         approvals.staff(&screen).await;
     }
@@ -534,11 +549,10 @@ pub(super) async fn run(
         suggestions: suggestions.as_ref(),
         screen: &screen,
         shell: &shell,
-        note_room: shell::note_room(
-            ai.context_window()
-                .as_ref()
-                .map(ContextWindow::available_tokens),
-        ),
+        window: ai
+            .context_window()
+            .as_ref()
+            .map(ContextWindow::available_tokens),
         persist,
         keeper: keeper.as_ref(),
         records,
@@ -753,7 +767,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
 
     // A command of the person's own, as the shell reports it.
-    screen.mutate_on_sync::<CommandBegan>(|actor, ctx| {
+    screen.mutate_on_sync::<AwaitsCommand>(|actor, ctx| {
+        actor.model.command_over = Some(ctx.message().over.clone());
+    });
+    screen.mutate_on_sync::<CommandStarted>(|actor, ctx| {
         let now = actor.model.clock.now();
         actor
             .model
@@ -762,15 +779,22 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.settle();
     });
     screen.mutate_on::<CommandPrinted>(|actor, ctx| {
-        let CommandPrinted { id, lines, partial } = ctx.message().clone();
+        let printed = ctx.message().clone();
+        let lines = printed
+            .lines
+            .into_iter()
+            .map(|line| line_of(line, Tone::Plain))
+            .collect();
+        let partial = printed.partial.map(|line| line_of(line, Tone::Plain));
         actor.model.screen.command_printed(lines, partial);
         actor.model.settle();
         // The shell sends no more of the output until it hears that this
         // is shown. A command that prints without end is then read no
         // faster than the terminal takes it, and a key is never far behind
         // its output in this mailbox.
+        let shown = OutputShown { id: printed.id };
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(OutputShown { id }).await })
+        Reply::pending(async move { reply.send(shown).await })
     });
     screen.mutate_on_sync::<CommandEnded>(|actor, ctx| {
         let now = actor.model.clock.now();
@@ -780,6 +804,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .screen
             .command_ended(&ended.ending, ended.shared, now);
         actor.model.settle();
+        // The loop waits for one command at a time, so there is room.
+        if let Some(over) = actor.model.command_over.take() {
+            let _ = over.try_send(ended.clone());
+        }
     });
 
     // A tool call is waiting for a yes. The question goes on screen and the
@@ -929,8 +957,9 @@ struct Chat<'a> {
     screen: &'a ActorHandle,
     /// Runs the commands the person enters with `!`.
     shell: &'a ActorHandle,
-    /// How many bytes of one command's output the model is given.
-    note_room: usize,
+    /// How many tokens the model's window leaves for messages, when that is
+    /// known.
+    window: Option<usize>,
     persist: Option<PersistCtx<'a>>,
     /// Who keeps this chat's settings, when `/settings` has anyone to
     /// reach.
@@ -1182,22 +1211,25 @@ impl Chat<'_> {
             .await;
             return Ok(Next::Go);
         }
-        let id = CommandId::new();
-        let (caller, mut outcome) = mpsc::channel(1);
-        self.shell
-            .send(RunCommand {
-                id: id.clone(),
-                command: command.to_string(),
-                room: room_for_output(),
-                note_room: self.note_room,
-                caller,
-            })
-            .await;
+        // The screen is told first, so it is ready for the command's end
+        // whenever that comes.
+        let (over, mut outcome) = mpsc::channel(1);
+        self.screen.send(AwaitsCommand { over }).await;
+        let (columns, rows) = room_for_output();
+        let run = RunCommand::new(command, self.screen)
+            .room(columns, rows)
+            .window(self.window);
+        let id = run.id().clone();
+        self.shell.send(run).await;
+        let shell = self.shell.tracker();
 
         let mut leaving = false;
         let finished = loop {
             tokio::select! {
+                biased;
                 finished = outcome.recv() => break finished,
+                // A shell that is gone reports nothing more.
+                () = shell.wait() => break None,
                 signal = heard.recv(), if !leaving => match signal {
                     Some(Signal::Interrupt) => {
                         self.shell.send(StopCommand { id: id.clone() }).await;
@@ -1211,14 +1243,15 @@ impl Chat<'_> {
                 },
             }
         };
-        // The shell lets go of the line without a word only when it stops.
+        // There is no word of the end only when the screen or the shell has
+        // stopped.
         let Some(finished) = finished else {
             return Ok(Next::Leave);
         };
 
         // A command that never ran left nothing to tell the model about.
-        if !matches!(finished.ending, Ending::Failed(_)) {
-            self.conv.note(finished.note).await;
+        if let Some(note) = finished.note {
+            self.conv.note(note).await;
             self.conv.sync().await?;
             flush_new_messages(self.conv, &self.persist, saved, Turn::added()).await?;
         }
