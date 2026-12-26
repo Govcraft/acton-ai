@@ -97,12 +97,13 @@ pub struct RunRecorder {
 impl ActonAI {
     /// Starts recording a run. The run's clock starts now.
     ///
-    /// Requests are priced with the runtime's own pricing, so a provider
+    /// Requests are priced with what [`pricing`](ActonAI::pricing) says now,
+    /// so a provider
     /// without a price yields no cost rather than a zero one.
     pub async fn record_run(&self) -> RunRecorder {
         let mut runtime = self.runtime().clone();
         let mut recording = runtime.new_actor::<Recording>();
-        recording.model.pricing = self.pricing().clone();
+        recording.model.pricing = self.pricing();
 
         // Each change is passed on to the watcher from inside its handler,
         // so the watcher receives the changes in the order they were made.

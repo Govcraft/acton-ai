@@ -535,6 +535,7 @@ The windows, the summaries policy and the round limits follow the configuration.
 | `[context]` `max_tokens`, `reserved_for_response`, `strategy` | Every provider's window |
 | `[context]` `auto_compact`, `compact_threshold`, `keep_recent_turns` | The summaries policy |
 | `[defaults]` `max_tool_rounds`, `max_repeated_rounds` | The round limits a new prompt starts with |
+| `[providers.NAME.pricing]` | What the runtime's spending is counted with, unless the program set the price or the caps |
 
 A turn reads its limits once, when it starts, and keeps them until it ends. The next turn takes the new ones, and a conversation cuts its history to the window in force when its turn starts.
 
