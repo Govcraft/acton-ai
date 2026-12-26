@@ -11,5 +11,5 @@ readme = "README.md"
 [dependencies]
 beankeeper = "0.7.0"
 chrono = { version = "0.4.43", default-features = false }
-acton-llm = { version = "0.4.0", path = "../acton-llm", default-features = false }
+acton-llm = { version = "0.5.0", path = "../acton-llm", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }

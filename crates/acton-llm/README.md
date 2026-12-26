@@ -178,8 +178,10 @@ with `LLMClientResponse::new` in place of a struct literal. Add a wildcard
 arm to a `match` on `LLMStreamEvent` or `ProviderType`. Use
 `acton-inference-accounting` 0.5 with this version to share `Usage`.
 
-`Message` has a new field, `reasoning_state`. A struct literal needs
-`reasoning_state: None`; the constructors set it.
+`Message` has a new field, `reasoning_state`, and is `#[non_exhaustive]`: a
+struct literal no longer compiles. Use `Message::user(..)`, `assistant(..)`,
+`system(..)` or `tool(id, ..)`, or `Message::new(role, content)` with
+`with_tool_calls`, `with_tool_call_id` and `with_reasoning_state`.
 
 ## Upgrading to 0.4
 
