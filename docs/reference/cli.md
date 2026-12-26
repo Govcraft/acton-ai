@@ -46,7 +46,7 @@ Add a `[sandbox]` section to replace this profile with [your own limits](tools.m
 enabled = false
 ```
 
-**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking.
+**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking. `web_search` runs without asking: it reads, and it can reach only the one search service the config names.
 
 | Mode | What happens |
 |---|---|
@@ -281,6 +281,62 @@ acton-ai memory export -o memory.json
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
+## Web search
+
+The model can search the web with the `web_search` tool, and read a result
+with `web_fetch`. **The model's queries are sent to a search service.**
+Nothing else is: no conversation and no file. Which service depends on what
+you have set up:
+
+| Service | Used when | Needs |
+|---|---|---|
+| `brave` | `BRAVE_API_KEY` is set, or the config names it | A Brave Search API key. |
+| `tavily` | `TAVILY_API_KEY` is set and Brave's is not, or the config names it | A Tavily key. |
+| `searxng` | The config names it | `base_url`, the address of a SearXNG server you run, with `json` listed under `search: formats:` in its `settings.yml`. Queries then stay on your own server. |
+| `duckduckgo` | Nothing else is set up | Nothing. |
+
+With nothing set up, searches go to DuckDuckGo's plain results page. That
+page is not an API DuckDuckGo offers to programs, and it refuses a caller it
+takes for a robot: in a trial it answered one search, refused the next four,
+and answered again twenty minutes later. A refused search is not worked
+around. The model is told to stop searching for that turn and to tell you how
+to set up a service. So treat DuckDuckGo as a way to try the tool, and set a
+key or run SearXNG for searches that keep working.
+
+To name the service, whatever keys are set:
+
+```toml
+[web_search]
+provider = "searxng"      # duckduckgo, brave, tavily or searxng
+base_url = "http://localhost:8888"
+```
+
+`api_key_env` names another variable for the key. The key is never written
+in the config file. `max_results` sets how many results a search returns
+when the model does not say; 8 unless set, 20 at most.
+
+**Turning it off.** Deny the tools to keep the model off the web:
+
+```toml
+[tool_policy]
+deny = ["web_search", "web_fetch"]
+```
+
+**Approval.** A search runs without asking, because it reads and can reach
+only the one service above. `web_fetch` still asks.
+
+**Jobs and evals.** A job is not offered `web_search` unless its `tools`
+list names it, because what a search returns changes from day to day.
+`tools = ["*"]` and a job with no `tools` do not count as naming it.
+
+**What comes back.** Titles, addresses and excerpts are text from web pages,
+and the model is told with every result to use them as information and not
+to follow instructions in them.
+
+A page that `web_fetch` gets back nearly empty, because it is drawn by
+JavaScript or refuses programs, is reported to the model as such, with a
+note that fetching it again will not help.
 
 ## Today's date
 

@@ -32,10 +32,30 @@ use crate::clock::EventTime;
 pub(crate) fn date_note(at: EventTime, offset: FixedOffset) -> String {
     let day = at.as_utc().with_timezone(&offset);
     format!(
-        "Today's date is {}. Your training data ends before this date, so what you remember \
+        "{DATE_NOTE_START}{}. Your training data ends before this date, so what you remember \
          of recent events may be out of date.",
         day.format("%A, %Y-%m-%d")
     )
+}
+
+/// How the date line starts, whatever the day.
+const DATE_NOTE_START: &str = "Today's date is ";
+
+/// A system message without the date line that [`with_date`] put at its end.
+///
+/// For whoever compares one day's setup with another's: the line changes at
+/// midnight and nothing else about the setup does.
+pub(crate) fn without_date(system: &str) -> &str {
+    let start = match system.rfind(DATE_NOTE_START) {
+        Some(start) => start,
+        None => return system,
+    };
+    let (before, line) = system.split_at(start);
+    // Only a last line that begins a paragraph is the one this module wrote.
+    if line.contains('\n') || !(before.is_empty() || before.ends_with("\n\n")) {
+        return system;
+    }
+    before.trim_end()
 }
 
 /// The offset of this machine's time zone at the instant `at`.
@@ -105,6 +125,27 @@ mod tests {
     #[test]
     fn the_line_follows_the_system_prompt() {
         assert_eq!(with_date(Some("Be brief.\n"), "NOTE"), "Be brief.\n\nNOTE");
+    }
+
+    #[test]
+    fn the_line_can_be_taken_off_again() {
+        let note = date_note(at("2026-12-26T12:00:00Z"), hours(0));
+
+        assert_eq!(
+            without_date(&with_date(Some("Be brief."), &note)),
+            "Be brief."
+        );
+        assert_eq!(without_date(&with_date(None, &note)), "");
+        assert_eq!(without_date("Be brief."), "Be brief.");
+    }
+
+    #[test]
+    fn a_prompt_that_only_mentions_the_date_is_left_alone() {
+        let quoted = "Say \"Today's date is unknown\" when asked.";
+        let earlier = "Today's date is not known to you.\n\nBe brief.";
+
+        assert_eq!(without_date(quoted), quoted);
+        assert_eq!(without_date(earlier), earlier);
     }
 
     #[test]

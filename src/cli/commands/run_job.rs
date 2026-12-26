@@ -354,6 +354,24 @@ impl JobPlan {
             Some(names) => trust.with_only(names.iter().copied()),
             None => trust,
         };
+        // A job does not search the web unless its `tools` name the search
+        // tool: what a search returns changes from day to day, and a job is
+        // meant to run the same on any of them. `"*"` and a job with no
+        // `tools` are not asking. Denied in the policy, so the tool is not
+        // offered and the record's configuration shows why.
+        let asks_to_search = job.tools.as_ref().is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name == crate::tools::builtins::WEB_SEARCH_TOOL)
+        });
+        if !asks_to_search {
+            loaded_config
+                .tool_policy
+                .get_or_insert_with(Default::default)
+                .deny
+                .push(crate::tools::builtins::WEB_SEARCH_TOOL.to_string());
+        }
+
         // A job is sent the same prompt on any day unless the run asks for
         // the date. Settled on the config so that it holds for the agents
         // the job hands work to, and shows in the record's configuration.

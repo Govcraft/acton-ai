@@ -64,7 +64,7 @@ const DEFAULT_MAX_BODY_CHARS: usize = 120_000;
 /// This is deliberately a reducer, not a parser: it never has to round-trip
 /// or preserve structure, only to stop a page of markup from consuming a
 /// context window. Malformed input degrades to "slightly worse text".
-fn html_to_text(html: &str) -> String {
+pub(super) fn html_to_text(html: &str) -> String {
     let mut text = String::with_capacity(html.len() / 4);
     let mut rest = html;
 
@@ -123,8 +123,10 @@ fn starts_with_tag(input: &str, tag: &str) -> bool {
         .strip_prefix('<')
         .map(str::trim_start)
         .is_some_and(|rest| {
-            rest.len() >= tag.len()
-                && rest[..tag.len()].eq_ignore_ascii_case(tag)
+            // `get`, not an index: the bytes after '<' can be any text, and
+            // cutting it inside a character such as '·' would panic.
+            rest.get(..tag.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(tag))
                 && rest[tag.len()..]
                     .chars()
                     .next()
@@ -253,6 +255,38 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
+/// A page with fewer readable characters than this may be nearly empty.
+const NEARLY_EMPTY_TEXT_CHARS: usize = 200;
+
+/// A download smaller than this is taken at its word: a short page that says
+/// little is a short page, not a failed one.
+const NEARLY_EMPTY_MIN_BYTES: usize = 2_000;
+
+/// What to tell the model about an HTML page that came back with almost
+/// nothing to read, or `None` when the page is not one.
+///
+/// A page that is drawn in the browser answers `200 OK` with kilobytes of
+/// script and a sentence of text. A search engine's results page fetched by
+/// a program is the usual case: 114 readable characters out of 93,643 bytes
+/// in the run that prompted this. Reported as a plain success, it had a
+/// model fetch the same address again and again and then conclude that what
+/// it was looking for did not exist. So the result says what happened, that
+/// fetching again will not help, and what would.
+fn nearly_empty_note(downloaded_bytes: usize, text: &str) -> Option<String> {
+    let readable = text.chars().count();
+    if downloaded_bytes < NEARLY_EMPTY_MIN_BYTES || readable >= NEARLY_EMPTY_TEXT_CHARS {
+        return None;
+    }
+    Some(format!(
+        "This page came back nearly empty: {readable} readable characters out of \
+         {downloaded_bytes} bytes. It is most likely drawn by JavaScript, which this tool does \
+         not run, or it refuses programs. Fetching it again will give the same result, and \
+         it says nothing about whether what you are looking for exists. To look something up, \
+         use a web search tool if you have one. Otherwise fetch a different address, or tell \
+         the user that this page could not be read."
+    ))
+}
+
 /// Truncates on a character boundary, reporting whether it had to.
 fn truncate_chars(input: &str, max_chars: usize) -> (String, bool) {
     match input.char_indices().nth(max_chars) {
@@ -327,9 +361,11 @@ impl WebFetchTool {
             idempotent: false,
             parallel: false,
             name: "web_fetch".to_string(),
-            description:
-                "Fetch content from a URL. Supports GET and POST methods with custom headers."
-                    .to_string(),
+            description: "Fetch content from a URL. Supports GET and POST methods with custom \
+                          headers. Does not run JavaScript, so a page that is drawn by a script \
+                          comes back nearly empty and the result says so. To look something up, \
+                          search with a search tool, not by fetching a search engine's page."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -526,19 +562,30 @@ impl ToolExecutorTrait for WebFetchTool {
             let is_html = content_type.to_ascii_lowercase().contains("html");
             let extracted = if is_html { html_to_text(&raw) } else { raw };
 
+            // A page that answered 200 and has nothing to read is not a
+            // success, whatever its status says.
+            let nearly_empty = (is_html && status.is_success())
+                .then(|| nearly_empty_note(bytes.len(), &extracted))
+                .flatten();
+
             let (body, length_truncated) = truncate_chars(&extracted, max_body_chars);
             let truncated = size_truncated || length_truncated;
 
-            Ok(json!({
+            let mut result = json!({
                 "status_code": status_code,
-                "success": status.is_success(),
+                "success": status.is_success() && nearly_empty.is_none(),
                 "content_type": content_type,
                 "body": body,
                 "body_length": bytes.len(),
                 "extracted_as_text": is_html,
                 "truncated": truncated,
                 "headers": headers
-            }))
+            });
+            if let Some(note) = nearly_empty {
+                result["nearly_empty"] = json!(true);
+                result["note"] = json!(note);
+            }
+            Ok(result)
         })
     }
 
@@ -644,6 +691,48 @@ mod tests {
             html.len(),
             text.len()
         );
+    }
+
+    /// Found by a real search result titled "Releases · tokio-rs/tokio":
+    /// comparing the text after '<' with a tag name cut it mid-character.
+    #[test]
+    fn html_to_text_survives_wide_characters_after_an_angle_bracket() {
+        assert_eq!(html_to_text("<·a>link <é"), "<·a>link <é");
+        assert_eq!(html_to_text("<b>Releases ·</b> tokio"), "Releases · tokio");
+    }
+
+    #[test]
+    fn a_big_page_with_a_sentence_of_text_is_nearly_empty() {
+        // The figures of the page a search engine sent in the live run.
+        let note = nearly_empty_note(93_643, &"x".repeat(114)).expect("a note");
+
+        assert!(
+            note.contains("114 readable characters out of 93643 bytes"),
+            "{note}"
+        );
+        assert!(note.contains("JavaScript"), "{note}");
+        assert!(note.contains("again will give the same result"), "{note}");
+    }
+
+    #[test]
+    fn a_short_page_and_a_page_with_text_are_not_nearly_empty() {
+        // A small page that says little is a small page.
+        assert_eq!(nearly_empty_note(1_999, "OK"), None);
+        // A big page with a paragraph to read was read.
+        assert_eq!(nearly_empty_note(93_643, &"x".repeat(200)), None);
+    }
+
+    #[test]
+    fn a_page_of_script_reduces_to_nearly_nothing() {
+        let page = format!(
+            "<html><head><title>Search</title></head><body><noscript>Enable JavaScript</noscript>\
+             <script>{}</script></body></html>",
+            "var a = 1;".repeat(1_000)
+        );
+
+        let text = html_to_text(&page);
+
+        assert!(nearly_empty_note(page.len(), &text).is_some(), "{text}");
     }
 
     #[test]

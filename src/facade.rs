@@ -2082,6 +2082,10 @@ pub struct ActonAIBuilder {
     checkpoint: Option<crate::checkpoint::CheckpointConfig>,
     /// The `[checkpoint]` section, used only when the builder sets none.
     checkpoint_file: Option<crate::config::CheckpointFileConfig>,
+    /// Which search service `web_search` asks. Builder beats TOML.
+    web_search: Option<crate::config::WebSearchFileConfig>,
+    /// The `[web_search]` section, used only when the builder sets none.
+    web_search_file: Option<crate::config::WebSearchFileConfig>,
     /// Whether `SIGTERM` should start a drain.
     drain_on_sigterm: bool,
     /// The time source set with [`time_source`](Self::time_source). `None`
@@ -2286,6 +2290,39 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_repeated_rounds(mut self, max: usize) -> Self {
         self.default_max_repeated_rounds = Some(max);
+        self
+    }
+
+    /// Sets which search service the `web_search` built-in tool asks.
+    ///
+    /// Without this, and without a `[web_search]` section in a config file,
+    /// the tool asks DuckDuckGo, which needs no key. Whichever service is
+    /// used, the model's queries are sent to it. A service that needs a key
+    /// reads it from the environment when the runtime launches, and the
+    /// launch fails with the variable's name when it is not there.
+    ///
+    /// Takes precedence over the config file. Has no effect on a runtime
+    /// that does not offer `web_search`.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use acton_ai::config::WebSearchFileConfig;
+    ///
+    /// let runtime = ActonAI::builder()
+    ///     .app_name("researcher")
+    ///     .from_config()?
+    ///     .with_builtins()
+    ///     .web_search(WebSearchFileConfig {
+    ///         provider: Some("brave".to_string()),
+    ///         ..WebSearchFileConfig::default()
+    ///     })
+    ///     .launch()
+    ///     .await?;
+    /// ```
+    #[must_use]
+    pub fn web_search(mut self, config: crate::config::WebSearchFileConfig) -> Self {
+        self.web_search = Some(config);
         self
     }
 
@@ -3197,6 +3234,10 @@ impl ActonAIBuilder {
             self.checkpoint_file = Some(checkpoint);
         }
 
+        if let Some(web_search) = config.web_search {
+            self.web_search_file = Some(web_search);
+        }
+
         // Stash `[context]` settings — resolved at launch after the default
         // provider is known so per-provider overrides can win.
         if let Some(context_cfg) = config.context {
@@ -3440,6 +3481,7 @@ impl ActonAIBuilder {
     /// - `bash`: Execute shell commands
     /// - `calculate`: Evaluate mathematical expressions
     /// - `web_fetch`: Fetch content from URLs
+    /// - `web_search`: Search the web for titles, addresses and excerpts
     /// - `get_context_remaining`: Report the conversation's context-window budget
     ///
     /// When using this method, builtins are automatically enabled on every prompt
@@ -4019,6 +4061,37 @@ impl ActonAIBuilder {
                 })?)
             }
         };
+
+        // Point the search tool at the service the builder or the config
+        // names. Resolved only when the tool is offered, so a missing key
+        // stops the launch of a runtime that would search and is no concern
+        // of one that would not.
+        let mut builtins = builtins;
+        // With no section at all the tool still looks for a key in the
+        // environment, which is what an empty section does.
+        let unnamed = crate::config::WebSearchFileConfig::default();
+        let web_search = self
+            .web_search
+            .as_ref()
+            .or(self.web_search_file.as_ref())
+            .unwrap_or(&unnamed);
+        if let Some(builtins) = builtins.as_mut() {
+            if builtins
+                .get_config(crate::tools::builtins::WEB_SEARCH_TOOL)
+                .is_some()
+            {
+                let tool = crate::tools::builtins::WebSearchTool::from_config(web_search).map_err(
+                    |error| {
+                        ActonAIError::new(ActonAIErrorKind::Configuration {
+                            field: "web_search".to_string(),
+                            reason: error.to_string(),
+                        })
+                    },
+                )?;
+                tracing::info!(provider = tool.provider().name(), "web search configured");
+                builtins.set_web_search(tool);
+            }
+        }
 
         let default_max_tool_rounds = self
             .default_max_tool_rounds

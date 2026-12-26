@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `web_search`, a built-in tool that searches the web and returns titles,
+  addresses and short excerpts. A model with only `web_fetch` could not find
+  anything it had no address for: in a live chat it fetched a search
+  engine's page, got back a page drawn by JavaScript, and decided the story
+  it was asked about did not exist. The model's queries are sent to a
+  search service: Brave or Tavily when `BRAVE_API_KEY` or `TAVILY_API_KEY`
+  is set, the service `[web_search]` or `ActonAIBuilder::web_search` names,
+  which can be a SearXNG server of your own, and otherwise DuckDuckGo's
+  plain results page. That page refuses programs after a few searches. A
+  refusal is not worked around: the model is told to stop searching and to
+  tell you how to set up a service. In the CLI a search runs without asking
+  for approval. A job is offered the tool only when its `tools` name it.
+  See [Web search](docs/reference/cli.md#web-search).
 - The model is told what day it is. A model takes the end of its training
   data for the present: asked the date it gave a year that had passed, and
   it argued with news newer than itself. `chat`, `heartbeat` and `serve` now
@@ -444,6 +457,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `web_fetch` no longer panics on a page with a character wider than one
+  byte straight after a `<`, such as `<·`.
+- A chat's setup code no longer changes at midnight. The date line at the
+  end of the system prompt is left out of the code's `system prompt` part.
 - `ActonAI::launch` no longer prints "Warning: journald logging
   initialization failed" to stderr when the application has already
   installed a tracing subscriber. It leaves that subscriber alone, silently,
@@ -687,6 +704,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `web_fetch` says when a page came back nearly empty. An HTML page of
+  2,000 bytes or more that reduces to fewer than 200 readable characters,
+  which is what a page drawn by JavaScript looks like to a program, now has
+  `success: false`, `nearly_empty: true` and a `note` telling the model that
+  fetching it again gives the same result and to search instead. It used to
+  be a plain success, and a model fetched the same address again and again.
 - **Breaking:** `StreamToken` has a new field, `turn_id`, and is
   `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
   builds one calls `StreamToken::new(turn_id, text)`.
