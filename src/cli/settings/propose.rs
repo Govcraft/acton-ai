@@ -962,7 +962,9 @@ mod tests {
         use super::super::catalog::tests::relist;
         let relist = relist();
         let mut chat = relist.on("claude");
-        chat.remembered.provider = Some("claude".to_string());
+        chat.remembered = crate::config::conversation::ConversationSettings::read(Some(
+            r#"{"provider":"claude"}"#,
+        ));
         let sheet = sheet_of(FILE, Some(&chat));
         let provider = sheet.entry(Id::Provider).expect("listed");
         assert_eq!(

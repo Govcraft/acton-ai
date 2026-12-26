@@ -212,7 +212,7 @@ const MOST_PASSED_OVER: usize = 64;
 pub(crate) async fn remembered(
     store: &ActorHandle,
     session: &str,
-) -> Result<crate::cli::settings::Remembered, CliError> {
+) -> Result<crate::config::conversation::ConversationSettings, CliError> {
     let text = store
         .ask_with_timeout(
             crate::memory::LoadSessionSettings {
@@ -223,7 +223,9 @@ pub(crate) async fn remembered(
         .await
         .map_err(|error| unanswered("read the session's settings", &error))?
         .result?;
-    Ok(crate::cli::settings::Remembered::read(text.as_deref()))
+    Ok(crate::config::conversation::ConversationSettings::read(
+        text.as_deref(),
+    ))
 }
 
 /// How often a start finds that the chat it was given has been deleted
