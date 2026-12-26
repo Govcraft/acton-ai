@@ -63,6 +63,58 @@ pub(crate) fn text_of(raw: &str) -> String {
     Shown::default().written(raw, Tone::Plain).text()
 }
 
+/// An answer as it arrives in pieces, with its instructions to the
+/// terminal left out, for a prompt that prints what a model writes as it
+/// is written. A piece can end inside an instruction, so the end of one
+/// is held back until the next piece shows what it was.
+#[derive(Debug, Default)]
+pub(crate) struct Unstyled {
+    held: String,
+}
+
+impl Unstyled {
+    /// The most bytes of an unfinished instruction that are held back.
+    const LONGEST: usize = 256;
+
+    /// The text of `piece`, and of anything held back before it, that is
+    /// safe to print now.
+    pub(crate) fn take(&mut self, piece: &str) -> String {
+        self.held.push_str(piece);
+        let mut text = String::new();
+        loop {
+            let ready = settled(&self.held).len();
+            text.push_str(&plain(&self.held[..ready]));
+            self.held.drain(..ready);
+            if !self.never_ends() {
+                return text;
+            }
+            // Only the character that began it is left out: what came
+            // after it is read again, as the text it most likely is.
+            let began = self.held.chars().next().map_or(0, char::len_utf8);
+            self.held.drain(..began);
+        }
+    }
+
+    /// Whether what is held back is an instruction that will not end: no
+    /// instruction a terminal knows runs over a line break or this long,
+    /// and waiting for its end would keep the rest of the answer from
+    /// the person.
+    fn never_ends(&self) -> bool {
+        self.held.contains('\n') || self.held.len() > Self::LONGEST
+    }
+
+    /// The answer is over. An instruction it never finished is dropped.
+    pub(crate) fn end(&mut self) {
+        self.held.clear();
+    }
+}
+
+/// `raw` over as many lines as it has, without its instructions to the
+/// terminal.
+pub(crate) fn plain(raw: &str) -> String {
+    raw.split('\n').map(text_of).collect::<Vec<_>>().join("\n")
+}
+
 impl Shown {
     /// Whether text read now has a look of its own.
     pub(crate) fn painted(&self) -> bool {
@@ -505,5 +557,42 @@ mod tests {
         );
         assert!(instructs("a\u{1b}[0m"));
         assert!(!instructs("\\033[0m"));
+    }
+    #[test]
+    fn an_answer_in_pieces_loses_its_instructions_wherever_they_are_cut() {
+        let answer = "one\n\u{1b}[34mblue\u{1b}[0m two\u{1b}[2J\u{1b}]0;title\u{7}\nthree\ttab\r\n";
+        let whole = plain(answer);
+        assert_eq!(whole, "one\nblue two\nthree    tab\n");
+        // Cut at every character, the pieces print the same text.
+        for cut in (0..=answer.len()).filter(|at| answer.is_char_boundary(*at)) {
+            let mut reader = Unstyled::default();
+            let mut printed = reader.take(&answer[..cut]);
+            assert!(!instructs(&printed), "cut at {cut}: {printed:?}");
+            printed.push_str(&reader.take(&answer[cut..]));
+            assert_eq!(printed, whole, "cut at {cut}");
+        }
+        // One it never finishes is dropped with the answer.
+        let mut reader = Unstyled::default();
+        assert_eq!(reader.take("text\u{1b}[3"), "text");
+        reader.end();
+        assert_eq!(reader.take("4m next"), "4m next");
+    }
+
+    #[test]
+    fn an_instruction_that_never_ends_does_not_take_the_answer_with_it() {
+        // A title that is never closed ends at the line break: the lines
+        // after it are still shown.
+        let mut reader = Unstyled::default();
+        assert_eq!(reader.take("before \u{1b}]0;never closed"), "before ");
+        let rest = reader.take("\nthe next line\n");
+        assert_eq!(rest, "]0;never closed\nthe next line\n");
+        assert!(!instructs(&rest));
+
+        // One that runs on without a line break is given up on too, and
+        // one begun inside it is still left out.
+        let mut reader = Unstyled::default();
+        let long = "x".repeat(Unstyled::LONGEST);
+        let printed = reader.take(&format!("\u{1b}]{long}\u{1b}[2J and on"));
+        assert_eq!(printed, format!("]{long} and on"));
     }
 }

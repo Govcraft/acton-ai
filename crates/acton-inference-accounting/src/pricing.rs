@@ -162,24 +162,34 @@ pub struct ModelPricing {
     /// Price per MTok of generated output.
     pub output_per_mtok_microusd: u64,
     /// Price per MTok of input served from cache. Usually far below the input
-    /// rate; `0` when the vendor does not charge for reads.
+    /// rate; `0` when the vendor does not charge for reads. The input rate
+    /// until one is set.
     pub cache_read_per_mtok_microusd: u64,
-    /// Price per MTok of input written to cache. Usually above the input rate.
+    /// Price per MTok of input written to cache. Usually above the input
+    /// rate, which is what it is until one is set.
     pub cache_creation_per_mtok_microusd: u64,
 }
 
 impl ModelPricing {
     /// Builds a pricing entry from vendor-quoted dollars per million tokens.
     ///
-    /// Cache rates default to `0`, which prices cache traffic as free rather
-    /// than guessing a multiple of the input rate.
+    /// Input read from a cache or written to one is priced at the input
+    /// rate until a rate of its own is set, with
+    /// [`with_cache_read_per_mtok`](Self::with_cache_read_per_mtok) or
+    /// [`with_cache_creation_per_mtok`](Self::with_cache_creation_per_mtok).
+    /// A rate that is set wins, `0` included. Cached input is still input a
+    /// provider was sent, so pricing it as free would let a spend cap be
+    /// passed unseen. At the input rate a read is priced at or above what
+    /// vendors charge for one. A write can still be priced too low, where a
+    /// vendor charges more than the input rate for it.
     #[must_use]
     pub fn from_dollars_per_mtok(input: f64, output: f64) -> Self {
+        let input_per_mtok_microusd = dollars_per_mtok_to_microusd(input);
         Self {
-            input_per_mtok_microusd: dollars_per_mtok_to_microusd(input),
+            input_per_mtok_microusd,
             output_per_mtok_microusd: dollars_per_mtok_to_microusd(output),
-            cache_read_per_mtok_microusd: 0,
-            cache_creation_per_mtok_microusd: 0,
+            cache_read_per_mtok_microusd: input_per_mtok_microusd,
+            cache_creation_per_mtok_microusd: input_per_mtok_microusd,
         }
     }
 
@@ -450,8 +460,21 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_cache_rates_price_cache_traffic_as_free() {
+    fn cache_traffic_with_no_rate_of_its_own_is_priced_as_input() {
         let pricing = ModelPricing::from_dollars_per_mtok(3.0, 15.0);
+
+        let cost = pricing.cost_of(&usage(0, 0, 5_000_000, 5_000_000));
+
+        assert_eq!(cost.cache_read_microusd, 15_000_000);
+        assert_eq!(cost.cache_creation_microusd, 15_000_000);
+        assert_eq!(cost.total_microusd, 30_000_000);
+    }
+
+    #[test]
+    fn a_cache_rate_that_is_set_wins_and_zero_is_a_rate() {
+        let pricing = ModelPricing::from_dollars_per_mtok(3.0, 15.0)
+            .with_cache_read_per_mtok(0.0)
+            .with_cache_creation_per_mtok(0.0);
 
         let cost = pricing.cost_of(&usage(0, 0, 5_000_000, 5_000_000));
 

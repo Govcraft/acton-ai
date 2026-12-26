@@ -131,6 +131,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
              in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
 ```
 
+`in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
+
 Each tool is listed with who let it run or stopped it: you, when the chat asked; your `[tool_policy]` rules, allowlist or denylist; or nobody, which covers a read-only tool, a tool you allowed for the session, and every tool under `--approval auto`. The row at the bottom of the window shows what has been spent, against the cap when `[budget]` sets one.
 
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
@@ -777,6 +779,7 @@ the agent failed from one that never got a fair try.
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
+| 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
 | 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
 

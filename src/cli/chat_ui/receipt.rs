@@ -349,25 +349,32 @@ fn row(label: &str, said: Line) -> Line {
     line
 }
 
-/// The tokens of a turn in full, as a record is read: `14,210 in · 1,932 out`.
+/// The tokens of a turn in full, as a record is read: `14,210 in · 1,932
+/// out`, or `23,480 in (21,172 from cache) · 310 out` when a provider read
+/// part of the prompt from its cache.
 fn tokens(usage: &Usage) -> String {
-    let mut said = format!(
-        "{} in · {} out",
-        grouped(usage.input_tokens),
-        grouped(usage.output_tokens)
-    );
+    // "In" is everything the model was sent. A provider counts what it
+    // read from its cache apart, and left out, the figure would read as a
+    // prompt a fraction of its size.
+    let sent = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_creation_tokens);
+    let mut cached = Vec::new();
     if usage.cache_read_tokens > 0 {
-        said.push_str(&format!(
-            " · {} read from cache",
-            grouped(usage.cache_read_tokens)
-        ));
+        cached.push(format!("{} from cache", grouped(usage.cache_read_tokens)));
     }
     if usage.cache_creation_tokens > 0 {
-        said.push_str(&format!(
-            " · {} written to cache",
+        cached.push(format!(
+            "{} written to cache",
             grouped(usage.cache_creation_tokens)
         ));
     }
+    let mut said = format!("{} in", grouped(sent));
+    if !cached.is_empty() {
+        said.push_str(&format!(" ({})", cached.join(", ")));
+    }
+    said.push_str(&format!(" · {} out", grouped(usage.output_tokens)));
     said
 }
 
@@ -460,6 +467,36 @@ mod tests {
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn tokens_in_are_the_whole_prompt_with_the_cached_part_named() {
+        let usage = Usage {
+            input_tokens: 2_308,
+            output_tokens: 310,
+            cache_read_tokens: 21_172,
+            ..Usage::default()
+        };
+        assert_eq!(tokens(&usage), "23,480 in (21,172 from cache) · 310 out");
+
+        let written = Usage {
+            input_tokens: 500,
+            output_tokens: 10,
+            cache_read_tokens: 1_000,
+            cache_creation_tokens: 2_000,
+            ..Usage::default()
+        };
+        assert_eq!(
+            tokens(&written),
+            "3,500 in (1,000 from cache, 2,000 written to cache) · 10 out"
+        );
+
+        let plain = Usage {
+            input_tokens: 14_210,
+            output_tokens: 1_932,
+            ..Usage::default()
+        };
+        assert_eq!(tokens(&plain), "14,210 in · 1,932 out");
     }
 
     #[test]

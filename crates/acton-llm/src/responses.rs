@@ -355,7 +355,9 @@ impl ResponsesClient {
     /// The body of a request for a reply.
     fn body(&self, request: &ClientRequest<'_>) -> Result<Value, LLMError> {
         if let Some(setting) = request.sampling.and_then(refused_setting) {
-            return Err(LLMError::invalid_request(refusal(&setting)));
+            // A setting of ours and not the server's verdict: nothing is
+            // sent, and the caller is told which setting to remove.
+            return Err(LLMError::invalid_config(&setting, refusal(&setting)));
         }
         crate::validate_images(request.messages)?;
 
@@ -772,7 +774,9 @@ impl Reply {
                     .unwrap_or_default();
                 vec![Ok(LLMStreamEvent::Start { id: id.to_owned() })]
             }
-            "response.output_text.delta" => delta()
+            // A refusal is the model's answer, in its own channel. Shown as
+            // the answer, so that a refused request is not an empty reply.
+            "response.output_text.delta" | "response.refusal.delta" => delta()
                 .map(|text| Ok(LLMStreamEvent::Token { text }))
                 .into_iter()
                 .collect(),

@@ -224,6 +224,16 @@ let token = StreamToken::new(turn_id, "Hello");
 
 Compare `turn_id` with the turn your actor is showing, and a token of a turn that was cancelled a moment ago is never taken for the next turn's. An actor that only did that relaying can go: see [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
 
+## Cached input is priced at the input rate unless you price it
+
+A `[providers.NAME.pricing]` table that leaves out `cache_read_per_mtok` or `cache_creation_per_mtok` used to price that input as free. It is now priced at `input_per_mtok`. Costs and spend against a `[budget]` cap come out higher for a provider that caches, llama.cpp's server and OpenAI among them, and a cap is reached sooner. The amount set aside before each request follows the same rule.
+
+- To keep cached input free, write `cache_read_per_mtok = 0` and `cache_creation_per_mtok = 0`. A rate you write is used as written.
+- If your provider charges less for cached input, write its rate.
+- If your provider charges more than the input rate to write to its cache, write `cache_creation_per_mtok`. Without it those requests are still priced too low.
+- A provider with no pricing table is unpriced, as before.
+- In code, `ModelPricing::from_dollars_per_mtok` sets both cache rates to the input rate. Call `with_cache_read_per_mtok(0.0)` and `with_cache_creation_per_mtok(0.0)` to price them as free.
+
 ## Smaller changes
 
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.

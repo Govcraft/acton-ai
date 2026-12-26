@@ -1070,18 +1070,22 @@ pub struct NamedProviderConfig {
 ///
 /// These `f64`s are converted once, at load, into the integer micro-USD the
 /// accounting module computes in — floating point never reaches the
-/// arithmetic. Omitted cache rates price cache traffic as free rather than
-/// guessing a multiple of the input rate.
+/// arithmetic. A cache rate that is left out is the input rate: cached
+/// input is input the provider was sent, and a spend cap that counted it as
+/// free could be passed unseen. Write `0` for a provider that does not
+/// charge for it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PricingFileConfig {
     /// Dollars per million uncached input tokens.
     pub input_per_mtok: f64,
     /// Dollars per million output tokens.
     pub output_per_mtok: f64,
-    /// Dollars per million cache-read input tokens. Defaults to free.
+    /// Dollars per million cache-read input tokens. Defaults to the input
+    /// rate; `0` makes them free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_per_mtok: Option<f64>,
-    /// Dollars per million cache-written input tokens. Defaults to free.
+    /// Dollars per million cache-written input tokens. Defaults to the
+    /// input rate; `0` makes them free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_per_mtok: Option<f64>,
 }
@@ -1378,6 +1382,9 @@ impl NamedProviderConfig {
             "anthropic" => ProviderConfig::anthropic(&api_key).with_model(&self.model),
             "openai" => ProviderConfig::openai(&api_key).with_model(&self.model),
             "ollama" => ProviderConfig::ollama(&self.model),
+            // No key: the person signs in. A `base_url` is still applied
+            // below, and refused at launch unless it is OpenAI's or local.
+            "chatgpt" => ProviderConfig::chatgpt_plan(&self.model),
             _ => {
                 // Treat unknown types as OpenAI-compatible
                 let base_url = self
@@ -3391,12 +3398,27 @@ output_per_mtok = 10.0
     }
 
     #[test]
-    fn omitted_cache_rates_convert_to_free() {
+    fn omitted_cache_rates_convert_to_the_input_rate() {
         let pricing = PricingFileConfig {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cache_read_per_mtok: None,
             cache_creation_per_mtok: None,
+        };
+
+        let model_pricing = pricing.to_model_pricing();
+
+        assert_eq!(model_pricing.cache_read_per_mtok_microusd, 3_000_000);
+        assert_eq!(model_pricing.cache_creation_per_mtok_microusd, 3_000_000);
+    }
+
+    #[test]
+    fn a_cache_rate_of_zero_stays_free() {
+        let pricing = PricingFileConfig {
+            input_per_mtok: 3.0,
+            output_per_mtok: 15.0,
+            cache_read_per_mtok: Some(0.0),
+            cache_creation_per_mtok: Some(0.0),
         };
 
         let model_pricing = pricing.to_model_pricing();
