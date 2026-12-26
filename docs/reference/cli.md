@@ -774,6 +774,11 @@ things differ from the chat the turn came from:
   `--memory`.
 - The model is not told today's date, as a chat is, unless you pass
   `--date`.
+- `web_search` is not offered, as for any job that does not name it: what a
+  search returns changes from day to day. `case` says so when the turn
+  searched. To run such cases with search, define `[jobs.chat]` with a
+  `tools` list that names `web_search`; that job then runs in place of the
+  built-in one.
 
 ## Let the model propose an action
 

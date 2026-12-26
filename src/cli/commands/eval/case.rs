@@ -107,6 +107,9 @@ struct Made {
     generated: usize,
     /// How many images the run was sent, which a case cannot hold.
     images: usize,
+    /// Whether a chat turn searched the web, which `eval chat` does not
+    /// offer.
+    searched: bool,
 }
 
 /// What shapes a case besides the record.
@@ -201,6 +204,12 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
         removed,
         generated,
         images: images_in(&record["rounds"][0]),
+        searched: meta["command"].as_str() == Some("chat")
+            && record["tool_calls"].as_array().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    call["name"].as_str() == Some(crate::tools::builtins::WEB_SEARCH_TOOL)
+                })
+            }),
     })
 }
 
@@ -521,6 +530,14 @@ fn notes(dataset: Option<&Path>, made: &Made, cases: Option<usize>) -> Vec<Strin
             made.images
         ));
     }
+    if made.searched {
+        notes.push(
+            "this turn searched the web. `eval chat` does not offer web_search, because what \
+             a search returns changes from day to day, so the case runs without it. To run \
+             it with search, define a job named chat whose tools name web_search"
+                .to_string(),
+        );
+    }
     notes.push(
         "the case holds what the run was given, private data included. Read it before you \
          commit the dataset"
@@ -712,6 +729,29 @@ mod tests {
 
         let read = dataset::parse(&line.to_string()).expect("eval reads the case");
         assert_eq!(read[0].history.len(), 2);
+    }
+
+    #[test]
+    fn a_chat_turn_that_searched_the_web_says_eval_will_not() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [{ "role": "user", "content": "Where is my refund?" }]
+        }]);
+        assert!(!made(&record, &CLEANED).searched);
+
+        record["tool_calls"] = json!([{ "name": "web_search", "result": { "ok": "…" } }]);
+        let made = made(&record, &CLEANED);
+        assert!(made.searched);
+        let notes = notes(None, &made, None);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("does not offer web_search")),
+            "{notes:?}"
+        );
     }
 
     #[test]
