@@ -82,7 +82,8 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
     let root = root.map(Path::to_path_buf);
     // Landlock keeps the child out of these where it is enforced. The
     // tools refuse them as well, for a kernel that enforces nothing.
-    let kept_out = kept_out_from_env();
+    let kept_out = paths_from_env(env_vars::KEPT_OUT_PATHS);
+    let shielded = || paths_from_env(env_vars::SHIELDED_PATHS);
     match tool_name {
         "bash" => Some(Box::new({
             let bash = BashTool::new().in_callers_group().with_kept_out(kept_out);
@@ -92,14 +93,18 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
             }
         }) as Box<dyn ToolExecutorTrait>),
         "write_file" => Some(Box::new({
-            let tool = WriteFileTool::new().with_kept_out(kept_out);
+            let tool = WriteFileTool::new()
+                .with_kept_out(kept_out)
+                .with_shielded(shielded());
             match root {
                 Some(root) => tool.with_root(root),
                 None => tool,
             }
         }) as Box<dyn ToolExecutorTrait>),
         "edit_file" => Some(Box::new({
-            let tool = EditFileTool::new().with_kept_out(kept_out);
+            let tool = EditFileTool::new()
+                .with_kept_out(kept_out)
+                .with_shielded(shielded());
             match root {
                 Some(root) => tool.with_root(root),
                 None => tool,
@@ -109,9 +114,9 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
     }
 }
 
-/// The folders the parent keeps this child out of.
-fn kept_out_from_env() -> Vec<PathBuf> {
-    std::env::var_os(env_vars::KEPT_OUT_PATHS)
+/// The folders the parent lists in the variable `name`.
+fn paths_from_env(name: &str) -> Vec<PathBuf> {
+    std::env::var_os(name)
         .map(|raw| {
             std::env::split_paths(&raw)
                 .filter(|path| !path.as_os_str().is_empty())

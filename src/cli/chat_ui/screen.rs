@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
+use super::agents_md::{self, FileQuestion, Said};
 use crate::approval::desk::Answer;
 use crate::approval::make_safe;
 use crate::cli::settings::keeper::SettingQuestion;
@@ -149,6 +150,8 @@ pub(crate) enum Effect {
         /// What they wrote with a no.
         words: Option<String>,
     },
+    /// What the person said about an instruction file.
+    SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
     Settings(settings_view::Ask),
 }
@@ -250,6 +253,31 @@ struct Shelling {
     stopping: bool,
 }
 
+/// What a question on the screen is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum About {
+    /// A call that needs the person's OK.
+    Call,
+    /// A change the model proposes to a setting.
+    Setting {
+        /// Whether the person may also save the change.
+        can_save: bool,
+    },
+    /// A project's instruction file.
+    File {
+        /// Whether an answer about it stands already.
+        answered: bool,
+    },
+}
+
+/// What a key said, until it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Answer(Answer),
+    /// Not now, which only a question about a file can be told.
+    Later,
+}
+
 #[derive(Debug)]
 struct Asking {
     ticket: u64,
@@ -261,10 +289,8 @@ struct Asking {
     typing: bool,
     /// The answer a key gave, and how many ticks have passed since with no
     /// other key, until that is enough for it to count.
-    chosen: Option<(Answer, u32)>,
-    /// Set when the question is a change the model proposes to a setting,
-    /// and not a call: whether the person may also save the change.
-    setting: Option<bool>,
+    chosen: Option<(Choice, u32)>,
+    about: About,
     /// What Ctrl+O opens, when the question shows only part of what it is
     /// about. All of it is among the kept outputs then, for as long as the
     /// question is up.
@@ -1125,7 +1151,7 @@ impl Screen {
             asked: now,
             typing,
             chosen: None,
-            setting: None,
+            about: About::Call,
             opens,
             saying: false,
             aside: Composer::default(),
@@ -1162,7 +1188,56 @@ impl Screen {
             asked: now,
             typing,
             chosen: None,
-            setting: Some(question.can_save),
+            about: About::Setting {
+                can_save: question.can_save,
+            },
+            opens,
+            saying: false,
+            aside: Composer::default(),
+        });
+    }
+
+    /// The project's instruction file waits for the person to say whether
+    /// the model gets it.
+    pub(crate) fn asked_file(&mut self, ticket: u64, question: &FileQuestion, now: Instant) {
+        // A question is not asked behind a cover.
+        self.viewer = None;
+        self.flush_partial();
+        let typing = self
+            .last_key
+            .is_some_and(|key| now.saturating_duration_since(key) < TYPING);
+        let head = Line::plain("  ")
+            .with(Tone::Busy, "?")
+            .with(Tone::Plain, " ")
+            .with(Tone::Strong, AGENTS_FILE)
+            .with(Tone::Dim, format!("  {}", question.why));
+        self.print(Block::Tool, head.clone(), 6);
+        for place in &question.places {
+            let line = Line::plain("      ").with(Tone::Accent, place.clone());
+            self.print(Block::Tool, line, 8);
+        }
+        for text in &question.text {
+            let line = Line::plain("      ")
+                .with(Tone::Dim, "│ ")
+                .with(Tone::Plain, text.clone());
+            self.print(Block::Tool, line, 8);
+        }
+        if question.whole.is_some() {
+            let note = Line::plain("      ").with(Tone::Busy, agents_md::SHORTENED);
+            self.print(Block::Tool, note, 8);
+        }
+        let whole = question.whole.as_deref().map(agents_md::plain);
+        let opens = self.keep_whole(ticket, agents_md::WHOLE_FILE, head, whole);
+        self.asking.push_back(Asking {
+            ticket,
+            call: String::new(),
+            tool: AGENTS_FILE.to_string(),
+            asked: now,
+            typing,
+            chosen: None,
+            about: About::File {
+                answered: question.answered,
+            },
             opens,
             saying: false,
             aside: Composer::default(),
@@ -1214,7 +1289,7 @@ impl Screen {
 
     /// Answers the question on top, with a no in the words the person wrote
     /// when there are any.
-    fn answer(&mut self, answer: Answer, words: Option<String>, now: Instant) {
+    fn answer(&mut self, choice: Choice, words: Option<String>, now: Instant) {
         let Some(mut asking) = self.asking.pop_front() else {
             return;
         };
@@ -1222,13 +1297,24 @@ impl Screen {
             asking.turn_over(&mut self.composer);
         }
         self.let_go_of_whole(asking.ticket);
-        let (mark, tone, said) = match (answer, asking.setting) {
-            (Answer::Yes, None) => ("✓", Tone::Good, "allowed"),
-            (Answer::Always, None) => ("✓", Tone::Good, "allowed for the rest of this session"),
-            (Answer::No, None) => ("✗", Tone::Bad, "not allowed"),
-            (Answer::Yes, Some(_)) => ("✓", Tone::Good, "yes, for this chat"),
-            (Answer::Always, Some(_)) => ("✓", Tone::Good, "yes, saved as the default"),
-            (Answer::No, Some(_)) => ("✗", Tone::Bad, "no, nothing changes"),
+        let answer = match (choice, asking.about) {
+            (choice, About::File { answered }) => {
+                self.answer_about_file(asking.ticket, choice, answered, now);
+                return;
+            }
+            (Choice::Answer(answer), _) => answer,
+            // Only a question about a file takes it.
+            (Choice::Later, _) => Answer::No,
+        };
+        let (mark, tone, said) = match (answer, asking.about) {
+            (Answer::Yes, About::Setting { .. }) => ("✓", Tone::Good, "yes, for this chat"),
+            (Answer::Always, About::Setting { .. }) => {
+                ("✓", Tone::Good, "yes, saved as the default")
+            }
+            (Answer::No, About::Setting { .. }) => ("✗", Tone::Bad, "no, nothing changes"),
+            (Answer::Yes, _) => ("✓", Tone::Good, "allowed"),
+            (Answer::Always, _) => ("✓", Tone::Good, "allowed for the rest of this session"),
+            (Answer::No, _) => ("✗", Tone::Bad, "not allowed"),
         };
         let mut line = Line::plain("      ").with(tone, mark);
         match &words {
@@ -1245,7 +1331,7 @@ impl Screen {
             words,
         });
         // A proposal is not a call, and is not counted as one approved.
-        if asking.setting.is_none() && answer != Answer::No {
+        if asking.about == About::Call && answer != Answer::No {
             self.approved += 1;
         }
         // The call's own time starts now, not when it began to wait. One
@@ -1260,6 +1346,22 @@ impl Screen {
                 tool.waiting = false;
             }
         }
+        self.next_question(now, false);
+    }
+
+    /// Answers a question about a project's instruction file.
+    fn answer_about_file(&mut self, ticket: u64, choice: Choice, answered: bool, now: Instant) {
+        let (mark, tone, said) = match choice {
+            Choice::Answer(Answer::No) => ("✗", Tone::Bad, Said::LeaveOut),
+            Choice::Answer(_) => ("✓", Tone::Good, Said::Use),
+            Choice::Later => ("○", Tone::Dim, Said::Later),
+        };
+        let line = Line::plain("      ").with(tone, mark).with(
+            Tone::Dim,
+            format!(" {}", agents_md::outcome(said, answered)),
+        );
+        self.print(Block::Tool, line, 6);
+        self.effects.push(Effect::SaidOfFile { ticket, said });
         self.next_question(now, false);
     }
 
@@ -1356,13 +1458,13 @@ impl Screen {
             return;
         }
         if let Some(asking) = self.asking.front_mut() {
-            if let Some((answer, _)) = asking.chosen.take() {
+            if let Some((choice, _)) = asking.chosen.take() {
                 // Enter after the choice confirms it, as it would at most
                 // prompts. Not when it came in one read with other keys:
                 // that is pasted text, not a person confirming.
                 let plain = !(control || alt || shift);
                 if key.code == KeyCode::Enter && plain && !self.burst {
-                    self.answer(answer, None, at);
+                    self.answer(choice, None, at);
                     return;
                 }
                 // Any other key right behind the answer: they were typing,
@@ -1377,22 +1479,34 @@ impl Screen {
             }
             // A no with words, for a call. It is sent with Enter, so it needs
             // no wait of its own.
-            if key.code == KeyCode::Tab && asking.setting.is_none() {
+            if key.code == KeyCode::Tab && asking.about == About::Call {
                 asking.turn_over(&mut self.composer);
                 return;
             }
             let answer = match key.code {
+                // A file can be left for another time. It stays out until
+                // then, so nothing hangs on it.
+                KeyCode::Esc | KeyCode::Char('c' | 'd')
+                    if matches!(asking.about, About::File { .. })
+                        && (control || key.code == KeyCode::Esc) =>
+                {
+                    asking.chosen = Some((Choice::Later, 0));
+                    return;
+                }
                 KeyCode::Char('c' | 'd') if control => Some(Answer::No),
                 KeyCode::Char(_) if control || alt => None,
                 KeyCode::Char('y' | 'Y') => Some(Answer::Yes),
-                // A proposal that cannot be saved has no third answer.
-                KeyCode::Char('a' | 'A') if asking.setting != Some(false) => Some(Answer::Always),
-                KeyCode::Char('a' | 'A') => None,
+                // A proposal that cannot be saved has no third answer, and
+                // a file's yes stands anyway.
+                KeyCode::Char('a' | 'A') => match asking.about {
+                    About::Call | About::Setting { can_save: true } => Some(Answer::Always),
+                    About::Setting { can_save: false } | About::File { .. } => None,
+                },
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
                 _ => None,
             };
             if let Some(answer) = answer {
-                asking.chosen = Some((answer, 0));
+                asking.chosen = Some((Choice::Answer(answer), 0));
             }
             return;
         }
@@ -1452,7 +1566,7 @@ impl Screen {
             }
             KeyCode::Enter => {
                 let words = self.composer.take().map(|words| words.trim().to_string());
-                self.answer(Answer::No, words, at);
+                self.answer(Choice::Answer(Answer::No), words, at);
             }
             KeyCode::Up => self.composer.up(),
             _ => self.edit(key),
@@ -1617,17 +1731,17 @@ impl Screen {
             self.notice = None;
         }
         let settled = self.asking.front_mut().and_then(|asking| {
-            let (answer, ticks) = asking.chosen.as_mut()?;
+            let (choice, ticks) = asking.chosen.as_mut()?;
             *ticks += 1;
-            let enough = if *answer == Answer::Always {
+            let enough = if *choice == Choice::Answer(Answer::Always) {
                 SETTLE_ALWAYS_TICKS
             } else {
                 SETTLE_TICKS
             };
-            (*ticks >= enough).then_some(*answer)
+            (*ticks >= enough).then_some(*choice)
         });
-        if let Some(answer) = settled {
-            self.answer(answer, None, now);
+        if let Some(choice) = settled {
+            self.answer(choice, None, now);
         }
         expired || self.turn.is_some() || self.command.is_some() || settled.is_some()
     }
@@ -1947,22 +2061,24 @@ impl Screen {
             rows.push(Line::new());
         }
 
-        if let Some((asking, can_save)) = self
-            .asking
-            .front()
-            .and_then(|asking| Some((asking, asking.setting?)))
-        {
+        let front = self.asking.front();
+        if let Some(asking) = front.filter(|asking| matches!(asking.about, About::File { .. })) {
+            rows.push(file_row(asking, room));
+        } else if let Some((asking, can_save)) = front.and_then(|asking| match asking.about {
+            About::Setting { can_save } => Some((asking, can_save)),
+            _ => None,
+        }) {
             let mut row = Line::plain("  ")
                 .with(Tone::Busy, "?")
                 .with(Tone::Plain, " Change ")
                 .with(Tone::Strong, truncate(&asking.tool, 20))
                 .with(Tone::Plain, "?   ");
             match asking.chosen {
-                Some((answer, _)) => {
-                    let said = match answer {
-                        Answer::Yes => "for this chat",
-                        Answer::Always => "save as the default",
-                        Answer::No => "no",
+                Some((choice, _)) => {
+                    let said = match choice {
+                        Choice::Answer(Answer::Yes) => "for this chat",
+                        Choice::Answer(Answer::Always) => "save as the default",
+                        Choice::Answer(Answer::No) | Choice::Later => "no",
                     };
                     row.push(Tone::Accent, said);
                 }
@@ -1983,7 +2099,7 @@ impl Screen {
                 }
             }
             rows.push(row);
-        } else if let Some(asking) = self.asking.front() {
+        } else if let Some(asking) = front {
             // The keys matter more than the name, which is also in the
             // lines above: a narrow terminal shortens the name first.
             let keys_wide = "?   y yes   a always this session   n no".len();
@@ -2005,11 +2121,11 @@ impl Screen {
                         .with(Tone::Accent, "esc")
                         .with(Tone::Plain, " back"),
                 );
-            } else if let Some((answer, _)) = asking.chosen {
-                let said = match answer {
-                    Answer::Yes => "yes",
-                    Answer::Always => "always this session",
-                    Answer::No => "no",
+            } else if let Some((choice, _)) = asking.chosen {
+                let said = match choice {
+                    Choice::Answer(Answer::Yes) => "yes",
+                    Choice::Answer(Answer::Always) => "always this session",
+                    Choice::Answer(Answer::No) | Choice::Later => "no",
                 };
                 rows.push(
                     Line::plain("  ")
@@ -2110,10 +2226,9 @@ impl Screen {
             let hint = if self.is_saying() {
                 "What should the model do instead?".to_string()
             } else if let Some(asking) = self.asking.front() {
-                let keys = if asking.setting == Some(false) {
-                    "y or n"
-                } else {
-                    "y, a or n"
+                let keys = match asking.about {
+                    About::File { .. } | About::Setting { can_save: false } => "y or n",
+                    About::Call | About::Setting { can_save: true } => "y, a or n",
                 };
                 match asking.opens {
                     Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
@@ -2548,6 +2663,45 @@ fn hang_of(line: &Line) -> usize {
         (Some(mark), Some(' ')) if !mark.is_alphanumeric()
     );
     (indent + if marked { 2 } else { 0 }).max(2)
+}
+
+/// The name every such file has.
+const AGENTS_FILE: &str = "AGENTS.md";
+
+/// The row that asks about a project's instruction file, with its keys.
+fn file_row(asking: &Asking, room: usize) -> Line {
+    let mut row = Line::plain("  ")
+        .with(Tone::Busy, "?")
+        .with(Tone::Plain, " Use ")
+        .with(Tone::Strong, asking.tool.clone())
+        .with(Tone::Plain, "?   ");
+    if let Some((choice, _)) = asking.chosen {
+        let said = match choice {
+            Choice::Answer(Answer::No) => "leave it out",
+            Choice::Answer(_) => "yes",
+            Choice::Later => "later",
+        };
+        row.push(Tone::Accent, said);
+        return row;
+    }
+    let wide = room >= 72;
+    let keys = [
+        (
+            "y",
+            if wide {
+                " yes, until it changes   "
+            } else {
+                " yes   "
+            },
+        ),
+        ("n", if wide { " leave it out   " } else { " no   " }),
+        ("esc", " later"),
+    ];
+    for (key, does) in keys {
+        row.push(Tone::Accent, key);
+        row.push(Tone::Plain, does);
+    }
+    row
 }
 
 #[cfg(test)]
@@ -5028,6 +5182,79 @@ mod tests {
             arguments: serde_json::json!({ "command": words.join(" ") }),
             ..invocation("bash")
         }
+    }
+
+    fn file_question(lines: usize) -> FileQuestion {
+        let all: Vec<String> = (0..lines).map(|n| format!("rule {n}")).collect();
+        let text: Vec<String> = all.iter().take(20).cloned().collect();
+        FileQuestion {
+            why: "from this project has instructions for the model",
+            places: vec!["/work/AGENTS.md".to_string()],
+            whole: (text != all).then_some(all),
+            text,
+            answered: false,
+        }
+    }
+
+    #[test]
+    fn a_projects_file_is_shown_and_used_left_out_or_left_for_later() {
+        for (key, said, line) in [
+            (press(KeyCode::Char('y')), Said::Use, "used in chats here"),
+            (press(KeyCode::Char('n')), Said::LeaveOut, "left out, until"),
+            (press(KeyCode::Esc), Said::Later, "left out of this chat"),
+            (control('c'), Said::Later, "left out of this chat"),
+        ] {
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            let mut screen = screen();
+            screen.asked_file(9, &file_question(3), start);
+            let asked = printed(&screen.take_effects()).join("\n");
+            assert!(asked.contains("/work/AGENTS.md") && asked.contains("│ rule 2"));
+            assert!(!asked.contains("Ctrl+O"), "{asked}");
+            let rows = shown(&screen, start);
+            assert!(rows.iter().any(|row| row.contains("Use AGENTS.md?")));
+
+            // "Always" is not an answer to it.
+            screen.key(press(KeyCode::Char('a')), at(2));
+            settle(&mut screen, at(3));
+            assert!(screen.is_asking());
+
+            screen.key(key, at(5));
+            settle(&mut screen, at(6));
+            let effects = screen.take_effects();
+            assert!(effects.contains(&Effect::SaidOfFile { ticket: 9, said }));
+            assert!(printed(&effects).join("\n").contains(line));
+            // It is no call, and the turn's receipt does not count it.
+            assert!(!screen.is_asking() && screen.approved == 0);
+        }
+    }
+
+    #[test]
+    fn a_long_file_opens_whole_and_is_answered_after() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut screen = screen();
+        screen.asked_file(9, &file_question(40), start);
+        let asked = printed(&screen.take_effects()).join("\n");
+        assert!(asked.contains(agents_md::SHORTENED) && !asked.contains("rule 39"));
+
+        screen.key(control('o'), at(2));
+        screen.key(press(KeyCode::End), at(3));
+        let read = cover(&mut screen);
+        assert!(read[0].ends_with("the whole file"), "{read:?}");
+        assert!(read.join("\n").contains("rule 39"));
+        screen.key(press(KeyCode::Char('y')), at(4));
+        screen.key(press(KeyCode::Esc), at(5));
+        settle(&mut screen, at(6));
+        assert!(screen.is_asking(), "a key over the file is no answer");
+
+        screen.key(press(KeyCode::Char('y')), at(8));
+        settle(&mut screen, at(9));
+        assert!(screen.take_effects().contains(&Effect::SaidOfFile {
+            ticket: 9,
+            said: Said::Use
+        }));
+        assert!(screen.kept.is_empty());
     }
 
     #[test]

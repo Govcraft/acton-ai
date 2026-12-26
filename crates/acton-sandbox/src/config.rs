@@ -116,6 +116,14 @@ pub struct ProcessSandboxConfig {
     /// Ignored when hardening is [`HardeningMode::Off`], and on platforms
     /// without landlock: nothing keeps the child out there.
     pub kept_out_paths: Vec<PathBuf>,
+
+    /// Directories whose names are handed to the tools the child runs, for
+    /// them to refuse, in [`SHIELDED_PATHS`](crate::runner::env_vars::SHIELDED_PATHS).
+    ///
+    /// Nothing else about the child changes. A command it starts can reach
+    /// them, and in return can create entries in the directories above
+    /// them, which [`kept_out_paths`](Self::kept_out_paths) prevents.
+    pub shielded_paths: Vec<PathBuf>,
 }
 
 impl Default for ProcessSandboxConfig {
@@ -133,6 +141,7 @@ impl Default for ProcessSandboxConfig {
             read_exec_paths: Vec::new(),
             read_write_paths: Vec::new(),
             kept_out_paths: Vec::new(),
+            shielded_paths: Vec::new(),
         }
     }
 }
@@ -180,6 +189,7 @@ impl ProcessSandboxConfig {
         validate_paths(&self.read_exec_paths, "read_exec_paths")?;
         validate_paths(&self.read_write_paths, "read_write_paths")?;
         validate_paths(&self.kept_out_paths, "kept_out_paths")?;
+        validate_paths(&self.shielded_paths, "shielded_paths")?;
         Ok(())
     }
 }

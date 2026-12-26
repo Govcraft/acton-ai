@@ -12,8 +12,9 @@
 //! - a front end asks it, with [`LookUpCall`], what the fact in a call says
 //!   before it puts the call to a person.
 //! - a front end asks it, with [`NewsForTurn`], what changed elsewhere before
-//!   it sends the next message, and gives the answer to the model with
-//!   [`Conversation::note`](crate::conversation::Conversation::note).
+//!   it sends the next message, gives the answer to the model with
+//!   [`Conversation::note`](crate::conversation::Conversation::note), and
+//!   says so with [`NewsTold`].
 //!
 //! It answers with data. The text for the model is written here, once for
 //! every application. What a person reads is the front end's to word.
@@ -36,7 +37,8 @@
 //!
 //! // Before each message:
 //! if let Some(news) = memory.ask(NewsForTurn).await?.result? {
-//!     conv.note(news.text).await;
+//!     conv.note(news.text.clone()).await;
+//!     memory.send(NewsTold { news }).await;
 //! }
 //! ```
 
@@ -266,15 +268,20 @@ impl ProjectMemory {
     }
 
     /// What is new to the model among the facts that others `touched`, given
-    /// how the facts read `now`.
-    fn news(&mut self, touched: &[MemoryId], now: &[Fact]) -> Option<MemoryNews> {
+    /// how the facts read `now` and how far the history goes.
+    fn news(&self, changes: &Changes) -> Option<MemoryNews> {
+        let Changes {
+            touched,
+            now,
+            position,
+        } = changes;
         let mut news = MemoryNews::default();
         let mut seen = HashSet::new();
         for id in touched.iter().filter(|id| seen.insert(*id)) {
             let known = self.told.get(id).copied();
             match (now.iter().find(|fact| fact.id == *id), known) {
                 (Some(fact), None) => news.saved.push(fact.clone()),
-                (Some(fact), Some(known)) if fact.revision != known => {
+                (Some(fact), Some(known)) if fact.revision > known => {
                     news.changed.push(fact.clone());
                 }
                 (None, Some(_)) => news.forgotten.push(id.clone()),
@@ -282,19 +289,40 @@ impl ProjectMemory {
                 (Some(_), Some(_)) | (None, None) => {}
             }
         }
-        let chat = self.chat.clone()?;
+        let chat = self.chat.as_ref()?;
         let told = news.write(self.at_start.budget_tokens / NEWS_SHARE, |text| {
             chat.estimate(text)
         })?;
-        for id in told {
-            match now.iter().find(|fact| fact.id == id) {
-                Some(fact) => self.tell(fact),
+        news.tells = Tells {
+            facts: told
+                .into_iter()
+                .map(|id| {
+                    let fact = now.iter().find(|fact| fact.id == id);
+                    (id, fact.map(|fact| fact.revision))
+                })
+                .collect(),
+            position: *position,
+        };
+        Some(news)
+    }
+
+    /// Takes in that the model was given news.
+    ///
+    /// Something may have been told between the news and this, so nothing
+    /// goes back to an older revision or an earlier place in the history.
+    fn told_news(&mut self, tells: &Tells) {
+        for (id, revision) in &tells.facts {
+            match revision {
+                Some(revision) => {
+                    let known = self.told.entry(id.clone()).or_default();
+                    *known = (*known).max(*revision);
+                }
                 None => {
-                    self.told.remove(&id);
+                    self.told.remove(id);
                 }
             }
         }
-        Some(news)
+        self.position = self.position.max(tells.position);
     }
 }
 
@@ -411,6 +439,18 @@ pub struct MemoryNews {
     pub forgotten: Vec<MemoryId>,
     /// How many of all these did not fit in the text.
     pub left_out: usize,
+    /// What the model knows once it has read the text.
+    tells: Tells,
+}
+
+/// What a model knows once it has read the news.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Tells {
+    /// The facts in the text, each with its revision. `None` for one that
+    /// is gone.
+    facts: Vec<(MemoryId, Option<u32>)>,
+    /// How far in the history the news goes.
+    position: FactPosition,
 }
 
 impl MemoryNews {
@@ -493,9 +533,24 @@ impl Request for WhatWasTold {
 }
 
 /// Asks for what others changed since the model was last told. Ask before
-/// each message that is sent: what is given counts as told.
+/// each message that is sent.
+///
+/// The news stays news until [`NewsTold`] says that the model has it. An
+/// answer that comes too late for whoever asked is therefore not lost: the
+/// next message's question gets it again.
 #[acton_message]
 pub struct NewsForTurn;
+
+/// Tells the actor that the model has been given this news.
+///
+/// Send it when the news is in the conversation, and before the next
+/// [`NewsForTurn`]. News that is never confirmed is given again with each
+/// message.
+#[acton_message]
+pub struct NewsTold {
+    /// The news, as [`NewsForTurn`] gave it.
+    pub news: MemoryNews,
+}
 
 /// Reply to [`NewsForTurn`].
 #[acton_message]
@@ -726,10 +781,17 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, ProjectMemory>) {
     builder.mutate_on::<ChangesRead>(|actor, ctx| {
         let ChangesRead { asker, result } = ctx.message().clone();
         let result = result.map(|changes| {
-            actor.model.position = actor.model.position.max(changes.position);
-            actor.model.news(&changes.touched, &changes.now)
+            let news = actor.model.news(&changes);
+            if news.is_none() {
+                // Nothing in it for the model, so it need not be read again.
+                actor.model.position = actor.model.position.max(changes.position);
+            }
+            news
         });
         Reply::pending(async move { asker.send(NewsFound { result }).await })
+    });
+    builder.mutate_on_sync::<NewsTold>(|actor, ctx| {
+        actor.model.told_news(&ctx.message().news.tells);
     });
 }
 
@@ -1101,9 +1163,67 @@ mod tests {
         call(chat, Call::Forget { reference }).await
     }
 
-    async fn news(chat: &ActorHandle) -> Option<MemoryNews> {
+    /// The news, before the model is given it.
+    async fn news_waiting(chat: &ActorHandle) -> Option<MemoryNews> {
         let found = chat.ask(NewsForTurn).await.expect("an answer");
         found.result.expect("the changes are read")
+    }
+
+    /// The news, which the model is given.
+    async fn news(chat: &ActorHandle) -> Option<MemoryNews> {
+        let news = news_waiting(chat).await?;
+        chat.send(NewsTold { news: news.clone() }).await;
+        Some(news)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn news_that_did_not_reach_the_model_is_given_again() {
+        let two = two(&["Deploys go through staging", "Lint with clippy"]).await;
+        let known = two.known().await;
+        correct(&two.there, &known[0], "Deploys go to production")
+            .await
+            .expect("a correction");
+        forget(&two.there, &known[1]).await.expect("it is there");
+
+        // Whoever asked had stopped waiting when the answer came.
+        let lost = news_waiting(&two.here).await.expect("there is news");
+        // The model has not read the new wording, so it cannot replace it.
+        let blind = correct(&two.here, &known[0], "Deploys are on Fridays").await;
+        assert!(matches!(blind, Err(FactError::ChangedSince { .. })));
+
+        save(&two.there, "The database is Postgres")
+            .await
+            .expect("a save");
+        let again = news(&two.here).await.expect("it is still news");
+        assert_eq!(again.forgotten, lost.forgotten);
+        assert_eq!(again.saved[0].content, "The database is Postgres");
+        // The refusal showed the model the new wording.
+        assert!(again.changed.is_empty(), "{}", again.text);
+        assert!(news(&two.here).await.is_none(), "it is said once");
+        two.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn news_confirmed_late_does_not_undo_what_was_told_since() {
+        let two = two(&["Deploys go through staging"]).await;
+        let known = two.known().await;
+        correct(&two.there, &known[0], "Deploys go to production")
+            .await
+            .expect("a correction");
+        let first = news_waiting(&two.here).await.expect("there is news");
+        correct(&two.there, &known[0], "Deploys go to both")
+            .await
+            .expect("a correction");
+        let second = news(&two.here).await.expect("there is news");
+        assert_eq!(second.changed[0].content, "Deploys go to both");
+
+        two.here.send(NewsTold { news: first }).await;
+
+        assert!(news(&two.here).await.is_none());
+        correct(&two.here, &known[0], "Deploys are on Fridays")
+            .await
+            .expect("the model has read the newest wording");
+        two.end().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

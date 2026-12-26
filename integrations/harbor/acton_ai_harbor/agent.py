@@ -54,6 +54,22 @@ PROVIDERS: dict[str, tuple[str, str | None]] = {
 # score. A guess that is too large is refused by the provider and is seen.
 UNKNOWN_MODEL_CONTEXT = 128_000
 
+# How often the model may ask for tools before the run stops. High, because
+# a task's own time limit is what should end a run: tasks may take hours, and
+# a run cut off at a round count scores as one that gave up. A model that
+# only repeats itself is stopped by acton-ai long before this.
+DEFAULT_TOOL_ROUNDS = 1000
+
+# The longest reply asked for, unless LiteLLM lists less for the model.
+# Reasoning counts toward it with most providers, so acton-ai's own 4096 can
+# be spent before the model has written a line of the file it is working on.
+DEFAULT_REPLY_TOKENS = 32_000
+
+# How long one reply may take, in seconds. The limit covers the whole reply,
+# not the wait for its first token, and acton-ai's own two to five minutes
+# are too short for a reply of the length above.
+DEFAULT_REPLY_TIMEOUT = 1800
+
 # The exit code acton-ai gives a run its provider failed.
 PROVIDER_FAILED = 5
 
@@ -67,13 +83,23 @@ PRICES: dict[str, str] = {
 }
 
 
-def known_context_window(model_name: str) -> int | None:
-    """The most input tokens the model takes, if LiteLLM knows the model."""
+def known_limit(model_name: str, limit: str) -> int | None:
+    """One of the model's limits in tokens, if LiteLLM lists it."""
     try:
-        tokens = litellm.get_model_info(model_name).get("max_input_tokens")
+        tokens = litellm.get_model_info(model_name).get(limit)
     except Exception:  # LiteLLM raises a plain one for a model it does not know.
         return None
     return tokens or None
+
+
+def whole_number(option: str, value: int | str | None) -> int | None:
+    """An option that counts something, or None when it was not given."""
+    if value in (None, ""):
+        return None
+    number = int(value)
+    if number < 1:
+        raise ValueError(f"{option} must be at least 1")
+    return number
 
 
 def toml_string(text: str) -> str:
@@ -108,9 +134,16 @@ class ActonAI(BaseInstalledAgent):
     - ``api_key_env``: the variable that holds the API key, when it is not
       the provider's usual one.
     - ``max_tool_rounds``: how many times the model may ask for tools before
-      the run stops. Default 100.
-    - ``max_tokens``: the most tokens the model may write in one reply.
-      Default: acton-ai's own, 4096.
+      the run stops. Default 1000, so that a task's time limit ends a run
+      and not a count.
+    - ``max_tokens``: the most tokens the model may write in one reply, its
+      reasoning included with most providers. Default: 32000, or the model's
+      own limit in LiteLLM's table when that is lower.
+    - ``reasoning_effort``: how much the model reasons before it answers,
+      such as ``low`` or ``high``. It is handed to acton-ai as written, which
+      refuses a level it does not know. Default: the model's own.
+    - ``reply_timeout``: how many seconds one reply may take, from the
+      request to its last token. Default 1800.
     - ``context_window``: how many tokens the model's context holds. Older
       messages and tool output are dropped to stay under it. Default: the
       model's size in LiteLLM's table, or 128000 for a model it does not
@@ -148,8 +181,10 @@ class ActonAI(BaseInstalledAgent):
         binary_path: str | Path | None = None,
         api_base: str | None = None,
         api_key_env: str | None = None,
-        max_tool_rounds: int | str = 100,
+        max_tool_rounds: int | str | None = None,
         max_tokens: int | str | None = None,
+        reasoning_effort: str | None = None,
+        reply_timeout: int | str | None = None,
         context_window: int | str | None = None,
         system_prompt: str | None = None,
         workspace: str | None = None,
@@ -165,17 +200,15 @@ class ActonAI(BaseInstalledAgent):
             raise FileNotFoundError(f"acton-ai binary not found: {self._binary_path}")
         self._api_base = api_base
         self._api_key_env = api_key_env
-        self._max_tool_rounds = int(max_tool_rounds)
-        if self._max_tool_rounds < 1:
-            raise ValueError("max_tool_rounds must be at least 1")
-        self._max_tokens = int(max_tokens) if max_tokens not in (None, "") else None
-        if self._max_tokens is not None and self._max_tokens < 1:
-            raise ValueError("max_tokens must be at least 1")
-        self._context_window = (
-            int(context_window) if context_window not in (None, "") else None
+        self._max_tool_rounds = (
+            whole_number("max_tool_rounds", max_tool_rounds) or DEFAULT_TOOL_ROUNDS
         )
-        if self._context_window is not None and self._context_window < 1:
-            raise ValueError("context_window must be at least 1")
+        self._max_tokens = whole_number("max_tokens", max_tokens)
+        self._reasoning_effort = reasoning_effort or None
+        self._reply_timeout = (
+            whole_number("reply_timeout", reply_timeout) or DEFAULT_REPLY_TIMEOUT
+        )
+        self._context_window = whole_number("context_window", context_window)
         self._system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self._workspace = workspace
         self._prices = self._read_prices(
@@ -331,7 +364,19 @@ class ActonAI(BaseInstalledAgent):
         # A size written here would win over both.
         if kind == "ollama" or self._api_base:
             return None
-        return known_context_window(self.model_name or "") or UNKNOWN_MODEL_CONTEXT
+        listed = known_limit(self.model_name or "", "max_input_tokens")
+        return listed or UNKNOWN_MODEL_CONTEXT
+
+    def _reply_tokens(self) -> int:
+        """The longest reply to ask for.
+
+        A model with a small context window needs no smaller number here:
+        acton-ai asks for no more than the conversation leaves of the window.
+        """
+        if self._max_tokens is not None:
+            return self._max_tokens
+        listed = known_limit(self.model_name or "", "max_output_tokens")
+        return min(listed or DEFAULT_REPLY_TOKENS, DEFAULT_REPLY_TOKENS)
 
     def render_config(self) -> str:
         """The acton-ai config for this run. Holds no secrets: the API key is
@@ -349,8 +394,12 @@ class ActonAI(BaseInstalledAgent):
             lines.append(f"api_key_env = {toml_string(key_env)}")
         if self._api_base:
             lines.append(f"base_url = {toml_string(self._api_base)}")
-        if self._max_tokens is not None:
-            lines.append(f"max_tokens = {self._max_tokens}")
+        lines += [
+            f"max_tokens = {self._reply_tokens()}",
+            f"timeout_secs = {self._reply_timeout}",
+        ]
+        if self._reasoning_effort:
+            lines.append(f"reasoning_effort = {toml_string(self._reasoning_effort)}")
         context_window = self._context_window_tokens(kind)
         if context_window is not None:
             lines.append(f"context_window_tokens = {context_window}")

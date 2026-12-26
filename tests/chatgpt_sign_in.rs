@@ -895,10 +895,7 @@ async fn a_sign_in_made_after_launch_is_covered_by_what_the_launch_decided() {
     // Commands that run unasked could read what a sign-in saves there
     // later, so such a runtime does not start.
     let refused = engine(false).launch().await.expect_err("it started");
-    assert!(
-        refused.to_string().contains("once someone signs in"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("where a sign-in"), "{refused}");
 
     // A host that asks about each command starts, and is told to keep
     // asking, before anyone has signed in.

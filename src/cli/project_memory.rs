@@ -124,11 +124,9 @@ mod tests {
 
     #[test]
     fn news_is_said_in_one_line_that_counts_what_there_is() {
-        let changes = MemoryNews {
-            saved: vec![fact("One"), fact("Two")],
-            forgotten: vec![MemoryId::new()],
-            ..MemoryNews::default()
-        };
+        let mut changes = MemoryNews::default();
+        changes.saved = vec![fact("One"), fact("Two")];
+        changes.forgotten = vec![MemoryId::new()];
         assert_eq!(
             news(&changes),
             "Memory has changed: 2 facts saved, 1 fact forgotten. The model is told with your \
