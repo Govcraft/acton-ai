@@ -60,6 +60,9 @@
 //!
 //! # What a change does to a running program
 //!
+//! A value is held to what the list of settings says its setting takes,
+//! whoever asks: see [`ListSettings`].
+//!
 //! The keeper holds the new value and announces it. Whether it is in
 //! force depends on the actor that uses it. In a chat, the approval mode,
 //! temperature, reasoning effort and provider change at once, through
@@ -654,6 +657,10 @@ impl ConfigKeeper {
                 ));
             }
         }
+        // Numbers and types first, against the list as it stands, so
+        // that the refusal says what the setting takes and not what a
+        // parser expected.
+        self.fits_the_list(change, &self.text, false)?;
         let edits: Vec<Edit> = change.changes.iter().map(SettingChange::edit).collect();
         let after = config_file::edited(&self.text, &edits)
             .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
@@ -663,6 +670,7 @@ impl ConfigKeeper {
         // What is held, listed and announced holds no credential, also
         // when the new value does.
         let after = scrubbed(&after)?;
+        self.fits_the_list(change, &after, true)?;
         budget_holds(&self.text, &after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
@@ -678,6 +686,65 @@ impl ConfigKeeper {
                 ),
             },
         }
+    }
+
+    /// Refuses a value the list of settings says its setting does not
+    /// take: a number out of its range, a word that is not one of the
+    /// choices, the wrong type, or any value for a setting that is not
+    /// changed here. For every caller, since the list is what a settings
+    /// screen offers and the keeper must not take what it would not
+    /// offer. The list is read as it would be with the change made, so
+    /// that a provider added in the same change can be chosen. A key
+    /// the list has no entry for is judged by the configuration's own
+    /// parser alone, as before, and so is a key being taken out.
+    ///
+    /// `text` is the configuration the list is made from. With
+    /// `whole` false only what does not depend on the rest of the
+    /// change is judged: ranges and types.
+    fn fits_the_list(
+        &self,
+        change: &ChangeSettings,
+        text: &str,
+        whole: bool,
+    ) -> Result<(), String> {
+        if change.changes.iter().all(|one| one.value.is_none()) {
+            return Ok(());
+        }
+        let view = View {
+            text: text.to_string(),
+            ..self.view()
+        };
+        for entry in view.list(None).entries {
+            let depends = matches!(
+                entry.kind,
+                list::SettingKind::Choice(_) | list::SettingKind::Fixed { .. }
+            );
+            if depends && !whole {
+                continue;
+            }
+            // The last change to name the key is the one that stands.
+            let Some(value) = change
+                .changes
+                .iter()
+                .rev()
+                .find_map(|one| value_set(one, &entry.key))
+            else {
+                continue;
+            };
+            let named = entry.key.join(".");
+            match entry.kind.takes(value) {
+                Ok(()) => {}
+                Err(list::Untaken::Takes(what)) => {
+                    return Err(format!(
+                        "`{named}` takes {what}, and {value} is not. Nothing was changed."
+                    ))
+                }
+                Err(list::Untaken::Fixed(why)) => {
+                    return Err(format!("`{named}` is not changed here. {why}"))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a change from the model or the program that points a
@@ -934,6 +1001,17 @@ fn leaves_of(key: &[String], value: &toml::Value, found: &mut Vec<Vec<String>>) 
         }
         _ => found.push(key.to_vec()),
     }
+}
+
+/// The value `change` gives `key`, when it gives one: its own, or one
+/// inside the table it sets.
+fn value_set<'a>(change: &'a SettingChange, key: &[String]) -> Option<&'a toml::Value> {
+    let under = key.strip_prefix(change.key.as_slice())?;
+    let mut at = change.value.as_ref()?;
+    for name in under {
+        at = at.as_table()?.get(name)?;
+    }
+    (!at.is_table()).then_some(at)
 }
 
 /// The keys a change gives a value to.
@@ -2420,6 +2498,15 @@ temperature = 1.0
         let SettingsOutcome::Refused { why } = keeper.ask(wrong).await.expect("answered") else {
             panic!("a value of the wrong kind is refused");
         };
+        assert!(why.contains("takes a number from 0 to 2"), "{why}");
+        // A key the list has no entry for is the parser's to judge.
+        let unlisted = ChangeSettings::saved(
+            [SettingChange::set(["context", "keep_recent_turns"], "many")],
+            Caller::Person,
+        );
+        let SettingsOutcome::Refused { why } = keeper.ask(unlisted).await.expect("answered") else {
+            panic!("a value of the wrong kind is refused");
+        };
         assert!(why.contains("does not fit"), "{why}");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), COMMENTED);
 
@@ -2495,6 +2582,132 @@ PATH = "/usr/bin"
             SettingsOutcome::Refused { why } => why,
             other => panic!("{said} from {by:?} is refused, not {other:?}"),
         }
+    }
+
+    /// The keeper takes no value its own list would not offer: a number
+    /// out of range, a word that is not a choice, the wrong type, or a
+    /// setting the list says is not changed here. From anyone, saved or
+    /// not, alone or inside a table.
+    #[tokio::test]
+    async fn a_value_the_list_does_not_offer_is_refused() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!(
+            "{HELD_ALREADY}\n[providers.claude]\ntype = \"anthropic\"\nmodel = \"m\"\n\
+             api_key_env = \"CLAUDE_KEY\"\n"
+        );
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let before = std::fs::read_to_string(&file).expect("the file");
+
+        let local = |field: &'static str| ["providers", "local", field];
+        for (change, takes) in [
+            (
+                SettingChange::set(local("temperature"), 5.0),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("temperature"), -0.1),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("temperature"), "warm"),
+                "a number from 0 to 2",
+            ),
+            (
+                SettingChange::set(local("max_tokens"), 0),
+                "a whole number from 1 to",
+            ),
+            (
+                SettingChange::set(local("context_window_tokens"), 12),
+                "a whole number from 1,024 to",
+            ),
+            (SettingChange::set(["default_provider"], "nobody"), "one of"),
+            (
+                SettingChange::set(["budget", "total_usd"], 0.0),
+                "above zero",
+            ),
+            (
+                SettingChange::set(["budget", "total_usd"], -3.0),
+                "above zero",
+            ),
+            (
+                SettingChange::set(["defaults", "max_tool_rounds"], 0),
+                "from 1 to 100,000",
+            ),
+            (
+                SettingChange::set(["cli", "record_chat_max_mb"], 9_999_999),
+                "from 0 to",
+            ),
+            (
+                SettingChange::set(["providers", "claude", "reasoning_effort"], "high"),
+                "carry no reasoning effort",
+            ),
+        ] {
+            for keep in [KeepSetting::Saved, KeepSetting::ThisRun] {
+                let asked = ChangeSettings {
+                    keep,
+                    ..ChangeSettings::saved([change.clone()], Caller::Person)
+                };
+                let outcome = keeper.ask(asked).await.expect("answered");
+                let SettingsOutcome::Refused { why } = outcome else {
+                    panic!("{change:?} is refused, not {outcome:?}");
+                };
+                assert!(why.contains(takes), "{change:?}: {why}");
+            }
+        }
+        // The same inside a table, which is as many changes as it has keys.
+        let mut provider = toml::Table::new();
+        provider.insert("type".to_string(), "openai-compatible".into());
+        provider.insert("model".to_string(), "m".into());
+        provider.insert("base_url".to_string(), "http://127.0.0.1:3/v1".into());
+        provider.insert("temperature".to_string(), 9.0.into());
+        let why = refused(
+            &keeper,
+            SettingChange::set(["providers", "third"], provider.clone()),
+            Caller::Person,
+        )
+        .await;
+        assert!(why.contains("`providers.third.temperature` takes"), "{why}");
+        assert_eq!(std::fs::read_to_string(&file).expect("the file"), before);
+
+        // What the list offers is taken, at both ends of a range, and so
+        // is a provider that arrives in the same change as its choice.
+        provider.insert("temperature".to_string(), 2.0.into());
+        let fits = ChangeSettings::saved(
+            [
+                SettingChange::set(local("temperature"), 0),
+                SettingChange::set(local("reasoning_effort"), "minimal"),
+                SettingChange::set(["providers", "third"], provider),
+                SettingChange::set(["default_provider"], "third"),
+                SettingChange::set(["cli", "record_chat_max_mb"], 0),
+                // No entry in the list: judged by the parser alone.
+                SettingChange::set(["context", "keep_recent_turns"], 4),
+            ],
+            Caller::Person,
+        );
+        let outcome = keeper.ask(fits).await.expect("answered");
+        assert!(
+            matches!(
+                outcome,
+                SettingsOutcome::Changed { .. } | SettingsOutcome::Held { .. }
+            ),
+            "{outcome:?}"
+        );
+        // Taking a setting out goes back to its default, whatever it was.
+        let unset = ChangeSettings::for_this_run(
+            [SettingChange::unset([
+                "providers",
+                "claude",
+                "reasoning_effort",
+            ])],
+            Caller::Person,
+        );
+        let outcome = keeper.ask(unset).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     /// Where a section is held already, a change inside it reads the same
