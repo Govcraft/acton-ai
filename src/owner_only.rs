@@ -90,18 +90,23 @@ pub(crate) fn keep(path: &Path) -> io::Result<()> {
 /// Makes sure a file is there and private: created for the owner only when
 /// it is missing, and taken from others as [`keep`] does when it is not.
 ///
-/// Never empties a file that exists.
+/// Never opens a file that exists. On Unix, closing any descriptor of a
+/// file drops every lock this process holds on it through `fcntl`,
+/// whichever descriptor took them. SQLite locks its database that way, so
+/// opening and closing a database that another connection in this process
+/// has open would quietly give its locks away, and a second process could
+/// then write under it or delete its `-wal`. A file that is there is only
+/// looked at and has its mode changed, which touches no lock.
 ///
 /// # Errors
 ///
 /// Returns an error if the file could not be created or its mode changed.
 pub(crate) fn file(path: &Path) -> io::Result<()> {
-    options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    keep(path)
+    match options().create_new(true).write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => keep(path),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(all(test, unix))]

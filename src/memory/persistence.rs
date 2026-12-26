@@ -3379,4 +3379,73 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert!(seen.len() >= 2, "{seen:?}");
         assert!(seen.iter().all(|(_, mode)| *mode == 0o600), "{seen:?}");
     }
+
+    /// Set for the copy of this test binary that looks at a database's
+    /// locks from outside the process that holds them.
+    #[cfg(unix)]
+    const LOCK_PROBE: &str = "ACTON_AI_TEST_LOCK_PROBE";
+
+    /// Whether another process holds any lock on the file. A process never
+    /// conflicts with its own locks, so this has to be asked from outside.
+    #[cfg(unix)]
+    fn another_process_holds_a_lock(path: &Path) -> bool {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use nix::libc;
+
+        let file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
+        let mut probe = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        fcntl(&file, FcntlArg::F_GETLK(&mut probe)).unwrap();
+        probe.l_type != libc::F_UNLCK as libc::c_short
+    }
+
+    /// The other half of the test below: run by it, in a second process.
+    #[cfg(unix)]
+    #[test]
+    fn lock_probe_run_by_the_test_of_a_second_open() {
+        let Some(path) = std::env::var_os(LOCK_PROBE) else {
+            return;
+        };
+        assert!(
+            another_process_holds_a_lock(Path::new(&path)),
+            "the database's locks are gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opening_a_database_again_leaves_the_first_connections_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+
+        // A connection in the middle of a write holds locks on the file.
+        let (_db, conn) = connect(&config).await.unwrap();
+        conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+
+        let held = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "memory::persistence::tests::lock_probe_run_by_the_test_of_a_second_open",
+                ])
+                .env(LOCK_PROBE, &path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(held(), "the write should hold a lock to begin with");
+
+        // What a second chat in this process does.
+        let _second = open_database(&config).await.unwrap();
+        assert!(held(), "opening the database again dropped the locks");
+
+        conn.execute("ROLLBACK", ()).await.unwrap();
+    }
 }
