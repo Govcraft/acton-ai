@@ -20,6 +20,7 @@ use acton_ai::mcp::actor::{CallMcpTool, McpCallOutcome};
 use acton_ai::mcp::connector::{client_info, detached, ConnectFuture, McpConnector};
 use acton_ai::mcp::launch::{launch_mcp_servers, McpServerSpec};
 use acton_ai::mcp::McpError;
+use acton_ai::mcp::McpOrigin;
 use acton_ai::tools::ToolErrorKind;
 use acton_reactive::prelude::*;
 use rmcp::handler::server::ServerHandler;
@@ -327,6 +328,33 @@ async fn discovery_exposes_every_tool_under_a_prefixed_name() -> anyhow::Result<
     assert_eq!(echo.definition.input_schema["required"], json!(["message"]));
     assert!(!echo.sandboxed);
     assert_eq!(echo.timeout, Duration::from_secs(5));
+
+    runtime.shutdown_all().await?;
+    Ok(())
+}
+
+/// The name the model uses does not say it: the first part of this server's
+/// name reads like a server of its own, and one character was replaced.
+#[tokio::test]
+async fn a_tool_says_which_server_it_belongs_to() -> anyhow::Result<()> {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let plain = DuplexConnector::new("my");
+    let odd = DuplexConnector::new("my__files.old");
+
+    let tools = launch_mcp_servers(&mut runtime, &[spec(&plain), spec(&odd)]).await?;
+
+    let origin = |name| tools.origin(name).cloned();
+    assert_eq!(
+        origin("mcp__my__files_old__echo"),
+        Some(McpOrigin::new("my__files.old", "echo"))
+    );
+    assert_eq!(origin("mcp__my__echo"), Some(McpOrigin::new("my", "echo")));
+    for (name, _) in tools.configs() {
+        let origin = tools.origin(name).expect("every MCP tool has one");
+        assert!(tools.server(&origin.server).is_some(), "{origin:?}");
+    }
+    assert_eq!(origin("read_file"), None);
+    assert_eq!(origin("mcp__my__gone"), None);
 
     runtime.shutdown_all().await?;
     Ok(())

@@ -309,6 +309,7 @@ conversation.send("Be more consistent, please.").await?;
 - Stopping the tool or the runtime with a question open answers the call with "withdrawn" and sends the asker a `ProposalWithdrawn`. When a whole runtime stops, the asker may have stopped first and then hears nothing.
 - An asker that has stopped is not waited for: the model is told that nobody could be asked and nothing changed.
 - Send `ConversationOn::provider(name)` to `tool.proposals()` when your front end moves the conversation to another provider. Effort and temperature are kept per provider.
+- `reason` is the model's own text, on one line and all of it, up to 2,000 characters. A longer one is refused without a question. If your card is small, use `asked.parts(Extent::Short, &limits)`: when `shortened` is true, say so, and open `asked.parts(Extent::Whole, &limits)` on request.
 - A front end that sends an effort or a temperature of the conversation's own with each message says so in the same message: `ConversationOn::provider(name).effort(Some("high")).temperature(None)`. That value comes before the provider's, so the model reads it, the question shows it, and `ProposeSetting::conversations_own` is true. Change it yourself and answer `Done`. `Keep` is refused there, because the setting would change and the conversation would not. Send the message again whenever one of these values changes.
 - Without an asker the tool only reads.
 

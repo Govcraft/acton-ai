@@ -47,6 +47,8 @@ let options = TurnOptions::new().context_sources(given.sources);
 
 A person can now read all of a call before they allow it, and a call that no front end would show in full is refused without asking. The approval desk refuses it for you. An application with its own approval hook should do the same: before it asks, deny a call that `approval::too_long_to_ask` names a reason for. The reason tells the model to make smaller calls. It applies to a call with more than 200,000 bytes of arguments (`Limits::whole_bytes`).
 
+A change the model proposes to a setting is shown in full too. `ProposeSetting::reason` is now the whole reason, up to 2,000 characters, where it was cut at 120. A longer one is refused, and the person is not asked. Where a card has no room for that much, `ProposeSetting::parts(Extent::Short, &limits)` gives each text by its two ends and says in `shortened` that it did. `Extent::Whole` gives all of it.
+
 ## Approvals
 
 **Breaking.** The approval desk moved from `acton_ai::cli::approval` to `acton_ai::approval::desk`, for any front end. Its types keep their names:
@@ -144,14 +146,30 @@ Programs that share a database share its claims, because the locks are in `sessi
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
 
-## Settings of one conversation
+## Commands and other notes in saved chats
 
-New: `acton_ai::config::conversation::ConversationSettings` holds the provider, reasoning effort and temperature that a person chose for one conversation, reads and writes them as the text a saved session keeps, and says which provider answers when that session is opened again. Sessions saved by 0.43 are read as they are. A settings list made for one conversation can have the source `SettingSource::Conversation`. See [What one conversation chose for itself](/docs/api-acton-ai#what-one-conversation-chose-for-itself).
+`memory::note::read` takes a user message apart: what the person said, and the notes in it by kind, such as a command they ran with its output and ending. See [Let the person run a command](/docs/conversation-management#let-the-person-run-a-command).
+
+`SessionSummary::opening` passes over notes. It is the start of the person's first question, or the first command they ran, as `!cargo test`, when they asked nothing.
 
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
 
+## Settings of one conversation
+
+New: `acton_ai::config::conversation::ConversationSettings` holds the provider, reasoning effort and temperature that a person chose for one conversation, reads and writes them as the text a saved session keeps, and says which provider answers when that session is opened again. Sessions saved by 0.43 are read as they are. A settings list made for one conversation can have the source `SettingSource::Conversation`. See [What one conversation chose for itself](/docs/api-acton-ai#what-one-conversation-chose-for-itself).
+
 ## Turns that report to an actor
 
 New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
+## What a turn took
+
+New in `acton_ai::record`, each read from a turn's `RunRecord` as plain data, so an application shows it in its own words:
+
+- `TurnReceipt`: the models that answered, the tool calls with who decided them, the tokens, the cost and the web pages the turn drew on.
+- `ContextFigures`: how full the model's window was, what the last request carried and what the model no longer has.
+- `Setup`: the system prompt, tools, model, sampling and answer format a turn was made with, named by one code. `Setup::changed_since` says which of them differ from an earlier turn.
+
+`UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.
