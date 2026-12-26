@@ -276,15 +276,13 @@ pub async fn execute<'a>(
         args.create,
         defaults.default_session.as_deref(),
     );
-    // Held until the command returns: the session is this process's alone
+    // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
     let chat_session::Held {
         session: opened,
-        lock: _session_lock,
         unprotected,
     } = chat_session::open(
         &store,
-        &rt.session_locks(),
         &choice,
         &project,
         args.system
