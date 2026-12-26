@@ -327,6 +327,30 @@ impl LLMError {
         })
     }
 
+    /// Returns true when the failure is about the person's account and
+    /// says nothing about whether the provider is working: a ChatGPT plan
+    /// that has run out, an account that may not use its plan in other
+    /// apps, or a sign-in that is missing or has ended.
+    ///
+    /// The service answered correctly, so a circuit breaker should not
+    /// count these against it.
+    ///
+    /// ```
+    /// use acton_llm::LLMError;
+    ///
+    /// assert!(LLMError::plan_limit_reached("try again later").is_account_state());
+    /// assert!(!LLMError::network("connection reset").is_account_state());
+    /// ```
+    #[must_use]
+    pub fn is_account_state(&self) -> bool {
+        matches!(
+            self.kind,
+            LLMErrorKind::PlanLimitReached { .. }
+                | LLMErrorKind::PlanNotEligible { .. }
+                | LLMErrorKind::SignInRequired { .. }
+        )
+    }
+
     /// Returns true if this error is retriable.
     #[must_use]
     pub fn is_retriable(&self) -> bool {

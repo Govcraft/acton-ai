@@ -59,6 +59,13 @@ pub enum ProviderType {
 }
 
 impl ProviderType {
+    /// Whether this is a person's ChatGPT plan, which is reached with a
+    /// sign-in instead of an API key.
+    #[must_use]
+    pub const fn is_chatgpt_plan(&self) -> bool {
+        matches!(self, Self::ChatGptPlan { .. })
+    }
+
     /// Creates an OpenAI-compatible provider with the given base URL.
     #[must_use]
     pub fn openai_compatible(base_url: impl Into<String>) -> Self {
