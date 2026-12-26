@@ -858,3 +858,118 @@ async fn the_file_tools_refuse_the_sign_in_inside_their_workspace() {
     ai.shutdown().await.unwrap();
     rig.stop().await;
 }
+
+/// What the launch said about its safeguards.
+fn safeguards() -> (
+    impl Fn(acton_ai::launch::LaunchEvent) + Send + Sync + 'static,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hears = said.clone();
+    let reporter = move |event| {
+        if let acton_ai::launch::LaunchEvent::Safeguard { text } = event {
+            hears.lock().unwrap().push(text);
+        }
+    };
+    (reporter, said)
+}
+
+#[tokio::test]
+async fn a_sign_in_made_after_launch_is_covered_by_what_the_launch_decided() {
+    let rig = Rig::start().await;
+    // Nobody has signed in: the folder a sign-in would be saved to is
+    // inside the workspace and does not exist yet. There is no sandbox.
+    let workspace = tempfile::tempdir().unwrap();
+    let folder = workspace.path().join("config").join("sign-in");
+    let app = || ChatGptApp::new(APP_NAME, &folder).with_endpoints(Endpoints::stand_in(&rig.base));
+    let engine = |asked| {
+        acton_ai::prelude::ActonAI::builder()
+            .app_name("acton-ai-tests")
+            .provider_named("plan", rig.config())
+            .chatgpt(app())
+            .workspace(workspace.path())
+            .with_builtin_tools(&["bash"])
+            .shell_asked_each_time(asked)
+    };
+
+    // Commands that run unasked could read what a sign-in saves there
+    // later, so such a runtime does not start.
+    let refused = engine(false).launch().await.expect_err("it started");
+    assert!(
+        refused.to_string().contains("once someone signs in"),
+        "{refused}"
+    );
+
+    // A host that asks about each command starts, and is told to keep
+    // asking, before anyone has signed in.
+    let (reporter, said) = safeguards();
+    let ai = engine(true)
+        .launch_reporter(reporter)
+        .launch()
+        .await
+        .expect("a host that asks starts");
+    assert!(ai.shell_needs_asking());
+    assert!(
+        said.lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("every shell command will be asked about")),
+        "{said:?}"
+    );
+    // The folder is there for the decision to have been about, for its
+    // owner alone. Nobody has signed in.
+    assert!(folder.is_dir());
+    assert!(ai
+        .chatgpt()
+        .unwrap()
+        .status()
+        .await
+        .unwrap()
+        .account
+        .is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    ai.shutdown().await.unwrap();
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_host_that_asks_is_still_told_what_no_sandbox_means_for_a_sign_in() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    // The sign-in is outside the workspace, and there is no sandbox.
+    let workspace = tempfile::tempdir().unwrap();
+    let engine = |asked| {
+        acton_ai::prelude::ActonAI::builder()
+            .app_name("acton-ai-tests")
+            .provider_named("plan", rig.config())
+            .chatgpt_service(chatgpt.clone())
+            .workspace(workspace.path())
+            .with_builtin_tools(&["bash"])
+            .shell_asked_each_time(asked)
+    };
+
+    for (asked, words) in [
+        (true, "one allowed always is not asked about again"),
+        (false, "commands run without being asked about"),
+    ] {
+        let (reporter, said) = safeguards();
+        let ai = engine(asked)
+            .launch_reporter(reporter)
+            .launch()
+            .await
+            .expect("the runtime starts");
+        // No question is forced outside the workspace: the host decides.
+        assert!(!ai.shell_needs_asking());
+        let said = said.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("The sandbox is off"), "{said:?}");
+        assert!(said[0].contains(words), "{said:?}");
+        ai.shutdown().await.unwrap();
+    }
+    rig.stop().await;
+}

@@ -646,6 +646,50 @@ impl ActonAI {
         })
     }
 
+    /// Sends the word a person typed for a change the configuration
+    /// keeper is holding: the one
+    /// [`SettingsOutcome::Held`](crate::config::SettingsOutcome::Held)
+    /// named. The change is made when the word is right and what it was
+    /// judged against has not changed; otherwise the answer says why not,
+    /// or holds it again under a new ticket.
+    ///
+    /// The word must be one a person typed. Never pass one that a model,
+    /// a tool or a file supplied.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn confirm_change(
+        &self,
+        ticket: crate::types::SettingsTicket,
+        word: impl Into<String>,
+    ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
+        let confirm = crate::config::ConfirmChange {
+            ticket,
+            word: word.into(),
+        };
+        self.inner
+            .config_keeper
+            .ask(confirm)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
+    /// Drops a change the configuration keeper is holding for a person's
+    /// word. A ticket that is not waiting is ignored.
+    pub async fn withdraw_change(&self, ticket: crate::types::SettingsTicket) {
+        self.inner
+            .config_keeper
+            .send(crate::config::WithdrawChange { ticket })
+            .await;
+    }
+
     /// The runtime's configuration keeper, for an actor that sends it
     /// [`ReadSettings`](crate::config::ReadSettings) and handles the
     /// [`Settings`](crate::config::Settings) it answers with as a message.
@@ -4447,6 +4491,16 @@ impl ActonAIBuilder {
             });
         #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
         let sign_in_folder: Option<PathBuf> = None;
+        // This runtime can sign someone in while it runs, and the tokens
+        // then land in that folder. What keeps the tools out of it is
+        // decided once, below, from the folders that exist. So the folder
+        // is made now, empty: the decision then covers a sign-in that
+        // happens later, as it covers one that is already there.
+        if let Some(folder) = sign_in_folder.as_deref().filter(|folder| !folder.is_dir()) {
+            if let Err(error) = make_private_folder(folder) {
+                tracing::debug!(%error, "the sign-in folder could not be made ahead of a sign-in");
+            }
+        }
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt = {
             let service = match (self.chatgpt_service.take(), self.chatgpt.take()) {
@@ -4613,7 +4667,8 @@ impl ActonAIBuilder {
                     return Err(ActonAIError::configuration(
                         "sandbox",
                         format!(
-                            "a sign-in is kept in '{}', inside '{}', and nothing here \
+                            "a sign-in is kept in '{}', or will be once someone signs in, \
+                             inside '{}', and nothing here \
                              keeps a shell command out of it: the sandbox is off or cannot \
                              confine a process on this system, and commands run without \
                              being asked about. Turn the sandbox on, ask before each command, \
@@ -4625,15 +4680,17 @@ impl ActonAIBuilder {
                 }
                 if held {
                     announcer.safeguard(&format!(
-                        "A sign-in is kept inside this folder, so commands cannot create or \
+                        "A sign-in is kept inside this folder, or will be once someone signs \
+                         in, so commands cannot create or \
                          list entries directly in '{}' or the folders between it and the \
                          sign-in. Start in a project folder to work without that limit.",
                         root.display()
                     ));
                 } else {
                     announcer.safeguard(
-                        "A sign-in is kept inside this folder and the sandbox does not keep \
-                         commands out of it here, so every shell command will be asked about.",
+                        "A sign-in is kept inside this folder, or will be once someone signs \
+                         in, and the sandbox does not keep commands out of it here, so every \
+                         shell command will be asked about.",
                     );
                 }
                 !held
@@ -4642,15 +4699,17 @@ impl ActonAIBuilder {
                 // Outside the workspace the sandbox keeps commands away
                 // from it. Without one, nothing does, anywhere.
                 let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
-                if has_shell
-                    && sign_in_exists
-                    && sandbox_factory.is_none()
-                    && !self.shell_asked_each_time
-                {
-                    announcer.safeguard(
+                if has_shell && sign_in_exists && sandbox_factory.is_none() {
+                    // A host that asks about each command is told too: the
+                    // question is the only guard, and "always" ends it.
+                    announcer.safeguard(if self.shell_asked_each_time {
+                        "The sandbox is off: a shell command you allow can read any file you \
+                         can, a saved sign-in included, and one allowed always is not asked \
+                         about again."
+                    } else {
                         "The sandbox is off and commands run without being asked about: a \
-                         shell command can read any file you can, a saved sign-in included.",
-                    );
+                         shell command can read any file you can, a saved sign-in included."
+                    });
                 }
                 false
             }
@@ -5672,6 +5731,18 @@ fn tool_reach(workspace: Option<&Path>) -> Vec<PathBuf> {
         },
         |workspace| vec![workspace.to_path_buf()],
     )
+}
+
+/// Makes `folder` and what is above it, for its owner alone where the
+/// system has such a thing.
+fn make_private_folder(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The first of `roots` that `folder` is inside of, or is. Links are
