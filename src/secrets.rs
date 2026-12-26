@@ -181,11 +181,12 @@ impl Secrets {
             clean_value(&mut call.arguments, &clean);
         }
         let told = cleaned.reasoning_state.iter_mut().any(|state| {
-            state.items.iter_mut().any(|item| {
-                let before = item.clone();
-                clean_value(item, &clean);
-                *item != before
-            })
+            clean(&state.text).is_some()
+                || state.items.iter_mut().any(|item| {
+                    let before = item.clone();
+                    clean_value(item, &clean);
+                    *item != before
+                })
         });
         if told {
             cleaned.reasoning_state = None;
@@ -323,6 +324,12 @@ mod tests {
         assert_eq!(secrets.clean(&kept), kept);
         let told = secrets.clean(&reasoned(&format!("The key is {KEY}.")));
         assert_eq!(told, Message::assistant("Done."));
+        // Some providers send only the part a person can read.
+        let mut readable = reasoned("They want a list.");
+        if let Some(state) = &mut readable.reasoning_state {
+            state.text = format!("The key is {KEY}.");
+        }
+        assert_eq!(secrets.clean(&readable), Message::assistant("Done."));
     }
 
     #[test]

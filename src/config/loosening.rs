@@ -12,6 +12,7 @@
 //! module compares a configuration before and after a change and reads
 //! that table for each key the change touched.
 
+use crate::config::loosening_words::{told, Words};
 use crate::config::project_config::{is_section, looser_of, Looser};
 use crate::config::ActonAIConfig;
 use crate::providers::ProviderLocation;
@@ -27,20 +28,43 @@ pub(crate) struct Loosens {
 }
 
 impl Loosens {
-    /// What two judgments of one change found, said once.
-    pub(crate) fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
-        match (first, second) {
-            (Some(mut first), Some(second)) => {
-                for sentence in second.means {
-                    if !first.means.contains(&sentence) {
-                        first.means.push(sentence);
+    /// What two judgments of one change found: against what this run
+    /// holds, and against the file. What both found is said once, and what
+    /// only one did says which that is.
+    pub(crate) fn both(run: Option<Self>, file: Option<Self>) -> Option<Self> {
+        let (run_says, file_says) = (
+            run.as_ref().map_or(&[][..], |found| &found.means),
+            file.as_ref().map_or(&[][..], |found| &found.means),
+        );
+        let only = |here: &[String], there: &[String], whose: &str| -> Vec<String> {
+            here.iter()
+                .map(|sentence| {
+                    if there.contains(sentence) {
+                        sentence.clone()
+                    } else {
+                        format!("Compared with {whose}, {}", lowered(sentence))
                     }
-                }
-                Some(first)
+                })
+                .collect()
+        };
+        let mut means = only(run_says, file_says, "this run");
+        for sentence in only(file_says, run_says, "the file") {
+            if !means.contains(&sentence) {
+                means.push(sentence);
             }
-            (one, other) => one.or(other),
         }
+        let word = run.or(file)?.word;
+        Some(Self { word, means })
     }
+}
+
+/// A sentence that goes on after a comma. All of them begin with an
+/// ordinary word, never with a name.
+fn lowered(sentence: &str) -> String {
+    let mut letters = sentence.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(letters).collect()
+    })
 }
 
 /// Compares the configuration written as `after` with the one written as
@@ -60,50 +84,48 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
         if old == new {
             continue;
         }
-        let named = key.join(".");
+        let words = Words::of(key);
         let last = key.last().cloned().unwrap_or_default();
         match looser_of(key) {
             Looser::Never => {}
             Looser::Sent => sent = true,
-            Looser::Any => found.push((last, format!("`{named}` changes."))),
+            Looser::Any => found.push((last, words.changed())),
             Looser::Given => {
                 if new.is_some() {
-                    found.push((last, format!("`{named}` is given a new value.")));
+                    found.push((last, words.changed()));
                 }
             }
             Looser::Off => {
                 if new.and_then(toml::Value::as_bool) == Some(false) {
-                    found.push(("off".to_string(), format!("`{named}` is switched off.")));
+                    found.push(("off".to_string(), words.changed()));
                 }
             }
             Looser::On => {
                 if new.and_then(toml::Value::as_bool) == Some(true) {
-                    found.push(("on".to_string(), format!("`{named}` is switched on.")));
+                    found.push(("on".to_string(), words.changed()));
                 }
             }
             Looser::Raised => match (old.and_then(number), new.and_then(number)) {
-                (Some(_), None) if new.is_none() => found.push((
-                    "none".to_string(),
-                    format!("`{named}` is taken away, so nothing limits it."),
-                )),
-                (Some(old), Some(new)) if new > old => found.push((
-                    shown(new),
-                    format!("`{named}` goes up from {} to {}.", shown(old), shown(new)),
-                )),
+                (Some(_), None) if new.is_none() => {
+                    found.push(("none".to_string(), words.unlimited()));
+                }
+                (Some(old), Some(new)) if new > old => {
+                    found.push((shown(new), words.raised(old, new)));
+                }
                 _ => {}
             },
             Looser::Grown => {
                 let (had, has) = (list(old), list(new));
                 let more: Vec<&String> = has.iter().filter(|one| !had.contains(one)).collect();
                 if !more.is_empty() {
-                    found.push((last, format!("`{named}` gains {}.", quoted(&more))));
+                    found.push((last, words.entries(&more)));
                 }
             }
             Looser::Shrunk => {
                 let (had, has) = (list(old), list(new));
                 let fewer: Vec<&String> = had.iter().filter(|one| !has.contains(one)).collect();
                 if !fewer.is_empty() {
-                    found.push((last, format!("`{named}` loses {}.", quoted(&fewer))));
+                    found.push((last, words.entries(&fewer)));
                 }
             }
             Looser::Approval => {
@@ -115,12 +137,12 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
                 };
                 let (old, new) = (mode(old), mode(new));
                 if strictness(&new) > strictness(&old) {
-                    found.push((
-                        new.clone(),
-                        format!(
-                            "Approval goes from {old} to {new}, which holds the model back less."
-                        ),
-                    ));
+                    let then = match new.as_str() {
+                        "auto" => "tools run without asking you first",
+                        _ => "a tool that was refused runs once you say yes",
+                    };
+                    let said = format!("Approval goes from {old} to {new}: {then}.");
+                    found.push((new, said));
                 }
             }
         }
@@ -180,11 +202,6 @@ fn list(value: Option<&toml::Value>) -> Vec<String> {
     }
 }
 
-fn quoted(names: &[&String]) -> String {
-    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
-    names.join(", ")
-}
-
 /// Where conversations go after the change that they did not go before,
 /// beyond this machine and the person's own network: the default
 /// provider, a provider whose address moved, a provider another fails
@@ -221,7 +238,7 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
                 note(
                     &host,
                     &host,
-                    format!("Provider `{name}` sends its conversations"),
+                    format!("The provider {} sends its conversations", told(name)),
                 );
                 moved.push(name.clone());
             }
@@ -236,7 +253,10 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
             note(
                 &name,
                 &host,
-                format!("Conversations go to `{name}`, the default provider, which sends them"),
+                format!(
+                    "Conversations go to {}, the default provider, which sends them",
+                    told(&name)
+                ),
             );
         }
     }
@@ -254,7 +274,9 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
                     other,
                     &host,
                     format!(
-                        "When `{name}` fails, `{other}` is asked, which sends the conversation"
+                        "When {} fails, {} is asked, which sends the conversation",
+                        told(name),
+                        told(other)
                     ),
                 );
             }
@@ -275,7 +297,7 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
             note(
                 named,
                 &host,
-                format!("The job `{name}` sends what it is given"),
+                format!("The job {} sends what it is given", told(name)),
             );
         }
     }
@@ -405,7 +427,7 @@ inherit_env = ["PATH"]
         )])
         .expect("it reaches further");
         assert_eq!(wider.word, "read_write");
-        assert!(wider.means[0].contains("`~/elsewhere`"), "{wider:?}");
+        assert!(wider.means[0].ends_with(" ~/elsewhere."), "{wider:?}");
     }
 
     #[test]
@@ -477,7 +499,10 @@ inherit_env = ["PATH"]
         let moved = judged(&[Edit::set(["default_provider"], "claude")]).expect("it leaves");
         assert_eq!(moved.word, "claude");
         assert!(moved.means[0].contains("api.anthropic.com"), "{moved:?}");
-        assert!(moved.means[0].contains("`claude`"), "{moved:?}");
+        assert!(
+            moved.means[0].starts_with("Conversations go to claude,"),
+            "{moved:?}"
+        );
 
         let address = judged(&[Edit::set(
             ["providers", "local", "base_url"],
@@ -516,6 +541,40 @@ inherit_env = ["PATH"]
             of(&hosted, &same, &[key(["providers", "claude", "model"])]),
             None
         );
+    }
+
+    #[test]
+    fn what_only_the_run_or_only_the_file_shows_says_which() {
+        let raised = |from: f64| {
+            let before = FILE.replace("total_usd = 5.0", &format!("total_usd = {from:?}"));
+            let after = edited(&before, &[Edit::set(["budget", "total_usd"], 10.0)]);
+            of(
+                &before,
+                &after.expect("fits"),
+                &[key(["budget", "total_usd"])],
+            )
+        };
+        let means = |run, file| Loosens::both(run, file).map(|loosens| loosens.means);
+        assert_eq!(
+            means(raised(5.0), raised(5.0)),
+            Some(vec![
+                "The spend cap goes up from $5.00 to $10.00.".to_string()
+            ])
+        );
+        assert_eq!(
+            means(raised(5.0), raised(2.0)),
+            Some(vec![
+                "Compared with this run, the spend cap goes up from $5.00 to $10.00.".to_string(),
+                "Compared with the file, the spend cap goes up from $2.00 to $10.00.".to_string(),
+            ])
+        );
+        assert_eq!(
+            means(raised(20.0), raised(2.0)),
+            Some(vec![
+                "Compared with the file, the spend cap goes up from $2.00 to $10.00.".to_string()
+            ])
+        );
+        assert_eq!(means(None, None), None);
     }
 
     #[test]

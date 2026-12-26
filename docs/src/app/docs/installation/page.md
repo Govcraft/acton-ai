@@ -222,6 +222,7 @@ Each `[providers.<name>]` section supports these fields:
 | `max_tokens` | no | Maximum tokens to generate per response. Defaults to 4096. |
 | `top_k` | no | Sample from the most likely k tokens. OpenAI omits this field. |
 | `reasoning_effort` | no | Request a reasoning level on supported OpenAI and compatible models. |
+| `reasoning_field` | no | Send the model's reasoning back in this field. Some OpenAI-compatible providers [need it](/docs/providers-and-configuration#sending-reasoning-back). |
 | `rate_limit` | no | Set a request cap. Ollama and OpenAI-compatible providers default to unlimited. |
 
 See [Providers and Configuration](/docs/providers-and-configuration) for sampling levels, limits and per-prompt overrides.
