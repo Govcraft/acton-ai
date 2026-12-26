@@ -101,7 +101,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 that stands in for older messages\n  \
      /again [N]        run the last turn N more times, 3 unless you say, each\n  \
      \x20                 on its own copy of the files, and say how often it\n  \
-     \x20                 passed its check\n  \
+     \x20                 passed its check. A run's commands can reach the\n  \
+     \x20                 network, so /again says what will run before it starts\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \

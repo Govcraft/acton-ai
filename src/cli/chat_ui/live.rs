@@ -519,6 +519,7 @@ pub(super) async fn run(
         persist,
         has_settings,
         records,
+        approvals: approvals.as_ref(),
     };
     let result = chat.run(&mut heard).await;
 
@@ -881,6 +882,8 @@ struct Chat<'a> {
     cases: super::CaseDesk,
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
+    /// Who rules on this chat's tool calls, when anyone has to.
+    approvals: Option<&'a crate::cli::approval::Approvals>,
 }
 
 /// A check the model proposed for a turn, waiting for `/case keep`.
@@ -897,9 +900,10 @@ struct Carried {
     /// The last check proposed or written for a turn, by the turn's id.
     /// `/again` holds its runs to it.
     check: Option<(String, serde_json::Value)>,
-    /// Runs `/again` has described and not started: the turn's id and how
-    /// many. `/again go` starts them.
-    again: Option<(String, usize)>,
+    /// Runs `/again` has described and not started: the turn's id, how
+    /// many, and how their tools were found to be ruled on. `/again go`
+    /// starts them.
+    again: Option<(String, usize, again::ToolsRun)>,
     /// Index of the next history message to save. Back to 0 on /clear.
     saved: usize,
     /// What the last turn took, for `/receipt`.
@@ -1332,9 +1336,9 @@ impl Chat<'_> {
         };
         let pending = carried.again.take();
         let (times, go) = match rest {
-            "" => (3, false),
+            "" => (3, None),
             "go" => match pending {
-                Some((described, times)) if described == turn.id() => (times, true),
+                Some((described, times, tools)) if described == turn.id() => (times, Some(tools)),
                 _ => {
                     return vec![Line::dim(
                         "  No runs are waiting to start. /again 5 describes five.",
@@ -1342,7 +1346,7 @@ impl Chat<'_> {
                 }
             },
             number => match number.parse::<usize>() {
-                Ok(times) if (1..=again::MOST).contains(&times) => (times, false),
+                Ok(times) if (1..=again::MOST).contains(&times) => (times, None),
                 _ => {
                     return vec![refused(format!(
                         "After /again comes how many runs, from 1 to {}, or go.",
@@ -1372,7 +1376,27 @@ impl Chat<'_> {
         let priced = self.ai.is_priced(asked);
         let workspace = records.trust.workspace.clone();
         let copies = crate::cli::files_copy::can_copy(&workspace).await;
-        let sandboxed = self.ai.sandbox_config().is_some();
+        let launch = again::Launch {
+            config: desk.config.clone(),
+            config_dir: desk.config_dir.clone(),
+            config_file: desk.config_file.clone(),
+            provider: provider.clone(),
+            workspace,
+            copies,
+            chat: self.ai.clone(),
+        };
+        // Found out once, by a test write, and kept for `/again go`.
+        let (tools, go) = match go {
+            Some(tools) => (tools, true),
+            None => (launch.tools().await, false),
+        };
+        // Commands that run with nobody asked are said first, whatever
+        // the model costs, unless this chat already runs them so.
+        let chat_asks = match &self.approvals {
+            Some(approvals) => approvals.mode().await != Some(crate::config::ApprovalMode::Auto),
+            None => false,
+        };
+        let asks_first = priced || (tools == again::ToolsRun::Unasked && chat_asks);
         // A model on this machine answers one request at a time.
         let at_once = if priced { times.min(3) } else { 1 };
         let builtin = crate::tools::builtins::BuiltinTools::available();
@@ -1391,7 +1415,8 @@ impl Chat<'_> {
             times,
             at_once,
             copies,
-            sandboxed,
+            tools,
+            asks_first,
             check: expect.as_ref().map(ToString::to_string),
             searched: rerun.searched,
             left_out,
@@ -1403,8 +1428,8 @@ impl Chat<'_> {
             }),
             priced,
         };
-        if priced && !go {
-            carried.again = Some((turn.id().to_string(), times));
+        if asks_first && !go {
+            carried.again = Some((turn.id().to_string(), times, tools));
             return brief.lines();
         }
         if go {
@@ -1433,14 +1458,8 @@ impl Chat<'_> {
         let running = again::run(
             again::Runs {
                 rerun,
-                config: desk.config.clone(),
-                config_dir: desk.config_dir.clone(),
-                config_file: desk.config_file.clone(),
-                provider,
-                workspace,
-                copies,
-                sandboxed,
-                chat: self.ai.clone(),
+                launch,
+                tools,
                 out: out.clone(),
                 stop: stopped,
                 came_in,

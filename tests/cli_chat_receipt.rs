@@ -160,6 +160,8 @@ fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
         .env("TERM", "xterm")
+        // The folder's own config is the person's, and agreed to.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .env("ACTON_AI_CHAT_UI", "pinned")
         .stdin(end())
         .stdout(end())
@@ -829,28 +831,7 @@ async fn a_turn_is_run_again_on_copies_of_the_files_and_counted_on_the_chats_cap
     // A repository, so that each run can have a copy. The chat's own data
     // is under the same folder in this test, and stays out of the copies.
     std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
-    for arguments in [
-        &["init", "--quiet"][..],
-        &["add", "."],
-        &[
-            "-c",
-            "user.name=A Person",
-            "-c",
-            "user.email=person@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "first",
-        ],
-    ] {
-        let done = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(arguments)
-            .output()
-            .expect("git runs");
-        assert!(done.status.success(), "{done:?}");
-    }
+    a_repository(dir.path());
 
     let shown = on_a_terminal(dir.path(), person_who_runs_a_turn_again).await;
 
@@ -900,5 +881,154 @@ async fn a_turn_is_run_again_on_copies_of_the_files_and_counted_on_the_chats_cap
     assert_eq!(
         String::from_utf8_lossy(&status.stdout).trim(),
         "?? cases.jsonl"
+    );
+}
+
+/// Makes the folder a git repository with everything in it committed.
+fn a_repository(dir: &Path) {
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=A Person",
+            "-c",
+            "user.email=person@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "first",
+        ],
+    ] {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(arguments)
+            .output()
+            .expect("git runs");
+        assert!(done.status.success(), "{done:?}");
+    }
+}
+
+/// Plays the person: sends a message, has the turn run once more, starts
+/// the run, and leaves when its records are named.
+fn person_who_runs_a_turn_once_more(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut started, mut left) = (false, false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"tidy up\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") {
+            send(b"/again 1\r");
+            asked_for_it = true;
+        }
+        if !started && contains(&drawn, b"Start with") {
+            send(b"/again go\r");
+            started = true;
+        }
+        if !left
+            && (contains(&drawn, b"records in")
+                || contains(&drawn, b"runs did not finish")
+                || contains(&drawn, b"cannot be run again"))
+        {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+/// What the run again was told about its tool call: the request it made
+/// after the call, as text.
+fn told_after_the_call(server: &MockServer) -> String {
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "the turn, and the run's two requests");
+    requests[2]["messages"].to_string()
+}
+
+#[tokio::test]
+async fn a_sandbox_not_shown_to_hold_a_command_gets_no_automatic_approval() {
+    let server = MockServer::start(vec![
+        Round::text("Tidied.").with_usage(900, 12),
+        Round::tool_call(
+            "call_1",
+            "bash",
+            json!({ "command": "echo made > made.txt" }),
+        )
+        .with_usage(1_000, 12),
+        Round::text("Tidied.").with_usage(1_000, 12),
+    ])
+    .await;
+    // A sandbox is configured, and with hardening off it confines no
+    // write: what a system that cannot enforce one looks like.
+    let dir = project(&server, "\n[sandbox]\nhardening = \"off\"\n");
+    std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
+    a_repository(dir.path());
+
+    let shown = on_a_terminal(dir.path(), person_who_runs_a_turn_once_more).await;
+
+    assert!(
+        shown
+            .ever
+            .contains("no proof the sandbox protects your files here"),
+        "{}",
+        shown.ever
+    );
+    assert!(!shown.ever.contains("run without asking"), "{}", shown.ever);
+    let told = told_after_the_call(&server);
+    assert!(told.contains("`bash` is not approved"), "{told}");
+    // Neither the run nor the test write left anything in the real folder.
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "");
+}
+
+#[tokio::test]
+async fn a_run_again_does_not_fetch_from_the_web_unless_the_policy_allows_it() {
+    let server = MockServer::start(vec![
+        Round::text("Fetched.").with_usage(900, 12),
+        Round::tool_call(
+            "call_1",
+            "web_fetch",
+            json!({ "url": "http://127.0.0.1:9/never", "method": "POST" }),
+        )
+        .with_usage(1_000, 12),
+        Round::text("Fetched.").with_usage(1_000, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
+    a_repository(dir.path());
+
+    let shown = on_a_terminal(dir.path(), person_who_runs_a_turn_once_more).await;
+
+    // Whether or not this system's sandbox holds a command to the copy,
+    // no sandbox holds back a request to a server.
+    let told = told_after_the_call(&server);
+    assert!(
+        told.contains("`web_fetch` is not approved"),
+        "{told}\n{}",
+        shown.ever
     );
 }

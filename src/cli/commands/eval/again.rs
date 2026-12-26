@@ -15,10 +15,17 @@
 //!   that could change something is refused.
 //! - It starts no MCP server and no skill. Those act outside the copy, so
 //!   five runs would do a real thing five times.
-//! - It has no session, no project memory and no approver. In a copy, with
-//!   the sandbox on, the built-in tools run without asking, because the
-//!   sandbox confines them to the copy. Without the sandbox they follow
-//!   `[tool_policy]`, as a job's do.
+//! - It has no session, no project memory and no approver. Commands and
+//!   file tools run without asking only in a copy, and only where a
+//!   [test write](Launch::keeps_commands_to_a_copy) showed that the run's
+//!   own sandbox refuses a write in the person's real folder. A sandbox
+//!   that is only configured proves nothing: on some systems it confines
+//!   no process. Anywhere else a call that could change something is
+//!   refused unless `[tool_policy]` allows it.
+//! - The sandbox does not confine the network. `web_fetch` can post to
+//!   any address, so it is never run unasked, and a command that runs
+//!   unasked can still reach the network. The person is told so before
+//!   such runs start.
 //! - Its spend goes on the chat's books
 //!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
 //!   holds for the chat and every run together.
@@ -28,7 +35,7 @@ use super::case::RecordedTurn;
 use super::dataset::Case;
 use super::results::Scored;
 use super::trial::Work;
-use crate::cli::commands::run_job::{JobPlan, JobSetup, CHAT_JOB};
+use crate::cli::commands::run_job::{Beside, JobPlan, JobSetup, CHAT_JOB};
 use crate::cli::commands::sampling::SamplingArgs;
 use crate::cli::error::CliError;
 use crate::cli::files_copy::FilesCopy;
@@ -36,8 +43,9 @@ use crate::cli::trust::TrustArgs;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::facade::ActonAI;
 use futures::future::BoxFuture;
+use mti::prelude::*;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
@@ -69,10 +77,35 @@ impl Rerun {
     }
 }
 
-/// Everything the runs share.
-pub(crate) struct Runs {
-    /// The turn to run.
-    pub(crate) rerun: Rerun,
+/// How a run's tools are ruled on, with nobody there to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ToolsRun {
+    /// Commands and file tools run without asking: the run is on a copy
+    /// and its sandbox was shown to refuse a write outside it.
+    Unasked,
+    /// The config's allowlist decides, as it does for the chat.
+    Allowlist,
+    /// A sandbox is configured and was not shown to keep a command's
+    /// writes to the copy, so a changing call is refused.
+    Unproven,
+    /// No sandbox, so a changing call is refused.
+    #[default]
+    NoSandbox,
+}
+
+/// The tools a run on a proven copy may call unasked: the built-in ones
+/// that act on files, which the sandbox holds to the copy. `web_fetch` is
+/// not among them, since no sandbox here holds back a request to a server.
+fn unasked_tools() -> Vec<&'static str> {
+    crate::tools::builtins::BuiltinTools::available()
+        .into_iter()
+        .filter(|tool| *tool != "web_fetch")
+        .collect()
+}
+
+/// What a run is launched from: the chat's config and files.
+#[derive(Clone)]
+pub(crate) struct Launch {
     /// The chat's config as it read it, and where it read it from.
     pub(crate) config: ActonAIConfig,
     pub(crate) config_dir: PathBuf,
@@ -84,10 +117,17 @@ pub(crate) struct Runs {
     /// Whether each run gets a copy of the workspace. Without one the
     /// runs work in place and change nothing.
     pub(crate) copies: bool,
-    /// Whether the chat's tools run in a sandbox.
-    pub(crate) sandboxed: bool,
     /// The chat's runtime, whose books the runs' spend goes on.
     pub(crate) chat: ActonAI,
+}
+
+/// Everything the runs share.
+pub(crate) struct Runs {
+    /// The turn to run.
+    pub(crate) rerun: Rerun,
+    pub(crate) launch: Launch,
+    /// How the runs' tools are ruled on.
+    pub(crate) tools: ToolsRun,
     /// Where each run's record is written.
     pub(crate) out: PathBuf,
     /// Turns true when the person stops the runs.
@@ -166,7 +206,7 @@ const STOPPED: &str = "stopped";
 /// in the order of its number. Each is also sent to
 /// [`Runs::came_in`] as it finishes.
 pub(crate) async fn run(runs: Runs, times: usize, at_once: usize) -> Result<Vec<Run>, CliError> {
-    let runtime = runs.chat.runtime().clone();
+    let runtime = runs.launch.chat.runtime().clone();
     let scored = bench::run(
         &runtime,
         Arc::new(runs) as Arc<dyn Trials>,
@@ -227,6 +267,76 @@ impl Runs {
 
     /// A runtime for one run, on its own copy of the files.
     async fn set_up(&self) -> Result<(Work, Option<FilesCopy>), CliError> {
+        let (plan, copy) = self.launch.plan(self.tools).await?;
+        Ok((
+            Work {
+                plan,
+                cases: vec![self.rerun.case.clone()],
+                out: Some(self.out.clone()),
+                grader: None,
+                progress: None,
+            },
+            copy,
+        ))
+    }
+}
+
+/// What the probe prints when its write was refused.
+const WRITE_REFUSED: &str = "acton-ai-probe:refused";
+
+impl Launch {
+    /// How the runs' tools will be ruled on. Makes one copy and one
+    /// runtime to find out, where automatic approval is possible at all.
+    pub(crate) async fn tools(&self) -> ToolsRun {
+        if self
+            .config
+            .tool_policy
+            .as_ref()
+            .is_some_and(|policy| policy.allow.is_some())
+        {
+            return ToolsRun::Allowlist;
+        }
+        if self.chat.sandbox_config().is_none() {
+            return ToolsRun::NoSandbox;
+        }
+        if self.copies && self.keeps_commands_to_a_copy().await {
+            ToolsRun::Unasked
+        } else {
+            ToolsRun::Unproven
+        }
+    }
+
+    /// Whether a command in a run's own sandbox, started in a run's copy,
+    /// is refused a write in the person's real workspace.
+    ///
+    /// Only proof counts. The command has to have run to its end and
+    /// reported the refusal itself, and the file must not be there
+    /// afterwards. A probe that could not start, timed out or said
+    /// anything else proves nothing.
+    async fn keeps_commands_to_a_copy(&self) -> bool {
+        let Ok((plan, Some(copy))) = self.plan(ToolsRun::Unproven).await else {
+            return false;
+        };
+        let target = self
+            .workspace
+            .join(format!(".acton-ai-{}", "probe".create_type_id::<V7>()));
+        let refused = match plan.rt.ai.sandboxed_execution() {
+            Some(sandbox) => write_is_refused(&sandbox, copy.workspace(), &target).await,
+            None => false,
+        };
+        if let Err(error) = plan.rt.shutdown_shared().await {
+            tracing::debug!(%error, "the probe's runtime did not stop cleanly");
+        }
+        // Whatever the command said, a file that is there was written.
+        let written = tokio::fs::try_exists(&target).await.unwrap_or(true);
+        if written {
+            let _ = tokio::fs::remove_file(&target).await;
+        }
+        refused && !written
+    }
+
+    /// A runtime for one run, and its copy of the files when it has one.
+    async fn plan(&self, tools: ToolsRun) -> Result<(JobPlan, Option<FilesCopy>), CliError> {
         let copy = if self.copies {
             Some(
                 FilesCopy::of(&self.workspace)
@@ -241,17 +351,18 @@ impl Runs {
                 || self.workspace.clone(),
                 |copy| copy.workspace().to_path_buf(),
             )),
-            approval: match (&copy, self.sandboxed) {
-                // The sandbox confines the built-in tools to the copy.
-                (Some(_), true) => Some(ApprovalMode::Auto),
-                // A copy without a sandbox: as a job, by `[tool_policy]`.
-                (Some(_), false) => None,
-                // The person's own files: nothing may change them.
-                (None, _) => Some(ApprovalMode::Deny),
-            },
+            // Nobody is asked, so nothing runs that is not approved in
+            // writing: by the list below, or by the config's allowlist.
+            // The chat's own `approval` setting is not the runs'.
+            approval: Some(ApprovalMode::Deny),
             // The config was read, and what its folder may decide was
             // settled, when the chat started. No file is read here.
             ..TrustArgs::default()
+        };
+        // Only a copy that was shown to hold its commands has any.
+        let unasked = match (&copy, tools) {
+            (Some(_), ToolsRun::Unasked) => unasked_tools(),
+            _ => Vec::new(),
         };
         let sampling = SamplingArgs::default();
         let setup = JobSetup {
@@ -275,20 +386,42 @@ impl Runs {
             None,
             self.provider.as_deref(),
             &trust,
-            Some(&self.chat),
+            Some(Beside {
+                chat: &self.chat,
+                unasked: &unasked,
+            }),
         )
         .await?;
-        Ok((
-            Work {
-                plan,
-                cases: vec![self.rerun.case.clone()],
-                out: Some(self.out.clone()),
-                grader: None,
-                progress: None,
-            },
-            copy,
-        ))
+        Ok((plan, copy))
     }
+}
+
+/// Has a command started in `from` try to make the file `target`, and
+/// says whether it ran to its end and reported that it could not.
+async fn write_is_refused(
+    sandbox: &crate::tools::sandbox::SandboxedExecution,
+    from: &Path,
+    target: &Path,
+) -> bool {
+    let quoted = target.to_string_lossy().replace('\'', "'\\''");
+    let command = format!(
+        "if ( : > '{quoted}' ) 2>/dev/null; then rm -f -- '{quoted}'; \
+         echo acton-ai-probe:written; else echo {WRITE_REFUSED}; fi"
+    );
+    let answer = sandbox
+        .execute_in(
+            Some(from),
+            "bash",
+            serde_json::json!({ "command": command, "timeout": 10 }),
+        )
+        .await;
+    answer.is_ok_and(|response| {
+        response.get("success").and_then(Value::as_bool) == Some(true)
+            && response
+                .get("stdout")
+                .and_then(Value::as_str)
+                .is_some_and(|out| out.lines().any(|line| line.trim() == WRITE_REFUSED))
+    })
 }
 
 /// Resolves when the person stops the runs. Never, when nobody can.

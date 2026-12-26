@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use crate::cli::commands::eval::again::{pass_rate, Ending, Run};
+use crate::cli::commands::eval::again::{pass_rate, Ending, Run, ToolsRun};
 
 use super::receipt::{tokens_in_short, usd};
 use super::text::{elapsed, truncate, width, Line, Tone};
@@ -24,8 +24,11 @@ pub(crate) struct Brief {
     pub(crate) at_once: usize,
     /// Whether each run has its own copy of the files.
     pub(crate) copies: bool,
-    /// Whether the tools run in a sandbox.
-    pub(crate) sandboxed: bool,
+    /// How the runs' tools are ruled on.
+    pub(crate) tools: ToolsRun,
+    /// Whether the runs wait for `/again go`: they cost money, or their
+    /// commands run with nobody asked.
+    pub(crate) asks_first: bool,
     /// The check each answer is held to, as written.
     pub(crate) check: Option<String>,
     /// Whether the turn searched the web, which the runs do not.
@@ -64,22 +67,34 @@ impl Brief {
                 "files git ignores (dependencies, build output, .env) are not in a copy"
                     .to_string(),
             );
-            note(
-                if self.sandboxed {
-                    "tools run without asking: the sandbox keeps them to the copy"
-                } else {
-                    "the sandbox is off, so a tool that can change something needs [tool_policy]"
+            match self.tools {
+                ToolsRun::Unasked => {
+                    note(
+                        "tools run without asking: the sandbox refused a test write to your own files"
+                            .to_string(),
+                    );
+                    note(
+                        "a command can still reach the network · web_fetch needs [tool_policy]"
+                            .to_string(),
+                    );
                 }
-                .to_string(),
-            );
+                ToolsRun::Allowlist => {
+                    note("[tool_policy] decides which tools run, as in this chat".to_string());
+                }
+                ToolsRun::Unproven => note(
+                    "no proof the sandbox protects your files here, so changes need [tool_policy]"
+                        .to_string(),
+                ),
+                ToolsRun::NoSandbox => note(
+                    "the sandbox is off, so a tool that can change something needs [tool_policy]"
+                        .to_string(),
+                ),
+            }
         } else {
             note("this folder is not in a git repository, so there is no copy to make".to_string());
             note("a tool call that could change something is refused".to_string());
         }
-        note(
-            "no MCP server, skill, session or project memory: a run acts only on its files"
-                .to_string(),
-        );
+        note("no MCP server, skill, session or project memory".to_string());
         if !self.left_out.is_empty() {
             note(format!(
                 "the turn called {}, which the runs do not have",
@@ -108,6 +123,8 @@ impl Brief {
                 Some(left) => format!("{about} · at most {}, what is left of your cap", usd(left)),
                 None => format!("{about} · no cap is set, so nothing bounds it"),
             });
+        }
+        if self.asks_first {
             lines.push(
                 Line::dim("  Start with ")
                     .with(Tone::Accent, "/again go")
@@ -273,7 +290,8 @@ mod tests {
             times: 5,
             at_once: 3,
             copies: true,
-            sandboxed: true,
+            tools: ToolsRun::Unasked,
+            asks_first: true,
             check: Some(r#"{"contains":"16"}"#.to_string()),
             turn_cost: Some(140_000),
             left_of_cap: Some(4_500_000),
@@ -287,7 +305,10 @@ mod tests {
         assert!(shown.iter().any(|l| l.contains(".env) are not in a copy")));
         assert!(shown
             .iter()
-            .any(|l| l.contains("the sandbox keeps them to the copy")));
+            .any(|l| l.contains("the sandbox refused a test write to your own files")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("can still reach the network · web_fetch needs [tool_policy]")));
         assert!(shown
             .iter()
             .any(|l| l.contains("called github_search, which the runs do not")));
