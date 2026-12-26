@@ -109,6 +109,11 @@ pub enum PersistenceErrorKind {
         /// The most the store takes, in bytes
         limit: usize,
     },
+    /// Another store has the session open and may write to it
+    SessionOpenElsewhere {
+        /// The session's name
+        name: String,
+    },
     /// The database was written by a newer build than this one
     NewerSchema {
         /// The database file, when the caller that opened it is known
@@ -275,6 +280,21 @@ impl PersistenceError {
         })
     }
 
+    /// Creates an error for a session another store has open.
+    #[must_use]
+    pub fn session_open_elsewhere(name: impl Into<String>) -> Self {
+        Self::new(PersistenceErrorKind::SessionOpenElsewhere { name: name.into() })
+    }
+
+    /// Returns true if another store has the session open.
+    #[must_use]
+    pub fn is_session_open_elsewhere(&self) -> bool {
+        matches!(
+            self.kind(),
+            PersistenceErrorKind::SessionOpenElsewhere { .. }
+        )
+    }
+
     /// Creates an error for a database a newer build has written.
     #[must_use]
     pub fn newer_schema(found: u32, known: u32) -> Self {
@@ -410,6 +430,12 @@ impl fmt::Display for PersistenceError {
                 write!(
                     f,
                     "{what} is {bytes} bytes and the most that is stored is {limit}; nothing was saved"
+                )
+            }
+            PersistenceErrorKind::SessionOpenElsewhere { name } => {
+                write!(
+                    f,
+                    "session '{name}' is open elsewhere; close it there first. Nothing was changed"
                 )
             }
             PersistenceErrorKind::NewerSchema { path, found, known } => {

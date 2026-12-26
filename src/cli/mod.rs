@@ -21,7 +21,6 @@ use crate::project;
 mod project_memory;
 mod run_record;
 pub mod runtime;
-mod session_lock;
 pub(crate) mod settings;
 mod setup;
 pub mod stopping;

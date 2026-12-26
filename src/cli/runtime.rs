@@ -500,12 +500,6 @@ impl CliRuntime {
         beside.join("turns").join(conversation.to_string())
     }
 
-    /// Where a session of this run's database is taken for one process.
-    #[must_use]
-    pub(crate) fn session_locks(&self) -> crate::cli::session_lock::SessionLocks {
-        crate::cli::session_lock::SessionLocks::beside(std::path::Path::new(&self.db_path))
-    }
-
     /// Opens a database connection and ensures the schema is initialized.
     ///
     /// Each call opens a fresh connection — callers should hold the
@@ -529,30 +523,9 @@ impl CliRuntime {
     /// When the database cannot be opened, or another process kept it busy
     /// for longer than the store waits.
     pub async fn open_store(&self) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
-        use acton_reactive::prelude::ActorHandleInterface as _;
-
         let mut runtime = self.ai.runtime().clone();
-        let store = crate::memory::MemoryStore::spawn_with_time_source(
-            &mut runtime,
-            self.ai.time_source().clone(),
-        )
-        .await;
-        store
-            .ask_with_timeout(
-                crate::memory::InitMemoryStore {
-                    config: PersistenceConfig::new(&self.db_path),
-                },
-                crate::cli::chat_session::STORE_REPLY,
-            )
-            .await
-            .map_err(|error| {
-                CliError::request(format!(
-                    "the session store did not come up for '{}': {error}",
-                    self.db_path
-                ))
-            })?
-            .result?;
-        Ok(store)
+        let time = self.ai.time_source().clone();
+        crate::cli::chat_session::start_store(&mut runtime, time, &self.db_path).await
     }
 
     /// Starts the actor that keeps project facts for this run. It is ready
