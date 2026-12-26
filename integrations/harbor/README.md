@@ -39,6 +39,9 @@ sets. Every request of a long task sends the whole conversation again, so
 give the prices of your model (see the options below) and look at the cost of
 a few trials before you start a whole set.
 
+Harbor itself sends usage events, with the names of the agent and the model,
+to its makers. `export HARBOR_TELEMETRY=off` turns that off.
+
 ### Which release of acton-ai
 
 The adapter needs acton-ai 0.43.0 or newer, which has `run-job --trajectory`.
@@ -161,10 +164,10 @@ task's time limit leaves them as they stood, with `meta.status` still
 ## Requirements and limits
 
 - Run end to end with Harbor 0.31.0 on rootless Podman's Docker-compatible
-  socket, against a local model: a small task of our own and Terminal-Bench
-  2.0 tasks, plus a run with the provider down and one stopped at the time
-  limit. Terminal-Bench 2.1 and 4.1, tasks of several hours, Docker's own
-  daemon and hosted providers have not been tried yet.
+  socket, against a local model: a small task of our own and tasks of
+  Terminal-Bench 2.0 and 2.1, plus a run with the provider down and one
+  stopped at the time limit. Terminal-Bench 4.1, tasks of several hours,
+  Docker's own daemon and hosted providers have not been tried yet.
   Please report any rough edges.
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
