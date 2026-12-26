@@ -2114,6 +2114,31 @@ pub struct JobConfig {
 }
 
 impl JobConfig {
+    /// A job with this system prompt and nothing else set: every tool, no
+    /// template, the provider's own sampling.
+    pub(crate) fn with_system_prompt(system: impl Into<String>) -> Self {
+        Self {
+            system_prompt: Some(system.into()),
+            system_prompt_file: None,
+            message_template: None,
+            output_schema: None,
+            proposal_tools: None,
+            provider: None,
+            max_tokens: None,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            seed: None,
+            stop_sequences: None,
+            reasoning_effort: None,
+            extra_body: ExtraBody::default(),
+            tools: None,
+            max_tool_rounds: None,
+        }
+    }
+
     /// Request settings for this job, before any CLI or provider defaults.
     pub(crate) fn sampling(&self) -> SamplingParams {
         SamplingParams {

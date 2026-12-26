@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A turn of the interactive chat can become a test. `acton-ai case` takes a
+  chat turn's record and writes a case that holds what was said before the
+  turn as `history`, with credentials replaced as in the input. `acton-ai
+  eval chat --dataset FILE` runs such cases with the chat's system prompt
+  and every tool; a job named `chat` in the configuration runs instead when
+  there is one. A dataset line may carry `history` for any job. See
+  [A turn of a chat as a case](docs/reference/cli.md#a-turn-of-a-chat-as-a-case).
 - The model is told what day it is. A model takes the end of its training
   data for the present: asked the date it gave a year that had passed, and
   it argued with news newer than itself. `chat`, `heartbeat` and `serve` now
