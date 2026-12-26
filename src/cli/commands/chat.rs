@@ -407,6 +407,7 @@ pub async fn execute<'a>(
                 approvals: rt.approvals().cloned(),
                 conversation: Some(conv.clone()),
                 sampling: args.sampling.params(args.extra_body.as_ref()),
+                turns: crate::cli::config_file::Turns::own(),
             };
             let mut runtime = rt.ai.runtime().clone();
             Some(keeper::start(&mut runtime, sheet, reach).await)

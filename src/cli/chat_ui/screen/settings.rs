@@ -498,6 +498,7 @@ mod tests {
             saved_to: None,
             in_effect: true,
             mid_turn: false,
+            note: None,
         }));
         let said = printed(&screen.take_effects());
         assert!(

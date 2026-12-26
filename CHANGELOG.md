@@ -642,13 +642,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one session and now each get their own.
 - The session database is at schema version 8, which lets a project have
   more than one chat. No table or column changed, and the upgrade happens on
-  first use. An older `acton-ai` can still open the database while every
-  project in it has one chat. Once a project has two, an older version
-  refuses to start any command that opens the database, with a schema error
-  that names `sessions.project`, before it reads or writes anything. Upgrade
-  it, or delete the extra chats with `session delete`.
+  first use. **Do not use an older `acton-ai` on a database this version
+  has opened.** An older version knows nothing of the lock that keeps a
+  session to one terminal, so it writes into a session that is open
+  elsewhere, and it expects one chat for a project. When a project has two
+  chats, an older version stops at startup with a schema error that names
+  `sessions.project`. Otherwise it runs as before.
+- **Breaking:** `NewProjectSession` has a new public field,
+  `open_elsewhere`, and `ProjectSession` a new one, `others`. Code that
+  builds either by name needs the field: an empty list keeps the earlier
+  behaviour. `resolve_project_session` answers with the project's chat that
+  was used last, now that there can be several.
 - Two saves to the configuration file made at the same moment, from two
   chats or two `settings set` commands, now take turns, so neither is lost.
+  A save waits up to three seconds for another to finish and is then
+  refused with nothing changed.
 - **Breaking:** `ProviderType::ollama()` returns the new
   `ProviderType::Ollama` variant, and `ProviderConfig::ollama` and
   `ActonAIBuilder::ollama_at` build the client for Ollama's own API. Its

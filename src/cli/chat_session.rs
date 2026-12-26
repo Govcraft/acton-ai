@@ -132,6 +132,26 @@ impl Held {
 /// Each one is a chat open in another terminal.
 const MOST_PASSED_OVER: usize = 64;
 
+/// How often a start finds that the chat it was given has been deleted
+/// before it gives up.
+const MOST_GONE: usize = 3;
+
+/// Whether the session this process now holds is still the one the store
+/// answered with: there, and with the same conversation.
+async fn still_there(store: &ActorHandle, held: &OpenedSession) -> Result<bool, CliError> {
+    let now = store
+        .ask_with_timeout(
+            ResolveSession {
+                name: held.name.clone(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("look the session up", &error))?
+        .result?;
+    Ok(now.is_some_and(|session| session.conversation_id == held.conversation_id))
+}
+
 /// The refusal for a session that was asked for by name and is open in
 /// another process.
 pub(crate) fn open_elsewhere(name: &str, program: &str) -> CliError {
@@ -269,6 +289,7 @@ pub(crate) async fn open(
             // whether this process has it: another may have taken it in
             // between, and then the store is asked again.
             let mut open_elsewhere = Vec::new();
+            let mut gone = 0;
             while open_elsewhere.len() < MOST_PASSED_OVER {
                 let opened = store
                     .ask_with_timeout(
@@ -293,7 +314,24 @@ pub(crate) async fn open(
                     ..OpenedSession::found(opened.session, opened.created, true)
                 };
                 match Held::of(session, claim) {
-                    Ok(held) => return Ok(held),
+                    Ok(held) => {
+                        // Between the store's answer and the lock, the
+                        // session may have been deleted, and a session of
+                        // the same name made anew. What is held is then
+                        // not what was answered with, and its saves would
+                        // go to a conversation that is gone. The store is
+                        // asked again, with the lock let go.
+                        if still_there(store, &held.session).await? {
+                            return Ok(held);
+                        }
+                        gone += 1;
+                        if gone > MOST_GONE {
+                            return Err(CliError::request(
+                                "this project's chat keeps being deleted while it is opened. \
+                                 Try again, or name a session with --session",
+                            ));
+                        }
+                    }
                     Err(taken) => open_elsewhere.push(taken),
                 }
             }
@@ -460,6 +498,64 @@ mod tests {
             name: name.to_string(),
             create_if_missing,
         }
+    }
+
+    /// A session deleted between the store's answer and the lock, and one
+    /// of the same name made in its place, are not the session answered
+    /// with: its conversation is gone.
+    #[tokio::test]
+    async fn a_session_deleted_and_made_again_is_not_the_one_that_was_opened() {
+        use crate::actor_host::ActorHost;
+        use crate::memory::{DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig};
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = MemoryStore::spawn(&mut runtime).await;
+        store
+            .send(InitMemoryStore {
+                config: PersistenceConfig::in_memory(),
+            })
+            .await;
+        // An answered request proves the store has its connection: the
+        // message that brings it is behind the one that asks for it.
+        store
+            .ask(crate::memory::ListConversations {
+                agent_id: AgentId::new(),
+            })
+            .await
+            .expect("the store answers once it is ready");
+        let create = || CreateSession {
+            name: "api".to_string(),
+            agent_id: AgentId::new(),
+            system_prompt: None,
+            metadata: None,
+        };
+        let made = |reply: crate::memory::SessionCreated| OpenedSession {
+            name: "api".to_string(),
+            conversation_id: reply.result.expect("created"),
+            system_prompt: None,
+            created: true,
+            of_project: true,
+            open_elsewhere: Vec::new(),
+            others: Vec::new(),
+        };
+
+        let first = made(store.ask(create()).await.expect("the store answers"));
+        assert!(still_there(&store, &first).await.expect("looked up"));
+
+        store
+            .ask(DeleteSession {
+                name: "api".to_string(),
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("deleted");
+        assert!(!still_there(&store, &first).await.expect("looked up"));
+
+        let second = made(store.ask(create()).await.expect("the store answers"));
+        assert!(!still_there(&store, &first).await.expect("looked up"));
+        assert!(still_there(&store, &second).await.expect("looked up"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[test]

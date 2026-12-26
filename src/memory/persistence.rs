@@ -49,11 +49,18 @@ use std::time::Duration;
 /// its fact without a foreign key, because it has to outlive the fact.
 ///
 /// Version 8 lets a project have several chats: the unique index over
-/// `sessions.project` became a plain one. No column changed. A build from
-/// before version 8 that opens such a database puts its unique index back.
-/// That fails, before anything is read, when a project already has two
-/// chats, and otherwise holds until this build makes a project's second
-/// chat, which drops it again.
+/// `sessions.project` became a plain one. No column changed. Since this
+/// version the setup also removes the rows of older versions from
+/// `schema_version`, because a build looks only for its own.
+///
+/// A build from before version 8 must not share a database with this one.
+/// It knows nothing of the lock that keeps a session to one process, and
+/// it expects a project to have one chat. What it does on a database this
+/// build has opened: it runs its setup again, which puts its unique index
+/// back. That fails, before anything is read or written, when a project
+/// already has two chats. Otherwise it goes on as before, and this build
+/// takes the index out again the next time it starts or makes a project's
+/// second chat.
 pub const SCHEMA_VERSION: u32 = 8;
 
 /// The column a compaction summary keeps the count of messages it replaced
@@ -382,22 +389,34 @@ fn schema_error(error: &libsql::Error) -> PersistenceError {
     }
 }
 
-/// Whether this build has already set the schema up in this database.
+/// Whether this build has already set the schema up in this database,
+/// and no older build has set its own up since.
 ///
 /// A read, so a process starting against a database that is ready takes no
 /// write lock and holds nobody up. A database with no version table yet is
 /// simply not ready.
+///
+/// An older build looks only for its own version, and counts a database
+/// that has it as its own. The setup therefore leaves no older version
+/// behind, and one found here again means an older build has been at the
+/// database: the setup runs once more to take back what that build put in.
 async fn schema_is_current(conn: &Connection) -> bool {
     let Ok(mut rows) = conn
         .query(
-            "SELECT 1 FROM schema_version WHERE version = ?1",
+            "SELECT COUNT(*) FROM schema_version WHERE version = ?1
+             UNION ALL
+             SELECT COUNT(*) FROM schema_version WHERE version < ?1",
             [SCHEMA_VERSION],
         )
         .await
     else {
         return false;
     };
-    matches!(rows.next().await, Ok(Some(_)))
+    let mut counts = Vec::with_capacity(2);
+    while let Ok(Some(row)) = rows.next().await {
+        counts.push(row.get::<i64>(0).unwrap_or_default());
+    }
+    counts == [1, 0]
 }
 
 /// Initializes the database schema.
@@ -443,6 +462,18 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     setup
         .execute(
             "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
+            [SCHEMA_VERSION],
+        )
+        .await
+        .map_err(|e| schema_error(&e))?;
+
+    // An older build that finds its own version here takes the database
+    // for one it understands and skips its setup. Without it, that build
+    // runs its setup, which is where it stops when it cannot go on: see
+    // [`SCHEMA_VERSION`] on version 8.
+    setup
+        .execute(
+            "DELETE FROM schema_version WHERE version < ?1",
             [SCHEMA_VERSION],
         )
         .await
@@ -2994,6 +3025,53 @@ CREATE TABLE IF NOT EXISTS sessions (
             .await
             .expect("a second chat is made");
         assert_eq!(other.session.name, "api-2");
+    }
+
+    /// A build looks only for its own version and skips its setup when it
+    /// finds it. So the setup leaves no older version behind, and takes
+    /// out again what an older build put back.
+    #[tokio::test]
+    async fn the_setup_leaves_no_older_version_for_an_older_build_to_find() {
+        let conn = fresh_connection().await;
+        // As a build at version 7 leaves it after running its own setup.
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_version (version) VALUES (7)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project) \
+             WHERE project IS NOT NULL",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(!schema_is_current(&conn).await);
+
+        initialize_schema(&conn)
+            .await
+            .expect("the setup runs again");
+
+        let mut rows = conn
+            .query("SELECT version FROM schema_version ORDER BY version", ())
+            .await
+            .unwrap();
+        let mut versions = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            versions.push(row.get::<u32>(0).unwrap());
+        }
+        assert_eq!(versions, [SCHEMA_VERSION]);
+        let mut rows = conn
+            .query(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_sessions_project'",
+                (),
+            )
+            .await
+            .unwrap();
+        let left: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(left, 0, "the older build's rule is gone again");
+        assert!(schema_is_current(&conn).await);
     }
 
     /// What a build from before schema version 8 meets in a database where

@@ -356,7 +356,8 @@ pub async fn run(cli: Cli) -> i32 {
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {
-            commands::settings::execute(args, &output, source, provider, &cli.trust)
+            on_heap(|| commands::settings::execute(args, &output, source, provider, &cli.trust))
+                .await
         }
         Commands::Status(args) => {
             on_heap(|| commands::introspect::execute_status(args, &output, config_path)).await

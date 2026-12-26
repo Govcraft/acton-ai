@@ -51,6 +51,13 @@ impl SessionLocks {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        // The lock belongs to the database, not to the path it was reached
+        // by: a link to its directory shares the locks of the directory.
+        // One that is not there yet is used as given, and is the same for
+        // everyone who names it the same way.
+        let beside = beside
+            .canonicalize()
+            .unwrap_or_else(|_| beside.to_path_buf());
         Self {
             directory: beside.join(DIRECTORY),
         }
@@ -139,7 +146,27 @@ mod tests {
         assert!(dir.path().join("session-locks").join("api.lock").exists());
 
         let bare = SessionLocks::beside(Path::new("acton-ai.db"));
-        assert_eq!(bare.directory, Path::new(".").join("session-locks"));
+        assert_eq!(
+            bare.directory,
+            Path::new(".").canonicalize().unwrap().join("session-locks")
+        );
+    }
+
+    /// A database reached through a link has the locks of the database.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_reached_through_a_link_shares_its_locks() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("a directory");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("a link");
+
+        let _held = SessionLocks::beside(&real.join("acton-ai.db")).claim("api");
+        assert!(matches!(
+            SessionLocks::beside(&link.join("acton-ai.db")).claim("api"),
+            Claim::OpenElsewhere
+        ));
     }
 
     #[test]

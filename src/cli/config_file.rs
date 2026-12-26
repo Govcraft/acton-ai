@@ -12,6 +12,7 @@
 //! everything that changes one afterwards comes through [`apply`].
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -71,24 +72,84 @@ pub(crate) fn target(loaded: Option<&Path>) -> Result<PathBuf, CliError> {
     }
 }
 
-/// Makes `edits` to the file at `path`, creating it when it is not there.
+/// How long a change waits for another process to finish its own.
+const TURN_WAIT: Duration = Duration::from_secs(3);
+
+/// How long between two looks at whether it has. A file lock has nothing
+/// to wake the one who waits for it.
+const TURN_LOOK: Duration = Duration::from_millis(40);
+
+/// Makes `edits` to the file at `path`, creating it when it is not there,
+/// once no other process is changing it.
+///
+/// Two chats that save at the same moment take turns, so the second reads
+/// what the first wrote and neither change is lost. A process that holds
+/// the file for longer than [`TURN_WAIT`] is not waited for: the change is
+/// refused and the file left as it is.
+///
+/// Returns why the change was made without its turn being kept, when the
+/// machine gave no way to keep it. `None` in the usual case.
 ///
 /// # Errors
 ///
-/// Fails, with the file untouched, when it cannot be read or parsed, when
-/// an edit does not fit what is there (a key under something that is not a
-/// table), when the result would not load as a configuration, or when it
-/// cannot be written.
-pub(crate) fn apply(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
+/// Fails, with the file untouched, when another process holds it for too
+/// long, when it cannot be read or parsed, when an edit does not fit what
+/// is there (a key under something that is not a table), when the result
+/// would not load as a configuration, or when it cannot be written.
+pub(crate) async fn apply(
+    turns: &Turns,
+    path: &Path,
+    edits: &[Edit],
+) -> Result<Option<String>, CliError> {
+    let turns = &turns.0;
     // A file reached through a link is changed where it lives. Replacing
     // the link with a file would quietly detach it from whatever keeps the
     // person's dotfiles.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    // Held from the read to the write. Two chats that save at the same
-    // moment take turns, so the second reads what the first wrote and
-    // neither change is lost.
-    let _turn = turn_at(&path);
-    let before = match std::fs::read_to_string(&path) {
+    let turn = match turns.clone().and_then(|turns| turn_file(&turns, &path)) {
+        Ok(file) => Some(file),
+        Err(why) => {
+            return change_file(&path, edits).map(|()| {
+                Some(format!(
+                    "Saved without a lock against another save at the same moment: {why}."
+                ))
+            })
+        }
+    };
+    // Held from the read to the write.
+    if let Some(file) = &turn {
+        let waited_since = tokio::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if waited_since.elapsed() >= TURN_WAIT {
+                        return Err(CliError::configuration(format!(
+                            "{} is being changed by another acton-ai process, and it has not \
+                             finished after {} seconds. Nothing was changed. Try again",
+                            path.display(),
+                            TURN_WAIT.as_secs()
+                        )));
+                    }
+                    tokio::time::sleep(TURN_LOOK).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return change_file(&path, edits).map(|()| {
+                        Some(format!(
+                            "Saved without a lock against another save at the same moment: \
+                             this machine could not lock a file ({error})."
+                        ))
+                    })
+                }
+            }
+        }
+    }
+    change_file(&path, edits).map(|()| None)
+}
+
+/// Reads the file, makes `edits` and writes it back.
+fn change_file(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
+    let before = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -103,33 +164,79 @@ pub(crate) fn apply(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
     if before.as_deref() == Some(after.as_str()) {
         return Ok(());
     }
-    replace(&path, &after, before.is_some())
+    replace(path, &after, before.is_some())
 }
 
-/// Waits for this process's turn to change the file at `path`, and holds
-/// it until the returned file is dropped.
-///
-/// The lock is on a file of its own, named after the path and kept in the
-/// machine's temporary directory: the configuration is replaced whole when
-/// it is written, so a lock on it would be on a file that is gone, and
-/// nothing is left beside the configuration. Whoever holds the turn only
-/// reads, edits and replaces one file, and the system lets go of the lock
-/// when a process ends, so the wait is short.
-///
-/// `None` when the lock cannot be had for a reason of the machine's. The
-/// change is then made as it would be without one.
-fn turn_at(path: &Path) -> Option<std::fs::File> {
-    let directory = std::env::temp_dir().join("acton-ai-config-locks");
-    std::fs::create_dir_all(&directory).ok()?;
+/// The directory that holds a lock file for each configuration file that
+/// was ever changed: in the person's own data directory, which only they
+/// can write to and which does not move with `TMPDIR`. The configuration
+/// is replaced whole when it is written, so a lock on it would be on a
+/// file that is gone, and nothing is left beside the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Turns(Result<PathBuf, String>);
+
+impl Turns {
+    /// The person's own directory of locks.
+    #[must_use]
+    pub(crate) fn own() -> Self {
+        Self(
+            dirs::data_dir()
+                .map(|data| data.join("acton-ai").join("config-locks"))
+                .ok_or_else(|| "this machine names no data directory to keep one in".to_string()),
+        )
+    }
+
+    /// Locks kept in `directory`, for a test that must not touch the
+    /// person's own.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn kept_in(directory: &Path) -> Self {
+        Self(Ok(directory.to_path_buf()))
+    }
+}
+
+#[cfg(test)]
+impl Turns {
+    /// Holds the turn for the file at `path`, as another process that is
+    /// changing it would, until the returned file is dropped.
+    pub(crate) fn held_elsewhere(&self, path: &Path) -> std::fs::File {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let file = turn_file(self.0.as_ref().expect("a folder"), &path).expect("the lock file");
+        file.try_lock().expect("nobody else has it");
+        file
+    }
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self::own()
+    }
+}
+
+/// Opens the lock file for the configuration at `path`, or says why it
+/// cannot be had.
+fn turn_file(turns: &Path, path: &Path) -> Result<std::fs::File, String> {
+    let mut made = std::fs::DirBuilder::new();
+    made.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        made.mode(0o700);
+    }
+    made.create(turns)
+        .map_err(|error| format!("{} could not be created ({error})", turns.display()))?;
     let name = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(directory.join(format!("{}.lock", &name.as_str()[..32])))
-        .ok()?;
-    file.lock().ok()?;
-    Some(file)
+    let file = turns.join(format!("{}.lock", &name.as_str()[..32]));
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A link planted under this name is not followed.
+        open.custom_flags(nix::libc::O_NOFOLLOW).mode(0o600);
+    }
+    open.open(&file)
+        .map_err(|error| format!("{} could not be opened ({error})", file.display()))
 }
 
 /// The text of a file after `edits`, or why they cannot be made.
@@ -384,12 +491,26 @@ approval = "ask"   # changed my mind twice
         );
     }
 
-    #[test]
-    fn the_file_on_disk_is_replaced_whole_and_keeps_who_may_read_it() {
+    /// Where the tests keep their locks: never the person's own folder.
+    fn turns(folder: &tempfile::TempDir) -> Turns {
+        Turns::kept_in(&folder.path().join("locks"))
+    }
+
+    fn held_elsewhere(turns: &Turns, path: &Path) -> std::fs::File {
+        turns.held_elsewhere(path)
+    }
+
+    #[tokio::test]
+    async fn the_file_on_disk_is_replaced_whole_and_keeps_who_may_read_it() {
+        let locks = tempfile::tempdir().expect("a folder");
+        let turns = turns(&locks);
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("nested").join("config.toml");
 
-        apply(&path, &[Edit::set(["cli", "approval"], "deny")]).expect("creates the file");
+        let note = apply(&turns, &path, &[Edit::set(["cli", "approval"], "deny")])
+            .await
+            .expect("creates the file");
+        assert_eq!(note, None, "the change had its turn");
         assert_eq!(
             std::fs::read_to_string(&path).expect("written"),
             "[cli]\napproval = \"deny\"\n"
@@ -402,7 +523,9 @@ approval = "ask"   # changed my mind twice
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
                 .expect("permissions");
         }
-        apply(&path, &[Edit::set(["cli", "approval"], "auto")]).expect("changes it");
+        apply(&turns, &path, &[Edit::set(["cli", "approval"], "auto")])
+            .await
+            .expect("changes it");
         let after = std::fs::read_to_string(&path).expect("written");
         assert!(after.contains("approval = \"auto\"   # changed my mind twice"));
         #[cfg(unix)]
@@ -426,36 +549,37 @@ approval = "ask"   # changed my mind twice
     /// Many writers at once, each changing a key of its own. Every change
     /// is in the file at the end: none read the file before another wrote
     /// and then wrote over it.
-    #[test]
-    fn changes_made_at_the_same_moment_are_all_kept() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn changes_made_at_the_same_moment_are_all_kept() {
         const WRITERS: usize = 12;
         let folder = tempfile::tempdir().expect("a folder");
+        let turns = turns(&folder);
         let path = folder.path().join("config.toml");
         std::fs::write(&path, "# mine\n[cli]\napproval = \"ask\"\n").expect("written");
 
-        let start = std::sync::Barrier::new(WRITERS);
-        std::thread::scope(|scope| {
-            for writer in 0..WRITERS {
-                let (path, start) = (&path, &start);
-                scope.spawn(move || {
-                    let name = format!("server-{writer}");
-                    start.wait();
-                    apply(
-                        path,
-                        &[
-                            Edit::set(["providers", name.as_str(), "type"], "openai-compatible"),
-                            Edit::set(["providers", name.as_str(), "model"], "m"),
-                            Edit::set(
-                                ["providers", name.as_str(), "base_url"],
-                                "http://localhost:1/v1",
-                            ),
-                        ],
-                    )
-                    .expect("each change is made");
-                });
+        let writers = (0..WRITERS).map(|writer| {
+            let (turns, path) = (turns.clone(), path.clone());
+            async move {
+                let name = format!("server-{writer}");
+                apply(
+                    &turns,
+                    &path,
+                    &[
+                        Edit::set(["providers", name.as_str(), "type"], "openai-compatible"),
+                        Edit::set(["providers", name.as_str(), "model"], "m"),
+                        Edit::set(
+                            ["providers", name.as_str(), "base_url"],
+                            "http://localhost:1/v1",
+                        ),
+                    ],
+                )
+                .await
+                .expect("each change is made")
             }
         });
+        let notes = futures::future::join_all(writers).await;
 
+        assert!(notes.iter().all(Option::is_none), "{notes:?}");
         let after = std::fs::read_to_string(&path).expect("written");
         for writer in 0..WRITERS {
             assert!(
@@ -466,16 +590,123 @@ approval = "ask"   # changed my mind twice
         assert!(after.starts_with("# mine\n"), "{after}");
     }
 
+    /// Another process holds the file and does not let go. The change is
+    /// refused after a wait that ends, and the file is as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_held_by_another_process_is_not_waited_for_without_end() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let turns = turns(&folder);
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE).expect("written");
+        let path = path.canonicalize().expect("it is there");
+        let _elsewhere = held_elsewhere(&turns, &path);
+
+        let refused = apply(&turns, &path, &[Edit::set(["cli", "approval"], "auto")])
+            .await
+            .expect_err("the change is not made");
+
+        let said = refused.to_string();
+        assert!(
+            said.contains("is being changed by another acton-ai process"),
+            "{said}"
+        );
+        assert!(said.contains("Nothing was changed"), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).expect("there"), FILE);
+    }
+
+    /// Let go in time, the file is changed.
+    #[tokio::test]
+    async fn a_file_let_go_in_time_is_changed() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let turns = turns(&folder);
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE).expect("written");
+        let path = path.canonicalize().expect("it is there");
+        let elsewhere = held_elsewhere(&turns, &path);
+
+        let edits = [Edit::set(["cli", "approval"], "auto")];
+        let change = apply(&turns, &path, &edits);
+        let let_go = async move {
+            tokio::task::yield_now().await;
+            drop(elsewhere);
+        };
+        let (note, ()) = tokio::join!(change, let_go);
+
+        assert_eq!(note.expect("changed"), None);
+        assert!(std::fs::read_to_string(&path)
+            .expect("there")
+            .contains("approval = \"auto\""));
+    }
+
+    /// With nowhere to keep a lock the change is still made, and says that
+    /// it had no turn.
+    #[tokio::test]
+    async fn a_change_with_no_lock_to_take_is_made_and_says_so() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("config.toml");
+        // A file stands where the folder of locks would go.
+        let blocked = folder.path().join("blocked");
+        std::fs::write(&blocked, b"").expect("written");
+
+        for turns in [
+            Turns(Ok(blocked.join("locks"))),
+            Turns(Err("no data directory".to_string())),
+        ] {
+            let note = apply(&turns, &path, &[Edit::set(["cli", "approval"], "deny")])
+                .await
+                .expect("the change is made")
+                .expect("and says it had no lock");
+            assert!(note.starts_with("Saved without a lock"), "{note}");
+        }
+        assert!(path.exists());
+    }
+
+    /// A link planted where the lock file goes is not followed: nothing is
+    /// created at its target.
     #[cfg(unix)]
-    #[test]
-    fn a_file_reached_through_a_link_is_changed_where_it_lives() {
+    #[tokio::test]
+    async fn a_link_planted_as_the_lock_file_is_not_followed() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let turns = turns(&folder);
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE).expect("written");
+        let path = path.canonicalize().expect("it is there");
+        let lock = {
+            let file = held_elsewhere(&turns, &path);
+            drop(file);
+            std::fs::read_dir(turns.0.as_ref().expect("a folder"))
+                .expect("listed")
+                .flatten()
+                .next()
+                .expect("the lock file")
+                .path()
+        };
+        let target = folder.path().join("somebody-elses-file");
+        std::fs::remove_file(&lock).expect("removed");
+        std::os::unix::fs::symlink(&target, &lock).expect("a link");
+
+        let note = apply(&turns, &path, &[Edit::set(["cli", "approval"], "auto")])
+            .await
+            .expect("the change is made");
+
+        assert!(!target.exists(), "nothing was made at the link's target");
+        assert!(note.is_some_and(|note| note.starts_with("Saved without a lock")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_reached_through_a_link_is_changed_where_it_lives() {
+        let locks = tempfile::tempdir().expect("a folder");
+        let turns = turns(&locks);
         let folder = tempfile::tempdir().expect("a folder");
         let real = folder.path().join("dotfiles.toml");
         let link = folder.path().join("config.toml");
         std::fs::write(&real, FILE).expect("the person's file");
         std::os::unix::fs::symlink(&real, &link).expect("a link");
 
-        apply(&link, &[Edit::set(["cli", "approval"], "auto")]).expect("changes it");
+        apply(&turns, &link, &[Edit::set(["cli", "approval"], "auto")])
+            .await
+            .expect("changes it");
 
         assert!(std::fs::symlink_metadata(&link)
             .expect("still there")
