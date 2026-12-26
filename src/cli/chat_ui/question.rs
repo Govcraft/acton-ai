@@ -13,11 +13,11 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::text::{Line, Tone};
+use crate::approval::desk::Answer;
 use crate::approval::{
     call_parts, fields_text, make_safe, question_fields, ChangeKind, ChangeRow, Extent, Limits,
     QuestionParts, Showing,
 };
-use crate::cli::approval::Answer;
 use crate::policy::ToolInvocation;
 
 /// What the person is shown: every argument of the call, by name.
@@ -332,6 +332,7 @@ mod tests {
             tool_call_id: "call_1".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            conversation: None,
             agent: None,
             delegated_by: None,
         }

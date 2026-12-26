@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use crate::cli::approval::{ApprovalRules, Approvals};
+use crate::approval::desk::{ApprovalRules, Approvals};
 use crate::cli::error::CliError;
 use crate::config::{ApprovalMode, CliFileConfig};
 
