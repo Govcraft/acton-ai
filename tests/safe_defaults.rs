@@ -7,7 +7,10 @@
 
 mod mock_llm;
 
-use acton_ai::approval::{make_safe, needs_approval, question_parts, refusal, ChangeKind};
+use acton_ai::approval::{
+    call_parts, make_safe, needs_approval, question_parts, refusal, ChangeKind, Extent, Limits,
+    Showing,
+};
 use acton_ai::config::ActonAIConfig;
 use acton_ai::policy::ToolPolicy;
 use acton_ai::prelude::*;
@@ -506,4 +509,104 @@ fn a_file_write_says_it_replaces_the_file() {
     .expect("a change");
     assert!(emptied.replaces_file);
     assert!(emptied.rows.is_empty());
+}
+
+#[test]
+fn a_call_says_whether_all_of_it_is_shown() {
+    let limits = Limits::default();
+    let parts =
+        |arguments: &serde_json::Value, extent| call_parts("t\nool", arguments, extent, &limits);
+
+    let small = json!({"command": "ls"});
+    for extent in [Extent::Short, Extent::Whole] {
+        let shown = parts(&small, extent);
+        assert_eq!((shown.showing, shown.long), (Showing::All, false));
+        assert_eq!(shown.tool, "t ool");
+        assert!(shown.fields[0].cut.is_none());
+    }
+
+    // Long, in a value, in a row and in the number of rows.
+    let content: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+    for long in [
+        json!({"command": "x".repeat(3_000)}),
+        json!({"path": "a", "content": "x".repeat(500)}),
+        json!({"path": "a", "content": content}),
+    ] {
+        let short = parts(&long, Extent::Short);
+        assert_eq!((short.showing, short.long), (Showing::Shortened, true));
+        let whole = parts(&long, Extent::Whole);
+        assert_eq!((whole.showing, whole.long), (Showing::All, true));
+        assert!(whole.fields.iter().all(|field| field.cut.is_none()));
+        assert!(whole.change.is_none_or(|change| change.whole));
+    }
+
+    // Too long to show in full, whatever is asked. Never passed for whole.
+    let huge = json!({"command": "x".repeat(200_000)});
+    for extent in [Extent::Short, Extent::Whole] {
+        let shown = parts(&huge, extent);
+        assert_eq!(shown.showing, Showing::TooLong { bytes: 200_007 });
+        let cut = shown.fields[0].cut.as_ref().expect("its two ends");
+        assert_eq!((cut.hidden, cut.total), (198_000, 200_000));
+        assert_eq!((cut.start.len(), cut.end.len()), (1_500, 500));
+    }
+}
+
+#[test]
+fn a_front_end_chooses_where_a_call_is_cut() {
+    let content: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+    let mut limits = Limits::default();
+    limits.rows = 3;
+    limits.tail_rows = 1;
+    limits.value_chars = 4;
+    limits.value_tail_chars = 9; // More than there is room for.
+    let shown = call_parts(
+        "write_file",
+        &json!({"path": "abcdefgh", "content": content}),
+        Extent::Short,
+        &limits,
+    );
+    let cut = shown.fields[0].cut.as_ref().expect("cut");
+    assert_eq!((cut.start.as_str(), cut.end.as_str()), ("", "efgh"));
+
+    let change = shown.change.expect("a change");
+    let rows: Vec<&str> = change.rows.iter().map(|row| row.text.as_str()).collect();
+    assert_eq!(
+        rows,
+        [
+            "line 1",
+            "line 2",
+            "[... 297 of 300 lines not shown ...]",
+            "line 300"
+        ]
+    );
+    // The counts are of the change, not of the rows that are left.
+    assert_eq!(
+        (change.added, change.removed, change.left_out),
+        (300, 0, 297)
+    );
+}
+
+#[test]
+fn a_change_that_cannot_be_seen_is_said_to_be_one() {
+    let looks_the_same = |old: &str, new: &str| {
+        question_parts(&call(
+            "edit_file",
+            json!({"path": "a", "old_string": old, "new_string": new}),
+        ))
+        .change
+        .expect("a change")
+        .looks_the_same
+    };
+    // A tab for a space, a space at the end, the last line break, one
+    // unseen character for another, a no-break space.
+    assert!(looks_the_same("\tbuild\n", " build\n"));
+    assert!(looks_the_same("a\n", "a  \n"));
+    assert!(looks_the_same("a", "a\n"));
+    assert!(looks_the_same("a\u{200B}b\n", "a\u{3164}b\n"));
+    assert!(looks_the_same("a b\n", "a\u{A0}b\n"));
+    // These can be seen, or are no change of a line at all.
+    assert!(!looks_the_same("  a\n", "    a\n"));
+    assert!(!looks_the_same("ab\n", "a\u{200B}b\n"));
+    assert!(!looks_the_same("a\nb\n", "b\na\n"));
+    assert!(!looks_the_same("", "a\n"));
 }
