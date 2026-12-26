@@ -44,11 +44,12 @@ use super::text::{Line, Tone};
 /// What a line in the input box starts with to be a command.
 pub(crate) const MARK: char = '!';
 
-/// How a note about a command opens in the conversation. The model reads
-/// the note as part of the user's next message; a reader of a stored
-/// session can tell by this line that the message is a command's record.
-pub(crate) const NOTE_OPENING: &str = "[I ran this command in my terminal myself. It is here so \
-     you know what happened; it asks nothing of you.]";
+/// How a note about a command opens in the conversation, inside the lines
+/// [`Conversation::note`](crate::conversation::Conversation::note) puts
+/// around every note. The model reads the note as part of the user's next
+/// message; a reader of a stored session can tell by this line that the
+/// note is a command's record.
+pub(crate) const NOTE_OPENING: &str = "I ran this command in my terminal myself.";
 
 /// The most the model is given of a command's output, in bytes of whole
 /// lines, however large its window is.
@@ -104,6 +105,62 @@ const TAKEOVERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
 /// The programs asked for paging, which wait for keys the chat keeps.
 #[cfg(unix)]
 const PAGERS: [&str; 4] = ["PAGER", "GIT_PAGER", "MANPAGER", "SYSTEMD_PAGER"];
+
+/// Where the person's command is handed to a shell that is told to set the
+/// pagers first.
+#[cfg(unix)]
+const COMMAND_VARIABLE: &str = "ACTON_AI_COMMAND";
+
+/// What such a shell is asked to run: the pagers set to `cat`, then the
+/// command as it was typed.
+///
+/// A shell's startup files run before anything it is asked to do. zsh reads
+/// `~/.zshenv` for every command, and an `export PAGER=less` there undoes a
+/// pager set in the environment the shell starts with. Set here, after
+/// those files, it holds. The command is not written into this line, where
+/// its quotes, comments and line breaks would have to be quoted again: the
+/// shell reads it from [`COMMAND_VARIABLE`], takes that out of the
+/// environment so that nothing the command starts is handed it, and runs
+/// it whole.
+#[cfg(unix)]
+const SETS_PAGERS_THEN_RUNS: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
+     SYSTEMD_PAGER=cat; __acton_ai_command=$ACTON_AI_COMMAND; unset ACTON_AI_COMMAND; \
+     eval \"$__acton_ai_command\"";
+
+/// The same in fish, which sets and unsets variables in its own words.
+#[cfg(unix)]
+const SETS_PAGERS_THEN_RUNS_IN_FISH: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
+     SYSTEMD_PAGER=cat; set -l __acton_ai_command $ACTON_AI_COMMAND; set -e ACTON_AI_COMMAND; \
+     eval $__acton_ai_command";
+
+/// The shells that read [`SETS_PAGERS_THEN_RUNS`] as meant. Any other but
+/// fish is given the command alone, with the pagers set only in what it
+/// starts with.
+#[cfg(unix)]
+const READS_THAT: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
+
+/// The program that runs the person's commands.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Interpreter {
+    /// The program. The person's own shell when there is none.
+    program: Option<std::ffi::OsString>,
+    /// Variables it starts with, besides this process's own.
+    vars: Vec<(String, String)>,
+}
+
+impl Interpreter {
+    fn program(&self) -> std::ffi::OsString {
+        let (named, usual) = if cfg!(unix) {
+            ("SHELL", "/bin/sh")
+        } else {
+            ("COMSPEC", "cmd.exe")
+        };
+        self.program
+            .clone()
+            .or_else(|| std::env::var_os(named).filter(|shell| !shell.is_empty()))
+            .unwrap_or_else(|| usual.into())
+    }
+}
 
 /// How many bytes of one command's output the model is given, when the
 /// messages of a request may hold `window` tokens. A model whose window is
@@ -256,6 +313,8 @@ struct Shell {
     screen: Option<OutboundEnvelope>,
     /// Where commands start: the chat's working directory.
     dir: Option<PathBuf>,
+    /// What runs them.
+    interpreter: Interpreter,
     running: Option<Running>,
 }
 
@@ -434,7 +493,19 @@ pub(crate) async fn start(
     screen: &ActorHandle,
     dir: Option<PathBuf>,
 ) -> ActorHandle {
+    start_with(runtime, screen, dir, Interpreter::default()).await
+}
+
+/// Starts the shell like [`start`], with `interpreter` running its
+/// commands.
+async fn start_with(
+    runtime: &mut ActorRuntime,
+    screen: &ActorHandle,
+    dir: Option<PathBuf>,
+    interpreter: Interpreter,
+) -> ActorHandle {
     let mut shell = runtime.new_actor::<Shell>();
+    shell.model.interpreter = interpreter;
     shell.model.screen = Some(shell.handle().create_envelope(Some(screen.reply_address())));
     shell.model.dir = dir;
 
@@ -445,7 +516,13 @@ pub(crate) async fn start(
         if actor.model.running.is_some() {
             return refused(screen, run, "another command is still running".to_string());
         }
-        let (command, output) = match launch(&run.command, actor.model.dir.as_deref(), run.room) {
+        let launched = launch(
+            &run.command,
+            &actor.model.interpreter,
+            actor.model.dir.as_deref(),
+            run.room,
+        );
+        let (command, output) = match launched {
             Ok(started) => started,
             Err(error) => return refused(screen, run, error.to_string()),
         };
@@ -714,10 +791,12 @@ impl Output {
 /// Starts `command` in the person's shell.
 fn launch(
     command: &str,
+    interpreter: &Interpreter,
     dir: Option<&Path>,
     room: (u16, u16),
 ) -> io::Result<(RunningCommand, Output)> {
-    let mut shell = shell_running(command);
+    let mut shell = shell_running(command, interpreter);
+    shell.envs(interpreter.vars.iter().map(|(name, value)| (name, value)));
     // Nobody can type to it: the keys are the chat's.
     shell.stdin(Stdio::null());
     if let Some(dir) = dir {
@@ -725,6 +804,8 @@ fn launch(
     }
     #[cfg(unix)]
     {
+        // For what the shell's startup files run, and for a shell that is
+        // not asked to set them itself.
         for pager in PAGERS {
             shell.env(pager, "cat");
         }
@@ -750,22 +831,28 @@ fn launch(
 
 /// The person's own shell, asked to run `command`.
 #[cfg(unix)]
-fn shell_running(command: &str) -> Command {
-    let shell = std::env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let mut shell = Command::new(shell);
-    shell.arg("-c").arg(command);
+fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
+    let program = interpreter.program();
+    let asked = match Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+    {
+        Some("fish") => Some(SETS_PAGERS_THEN_RUNS_IN_FISH),
+        Some(name) if READS_THAT.contains(&name) => Some(SETS_PAGERS_THEN_RUNS),
+        _ => None,
+    };
+    let mut shell = Command::new(program);
+    match asked {
+        Some(asked) => shell.arg("-c").arg(asked).env(COMMAND_VARIABLE, command),
+        None => shell.arg("-c").arg(command),
+    };
     shell
 }
 
 /// The command interpreter, asked to run `command` as it was typed.
 #[cfg(windows)]
-fn shell_running(command: &str) -> Command {
-    let shell = std::env::var_os("COMSPEC")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "cmd.exe".into());
-    let mut shell = Command::new(shell);
+fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
+    let mut shell = Command::new(interpreter.program());
     // Passed as written. The usual quoting of arguments is not the
     // interpreter's own, and would change what the person typed.
     shell.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
@@ -827,6 +914,74 @@ impl Takeover {
     }
 }
 
+/// A line with what it struck over itself turned into the looks that
+/// stands for.
+///
+/// `man` and its kin write for a printer: a letter, a backspace and the
+/// same letter again is bold, and an underscore, a backspace and a letter
+/// is underlined. Read without the backspaces those come out as doubled
+/// letters. Here each pair becomes one letter in bold or underlined, which
+/// the model is given as the plain letter. Any other letter written over
+/// another takes its place.
+fn overstruck(line: &str) -> std::borrow::Cow<'_, str> {
+    const BACK: char = '\u{8}';
+    if !line.contains(BACK) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Look {
+        Plain,
+        Bold,
+        Under,
+    }
+    let mut cells: Vec<(char, Look)> = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != BACK {
+            cells.push((c, Look::Plain));
+            continue;
+        }
+        // A backspace with nothing before or after it moves nothing.
+        if cells.is_empty() {
+            continue;
+        }
+        let Some(over) = chars.next_if(|&next| next != BACK) else {
+            continue;
+        };
+        let Some(under) = cells.pop() else { continue };
+        cells.push(match (under.0, over) {
+            (was, now) if was == now => (now, Look::Bold),
+            ('_', now) => (now, Look::Under),
+            (was, '_') => (was, Look::Under),
+            (_, now) => (now, under.1),
+        });
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut look = Look::Plain;
+    for (c, wanted) in cells {
+        if wanted != look {
+            out.push_str(match look {
+                Look::Bold => "\u{1b}[22m",
+                Look::Under => "\u{1b}[24m",
+                Look::Plain => "",
+            });
+            out.push_str(match wanted {
+                Look::Bold => "\u{1b}[1m",
+                Look::Under => "\u{1b}[4m",
+                Look::Plain => "",
+            });
+            look = wanted;
+        }
+        out.push(c);
+    }
+    out.push_str(match look {
+        Look::Bold => "\u{1b}[22m",
+        Look::Under => "\u{1b}[24m",
+        Look::Plain => "",
+    });
+    std::borrow::Cow::Owned(out)
+}
+
 /// Turns what a command writes into lines, as the bytes arrive.
 #[derive(Debug, Default)]
 struct Reader {
@@ -847,7 +1002,10 @@ impl Reader {
         let mut lines = Vec::new();
         while let Some(end) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=end).collect();
-            lines.push(self.shown.line(line.trim_end_matches('\n'), Tone::Plain));
+            lines.push(
+                self.shown
+                    .line(&overstruck(line.trim_end_matches('\n')), Tone::Plain),
+            );
         }
         // A progress bar rewrites one line for as long as it runs. What a
         // carriage return has written over can go, once the look it left
@@ -860,7 +1018,7 @@ impl Reader {
         }
         if self.partial.len() > LINE_MAX {
             let line = std::mem::take(&mut self.partial);
-            lines.push(self.shown.line(&line, Tone::Plain));
+            lines.push(self.shown.line(&overstruck(&line), Tone::Plain));
         }
         (lines, self.preview())
     }
@@ -873,12 +1031,15 @@ impl Reader {
             self.undecoded.clear();
         }
         let partial = std::mem::take(&mut self.partial);
-        let line = self.shown.line(&partial, Tone::Plain);
+        let line = self.shown.line(&overstruck(&partial), Tone::Plain);
         (!line.text().is_empty()).then_some(line)
     }
 
     fn preview(&self) -> Option<Line> {
-        let line = self.shown.clone().line(&self.partial, Tone::Plain);
+        let line = self
+            .shown
+            .clone()
+            .line(&overstruck(&self.partial), Tone::Plain);
         (!line.text().trim().is_empty()).then_some(line)
     }
 
@@ -1246,6 +1407,26 @@ mod tests {
     }
 
     #[test]
+    fn letters_struck_over_themselves_are_bold_and_read_once() {
+        let mut reader = Reader::default();
+        // As `man` writes a heading, an option and a word in a sentence.
+        let (lines, _) = reader.read(
+            b"S\x08SE\x08EE\x08E A\x08AL\x08LS\x08SO\x08O\n  _\x08f_\x08i_\x08l_\x08e plain a\x08b\n",
+        );
+        assert_eq!(lines[0].text(), "SEE ALSO");
+        assert!(lines[0].0.iter().all(|span| span.text.trim().is_empty()
+            || matches!(span.tone, Tone::Shown(paint) if paint.bold)));
+        assert_eq!(lines[1].text(), "  file plain b");
+        assert!(lines[1].0.iter().any(|span| span.text == "file"
+            && matches!(span.tone, Tone::Shown(paint) if paint.underline)));
+        // The look ends with the letters it was for.
+        let (lines, _) = reader.read(b"after\n");
+        assert_eq!(lines[0], Line::plain("after"));
+        // A stray backspace is nothing.
+        assert_eq!(overstruck("\u{8}a\u{8}"), "a");
+    }
+
+    #[test]
     fn one_enormous_line_is_cut() {
         let mut transcript = Transcript::default();
         transcript.push(&"é".repeat(NOTE_LINE));
@@ -1334,9 +1515,38 @@ mod tests {
         /// As [`started`], with a screen that never says it has shown
         /// what it was sent when `busy`.
         async fn started_with(runtime: &mut ActorRuntime, busy: bool) -> Started {
+            // A shell that reads no startup file for a command, so what
+            // this machine's own files set changes nothing here.
+            started_in(runtime, busy, interpreter("/bin/sh", &[])).await
+        }
+
+        fn interpreter(program: &str, vars: &[(&str, &str)]) -> Interpreter {
+            Interpreter {
+                program: Some(program.into()),
+                vars: vars
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            }
+        }
+
+        /// The shell `name` on this machine, when it is installed.
+        fn installed(name: &str) -> Option<String> {
+            ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+                .iter()
+                .map(|dir| format!("{dir}/{name}"))
+                .find(|path| Path::new(path).exists())
+        }
+
+        async fn started_in(
+            runtime: &mut ActorRuntime,
+            busy: bool,
+            interpreter: Interpreter,
+        ) -> Started {
             let (screen, saw) = watcher(runtime, busy).await;
             let dir = tempfile::tempdir().expect("a directory");
-            let shell = start(runtime, &screen, Some(dir.path().to_path_buf())).await;
+            let dir_path = Some(dir.path().to_path_buf());
+            let shell = start_with(runtime, &screen, dir_path, interpreter).await;
             Started { shell, saw, dir }
         }
 
@@ -1427,6 +1637,86 @@ mod tests {
             assert_eq!(finished.ending, Ending::Stopped);
             assert!(
                 finished.note.contains("started\n[I stopped it"),
+                "{}",
+                finished.note
+            );
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        /// What a command sees of the pagers and of itself, in each shell.
+        const AS_TYPED: &str = "echo \"two  spaces\" # and a comment\necho $PAGER-$GIT_PAGER-$MANPAGER-$SYSTEMD_PAGER\nenv | grep -c ACTON_AI_COMMAND\nexit 3";
+
+        #[tokio::test]
+        async fn a_pager_set_by_a_startup_file_does_not_outlast_the_chat_s_own() {
+            let Some(zsh) = installed("zsh") else {
+                eprintln!("skipped: zsh is not installed");
+                return;
+            };
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            // zsh reads this for every command, after it has started.
+            let home = tempfile::tempdir().expect("a directory");
+            std::fs::write(
+                home.path().join(".zshenv"),
+                "export PAGER=less GIT_PAGER=less MANPAGER=less SYSTEMD_PAGER=less\n",
+            )
+            .expect("a startup file");
+            let zdotdir = home.path().to_string_lossy().into_owned();
+            let started = started_in(
+                &mut runtime,
+                false,
+                interpreter(&zsh, &[("ZDOTDIR", &zdotdir)]),
+            )
+            .await;
+
+            let (_id, mut finished) = run(&started.shell, AS_TYPED).await;
+            let finished = finished.recv().await.expect("an outcome");
+
+            assert!(
+                finished.note.contains("\ncat-cat-cat-cat\n"),
+                "{}",
+                finished.note
+            );
+            // And the command ran as it was typed.
+            assert!(
+                finished.note.contains("\ntwo  spaces\n"),
+                "{}",
+                finished.note
+            );
+            assert_eq!(finished.ending, Ending::Exited(Some(3)));
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn each_known_shell_runs_the_command_as_typed_with_the_pagers_set() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            for name in ["sh", "bash", "zsh", "fish"] {
+                let Some(shell) = installed(name) else {
+                    eprintln!("skipped: {name} is not installed");
+                    continue;
+                };
+                let started = started_in(&mut runtime, false, interpreter(&shell, &[])).await;
+                let (_id, mut finished) = run(&started.shell, AS_TYPED).await;
+                let finished = finished.recv().await.expect("an outcome");
+                let note = &finished.note;
+                assert!(note.contains("\ncat-cat-cat-cat\n"), "{name}: {note}");
+                // What the command starts is not handed the command.
+                assert!(note.contains("\ncat-cat-cat-cat\n0\n"), "{name}: {note}");
+                assert!(note.contains("\ntwo  spaces\n"), "{name}: {note}");
+                assert_eq!(finished.ending, Ending::Exited(Some(3)), "{name}");
+            }
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        #[tokio::test]
+        async fn a_shell_that_is_not_known_is_given_the_command_alone() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            // `echo` stands for a shell of another kind: it is asked to run
+            // `-c` and the command, and says so.
+            let started = started_in(&mut runtime, false, interpreter("/bin/echo", &[])).await;
+            let (_id, mut finished) = run(&started.shell, "ls 'a b'").await;
+            let finished = finished.recv().await.expect("an outcome");
+            assert!(
+                finished.note.contains("\n-c ls 'a b'\n"),
                 "{}",
                 finished.note
             );
