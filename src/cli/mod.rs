@@ -17,6 +17,7 @@ mod project_memory;
 mod redact;
 mod run_record;
 pub mod runtime;
+mod session_lock;
 pub(crate) mod settings;
 pub mod stopping;
 pub mod trust;

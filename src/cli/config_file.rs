@@ -84,6 +84,10 @@ pub(crate) fn apply(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
     // the link with a file would quietly detach it from whatever keeps the
     // person's dotfiles.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Held from the read to the write. Two chats that save at the same
+    // moment take turns, so the second reads what the first wrote and
+    // neither change is lost.
+    let _turn = turn_at(&path);
     let before = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -100,6 +104,32 @@ pub(crate) fn apply(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
         return Ok(());
     }
     replace(&path, &after, before.is_some())
+}
+
+/// Waits for this process's turn to change the file at `path`, and holds
+/// it until the returned file is dropped.
+///
+/// The lock is on a file of its own, named after the path and kept in the
+/// machine's temporary directory: the configuration is replaced whole when
+/// it is written, so a lock on it would be on a file that is gone, and
+/// nothing is left beside the configuration. Whoever holds the turn only
+/// reads, edits and replaces one file, and the system lets go of the lock
+/// when a process ends, so the wait is short.
+///
+/// `None` when the lock cannot be had for a reason of the machine's. The
+/// change is then made as it would be without one.
+fn turn_at(path: &Path) -> Option<std::fs::File> {
+    let directory = std::env::temp_dir().join("acton-ai-config-locks");
+    std::fs::create_dir_all(&directory).ok()?;
+    let name = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(format!("{}.lock", &name.as_str()[..32])))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// The text of a file after `edits`, or why they cannot be made.
@@ -391,6 +421,49 @@ approval = "ask"   # changed my mind twice
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(others, [std::ffi::OsString::from("config.toml")]);
+    }
+
+    /// Many writers at once, each changing a key of its own. Every change
+    /// is in the file at the end: none read the file before another wrote
+    /// and then wrote over it.
+    #[test]
+    fn changes_made_at_the_same_moment_are_all_kept() {
+        const WRITERS: usize = 12;
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, "# mine\n[cli]\napproval = \"ask\"\n").expect("written");
+
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let name = format!("server-{writer}");
+                    start.wait();
+                    apply(
+                        path,
+                        &[
+                            Edit::set(["providers", name.as_str(), "type"], "openai-compatible"),
+                            Edit::set(["providers", name.as_str(), "model"], "m"),
+                            Edit::set(
+                                ["providers", name.as_str(), "base_url"],
+                                "http://localhost:1/v1",
+                            ),
+                        ],
+                    )
+                    .expect("each change is made");
+                });
+            }
+        });
+
+        let after = std::fs::read_to_string(&path).expect("written");
+        for writer in 0..WRITERS {
+            assert!(
+                after.contains(&format!("[providers.server-{writer}]")),
+                "writer {writer} was lost:\n{after}"
+            );
+        }
+        assert!(after.starts_with("# mine\n"), "{after}");
     }
 
     #[cfg(unix)]

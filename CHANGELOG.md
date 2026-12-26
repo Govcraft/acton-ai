@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Several chats can run side by side. A session is open in one process at a
+  time: a second `acton-ai chat` in a project whose chat is open in another
+  terminal gets the project's next chat (`api-2` beside `api`) and says so,
+  and a project can now have several chats. With none open, `chat` continues
+  the one used last. The row at the bottom of a chat starts with the
+  session's name. See
+  [Several chats at once](docs/reference/cli.md#chat).
 - `/settings` in a chat lists the settings it runs with and where each value
   came from: a flag, the environment, the configuration file or the default.
   An API key is never shown. A setting is changed from the list or in one
@@ -627,6 +634,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A session that is open in another process is refused when it is asked for
+  by name: `chat --session NAME`, `run-job --session NAME` and `session
+  delete NAME` say that it is open in another terminal instead of writing
+  into it. Before, two processes could mix their turns in one history.
+  Chats started at the same moment in a project with no chat used to share
+  one session and now each get their own.
+- The session database is at schema version 8, which lets a project have
+  more than one chat. No table or column changed, and the upgrade happens on
+  first use. An older `acton-ai` can still open the database while every
+  project in it has one chat. Once a project has two, an older version
+  refuses to start any command that opens the database, with a schema error
+  that names `sessions.project`, before it reads or writes anything. Upgrade
+  it, or delete the extra chats with `session delete`.
+- Two saves to the configuration file made at the same moment, from two
+  chats or two `settings set` commands, now take turns, so neither is lost.
 - **Breaking:** `ProviderType::ollama()` returns the new
   `ProviderType::Ollama` variant, and `ProviderConfig::ollama` and
   `ActonAIBuilder::ollama_at` build the client for Ollama's own API. Its

@@ -554,12 +554,8 @@ pub async fn execute<'a>(
     // before there is an answer on stdout for the failure to follow.
     let session = match &args.session {
         None => None,
-        Some(name) => match rt.connection().await {
-            Ok(connection) => Some(Session {
-                name,
-                connection,
-                clock: rt,
-            }),
+        Some(name) => match Session::open(name, rt).await {
+            Ok(session) => Some(session),
             Err(error) => {
                 // The failure to report is the database's.
                 let _ = plan.rt.shutdown().await;
@@ -742,6 +738,42 @@ struct Session<'a> {
     connection: libsql::Connection,
     /// Where the time a session was last used is read from.
     clock: &'a CliRuntime,
+    /// Keeps a chat, or another run, out of the session until this run
+    /// has saved to it. `None` where the machine cannot lock a file.
+    _lock: Option<crate::cli::session_lock::SessionLock>,
+}
+
+impl<'a> Session<'a> {
+    /// Takes the session for this run and opens its database.
+    ///
+    /// A session that a chat or another run has open is refused: two
+    /// writers would mix their turns in one history.
+    async fn open(name: &'a str, rt: &'a CliRuntime) -> Result<Self, CliError> {
+        use crate::cli::session_lock::Claim;
+
+        let lock = match rt.session_locks().claim(name) {
+            Claim::Held(lock) => Some(lock),
+            Claim::OpenElsewhere => {
+                return Err(crate::cli::chat_session::open_elsewhere(
+                    name,
+                    &crate::cli::program_name(),
+                ))
+            }
+            Claim::Unprotected(why) => {
+                tracing::warn!(
+                    session = name,
+                    "the session is not kept to one process: {why}"
+                );
+                None
+            }
+        };
+        Ok(Self {
+            name,
+            connection: rt.connection().await?,
+            clock: rt,
+            _lock: lock,
+        })
+    }
 }
 
 impl Session<'_> {

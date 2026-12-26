@@ -12,6 +12,7 @@
 
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
+use crate::cli::session_lock::{Claim, SessionLock, SessionLocks};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
     CreateSession, ListSessions, LoadConversationHistory, NewProjectSession, OpenProjectSession,
@@ -86,6 +87,58 @@ pub(crate) struct OpenedSession {
     pub(crate) created: bool,
     /// Whether the session is the chat of the project the command runs in.
     pub(crate) of_project: bool,
+    /// The project's chats that were passed over because they are open in
+    /// another terminal, in the order they were tried.
+    pub(crate) open_elsewhere: Vec<String>,
+    /// The project's other chats, the one used last first. Those open
+    /// elsewhere are among them.
+    pub(crate) others: Vec<String>,
+}
+
+/// A session this process has open, and what keeps another process out of
+/// it for as long as this is held.
+#[derive(Debug)]
+pub(crate) struct Held {
+    /// The session.
+    pub(crate) session: OpenedSession,
+    /// The lock on it. `None` when it could not be taken for a reason of
+    /// the machine's, which `unprotected` gives.
+    pub(crate) lock: Option<SessionLock>,
+    /// Why the session is not protected from a second process, when it is
+    /// not.
+    pub(crate) unprotected: Option<String>,
+}
+
+impl Held {
+    /// The session held, or its name when another process has it.
+    fn of(session: OpenedSession, claim: Claim) -> Result<Self, String> {
+        match claim {
+            Claim::Held(lock) => Ok(Self {
+                session,
+                lock: Some(lock),
+                unprotected: None,
+            }),
+            Claim::Unprotected(why) => Ok(Self {
+                session,
+                lock: None,
+                unprotected: Some(why),
+            }),
+            Claim::OpenElsewhere => Err(session.name),
+        }
+    }
+}
+
+/// How many of a project's chats a start passes over before it gives up.
+/// Each one is a chat open in another terminal.
+const MOST_PASSED_OVER: usize = 64;
+
+/// The refusal for a session that was asked for by name and is open in
+/// another process.
+pub(crate) fn open_elsewhere(name: &str, program: &str) -> CliError {
+    CliError::request(format!(
+        "session '{name}' is open in another terminal, and a session takes one writer at a \
+         time. Close it there, or start another one here: {program} chat --session NAME --create"
+    ))
 }
 
 impl OpenedSession {
@@ -106,6 +159,8 @@ impl OpenedSession {
             system_prompt: session.system_prompt,
             created,
             of_project,
+            open_elsewhere: Vec::new(),
+            others: Vec::new(),
         }
     }
 }
@@ -183,45 +238,84 @@ pub(crate) async fn touch(store: &ActorHandle, name: &str) -> Result<(), CliErro
     Ok(())
 }
 
-/// Opens the session `choice` names, creating it where `choice` allows.
+/// Opens the session `choice` names for this process alone, creating it
+/// where `choice` allows.
 ///
 /// `system_prompt` is what a session created here runs under. A session that
 /// already exists keeps the prompt it was created with.
 ///
+/// A session is open in one process at a time. A named session that
+/// another process has open is refused. A project's chat that is open
+/// elsewhere is passed over for the project's next one, which is created
+/// when there is none: the answer says which were passed over.
+///
 /// # Errors
 ///
 /// A session-not-found error, naming the sessions there are, when a name
-/// that may not be created is unknown. Otherwise whatever kept the store
-/// from answering.
+/// that may not be created is unknown. A refusal when the named session is
+/// open elsewhere. Otherwise whatever kept the store from answering.
 pub(crate) async fn open(
     store: &ActorHandle,
+    locks: &SessionLocks,
     choice: &SessionChoice,
     project: &Project,
     system_prompt: &str,
-) -> Result<OpenedSession, CliError> {
+) -> Result<Held, CliError> {
     match choice {
         SessionChoice::Project => {
-            let opened = store
-                .ask_with_timeout(
-                    OpenProjectSession {
-                        request: NewProjectSession {
-                            project: project.key(),
-                            preferred_name: project.session_name(),
-                            agent_id: AgentId::new(),
-                            system_prompt: Some(system_prompt.to_string()),
+            // Which chat is free is known by the locks, and which chats
+            // there are by the store. The store is asked for one that is
+            // not among those found locked, and the lock then settles
+            // whether this process has it: another may have taken it in
+            // between, and then the store is asked again.
+            let mut open_elsewhere = Vec::new();
+            while open_elsewhere.len() < MOST_PASSED_OVER {
+                let opened = store
+                    .ask_with_timeout(
+                        OpenProjectSession {
+                            request: NewProjectSession {
+                                project: project.key(),
+                                preferred_name: project.session_name(),
+                                agent_id: AgentId::new(),
+                                system_prompt: Some(system_prompt.to_string()),
+                                open_elsewhere: open_elsewhere.clone(),
+                            },
                         },
-                    },
-                    STORE_REPLY,
-                )
-                .await
-                .map_err(|error| unanswered("open this project's chat", &error))?
-                .result?;
-            Ok(OpenedSession::found(opened.session, opened.created, true))
+                        STORE_REPLY,
+                    )
+                    .await
+                    .map_err(|error| unanswered("open this project's chat", &error))?
+                    .result?;
+                let claim = locks.claim(&opened.session.name);
+                let session = OpenedSession {
+                    open_elsewhere: open_elsewhere.clone(),
+                    others: opened.others,
+                    ..OpenedSession::found(opened.session, opened.created, true)
+                };
+                match Held::of(session, claim) {
+                    Ok(held) => return Ok(held),
+                    Err(taken) => open_elsewhere.push(taken),
+                }
+            }
+            Err(CliError::request(format!(
+                "this project has {MOST_PASSED_OVER} chats open in other terminals. Close one, \
+                 or name a session with --session"
+            )))
         }
         SessionChoice::Named {
             name,
             create_if_missing,
         } => {
+            // The lock is on the name, so it is taken before the session
+            // is looked up or made: nothing is created that cannot be had.
+            let claim = locks.claim(name);
+            if matches!(claim, Claim::OpenElsewhere) {
+                return Err(open_elsewhere(name, &crate::cli::program_name()));
+            }
+            let held = |session| {
+                Held::of(session, claim)
+                    .map_err(|taken| open_elsewhere(&taken, &crate::cli::program_name()))
+            };
             let resolved = store
                 .ask_with_timeout(ResolveSession { name: name.clone() }, STORE_REPLY)
                 .await
@@ -229,7 +323,7 @@ pub(crate) async fn open(
                 .result?;
             if let Some(session) = resolved {
                 let of_project = session.project.as_deref() == Some(project.key().as_str());
-                return Ok(OpenedSession::found(session, false, of_project));
+                return held(OpenedSession::found(session, false, of_project));
             }
             if !create_if_missing {
                 let available = list(store)
@@ -251,13 +345,51 @@ pub(crate) async fn open(
                 .await
                 .map_err(|error| unanswered("create the session", &error))?
                 .result?;
-            Ok(OpenedSession {
+            held(OpenedSession {
                 name: name.clone(),
                 conversation_id,
                 system_prompt: Some(system_prompt.to_string()),
                 created: true,
                 of_project: false,
+                open_elsewhere: Vec::new(),
+                others: Vec::new(),
             })
+        }
+    }
+}
+
+/// What to say, in one line, when a plain `chat` did not open the chat a
+/// person would expect: another terminal has it, or the project has more
+/// than one.
+#[must_use]
+pub(crate) fn which_chat_note(opened: &OpenedSession, program: &str) -> Option<String> {
+    if !opened.of_project {
+        return None;
+    }
+    let listed = format!("{program} session list shows them all");
+    match opened.open_elsewhere.as_slice() {
+        [] if opened.others.is_empty() => None,
+        [] => Some(format!(
+            "This project has {} chats. This is '{}', the one used last; {listed}.",
+            opened.others.len() + 1,
+            opened.name
+        )),
+        [one] => Some(format!(
+            "'{one}' is open in another terminal, so this is '{}', {}; {listed}.",
+            opened.name,
+            if opened.created {
+                "a new chat"
+            } else {
+                "the project's next chat"
+            },
+        )),
+        several => {
+            Some(format!(
+            "{} chats of this project are open in other terminals, so this is '{}', {}; {listed}.",
+            several.len(),
+            opened.name,
+            if opened.created { "a new chat" } else { "the project's next chat" },
+        ))
         }
     }
 }
@@ -393,6 +525,8 @@ mod tests {
             system_prompt: None,
             created,
             of_project,
+            open_elsewhere: Vec::new(),
+            others: Vec::new(),
         }
     }
 

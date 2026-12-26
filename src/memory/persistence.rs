@@ -47,7 +47,14 @@ use std::time::Duration;
 /// belongs to no project. It also added the `memory_changes` table, one row
 /// for each time a fact was saved, changed or forgotten. A row there names
 /// its fact without a foreign key, because it has to outlive the fact.
-pub const SCHEMA_VERSION: u32 = 7;
+///
+/// Version 8 lets a project have several chats: the unique index over
+/// `sessions.project` became a plain one. No column changed. A build from
+/// before version 8 that opens such a database puts its unique index back.
+/// That fails, before anything is read, when a project already has two
+/// chats, and otherwise holds until this build makes a project's second
+/// chat, which drops it again.
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The column a compaction summary keeps the count of messages it replaced
 /// in.
@@ -82,11 +89,18 @@ const MEMORY_FACT_COLUMNS: [(&str, &str); 7] = [
 const CREATE_MEMORY_PROJECT_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project)";
 
-/// At most one session is a given project's own chat. Created after the
-/// column is known to exist, so it is not part of [`CREATE_SCHEMA`]: that
-/// batch runs first, against a table an older version may have written.
-const CREATE_SESSION_PROJECT_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS \
-    idx_sessions_project ON sessions(project) WHERE project IS NOT NULL";
+/// Finds a project's chats. Created after the column is known to exist, so
+/// it is not part of [`CREATE_SCHEMA`]: that batch runs first, against a
+/// table an older version may have written.
+const CREATE_SESSION_PROJECT_INDEX: &str = "CREATE INDEX IF NOT EXISTS \
+    idx_sessions_by_project ON sessions(project) WHERE project IS NOT NULL";
+
+/// Up to schema version 7 a project had one chat, and a unique index of
+/// this name held that. A project can have several since version 8, so the
+/// index goes. A build from before version 8 that opens the database puts
+/// it back, which is why it is also dropped before a project's second chat
+/// is made.
+const DROP_ONE_CHAT_PER_PROJECT: &str = "DROP INDEX IF EXISTS idx_sessions_project";
 
 /// SQL statements for schema creation.
 const CREATE_SCHEMA: &str = r"
@@ -530,6 +544,9 @@ async fn ensure_session_project_column(conn: &Connection) -> Result<(), Persiste
         );
     }
 
+    conn.execute(DROP_ONE_CHAT_PER_PROJECT, ())
+        .await
+        .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
     conn.execute(CREATE_SESSION_PROJECT_INDEX, ())
         .await
         .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
@@ -1589,14 +1606,17 @@ pub async fn resolve_session(
     }
 }
 
-/// The session that is a project's own chat, and whether this call made it.
+/// A chat of a project, and whether this call made it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSession {
     /// The session.
     pub session: SessionInfo,
     /// Whether the session was created by this call. `false` when the
-    /// project already had its chat.
+    /// project already had a chat the caller could have.
     pub created: bool,
+    /// The names of the project's other chats, the one used last first.
+    #[serde(default)]
+    pub others: Vec<String>,
 }
 
 /// What a project's chat is to be created with, the first time it is opened.
@@ -1613,6 +1633,10 @@ pub struct NewProjectSession {
     pub agent_id: AgentId,
     /// The system prompt the session runs under, if it has one.
     pub system_prompt: Option<String>,
+    /// Sessions the caller cannot have, because something else has them
+    /// open. None of them is answered with, and when every chat of the
+    /// project is among them a new one is made.
+    pub open_elsewhere: Vec<String>,
 }
 
 /// The first name of `preferred`, `preferred-2`, `preferred-3`, ... that
@@ -1632,44 +1656,76 @@ pub fn free_session_name(preferred: &str, is_taken: impl Fn(&str) -> bool) -> St
         .unwrap_or_else(|| preferred.to_string())
 }
 
-/// Finds the session that is `project`'s own chat.
-pub async fn resolve_project_session(
+/// A project's chats, the one used last first.
+pub async fn project_sessions(
     conn: &Connection,
     project: &str,
-) -> Result<Option<SessionInfo>, PersistenceError> {
+) -> Result<Vec<SessionInfo>, PersistenceError> {
+    const OPERATION: &str = "project_sessions";
     let mut rows = conn
         .query(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
                     s.metadata, s.project
-             FROM sessions s WHERE s.project = ?1",
+             FROM sessions s WHERE s.project = ?1
+             ORDER BY s.last_active DESC, s.created_at DESC, s.name",
             [project.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("resolve_project_session", e.to_string()))?;
+        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?;
 
-    match rows
+    let mut sessions = Vec::new();
+    while let Some(row) = rows
         .next()
         .await
-        .map_err(|e| PersistenceError::query_failed("resolve_project_session", e.to_string()))?
+        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?
     {
-        Some(row) => Ok(Some(parse_session_row(&row)?)),
-        None => Ok(None),
+        sessions.push(parse_session_row(&row)?);
     }
+    Ok(sessions)
 }
 
-/// Opens a project's own chat, creating it the first time.
+/// The chat of `project` used last.
+pub async fn resolve_project_session(
+    conn: &Connection,
+    project: &str,
+) -> Result<Option<SessionInfo>, PersistenceError> {
+    Ok(project_sessions(conn, project).await?.into_iter().next())
+}
+
+/// The chat of a project the caller can have: the one used last that is
+/// not open elsewhere, with the names of the others.
+fn chat_to_have(
+    mut chats: Vec<SessionInfo>,
+    open_elsewhere: &[String],
+) -> Option<(SessionInfo, Vec<String>)> {
+    let at = chats
+        .iter()
+        .position(|chat| !open_elsewhere.contains(&chat.name))?;
+    let chat = chats.remove(at);
+    Some((chat, chats.into_iter().map(|other| other.name).collect()))
+}
+
+/// Opens a chat of a project, creating one when the project has none the
+/// caller can have.
+///
+/// A project's chat that nothing else has open is answered with, the one
+/// used last first. The caller says which are open elsewhere, because that
+/// is known by a lock on the machine and not in the database. When all of
+/// them are, or the project has none, a chat is created under the first
+/// free name of `preferred_name`, `preferred_name-2`, and so on.
 ///
 /// The look and the creation are one transaction that takes the write lock
-/// before it reads. Two processes started in the same project at the same
-/// moment therefore agree: one creates the session and the other finds it.
+/// first, so two processes starting together in a project with no chat are
+/// answered with one chat, not two. Which of them then has it is settled
+/// by the lock: the other asks again with the name among those open
+/// elsewhere.
 ///
 /// # Errors
 ///
-/// Returns [`PersistenceErrorKind::Busy`](super::error::PersistenceErrorKind::Busy)
-/// when another process kept the database busy for longer than
-/// [`BUSY_WAIT`], and a query failure for anything else.
+/// When the database is busy for longer than [`BUSY_WAIT`], or a query
+/// fails.
 pub async fn open_project_session(
     conn: &Connection,
     request: &NewProjectSession,
@@ -1683,12 +1739,14 @@ pub async fn open_project_session(
         }
     };
 
-    // A read first, with no lock: every start after the first finds the
-    // session here and holds nobody up.
-    if let Some(session) = resolve_project_session(conn, &request.project).await? {
+    // A read first, with no lock: every start that finds a chat to have
+    // holds nobody up.
+    let chats = project_sessions(conn, &request.project).await?;
+    if let Some((session, others)) = chat_to_have(chats, &request.open_elsewhere) {
         return Ok(ProjectSession {
             session,
             created: false,
+            others,
         });
     }
 
@@ -1697,13 +1755,16 @@ pub async fn open_project_session(
         .await
         .map_err(failed)?;
 
-    // Looked at again under the lock: another process may have created it
+    // Looked at again under the lock: another process may have created one
     // between the read above and the lock.
-    if let Some(session) = resolve_project_session(&work, &request.project).await? {
+    let chats = project_sessions(&work, &request.project).await?;
+    let others: Vec<String> = chats.iter().map(|chat| chat.name.clone()).collect();
+    if let Some((session, others)) = chat_to_have(chats, &request.open_elsewhere) {
         work.commit().await.map_err(failed)?;
         return Ok(ProjectSession {
             session,
             created: false,
+            others,
         });
     }
 
@@ -1714,6 +1775,12 @@ pub async fn open_project_session(
         .collect();
     let name = free_session_name(&request.preferred_name, |name| taken.contains(name));
 
+    // A build from before schema version 8 puts its rule of one chat for a
+    // project back when it opens the database. It goes before a second
+    // chat is made.
+    work.execute(DROP_ONE_CHAT_PER_PROJECT, ())
+        .await
+        .map_err(failed)?;
     let conversation_id = create_conversation(&work, &request.agent_id).await?;
     work.execute(
         "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, project)
@@ -1737,6 +1804,7 @@ pub async fn open_project_session(
     Ok(ProjectSession {
         session,
         created: true,
+        others,
     })
 }
 
@@ -2765,6 +2833,7 @@ CREATE TABLE IF NOT EXISTS sessions (
             preferred_name: preferred_name.to_string(),
             agent_id: AgentId::new(),
             system_prompt: Some("Be brief.".to_string()),
+            open_elsewhere: Vec::new(),
         }
     }
 
@@ -2831,22 +2900,127 @@ CREATE TABLE IF NOT EXISTS sessions (
         );
     }
 
+    /// The project's chat is open in another terminal: the caller says so
+    /// and gets a chat of its own, tied to the same project.
     #[tokio::test]
-    async fn the_database_refuses_a_second_chat_for_one_project() {
+    async fn a_project_whose_chat_is_open_elsewhere_gets_another() {
         let conn = fresh_connection().await;
         open_project_session(&conn, &project_chat("/work/api", "api"))
             .await
             .unwrap();
 
-        // Whatever a future caller does, the index holds the rule.
+        let mut second = project_chat("/work/api", "api");
+        second.open_elsewhere = vec!["api".to_string()];
+        let other = open_project_session(&conn, &second).await.unwrap();
+
+        assert!(other.created);
+        assert_eq!(other.session.name, "api-2");
+        assert_eq!(other.session.project.as_deref(), Some("/work/api"));
+        assert_eq!(other.others, ["api"]);
+
+        // With both open elsewhere a third is made, and with only the
+        // first open the second is found again.
+        let again = open_project_session(&conn, &second).await.unwrap();
+        assert!(!again.created);
+        assert_eq!(again.session.name, "api-2");
+        second.open_elsewhere.push("api-2".to_string());
+        let third = open_project_session(&conn, &second).await.unwrap();
+        assert!(third.created);
+        assert_eq!(third.session.name, "api-3");
+    }
+
+    /// With several chats and none open, the one used last is the one a
+    /// plain start continues.
+    #[tokio::test]
+    async fn the_chat_used_last_is_the_one_opened() {
+        let conn = fresh_connection().await;
+        open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        let mut second = project_chat("/work/api", "api");
+        second.open_elsewhere = vec!["api".to_string()];
+        open_project_session(&conn, &second).await.unwrap();
+        for (name, at) in [
+            ("api", "2026-01-02 00:00:00"),
+            ("api-2", "2026-01-01 00:00:00"),
+        ] {
+            conn.execute(
+                "UPDATE sessions SET last_active = ?1 WHERE name = ?2",
+                libsql::params![at, name],
+            )
+            .await
+            .unwrap();
+        }
+
+        let opened = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        assert_eq!(opened.session.name, "api");
+        assert_eq!(opened.others, ["api-2"]);
+
+        conn.execute(
+            "UPDATE sessions SET last_active = '2026-01-03 00:00:00' WHERE name = 'api-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        let opened = open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        assert_eq!(opened.session.name, "api-2");
+        assert_eq!(opened.others, ["api"]);
+    }
+
+    /// A build from before schema version 8 opened the database and put
+    /// back its rule of one chat for a project. A second chat is still
+    /// made.
+    #[tokio::test]
+    async fn an_older_builds_rule_of_one_chat_does_not_stop_a_second() {
+        let conn = fresh_connection().await;
+        open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project) \
+             WHERE project IS NOT NULL",
+            (),
+        )
+        .await
+        .expect("the older build's index goes back");
+
+        let mut second = project_chat("/work/api", "api");
+        second.open_elsewhere = vec!["api".to_string()];
+        let other = open_project_session(&conn, &second)
+            .await
+            .expect("a second chat is made");
+        assert_eq!(other.session.name, "api-2");
+    }
+
+    /// What a build from before schema version 8 meets in a database where
+    /// a project has two chats: the index it creates when it sets the
+    /// schema up is refused, so it stops before it reads or writes a chat.
+    #[tokio::test]
+    async fn an_older_build_is_refused_at_setup_once_a_project_has_two_chats() {
+        let conn = fresh_connection().await;
+        open_project_session(&conn, &project_chat("/work/api", "api"))
+            .await
+            .unwrap();
+        let mut second = project_chat("/work/api", "api");
+        second.open_elsewhere = vec!["api".to_string()];
+        open_project_session(&conn, &second).await.unwrap();
+
         let refused = conn
             .execute(
-                "INSERT INTO sessions (name, conversation_id, agent_id, project)
-                 VALUES ('other', 'c', 'a', '/work/api')",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project) \
+                 WHERE project IS NOT NULL",
                 (),
             )
-            .await;
-        assert!(refused.is_err(), "{refused:?}");
+            .await
+            .expect_err("two chats of one project do not fit the older rule");
+        assert!(
+            refused.to_string().contains("sessions.project"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

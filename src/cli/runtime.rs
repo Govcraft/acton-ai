@@ -391,6 +391,12 @@ impl CliRuntime {
         beside.join("turns").join(conversation.to_string())
     }
 
+    /// Where a session of this run's database is taken for one process.
+    #[must_use]
+    pub(crate) fn session_locks(&self) -> crate::cli::session_lock::SessionLocks {
+        crate::cli::session_lock::SessionLocks::beside(std::path::Path::new(&self.db_path))
+    }
+
     pub async fn connection(&self) -> Result<Connection, CliError> {
         let config = PersistenceConfig::new(&self.db_path);
         let (_db, conn) = persistence::connect(&config).await?;

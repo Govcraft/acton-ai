@@ -191,6 +191,7 @@ async fn open_project(store: &ActorHandle, project: &str, name: &str) -> Project
                     preferred_name: name.to_string(),
                     agent_id: AgentId::new(),
                     system_prompt: None,
+                    open_elsewhere: Vec::new(),
                 },
             },
             REPLY_DEADLINE,

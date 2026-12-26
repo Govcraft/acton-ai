@@ -217,8 +217,15 @@ pub async fn execute<'a>(
         args.create,
         defaults.default_session.as_deref(),
     );
-    let opened = chat_session::open(
+    // Held until the command returns: the session is this process's alone
+    // for as long as it writes to it.
+    let chat_session::Held {
+        session: opened,
+        lock: _session_lock,
+        unprotected,
+    } = chat_session::open(
         &store,
+        &rt.session_locks(),
         &choice,
         &project,
         args.system
@@ -236,6 +243,14 @@ pub async fn execute<'a>(
     } else {
         None
     };
+    let passed_over = !opened.open_elsewhere.is_empty();
+    let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
+    let unprotected_note = unprotected.map(|why| {
+        format!(
+            "This session is not kept to one terminal here: {why}. Don't open it in a second \
+             one while this chat runs."
+        )
+    });
     let session_origin = opened.origin();
     // Where the session's name came from, for `/settings`. The flag and
     // `ACTON_SESSION` arrive as one value, so the variable is named only
@@ -407,6 +422,14 @@ pub async fn execute<'a>(
                 preview = %preview(&msg, 120),
                 "sending message",
             );
+            // Said before the answer, on the status stream: a script that
+            // reads the answer still gets only the answer.
+            if let Some(note) = which_chat_note.as_deref().filter(|_| passed_over) {
+                output.status(note)?;
+            }
+            if let Some(note) = &unprotected_note {
+                tracing::warn!("{note}");
+            }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
             let response = conv.send(content.clone()).await?;
@@ -471,6 +494,11 @@ pub async fn execute<'a>(
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
+            for note in [&which_chat_note, &unprotected_note].into_iter().flatten() {
+                if !output.is_quiet() {
+                    output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
+                }
+            }
             if let Some(note) = memory_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
@@ -494,6 +522,7 @@ pub async fn execute<'a>(
                     crate::cli::chat_ui::SettingsDesk::new(keeper, rt.ai.sandbox_config().is_some())
                 }),
                 facts: crate::cli::chat_ui::Facts {
+                    session: session_name.clone(),
                     model: rt
                         .ai
                         .provider_model(&provider_name)
