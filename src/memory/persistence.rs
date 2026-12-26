@@ -12,7 +12,7 @@ use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
 use crate::messages::{Content, Message, MessageRole};
 use crate::owner_only;
-use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
+use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId, TurnId};
 use libsql::{Connection, Database};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -67,7 +67,25 @@ use std::time::Duration;
 /// remembers of the settings its person changed in it, as text the chat
 /// writes and reads. The library never reads it. A session that has none
 /// leaves it `NULL`, and an older build does not ask for the column.
-pub const SCHEMA_VERSION: u32 = 9;
+///
+/// Version 10 added the `turn_notes` table: one opaque text per turn that
+/// an application gives with [`SessionTurn`] and reads back with
+/// [`load_turn_notes`]. The library never reads a note and never sends one
+/// to a model. An older build does not know the table and leaves it alone.
+///
+/// From version 10 on, a build refuses a database whose version is above
+/// its own, with [`PersistenceErrorKind::NewerSchema`](super::error::PersistenceErrorKind::NewerSchema),
+/// and changes nothing in it. Builds up to version 9 do not: they run their
+/// own setup on it and go on, as described above.
+pub const SCHEMA_VERSION: u32 = 10;
+
+/// The longest note a turn can carry, in bytes.
+///
+/// A note holds what an application drew for one turn. A megabyte is room
+/// for a long turn's tool rows and partial text, and keeps one runaway turn
+/// from growing the database, and every later load of the session, without
+/// bound.
+pub const MAX_TURN_NOTE_BYTES: usize = 1024 * 1024;
 
 /// The column a compaction summary keeps the count of messages it replaced
 /// in.
@@ -84,6 +102,9 @@ const SESSION_METADATA_COLUMN: &str = "metadata";
 
 /// The column that holds what a chat remembers of its settings.
 const SESSION_SETTINGS_COLUMN: &str = "settings";
+
+/// The column that holds what the person calls a session.
+const SESSION_TITLE_COLUMN: &str = "title";
 
 /// The column a project's own chat names its project in.
 const SESSION_PROJECT_COLUMN: &str = "project";
@@ -145,6 +166,15 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
+
+CREATE TABLE IF NOT EXISTS turn_notes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (conversation_id, turn_id)
+);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -179,7 +209,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_active TEXT NOT NULL DEFAULT (datetime('now')),
     metadata TEXT,
     project TEXT,
-    settings TEXT
+    settings TEXT,
+    title TEXT
 );
 
 CREATE TABLE IF NOT EXISTS heartbeat_entries (
@@ -411,7 +442,9 @@ pub async fn connect(
         .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
     conn.busy_timeout(BUSY_WAIT)
         .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
-    initialize_schema(&conn).await?;
+    initialize_schema(&conn)
+        .await
+        .map_err(|error| error.in_database(&config.db_path))?;
     Ok((db, conn))
 }
 
@@ -481,6 +514,116 @@ async fn schema_is_current(conn: &Connection) -> bool {
     counts == [1, 0]
 }
 
+/// The newest schema version a database says it has. `None` when nothing
+/// has set it up: it has no `schema_version` table, or an empty one.
+///
+/// A read that fails for any other reason is an error and not `None`. A
+/// busy or damaged database is not one with nothing in it, and a caller
+/// that took it for one would go on to set it up.
+async fn newest_schema_version(conn: &Connection) -> Result<Option<u32>, PersistenceError> {
+    let mut tables = conn
+        .query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+            (),
+        )
+        .await
+        .map_err(|e| schema_error(&e))?;
+    let has_table = match tables.next().await.map_err(|e| schema_error(&e))? {
+        Some(row) => row.get::<i64>(0).map_err(|e| schema_error(&e))? > 0,
+        None => false,
+    };
+    if !has_table {
+        return Ok(None);
+    }
+    let mut rows = conn
+        .query("SELECT MAX(version) FROM schema_version", ())
+        .await
+        .map_err(|e| schema_error(&e))?;
+    let Some(row) = rows.next().await.map_err(|e| schema_error(&e))? else {
+        return Ok(None);
+    };
+    let found: Option<i64> = row.get(0).map_err(|e| schema_error(&e))?;
+    found
+        .map(|found| {
+            u32::try_from(found).map_err(|_| {
+                PersistenceError::schema_init(format!(
+                    "the database's schema version is {found}, which is not a version number"
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Where a database's schema stands against this build's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SchemaState {
+    /// There is no database at the path, or one nothing has set up yet.
+    /// Opening it creates the schema; there is nothing to copy first.
+    Absent,
+    /// This build set it up. Opening it changes nothing.
+    Current,
+    /// An older build set it up. Opening it upgrades it in place, so an
+    /// application that wants the file as it was copies it before it opens
+    /// the store.
+    Behind {
+        /// The schema version found.
+        found: u32,
+    },
+    /// A newer build set it up. Opening it is refused.
+    Ahead {
+        /// The schema version found.
+        found: u32,
+    },
+}
+
+/// Looks at a database's schema version without changing the database.
+///
+/// For an application that wants to know, before it launches the store,
+/// whether opening the database will upgrade it: on
+/// [`SchemaState::Behind`] it can copy the database first, with `VACUUM INTO`
+/// or after a checkpoint, since a plain copy of the file can miss what is
+/// still in the `-wal` file beside it. A database that is
+/// not there is not created.
+///
+/// # Errors
+///
+/// Returns an error if the database is there and cannot be opened or
+/// read. Only a database nothing has set up answers
+/// [`SchemaState::Absent`]: one that is busy or damaged is an error, so
+/// that it is never taken for one with nothing to copy.
+pub async fn schema_state(config: &PersistenceConfig) -> Result<SchemaState, PersistenceError> {
+    if config.is_in_memory()
+        || config.db_path.starts_with("file:")
+        || !Path::new(&config.db_path).exists()
+    {
+        return Ok(SchemaState::Absent);
+    }
+    let db = libsql::Builder::new_local(&config.db_path)
+        .build()
+        .await
+        .map_err(|e| PersistenceError::database_open(&config.db_path, e.to_string()))?;
+    let conn = db
+        .connect()
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+    conn.busy_timeout(BUSY_WAIT)
+        .map_err(|e| PersistenceError::connection_error(e.to_string()))?;
+
+    let found = newest_schema_version(&conn)
+        .await
+        .map_err(|error| error.in_database(&config.db_path))?;
+    Ok(match found {
+        None => SchemaState::Absent,
+        Some(found) if found > SCHEMA_VERSION => SchemaState::Ahead { found },
+        Some(_) if schema_is_current(&conn).await => SchemaState::Current,
+        // A version below this build's is also left by an older build that
+        // has been at a database this build set up.
+        Some(found) => SchemaState::Behind {
+            found: found.min(SCHEMA_VERSION.saturating_sub(1)),
+        },
+    })
+}
+
 /// Initializes the database schema.
 ///
 /// Does nothing to a database this build has already set up. Otherwise the
@@ -498,6 +641,16 @@ async fn schema_is_current(conn: &Connection) -> bool {
 pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError> {
     if schema_is_current(conn).await {
         return Ok(());
+    }
+    // A newer build's database is not this one's to set up: its tables may
+    // mean things this build does not know. Refused before the write lock
+    // is asked for, so nothing in it changes.
+    // A read that failed is an error here, not a database to set up.
+    if let Some(found) = newest_schema_version(conn)
+        .await?
+        .filter(|v| *v > SCHEMA_VERSION)
+    {
+        return Err(PersistenceError::newer_schema(found, SCHEMA_VERSION));
     }
 
     let setup = conn
@@ -519,6 +672,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     ensure_message_elided_column(&setup).await?;
     ensure_session_project_column(&setup).await?;
     ensure_session_settings_column(&setup).await?;
+    ensure_session_title_column(&setup).await?;
     ensure_memory_fact_columns(&setup).await?;
 
     // Set schema version
@@ -563,6 +717,30 @@ async fn ensure_session_settings_column(conn: &Connection) -> Result<(), Persist
 
     tracing::info!(
         column = SESSION_SETTINGS_COLUMN,
+        "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// Adds `sessions.title` to a database created before schema version 10.
+/// Every session there keeps what it has and gets no title.
+///
+/// A no-op when the column is already there.
+async fn ensure_session_title_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "sessions").await?;
+    if has_column(&columns, SESSION_TITLE_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE sessions ADD COLUMN {SESSION_TITLE_COLUMN} TEXT"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = SESSION_TITLE_COLUMN,
         "upgraded the sessions table to schema version {SCHEMA_VERSION}"
     );
     Ok(())
@@ -828,13 +1006,44 @@ pub struct SessionTurn {
     /// What came back. Empty for a turn that was stopped or failed before
     /// it answered.
     pub answered: Vec<Message>,
+    /// What the application wants kept about the turn, saved with it or
+    /// not at all. `None` for an application that keeps nothing.
+    ///
+    /// A turn that added no message, because it was stopped or failed, can
+    /// still carry one.
+    pub note: Option<TurnNote>,
 }
 
 impl SessionTurn {
-    /// How many rows saving the turn adds.
+    /// How many message rows saving the turn adds. The note is not counted.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.asked.len() + self.compactions.len() + self.answered.len()
+    }
+}
+
+/// An application's own record of one turn: what the person saw of it, say
+/// (tool rows, approvals, a receipt, text that was cut short).
+///
+/// The store keeps the text as it is given and hands it back with
+/// [`load_turn_notes`]. Nothing in the library reads it, and it is never
+/// part of what a model is sent. JSON is the convention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnNote {
+    /// The turn the note is about. One note per turn of a conversation.
+    pub turn_id: TurnId,
+    /// The note, at most [`MAX_TURN_NOTE_BYTES`] long.
+    pub text: String,
+}
+
+impl TurnNote {
+    /// A note about a turn.
+    #[must_use]
+    pub fn new(turn_id: TurnId, text: impl Into<String>) -> Self {
+        Self {
+            turn_id,
+            text: text.into(),
+        }
     }
 }
 
@@ -870,6 +1079,18 @@ pub async fn save_session_turn(
         }
     };
 
+    // Refused before anything is written, so the messages of a turn whose
+    // note is too long are not saved without it.
+    if let Some(note) = &turn.note {
+        if note.text.len() > MAX_TURN_NOTE_BYTES {
+            return Err(PersistenceError::too_large(
+                "the turn's note",
+                note.text.len(),
+                MAX_TURN_NOTE_BYTES,
+            ));
+        }
+    }
+
     // The write lock is taken before the first row, so the wait for another
     // process happens once, here, and not part-way through the turn.
     let work = conn
@@ -892,10 +1113,54 @@ pub async fn save_session_turn(
     for message in &turn.answered {
         insert_message(&work, &turn.conversation_id, message, None).await?;
     }
+    if let Some(note) = &turn.note {
+        work.execute(
+            "INSERT INTO turn_notes (conversation_id, turn_id, note) VALUES (?1, ?2, ?3)",
+            libsql::params![
+                turn.conversation_id.to_string(),
+                note.turn_id.to_string(),
+                note.text.clone(),
+            ],
+        )
+        .await
+        .map_err(failed)?;
+    }
     touch_session(&work, &turn.session, now).await?;
 
     work.commit().await.map_err(failed)?;
     Ok(turn.rows())
+}
+
+/// The notes of a conversation's turns, in the order the turns were saved.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored turn ID cannot be read.
+pub async fn load_turn_notes(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Vec<TurnNote>, PersistenceError> {
+    let mut rows = conn
+        .query(
+            "SELECT turn_id, note FROM turn_notes WHERE conversation_id = ?1 ORDER BY seq",
+            [conversation_id.to_string()],
+        )
+        .await
+        .map_err(failed("load_turn_notes"))?;
+
+    let mut notes = Vec::new();
+    while let Some(row) = rows.next().await.map_err(failed("load_turn_notes"))? {
+        let turn_id: String = row
+            .get(0)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        let text: String = row
+            .get(1)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        let turn_id = TurnId::parse(&turn_id)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        notes.push(TurnNote { turn_id, text });
+    }
+    Ok(notes)
 }
 
 async fn insert_message(
@@ -1199,6 +1464,16 @@ pub async fn delete_conversation(
     conn: &Connection,
     conversation_id: &ConversationId,
 ) -> Result<(), PersistenceError> {
+    // The notes go by name, and not only by the cascade the messages rely
+    // on: a note left behind would be read as part of a later conversation
+    // that came to hold the same ID.
+    conn.execute(
+        "DELETE FROM turn_notes WHERE conversation_id = ?1",
+        [conversation_id.to_string()],
+    )
+    .await
+    .map_err(failed("delete_conversation"))?;
+
     // Messages will be deleted via CASCADE
     conn.execute(
         "DELETE FROM conversations WHERE id = ?1",
@@ -1612,6 +1887,54 @@ pub struct SessionInfo {
     /// every session written before schema version 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// What the person calls the session, when they have named it. The
+    /// session's `name` is its identity and never changes; this is for
+    /// showing. `None` for every session written before schema version 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The longest title a session takes, in bytes of UTF-8.
+pub const MAX_SESSION_TITLE_BYTES: usize = 512;
+
+/// Sets what the person calls a session, or clears it with `None`.
+///
+/// The title is trimmed, and one that is then empty clears it. The
+/// session's `last_active` is left alone: a rename is not a use, and must
+/// not move the session to the top of a list sorted by it.
+///
+/// # Errors
+///
+/// A not-found error when no session has that name, and
+/// [`PersistenceErrorKind::TooLarge`](super::error::PersistenceErrorKind::TooLarge)
+/// for a title over [`MAX_SESSION_TITLE_BYTES`]; nothing is written then.
+pub async fn set_session_title(
+    conn: &Connection,
+    name: &str,
+    title: Option<&str>,
+) -> Result<(), PersistenceError> {
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    if let Some(title) = title {
+        if title.len() > MAX_SESSION_TITLE_BYTES {
+            return Err(PersistenceError::too_large(
+                "session title",
+                title.len(),
+                MAX_SESSION_TITLE_BYTES,
+            ));
+        }
+    }
+    let changed = conn
+        .execute(
+            "UPDATE sessions SET title = ?1 WHERE name = ?2",
+            libsql::params![title.map(str::to_string), name.to_string()],
+        )
+        .await
+        .map_err(failed("set_session_title"))?;
+
+    if changed == 0 {
+        return Err(PersistenceError::not_found("session", name));
+    }
+    Ok(())
 }
 
 /// Creates a new session, including its backing conversation.
@@ -1620,6 +1943,79 @@ pub struct SessionInfo {
 /// [`SessionInfo::metadata`]; pass `None` when the caller keeps no state of
 /// its own.
 pub async fn create_session(
+    conn: &Connection,
+    name: &str,
+    agent_id: &AgentId,
+    system_prompt: Option<&str>,
+    metadata: Option<&str>,
+) -> Result<ConversationId, PersistenceError> {
+    create_session_in(conn, name, agent_id, system_prompt, metadata, None).await
+}
+
+/// Creates a new session as a chat of `project`, or of no project.
+///
+/// `project` is stored as given, the way [`open_project_session`] stores
+/// it, so a caller that passes both the same value for a folder finds this
+/// session among the project's chats. It is for a second chat in a project
+/// under a name of the caller's choosing: [`open_project_session`] answers
+/// with a chat the project already has when one is free.
+///
+/// With a project, the conversation and the session are written in one
+/// transaction that takes the write lock first.
+///
+/// # Errors
+///
+/// When a session of that name exists, the database is busy for longer
+/// than [`BUSY_WAIT`], or a query fails.
+pub async fn create_session_in(
+    conn: &Connection,
+    name: &str,
+    agent_id: &AgentId,
+    system_prompt: Option<&str>,
+    metadata: Option<&str>,
+    project: Option<&str>,
+) -> Result<ConversationId, PersistenceError> {
+    const OPERATION: &str = "create_session";
+    let Some(project) = project else {
+        return create_session_of_no_project(conn, name, agent_id, system_prompt, metadata).await;
+    };
+    let failed = |e: libsql::Error| {
+        if is_busy(&e) {
+            PersistenceError::busy("create the session", BUSY_WAIT.as_secs())
+        } else {
+            PersistenceError::query_failed(OPERATION, e.to_string())
+        }
+    };
+    let work = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(failed)?;
+    // A build from before schema version 8 puts its rule of one chat for a
+    // project back when it opens the database. It goes before a project's
+    // second chat is made.
+    work.execute(DROP_ONE_CHAT_PER_PROJECT, ())
+        .await
+        .map_err(failed)?;
+    let conv_id = create_conversation(&work, agent_id).await?;
+    work.execute(
+        "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, metadata, project)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        libsql::params![
+            name.to_string(),
+            conv_id.to_string(),
+            agent_id.to_string(),
+            system_prompt.map(str::to_string),
+            metadata.map(str::to_string),
+            project.to_string(),
+        ],
+    )
+    .await
+    .map_err(failed)?;
+    work.commit().await.map_err(failed)?;
+    Ok(conv_id)
+}
+
+async fn create_session_of_no_project(
     conn: &Connection,
     name: &str,
     agent_id: &AgentId,
@@ -1731,7 +2127,7 @@ pub async fn resolve_session(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s WHERE s.name = ?1",
             [name.to_string()],
         )
@@ -1806,7 +2202,7 @@ pub async fn project_sessions(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s WHERE s.project = ?1
              ORDER BY s.last_active DESC, s.created_at DESC, s.name",
             [project.to_string()],
@@ -1950,7 +2346,7 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s ORDER BY s.last_active DESC",
             (),
         )
@@ -1960,6 +2356,86 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
     let mut sessions = Vec::new();
     while let Some(row) = rows.next().await.map_err(failed("list_sessions"))? {
         sessions.push(parse_session_row(&row)?);
+    }
+    Ok(sessions)
+}
+
+/// How much of a session's first message a [`SessionSummary`] carries.
+pub const SESSION_OPENING_CHARS: usize = 200;
+
+/// A session as a list shows it: enough to name it and sort it, and none
+/// of what an application stored with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Human-friendly session name.
+    pub name: String,
+    /// The underlying conversation ID.
+    pub conversation_id: ConversationId,
+    /// The root directory of the project this session is the chat of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// When the session was created.
+    pub created_at: String,
+    /// When the session was last active.
+    pub last_active: String,
+    /// Number of messages in the conversation.
+    pub message_count: usize,
+    /// The start of the first thing the person said, at most
+    /// [`SESSION_OPENING_CHARS`] characters. `None` for a session nobody
+    /// has written in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    /// What the person calls the session, when they have named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Lists all sessions, most recently active first, without their metadata,
+/// settings or system prompts.
+///
+/// [`list_sessions`] returns every session's metadata, which an application
+/// may have made large. This is the list for a sidebar.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a row cannot be read.
+pub async fn list_session_summaries(
+    conn: &Connection,
+) -> Result<Vec<SessionSummary>, PersistenceError> {
+    const OPERATION: &str = "list_session_summaries";
+    let read = |e: libsql::Error| PersistenceError::deserialization_failed(e.to_string());
+
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT s.name, s.conversation_id, s.project, s.created_at, s.last_active,
+                        (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
+                        (SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
+                          WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
+                          ORDER BY m.rowid LIMIT 1),
+                        s.title
+                 FROM sessions s ORDER BY s.last_active DESC"
+            ),
+            (),
+        )
+        .await
+        .map_err(failed(OPERATION))?;
+
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next().await.map_err(failed(OPERATION))? {
+        let conversation_id: String = row.get(1).map_err(read)?;
+        let count: i64 = row.get(5).map_err(read)?;
+        sessions.push(SessionSummary {
+            name: row.get(0).map_err(read)?,
+            conversation_id: ConversationId::parse(&conversation_id)
+                .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?,
+            project: row.get(2).map_err(read)?,
+            created_at: row.get(3).map_err(read)?,
+            last_active: row.get(4).map_err(read)?,
+            message_count: usize::try_from(count).unwrap_or_default(),
+            opening: row.get(6).map_err(read)?,
+            title: row.get(7).map_err(read)?,
+        });
     }
     Ok(sessions)
 }
@@ -2024,6 +2500,9 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
     let project: Option<String> = row
         .get(8)
         .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    let title: Option<String> = row
+        .get(9)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
     Ok(SessionInfo {
         name,
@@ -2037,6 +2516,7 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
         message_count: msg_count as usize,
         metadata,
         project,
+        title,
     })
 }
 
@@ -3258,6 +3738,12 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "main");
         assert_eq!(listed[0].project, None);
+        // Nor has it a title, and it takes one.
+        assert!(has_column(&columns, SESSION_TITLE_COLUMN), "{columns:?}");
+        assert_eq!(listed[0].title, None);
+        set_session_title(&conn, "main", Some("Main work"))
+            .await
+            .expect("an upgraded session takes a title");
         let opened = open_project_session(&conn, &project_chat("/work/main", "main"))
             .await
             .expect("a project opens its chat in the upgraded database");
@@ -3357,6 +3843,7 @@ CREATE TABLE IF NOT EXISTS sessions (
                 })
                 .collect(),
             answered: answered.map(Message::assistant).into_iter().collect(),
+            note: None,
         }
     }
 
@@ -3765,5 +4252,137 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert!(held(), "opening the database again dropped the locks");
 
         conn.execute("ROLLBACK", ()).await.unwrap();
+    }
+
+    async fn versions(conn: &Connection) -> Vec<i64> {
+        let mut rows = conn
+            .query("SELECT version FROM schema_version ORDER BY version", ())
+            .await
+            .unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            found.push(row.get::<i64>(0).unwrap());
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_database_a_newer_build_wrote_is_refused_and_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+        let newer = i64::from(SCHEMA_VERSION) + 1;
+        {
+            let (_db, conn) = connect(&config).await.unwrap();
+            // What a newer build leaves: its own version and no other, and
+            // a table this build has never heard of.
+            conn.execute("DELETE FROM schema_version", ())
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO schema_version (version) VALUES (?1)", [newer])
+                .await
+                .unwrap();
+            conn.execute("CREATE TABLE of_the_future (id TEXT)", ())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            schema_state(&config).await.unwrap(),
+            SchemaState::Ahead {
+                found: SCHEMA_VERSION + 1
+            }
+        );
+
+        let refused = connect(&config).await.expect_err("refused");
+        assert!(
+            matches!(
+                refused.kind(),
+                crate::memory::PersistenceErrorKind::NewerSchema { found, known, .. }
+                    if *found == SCHEMA_VERSION + 1 && *known == SCHEMA_VERSION
+            ),
+            "{refused}"
+        );
+        // It names the file and says what to do.
+        let said = refused.to_string();
+        assert!(said.contains(&*path.to_string_lossy()), "{said}");
+        assert!(said.contains("Open it with the newer version"), "{said}");
+        assert!(said.contains("nothing in it was changed"), "{said}");
+
+        // Nothing was changed: the version is the newer build's alone.
+        let db = open_database(&config).await.unwrap();
+        let conn = db.connect().unwrap();
+        assert_eq!(versions(&conn).await, [newer]);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A file nothing has set up: there is nothing in it to copy.
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let config = PersistenceConfig::new(empty.to_string_lossy());
+        assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Absent);
+
+        // A file that is not a database. "Absent" would tell an app there
+        // is nothing to copy before the store is opened on it.
+        let damaged = dir.path().join("damaged.db");
+        std::fs::write(&damaged, vec![0x5a_u8; 8192]).unwrap();
+        let config = PersistenceConfig::new(damaged.to_string_lossy());
+        let refused = schema_state(&config).await;
+        assert!(refused.is_err(), "{refused:?}");
+
+        // The setup does not go on to it either, and leaves it as it was.
+        let db = libsql::Builder::new_local(&damaged).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        assert!(initialize_schema(&conn).await.is_err());
+        assert_eq!(std::fs::read(&damaged).unwrap(), vec![0x5a_u8; 8192]);
+    }
+
+    #[tokio::test]
+    async fn an_app_can_tell_that_opening_a_database_will_upgrade_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+
+        // Nothing there, and asking does not create it.
+        assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Absent);
+        assert!(!path.exists());
+        assert_eq!(
+            schema_state(&PersistenceConfig::in_memory()).await.unwrap(),
+            SchemaState::Absent
+        );
+
+        {
+            let (_db, _conn) = connect(&config).await.unwrap();
+        }
+        assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Current);
+
+        // As the build before this one left it.
+        let older = i64::from(SCHEMA_VERSION) - 1;
+        {
+            let db = open_database(&config).await.unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE schema_version SET version = ?1", [older])
+                .await
+                .unwrap();
+            conn.execute("DROP TABLE turn_notes", ()).await.unwrap();
+        }
+        assert_eq!(
+            schema_state(&config).await.unwrap(),
+            SchemaState::Behind {
+                found: SCHEMA_VERSION - 1
+            }
+        );
+        // Asking changed nothing; opening upgrades it.
+        {
+            let db = open_database(&config).await.unwrap();
+            let conn = db.connect().unwrap();
+            assert_eq!(versions(&conn).await, [older]);
+        }
+        let (_db, conn) = connect(&config).await.unwrap();
+        assert_eq!(versions(&conn).await, [i64::from(SCHEMA_VERSION)]);
+        assert!(!table_columns(&conn, "turn_notes").await.unwrap().is_empty());
+        assert_eq!(schema_state(&config).await.unwrap(), SchemaState::Current);
     }
 }
