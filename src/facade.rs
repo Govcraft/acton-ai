@@ -1921,6 +1921,11 @@ impl ActonAI {
         ) {
             crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
         }
+        // The MCP servers stop before their supervisor, each through it, so
+        // none reports its end to a mailbox that has closed.
+        if let Some(mcp) = self.inner.mcp.as_ref() {
+            mcp.stop().await;
+        }
         // A turn that has just answered is still stopping, and the turn
         // supervisor tidies up after it with a message to itself. That
         // message must not find the supervisor's mailbox closed.
