@@ -50,6 +50,7 @@ use crate::accounting::budget::{
 use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
 use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, PricingTable};
+use crate::config::keeper::ConfigHeld;
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -447,6 +448,10 @@ pub struct CostAccountant {
     /// a ledger keeps the count: the file already holds what was spent, and
     /// counting it here as well would count it twice.
     carried: SpendCarried,
+    /// Whether the caps are the configuration's, and so change when the
+    /// configuration keeper says its `[budget]` section did. False for
+    /// caps the program set on the builder: those are the program's.
+    follows_config: bool,
 }
 
 impl CostAccountant {
@@ -473,8 +478,22 @@ impl CostAccountant {
         ledger: Option<DurableLedger>,
         carried: SpendCarried,
     ) -> ActorHandle {
+        Self::spawn_as(runtime, pricing, budget, ledger, carried, false).await
+    }
+
+    /// Spawns the accountant. With `follows_config` its caps are replaced
+    /// whenever the configuration keeper holds another `[budget]` section.
+    pub(crate) async fn spawn_as(
+        runtime: &mut ActorRuntime,
+        pricing: PricingTable,
+        budget: Option<BudgetConfig>,
+        ledger: Option<DurableLedger>,
+        carried: SpendCarried,
+        follows_config: bool,
+    ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
+        builder.model.follows_config = follows_config;
 
         // Installed directly on the idle builder rather than sent as a
         // message, so pricing is in place before the actor can receive
@@ -495,6 +514,9 @@ impl CostAccountant {
 
         builder.handle().subscribe::<UsageReport>().await;
         builder.handle().subscribe::<RoundSettled>().await;
+        if follows_config {
+            builder.handle().subscribe::<ConfigHeld>().await;
+        }
 
         builder.start().await
     }
@@ -1121,6 +1143,42 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         Reply::pending(async move {
             reply.send(snapshot).await;
         })
+    });
+
+    // The configuration keeper holds another configuration. When its
+    // `[budget]` section is another one, the caps are replaced: a
+    // mutation, so every check after it is against the new caps. What is
+    // spent and what is set aside for requests in flight stay as they
+    // are, so a cap now below what is spent refuses the next request in
+    // the usual words. The ledger's file is the one opened at the start.
+    builder.mutate_on_sync::<ConfigHeld>(|actor, envelope| {
+        let held = envelope.message();
+        if !actor.model.follows_config || held.before.budget == held.after.budget {
+            return;
+        }
+        let caps = held
+            .after
+            .budget
+            .as_ref()
+            .map(crate::config::BudgetFileConfig::to_budget)
+            .transpose();
+        match caps {
+            Ok(budget) => {
+                tracing::info!(
+                    revision = held.revision,
+                    capped = budget.is_some(),
+                    "the budget follows the configuration"
+                );
+                actor.model.budget = budget;
+            }
+            // The keeper refuses a budget that cannot be built, so this
+            // is one it never checked. The caps in force stay.
+            Err(error) => tracing::warn!(
+                revision = held.revision,
+                %error,
+                "the configuration's new budget is not one, so the caps stay as they were"
+            ),
+        }
     });
 
     // Pre-flight enforcement. Also a read, so a check never queues behind

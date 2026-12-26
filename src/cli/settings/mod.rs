@@ -228,6 +228,9 @@ pub(crate) enum Live {
     Provider(String),
     Effort(Option<ReasoningEffort>),
     Temperature(Option<f64>),
+    /// A cap, which the runtime's accountant takes from the saved
+    /// configuration by itself. The chat has nothing more to do.
+    Caps,
 }
 
 /// Every setting, and the file a saved change goes to.

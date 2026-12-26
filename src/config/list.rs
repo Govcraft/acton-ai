@@ -292,6 +292,9 @@ pub(crate) struct Facts<'a> {
     /// The keys the program that started the runtime gave another value
     /// than the file's.
     pub(crate) by_program: &'a BTreeSet<Vec<String>>,
+    /// Whether the runtime's caps follow the configuration while it
+    /// runs.
+    pub(crate) caps_live: bool,
     /// Whether an environment variable holds something.
     pub(crate) is_set: &'a dyn Fn(&str) -> bool,
 }
@@ -559,6 +562,17 @@ impl Facts<'_> {
         }
     }
 
+    /// When a change to a cap counts: at once in a runtime whose
+    /// accountant follows the configuration, which is one that started
+    /// with a cap from it.
+    fn caps_when(&self) -> SettingWhen {
+        if self.caps_live {
+            SettingWhen::AtOnce
+        } else {
+            SettingWhen::NextStart
+        }
+    }
+
     fn default_provider(&self, names: &[String]) -> SettingEntry {
         let key = key(["default_provider"]);
         let choices = names
@@ -803,7 +817,7 @@ impl Facts<'_> {
                 about: "The most tokens a run may use on this provider, for one that is paid \
                         for by plan and not by price.",
                 kind: SettingKind::Tokens,
-                when: SettingWhen::NextStart,
+                when: self.caps_when(),
                 resets: true,
             },
             Some(mark),
@@ -873,7 +887,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             group: SettingGroup::Safety,
             about: "The most a run may spend, in dollars, at the prices in the configuration.",
             kind: SettingKind::Dollars,
-            when: SettingWhen::NextStart,
+            when: facts.caps_when(),
             resets: true,
         },
         None,

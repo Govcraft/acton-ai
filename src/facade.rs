@@ -272,6 +272,9 @@ pub(crate) struct ActonAIInner {
     /// pre-flight ask entirely — not merely ignore its answer — when nothing
     /// is capped.
     pub(crate) budget: Option<BudgetConfig>,
+    /// Whether the caps came from the configuration and so follow it
+    /// while the runtime runs.
+    pub(crate) caps_follow_config: bool,
     /// Tools contributed by configured MCP servers, and the supervised actors
     /// owning their connections.
     ///
@@ -904,6 +907,23 @@ impl ActonAI {
     #[must_use]
     pub fn is_budget_enforced(&self) -> bool {
         self.inner.budget.is_some()
+    }
+
+    /// Whether a change to a cap in the configuration counts while this
+    /// runtime runs.
+    ///
+    /// True when the runtime started with caps from its configuration's
+    /// `[budget]` section: the cost accountant then replaces them whenever
+    /// [`change_settings`](Self::change_settings) changes that section.
+    /// What is spent stays counted, so a cap lowered below it refuses the
+    /// next request. False for caps set on the builder with
+    /// [`budget`](ActonAIBuilder::budget), for a count shared with another
+    /// runtime, and for a runtime that started with no cap, which checks
+    /// nothing before a request: there a first cap counts from the next
+    /// start.
+    #[must_use]
+    pub fn caps_follow_configuration(&self) -> bool {
+        self.inner.caps_follow_config
     }
 
     /// What each provider's tokens cost, as configured.
@@ -4417,6 +4437,17 @@ impl ActonAIBuilder {
             Some((_, budget)) => (budget.clone(), None),
             None => (self.resolve_budget()?, self.resolve_budget_ledger()),
         };
+        // Caps that came from the configuration follow it while the
+        // runtime runs: the accountant replaces them when the keeper
+        // holds another `[budget]`. Caps the program set on the builder,
+        // or shares with another runtime, are not the configuration's. A
+        // runtime that starts with no cap asks the accountant nothing
+        // before a request, so a first cap counts from the next start.
+        let caps_follow_config = shared_spend.is_none()
+            && self.budget.is_none()
+            && self.budget_file.is_some()
+            && self.usage_tracking.unwrap_or(true);
+        self.config_kept.caps_live = caps_follow_config;
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -4953,12 +4984,13 @@ impl ActonAIBuilder {
                 }
                 None => None,
             };
-            let handle = crate::accounting::CostAccountant::spawn_with_ledger(
+            let handle = crate::accounting::CostAccountant::spawn_as(
                 &mut runtime,
                 self.pricing,
                 budget.clone(),
                 ledger,
                 spend_carried,
+                caps_follow_config,
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -5153,6 +5185,7 @@ impl ActonAIBuilder {
                 spend_journal,
                 pricing,
                 budget,
+                caps_follow_config,
                 mcp,
                 custom_tools: self.custom_tools,
                 telemetry,
@@ -7956,6 +7989,124 @@ mod tests {
         let status = ai.usage().await.expect("usage").budget.expect("a budget");
         assert_eq!(status.total.expect("a total cap").limit_microusd, 7_000_000);
 
+        ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// A cap that came from the configuration is the accountant's as
+    /// soon as the configuration keeper holds another: lowered below what
+    /// is spent it refuses the next request, raised it lets it through
+    /// again, and what was spent is still counted.
+    #[tokio::test]
+    async fn a_cap_changed_in_the_configuration_counts_while_the_runtime_runs() {
+        use crate::accounting::{BudgetDecision, CheckBudget};
+        use crate::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+        use crate::messages::{Usage, UsageReport};
+        use crate::types::{AgentId, CorrelationId};
+
+        let config = crate::config::ActonAIConfig {
+            budget: Some(crate::config::BudgetFileConfig {
+                ledger: None,
+                total_usd: Some(7.0),
+                warn_at_percent: None,
+                allow_unpriced: None,
+                providers: Default::default(),
+                provider_tokens: std::collections::BTreeMap::new(),
+            }),
+            ..priced_config()
+        };
+        let ai = ActonAI::builder()
+            .apply_config(config)
+            .expect("apply_config")
+            .launch()
+            .await
+            .expect("launch");
+        assert!(ai.caps_follow_configuration());
+        let accountant = ai.budget_accountant().expect("a cap is in force").clone();
+        let broker = ai.runtime().broker();
+        // Everything broadcast so far is in its listeners' mailboxes.
+        let heard = || async { broker.ask(FlushBroadcasts).await.expect("flushed") };
+        let may_go = || async {
+            accountant
+                .ask(CheckBudget::for_provider("claude"))
+                .await
+                .expect("answered")
+        };
+
+        // One million input tokens at $3: three dollars of the seven.
+        broker
+            .broadcast(UsageReport {
+                provider: "claude".to_string(),
+                model: "test".to_string(),
+                correlation_id: CorrelationId::new(),
+                agent_id: AgentId::new(),
+                usage: Usage {
+                    input_tokens: 1_000_000,
+                    ..Usage::default()
+                },
+                estimated: false,
+            })
+            .await;
+        heard().await;
+        assert_eq!(may_go().await, BudgetDecision::Allowed);
+
+        let cap = |dollars: f64| {
+            ChangeSettings::for_this_run(
+                [SettingChange::set(["budget", "total_usd"], dollars)],
+                Caller::Person,
+            )
+        };
+        let lowered = ai.change_settings(cap(2.0)).await.expect("answered");
+        assert!(
+            matches!(lowered, SettingsOutcome::Changed { .. }),
+            "{lowered:?}"
+        );
+        heard().await;
+        let refused = may_go().await;
+        assert!(
+            matches!(
+                refused,
+                BudgetDecision::Denied {
+                    limit_microusd: 2_000_000,
+                    spent_microusd: 3_000_000,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let status = ai.usage().await.expect("usage").budget.expect("a budget");
+        assert_eq!(status.total.expect("a total cap").limit_microusd, 2_000_000);
+
+        // Raising it is held for the person's word, and then counts.
+        let held = ai.change_settings(cap(10.0)).await.expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("a raised cap is held: {held:?}");
+        };
+        assert_eq!(may_go().await, refused, "nothing changed yet");
+        ai.confirm_change(ticket, word).await.expect("answered");
+        heard().await;
+        assert_eq!(may_go().await, BudgetDecision::Allowed);
+        let list = ai.list_settings().await.expect("listed");
+        let listed = list.get("budget.total_usd").expect("listed");
+        assert_eq!(listed.when, crate::config::SettingWhen::AtOnce);
+
+        ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// Caps set on the builder are the program's: the configuration's
+    /// `[budget]` does not replace them, at the start or later.
+    #[tokio::test]
+    async fn a_builder_budget_does_not_follow_the_configuration() {
+        let ai = ActonAI::builder()
+            .budget(Budget::usd(1.00))
+            .apply_config(priced_config())
+            .expect("apply_config")
+            .launch()
+            .await
+            .expect("launch");
+        assert!(!ai.caps_follow_configuration());
+        let list = ai.list_settings().await.expect("listed");
+        let listed = list.get("budget.total_usd").expect("listed");
+        assert_eq!(listed.when, crate::config::SettingWhen::NextStart);
         ai.shutdown().await.expect("clean shutdown");
     }
 

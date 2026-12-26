@@ -314,7 +314,9 @@ impl Sheet {
         };
         // A chat cannot take a value that is read when it starts. Outside a
         // chat every change is a saved one.
-        if self.in_chat && keep == Keep::ThisChat && entry.when == When::NextChat {
+        // Nor one the runtime takes from the saved configuration only.
+        let cap = matches!(entry.id, Id::SpendCap | Id::TokenCap);
+        if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap) {
             return Err(Refusal::NeedsSaving { name: entry.name });
         }
 
@@ -392,7 +394,11 @@ impl Sheet {
             id: entry.id,
             name: entry.name,
             from: entry.next.clone().unwrap_or_else(|| entry.shown.clone()),
-            live: live(entry.id, value.as_deref()).filter(|_| self.in_chat && held.is_none()),
+            live: live(entry.id, value.as_deref())
+                .filter(|_| self.in_chat && held.is_none())
+                // A cap changes under a chat whose runtime follows the
+                // configuration's caps.
+                .or((cap && self.in_chat && entry.when == When::AtOnce).then_some(Live::Caps)),
             loosens: self.loosening(entry, value.as_deref(), &to, keep),
             to,
             value,
@@ -1335,6 +1341,47 @@ total_usd = 5.0
             .propose("cap", "5", Keep::Saved)
             .expect("every provider is priced");
         assert_eq!(proposal.loosens, None);
+    }
+
+    /// In a chat whose runtime follows the configuration's caps, a saved
+    /// cap counts from the next request and is said to. It is still not
+    /// one a chat keeps to itself.
+    #[test]
+    fn a_cap_changes_under_a_chat_whose_runtime_follows_it() {
+        let running = crate::cli::settings::Running {
+            caps_live: true,
+            ..crate::cli::settings::catalog::tests::running()
+        };
+        let sheet = sheet_of(PRICED, Some(&running));
+        assert_eq!(
+            sheet.entry(Id::SpendCap).expect("listed").when,
+            When::AtOnce
+        );
+
+        let lowered = sheet.propose("cap", "2", Keep::Saved).expect("allowed");
+        assert_eq!(lowered.live, Some(Live::Caps));
+        assert!(matches!(
+            sheet.propose("cap", "2", Keep::ThisChat),
+            Err(Refusal::NeedsSaving { .. })
+        ));
+
+        // A chat that started with no cap from the file checks nothing
+        // before a request, so a cap is for the next chat.
+        let sheet = sheet_of(
+            PRICED,
+            Some(&crate::cli::settings::catalog::tests::running()),
+        );
+        assert_eq!(
+            sheet.entry(Id::SpendCap).expect("listed").when,
+            When::NextChat
+        );
+        assert_eq!(
+            sheet
+                .propose("cap", "2", Keep::Saved)
+                .expect("allowed")
+                .live,
+            None
+        );
     }
 
     /// A plan paid for by the month has no prices: a cap in tokens holds

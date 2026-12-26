@@ -57,6 +57,9 @@ pub(crate) struct Running {
     pub(crate) remembered: Remembered,
     /// The size of each provider's context window, where it is known.
     pub(crate) windows: Vec<(String, usize)>,
+    /// Whether the runtime's caps follow the configuration while the
+    /// chat runs, so that a saved cap counts from the next request.
+    pub(crate) caps_live: bool,
 }
 
 /// What a chat was started with, kept so that its list can be made again
@@ -171,6 +174,7 @@ pub(crate) fn sheet(
         file: None,
         this_run: &std::collections::BTreeSet::new(),
         by_program: &std::collections::BTreeSet::new(),
+        caps_live: running.is_some_and(|running| running.caps_live),
         is_set: &is_set,
     };
     let mut listed = list::listed(&facts);
@@ -867,6 +871,7 @@ approval = "ask"
             session_source: Source::Because("this project".to_string()),
             remembered: Remembered::default(),
             windows: Vec::new(),
+            caps_live: false,
         }
     }
 
