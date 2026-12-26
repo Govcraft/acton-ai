@@ -380,6 +380,7 @@ async fn each_turn_of_a_chat_names_the_instruction_files_it_was_sent_with() {
         .clone()
         .keeping(|layer| layer.path.starts_with(&package));
     assert!(!chosen.context_fragment().contains("Be brief."));
+    assert_eq!(chosen.layers()[0].precedence, 0);
     let server = MockServer::start(vec![
         Round::text("one"),
         Round::text("two"),

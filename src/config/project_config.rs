@@ -856,9 +856,12 @@ pub(crate) fn is_agreed(path: &Path, content: &str) -> bool {
 }
 
 fn is_agreed_in(store: &Path, path: &Path, content: &str) -> bool {
-    let answered = agreements::state_in(store, &shown(path, content));
-    answered.is_ok_and(|state| state.answer() == Some(Answer::Use))
-        || is_agreed_by_mark(store, path, content)
+    match agreements::state_in(store, &shown(path, content)).map(|state| state.answer()) {
+        Ok(Some(answer)) => answer == Answer::Use,
+        // Only where there is no newer word about this very text.
+        Ok(None) => is_agreed_by_mark(store, path, content),
+        Err(_) => false,
+    }
 }
 
 /// Whether `store` holds the mark that 0.43 kept for an agreed file.
@@ -1359,6 +1362,25 @@ mod tests {
         assert!(!is_agreed_in(&store, &file, other));
         remember_in(&store, &file, other).expect("remembered beside it");
         assert!(is_agreed_in(&store, &file, other));
+        assert!(is_agreed_in(&store, &file, content));
+    }
+
+    /// A no is newer than any mark, so it is the one that stands.
+    #[test]
+    fn a_later_no_wins_over_a_mark_kept_by_an_earlier_version() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = folder.path().join(AGREED_FILE);
+        let file = folder.path().join(LOCAL_NAME);
+        let content = "[sandbox]\nenabled = false\n";
+        std::fs::write(&file, content).expect("written");
+        std::fs::write(&store, format!("{}\n", mark(&file, content).to_hex())).expect("kept");
+        let about = shown(&file, content);
+        let now = TimeSource::system().now();
+        agreements::record_in(&store, &about, Answer::LeaveOut, now).expect("kept");
+
+        assert!(!is_agreed_in(&store, &file, content));
+
+        remember_in(&store, &file, content).expect("a new yes is kept");
         assert!(is_agreed_in(&store, &file, content));
     }
 

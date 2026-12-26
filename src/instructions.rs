@@ -244,8 +244,9 @@ impl AgentInstructions {
         &self.layers
     }
 
-    /// Keeps the layers that `wanted` says yes to, in their order, for a
-    /// front end that lets the person choose. The fragment, the fingerprints
+    /// Keeps the layers that `wanted` says yes to, in their order and with
+    /// their precedence counted anew, for a front end that lets the person
+    /// choose. The fragment, the fingerprints
     /// and the layers are then those of the chosen files only, and of the
     /// text that was read, not of the files as they may be by now.
     ///
@@ -254,6 +255,9 @@ impl AgentInstructions {
     #[must_use]
     pub fn keeping(mut self, wanted: impl FnMut(&InstructionLayer) -> bool) -> Self {
         self.layers.retain(wanted);
+        for (precedence, layer) in self.layers.iter_mut().enumerate() {
+            layer.precedence = precedence;
+        }
         self
     }
 

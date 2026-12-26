@@ -319,7 +319,9 @@ pub(crate) fn record_in(
         at: now.to_rfc3339(),
     })?;
     line.push('\n');
-    // A line that was cut short must not swallow this one.
+    // A line that was cut short must not swallow this one. A line another
+    // program is still writing can look cut short, and then an empty line
+    // comes between the two, which says nothing to anyone.
     if !matches!(read(store)?.as_bytes().last(), None | Some(b'\n')) {
         line.insert(0, '\n');
     }
