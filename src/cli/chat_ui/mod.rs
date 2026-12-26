@@ -10,6 +10,7 @@ mod again;
 mod agents_md;
 mod ansi;
 pub mod banner;
+mod calling;
 mod composer;
 mod context;
 mod editor;
@@ -187,6 +188,10 @@ pub struct RunOptions<'a> {
     /// changes made elsewhere, and an answer that speaks of a change none
     /// of the tools made is said so.
     pub memory: Option<ActorHandle>,
+    /// Whether the terminal calls the person back when an answer is needed
+    /// or long work is done, and its title says how the chat stands. Only
+    /// the pinned chat does.
+    pub notify: bool,
 }
 
 /// Where `/case` keeps cases, and how.
@@ -384,6 +389,8 @@ pub async fn run(
         records: _,
         cases: _,
         memory,
+        // It cannot tell when the person leaves.
+        notify: _,
     } = options;
 
     let theme = Theme::resolve();

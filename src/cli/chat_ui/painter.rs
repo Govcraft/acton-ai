@@ -287,6 +287,14 @@ impl<W: Write> Painter<W> {
         self.last = None;
     }
 
+    /// Sends a code that draws nothing and leaves the cursor where it is,
+    /// such as the bell or the window's title. It does not wait for what
+    /// is drawn, so it arrives also while something covers the window.
+    pub(crate) fn send_code(&mut self, code: &str) {
+        let _ = self.out.write_all(code.as_bytes());
+        let _ = self.out.flush();
+    }
+
     /// Sends what has been drawn since the last flush, as one change.
     pub(crate) fn flush(&mut self) {
         // What is pending is for the chat's own screen. Every move in it
