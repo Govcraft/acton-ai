@@ -503,7 +503,7 @@ pub(super) fn write_whole(
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    std::fs::create_dir_all(directory).map_err(|error| failed(&error))?;
+    crate::owner_only::create_dir_all(directory).map_err(|error| failed(&error))?;
     let mut partial = path.to_path_buf().into_os_string();
     partial.push(format!(".{}.partial", std::process::id()));
     let partial = PathBuf::from(partial);

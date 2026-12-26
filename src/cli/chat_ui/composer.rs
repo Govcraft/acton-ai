@@ -318,7 +318,9 @@ pub(crate) fn load_history(path: &Path) -> Vec<String> {
 pub(crate) fn append_history(path: &PathBuf, message: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let mut file = std::fs::OpenOptions::new()
+    // What the person typed, so the owner's alone.
+    let _ = crate::owner_only::keep(path);
+    let mut file = crate::owner_only::options()
         .create(true)
         .append(true)
         .open(path)?;
