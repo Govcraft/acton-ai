@@ -37,3 +37,7 @@ Also new: `Project::of_folder` finds the project of a folder a person picked, `c
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
+
+## Turns that report to an actor
+
+New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
