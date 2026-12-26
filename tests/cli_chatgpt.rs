@@ -871,6 +871,6 @@ async fn a_chat_on_the_plan_says_so_and_counts_its_tokens_against_the_cap() {
         !shown.contains('$'),
         "a plan is not shown in dollars:\n{shown}"
     );
-    assert!(shown.contains("of 2.0M tokens cap"), "{shown}");
+    assert!(shown.contains("of your 2.0M token cap"), "{shown}");
     assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
 }

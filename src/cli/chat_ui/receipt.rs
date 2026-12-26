@@ -337,11 +337,15 @@ impl Receipt {
                         " · counts against your plan's limits, not dollars",
                     );
                     lines.push(row("cost", said));
-                    if let Some(tokens) = plan.tokens() {
-                        let what = match plan.cap_tokens {
-                            Some(_) => format!("{tokens} cap"),
-                            None => format!("{tokens} this session"),
-                        };
+                    let what = match (plan.cap_tokens, plan.tokens()) {
+                        (Some(cap), _) => Some(format!(
+                            "{} of your {} token cap",
+                            count(plan.used_tokens),
+                            count(cap)
+                        )),
+                        (None, tokens) => tokens.map(|tokens| format!("{tokens} this session")),
+                    };
+                    if let Some(what) = what {
                         lines.push(row("", Line::dim(what)));
                     }
                 }
@@ -854,7 +858,7 @@ mod tests {
             lines[at],
             "    cost     ChatGPT plan · counts against your plan's limits, not dollars"
         );
-        assert_eq!(lines[at + 1], "             412k of 2.0M tokens cap");
+        assert_eq!(lines[at + 1], "             412k of your 2.0M token cap");
         assert!(
             lines.iter().all(|line| !line.contains("no price")),
             "{lines:?}"
