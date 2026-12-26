@@ -420,18 +420,19 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
 fn server_does(server: &Value, _: &Around<'_>) -> Option<String> {
     let text = |key: &str| server.get(key).and_then(Value::as_str);
     let mut does = if let Some(command) = text("command").map(safe_line) {
-        // An argument that is an address may carry a token.
+        // Shown without the value of an option like `--api-key`, or a
+        // token inside an address.
         let args = match server.get("args") {
-            Some(Value::Array(args)) => safe_line(
-                &args
+            Some(Value::Array(args)) => {
+                let written: Vec<String> = args
                     .iter()
                     .map(|arg| match arg {
-                        Value::String(arg) => super::redact::url(arg),
+                        Value::String(arg) => arg.clone(),
                         other => other.to_string(),
                     })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+                    .collect();
+                safe_line(&super::redact::arguments(&written).join(" "))
+            }
             Some(other) => listed(other),
             None => String::new(),
         };
@@ -1140,14 +1141,23 @@ mod tests {
         let shown = does(
             "[providers.p]\ntype = \"ollama\"\nmodel = \"m\"\nbase_url = \"https://bob:hunter2@models.example/v1?api_key=sk-secret-value\"\n\
              [mcp_servers.far]\nurl = \"https://tok3n-user:pw@mcp.example/sse\"\n\
-             [mcp_servers.run]\ncommand = \"npx\"\nargs = [\"server\", \"https://u:hunter2@db.example/x\"]\n\
+             [mcp_servers.run]\ncommand = \"npx\"\nargs = [\"server\", \"https://u:hunter2@db.example/x\", \"--api-key\", \"abc123\"]\n\
              [telemetry]\notlp_endpoint = \"https://key:hunter2@otlp.example\"\n",
             &[],
         )
         .join("\n");
-        for secret in ["hunter2", "bob", "tok3n-user", "pw@", "sk-secret-value"] {
+        for secret in [
+            "hunter2",
+            "bob",
+            "tok3n-user",
+            "pw@",
+            "sk-secret-value",
+            "abc123",
+        ] {
             assert!(!shown.contains(secret), "{secret} in: {shown}");
         }
+        // The option's name stays, so the person sees a key is passed.
+        assert!(shown.contains("--api-key"), "{shown}");
         for host in [
             "models.example",
             "mcp.example",
