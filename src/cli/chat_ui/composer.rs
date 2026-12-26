@@ -469,7 +469,8 @@ mod tests {
 
     #[test]
     fn a_message_from_before_that_part_is_deleted_of_is_a_new_draft() {
-        let deletes: [(&str, fn(&mut Composer)); 5] = [
+        type Delete = fn(&mut Composer);
+        let deletes: [(&str, Delete); 5] = [
             ("backspace", Composer::backspace),
             ("delete", |composer| {
                 composer.left();
