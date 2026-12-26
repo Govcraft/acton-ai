@@ -195,7 +195,17 @@ impl RunRecorder {
                 provider,
                 dispatch,
                 correlation_id: request.correlation_id.to_string(),
-                messages: request.messages.clone(),
+                // Reasoning a provider wants back is for that provider and
+                // is written nowhere: the record has the request without it.
+                messages: request
+                    .messages
+                    .iter()
+                    .cloned()
+                    .map(|mut message| {
+                        message.reasoning_state = None;
+                        message
+                    })
+                    .collect(),
                 tools: request.tools.clone().unwrap_or_default(),
                 sampling,
                 tool_choice: request.tool_choice.clone(),

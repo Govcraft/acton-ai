@@ -27,7 +27,7 @@ use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
 use crate::limits::{self, ModelLimits};
 use crate::messages::{
-    Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+    Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::ExtraBody;
 use async_trait::async_trait;
@@ -466,6 +466,9 @@ fn flush_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>) {
     }
 }
 
+/// What this client calls itself, and what marks reasoning as its own.
+const PROVIDER_NAME: &str = "chatgpt";
+
 /// Turns a history into the `instructions` and `input` of a request.
 ///
 /// The system messages a history opens with become the instructions. One
@@ -502,6 +505,17 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
                 input.push(json!({ "role": "user", "content": input_content(&message.content) }));
             }
             MessageRole::Assistant => {
+                // The reasoning this route returned with the reply goes
+                // back first, where it stood in the output: before the
+                // text and the calls it led to. Another provider's is not
+                // sent here.
+                if let Some(state) = message
+                    .reasoning_state
+                    .as_ref()
+                    .filter(|state| state.provider == PROVIDER_NAME)
+                {
+                    input.extend(state.items.iter().cloned());
+                }
                 if !message.content.is_empty() {
                     input.push(json!({ "role": "assistant", "content": message.text() }));
                 }
@@ -731,6 +745,8 @@ fn usage_of(response: &Value) -> Usage {
 struct Reply {
     started: bool,
     called_a_tool: bool,
+    /// The reasoning items of the reply, kept to be handed back.
+    reasoning: Vec<Value>,
     /// A terminal event arrived. Nothing after it is read.
     over: bool,
 }
@@ -797,10 +813,20 @@ impl Reply {
                 } else {
                     StopReason::EndTurn
                 };
-                vec![Ok(LLMStreamEvent::End {
+                let mut events = Vec::with_capacity(2);
+                // Only with calls is there a next request of the turn to
+                // hand the reasoning back on.
+                let items = std::mem::take(&mut self.reasoning);
+                if self.called_a_tool && !items.is_empty() {
+                    events.push(Ok(LLMStreamEvent::ReasoningState {
+                        state: ReasoningState::new(PROVIDER_NAME, items),
+                    }));
+                }
+                events.push(Ok(LLMStreamEvent::End {
                     stop_reason,
                     usage: usage_of(response),
-                })]
+                }));
+                events
             }
             "response.incomplete" => {
                 self.over = true;
@@ -834,7 +860,22 @@ impl Reply {
     /// A finished output item. Only a function call matters here: text
     /// already arrived as deltas.
     fn read_item(&mut self, item: &Value) -> Vec<Event> {
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+        let kind = item.get("type").and_then(Value::as_str);
+        if kind == Some("reasoning") {
+            // With `store` false the item carries its reasoning in a form
+            // only the API reads, and takes it back as it is. One without
+            // that has nothing to hand back, and its id means nothing to a
+            // route that stores no response.
+            if item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| !content.is_empty())
+            {
+                self.reasoning.push(item.clone());
+            }
+            return Vec::new();
+        }
+        if kind != Some("function_call") {
             return Vec::new();
         }
         let field = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or_default();
@@ -928,6 +969,7 @@ impl LLMClient for ResponsesClient {
                 LLMStreamEvent::Token { text } => reply.content.push_str(&text),
                 LLMStreamEvent::Reasoning { text } => reasoning.push_str(&text),
                 LLMStreamEvent::ToolCall { tool_call } => reply.tool_calls.push(tool_call),
+                LLMStreamEvent::ReasoningState { state } => reply.reasoning_state = Some(state),
                 LLMStreamEvent::End { stop_reason, usage } => {
                     reply.stop_reason = stop_reason;
                     reply.usage = usage;
@@ -988,6 +1030,6 @@ impl LLMClient for ResponsesClient {
     }
 
     fn provider_name(&self) -> &'static str {
-        "chatgpt"
+        PROVIDER_NAME
     }
 }

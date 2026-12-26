@@ -7,8 +7,8 @@ use crate::llm::SamplingParams;
 use crate::stream::CollectedResponse;
 use crate::types::{AgentId, CorrelationId, TaskId, TurnId};
 pub use acton_llm::{
-    Content, ContentPart, Image, ImageDetail, ImageSource, Message, MessageRole, StopReason,
-    ToolCall, ToolChoice, ToolDefinition, Usage,
+    Content, ContentPart, Image, ImageDetail, ImageSource, Message, MessageRole, ReasoningState,
+    StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -489,6 +489,14 @@ pub struct LLMStreamEnd {
     /// other key helps, and the person has to be asked.
     #[serde(default)]
     pub sign_in_required: bool,
+    /// Reasoning the provider wants handed back with this round's
+    /// assistant message on the next request of the turn.
+    ///
+    /// `Some` only for a round that called tools, from a provider that
+    /// returns such reasoning. It is not for showing and is never written
+    /// out with this message: see [`acton_llm::ReasoningState`].
+    #[serde(skip)]
+    pub reasoning_state: Option<acton_llm::ReasoningState>,
 }
 
 impl LLMStreamEnd {
@@ -507,6 +515,7 @@ impl LLMStreamEnd {
             transient_error: None,
             failure_reason: None,
             sign_in_required: false,
+            reasoning_state: None,
         }
     }
 }

@@ -2874,6 +2874,9 @@ pub(crate) struct RoundResult {
     /// Whether the round failed for want of a sign-in; see
     /// [`crate::messages::LLMStreamEnd::sign_in_required`].
     pub(crate) sign_in_required: bool,
+    /// Reasoning to hand back with the round's calls; see
+    /// [`crate::messages::LLMStreamEnd::reasoning_state`].
+    pub(crate) reasoning_state: Option<acton_llm::ReasoningState>,
 }
 
 #[cfg(test)]

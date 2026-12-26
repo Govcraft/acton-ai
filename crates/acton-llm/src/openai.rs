@@ -986,6 +986,7 @@ impl LLMClient for OpenAIClient {
             tool_calls,
             stop_reason,
             usage: completion.usage.map(|u| u.to_usage()).unwrap_or_default(),
+            reasoning_state: None,
         })
     }
 
