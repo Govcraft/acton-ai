@@ -183,44 +183,7 @@ fn was_refused(stderr: &str) -> bool {
     stderr.contains("Permission denied") || stderr.contains("Operation not permitted")
 }
 
-/// What to tell the model when a command is refused in a session whose
-/// folder holds a kept-out one, such as a home folder with a sign-in in it.
-///
-/// The sandbox cannot give such a folder whole. It gives what is in it, so
-/// a command cannot list or add to the folders on the way down to the
-/// kept-out one, and "Permission denied" alone does not say that.
-///
-/// `None` when no kept-out folder lies under `base`.
-fn beside_a_kept_out_folder(kept_out: &[PathBuf], base: &std::path::Path) -> Option<String> {
-    let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
-    let mut on_the_way: Vec<String> = kept_out
-        .iter()
-        .map(|folder| acton_sandbox::resolved(folder))
-        .filter(|folder| folder.starts_with(&base))
-        .flat_map(|folder| {
-            folder
-                .ancestors()
-                .skip(1)
-                .take_while(|above| above.starts_with(&base))
-                .map(|above| above.display().to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    on_the_way.sort();
-    on_the_way.dedup();
-    if on_the_way.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "A sign-in is kept below this folder, and no command may read it. Because of that, \
-         a command here cannot list these folders or create, replace or delete an entry \
-         directly in them: {}. Files and folders already in them can be read and changed, \
-         and anything can be created inside their subfolders. If the refusal was for one \
-         of these, work in a subfolder, or tell the user this session should be started \
-         in a project folder.",
-        on_the_way.join(", ")
-    ))
-}
+use super::beside_a_kept_out_folder;
 
 impl ToolExecutorTrait for BashTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {

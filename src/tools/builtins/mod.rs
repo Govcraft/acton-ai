@@ -151,6 +151,70 @@ pub(crate) fn scoped_validator(root: Option<&std::path::PathBuf>) -> PathValidat
     })
 }
 
+/// What to tell the model when a command or a write is refused in a session
+/// whose folder holds a kept-out one, such as a home folder with a sign-in in it.
+///
+/// The sandbox cannot give such a folder whole. It gives what is in it, so
+/// a command cannot list or add to the folders on the way down to the
+/// kept-out one, and "Permission denied" alone does not say that.
+///
+/// `None` when no kept-out folder lies under `base`.
+pub(crate) fn beside_a_kept_out_folder(
+    kept_out: &[std::path::PathBuf],
+    base: &std::path::Path,
+) -> Option<String> {
+    let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let mut on_the_way: Vec<String> = kept_out
+        .iter()
+        .map(|folder| acton_sandbox::resolved(folder))
+        .filter(|folder| folder.starts_with(&base))
+        .flat_map(|folder: std::path::PathBuf| {
+            folder
+                .ancestors()
+                .skip(1)
+                .take_while(|above| above.starts_with(&base))
+                .map(|above| above.display().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    on_the_way.sort();
+    on_the_way.dedup();
+    if on_the_way.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A sign-in is kept below this folder, and no command may read it. Because of that, \
+         a command here cannot list these folders or create, replace or delete an entry \
+         directly in them: {}. Files and folders already in them can be read and changed, \
+         and anything can be created inside their subfolders. If the refusal was for one \
+         of these, work in a subfolder, or tell the user this session should be started \
+         in a project folder.",
+        on_the_way.join(", ")
+    ))
+}
+
+/// What a file tool says when the system would not let it write `path`.
+///
+/// The system's own words, and after them the reason when `path` is in one
+/// of the folders the sandbox cannot give whole because a kept-out folder
+/// lies below it. "Permission denied" alone sends the model looking at the
+/// file's mode, which is not the cause.
+pub(crate) fn write_refused(
+    kept_out: &[std::path::PathBuf],
+    path: &std::path::Path,
+    what: &str,
+    error: &std::io::Error,
+) -> String {
+    let note = (error.kind() == std::io::ErrorKind::PermissionDenied)
+        .then(|| path.parent())
+        .flatten()
+        .and_then(|folder| beside_a_kept_out_folder(kept_out, folder));
+    match note {
+        Some(note) => format!("{what}: {error}. {note}"),
+        None => format!("{what}: {error}"),
+    }
+}
+
 /// Resolves a path the model named for a filesystem builtin.
 ///
 /// A confined tool reads a relative path as relative to its root, the way a
@@ -563,5 +627,49 @@ mod tests {
                 "tool {name} schema missing type"
             );
         }
+    }
+    #[test]
+    fn a_write_refused_beside_a_kept_out_folder_says_why() {
+        let home = tempfile::tempdir().unwrap();
+        let kept = home.path().join(".config").join("sign-in");
+        std::fs::create_dir_all(&kept).unwrap();
+        let kept = [kept];
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        // Straight into the folder the sign-in lies below: the sandbox
+        // cannot give that folder whole, and the answer says so.
+        let said = write_refused(
+            &kept,
+            &home.path().join("notes.txt"),
+            "failed to write file",
+            &denied,
+        );
+        assert!(said.starts_with("failed to write file: "), "{said}");
+        assert!(
+            said.contains("A sign-in is kept below this folder"),
+            "{said}"
+        );
+        assert!(said.contains("work in a subfolder"), "{said}");
+
+        // In a subfolder beside it, a refusal has some other cause.
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let said = write_refused(
+            &kept,
+            &project.join("a.txt"),
+            "failed to write file",
+            &denied,
+        );
+        assert!(!said.contains("sign-in"), "{said}");
+
+        // And an error that is no refusal is left as it is.
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let said = write_refused(
+            &kept,
+            &home.path().join("notes.txt"),
+            "failed to write file",
+            &missing,
+        );
+        assert!(!said.contains("sign-in"), "{said}");
     }
 }

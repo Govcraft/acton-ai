@@ -108,6 +108,7 @@ impl ToolExecutorTrait for WriteFileTool {
         // does not capture `self`.
         let validator = self.validator();
         let root = self.root.clone();
+        let kept_out = self.kept_out.clone();
         Box::pin(async move {
             let args: WriteFileArgs = serde_json::from_value(args).map_err(|e| {
                 ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
@@ -150,7 +151,12 @@ impl ToolExecutorTrait for WriteFileTool {
                     tokio::fs::create_dir_all(parent).await.map_err(|e| {
                         ToolError::execution_failed(
                             "write_file",
-                            format!("failed to create parent directories: {e}"),
+                            super::write_refused(
+                                &kept_out,
+                                parent,
+                                "failed to create parent directories",
+                                &e,
+                            ),
                         )
                     })?;
                 }
@@ -161,7 +167,15 @@ impl ToolExecutorTrait for WriteFileTool {
             tokio::fs::write(&validated_path, &args.content)
                 .await
                 .map_err(|e| {
-                    ToolError::execution_failed("write_file", format!("failed to write file: {e}"))
+                    ToolError::execution_failed(
+                        "write_file",
+                        super::write_refused(
+                            &kept_out,
+                            &validated_path,
+                            "failed to write file",
+                            &e,
+                        ),
+                    )
                 })?;
 
             Ok(json!({
