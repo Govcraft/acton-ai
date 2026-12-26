@@ -29,6 +29,9 @@ pub enum SlashAction<'a> {
     /// `/case` — keep the last turn as a test case. Carries what follows
     /// the command: nothing, `keep`, or the checks as JSON.
     Case(&'a str),
+    /// `/context` — what the model was sent last, and what it no longer
+    /// has. Carries what follows the command: nothing, or `summary`.
+    Context(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -55,6 +58,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/model" | "/provider" => SlashAction::Model(rest),
         "/receipt" => SlashAction::Receipt,
         "/case" => SlashAction::Case(rest),
+        "/context" => SlashAction::Context(rest),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -88,6 +92,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 the check, and /case keep adds it to cases.jsonl\n  \
      /case {\"contains\": \"…\"}\n  \
      \x20                 keep it with a check you write\n  \
+     /context          show what the model no longer has, and what the last\n  \
+     \x20                 request carried. /context summary shows the summary\n  \
+     \x20                 that stands in for older messages\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -99,7 +106,7 @@ pub const HELP_TEXT: &str = "Commands:\n  \
 /// The commands Tab offers, with what each does. One name per command: the
 /// aliases still work when typed, and offering them too would only make the
 /// list longer.
-pub const COMMANDS: [(&str, &str); 8] = [
+pub const COMMANDS: [(&str, &str); 10] = [
     ("/help", "show the commands and keys"),
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
@@ -108,6 +115,7 @@ pub const COMMANDS: [(&str, &str); 8] = [
     ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
     ("/case", "keep the last turn as a test case"),
+    ("/context", "show what the model no longer has"),
     ("/exit", "end the session"),
 ];
 

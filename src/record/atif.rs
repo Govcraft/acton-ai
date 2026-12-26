@@ -529,6 +529,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             sampling: None,
+            context: None,
             text: text.to_string(),
             tool_calls: Vec::new(),
             stop_reason: Some(StopReason::EndTurn),
