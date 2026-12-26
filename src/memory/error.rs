@@ -109,6 +109,14 @@ pub enum PersistenceErrorKind {
         /// The most the store takes, in bytes
         limit: usize,
     },
+    /// A turn was to be saved at one position, and the conversation is at
+    /// another. Nothing of the turn was saved
+    TurnOutOfPlace {
+        /// How many messages the turn was to follow
+        expected: usize,
+        /// How many the conversation holds
+        found: usize,
+    },
     /// Another store has the session open and may write to it
     SessionOpenElsewhere {
         /// The session's name
@@ -280,6 +288,12 @@ impl PersistenceError {
         })
     }
 
+    /// Creates an error for a turn that does not follow what is saved.
+    #[must_use]
+    pub fn turn_out_of_place(expected: usize, found: usize) -> Self {
+        Self::new(PersistenceErrorKind::TurnOutOfPlace { expected, found })
+    }
+
     /// Creates an error for a session another store has open.
     #[must_use]
     pub fn session_open_elsewhere(name: impl Into<String>) -> Self {
@@ -430,6 +444,13 @@ impl fmt::Display for PersistenceError {
                 write!(
                     f,
                     "{what} is {bytes} bytes and the most that is stored is {limit}; nothing was saved"
+                )
+            }
+            PersistenceErrorKind::TurnOutOfPlace { expected, found } => {
+                write!(
+                    f,
+                    "the turn was to be saved after {expected} messages and the conversation \
+                     holds {found}, so it was not saved: it may have been saved already"
                 )
             }
             PersistenceErrorKind::SessionOpenElsewhere { name } => {

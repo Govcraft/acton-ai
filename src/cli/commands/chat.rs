@@ -671,6 +671,7 @@ pub async fn execute<'a>(
                             compactions: response.compactions.clone(),
                             answered: vec![Message::assistant(&response.text)],
                             note: None,
+                            position: None,
                         },
                     )
                     .await;

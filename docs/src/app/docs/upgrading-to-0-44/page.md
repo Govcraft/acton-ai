@@ -38,12 +38,6 @@ New: `Approvals::staff_while` refuses what is open when the person leaves, `neve
 - `ActonAI::approvals()` returns the desk also when an allow list is in force. It used to be `None`.
 - A `match` on `ApprovalDecision` can now meet `AsListed`: the call runs because the operator listed the tool.
 
-## Several conversations and one desk
-
-An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
-
-An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
-
 ## Project memory
 
 Facts about projects move out of the sessions database into a file of their own, `project-memory.db`, which every application of one person can share. They are copied with their history the first time 0.44 uses memory, and the old copy stays for a 0.43 that still uses it. Nothing needs to be done by hand. See [Where facts are kept](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#where-facts-are-kept). The schema of the sessions database is unchanged.
@@ -61,6 +55,28 @@ Facts about projects move out of the sessions database into a file of their own,
 
 Also new: `Project::of_folder` finds the project of a folder a person picked, `config::session_database` says where the command line keeps its chats, and `SessionTurnNow` asks a `MemoryStore` which turn a chat is in.
 
+## Saved sessions
+
+**Breaking.** `PersistenceConfig` has a new public field, `session_locks`. Code that lists every field has to name it. `PersistenceConfig::new` and `Default` do not change.
+
+A `MemoryStore` says who may write to a session. Send `ClaimSession` before you read a session you are going to write to, and `ReleaseSession` when you are done:
+
+- `Held` and `HeldHere`: this store has the session, and no other program gets it.
+- `OpenElsewhere`: another program has it. Read nothing and write nothing.
+- `Unprotected`: the lock could not be taken, for example because the file system has none. You can go on, but say so to the person.
+
+`DeleteSession` refuses a session that another store has claimed. The error's `is_session_open_elsewhere()` is then true.
+
+Programs that share a database share its claims, because the locks are in `session-locks` beside it. Name another folder with `with_session_locks` only for a database that no other program uses.
+
+New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
+
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
+
+## Several conversations and one desk
+
+An application with several conversations open can name who answers for each of them, with `Approvals::staff_conversation`. Their questions no longer wait for each other. An application with one conversation has nothing to change.
+
+An "always" now counts only in the conversation it was given in. It used to cover the whole runtime, so with several conversations a person may be asked once more in each.
