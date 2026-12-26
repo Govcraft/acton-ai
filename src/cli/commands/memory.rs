@@ -475,7 +475,7 @@ async fn export(
 /// of a project. This command is where a person checks what was saved, so
 /// nothing stored may redraw what it shows.
 fn shown(line: &str) -> String {
-    make_safe(line).replace('\n', "\u{FFFD}")
+    make_safe(&line.replace(['\n', '\t'], "\u{FFFD}"))
 }
 
 fn counted(n: usize, what: &str) -> String {
