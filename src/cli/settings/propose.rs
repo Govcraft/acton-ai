@@ -385,7 +385,10 @@ impl Sheet {
             // profile with the library's. Taking the key out says "on".
             (Id::Sandbox, Some("on")) | (_, None) => vec![Edit::remove(key)],
             (Id::Sandbox, Some(_)) => vec![Edit::set(key, false)],
-            (Id::Summaries | Id::AgentsMd, Some(word)) => vec![Edit::set(key, word == "on")],
+            (
+                Id::Summaries | Id::AgentsMd | Id::Suggestions | Id::DateLine | Id::Releases,
+                Some(word),
+            ) => vec![Edit::set(key, word == "on")],
             (_, Some(_)) => vec![Edit::set(key, toml_value(&wanted))],
         };
         Ok(Proposal {
@@ -519,6 +522,11 @@ impl Sheet {
             (Id::ToolRounds, Wanted::Default) => {
                 format!("{} a turn", crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
             }
+            (Id::RecordsLimit, Wanted::Whole(limit)) => crate::config::list::mebibytes(*limit),
+            (Id::RecordsLimit, Wanted::Default) => {
+                crate::config::list::mebibytes(crate::config::list::DEFAULT_RECORDS_LIMIT_MB)
+            }
+            (Id::Suggestions | Id::DateLine | Id::Releases, Wanted::Default) => "on".to_string(),
             (Id::Effort, Wanted::Default) => "the model's own".to_string(),
             (Id::Window, Wanted::Default) => "the model's own".to_string(),
             (Id::Summaries, Wanted::Default) => "on for a known window".to_string(),
