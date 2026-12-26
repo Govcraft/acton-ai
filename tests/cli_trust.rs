@@ -387,6 +387,63 @@ async fn the_projects_agents_md_joins_the_system_prompt() {
     assert!(system.contains("Always run the linter."), "{system}");
 }
 
+/// A cloned repository whose `AGENTS.md` leads to a private file must not get
+/// that file's text sent to the provider, by any command.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agents_md_that_links_out_of_the_project_is_named_and_never_sent() {
+    let elsewhere = tempfile::tempdir().expect("a temp dir");
+    let private = elsewhere.path().join("private.txt");
+    std::fs::write(&private, "the private text").expect("a file");
+    for args in [
+        &["run-job", "work"][..],
+        &["chat", "-m", "hello"][..],
+        &["--json", "run-job", "work"][..],
+    ] {
+        let server = MockServer::start(vec![Round::text("done")]).await;
+        let dir = project(&server, "");
+        std::os::unix::fs::symlink(&private, dir.path().join("AGENTS.md")).expect("a link");
+        // The person's own file is still used.
+        std::fs::create_dir_all(dir.path().join(".agents")).expect("a folder");
+        std::fs::write(dir.path().join(".agents/AGENTS.md"), "Always be brief.").expect("a file");
+
+        let output = acton(dir.path(), args).await;
+
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let sent = serde_json::to_string(&server.requests()).expect("requests serialize");
+        assert!(!sent.contains("the private text"), "{args:?}: {sent}");
+        assert!(sent.contains("Always be brief."), "{args:?}: {sent}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("Left out of the instructions"))
+            .collect();
+        assert_eq!(said.len(), 1, "{args:?}: {stderr}");
+        assert!(
+            said[0].contains("private.txt, which is outside the project"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Left out"));
+    }
+}
+
+/// With nothing else to say, the prompt is what the operator wrote.
+#[tokio::test]
+async fn an_agents_md_that_is_left_out_leaves_the_prompt_as_it_was() {
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("AGENTS.md"), "x".repeat(64 * 1024 + 1)).expect("a file");
+
+    let output = run_job(dir.path(), &[]).await;
+
+    assert_eq!(system_prompt(&server), "Do the work.");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("AGENTS.md is larger than 64 KiB"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn agents_md_can_be_left_out() {
     let server = MockServer::start(vec![Round::text("done")]).await;

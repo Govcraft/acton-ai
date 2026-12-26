@@ -365,6 +365,8 @@ touch_session(&conn, "main", time.now()).await?;
 
 ## Smaller changes
 
+- A project's `AGENTS.md` that links to a file outside the checkout is no longer read. Its text used to join the system prompt, so a cloned repository could send a private file to the provider. A link inside the checkout, such as `AGENTS.md` to `CLAUDE.md`, works as before, and your own `~/.agents/AGENTS.md` may still link anywhere. If a project keeps shared instructions outside its checkout, copy them in. Each file may be at most 64 KiB.
+- `AgentInstructions::discover` and `discover_with_root` no longer fail when a file cannot be read: `left_out()` names it with the reason, and the other files are used. `InstructionsError::ReadFile` is still there and no longer returned.
 - `acton_ai::cli` is the `acton-ai` command's own code. It is public only because the binary is built on the library, it changed throughout in this release, and it carries no promise from one release to the next. It no longer appears in the API documentation. An application should not call into it; what it needs from there, such as the parts of an approval question, is in `acton_ai::approval` and `acton_ai::project`.
 
 - `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.

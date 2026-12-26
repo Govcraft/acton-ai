@@ -14,6 +14,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 use crate::approval::desk::Answer;
+use crate::approval::make_safe;
 use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
@@ -987,7 +988,10 @@ impl Screen {
             ("✓", Tone::Good)
         };
         let mut head = Line::plain("  ").with(tone, mark).with(Tone::Plain, " ");
-        head.push(Tone::Strong, result.tool_name.as_str());
+        head.push(
+            Tone::Strong,
+            make_safe(&result.tool_name).replace('\n', " "),
+        );
         let mut note = view.note;
         if let Some(ran) = &ran {
             head.push(Tone::Plain, format!("  {}", ran.detail));
@@ -1079,7 +1083,8 @@ impl Screen {
         let mut head = Line::plain("  ")
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ");
-        head.push(Tone::Strong, invocation.tool_name.replace('\n', " "));
+        let tool_name = make_safe(&invocation.tool_name).replace('\n', " ");
+        head.push(Tone::Strong, tool_name.clone());
         head.push(Tone::Dim, "  needs your OK");
         self.print(Block::Tool, head, 6);
         let shown = question::rows(invocation);
@@ -1099,7 +1104,7 @@ impl Screen {
         self.asking.push_back(Asking {
             ticket,
             call: invocation.tool_call_id.clone(),
-            tool: invocation.tool_name.replace('\n', " "),
+            tool: tool_name,
             asked: now,
             typing,
             chosen: None,

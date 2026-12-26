@@ -34,6 +34,7 @@ mod viewer;
 
 use std::io::Write;
 use std::path::PathBuf;
+pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
 use indicatif::ProgressBar;

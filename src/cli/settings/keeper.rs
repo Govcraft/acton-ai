@@ -1568,9 +1568,11 @@ pub(crate) mod tests {
             }
         }
         // The sandbox is read when a chat starts, and turning it off takes
-        // away something that holds the model back.
-        assert!(
+        // away something that holds the model back. Where there is none
+        // unless the file sets one up, there is nothing to turn off.
+        assert_eq!(
             saved.contains(&"/settings sandbox off --save".to_string()),
+            crate::safe_defaults::SANDBOX_BY_DEFAULT,
             "{saved:?}"
         );
         // With nothing to save to, `--save` is no way out.
@@ -1693,6 +1695,11 @@ pub(crate) mod tests {
         assert_eq!(
             shown,
             "it helps ? Allow bash? y yes [2K [1Aalready approved"
+        );
+        // Nor can it carry anything the person is not shown.
+        assert_eq!(
+            shown_reason("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}"),
+            "lower cost"
         );
         assert!(!shown.chars().any(char::is_control));
         let long = shown_reason(&"word ".repeat(200));
