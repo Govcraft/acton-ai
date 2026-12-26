@@ -444,7 +444,54 @@ pub async fn execute<'a>(
             }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
-            let response = conv.send(content.clone()).await?;
+
+            // The turn is recorded as a turn of the interactive chat is,
+            // in the same place and under the same limit, so what a
+            // one-line question did can be read afterwards: `/receipt` in
+            // the chat shows it, and `case` takes it.
+            let turns = rt.turns_directory(&conversation_id);
+            let records = if defaults.record_chat.unwrap_or(true) {
+                Some(crate::cli::run_record::ChatRecords {
+                    rt: &rt,
+                    trust: &trust,
+                    shelf: crate::cli::run_record::ChatRecords::shelf_for(
+                        &rt,
+                        &turns,
+                        defaults
+                            .record_chat_max_mb
+                            .unwrap_or(crate::cli::turn_shelf::DEFAULT_LIMIT_MB),
+                    )
+                    .await,
+                    directory: turns,
+                    session: &session_name,
+                    config_file: config_file.as_deref(),
+                    memory: memory.as_ref().map(|memory| memory.used(true)),
+                })
+            } else {
+                None
+            };
+            let recording = match &records {
+                Some(records) => Some(records.begin(&msg).await),
+                None => None,
+            };
+            let mut options = crate::conversation::TurnOptions::new();
+            if let Some(recording) = &recording {
+                options = options
+                    .record(&recording.recorder)
+                    .turn_id(recording.id.clone());
+            }
+            let outcome = conv.send_with(content.clone(), options).await;
+            // A turn that failed is recorded too: it is the one somebody
+            // will want to read.
+            if let (Some(records), Some(recording)) = (&records, recording) {
+                let said = records.finish(recording, &msg, &outcome).await;
+                if !output.is_quiet() {
+                    for line in said {
+                        output.status(&line)?;
+                    }
+                }
+            }
+            let response = outcome?;
 
             // Persist user message, any compaction summaries the turn
             // produced, and the assistant response, as one turn: all of it
