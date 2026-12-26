@@ -260,6 +260,12 @@ pub(crate) fn sheet(
         .in_file(&["budget", "provider_tokens", provider.as_str()])
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
+    let file_caps_this_one = origins
+        .in_file(&["budget", "providers", provider.as_str()])
+        .is_some();
+    let file_price = origins
+        .in_file(&["providers", provider.as_str(), "pricing"])
+        .and_then(list::price_in);
     let file_caps_a_provider = origins
         .in_file(&["budget", "providers"])
         .and_then(toml::Value::as_table)
@@ -298,6 +304,8 @@ pub(crate) fn sheet(
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: file_cap,
+            saved_price: file_price,
+            capped_here: file_caps_this_one,
             saved_token_cap: file_token_cap,
             priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
@@ -897,16 +905,12 @@ fn typed(value: &toml::Value) -> String {
         toml::Value::String(text) => text.clone(),
         toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
         toml::Value::Float(amount) => number(*amount),
-        toml::Value::Table(_) => {
-            list::price_in(value).map_or_else(String::new, |(input, output)| price(input, output))
-        }
+        toml::Value::Table(_) => list::price_in(value)
+            .map_or_else(String::new, |(input, output)| {
+                list::price_typed(input, output)
+            }),
         other => other.to_string(),
     }
-}
-
-/// A price as it is typed: input, then output.
-pub(crate) fn price(input: f64, output: f64) -> String {
-    format!("{input}/{output}")
 }
 
 /// A source the library names, as this list names it.
