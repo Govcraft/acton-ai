@@ -1533,6 +1533,7 @@ pub(crate) mod tests {
                 Kind::Whole { least, most } => vec![least.to_string(), most.to_string()],
                 Kind::Decimal { least, most } => vec![least.to_string(), most.to_string()],
                 Kind::Dollars => vec!["0.5".to_string(), "5000".to_string()],
+                Kind::Price => vec!["3/15".to_string(), "0/0.075".to_string()],
                 Kind::Text | Kind::Fixed(_) => vec!["something".to_string()],
             };
             values.extend(["default", "on", "off", "none"].map(String::from));

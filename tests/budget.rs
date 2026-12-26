@@ -104,9 +104,11 @@ async fn a_prompt_past_the_cap_is_refused_and_names_the_cap() {
         "the cap must appear: {message}"
     );
     assert!(
-        message.contains("[budget]"),
-        "the message must name the knob to turn: {message}"
+        message.contains("`budget.total_usd`"),
+        "the message must name the setting to change: {message}"
     );
+    assert!(!message.contains("::"), "not code to call: {message}");
+    assert_eq!(err.cap_setting().expect("a cap"), ["budget", "total_usd"]);
 
     assert_eq!(
         server.request_count(),
@@ -456,6 +458,13 @@ async fn a_price_the_program_set_stays() {
         .await
         .expect("launch");
     let started = own_cap.pricing();
+    let list = own_price.list_settings().await.expect("listed");
+    let price = list.get("providers.claude.pricing").expect("in the list");
+    assert!(
+        matches!(&price.kind, acton_ai::config::SettingKind::Fixed { .. }),
+        "{price:?}"
+    );
+    assert_eq!(price.shown, "set by the program");
     for ai in [&own_price, &own_cap] {
         let (listener, mut hears) = hear_limits(ai).await;
         let changed = ai.change_settings(a_price_of(4.0)).await.expect("answered");
@@ -1255,7 +1264,14 @@ async fn a_provider_with_no_price_is_stopped_by_its_token_cap() {
         "{error:?}"
     );
     let message = error.to_string();
-    assert!(message.contains("[budget.provider_tokens]"), "{message}");
+    assert!(
+        message.contains("`budget.provider_tokens.claude`"),
+        "{message}"
+    );
+    assert_eq!(
+        error.cap_setting().expect("a cap"),
+        ["budget", "provider_tokens", "claude"]
+    );
     assert_eq!(
         server.request_count(),
         1,
