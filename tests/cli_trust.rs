@@ -249,6 +249,29 @@ async fn naming_the_tool_in_the_job_or_the_policy_is_approval_in_writing() {
     }
 }
 
+/// A person who says `deny` means it for the tools they once listed too,
+/// and the model is told that the mode refused the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deny_somebody_wrote_comes_before_the_job_and_the_policy() {
+    for listed in ["tools = [\"bash\"]", "[tool_policy]\nallow = [\"bash\"]"] {
+        for (flags, written) in [
+            (&["--approval", "deny"][..], ""),
+            (&[][..], "\n[cli]\napproval = \"deny\""),
+        ] {
+            let server = MockServer::start(shell_then_done("echo ok > made.txt")).await;
+            let dir = project(&server, &format!("{listed}{written}"));
+
+            run_job(dir.path(), flags).await;
+
+            let case = format!("`{listed}` with {flags:?} `{written}`");
+            assert!(!dir.path().join("made.txt").exists(), "{case}");
+            let told = tool_result(&server);
+            assert!(told.contains("the approval mode refuses"), "{case}: {told}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn the_workspace_flag_moves_the_tools_and_nothing_else() {
