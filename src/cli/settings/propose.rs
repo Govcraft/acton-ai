@@ -57,6 +57,10 @@ pub(crate) struct Proposal {
     pub(crate) live: Option<Live>,
     pub(crate) when: When,
     pub(crate) loosens: Option<Loosening>,
+    /// The session drops its own value and the chat goes back to the one
+    /// it was started with from the configuration, which `value` and `to`
+    /// then are.
+    pub(crate) back_to_file: bool,
 }
 
 /// Why a change was not made.
@@ -241,7 +245,10 @@ impl Sheet {
         let only_here = keep == Keep::Saved
             && matches!(
                 entry.source,
-                super::Source::ThisChat | super::Source::Flag(_) | super::Source::Override
+                super::Source::ThisChat
+                    | super::Source::ThisSession
+                    | super::Source::Flag(_)
+                    | super::Source::Override
             );
         if (same_now && !only_here) || pending_same {
             return Err(Refusal::Unchanged {
@@ -263,9 +270,29 @@ impl Sheet {
             .flatten()
             .filter(|_| self.in_chat);
         if let (Some((_, held)), Keep::ThisChat) = (held, keep) {
-            return Err(Refusal::StartedWith {
+            // The value is the session's own, laid over the one the chat
+            // started with. Dropping it uncovers that one, and says so.
+            let own = matches!(
+                entry.source,
+                super::Source::ThisChat | super::Source::ThisSession
+            );
+            if !own {
+                return Err(Refusal::StartedWith {
+                    name: entry.name,
+                    held: held.clone(),
+                });
+            }
+            return Ok(Proposal {
+                id: entry.id,
                 name: entry.name,
-                held: held.clone(),
+                from: entry.shown.clone(),
+                to: held.clone(),
+                value: Some(held.clone()),
+                edits: Vec::new(),
+                live: live(entry.id, None),
+                when: entry.when,
+                loosens: None,
+                back_to_file: true,
             });
         }
 
@@ -288,6 +315,7 @@ impl Sheet {
             value,
             edits,
             when: entry.when,
+            back_to_file: false,
         })
     }
 
@@ -653,16 +681,25 @@ mod tests {
             }
         );
         assert!(refused.said().contains("started with temperature 0.7"));
-        // The same after the chat has given itself another value: dropping
-        // that would uncover 0.7, not the provider's own.
+        // After the session has given itself another value, dropping that
+        // uncovers 0.7, and the change says so.
         let cooler = sheet
             .propose("temperature", "0.2", Keep::ThisChat)
             .expect("a valid change");
         sheet.accept(&cooler, Keep::ThisChat);
-        assert!(matches!(
-            sheet.propose("temperature", "default", Keep::ThisChat),
-            Err(Refusal::StartedWith { .. })
-        ));
+        let listed = sheet.entry(Id::Temperature).expect("listed");
+        assert_eq!(listed.source.shown(), "this session");
+        let back = sheet
+            .propose("temperature", "default", Keep::ThisChat)
+            .expect("the session set it, so the session can drop it");
+        assert_eq!((back.from.as_str(), back.to.as_str()), ("0.2", "0.7"));
+        assert_eq!(back.live, Some(Live::Temperature(None)));
+        assert!(back.edits.is_empty(), "nothing is written to the file");
+        let mut dropped = sheet.clone();
+        dropped.accept(&back, Keep::ThisChat);
+        let listed = dropped.entry(Id::Temperature).expect("listed");
+        assert_eq!(listed.shown, "0.7");
+        assert_eq!(listed.source.shown(), "config file");
 
         // Saved, it comes out of the file for the next chat, and this
         // chat is told nothing and keeps what it has.

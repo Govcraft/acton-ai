@@ -340,7 +340,7 @@ fn claim(path: &Path, journal: &File) -> Result<Option<File>, ClockError> {
         let mut target = path.as_os_str().to_os_string();
         target.push(".lock");
         Some(
-            OpenOptions::new()
+            crate::owner_only::options()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -363,7 +363,7 @@ fn claim(path: &Path, journal: &File) -> Result<Option<File>, ClockError> {
 /// permissions, and its directory, if absent.
 fn open_journal(path: &Path) -> Result<File, ClockError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
+        crate::owner_only::create_dir_all(parent)
             .map_err(|error| ClockError::journal_io(path, error.to_string()))?;
     }
 

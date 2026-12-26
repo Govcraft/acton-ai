@@ -17,16 +17,10 @@
 //! job's `tools` list, or the run was started with `--approval auto`.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::cli::approval::{ApprovalRules, Approvals};
 use crate::cli::error::CliError;
 use crate::config::{ApprovalMode, CliFileConfig};
-use crate::conversation::EXIT_CONVERSATION_TOOL;
-use crate::extract::STRUCTURED_OUTPUT_TOOL;
-use crate::memory::MEMORY_SEARCH_TOOL;
-use crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL;
-use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 
 /// Flags that decide what a run may touch.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -178,106 +172,13 @@ impl Trust {
     }
 }
 
-/// The sandbox the CLI uses when the config has no `[sandbox]` section.
-///
-/// Tuned for development work rather than for hostile code. The child starts
-/// in the workspace with a scrubbed environment, so provider API keys never
-/// reach a command the model wrote. On Linux it may read the whole filesystem
-/// (toolchains live under the home directory) and write only to the workspace
-/// and its own temp directory. Memory, CPU and file-size ceilings are off,
-/// because a compiler or a test suite exceeds the library defaults at once;
-/// the wall clock sits just above the shell tool's own ten-minute maximum, so
-/// that limit is the one a command meets.
-#[must_use]
-pub fn default_sandbox() -> ProcessSandboxConfig {
-    ProcessSandboxConfig::new()
-        .with_timeout(Duration::from_secs(630))
-        .with_memory_limit(None)
-        .with_cpu_limit_secs(None)
-        .with_fsize_limit(None)
-        .with_hardening(HardeningMode::BestEffort)
-        .with_read_exec_paths(readable_roots())
-        .with_env_allowlist(DEFAULT_SANDBOX_ENV.iter().copied())
-}
-
-/// Whether the CLI turns [`default_sandbox`] on when the config has no
-/// `[sandbox]` section.
-///
-/// It does on Unix. On Windows it does not: the child-process sandbox has
-/// never been run there by this project's tests, and its scrubbed
-/// environment leaves out variables Windows programs expect. Switching an
-/// unproven layer on for every command would break more than it protects,
-/// so there the approval step is the control until a `[sandbox]` section
-/// asks for more.
-pub const SANDBOX_BY_DEFAULT: bool = cfg!(unix);
-
-/// The paths the default sandbox may read and run programs from: the whole
-/// filesystem, named the way the platform names it.
-///
-/// Only Linux reads this list, where Landlock confines the child to it. `/`
-/// is the root there and on macOS. Windows has one root per drive and calls
-/// `/` a relative path, which the sandbox refuses as a configuration error,
-/// so nothing is named there.
-fn readable_roots() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        Vec::new()
-    } else {
-        vec![PathBuf::from("/")]
-    }
-}
-
-/// Environment the default sandbox forwards: where things are, never what
-/// unlocks them.
-const DEFAULT_SANDBOX_ENV: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TERM",
-    "LANG",
-    "LC_ALL",
-    "TMPDIR",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "GOPATH",
-    "GOROOT",
-    "JAVA_HOME",
-    "NVM_DIR",
-    "PYENV_ROOT",
-    "VIRTUAL_ENV",
-];
-
-/// Tools that only read, compute, or talk to the harness itself.
-///
-/// Everything else waits for approval: shell commands, file writes, network
-/// fetches, and every MCP or custom tool, whose effects the CLI cannot know.
-const READ_ONLY_TOOLS: &[&str] = &[
-    "read_file",
-    "list_directory",
-    "glob",
-    "grep",
-    "calculate",
-    "update_plan",
-    "list_skills",
-    "activate_skill",
-    GET_CONTEXT_REMAINING_TOOL,
-    EXIT_CONVERSATION_TOOL,
-    STRUCTURED_OUTPUT_TOOL,
-    // Looking a saved fact up changes nothing. Saving, correcting and
-    // forgetting one change what every later chat is told, so they wait.
-    MEMORY_SEARCH_TOOL,
-];
-
-/// Whether a call to this tool has to be approved before it runs.
-#[must_use]
-pub fn needs_approval(tool_name: &str) -> bool {
-    !READ_ONLY_TOOLS.contains(&tool_name)
-}
+pub use crate::approval::needs_approval;
+pub use crate::safe_defaults::{default_sandbox, SANDBOX_BY_DEFAULT};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn trust(mode: ApprovalMode) -> Trust {
         Trust {
@@ -292,7 +193,14 @@ mod tests {
 
     #[test]
     fn reading_tools_run_without_approval_and_changing_tools_wait_for_it() {
-        for tool in ["read_file", "grep", "glob", "list_directory", "calculate"] {
+        for tool in [
+            "read_file",
+            "grep",
+            "glob",
+            "list_directory",
+            "calculate",
+            "web_search",
+        ] {
             assert!(!needs_approval(tool), "{tool} only reads");
         }
         for tool in [

@@ -21,6 +21,9 @@ use crate::tools::sandbox::traits::{Sandbox, SandboxFactory, SandboxFactoryFutur
 pub struct ProcessSandboxFactory {
     exe: PathBuf,
     config: ProcessSandboxConfig,
+    /// Whether `exe` is the running program itself, which is a sandbox
+    /// child only if its `main` makes the guard call.
+    own_program: bool,
 }
 
 impl ProcessSandboxFactory {
@@ -39,7 +42,17 @@ impl ProcessSandboxFactory {
         let exe = std::env::current_exe().map_err(|err| {
             ToolError::sandbox_error(format!("failed to resolve current_exe: {err}"))
         })?;
-        Self::with_exe(exe, config)
+        let mut factory = Self::with_exe(exe, config)?;
+        factory.own_program = true;
+        Ok(factory)
+    }
+
+    /// Whether a sandbox made here would start the whole application
+    /// again: the worker is the running program, and its `main` never
+    /// called [`run_if_sandbox_child`](super::runner::run_if_sandbox_child).
+    #[must_use]
+    pub fn lacks_child_guard(&self) -> bool {
+        self.own_program && !super::runner::child_guard_was_called()
     }
 
     /// Builds a factory that re-execs an arbitrary binary.
@@ -54,7 +67,11 @@ impl ProcessSandboxFactory {
     pub fn with_exe(exe: PathBuf, config: ProcessSandboxConfig) -> Result<Self, ToolError> {
         config.validate()?;
         let exe = canonicalize(&exe)?;
-        Ok(Self { exe, config })
+        Ok(Self {
+            exe,
+            config,
+            own_program: false,
+        })
     }
 
     /// Returns the resolved executable path.
@@ -74,7 +91,13 @@ impl SandboxFactory for ProcessSandboxFactory {
     fn create(&self) -> SandboxFactoryFuture {
         let exe = self.exe.clone();
         let config = self.config.clone();
+        let unguarded = self.lacks_child_guard();
         Box::pin(async move {
+            if unguarded {
+                // Starting the copy would run the application again, in the
+                // workspace, with the tool call on its standard input.
+                return Err(ToolError::sandbox_error(super::runner::GUARD_MISSING));
+            }
             let sandbox: Box<dyn Sandbox> = Box::new(ProcessSandbox::new(exe, config));
             Ok(sandbox)
         })

@@ -29,7 +29,7 @@ use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
 use crate::memory::PersistenceConfig;
-use crate::tools::builtins::BuiltinTools;
+use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -216,6 +216,14 @@ impl CliRuntime {
             .map(config::NamedProviderConfig::resolve_api_key)
             .filter(|key| !key.is_empty())
             .collect();
+        // The search service's key is kept out of what the run writes down
+        // too. A section that cannot be resolved is the launch's to report.
+        let search = config.web_search.clone().unwrap_or_default();
+        if let Ok(provider) = crate::tools::builtins::SearchProvider::from_config(&search, |name| {
+            std::env::var(name).ok()
+        }) {
+            secrets.extend(provider.api_key().map(str::to_string));
+        }
         secrets.sort();
         secrets.dedup();
 
@@ -249,17 +257,21 @@ impl CliRuntime {
                 .as_ref()
                 .is_some_and(|policy| policy.allow.is_some()),
         );
-        builder = builder.apply_config(config)?;
-        builder = builder.workspace(&trust.workspace);
-        if sandboxed_by_default {
-            builder = builder.with_process_sandbox_config(crate::cli::trust::default_sandbox());
-        }
-        if let Some(approvals) = &approvals {
-            let approvals = approvals.clone();
-            builder = builder.on_tool_approval(move |invocation| {
+        let mut defaults = SafeDefaults::new(&trust.workspace);
+        defaults = match &approvals {
+            Some(approvals) => {
                 let approvals = approvals.clone();
-                async move { approvals.decide(invocation).await }
-            });
+                defaults.ask(move |invocation| {
+                    let approvals = approvals.clone();
+                    async move { approvals.decide(invocation).await }
+                })
+            }
+            // Approved in writing: by `--approval auto`, an allowlist in the
+            // config, or a job's own list of tools.
+            None => defaults.approve_everything(),
+        };
+        if let Some(names) = tools {
+            defaults = defaults.builtin_tools(names.iter().copied());
         }
         tracing::info!(
             workspace = %trust.workspace.display(),
@@ -267,22 +279,13 @@ impl CliRuntime {
             sandbox_default = sandboxed_by_default,
             "trust settings",
         );
+        // One call, the same one an application makes: the config, the
+        // workspace, the sandbox, approval, then the built-in tools.
+        builder = builder.with_safe_defaults(config, defaults)?;
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
         }
-
-        builder = if let Some(names) = tools {
-            let mut builtins = BuiltinTools::available();
-            builtins.retain(|name| names.contains(name));
-            if builtins.is_empty() {
-                builder
-            } else {
-                builder.with_builtin_tools(&builtins)
-            }
-        } else {
-            builder.with_builtins()
-        };
 
         // Unconditional, and not something the config file can switch off: the
         // alternative to draining on SIGTERM is dying mid-turn, and a turn that
@@ -409,13 +412,28 @@ impl CliRuntime {
             .unwrap_or_default()
     }
 
-    /// The API keys this run's providers are called with.
-    ///
-    /// For keeping them out of what the run writes down. Tool output is
-    /// recorded as the model received it, and a command can print a key.
-    #[must_use]
-    pub(crate) fn secrets(&self) -> &[String] {
-        &self.secrets
+    /// Everything that must not be written into a record that is started
+    /// now: the API keys, and the tokens of a ChatGPT sign-in as they are
+    /// at this moment. Those are replaced about once an hour, so this is
+    /// asked for each record and not once for the run.
+    pub(crate) async fn record_secrets(&self) -> Vec<String> {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(chatgpt) = self.ai.chatgpt() {
+            let mut secrets = self.secrets.clone();
+            secrets.extend(chatgpt.tokens_to_scrub().await);
+            return secrets;
+        }
+        self.secrets.clone()
+    }
+
+    /// A way to ask again, later, for the tokens that must not be written
+    /// down. A token renewed while a run goes on is not in the list read
+    /// when its record was started.
+    pub(crate) fn live_secrets(&self) -> LiveSecrets {
+        LiveSecrets {
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            chatgpt: self.ai.chatgpt().cloned(),
+        }
     }
 
     /// Where the records of a conversation's chat turns are kept: a
@@ -558,7 +576,7 @@ pub(crate) fn resolve_db_path(
     if let Some(data_dir) = dirs::data_dir() {
         let acton_dir = data_dir.join("acton-ai");
         // Ensure directory exists
-        let _ = std::fs::create_dir_all(&acton_dir);
+        let _ = crate::owner_only::create_dir_all(&acton_dir);
         return acton_dir.join("acton-ai.db").to_string_lossy().to_string();
     }
 
@@ -593,8 +611,11 @@ pub fn diverted_log_path() -> Option<PathBuf> {
 pub fn divert_logs() {
     DIVERTED.get_or_init(|| {
         let path = diverted_log_path()?;
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::OpenOptions::new()
+        // A log can quote a chat, so it is the owner's alone, like the
+        // database.
+        crate::owner_only::create_dir_all(path.parent()?).ok()?;
+        let _ = crate::owner_only::keep(&path);
+        crate::owner_only::options()
             .create(true)
             .append(true)
             .open(path)
@@ -698,5 +719,24 @@ pub fn init_tracing(verbosity: u8, quiet: bool) {
 
     if result.is_ok() {
         crate::logging::mark_subscriber_installed();
+    }
+}
+
+/// Asks the ChatGPT sign-in, when a run has one, for its tokens as they
+/// are now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveSecrets {
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    chatgpt: Option<crate::chatgpt::ChatGpt>,
+}
+
+impl LiveSecrets {
+    /// The tokens on disk at this moment. Empty without a sign-in.
+    pub(crate) async fn now(&self) -> Vec<String> {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(chatgpt) = &self.chatgpt {
+            return chatgpt.tokens_to_scrub().await;
+        }
+        Vec::new()
     }
 }

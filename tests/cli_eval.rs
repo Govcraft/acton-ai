@@ -624,3 +624,115 @@ async fn trials_run_side_by_side_when_asked() {
         .count();
     assert_eq!(records, 6);
 }
+
+#[tokio::test]
+async fn a_case_made_from_a_chat_turn_runs_with_the_conversation_before_it() {
+    let server = MockServer::start(vec![Round::text("3 of them are comments.")]).await;
+    let dir = project(&server, &[]);
+    // The record of a chat's second turn, as much of it as `case` reads.
+    let record = json!({
+        "schemaVersion": 1,
+        "meta": {
+            "id": "turn_01maqpn1fee5gtg3adhkjr900t",
+            "command": "chat",
+            "job": "chat",
+            "status": "completed",
+            "input": { "stdin": "And how many are comments?", "params": {} }
+        },
+        "rounds": [{
+            "messages_carried": 0,
+            "messages_added": [
+                { "role": "system", "content": "The system prompt of that day." },
+                { "role": "user", "content": "How many lines does the config have?" },
+                { "role": "assistant", "content": "15 lines." },
+                { "role": "user", "content": "And how many are comments?" }
+            ]
+        }]
+    });
+    std::fs::write(dir.path().join("turn.json"), record.to_string()).expect("record is written");
+    std::fs::remove_file(dir.path().join("cases.jsonl")).expect("the empty dataset goes");
+
+    let made = acton(
+        dir.path(),
+        &[
+            "case",
+            "turn.json",
+            "--expect",
+            r#"{"contains": "3"}"#,
+            "--id",
+            "comments",
+            "--dataset",
+            "cases.jsonl",
+        ],
+    )
+    .await;
+    assert_eq!(made.status.code(), Some(0), "{made:?}");
+    let said = String::from_utf8_lossy(&made.stderr);
+    assert!(said.contains("eval chat --dataset cases.jsonl"), "{said}");
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "chat", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["job"], "chat");
+    assert_eq!(results["summary"]["passed"], 1);
+
+    // The model was sent the conversation, under the chat's system prompt
+    // of today and not the recorded one.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0]["messages"].as_array().expect("messages");
+    let roles: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "user"],
+        "{messages:?}"
+    );
+    assert!(
+        !messages[0]["content"]
+            .to_string()
+            .contains("The system prompt of that day"),
+        "{messages:?}"
+    );
+    assert!(messages[1]["content"]
+        .to_string()
+        .contains("How many lines does the config have?"));
+    assert!(messages[2]["content"].to_string().contains("15 lines."));
+    assert!(asked(&requests[0]).contains("And how many are comments?"));
+}
+
+#[tokio::test]
+async fn a_job_named_chat_in_the_config_is_the_one_eval_runs() {
+    let server = MockServer::start(vec![Round::text("ok")]).await;
+    let dir = project(
+        &server,
+        &[json!({ "id": "one", "input": "hello", "expect": { "contains": "ok" } })],
+    );
+    let config = dir.path().join("acton-ai.toml");
+    let mut text = std::fs::read_to_string(&config).expect("config is read");
+    text.push_str("\n[jobs.chat]\nsystem_prompt = \"My own chat job.\"\n");
+    std::fs::write(&config, text).expect("config is written");
+
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "chat", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let requests = server.requests();
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .to_string()
+            .contains("My own chat job."),
+        "{:?}",
+        requests[0]["messages"]
+    );
+}

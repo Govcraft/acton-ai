@@ -81,7 +81,12 @@ impl Setup {
             .messages
             .iter()
             .filter(|message| message.role == crate::messages::MessageRole::System)
-            .map(|message| message.content.to_transcript().into_owned())
+            // Without the date line: it changes at midnight, and a setup that
+            // is otherwise the same must keep its code. Whether the date is
+            // told at all is in the `defaults` part.
+            .map(|message| {
+                crate::prompt::today::without_date(&message.content.to_transcript()).to_string()
+            })
             .collect();
         let mut tools: Vec<Value> = record
             .tools
@@ -337,6 +342,29 @@ mod tests {
         let mut value = serde_json::to_value(record()).expect("a record writes");
         change(&mut value);
         serde_json::from_value(value).expect("the changed record reads")
+    }
+
+    /// The date line changes at midnight. A chat that is otherwise set up
+    /// the same must not get a new code each day.
+    #[test]
+    fn the_same_setup_on_another_day_has_the_same_code() {
+        let told = |day: &'static str| {
+            with(move |record| {
+                record["messages"][0]["content"] = json!(format!(
+                    "You are brief.\n\nToday's date is {day}. Your training data ends before \
+                     this date, so what you remember of recent events may be out of date."
+                ));
+            })
+        };
+
+        let friday = setup(&told("Friday, 2026-12-25"));
+        let saturday = setup(&told("Saturday, 2026-12-26"));
+
+        assert_eq!(friday, saturday);
+        assert_eq!(
+            friday.parts["system prompt"],
+            setup(&record()).parts["system prompt"]
+        );
     }
 
     #[test]

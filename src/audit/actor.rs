@@ -626,7 +626,8 @@ async fn append_entry(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     line.push('\n');
 
-    let mut file = tokio::fs::OpenOptions::new()
+    // Owner-only if this creates it; an existing trail keeps its mode.
+    let mut file = tokio::fs::OpenOptions::from(crate::owner_only::options())
         .create(true)
         .append(true)
         .open(path)

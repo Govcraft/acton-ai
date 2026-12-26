@@ -355,6 +355,41 @@ impl Request for TouchSession {
     type Response = OperationCompleted;
 }
 
+/// Request for what a session remembers of its settings.
+#[acton_message]
+pub struct LoadSessionSettings {
+    /// The session's name.
+    pub name: String,
+}
+
+/// Reply to [`LoadSessionSettings`].
+#[acton_message]
+pub struct SessionSettingsLoaded {
+    /// The settings as the chat wrote them, `None` when the session
+    /// remembers none, or why they could not be read.
+    pub result: Result<Option<String>, PersistenceError>,
+}
+
+impl Request for LoadSessionSettings {
+    type Response = SessionSettingsLoaded;
+}
+
+/// Request to replace what a session remembers of its settings.
+///
+/// `None` forgets them. Answers a not-found failure when no session has
+/// that name.
+#[acton_message]
+pub struct SaveSessionSettings {
+    /// The session's name.
+    pub name: String,
+    /// The settings, stored as given. The store does not read them.
+    pub settings: Option<String>,
+}
+
+impl Request for SaveSessionSettings {
+    type Response = OperationCompleted;
+}
+
 /// Request to replace a session's metadata.
 ///
 /// `None` clears it. Answers a not-found failure when no session has that
@@ -1458,6 +1493,40 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
 
 /// Configures the session handlers that only read.
 fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.mutate_on::<SaveSessionSettings>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let msg = envelope.message();
+        let name = msg.name.clone();
+        let settings = msg.settings.clone();
+
+        session_operation(
+            &actor.model,
+            reply,
+            "update_session_settings",
+            move |conn| {
+                Box::pin(async move {
+                    persistence::update_session_settings(&conn, &name, settings.as_deref()).await
+                })
+            },
+        )
+    });
+
+    builder.act_on::<LoadSessionSettings>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let name = envelope.message().name.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, SessionSettingsLoaded { result: Err(e) }),
+        };
+
+        Reply::pending(async move {
+            let result = persistence::session_settings(&conn, &name).await;
+            log_failure("session_settings", &result);
+            reply.send(SessionSettingsLoaded { result }).await;
+        })
+    });
+
     builder.act_on::<ResolveSession>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let name = envelope.message().name.clone();

@@ -23,6 +23,7 @@
 //!
 //! ### Web Tools
 //! - **web_fetch**: Fetch content from URLs
+//! - **web_search**: Search the web for titles, addresses and excerpts
 //!
 //! ### Introspection Tools
 //! - **get_context_remaining**: Report the conversation's context-window budget
@@ -80,6 +81,7 @@ mod read_file;
 mod search;
 mod update_plan;
 mod web_fetch;
+mod web_search;
 mod write_file;
 
 mod skill_activate;
@@ -103,6 +105,9 @@ pub use read_file::ReadFileTool;
 pub(crate) use update_plan::mark_unchanged_plan;
 pub use update_plan::UpdatePlanTool;
 pub use web_fetch::WebFetchTool;
+pub use web_search::{
+    SearchProvider, WebSearchTool, DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, WEB_SEARCH_TOOL,
+};
 pub use write_file::WriteFileTool;
 
 pub use skill_activate::ActivateSkillTool;
@@ -233,6 +238,11 @@ impl BuiltinTools {
             Box::new(WebFetchTool::new()),
         );
         registry.register(
+            WEB_SEARCH_TOOL,
+            WebSearchTool::config(),
+            Box::new(WebSearchTool::new()),
+        );
+        registry.register(
             GET_CONTEXT_REMAINING_TOOL,
             GetContextRemainingTool::config(),
             Box::new(GetContextRemainingTool::new()),
@@ -301,6 +311,7 @@ impl BuiltinTools {
             "bash",
             "calculate",
             "web_fetch",
+            WEB_SEARCH_TOOL,
             GET_CONTEXT_REMAINING_TOOL,
             "update_plan",
         ]
@@ -340,6 +351,19 @@ impl BuiltinTools {
         self.configs.is_empty()
     }
 
+    /// Makes the search tool ask the service `tool` was built for, when
+    /// the search tool is among these.
+    ///
+    /// The registry is built before the config is read, with a search tool
+    /// that asks the default service. This is how a `[web_search]` section
+    /// reaches it. The tool's definition is the same for every service, so
+    /// only the executor changes.
+    pub fn set_web_search(&mut self, tool: WebSearchTool) {
+        if let Some(executor) = self.executors.get_mut(WEB_SEARCH_TOOL) {
+            *executor = Arc::new(Box::new(tool));
+        }
+    }
+
     /// Internal method to register a tool.
     fn register(&mut self, name: &str, config: ToolConfig, executor: BoxedToolExecutor) {
         self.configs.insert(name.to_string(), config);
@@ -367,6 +391,7 @@ pub fn get_tool_definition(tool_name: &str) -> Result<ToolDefinition, ToolError>
         "bash" => Ok(BashTool::config().definition),
         "calculate" => Ok(CalculateTool::config().definition),
         "web_fetch" => Ok(WebFetchTool::config().definition),
+        WEB_SEARCH_TOOL => Ok(WebSearchTool::config().definition),
         GET_CONTEXT_REMAINING_TOOL => Ok(GetContextRemainingTool::config().definition),
         "update_plan" => Ok(UpdatePlanTool::config().definition),
         _ => Err(ToolError::not_found(tool_name)),
@@ -383,7 +408,8 @@ mod tests {
     use super::*;
 
     /// Everything else writes, runs commands, or replaces the plan. That
-    /// includes `web_fetch`, which can POST.
+    /// includes `web_fetch`, which can POST. `web_search` only reads, and
+    /// goes one at a time so a search service does not see a burst.
     #[test]
     fn only_built_ins_that_read_or_compute_may_overlap() {
         let mut parallel: Vec<String> = BuiltinTools::all()
@@ -408,7 +434,7 @@ mod tests {
     #[test]
     fn builtin_tools_all_creates_all_tools() {
         let tools = BuiltinTools::all();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         for name in BuiltinTools::available() {
             assert!(
@@ -441,7 +467,7 @@ mod tests {
     #[test]
     fn builtin_tools_available_returns_all_names() {
         let names = BuiltinTools::available();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
 
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"write_file"));
@@ -460,14 +486,14 @@ mod tests {
     fn builtin_tools_configs_iterator() {
         let tools = BuiltinTools::all();
         let configs: Vec<_> = tools.configs().collect();
-        assert_eq!(configs.len(), 11);
+        assert_eq!(configs.len(), 12);
     }
 
     #[test]
     fn builtin_tools_executors_iterator() {
         let tools = BuiltinTools::all();
         let executors: Vec<_> = tools.executors().collect();
-        assert_eq!(executors.len(), 11);
+        assert_eq!(executors.len(), 12);
     }
 
     #[test]

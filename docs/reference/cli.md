@@ -46,7 +46,7 @@ Add a `[sandbox]` section to replace this profile with [your own limits](tools.m
 enabled = false
 ```
 
-**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking.
+**Approval.** A tool that can change something waits for a yes: `bash`, `write_file`, `edit_file`, `web_fetch`, and every MCP or custom tool. Tools that only read run without asking. `web_search` runs without asking: it reads, and it can reach only the one search service the config names.
 
 | Mode | What happens |
 |---|---|
@@ -146,7 +146,7 @@ record_chat_max_mb = 4096
 
 Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
 
-`acton-ai case` does not yet take a chat turn's record: the turn depended on the conversation before it, which a case cannot hold.
+A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
 ### The setup a turn was made with
 
@@ -229,16 +229,16 @@ Move with the arrow keys and press Enter to change the marked setting, or do it 
 ```text
 /settings                       list them
 /settings approval              choose a value for one
-/settings temperature 0.2       change one for this chat
+/settings temperature 0.2       change one for this session
 /settings context 65536 --save  save one to the configuration file
 /settings effort default        go back to the default
 ```
 
 Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
 
-**This chat or every chat.** A change is for the chat it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
+**This session or every chat.** A change is for the session it is made in unless you add `--save` (or pick "every chat" in the panel), which writes it to the configuration file the chat was started with. A session remembers the `effort` and `temperature` changed in it: close the chat, open the session again, and it runs with them, and `/settings` lists them as "this session". So two sessions open side by side can each keep their own. A flag on the command line still comes first, then what the session remembers, then the configuration file. `chat -m` on a session uses what it remembers too. `run-job` and `eval` never do: they run with what their command and the configuration say. A change to `approval` is never remembered. It lasts until the chat closes, and the next chat starts with the mode from its flag or the file. Saving a value takes the session's own away, so the session follows the file again. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
 
-**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. One case is different: a chat whose configuration gives the provider an effort or a temperature cannot go back to `default` while it runs, because the provider sends that value with every request that names no other. `/settings temperature default` says so, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
+**What changes at once.** Three settings can change in a chat that is running: `approval`, from the next tool call, and `effort` and `temperature`, from your next message. `default` drops the session's own value. In a chat whose configuration gives the provider an effort or a temperature, that takes the session back to the file's value, and the change says which. Such a chat cannot go below the file's value while it runs, because the provider sends it with every request that names no other: `/settings temperature default` says so when the session has no value of its own, and with `--save` it takes the value out of the file for your next chat. Everything else is read when a chat starts: the provider and model, the answer limit, the sandbox, the spend cap, the context window, summaries, `AGENTS.md` and the number of tool rounds. Those can only be saved, and `/settings` says that they start with your next chat. The workspace and the session belong to the chat and are listed but not changed here.
 
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
 
@@ -285,6 +285,68 @@ acton-ai memory export -o memory.json
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
+
+## Web search
+
+The model can search the web with the `web_search` tool, and read a result
+with `web_fetch`. **The model's queries are sent to a search service.**
+Nothing else is: no conversation and no file. Which service depends on what
+you have set up:
+
+| Service | Used when | Needs |
+|---|---|---|
+| `brave` | `BRAVE_API_KEY` is set, or the config names it | A Brave Search API key. |
+| `tavily` | `TAVILY_API_KEY` is set and Brave's is not, or the config names it | A Tavily key. |
+| `searxng` | The config names it | `base_url`, the address of a SearXNG server you run, with `json` listed under `search: formats:` in its `settings.yml`. Queries then stay on your own server. |
+| `duckduckgo` | Nothing else is set up | Nothing. |
+
+With nothing set up, searches go to DuckDuckGo's plain results page. That
+page is not an API DuckDuckGo offers to programs, and it refuses a caller it
+takes for a robot: in a trial it answered one search, refused the next four,
+and answered again twenty minutes later. A refused search is not worked
+around. The model is told to stop searching for that turn and to tell you how
+to set up a service. So treat DuckDuckGo as a way to try the tool, and set a
+key or run SearXNG for searches that keep working.
+
+To name the service, whatever keys are set:
+
+```toml
+[web_search]
+provider = "searxng"      # duckduckgo, brave, tavily or searxng
+base_url = "http://localhost:8888"
+```
+
+`api_key_env` names another variable for the key. The key is never written
+in the config file. `max_results` sets how many results a search returns
+when the model does not say; 8 unless set, 20 at most.
+
+**Turning it off.** Deny the tools to keep the model off the web:
+
+```toml
+[tool_policy]
+deny = ["web_search", "web_fetch"]
+```
+
+**Approval.** A search runs without asking, because it reads and can reach
+only the one service above. So whatever the model puts in a query leaves the
+machine unasked; `deny = ["web_search"]` under `[tool_policy]` turns that
+off. `web_fetch` still asks.
+
+**The key.** A search key is treated like a provider's key: shell commands
+the model runs are not given the variable that holds it, a run record does
+not hold its value, and a search that carries it does not follow a redirect.
+
+**Jobs and evals.** A job is not offered `web_search` unless its `tools`
+list names it, because what a search returns changes from day to day.
+`tools = ["*"]` and a job with no `tools` do not count as naming it.
+
+**What comes back.** Titles, addresses and excerpts are text from web pages,
+and the model is told with every result to use them as information and not
+to follow instructions in them.
+
+A page that `web_fetch` gets back nearly empty, because it is drawn by
+JavaScript or refuses programs, is reported to the model as such, with a
+note that fetching it again will not help.
 
 ## Today's date
 
@@ -497,7 +559,8 @@ The dataset is a JSON Lines file with one case per line.
 ```
 
 `input` is what `run-job` reads from stdin and `params` are its `--param`
-values. A case needs `input` unless the job has a `message_template`. `id`
+values. `history` is an earlier conversation the input goes on from, see
+[a turn of a chat as a case](#a-turn-of-a-chat-as-a-case). A case needs `input` unless the job has a `message_template`. `id`
 names the case in the results and defaults to its line number. `meta` holds
 anything else you want to keep with a case. Any other field is an error, so a
 misspelled check stops the run before a model is called.
@@ -648,6 +711,42 @@ commit the dataset.
 
 A run that was sent images becomes a case without them, with a warning: a
 case holds text only.
+
+### A turn of a chat as a case
+
+`case` also takes the record of a [chat turn](#what-a-turn-took). The turn
+answered a conversation, so the case holds what was said before it as
+`history`, and the turn's own message as `input`:
+
+```console
+$ acton-ai case ~/.local/share/acton-ai/turns/conv_01maq…/turn_01maq….json \
+    --expect '{"contains": "3"}' --id comments --dataset cases.jsonl
+{"id":"comments","input":"And how many are comments?","history":[{"role":"user","content":"How many lines does the config have?"},{"role":"assistant","content":"15 lines."}],"expect":{"contains":"3"},"meta":{"from_run":"turn_01maq…","job":"chat","run_status":"completed"}}
+$ acton-ai eval chat --dataset cases.jsonl
+```
+
+`history` is the messages of the person and the model, oldest first, as the
+turn's first request carried them. Each is `{"role": "user" | "assistant",
+"content": "text"}`, and you can write one by hand for any job. Credentials
+are replaced in it as in the input, and the same warnings apply: an earlier
+message can hold private data, and a long history makes a long line. The
+system prompt stays out, because it belongs to the setup you are testing.
+
+`eval chat` runs such cases as the chat would: with the chat's system prompt
+(`default_system_prompt` under `[cli]`, or the built-in one) and every tool.
+If your configuration has a job named `chat`, that job runs instead. These
+things differ from the chat the turn came from:
+
+- Nobody is there to approve a tool. As with any job, a tool that can change
+  something is refused unless `--approval auto` or your `[tool_policy]`
+  allows it.
+- The files are as they are now. A case does not hold the state of the
+  workspace at the time of the turn.
+- Tool calls and results of earlier turns are not in `history`, as they are
+  not in a chat's own history either. The project's facts are told only with
+  `--memory`.
+- The model is not told today's date, as a chat is, unless you pass
+  `--date`.
 
 ## Let the model propose an action
 

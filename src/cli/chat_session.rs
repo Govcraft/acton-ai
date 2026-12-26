@@ -132,6 +132,26 @@ impl Held {
 /// Each one is a chat open in another terminal.
 const MOST_PASSED_OVER: usize = 64;
 
+/// What a session remembers of the settings changed in it, for a chat
+/// that is opening it. A job or an evaluation never asks: what it runs
+/// with is what its command and the configuration say.
+pub(crate) async fn remembered(
+    store: &ActorHandle,
+    session: &str,
+) -> Result<crate::cli::settings::Remembered, CliError> {
+    let text = store
+        .ask_with_timeout(
+            crate::memory::LoadSessionSettings {
+                name: session.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("read the session's settings", &error))?
+        .result?;
+    Ok(crate::cli::settings::Remembered::read(text.as_deref()))
+}
+
 /// How often a start finds that the chat it was given has been deleted
 /// before it gives up.
 const MOST_GONE: usize = 3;

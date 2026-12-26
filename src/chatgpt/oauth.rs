@@ -629,8 +629,8 @@ mod tests {
     }
 
     /// The public half of a key made for these tests. The private half
-    /// signs for the stand-in server, in `tests/fixtures`.
-    const KEYS: &str = include_str!("../../tests/fixtures/chatgpt_stand_in_jwks.json");
+    /// signs for the stand-in server in the test kit.
+    const KEYS: &str = acton_ai_testkit::chatgpt::JWKS;
     /// Signed with that key: issuer auth.openai.com, audience `oaiapp_test`,
     /// subject `user-abc`, nonce `nonce-1`, expiring in 2100.
     const GOOD: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtleS0xIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6Im9haWFwcF90ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJpYXQiOjE3OTAwMDAwMDAsInN1YiI6InVzZXItYWJjIiwibm9uY2UiOiJub25jZS0xIiwiZW1haWwiOiJwZXJzb25AZXhhbXBsZS5jb20ifQ.B9Hv4xNwSlo6BHtCfKzv09NeimMlgaB-OjGHGpANKRmlrhZ7k6USK6PMlXtHxAiUMlykhOV9PFHcesnjZPaXj54RxHJCR7-uofxq1utN6YAFWpqHauqP6Ycw9IHM6e6zCFcT42Bp11OKwMu3IlX4ijC5Lz2chMXHk1a9KqctCFbcgKVUHrMPRQFRle3S67C4a0rQb6P3BHElVAdykuG4MiMln6een8v-bu6u6RjelzHxaXDQg_8K2Vvzidm1xi63SuWVM8aJhcHjBrou6BJM_wDFdXUxoptycaqTOoiDuPZVRuG5ai3nyTdcaihPf6NGwT7AVjk9euVVogbXLOTadw";

@@ -22,7 +22,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
-use crate::cli::trust::needs_approval;
+use crate::approval::{needs_approval, refusal};
 use crate::config::ApprovalMode;
 use crate::memory::facts::find_fact;
 use crate::memory::persistence::BUSY_WAIT;
@@ -305,10 +305,7 @@ impl Approvals {
 /// because the approval machinery broke.
 fn unavailable(tool: &str, cause: &dyn std::fmt::Display) -> ApprovalDecision {
     tracing::warn!("`{tool}` was refused because nothing could approve it: {cause}");
-    ApprovalDecision::deny(format!(
-        "`{tool}` could not be approved, so it did not run. Do not retry it. Continue \
-         without it, or say what you could not do."
-    ))
+    ApprovalDecision::deny(refusal::unavailable(tool))
 }
 
 /// Asks the desk to rule on one call.
@@ -490,10 +487,7 @@ impl Desk {
                 self.remembered.insert(tool);
                 ApprovalDecision::Approve
             }
-            Answer::No => ApprovalDecision::deny(format!(
-                "The user declined this `{tool}` call, so it did not run. Do not retry it \
-                 unless they ask. Continue another way, or ask them what to do instead."
-            )),
+            Answer::No => ApprovalDecision::deny(refusal::declined(&tool)),
         };
         effects.push(Effect::Decided(open.reply, decision));
         self.advance(&mut effects);
@@ -543,10 +537,7 @@ impl Desk {
                  Approve it with --approval auto, or name it under [tool_policy] allow."
             );
         }
-        ApprovalDecision::deny(format!(
-            "`{tool}` is not approved for this run, so it did not run. Do not retry it. \
-             Continue without it, or say what you could not do."
-        ))
+        ApprovalDecision::deny(refusal::not_approved(tool))
     }
 }
 

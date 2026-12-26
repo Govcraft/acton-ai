@@ -146,14 +146,25 @@ impl SpendJournal {
         };
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent)
-                .await
+            crate::owner_only::create_dir_all(parent)
                 .map_err(|error| failed("has no directory and one could not be made", &error))?;
         }
 
         // One process at a time. A second one would not see this one's
         // spending, and would take this one's open holds for abandoned ones.
         let lock = claim(path).map_err(|error| failed("cannot be used", &error))?;
+
+        // The ledger says what was spent and on which model. SQLite would
+        // create it with the umask's mode, so a missing one is made empty
+        // and private first. One that exists is never opened here: closing
+        // a descriptor of it would drop SQLite's own locks on it.
+        if let Err(error) = crate::owner_only::file(path) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not make the spend ledger readable by its owner only",
+            );
+        }
 
         let database = libsql::Builder::new_local(path)
             .build()
@@ -269,7 +280,7 @@ fn claim(path: &Path) -> Result<std::fs::File, String> {
     let mut name = resolved(path).into_os_string();
     name.push(".lock");
     let lock_path = PathBuf::from(name);
-    let file = std::fs::OpenOptions::new()
+    let file = crate::owner_only::options()
         .create(true)
         .truncate(false)
         .write(true)
@@ -810,5 +821,21 @@ mod tests {
         let error = SpendJournal::open(&path).await.err().unwrap().to_string();
 
         assert!(error.contains("spend ledger"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_ledger_and_its_lock_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("made").join("spend.db");
+        let _journal = SpendJournal::open(&path).await.unwrap();
+
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        let lock = path.parent().unwrap().join("spend.db.lock");
+        assert_eq!(mode(&lock), 0o600);
     }
 }

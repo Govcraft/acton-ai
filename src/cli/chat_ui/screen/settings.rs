@@ -498,12 +498,13 @@ mod tests {
             saved_to: None,
             in_effect: true,
             mid_turn: false,
+            remembered: true,
             note: None,
         }));
         let said = printed(&screen.take_effects());
         assert!(
             said.iter()
-                .any(|line| line == "  ✓ reasoning effort  the model's own → high  · this chat"),
+                .any(|line| line == "  ✓ reasoning effort  the model's own → high  · this session"),
             "{said:#?}"
         );
 

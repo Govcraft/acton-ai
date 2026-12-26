@@ -263,6 +263,9 @@ impl Panel {
     /// What the row under the panel says the keys do.
     pub(crate) fn keys(&self) -> &'static str {
         match &self.choosing {
+            Some(_) if self.entry().is_some_and(|entry| entry.id.remembered()) => {
+                "↑↓ choose · Tab this session or every chat · Enter apply · Esc back"
+            }
             Some(_) if self.entry().is_some_and(|entry| entry.when == When::AtOnce) => {
                 "↑↓ choose · Tab this chat or every chat · Enter apply · Esc back"
             }
@@ -396,12 +399,15 @@ impl Panel {
             }
         };
         if entry.when == When::AtOnce {
+            // A setting the session remembers is there again when the
+            // session is reopened. Any other ends with the chat.
+            let (label, note) = if entry.id.remembered() {
+                ("this session", "remembered when you reopen it")
+            } else {
+                ("this chat ", "nothing is saved")
+            };
             rows.push((
-                kept(
-                    "this chat ",
-                    "nothing is saved".to_string(),
-                    choosing.keep == Keep::ThisChat,
-                ),
+                kept(label, note.to_string(), choosing.keep == Keep::ThisChat),
                 false,
             ));
         }
@@ -532,6 +538,7 @@ pub(crate) fn changed_lines(changed: &Changed) -> Vec<Line> {
         .with(Tone::Plain, format!("  {} → {}", changed.from, changed.to));
     let kept = match &changed.saved_to {
         Some(file) => format!("  · saved to {}", tilde(file)),
+        None if changed.remembered => "  · this session".to_string(),
         None => "  · this chat".to_string(),
     };
     head.push(Tone::Dim, kept);
@@ -659,6 +666,7 @@ approval = "ask"
             tool_rounds: 50,
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
+            remembered: crate::cli::settings::Remembered::default(),
         };
         sheet(
             Launch {
@@ -876,15 +884,28 @@ approval = "ask"
             saved_to: None,
             in_effect: true,
             mid_turn: false,
+            remembered: true,
             note: None,
         };
         assert_eq!(
             text(&changed_lines(&here)),
             [
-                "  ✓ reasoning effort  the model's own → high  · this chat",
+                "  ✓ reasoning effort  the model's own → high  · this session",
                 "    From your next message.",
             ]
         );
+        // A change that ends with the chat, as one to approvals does.
+        let until_closed = Changed {
+            name: "approval",
+            from: "asks".to_string(),
+            to: "denies".to_string(),
+            saved_to: None,
+            in_effect: true,
+            mid_turn: true,
+            remembered: false,
+            note: None,
+        };
+        assert!(text(&changed_lines(&until_closed))[0].ends_with("· this chat"));
 
         let later = Changed {
             name: "window",
@@ -893,6 +914,7 @@ approval = "ask"
             saved_to: Some(PathBuf::from("/etc/acton/config.toml")),
             in_effect: false,
             mid_turn: false,
+            remembered: false,
             note: None,
         };
         assert_eq!(

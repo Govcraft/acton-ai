@@ -10,7 +10,7 @@
 //! The lock is a resource of the process, like an open file, and nothing
 //! is shared through it: whoever holds the [`SessionLock`] has the session.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// The directory, beside the session database, that holds a lock file for
@@ -66,14 +66,14 @@ impl SessionLocks {
     /// Tries to take `session` for this process, without waiting.
     #[must_use]
     pub(crate) fn claim(&self, session: &str) -> Claim {
-        if let Err(error) = std::fs::create_dir_all(&self.directory) {
+        if let Err(error) = crate::owner_only::create_dir_all(&self.directory) {
             return Claim::Unprotected(format!(
                 "{} could not be created: {error}",
                 self.directory.display()
             ));
         }
         let path = self.directory.join(file_name(session));
-        let file = match OpenOptions::new()
+        let file = match crate::owner_only::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -187,5 +187,24 @@ mod tests {
 
         let claim = locks.claim("api");
         assert!(matches!(claim, Claim::Unprotected(_)), "{claim:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_and_its_folder_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let locks = SessionLocks::beside(&dir.path().join("acton-ai.db"));
+        let _held = locks.claim("api");
+
+        assert_eq!(mode(&locks.directory), 0o700);
+        let files: Vec<_> = std::fs::read_dir(&locks.directory)
+            .expect("the folder")
+            .map(|entry| entry.expect("an entry").path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(mode(&files[0]), 0o600);
     }
 }

@@ -24,11 +24,12 @@ use std::path::PathBuf;
 use acton_reactive::prelude::*;
 use mti::prelude::*;
 
-use super::{Keep, Live, Proposal, Sheet, When};
+use super::{Keep, Live, Proposal, Remembered, Sheet, When};
 use crate::cli::approval::Approvals;
 use crate::cli::config_file;
 use crate::conversation::Conversation;
 use crate::llm::SamplingParams;
+use crate::memory::{OperationCompleted, SaveSessionSettings};
 
 /// Names one change that is waiting to be confirmed.
 ///
@@ -124,6 +125,9 @@ pub(crate) struct Changed {
     /// Whether it counts for the turn that is running, as a change to
     /// approvals does, and not only from the next message.
     pub(crate) mid_turn: bool,
+    /// Whether the session keeps it, so that it is there again when the
+    /// session is reopened.
+    pub(crate) remembered: bool,
     /// Something the person should know about how it was saved.
     pub(crate) note: Option<String>,
 }
@@ -152,6 +156,18 @@ pub(crate) struct Reach {
     pub(crate) sampling: SamplingParams,
     /// Where a save to the configuration file takes its turn.
     pub(crate) turns: config_file::Turns,
+    /// The chat's session, and what it remembers of the settings changed
+    /// in it. `None` where nothing is kept with a session.
+    pub(crate) session: Option<Session>,
+}
+
+/// The session a chat's changes are remembered with.
+#[derive(Debug, Clone)]
+pub(crate) struct Session {
+    /// The store that keeps the session.
+    pub(crate) store: ActorHandle,
+    pub(crate) name: String,
+    pub(crate) remembered: Remembered,
 }
 
 /// The keeper's state. Every change to it arrives as a message.
@@ -165,6 +181,9 @@ struct Keeper {
     /// write waits its turn off the mailbox, so the keeper goes on
     /// answering, and comes back as a [`Wrote`].
     saving: Option<(Proposal, OutboundEnvelope)>,
+    /// The change the store is asked to remember with the session: what
+    /// to answer and announce once it has, and who asked.
+    remembering: Option<(Outcome, Option<SettingChanged>, OutboundEnvelope)>,
 }
 
 /// The write of a change to the configuration file is over.
@@ -184,6 +203,9 @@ struct Step {
     announce: Option<SettingChanged>,
     /// The change to write to the file before it counts as made.
     save: Option<Proposal>,
+    /// What the session is to remember from now on, when the change
+    /// altered that. The inner `None` forgets everything.
+    remember: Option<Option<String>>,
 }
 
 impl Step {
@@ -201,7 +223,7 @@ impl Keeper {
     fn change(&mut self, change: &Change) -> Step {
         // A new request replaces one that was waiting: the person moved on.
         self.waiting = None;
-        if self.saving.is_some() {
+        if self.saving.is_some() || self.remembering.is_some() {
             return Step::refused(STILL_SAVING);
         }
         let Some(sheet) = self.sheet.as_ref() else {
@@ -232,7 +254,7 @@ impl Keeper {
 
     /// Carries out the waiting change, if `ticket` names it.
     fn confirm(&mut self, ticket: &ChangeId) -> Step {
-        if self.saving.is_some() {
+        if self.saving.is_some() || self.remembering.is_some() {
             return Step::refused(STILL_SAVING);
         }
         match self.waiting.take() {
@@ -299,6 +321,21 @@ impl Keeper {
             Some(Live::Temperature(value)) => self.reach.sampling.temperature = value,
             Some(Live::Approval(_)) | None => {}
         }
+        // A change that is not saved is the session's own. One that is
+        // saved is the file's, and the session follows the file again. So
+        // does a session that went back to what the chat started with.
+        let own = keep == Keep::ThisChat && !proposal.back_to_file;
+        let remember = self
+            .reach
+            .session
+            .as_mut()
+            .zip(live)
+            .and_then(|(session, live)| {
+                session
+                    .remembered
+                    .take(live, own)
+                    .then(|| session.remembered.written())
+            });
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
         let key = sheet
             .entry(proposal.id)
@@ -312,6 +349,7 @@ impl Keeper {
                 saved_to,
                 in_effect: live.is_some(),
                 mid_turn: matches!(live, Some(Live::Approval(_))),
+                remembered: own && live.is_some() && remember.is_some(),
                 note,
             })),
             live,
@@ -321,6 +359,26 @@ impl Keeper {
                 in_effect,
             }),
             save: None,
+            remember,
+        }
+    }
+
+    /// The store answered a request to remember a change. The change was
+    /// made either way: one that could not be kept says so.
+    fn remembered(&mut self, result: &Result<(), crate::memory::PersistenceError>) -> Step {
+        let Some((mut outcome, announce, _)) = self.remembering.take() else {
+            return Step::default();
+        };
+        if let (Err(why), Outcome::Changed(changed)) = (result, &mut outcome) {
+            changed.remembered = false;
+            changed.note = Some(format!(
+                "The session could not remember this, so it lasts until this chat closes: {why}"
+            ));
+        }
+        Step {
+            outcome: Some(outcome),
+            announce,
+            ..Step::default()
         }
     }
 }
@@ -365,13 +423,28 @@ fn settle(
 /// Carries out what a step decided: tells the owning actor, answers the
 /// asker, and announces the change. In that order, so that by the time a
 /// person reads "changed", it has been sent to whoever applies it.
+///
+/// A change the session is to remember goes to the store first, and is
+/// answered when the store has: see [`Keeper::remembered`]. The request
+/// carries the keeper's own address, so the answer arrives as a message
+/// and the keeper waits for nothing.
 fn finish(
-    actor: &ManagedActor<Started, Keeper>,
-    step: Step,
+    actor: &mut ManagedActor<Started, Keeper>,
+    mut step: Step,
     reply: OutboundEnvelope,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let reach = actor.model.reach.clone();
     let broker = actor.broker().clone();
+    let keeping = match (step.remember.take(), reach.session.clone()) {
+        (Some(settings), Some(session)) => step.outcome.take().map(|outcome| {
+            actor.model.remembering = Some((outcome, step.announce.take(), reply.clone()));
+            let request = actor
+                .handle()
+                .create_envelope(Some(session.store.reply_address()));
+            (request, session.name, settings)
+        }),
+        _ => None,
+    };
     async move {
         match step.live {
             Some(Live::Approval(mode)) => {
@@ -385,6 +458,10 @@ fn finish(
                 }
             }
             None => {}
+        }
+        if let Some((request, name, settings)) = keeping {
+            request.send(SaveSessionSettings { name, settings }).await;
+            return;
         }
         if let Some(outcome) = step.outcome {
             reply.send(outcome).await;
@@ -425,6 +502,18 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             return Reply::ready();
         };
         let step = actor.model.wrote(&proposal, &ctx.message().result);
+        Reply::pending(finish(actor, step, reply))
+    });
+    keeper.mutate_on::<OperationCompleted>(|actor, ctx| {
+        let Some(reply) = actor
+            .model
+            .remembering
+            .as_ref()
+            .map(|(_, _, asker)| asker.clone())
+        else {
+            return Reply::ready();
+        };
+        let step = actor.model.remembered(&ctx.message().result);
         Reply::pending(finish(actor, step, reply))
     });
     keeper.mutate_on_sync::<Withdraw>(|actor, ctx| {
@@ -496,8 +585,197 @@ pub(crate) mod tests {
             conversation: None,
             sampling: SamplingParams::default(),
             turns: config_file::Turns::kept_in(&folder.join("locks")),
+            session: None,
         };
         (start(runtime, sheet, reach).await, approvals, file)
+    }
+
+    /// A keeper whose chat has the session `api` open in a store, and the
+    /// store. `kept` is the name the keeper is told, which a test makes
+    /// another to see a session that is gone.
+    async fn keeper_of_a_session(
+        runtime: &mut ActorRuntime,
+        folder: &std::path::Path,
+        kept: &str,
+    ) -> (ActorHandle, ActorHandle) {
+        use crate::memory::{
+            CreateSession, InitMemoryStore, ListConversations, MemoryStore, PersistenceConfig,
+        };
+        use crate::types::AgentId;
+
+        let store = MemoryStore::spawn(runtime).await;
+        store
+            .send(InitMemoryStore {
+                config: PersistenceConfig::in_memory(),
+            })
+            .await;
+        // An answered request proves the store has its connection.
+        store
+            .ask(ListConversations {
+                agent_id: AgentId::new(),
+            })
+            .await
+            .expect("the store answers once it is ready");
+        store
+            .ask(CreateSession {
+                name: "api".to_string(),
+                agent_id: AgentId::new(),
+                system_prompt: None,
+                metadata: None,
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("created");
+
+        let file = folder.join("config.toml");
+        std::fs::write(&file, FILE).expect("the person's file");
+        let mut sheet = sheet_of(FILE, Some(&running()));
+        sheet.file.clone_from(&file);
+        let approvals = Approvals::new(ApprovalRules {
+            mode: ApprovalMode::Ask,
+            preapproved: Vec::new(),
+        });
+        approvals.open(runtime).await;
+        let reach = Reach {
+            approvals: Some(approvals),
+            conversation: None,
+            sampling: SamplingParams::default(),
+            turns: config_file::Turns::kept_in(&folder.join("locks")),
+            session: Some(Session {
+                store: store.clone(),
+                name: kept.to_string(),
+                remembered: Remembered::default(),
+            }),
+        };
+        (start(runtime, sheet, reach).await, store)
+    }
+
+    async fn kept_by(store: &ActorHandle) -> Option<String> {
+        store
+            .ask(crate::memory::LoadSessionSettings {
+                name: "api".to_string(),
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("read")
+    }
+
+    /// A change that is not saved is the session's: the store has it by
+    /// the time the change is reported, and loses it again when the
+    /// session drops it.
+    #[tokio::test]
+    async fn a_change_for_the_session_is_in_the_store_before_it_is_reported() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+
+        let cooler = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
+        let Outcome::Changed(changed) = cooler else {
+            panic!("a valid change: {cooler:?}");
+        };
+        assert!(changed.remembered && changed.in_effect, "{changed:?}");
+        assert_eq!(
+            kept_by(&store).await.as_deref(),
+            Some(r#"{"temperature":0.2}"#)
+        );
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        let listed = sheet.find("temperature").expect("listed");
+        assert_eq!(listed.source.shown(), "this session");
+
+        ask(&keeper, change("effort", "high", Keep::ThisChat)).await;
+        assert_eq!(
+            kept_by(&store).await.as_deref(),
+            Some(r#"{"reasoning_effort":"high","temperature":0.2}"#)
+        );
+
+        // Back to what the chat started with, which the file gave it.
+        let back = ask(&keeper, change("temperature", "default", Keep::ThisChat)).await;
+        let Outcome::Changed(changed) = back else {
+            panic!("the session can drop its own value: {back:?}");
+        };
+        assert_eq!((changed.from.as_str(), changed.to.as_str()), ("0.2", "0.7"));
+        assert!(!changed.remembered, "there is nothing left to remember");
+        assert_eq!(
+            kept_by(&store).await.as_deref(),
+            Some(r#"{"reasoning_effort":"high"}"#)
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("config.toml")).expect("there"),
+            FILE,
+            "the file was not touched"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A value saved to the file is the file's from then on, so the
+    /// session stops holding one of its own over it.
+    #[tokio::test]
+    async fn a_saved_change_takes_the_sessions_own_value_away() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+
+        ask(&keeper, change("effort", "low", Keep::ThisChat)).await;
+        assert!(kept_by(&store).await.is_some());
+
+        let saved = ask(&keeper, change("effort", "high", Keep::Saved)).await;
+        let Outcome::Changed(changed) = saved else {
+            panic!("a valid change: {saved:?}");
+        };
+        assert!(changed.saved_to.is_some() && !changed.remembered);
+        assert_eq!(kept_by(&store).await, None);
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(
+            sheet.find("effort").expect("listed").source.shown(),
+            "config file"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The chat takes the change whether or not the store can keep it,
+    /// and a person is told when it could not.
+    #[tokio::test]
+    async fn a_change_the_session_cannot_remember_is_made_and_says_so() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        // The session was deleted from another terminal meanwhile.
+        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "gone").await;
+
+        let outcome = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("the chat still takes it: {outcome:?}");
+        };
+        assert!(changed.in_effect && !changed.remembered);
+        let note = changed.note.expect("says why");
+        assert!(note.contains("until this chat closes"), "{note}");
+        assert_eq!(kept_by(&store).await, None);
+        // The keeper is not left waiting: the next change goes through.
+        let next = ask(&keeper, change("effort", "low", Keep::ThisChat)).await;
+        assert!(matches!(next, Outcome::Changed(_)), "{next:?}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// An approval mode is never the session's to remember.
+    #[tokio::test]
+    async fn an_approval_mode_ends_with_its_chat() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+
+        let stricter = ask(&keeper, change("approval", "deny", Keep::ThisChat)).await;
+        let Outcome::Changed(changed) = stricter else {
+            panic!("a valid change: {stricter:?}");
+        };
+        assert!(!changed.remembered);
+        assert_eq!(kept_by(&store).await, None);
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(
+            sheet.find("approval").expect("listed").source.shown(),
+            "this chat"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     fn change(named: &str, value: &str, keep: Keep) -> Change {

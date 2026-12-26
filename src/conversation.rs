@@ -383,7 +383,8 @@ impl StreamToken {
 /// joined the history by the time this arrives.
 ///
 /// A cancelled turn's `result` is an error whose
-/// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true.
+/// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true, and
+/// `partial` holds what it had streamed.
 ///
 /// ```rust,ignore
 /// session.mutate_on_sync::<TurnEnded>(|actor, ctx| {
@@ -404,6 +405,14 @@ pub struct TurnEnded {
     pub turn_id: TurnId,
     /// Its answer, or why there is none.
     pub result: Result<CollectedResponse, ActonAIError>,
+    /// What a turn that did not answer had streamed before it stopped: the
+    /// text of every token, in order, and at least every token the actor
+    /// was sent. `None` for a turn that answered, and for one that stopped
+    /// before its first token.
+    ///
+    /// It is for showing or keeping what the user already read. It is not
+    /// in the conversation's history, which holds only whole answers.
+    pub partial: Option<String>,
 }
 
 impl TurnEnded {
@@ -411,7 +420,20 @@ impl TurnEnded {
     /// makes the ones it sends.
     #[must_use]
     pub fn new(turn_id: TurnId, result: Result<CollectedResponse, ActonAIError>) -> Self {
-        Self { turn_id, result }
+        Self {
+            turn_id,
+            result,
+            partial: None,
+        }
+    }
+
+    /// Says what the turn had streamed. Kept only for a turn that did not
+    /// answer and had streamed something.
+    #[must_use]
+    pub fn with_partial(mut self, streamed: impl Into<String>) -> Self {
+        let streamed = streamed.into();
+        self.partial = (self.result.is_err() && !streamed.is_empty()).then_some(streamed);
+        self
     }
 }
 

@@ -69,9 +69,20 @@ struct NewCase {
     input: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     params: BTreeMap<String, String>,
+    /// What was said before the input, for a case made from a turn of a
+    /// chat.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history: Vec<Earlier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expect: Option<Value>,
     meta: Origin,
+}
+
+/// One earlier message, as a dataset holds it.
+#[derive(Debug, Serialize)]
+struct Earlier {
+    role: &'static str,
+    content: String,
 }
 
 /// Where a case came from. `eval` does not read it.
@@ -116,16 +127,13 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
                 .to_string(),
         );
     };
-    // A turn of a chat answers a conversation, and a case holds one
-    // message. Run alone, the message would be a different test.
-    if meta["command"].as_str() == Some("chat") {
-        return Err(
-            "it is the record of a turn of an interactive chat. A case holds one input, \
-             and this turn also depended on the conversation before it, so a case made \
-             from it would not test the same thing"
-                .to_string(),
-        );
-    }
+    // A turn of a chat answers a conversation. Run alone, its message
+    // would be a different test, so the case takes what was said before it.
+    let earlier = if meta["command"].as_str() == Some("chat") {
+        said_before(record)?
+    } else {
+        Vec::new()
+    };
     let run = meta["id"].as_str().unwrap_or_default();
     let id = match shape.id {
         Some(id) => id.to_string(),
@@ -169,12 +177,20 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
     if text.is_none() && params.is_empty() {
         return Err("the run was given no input and no parameters".to_string());
     }
+    let history = earlier
+        .into_iter()
+        .map(|(role, content)| Earlier {
+            role,
+            content: kept(None, &content),
+        })
+        .collect();
 
     Ok(Made {
         case: NewCase {
             id,
             input: text,
             params,
+            history,
             expect: shape.expect.cloned(),
             meta: Origin {
                 from_run: run.to_string(),
@@ -186,6 +202,61 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
         generated,
         images: images_in(&record["rounds"][0]),
     })
+}
+
+/// What a turn of a chat was sent before its own message, oldest first.
+///
+/// The turn's first request holds it: the system prompt, which is the
+/// setup's and stays out of a case, then what the person and the model
+/// said, then the turn's message. A turn that reached no model has no
+/// request, and its record's messages hold the same up to that message.
+fn said_before(record: &Value) -> Result<Vec<(&'static str, String)>, String> {
+    let first = &record["rounds"][0];
+    let sent = match first["messages_added"].as_array() {
+        Some(sent) if first["messages_carried"].as_u64() == Some(0) => sent,
+        _ => record["messages"]
+            .as_array()
+            .ok_or("it has no messages to take the conversation from")?,
+    };
+    let ours = sent
+        .iter()
+        .rposition(|message| message["role"].as_str() == Some("user"))
+        .ok_or("it holds no message from the person")?;
+    let mut earlier = Vec::new();
+    for message in &sent[..ours] {
+        let role = match message["role"].as_str() {
+            Some("system") => continue,
+            Some("user") => "user",
+            Some("assistant") => "assistant",
+            other => {
+                return Err(format!(
+                    "the conversation before this turn holds a message a case cannot: its \
+                     role is {}",
+                    other.unwrap_or("missing")
+                ))
+            }
+        };
+        let content = text_of(&message["content"]);
+        if content.is_empty() {
+            continue;
+        }
+        earlier.push((role, content));
+    }
+    Ok(earlier)
+}
+
+/// The text of a recorded message: its content when that is text, or its
+/// text parts joined. Images are counted apart and a case cannot hold them.
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// How many images a recorded request carried, at any depth.
@@ -488,15 +559,80 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_of_a_chat_is_not_made_into_a_case() {
+    fn a_turn_of_a_chat_takes_what_was_said_before_it() {
         let mut record = record();
         record["meta"]["command"] = json!("chat");
         record["meta"]["job"] = json!("chat");
-        let refused = from_record(&record, &CLEANED).map(|_| ());
+        record["meta"]["input"] = json!({ "stdin": "And the comments?", "params": {} });
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [
+                { "role": "system", "content": "Be brief." },
+                { "role": "user", "content": "Count the lines. Authorization: Bearer sk-ant-abcdefghij1234567890" },
+                { "role": "assistant", "content": [{ "type": "text", "text": "15 lines." }] },
+                { "role": "user", "content": "And the comments?" }
+            ]
+        }]);
+
+        let made = made(&record, &CLEANED);
+        let line = serde_json::to_value(&made.case).expect("a case is JSON");
+
+        assert_eq!(line["input"], "And the comments?");
+        assert_eq!(line["meta"]["job"], "chat");
+        // The system prompt belongs to the setup under test, not the case.
+        let history = line["history"].as_array().expect("history");
+        assert_eq!(history.len(), 2, "{line}");
+        assert_eq!(history[0]["role"], "user");
         assert!(
-            matches!(&refused, Err(why) if why.contains("a turn of an interactive chat")),
-            "{refused:?}"
+            !history[0]["content"]
+                .as_str()
+                .is_some_and(|said| said.contains("sk-ant-")),
+            "{line}"
         );
+        assert_eq!(
+            history[1],
+            json!({ "role": "assistant", "content": "15 lines." })
+        );
+        assert!(made.removed > 0);
+
+        let read = dataset::parse(&line.to_string()).expect("eval reads the case");
+        assert_eq!(read[0].history.len(), 2);
+    }
+
+    #[test]
+    fn the_first_turn_of_a_chat_is_a_case_with_no_history() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [
+                { "role": "system", "content": "Be brief." },
+                { "role": "user", "content": "Where is my refund?" }
+            ]
+        }]);
+
+        let line = serde_json::to_value(&made(&record, &CLEANED).case).expect("a case is JSON");
+
+        assert!(line.get("history").is_none(), "{line}");
+    }
+
+    #[test]
+    fn a_chat_turn_that_reached_no_model_takes_the_conversation_from_its_messages() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([]);
+        record["messages"] = json!([
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Count the lines." },
+            { "role": "assistant", "content": "15 lines." },
+            { "role": "user", "content": "Where is my refund?" }
+        ]);
+
+        let line = serde_json::to_value(&made(&record, &CLEANED).case).expect("a case is JSON");
+
+        assert_eq!(line["history"].as_array().map(Vec::len), Some(2), "{line}");
     }
 
     #[test]

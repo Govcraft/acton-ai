@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::propose::Context;
-use super::{Choice, Entry, Group, Id, Kind, Sheet, Source, When};
+use super::{Choice, Entry, Group, Id, Kind, Remembered, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
 use crate::config::{ActonAIConfig, ApprovalMode, NamedProviderConfig};
@@ -48,6 +48,8 @@ pub(crate) struct Running {
     pub(crate) tool_rounds: usize,
     pub(crate) session: String,
     pub(crate) session_source: Source,
+    /// What the session remembers of the settings changed in it.
+    pub(crate) remembered: Remembered,
 }
 
 /// A path as a person would type it: under their home directory, `~/...`.
@@ -208,6 +210,14 @@ struct Book<'a> {
 }
 
 impl Book<'_> {
+    /// What the chat's session remembers. Outside a chat, nothing: no
+    /// session is open there.
+    fn remembered(&self) -> Remembered {
+        self.running
+            .map(|running| running.remembered)
+            .unwrap_or_default()
+    }
+
     /// Where a value with this key came from, when no flag gave it.
     fn source(&self, key: &[String]) -> Source {
         if self.launch.origins.overrode(key) {
@@ -323,7 +333,13 @@ impl Book<'_> {
     fn effort(&self) -> Entry {
         let key = self.of_provider("reasoning_effort");
         let flag = self.launch.flags.effort;
-        let value = flag.or(self.chosen.and_then(|provider| provider.reasoning_effort));
+        let own = self
+            .remembered()
+            .reasoning_effort
+            .filter(|_| flag.is_none());
+        let value = flag
+            .or(own)
+            .or(self.chosen.and_then(|provider| provider.reasoning_effort));
         let anthropic = self
             .chosen
             .is_some_and(|provider| provider.provider_type.eq_ignore_ascii_case("anthropic"));
@@ -356,6 +372,8 @@ impl Book<'_> {
             value: value.map(|level| level.to_string()),
             source: if flag.is_some() {
                 Source::Flag("--reasoning-effort")
+            } else if own.is_some() {
+                Source::ThisSession
             } else {
                 self.source(&key)
             },
@@ -370,7 +388,10 @@ impl Book<'_> {
     fn temperature(&self) -> Entry {
         let key = self.of_provider("temperature");
         let flag = self.launch.flags.temperature;
-        let value = flag.or(self.chosen.and_then(|provider| provider.temperature));
+        let own = self.remembered().temperature.filter(|_| flag.is_none());
+        let value = flag
+            .or(own)
+            .or(self.chosen.and_then(|provider| provider.temperature));
         Entry {
             id: Id::Temperature,
             group: Group::Model,
@@ -381,6 +402,8 @@ impl Book<'_> {
             value: value.map(number),
             source: if flag.is_some() {
                 Source::Flag("--temperature")
+            } else if own.is_some() {
+                Source::ThisSession
             } else {
                 self.source(&key)
             },
@@ -870,7 +893,44 @@ approval = "ask"
             tool_rounds: 50,
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
+            remembered: Remembered::default(),
         }
+    }
+
+    /// What a session remembers comes under a flag and over the file.
+    #[test]
+    fn a_sessions_own_value_is_listed_over_the_files() {
+        let mut chat = running();
+        chat.remembered = Remembered {
+            reasoning_effort: Some(ReasoningEffort::Low),
+            temperature: Some(0.2),
+        };
+        let sheet = sheet_of(FILE, Some(&chat));
+        let said = |id| {
+            let entry = sheet.entry(id).expect("listed");
+            (entry.shown.clone(), entry.source.shown())
+        };
+        assert_eq!(
+            said(Id::Temperature),
+            ("0.2".to_string(), "this session".to_string())
+        );
+        assert_eq!(
+            said(Id::Effort),
+            ("low".to_string(), "this session".to_string())
+        );
+        // The provider was still started with the file's value, so the
+        // session can go back to it.
+        let back = sheet
+            .propose("temperature", "default", super::super::Keep::ThisChat)
+            .expect("the session's own value can be dropped");
+        assert_eq!(back.to, "0.7");
+
+        // Outside a chat no session is open, so nothing is remembered.
+        let outside = sheet_of(FILE, None);
+        assert_eq!(
+            outside.entry(Id::Temperature).expect("listed").source,
+            Source::File
+        );
     }
 
     fn shown(sheet: &Sheet, id: Id) -> (String, String) {
@@ -1055,7 +1115,7 @@ approval = "ask"
         sheet.accept(&proposal, Keep::ThisChat);
         assert_eq!(
             shown(&sheet, Id::Effort),
-            ("high".to_string(), "this chat".to_string())
+            ("high".to_string(), "this session".to_string())
         );
     }
 
