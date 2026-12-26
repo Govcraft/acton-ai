@@ -11,6 +11,7 @@ use crate::messages::{
 };
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
+use acton_llm::ReasoningField;
 use acton_llm::{
     build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
     SamplingParams, WindowSettlement,
@@ -1227,6 +1228,11 @@ fn dispatch_request(
         provider: actor.handle().clone(),
         sampling,
         context_window,
+        reasoning_field: actor
+            .model
+            .config
+            .as_ref()
+            .and_then(|config| config.reasoning_field),
         attempts,
         pending_event,
         deadline,
@@ -1401,6 +1407,8 @@ struct DispatchContext {
     /// The context window to name on the request, for a server that takes
     /// one that way. The window of the model serving this dispatch.
     context_window: Option<usize>,
+    /// The field this provider is configured to get reasoning back in.
+    reasoning_field: Option<ReasoningField>,
     /// How many attempts this request has already used
     attempts: u32,
     /// An event to publish before the request goes out, if this dispatch is
@@ -1539,24 +1547,20 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
     }
 }
 
+/// Whether a round's reasoning is sent back later. A round that failed has
+/// no message to keep it on, and one that ends the turn needs it only where
+/// the provider wants it for the whole chat.
+fn reasoning_is_wanted(state: &acton_llm::ReasoningState, stop_reason: StopReason) -> bool {
+    match stop_reason {
+        StopReason::ToolUse => true,
+        StopReason::Error => false,
+        _ => state.kept == acton_llm::ReasoningKept::Chat,
+    }
+}
+
 /// Whether the failure is a sign-in that is missing or has ended.
 fn needs_sign_in(error: &LLMError) -> bool {
     matches!(error.kind, acton_llm::LLMErrorKind::SignInRequired { .. })
-}
-
-/// [`failed_round`] for a request the client could not complete, saying why
-/// when the reason is one the caller can be told.
-fn failed_round_because(
-    correlation_id: CorrelationId,
-    model: String,
-    error: &LLMError,
-) -> LLMStreamEnd {
-    LLMStreamEnd {
-        failure_reason: failure_reason(error, &model),
-        sign_in_required: needs_sign_in(error),
-        reasoning_state: None,
-        ..failed_round(correlation_id, model)
-    }
 }
 
 /// What the caller of a turn is told about a failed request.
@@ -1671,6 +1675,96 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         ),
         _ => return None,
     })
+}
+
+impl DispatchContext {
+    /// What the caller of the turn is told about this request's failure.
+    fn failure_reason(&self, error: &LLMError) -> Option<String> {
+        reasoning_refused(error, self.reasoning_field)
+            .or_else(|| failure_reason(error, &self.model))
+    }
+}
+
+/// What to tell the caller when a provider refused a request over the
+/// model's reasoning: one wants it back and did not get it, another does
+/// not take the field. `sent_as` is the field it was sent in, if any.
+///
+/// The way out is one setting, `reasoning_field`, so it is named together
+/// with the value to give it. `None` when the refusal is about something
+/// else.
+fn reasoning_refused(error: &LLMError, sent_as: Option<ReasoningField>) -> Option<String> {
+    use acton_llm::LLMErrorKind as Kind;
+
+    let said = match &error.kind {
+        Kind::InvalidRequest { reason } => reason,
+        Kind::ApiError {
+            status_code: 400..=499,
+            message,
+            ..
+        } => message,
+        _ => return None,
+    };
+    let named = reasoning_field_named(said)?;
+    let not_taken = {
+        let said = said.to_ascii_lowercase();
+        [
+            "unsupported",
+            "not supported",
+            "not allowed",
+            "not permitted",
+            "unknown",
+            "unrecognized",
+            "unexpected",
+            "extra",
+            "additional propert",
+        ]
+        .iter()
+        .any(|way| said.contains(way))
+    };
+    Some(match sent_as {
+        Some(field) if not_taken => format!(
+            "the provider does not take the model's reasoning back in `{field}`; take \
+             `reasoning_field` out of the provider's settings, or set it to the field the \
+             provider's documentation names"
+        ),
+        None if not_taken => return None,
+        Some(field) if field == named => format!(
+            "the provider wants the model's earlier reasoning back in `{field}`, and this chat \
+             no longer has all of it: reasoning is not saved with a chat. Start a new chat, or \
+             go on with another provider"
+        ),
+        _ => format!(
+            "the provider wants the model's reasoning back in later requests; set \
+             `reasoning_field = \"{named}\"` on the provider"
+        ),
+    })
+}
+
+/// The field for reasoning that a server's refusal names, if it does.
+///
+/// `reasoning` is also a plain word, and part of other settings' names, so
+/// it counts only where it is written as a field: quoted, or after a dot.
+fn reasoning_field_named(said: &str) -> Option<ReasoningField> {
+    let mut before = None;
+    let mut rest = said;
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    while let Some(start) = rest.find(is_part) {
+        if start > 0 {
+            before = rest[..start].chars().next_back();
+        }
+        let word = &rest[start..];
+        let end = word.find(|c| !is_part(c)).unwrap_or(word.len());
+        match &word[..end] {
+            "reasoning_content" => return Some(ReasoningField::ReasoningContent),
+            "reasoning_details" => return Some(ReasoningField::ReasoningDetails),
+            "reasoning" if matches!(before, Some('\'' | '"' | '`' | '.')) => {
+                return Some(ReasoningField::Reasoning)
+            }
+            _ => {}
+        }
+        rest = &word[end..];
+    }
+    None
 }
 
 /// Which size a server's refusal is about, if any.
@@ -1915,7 +2009,7 @@ async fn process_streaming_request(
                         transient_error = (e.is_transient()
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
-                        told = failure_reason(&e, &ctx.model);
+                        told = ctx.failure_reason(&e);
                         sign_in_required = needs_sign_in(&e);
                         stop_reason = StopReason::Error;
                         break;
@@ -1966,8 +2060,8 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     sign_in_required,
-                    // A round that failed has no message to keep it on.
-                    reasoning_state: reasoning_state.filter(|_| stop_reason == StopReason::ToolUse),
+                    reasoning_state: reasoning_state
+                        .filter(|state| reasoning_is_wanted(state, stop_reason)),
                 })
                 .await;
 
@@ -2019,11 +2113,11 @@ async fn process_streaming_request(
             if !will_retry {
                 settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
-                    .broadcast(failed_round_because(
-                        correlation_id.clone(),
-                        ctx.model.clone(),
-                        &e,
-                    ))
+                    .broadcast(LLMStreamEnd {
+                        failure_reason: ctx.failure_reason(&e),
+                        sign_in_required: needs_sign_in(&e),
+                        ..failed_round(correlation_id.clone(), ctx.model.clone())
+                    })
                     .await;
             }
         }
@@ -2054,7 +2148,7 @@ async fn process_non_streaming_request(
             let stop_reason = response.stop_reason;
             let reasoning_state = response
                 .reasoning_state
-                .filter(|_| stop_reason == StopReason::ToolUse);
+                .filter(|state| reasoning_is_wanted(state, stop_reason));
 
             // Settled before the round ends, as for a streamed one.
             let (counted, estimated) =
@@ -2115,11 +2209,11 @@ async fn process_non_streaming_request(
             if !will_retry {
                 settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
                 broker
-                    .broadcast(failed_round_because(
-                        correlation_id.clone(),
-                        ctx.model.clone(),
-                        &e,
-                    ))
+                    .broadcast(LLMStreamEnd {
+                        failure_reason: ctx.failure_reason(&e),
+                        sign_in_required: needs_sign_in(&e),
+                        ..failed_round(correlation_id.clone(), ctx.model.clone())
+                    })
                     .await;
             }
         }
@@ -2320,6 +2414,61 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_over_reasoning_names_the_setting_and_its_value() {
+        let told =
+            |said: &str, sent_as| reasoning_refused(&LLMError::invalid_request(said), sent_as);
+        let deepseek =
+            "The `reasoning_content` in the thinking mode must be passed back to the API.";
+        let groq = "'messages.2' : for 'role:assistant' the following must be satisfied\
+                    [('messages.2' : property 'reasoning_content' is unsupported)]";
+
+        // Nothing was sent back: the setting that sends it.
+        let unset = told(deepseek, None).expect("a reason");
+        assert!(
+            unset.contains("`reasoning_field = \"reasoning_content\"`"),
+            "{unset}"
+        );
+        // Sent back under another name.
+        let other = told(deepseek, Some(ReasoningField::Reasoning)).expect("a reason");
+        assert!(
+            other.contains("`reasoning_field = \"reasoning_content\"`"),
+            "{other}"
+        );
+        // Sent, but the chat was reopened and no longer has it all.
+        let reopened = told(deepseek, Some(ReasoningField::ReasoningContent)).expect("a reason");
+        assert!(reopened.contains("not saved with a chat"), "{reopened}");
+        assert!(reopened.contains("Start a new chat"), "{reopened}");
+        // A provider that does not take it.
+        let refused = told(groq, Some(ReasoningField::ReasoningContent)).expect("a reason");
+        assert!(refused.contains("take `reasoning_field` out"), "{refused}");
+
+        for (said, named) in [
+            (
+                "messages.1.reasoning_details is required",
+                "reasoning_details",
+            ),
+            (
+                "missing field 'reasoning' on an assistant message",
+                "reasoning",
+            ),
+        ] {
+            let told = told(said, None).expect("a reason");
+            assert!(told.contains(&format!("\"{named}\"")), "{said}: {told}");
+        }
+        // The word alone, and other settings with it in their name.
+        for said in [
+            "reasoning_effort is not supported with this model",
+            "'reasoning_effort' must be one of low, high",
+            "this model has no reasoning mode",
+        ] {
+            assert_eq!(told(said, None), None, "{said}");
+        }
+        // A failure on the server's side is not a refusal.
+        let broke = LLMError::api_error(500, deepseek, None);
+        assert_eq!(reasoning_refused(&broke, None), None);
+    }
+
+    #[test]
     fn a_reply_limit_that_is_too_large_points_at_max_tokens() {
         for said in [
             "max_tokens is too large",
@@ -2368,7 +2517,10 @@ mod tests {
         let id = CorrelationId::new();
         let refused = LLMError::authentication_failed("bad key");
 
-        let end = failed_round_because(id.clone(), "m".to_string(), &refused);
+        let end = LLMStreamEnd {
+            failure_reason: failure_reason(&refused, "m"),
+            ..failed_round(id.clone(), "m".to_string())
+        };
 
         assert_eq!(end.stop_reason, StopReason::Error);
         assert_eq!(end.transient_error, None, "a refused key is not sent again");

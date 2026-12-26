@@ -214,14 +214,17 @@ impl RunRecorder {
                 provider,
                 dispatch,
                 correlation_id: request.correlation_id.to_string(),
-                // Reasoning a provider wants back is for that provider and
-                // is written nowhere: the record has the request without it.
+                // Reasoning that goes back to a provider is part of what it
+                // is sent. The items only that provider reads are counted.
                 messages: request
                     .messages
                     .iter()
                     .cloned()
                     .map(|mut message| {
-                        message.reasoning_state = None;
+                        message.reasoning_state = message
+                            .reasoning_state
+                            .as_ref()
+                            .map(acton_llm::ReasoningState::for_record);
                         message
                     })
                     .collect(),

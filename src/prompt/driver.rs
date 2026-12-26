@@ -318,11 +318,22 @@ impl TurnDriver {
         &mut self,
         candidate: usize,
         dispatch: usize,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         tool_choice: Option<ToolChoice>,
         reply_limit: Option<usize>,
     ) -> Event {
         let (name, handle) = &self.candidates[candidate];
+        // A history can hold the reasoning of a model that answered before a
+        // failover or before the person chose another. It is for that model.
+        // Taken out here and not only by the client, so that a record of the
+        // request holds what is sent.
+        if let Some(facts) = self.runtime.inner.provider_facts.get(name) {
+            for message in &mut messages {
+                message
+                    .reasoning_state
+                    .take_if(|state| !facts.takes_reasoning(state));
+            }
+        }
         let configured_model = || self.runtime.provider_model(name).unwrap_or_default();
         // Never reused: a retry or a second provider is a separate request.
         let correlation_id = CorrelationId::new();

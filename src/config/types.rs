@@ -6,7 +6,7 @@
 use crate::error::ActonAIError;
 use crate::llm::{
     CircuitBreakerConfig, ExtraBody, ProviderConfig, RateLimitConfig, ReasoningEffort,
-    SamplingParams,
+    ReasoningField, SamplingParams,
 };
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
 use serde::{Deserialize, Serialize};
@@ -1093,6 +1093,15 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 
+    /// The field an OpenAI-compatible provider wants the model's reasoning
+    /// back in: `"reasoning_content"`, `"reasoning"` or
+    /// `"reasoning_details"`. Without it no reasoning is sent back.
+    ///
+    /// Some providers refuse a request with tools that leaves it out, and
+    /// others refuse one that has it, so there is no default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<ReasoningField>,
+
     /// Additional JSON fields sent on every request to this provider.
     /// Request fields override defaults one top-level key at a time.
     /// Typed request fields such as `messages` and `tools` are reserved.
@@ -1234,6 +1243,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -1264,6 +1274,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -1294,6 +1305,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            reasoning_field: None,
         }
     }
 
@@ -1388,6 +1400,14 @@ impl NamedProviderConfig {
     #[must_use]
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Has the model's reasoning sent back to the provider in `field`. See
+    /// [`reasoning_field`](Self::reasoning_field).
+    #[must_use]
+    pub const fn with_reasoning_field(mut self, field: ReasoningField) -> Self {
+        self.reasoning_field = Some(field);
         self
     }
 
@@ -1511,6 +1531,8 @@ impl NamedProviderConfig {
         if let Some(ref model) = self.fallback_model {
             config = config.with_fallback_model(model);
         }
+
+        config.reasoning_field = self.reasoning_field;
 
         let sampling = SamplingParams {
             temperature: self.temperature,
