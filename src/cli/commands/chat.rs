@@ -249,9 +249,13 @@ pub async fn execute<'a>(
                 // What the launch has to say while a local model loads, or
                 // about the window it was loaded with, goes above the
                 // banner in the banner's style and not as a log line.
-                builder.launch_reporter(|event| {
-                    crate::cli::chat_ui::banner::print_launch(&event);
-                })
+                // The same goes for a server or a skill path that is left
+                // out: the person can chat without it, and reads why.
+                builder
+                    .start_without_what_failed()
+                    .launch_reporter(|event| {
+                        crate::cli::chat_ui::banner::print_launch(&event);
+                    })
             } else {
                 builder
             }
