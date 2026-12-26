@@ -682,21 +682,139 @@ impl ContextWindow {
         let fitted = if total <= available {
             messages.to_vec()
         } else {
-            match self.config.truncation_strategy {
-                TruncationStrategy::KeepRecent => {
-                    self.truncate_keep_recent(messages, request, available)
-                }
-                TruncationStrategy::KeepSystemAndRecent => {
-                    self.truncate_keep_system_and_recent(messages, request, available)
-                }
-                TruncationStrategy::KeepEnds => {
-                    self.truncate_keep_ends(messages, request, available)
+            // What earlier turns read or ran goes before anything that was
+            // said, and before any of the work of the turn in hand.
+            let spared = self.without_earlier_tool_work(messages, request, available);
+            let messages = spared.as_slice();
+            if self.estimate_total_tokens(messages) <= available {
+                spared
+            } else {
+                match self.config.truncation_strategy {
+                    TruncationStrategy::KeepRecent => {
+                        self.truncate_keep_recent(messages, request, available)
+                    }
+                    TruncationStrategy::KeepSystemAndRecent => {
+                        self.truncate_keep_system_and_recent(messages, request, available)
+                    }
+                    TruncationStrategy::KeepEnds => {
+                        self.truncate_keep_ends(messages, request, available)
+                    }
                 }
             }
         };
 
         // Only ever removes messages, so the fitted budget still holds.
         crate::llm::sanitize::sanitize_history(&fitted)
+    }
+
+    /// `messages` with the tool work of earlier turns given up, as far as
+    /// fitting `available` needs: first what the calls returned, oldest
+    /// first, each replaced by [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] so the
+    /// model still sees that it made the call; then whole rounds, oldest
+    /// first, a request for calls together with its results.
+    ///
+    /// Earlier turns are those before the request being worked on (see
+    /// [`request_run`]). The model has answered them, so their tool work is
+    /// the part of a history it can best do without, and it can run a call
+    /// again. Nothing from the request on is touched here.
+    fn without_earlier_tool_work(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+        available: usize,
+    ) -> Vec<Message> {
+        let mut kept = messages.to_vec();
+        let asked = request
+            .and_then(|request| {
+                kept.iter()
+                    .rposition(|message| is_request(message, request))
+            })
+            .or_else(|| kept.iter().rposition(asks_something));
+        let Some(asked) = asked else {
+            return kept;
+        };
+        let mut total = self.estimate_total_tokens(&kept);
+        let emptied = self.estimate_tokens(&Message::tool("", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
+
+        for message in &mut kept[..asked] {
+            if total <= available {
+                return kept;
+            }
+            if message.role != MessageRole::Tool {
+                continue;
+            }
+            let size = self.estimate_tokens(message);
+            if size <= emptied {
+                continue;
+            }
+            message.content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
+            total -= size - self.estimate_tokens(message).min(size);
+        }
+
+        let mut dropped = vec![false; kept.len()];
+        let mut at = 0;
+        while at < asked && total > available {
+            let calls = kept[at].role == MessageRole::Assistant
+                && kept[at]
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty());
+            if !calls {
+                at += 1;
+                continue;
+            }
+            let results = kept[at + 1..asked]
+                .iter()
+                .take_while(|message| message.role == MessageRole::Tool)
+                .count();
+            let round = at..=at + results;
+            total = total.saturating_sub(self.estimate_run_tokens(&kept[round.clone()]));
+            dropped[round].fill(true);
+            at += results + 1;
+        }
+        let mut dropped = dropped.into_iter();
+        kept.retain(|_| !dropped.next().unwrap_or(false));
+        kept
+    }
+
+    /// Holds what tool calls returned to `cap` tokens of `history`.
+    ///
+    /// Does nothing until the results together pass `cap`. Then the oldest
+    /// are replaced by [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until half of
+    /// `cap` is left, and the history is not touched again until the cap is
+    /// passed again. The results of the newest turn, those after the last
+    /// thing the user asked, are never replaced here: they are what the
+    /// user is most likely to ask about next, so a turn that read more than
+    /// the cap keeps it for one more turn. A provider's cache holds a request's unchanged
+    /// beginning, so trimming a little on every turn would lose the cache
+    /// on every turn; trimming rarely loses it once in a while.
+    ///
+    /// Returns how many results were replaced.
+    pub fn cap_tool_results(&self, history: &mut [Message], cap: usize) -> usize {
+        let emptied = self.estimate_tokens(&Message::tool("", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
+        let size = |message: &Message| match message.role {
+            MessageRole::Tool => self.estimate_tokens(message),
+            _ => 0,
+        };
+        let mut total: usize = history.iter().map(size).sum();
+        if total <= cap {
+            return 0;
+        }
+        let newest = history.iter().rposition(asks_something).unwrap_or(0);
+        let mut replaced = 0;
+        for message in &mut history[..newest] {
+            if total <= cap / 2 {
+                break;
+            }
+            let before = size(message);
+            if before <= emptied {
+                continue;
+            }
+            message.content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
+            total -= before - size(message).min(before);
+            replaced += 1;
+        }
+        replaced
     }
 
     /// Sums the estimated tokens of every message in a run.
@@ -2752,5 +2870,146 @@ mod tests {
         ];
 
         assert_eq!(window.fit_messages(&history), history);
+    }
+
+    /// Three earlier turns that each read a file, then a question.
+    fn turns_that_read(words: usize) -> Vec<Message> {
+        use crate::messages::ToolCall;
+
+        let mut history = Vec::new();
+        for turn in 0..3 {
+            let call = ToolCall {
+                id: format!("call_{turn}"),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": format!("{turn}.txt") }),
+            };
+            history.push(Message::user(format!("Read file {turn}")));
+            history.push(Message::assistant_with_tools("", vec![call.clone()]));
+            history.push(Message::tool(&call.id, "word ".repeat(words)));
+            history.push(Message::assistant(format!("File {turn} is words.")));
+        }
+        history.push(Message::user("Which was longest?"));
+        history
+    }
+
+    fn window_of(max_tokens: usize) -> ContextWindow {
+        ContextWindow::new(ContextWindowConfig {
+            max_tokens,
+            reserved_for_response: 0,
+            ..ContextWindowConfig::default()
+        })
+    }
+
+    #[test]
+    fn what_earlier_turns_read_gives_way_before_anything_that_was_said() {
+        let history = turns_that_read(400);
+        let whole = window_of(1_000_000).estimate_total_tokens(&history);
+        let one_result = window_of(1_000_000).estimate_tokens(&history[2]);
+
+        // Room for all but one result: the oldest goes, and only it.
+        let fitted = window_of(whole - one_result / 2).fit_messages(&history);
+        assert_eq!(fitted.len(), history.len());
+        assert_eq!(fitted[2].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(fitted[6], history[6]);
+        assert_eq!(fitted[10], history[10]);
+        for said in [0, 3, 4, 7, 8, 11, 12] {
+            assert_eq!(fitted[said], history[said], "message {said}");
+        }
+
+        // Room for none of them: every result goes, and each call stays
+        // with a result, so the model still sees what it did.
+        let fitted = window_of(whole - 3 * one_result + 150).fit_messages(&history);
+        assert_eq!(fitted.len(), history.len());
+        for result in [2, 6, 10] {
+            assert_eq!(fitted[result].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+        }
+    }
+
+    #[test]
+    fn whole_earlier_rounds_go_next_and_what_was_said_stays() {
+        let history = turns_that_read(400);
+        let window = window_of(1_000_000);
+        let said: Vec<Message> = [0, 3, 4, 7, 8, 11, 12]
+            .iter()
+            .map(|index| history[*index].clone())
+            .collect();
+        // Room for what was said and one emptied round, not for three.
+        let emptied = window.estimate_tokens(&history[1])
+            + window.estimate_tokens(&Message::tool("call_0", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
+        let room = window.estimate_total_tokens(&said) + emptied + emptied / 2;
+
+        let fitted = window_of(room).fit_messages(&history);
+
+        // The two oldest rounds are gone whole; the newest is kept, emptied.
+        let mut expected = said.clone();
+        expected.splice(
+            5..5,
+            [
+                history[9].clone(),
+                Message::tool("call_2", OVERSIZED_TOOL_RESULT_PLACEHOLDER),
+            ],
+        );
+        assert_eq!(fitted, expected);
+    }
+
+    #[test]
+    fn the_work_of_the_turn_in_hand_outlasts_what_earlier_turns_read() {
+        use crate::messages::ToolCall;
+
+        let mut history = turns_that_read(400);
+        let call = ToolCall {
+            id: "call_now".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({ "path": "now.txt" }),
+        };
+        history.push(Message::assistant_with_tools("", vec![call.clone()]));
+        history.push(Message::tool(&call.id, "word ".repeat(400)));
+        let window = window_of(1_000_000);
+        let whole = window.estimate_total_tokens(&history);
+        let one_result = window.estimate_tokens(&history[2]);
+
+        let fitted = window_of(whole - 3 * one_result + 150).fit_messages(&history);
+
+        assert_eq!(fitted.len(), history.len());
+        assert_eq!(fitted.last(), history.last());
+        for result in [2, 6, 10] {
+            assert_eq!(fitted[result].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+        }
+    }
+
+    #[test]
+    fn the_cap_is_left_alone_until_passed_and_then_halves_the_results() {
+        let window = window_of(1_000_000);
+        let mut history = turns_that_read(400);
+        let one_result = window.estimate_tokens(&history[2]);
+
+        // Three results under a cap of four: untouched.
+        let before = history.clone();
+        assert_eq!(window.cap_tool_results(&mut history, 4 * one_result), 0);
+        assert_eq!(history, before);
+
+        // Over a cap of two and a half: down to half of it, oldest first.
+        assert_eq!(window.cap_tool_results(&mut history, one_result * 5 / 2), 2);
+        assert_eq!(history[2].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(history[6].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(history[10], before[10]);
+        assert_eq!(history.len(), before.len());
+
+        // And then nothing more, however often it is asked.
+        let trimmed = history.clone();
+        assert_eq!(window.cap_tool_results(&mut history, one_result * 5 / 2), 0);
+        assert_eq!(history, trimmed);
+    }
+
+    #[test]
+    fn the_cap_spares_what_the_newest_turn_read() {
+        let window = window_of(1_000_000);
+        // The last turn has no later question: its result is the newest.
+        let mut history = turns_that_read(400);
+        history.pop();
+        let one_result = window.estimate_tokens(&history[2]);
+
+        assert_eq!(window.cap_tool_results(&mut history, one_result / 2), 2);
+        assert_ne!(history[10].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
     }
 }

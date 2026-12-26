@@ -245,6 +245,10 @@ pub(crate) struct ActonAIInner {
     mcp_launch_notices: HashMap<String, Vec<String>>,
     /// The auto-compaction policy in force.
     pub(crate) compaction: CompactionPolicy,
+    /// Whether a conversation keeps its turns' tool work, unless it says.
+    keep_tool_rounds: bool,
+    /// The cap on kept tool results that was set, if one was.
+    tool_history_tokens: Option<usize>,
     /// Handle to the cost accountant, when usage tracking is enabled.
     ///
     /// `None` means tracking was switched off, which
@@ -1375,6 +1379,20 @@ impl ActonAI {
         crate::memory::small_window_notice(provider, model, window, *source)
     }
 
+    /// Whether a conversation of this runtime keeps its turns' tool work
+    /// unless it says otherwise.
+    #[must_use]
+    pub fn keeps_tool_rounds(&self) -> bool {
+        self.inner.keep_tool_rounds
+    }
+
+    /// The cap on kept tool results that was set for this runtime, in
+    /// tokens. `None` leaves each conversation a quarter of its window.
+    #[must_use]
+    pub fn tool_history_tokens(&self) -> Option<usize> {
+        self.inner.tool_history_tokens
+    }
+
     /// Returns the auto-compaction policy applied inside the prompt loop
     /// for the default provider.
     ///
@@ -2175,6 +2193,12 @@ pub struct ActonAIBuilder {
     /// Set by [`without_compaction`](Self::without_compaction) to refuse the
     /// TOML section outright.
     compaction_disabled: bool,
+    /// Set by [`keep_tool_rounds`](Self::keep_tool_rounds). Wins over
+    /// `keep_tool_rounds` under `[context]` in TOML.
+    keep_tool_rounds: Option<bool>,
+    /// Set by [`tool_history_tokens`](Self::tool_history_tokens). Wins over
+    /// the TOML key of that name.
+    tool_history_tokens: Option<usize>,
     /// Per-provider native context window, captured from `[providers.<name>].context_window_tokens`
     /// during [`apply_config`](Self::apply_config). At launch the entry for the
     /// resolved default provider wins over the global `[context] max_tokens`.
@@ -3367,6 +3391,26 @@ impl ActonAIBuilder {
     pub fn compaction(mut self, config: crate::memory::CompactionConfig) -> Self {
         self.compaction_override = Some(config);
         self.compaction_disabled = false;
+        self
+    }
+
+    /// Whether the runtime's conversations keep each turn's tool calls and
+    /// their results in their history. They do unless this, or
+    /// `keep_tool_rounds = false` under `[context]`, says otherwise; one
+    /// conversation can say for itself with
+    /// [`ConversationBuilder::keep_tool_rounds`](crate::conversation::ConversationBuilder::keep_tool_rounds).
+    #[must_use]
+    pub fn keep_tool_rounds(mut self, keep: bool) -> Self {
+        self.keep_tool_rounds = Some(keep);
+        self
+    }
+
+    /// The most tokens the results of tool calls may take in a
+    /// conversation's history. Unset, a quarter of the context window. See
+    /// [`ConversationBuilder::tool_history_tokens`](crate::conversation::ConversationBuilder::tool_history_tokens).
+    #[must_use]
+    pub fn tool_history_tokens(mut self, tokens: usize) -> Self {
+        self.tool_history_tokens = Some(tokens);
         self
     }
 
@@ -4856,6 +4900,14 @@ impl ActonAIBuilder {
             self.context_config.as_ref(),
         )?;
 
+        let keep_tool_rounds = self
+            .keep_tool_rounds
+            .or_else(|| self.context_config.as_ref()?.keep_tool_rounds)
+            .unwrap_or(true);
+        let tool_history_tokens = self
+            .tool_history_tokens
+            .or_else(|| self.context_config.as_ref()?.tool_history_tokens);
+
         // Subscribe once before any caller or resumed turn can dispatch.
         let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
         let turns = crate::prompt::start_turns(&mut runtime).await;
@@ -4892,6 +4944,8 @@ impl ActonAIBuilder {
                 launch_notices,
                 mcp_launch_notices,
                 compaction,
+                keep_tool_rounds,
+                tool_history_tokens,
                 accountant,
                 spend_journal,
                 pricing,
