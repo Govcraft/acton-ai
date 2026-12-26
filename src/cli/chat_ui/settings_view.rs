@@ -682,7 +682,7 @@ approval = "ask"
             tool_rounds: 50,
             session: "stats".to_string(),
             session_source: Source::Because("this project".to_string()),
-            remembered: crate::cli::settings::Remembered::default(),
+            remembered: crate::config::conversation::ConversationSettings::default(),
             windows: Vec::new(),
             signed_in: None,
             caps_live: false,

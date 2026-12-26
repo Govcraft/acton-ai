@@ -1,12 +1,12 @@
 # Changelog entries
 
-A pull request does not edit `CHANGELOG.md`. It adds one file here, named
-after its number, and the entries are folded into the changelog when a
-release is prepared.
+A pull request does not edit `CHANGELOG.md` or the upgrade guide of the next
+release. It adds files here, named after its number, and they are folded into
+the changelog and the guide when a release is prepared.
 
-Why: every pull request used to add its entry at the same place in
-`CHANGELOG.md`, so each merge put all the other open pull requests in
-conflict, and their checks started over.
+Why: every pull request used to add its text at the same places, so each
+merge put all the other open pull requests in conflict, and their checks
+started over.
 
 ## Adding an entry
 
@@ -32,6 +32,28 @@ section it belongs to:
   `96-windows.md`.
 - A change that needs no entry needs no file.
 
+## Adding to the upgrade guide
+
+When a person has to change something, or a new API deserves more than its
+changelog entry, create `changelog.d/<PR number>.guide.md` beside the entry.
+Write it as it should read in the guide:
+
+```markdown
+## Saved sessions
+
+**Breaking.** `SessionInfo` is `#[non_exhaustive]`. Build one with
+`SessionInfo::new`.
+```
+
+- The file starts with a `## ` heading. It may hold several sections.
+- If the guide has a section with that title, or another file does, the text
+  goes at the end of it, above its `### ` parts. Otherwise the section is new,
+  and is put in its alphabetical place.
+- Links are written as they would be in the guide.
+- The guide is the page of the version in `Cargo.toml`:
+  `docs/src/app/docs/upgrading-to-0-44/page.md` for `0.44.0-dev`. Text that is
+  already there is corrected there.
+
 The quick check runs `scripts/fold-changelog.py --check`, which reads the
 files and changes nothing.
 
@@ -45,13 +67,14 @@ files and changes nothing.
    scripts/fold-changelog.py --version 1.2.3
    ```
 
-   That moves every entry to the end of its section under `## Unreleased`,
-   removes the entry files, and turns the section into
-   `## 1.2.3 - <today>` below a new, empty `## Unreleased`. Read the result,
+   That moves every entry to the end of its section under `## Unreleased` and
+   every guide section into the upgrade guide, removes the files, and turns
+   the changelog's section into `## 1.2.3 - <today>` below a new, empty
+   `## Unreleased`. Read the changelog and the guide,
    bump the crate versions, and merge it.
 3. Tag the merged commit `v1.2.3`. The release workflow fails within a
-   minute, and publishes nothing, if an entry file is left or `CHANGELOG.md`
+   minute, and publishes nothing, if a file is left here or `CHANGELOG.md`
    has no `## 1.2.3` section.
 
-`scripts/fold-changelog.py` with no arguments folds the entries into
-`## Unreleased` and names no release.
+`scripts/fold-changelog.py` with no arguments folds the files the same way
+and names no release.
