@@ -20,6 +20,7 @@ use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::ToolInvocation;
+use crate::shell::{self, Ending, Shared};
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
 use crate::types::TurnId;
@@ -27,7 +28,6 @@ use crate::types::TurnId;
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::receipt::{tokens_in_short, Brief, Plans, Spend};
-use super::shell::{self, Ending, Shared};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
@@ -753,6 +753,10 @@ impl Screen {
                     "✗ stopped: this opens a full-screen program, and the chat keeps the \
                      terminal. Run it in a terminal of its own.",
                 );
+            }
+            Ending::Busy => {
+                line.push(Tone::Bad, "✗ did not run: another command is still running");
+                seen_by_model = false;
             }
             Ending::Failed(reason) => {
                 line.push(Tone::Bad, format!("✗ did not run: {reason}"));
@@ -2594,6 +2598,11 @@ mod tests {
         let editor = ended(Ending::NeedsTerminal, all);
         assert!(editor.contains("full-screen program"), "{editor}");
         // A command that never ran has nothing for the model to see.
+        let busy = ended(Ending::Busy, all);
+        assert_eq!(
+            busy,
+            "  ✗ did not run: another command is still running · 3s"
+        );
         let missing = ended(Ending::Failed("no such shell".to_string()), all);
         assert_eq!(missing, "  ✗ did not run: no such shell · 3s");
     }

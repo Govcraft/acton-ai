@@ -7,6 +7,8 @@
 //! ## Architecture
 //!
 //! - [`MemoryStore`]: Actor that manages all database operations asynchronously
+//! - [`FactStore`]: Actor that keeps what is known about projects, in a file
+//!   several applications share
 //! - [`PersistenceConfig`]: Configuration for database connections
 //! - [`AgentStateSnapshot`]: Serializable agent state for persistence
 //! - [`Embedding`]: Vector embeddings for semantic memory search
@@ -56,6 +58,7 @@ pub mod compaction;
 mod context;
 mod embeddings;
 mod error;
+mod fact_file;
 mod fact_store;
 mod fact_tools;
 pub mod facts;
@@ -127,15 +130,17 @@ pub use store::{
     LoadConversationHistory, LoadSessionSettings, OpenProjectSession, ProjectSessionOpened,
     ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn, SessionClaimed,
     SessionCreated, SessionList, SessionReleased, SessionResolved, SessionSettingsLoaded,
-    SessionTurnSaved, SetSessionTitle, TouchSession, UpdateSessionMetadata,
+    SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle, TouchSession,
+    UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages
 pub use claims::{claims_a_change_it_did_not_make, says_memory_changed, MEMORY_UNCHANGED_NOTE};
+pub use fact_file::FactStoreConfig;
 pub use fact_store::{
-    EraseFactHistory, FactEventList, FactForgotten, FactHistoryErased, FactList, FactProjectList,
-    FactSaved, FactUpdated, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, SaveFact,
-    UpdateFact,
+    EraseFactHistory, ErasedHistory, FactEventList, FactForgotten, FactHistoryErased, FactList,
+    FactProjectList, FactSaved, FactStore, FactUpdated, ForgetFact, ListFactEvents,
+    ListFactProjects, ListFacts, SaveFact, UpdateFact,
 };
 pub use fact_tools::{
     changed_nothing, MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL,

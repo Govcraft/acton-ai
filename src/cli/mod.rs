@@ -37,6 +37,10 @@ use std::path::PathBuf;
 /// The name the binary is built and documented under.
 const DEFAULT_PROGRAM_NAME: &str = "acton-ai";
 
+/// The name this application gives itself in what it shares with others, such
+/// as who saved a fact. Not [`program_name`], which a launcher may change.
+pub(crate) const APP_NAME: &str = "acton-ai";
+
 /// The name this program was started under, for a line that tells the
 /// reader a command to run next.
 ///

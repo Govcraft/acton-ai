@@ -519,3 +519,29 @@ async fn the_listings_work_before_agreement_and_mark_what_is_held() {
         "{plain:?}"
     );
 }
+
+/// A command that needs no model reads only where things are kept, and a
+/// folder's file has no more say in that than it has in a chat.
+#[tokio::test]
+async fn a_folders_file_does_not_move_memory_or_chats_nobody_agreed_to() {
+    let server = MockServer::start(Vec::new()).await;
+    let dir = project(
+        &server,
+        "\n[persistence]\ndb_path = \"/nowhere/chat.db\"\nmemory_path = \"facts.db\"\n",
+    );
+
+    for command in [["memory", "list"], ["session", "list"]] {
+        let output = acton(dir.path(), &command, false).await;
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        for expected in ["[persistence.memory_path]", "[persistence.db_path]"] {
+            assert!(said.contains(expected), "missing {expected:?} in: {said}");
+        }
+    }
+    assert!(!dir.path().join("facts.db").exists());
+
+    // Agreed to, the facts are kept where the file says.
+    let output = acton(dir.path(), &["memory", "add", "Tests need nextest"], true).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(dir.path().join("facts.db").exists());
+}

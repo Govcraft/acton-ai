@@ -462,6 +462,25 @@ impl Request for LoadSessionSettings {
     type Response = SessionSettingsLoaded;
 }
 
+/// Request for the turn a session is in, for a fact saved from it to name.
+#[acton_message]
+pub struct SessionTurnNow {
+    /// The session's name.
+    pub name: String,
+}
+
+/// Reply to [`SessionTurnNow`].
+#[acton_message]
+pub struct SessionTurnCounted {
+    /// The turn, counted from 1. `None` when no session has that name, or
+    /// why it could not be read.
+    pub result: Result<Option<u32>, PersistenceError>,
+}
+
+impl Request for SessionTurnNow {
+    type Response = SessionTurnCounted;
+}
+
 /// Request to replace what a session remembers of its settings.
 ///
 /// `None` forgets them. Answers a not-found failure when no session has
@@ -1128,7 +1147,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     configure_state_handlers(builder);
     configure_memory_write_handlers(builder);
     configure_memory_read_handlers(builder);
-    super::fact_store::configure_fact_handlers(builder);
+    super::fact_store::refuse_fact_messages(builder);
     configure_checkpoint_write_handlers(builder);
     configure_checkpoint_read_handlers(builder);
 }
@@ -1804,6 +1823,22 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
             let result = persistence::session_settings(&conn, &name).await;
             log_failure("session_settings", &result);
             reply.send(SessionSettingsLoaded { result }).await;
+        })
+    });
+
+    builder.act_on::<SessionTurnNow>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let name = envelope.message().name.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, SessionTurnCounted { result: Err(e) }),
+        };
+
+        Reply::pending(async move {
+            let result = persistence::session_turn(&conn, &name).await;
+            log_failure("session_turn", &result);
+            reply.send(SessionTurnCounted { result }).await;
         })
     });
 

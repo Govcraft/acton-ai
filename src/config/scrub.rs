@@ -57,10 +57,12 @@ pub(crate) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
     }
     // A database can be named by an address as well as by a path. A path
     // comes back as it was.
+    let (chats, facts) = cfg.persistence.as_mut().map_or((None, None), |held| {
+        (held.db_path.as_mut(), held.memory_path.as_mut())
+    });
     for path in [
-        cfg.persistence
-            .as_mut()
-            .and_then(|held| held.db_path.as_mut()),
+        chats,
+        facts,
         cfg.checkpoint
             .as_mut()
             .and_then(|held| held.db_path.as_mut()),

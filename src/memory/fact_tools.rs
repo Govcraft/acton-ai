@@ -8,7 +8,7 @@
 //! tool.
 //!
 //! A tool owns nothing. Each call is one request to the
-//! [`MemoryStore`](super::MemoryStore) actor, which is the one writer of
+//! [`FactStore`](super::FactStore) actor, which is the one writer of
 //! facts, and the answer is what the model is told. The project and the
 //! session are fixed when the tools are made, so a model cannot save into
 //! another project or under another session's name by passing an argument.
@@ -21,6 +21,7 @@ use crate::memory::facts::{
     NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
 };
 use crate::memory::persistence::BUSY_WAIT;
+use crate::memory::store::SessionTurnNow;
 use crate::messages::ToolDefinition;
 use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use acton_reactive::prelude::*;
@@ -59,18 +60,40 @@ pub struct MemoryTools {
     store: ActorHandle,
     project: String,
     session: String,
+    app: Option<String>,
+    sessions: Option<ActorHandle>,
 }
 
 impl MemoryTools {
-    /// Tools that keep the facts of `project` in `store`, on behalf of the
-    /// chat saved as `session`.
+    /// Tools that keep the facts of `project` in `store`, a
+    /// [`FactStore`](super::FactStore), on behalf of the chat saved as
+    /// `session`.
     #[must_use]
     pub fn new(store: ActorHandle, project: impl Into<String>, session: impl Into<String>) -> Self {
         Self {
             store,
             project: project.into(),
             session: session.into(),
+            app: None,
+            sessions: None,
         }
+    }
+
+    /// Has each fact say that it was saved in the application `app`.
+    /// Applications share a project's facts, and each can have a chat of the
+    /// same name.
+    #[must_use]
+    pub fn in_app(mut self, app: impl Into<String>) -> Self {
+        self.app = Some(app.into());
+        self
+    }
+
+    /// Has each fact name the turn it was saved in, as `sessions`, the
+    /// [`MemoryStore`](super::MemoryStore) that keeps the chat, counts it.
+    #[must_use]
+    pub fn counting_turns_in(mut self, sessions: ActorHandle) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     /// Gives a conversation the four tools.
@@ -89,8 +112,21 @@ impl MemoryTools {
             .with_tool_executor(forget_definition(), ForgetTool(self))
     }
 
-    fn author(&self) -> FactAuthor {
-        FactAuthor::model(self.session.clone())
+    async fn author(&self) -> FactAuthor {
+        let mut author = FactAuthor::model(self.session.clone()).at_turn(self.turn().await);
+        author.app.clone_from(&self.app);
+        author
+    }
+
+    /// The turn the chat is in. A fact is worth saving without it, so no
+    /// answer is not a failure.
+    async fn turn(&self) -> Option<u32> {
+        let request = SessionTurnNow {
+            name: self.session.clone(),
+        };
+        let sessions = self.sessions.as_ref()?;
+        let counted = sessions.ask_with_timeout(request, STORE_REPLY).await.ok()?;
+        counted.result.ok()?
     }
 
     /// The fact a reference names, as it stands. `None` when there is no
@@ -269,7 +305,7 @@ impl ToolExecutorTrait for SaveTool {
                     project: tools.project.clone(),
                     content: args.content,
                     tags: args.tags,
-                    author: tools.author(),
+                    author: tools.author().await,
                 },
             };
             let saved = tools
@@ -448,11 +484,12 @@ impl ToolExecutorTrait for UpdateTool {
             let request = UpdateFact {
                 project: tools.project.clone(),
                 reference: args.id,
+                expected_revision: None,
                 change: FactChange {
                     content: args.content,
                     tags: args.tags,
                 },
-                author: tools.author(),
+                author: tools.author().await,
             };
             let fact = tools
                 .store
@@ -524,7 +561,8 @@ impl ToolExecutorTrait for ForgetTool {
             let request = ForgetFact {
                 project: tools.project.clone(),
                 reference: args.id,
-                author: tools.author(),
+                expected_revision: None,
+                author: tools.author().await,
             };
             let fact = tools
                 .store
@@ -552,24 +590,46 @@ mod tests {
     use super::*;
     use crate::memory::fact_store::ListFactEvents;
     use crate::memory::facts::{FactAction, FactOrigin};
-    use crate::memory::{CreateSession, InitMemoryStore, MemoryStore, PersistenceConfig};
+    use crate::memory::{
+        CreateSession, FactStore, FactStoreConfig, InitMemoryStore, MemoryStore, PersistenceConfig,
+    };
     use crate::prelude::ActorHost;
     use crate::types::AgentId;
 
-    /// A store over a database of its own, with the session `api` in it.
-    /// The host comes back too: the actors live as long as it does.
-    async fn store_with_session(dir: &tempfile::TempDir) -> (ActorHost, ActorRuntime, ActorHandle) {
+    /// A store that keeps its facts in memory. The host comes back too: the
+    /// actors live as long as it does.
+    async fn started() -> (ActorHost, ActorRuntime, ActorHandle) {
         let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let store = MemoryStore::spawn(&mut runtime).await;
-        store
+        let store = FactStore::start(&mut runtime, &FactStoreConfig::in_memory())
+            .await
+            .expect("a store in memory opens");
+        (host, runtime, store)
+    }
+
+    fn tools(store: &ActorHandle) -> MemoryTools {
+        MemoryTools::new(store.clone(), "/work/api", "api")
+    }
+
+    #[tokio::test]
+    async fn a_fact_names_the_application_and_the_turn_it_was_saved_in() {
+        let (_host, mut runtime, store) = started().await;
+        let sessions = MemoryStore::spawn(&mut runtime).await;
+        sessions
             .ask(InitMemoryStore {
-                config: PersistenceConfig::new(dir.path().join("facts.db").to_string_lossy()),
+                config: PersistenceConfig::in_memory(),
             })
             .await
             .expect("the store answers")
             .result
             .expect("the database opens");
-        store
+        let tool = |name: &str| {
+            SaveTool(
+                MemoryTools::new(store.clone(), "/work/api", name)
+                    .in_app("desk")
+                    .counting_turns_in(sessions.clone()),
+            )
+        };
+        sessions
             .ask(CreateSession {
                 name: "api".to_string(),
                 agent_id: AgentId::new(),
@@ -581,11 +641,29 @@ mod tests {
             .expect("the store answers")
             .result
             .expect("the session is created");
-        (host, runtime, store)
-    }
 
-    fn tools(store: &ActorHandle) -> MemoryTools {
-        MemoryTools::new(store.clone(), "/work/api", "api")
+        for (chat, content) in [("api", "Tests need nextest"), ("gone", "CI runs on Linux")] {
+            tool(chat)
+                .execute(json!({ "content": content }))
+                .await
+                .expect("the fact saves");
+        }
+
+        let events = store
+            .ask(ListFactEvents {
+                project: "/work/api".to_string(),
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(events.iter().all(|e| e.app.as_deref() == Some("desk")));
+        // A chat nobody keeps has no turn to name, and its fact is saved.
+        assert_eq!(
+            events.iter().map(|e| e.turn).collect::<Vec<_>>(),
+            [Some(1), None]
+        );
+        runtime.shutdown_all().await.unwrap();
     }
 
     fn reason(error: &ToolError) -> String {
@@ -594,8 +672,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_correction_says_the_tags_were_kept_only_when_it_left_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tools = tools(&store);
         let id = SaveTool(tools.clone())
             .execute(json!({ "content": "The next release is Blue Heron", "tags": ["blue-heron"] }))
@@ -654,8 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_fact_is_found_changed_and_forgotten_through_the_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tools = tools(&store);
 
         let saved = SaveTool(tools.clone())
@@ -722,15 +798,13 @@ mod tests {
         );
         assert!(events.iter().all(|e| e.by == FactOrigin::Model));
         assert!(events.iter().all(|e| e.session.as_deref() == Some("api")));
-        assert!(events.iter().all(|e| e.turn == Some(1)));
 
         runtime.shutdown_all().await.unwrap();
     }
 
     #[tokio::test]
     async fn saving_a_fact_in_other_words_points_at_the_one_that_is_there() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tool = SaveTool(tools(&store));
 
         let first = tool
@@ -767,8 +841,7 @@ mod tests {
 
     #[tokio::test]
     async fn saving_the_same_fact_again_says_so_and_adds_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tool = SaveTool(tools(&store));
 
         let first = tool
@@ -789,8 +862,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_tells_the_model_what_to_do_instead() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tools = tools(&store);
 
         let long = SaveTool(tools.clone())
@@ -825,8 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn tools_of_one_project_cannot_reach_another_projects_facts() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let api = tools(&store);
         let web = MemoryTools::new(store.clone(), "/work/web", "api");
 
@@ -854,8 +925,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_that_is_gone_is_reported_and_not_waited_on_forever() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let (_host, mut runtime, store) = started().await;
         let tool = SearchTool(tools(&store));
         store.stop().await.expect("the store stops");
 

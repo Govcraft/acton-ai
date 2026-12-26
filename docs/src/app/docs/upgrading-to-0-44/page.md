@@ -16,3 +16,20 @@ New, for an application that asks a person before it uses a file somebody else w
 - `agreements::Agreements` is an actor that keeps the answers. Ask it with `CheckAgreement`, tell it with `RecordAnswer`. An answer covers the path, the text and where a link leads, so a file that changes is asked about again.
 - `AgentInstructions::keeping` drops the layers a person left out.
 - `TurnOptions::context_sources` names the files a turn was told of in the audit trail.
+
+## Project memory
+
+Facts about projects move out of the sessions database into a file of their own, `project-memory.db`, which every application of one person can share. They are copied with their history the first time 0.44 uses memory, and the old copy stays for a 0.43 that still uses it. Nothing needs to be done by hand. See [Where facts are kept](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#where-facts-are-kept). The schema of the sessions database is unchanged.
+
+**Breaking**, for code that uses facts:
+
+- `FactStore` is a new actor, and it answers the messages about facts: `SaveFact`, `UpdateFact`, `ForgetFact`, `ListFacts`, `ListFactEvents`, `ListFactProjects` and `EraseFactHistory`. A `MemoryStore` answers them with `FactError::WrongStore`. Start one with `FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None))` for the person's own work, and with `FactStoreConfig::in_memory()` or `FactStoreConfig::at(file)` for a test or a trial.
+- `MemoryTools::new` takes the handle of a `FactStore`. Add `.in_app("your-app")`, so a fact says which application saved it, and `.counting_turns_in(memory_store)`, so it names the turn as before.
+- `UpdateFact` and `ForgetFact` have `expected_revision`. Give the revision the change was decided on, and it is refused with `FactError::ChangedSince`, which carries the fact as it is, when someone else was faster. `None` is the earlier behaviour.
+- `EraseFactHistory` has an `author`, and `FactHistoryErased.result` holds an `ErasedHistory`: how many lines lost their text, and which older databases still have it because they could not be reached.
+- `Fact`, `FactSource`, `FactAuthor`, `FactEvent` and `FactError` are `#[non_exhaustive]`, and the source, author and event have an `app`. Build an author with `FactAuthor::model` or `FactAuthor::person`.
+- The functions in `memory::facts` work on the new file's tables, not on a sessions database.
+- `memory::facts::acts_on_a_terminal` is gone. `approval::make_safe` replaces every character that should not reach a screen.
+- `PersistenceFileConfig` has a new field, `memory_path`.
+
+Also new: `Project::of_folder` finds the project of a folder a person picked, `config::session_database` says where the command line keeps its chats, and `SessionTurnNow` asks a `MemoryStore` which turn a chat is in.

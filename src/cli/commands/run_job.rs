@@ -557,7 +557,7 @@ impl JobPlan {
         let memory = if setup.memory {
             use acton_reactive::prelude::ActorHandleInterface as _;
 
-            let store = rt.open_store().await?;
+            let store = rt.open_facts().await?;
             let window = rt
                 .ai
                 .context_window_for(provider.as_deref().unwrap_or(rt.ai.default_provider_name()));
@@ -570,7 +570,7 @@ impl JobPlan {
             let stopped = store.stop().await;
             let loaded = loaded?;
             stopped.map_err(|error| {
-                CliError::request(format!("the session store did not stop: {error}"))
+                CliError::request(format!("the fact store did not stop: {error}"))
             })?;
             Some(loaded)
         } else {

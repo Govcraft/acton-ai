@@ -1193,7 +1193,7 @@ fn measures_the_model(key: &[String]) -> bool {
         ["providers", _, "pricing", ..]
             | ["defaults", "usage_tracking"]
             | ["cli", "record" | "record_chat" | "record_chat_max_mb"]
-            | ["persistence", "db_path"]
+            | ["persistence", "db_path" | "memory_path"]
     )
 }
 
