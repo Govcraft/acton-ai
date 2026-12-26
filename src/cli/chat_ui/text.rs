@@ -111,6 +111,9 @@ pub(crate) struct Span {
     pub text: String,
 }
 
+/// What a quoted line starts with, and every row it wraps onto.
+pub(crate) const QUOTE_BAR: &str = "│ ";
+
 /// One line of styled text, before it is cut to a width.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Line(pub Vec<Span>);
@@ -168,16 +171,19 @@ impl Line {
         let width = width.max(1);
         // An indent that leaves no room for text is not worth keeping.
         let indent = if indent + 8 > width { 0 } else { indent };
+        let bar = indent >= width_of(QUOTE_BAR) && self.has_quote_bar_before(indent);
         let mut rows = Vec::new();
         let mut row = Row::default();
         for (tone, word) in self.words() {
             let limit = width;
             let word_width = width_of(&word);
-            if row.width + word_width > limit && row.width > row.indent {
+            // A row that holds only what the next one would start with, a
+            // list's mark or a quote's bar, is not left behind on its own.
+            if row.width + word_width > limit && row.width > row.indent.max(indent) {
                 // The word goes to the next row. The space that would have
                 // separated it from the last word is not carried over.
                 rows.push(row.broken());
-                row = Row::indented(indent);
+                row = Row::indented(indent, bar);
                 if word.trim().is_empty() {
                     continue;
                 }
@@ -191,13 +197,31 @@ impl Line {
                 let w = c.width().unwrap_or(0);
                 if row.width + w > limit && row.width > row.indent {
                     rows.push(row.finish());
-                    row = Row::indented(indent);
+                    row = Row::indented(indent, bar);
                 }
                 row.push_char(tone, c, w);
             }
         }
         rows.push(row.finish());
         rows
+    }
+
+    /// Whether the line is a quote: a dim [`QUOTE_BAR`] ends at column
+    /// `indent`, with nothing but the answer's own lead before it.
+    fn has_quote_bar_before(&self, indent: usize) -> bool {
+        let mut column = 0;
+        for span in &self.0 {
+            for (at, c) in span.text.char_indices() {
+                if column + width_of(QUOTE_BAR) == indent {
+                    return span.tone == Tone::Dim && span.text[at..].starts_with(QUOTE_BAR);
+                }
+                column += c.width().unwrap_or(0);
+                if column >= indent {
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// The line cut to one row of at most `width` columns, ending in an
@@ -253,13 +277,24 @@ struct Row {
 }
 
 impl Row {
-    fn indented(indent: usize) -> Self {
+    /// A row that starts `indent` columns in. With `bar`, the last of
+    /// those columns are a quote's bar, so every row of a wrapped quote is
+    /// marked as part of it.
+    fn indented(indent: usize, bar: bool) -> Self {
         let mut row = Self {
             indent,
             ..Self::default()
         };
-        if indent > 0 {
-            row.push(Tone::Plain, &" ".repeat(indent));
+        let spaces = if bar {
+            indent - width_of(QUOTE_BAR)
+        } else {
+            indent
+        };
+        if spaces > 0 {
+            row.push(Tone::Plain, &" ".repeat(spaces));
+        }
+        if bar {
+            row.push(Tone::Dim, QUOTE_BAR);
         }
         row
     }
@@ -431,6 +466,63 @@ mod tests {
             .map(Line::text)
             .collect();
         assert_eq!(wrapped, ["- one two", "  three four", "  five six"]);
+    }
+
+    /// A quote that wraps keeps its bar on every row, so the rows read as
+    /// one quote and not as a quote followed by indented text.
+    #[test]
+    fn a_wrapped_quote_keeps_its_bar_on_every_row() {
+        let quote = Line::dim(QUOTE_BAR).with(Tone::Dim, "one two three four five six");
+        let wrapped = quote.wrap_with_indent(14, 2);
+        let rows: Vec<String> = wrapped.iter().map(Line::text).collect();
+        assert_eq!(rows, ["│ one two", "│ three four", "│ five six"]);
+        assert!(wrapped.iter().all(|row| row.0[0].tone == Tone::Dim));
+
+        // As an answer shows it: two columns in, under the answer's dot.
+        let mut shown = Line::plain("  ");
+        shown.0.extend(quote.0.iter().cloned());
+        let rows: Vec<String> = shown
+            .wrap_with_indent(16, 4)
+            .iter()
+            .map(Line::text)
+            .collect();
+        assert_eq!(rows, ["  │ one two", "  │ three four", "  │ five six"]);
+
+        // A word too long for a row is cut, and its rows have the bar too.
+        let long = Line::dim(QUOTE_BAR).with(Tone::Dim, "abcdefghijklmnopqrstuvwx");
+        let rows: Vec<String> = long
+            .wrap_with_indent(14, 2)
+            .iter()
+            .map(Line::text)
+            .collect();
+        assert_eq!(rows, ["│ abcdefghijkl", "│ mnopqrstuvwx"]);
+    }
+
+    /// Only a quote: text that merely has a bar in it, or a bar that is not
+    /// where a quote's is, wraps onto plainly indented rows.
+    #[test]
+    fn a_bar_that_is_not_a_quotes_is_not_repeated() {
+        let rows = |line: Line, indent| -> Vec<String> {
+            line.wrap_with_indent(14, indent)
+                .iter()
+                .map(Line::text)
+                .collect()
+        };
+        assert_eq!(
+            rows(Line::plain("│ one two three four"), 2),
+            ["│ one two", "  three four"],
+            "plain text that starts with the character"
+        );
+        assert_eq!(
+            rows(Line::dim("a │ one two three four"), 2),
+            ["a │ one two", "  three four"],
+            "a bar further in, as in a table"
+        );
+        assert_eq!(
+            rows(Line::dim("│ one two three four five"), 0),
+            ["│ one two", "three four", "five"],
+            "no hang, no bar"
+        );
     }
 
     #[test]

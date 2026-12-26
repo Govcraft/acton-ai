@@ -26,7 +26,7 @@
 
 use super::ansi::{self, Shown};
 use super::highlight::Code;
-use super::text::{width, Line, Paint, Tone};
+use super::text::{width, Line, Paint, Tone, QUOTE_BAR};
 
 /// How far past a `[` its `]` may be for the two to be a link's text.
 const LINK_TEXT: usize = 80;
@@ -321,9 +321,11 @@ impl<'a> Block<'a> {
                 Piece::text(line, 0)
             }
             Self::Quote(text) => {
-                let mut line = Line::dim("│ ");
+                // The hang is the bar's width: the rows a long quote wraps
+                // onto start with the bar too.
+                let mut line = Line::dim(QUOTE_BAR);
                 inline(text, Tone::Dim, whole, shown, &mut line);
-                Piece::text(line, 2)
+                Piece::text(line, width(QUOTE_BAR))
             }
             Self::Item { indent, mark, text } => {
                 let mut line = Line::plain(" ".repeat(*indent)).with(Tone::Accent, mark.as_str());
