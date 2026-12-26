@@ -28,7 +28,10 @@ use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
-use crate::memory::{FactStore, FactStoreConfig, PersistenceConfig};
+use crate::memory::{
+    FactStore, FactStoreConfig, MemoryTold, PersistenceConfig, ProjectMemory, ProjectMemoryConfig,
+    WhatWasTold,
+};
 use crate::record::writer::LiveSecrets;
 use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
@@ -257,12 +260,11 @@ impl CliRuntime {
         // that can change something. See `cli::trust`.
         let sandboxed_by_default =
             config.sandbox.is_none() && crate::cli::trust::SANDBOX_BY_DEFAULT;
-        let approvals = trust.approvals(
-            config
-                .tool_policy
-                .as_ref()
-                .is_some_and(|policy| policy.allow.is_some()),
-        );
+        let has_allowlist = config
+            .tool_policy
+            .as_ref()
+            .is_some_and(|policy| policy.allow.is_some());
+        let approvals = trust.approvals(has_allowlist);
         let mut defaults = SafeDefaults::new(&trust.workspace);
         defaults = match &approvals {
             Some(approvals) => defaults.ask_through(approvals),
@@ -286,8 +288,9 @@ impl CliRuntime {
             builder = builder.config_file(path);
         }
         // With a desk, a shell command can always be put to a person; the
-        // desk is told below whether this run has to.
-        builder = builder.shell_asked_each_time(approvals.is_some());
+        // desk is told below whether this run has to. Not where a list lets
+        // the shell run unasked: then nobody is asked.
+        builder = builder.shell_asked_each_time(approvals.is_some() && !has_allowlist);
         // Whatever model this run uses, and whether or not anyone is
         // signed in now: a sign-in made once, or made in another terminal
         // while this run goes on, is not for its tools to read.
@@ -519,6 +522,29 @@ impl CliRuntime {
         FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
             .await
             .map_err(|error| CliError::request(format!("project memory: {error}")))
+    }
+
+    /// Starts the actor that owns what one run's model is told of its
+    /// project's memory, and gives that.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer or cannot read the facts.
+    pub(crate) async fn open_memory(
+        &self,
+        config: ProjectMemoryConfig,
+    ) -> Result<(acton_reactive::prelude::ActorHandle, MemoryTold), CliError> {
+        use acton_reactive::prelude::ActorHandleInterface as _;
+        let failed = |error: String| CliError::request(format!("project memory: {error}"));
+        let mut runtime = self.ai.runtime().clone();
+        let memory = ProjectMemory::start(&mut runtime, config)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let told = memory
+            .ask(WhatWasTold)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok((memory, told))
     }
 
     /// Gracefully shut down the runtime.
