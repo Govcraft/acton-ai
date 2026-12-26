@@ -102,6 +102,11 @@ impl ProcessSandbox {
             env_vars::READ_WRITE_PATHS,
             &self.config.read_write_paths,
         );
+        set_path_list_env(
+            &mut cmd,
+            env_vars::KEPT_OUT_PATHS,
+            &self.config.kept_out_paths,
+        );
 
         cmd
     }

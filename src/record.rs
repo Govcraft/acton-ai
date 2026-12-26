@@ -102,6 +102,10 @@ impl ActonAI {
             let changed = actor.model.changed();
             Reply::pending(async move { tell(changed).await })
         });
+        // Kept for the request it is about, which follows it.
+        recording.mutate_on_sync::<ContextNoted>(|actor, ctx| {
+            actor.model.context_noted(ctx.message());
+        });
         recording.mutate_on_sync::<Watch>(|actor, ctx| {
             actor.model.watcher = Some(ctx.message().watcher.clone());
         });
@@ -199,6 +203,11 @@ impl RunRecorder {
             .await;
     }
 
+    /// Notes what was done to a turn's history before its next request.
+    pub(crate) async fn context_noted(&self, turn_id: String, note: ContextNote) {
+        self.actor.send(ContextNoted { turn_id, note }).await;
+    }
+
     /// Notes how a request ended.
     pub(crate) async fn round_finished(&self, finished: RoundFinished) {
         self.actor.send(finished).await;
@@ -223,6 +232,28 @@ struct RoundStarted {
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     tool_choice: Option<ToolChoice>,
+}
+
+/// Something was measured of, or done to, a turn's history before its
+/// next request.
+#[acton_message]
+struct ContextNoted {
+    turn_id: String,
+    note: ContextNote,
+}
+
+/// What the loop says of a turn's history before a request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ContextNote {
+    /// How large the history is and how much room it has.
+    Measured {
+        history_tokens: u64,
+        history_room: u64,
+    },
+    /// A summary took the place of older messages.
+    Summarized(Summarized),
+    /// Older messages were left out for lack of room.
+    LeftOut(LeftOut),
 }
 
 /// A request ended, as the loop saw it.
@@ -312,6 +343,8 @@ struct Recording {
     /// next one. A run has more than one turn when an agent was delegated
     /// part of it.
     contexts: HashMap<String, Vec<Message>>,
+    /// What was noted of each turn's history since its last request.
+    noted: HashMap<String, RoundContext>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
@@ -327,6 +360,7 @@ impl Default for Recording {
             started_at: now(),
             pricing: PricingTable::new(),
             contexts: HashMap::new(),
+            noted: HashMap::new(),
             tools: Vec::new(),
             sampling: None,
             rounds: Vec::new(),
@@ -348,6 +382,21 @@ impl Recording {
                 },
             )
         })
+    }
+
+    fn context_noted(&mut self, noted: &ContextNoted) {
+        let context = self.noted.entry(noted.turn_id.clone()).or_default();
+        match noted.note {
+            ContextNote::Measured {
+                history_tokens,
+                history_room,
+            } => {
+                context.history_tokens = Some(history_tokens);
+                context.history_room = Some(history_room);
+            }
+            ContextNote::Summarized(summarized) => context.summarized = Some(summarized),
+            ContextNote::LeftOut(left_out) => context.left_out = Some(left_out),
+        }
     }
 
     fn round_started(&mut self, started: &RoundStarted) {
@@ -391,6 +440,7 @@ impl Recording {
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
             sampling: started.sampling.clone(),
+            context: self.noted.remove(&started.turn_id),
             text: String::new(),
             tool_calls: Vec::new(),
             stop_reason: None,
@@ -647,6 +697,11 @@ pub struct RoundRecord {
     /// neither set anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SamplingParams>,
+    /// What was measured of the turn's history before the request, and
+    /// what was taken from it so that it fit. Absent when the provider's
+    /// window is not known, and in records written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<RoundContext>,
     /// The text the model wrote.
     pub text: String,
     /// The tool calls the model made.
@@ -660,6 +715,58 @@ pub struct RoundRecord {
     /// What went wrong, when the request failed. The provider's own words
     /// for a failure worth retrying; a plain statement otherwise.
     pub error: Option<String>,
+}
+
+/// A turn's history as a request found it: its size, its room, and what
+/// was taken from it since the turn's request before.
+///
+/// All figures are estimates in tokens. They are the ones the loop acted
+/// on, so they say why something was taken away even where a provider
+/// would count differently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RoundContext {
+    /// Estimated tokens of the history, without its system messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_tokens: Option<u64>,
+    /// Estimated tokens there is room for beside the system messages, the
+    /// tools and the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_room: Option<u64>,
+    /// Set when a summary took the place of older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarized: Option<Summarized>,
+    /// Set when older messages were left out with nothing in their place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
+}
+
+/// Older messages a summary replaced. The model reads the summary and no
+/// longer sees them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Summarized {
+    /// Messages the summary replaced.
+    pub messages: u64,
+    /// Estimated tokens of the history before.
+    pub tokens_before: u64,
+    /// Estimated tokens of the history after.
+    pub tokens_after: u64,
+}
+
+/// Messages left out of a request for lack of room. Nothing stands in for
+/// them but a note that names the user's own earlier messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LeftOut {
+    /// Messages in the history before it was shortened.
+    pub messages_before: u64,
+    /// Messages in the request that was sent.
+    pub messages_after: u64,
+    /// Estimated tokens of the history before it was shortened.
+    pub tokens_before: u64,
+    /// Estimated tokens the history had room for.
+    pub tokens_available: u64,
 }
 
 /// Whether a tool call was allowed to run.
@@ -771,6 +878,65 @@ mod tests {
                 },
             });
         }
+    }
+
+    #[test]
+    fn what_was_taken_from_a_history_is_kept_with_the_request_that_followed() {
+        let mut recording = Recording::default();
+        let note = |recording: &mut Recording, turn: &str, note| {
+            recording.context_noted(&ContextNoted {
+                turn_id: turn.to_string(),
+                note,
+            });
+        };
+        let one = recording.ask("p", &[Message::user("hello")]);
+        recording.answer(&one, "hi", tokens(1, 1));
+        assert_eq!(recording.rounds[0].context, None);
+
+        note(
+            &mut recording,
+            "turn",
+            ContextNote::Summarized(Summarized {
+                messages: 14,
+                tokens_before: 9_100,
+                tokens_after: 2_300,
+            }),
+        );
+        note(
+            &mut recording,
+            "turn",
+            ContextNote::Measured {
+                history_tokens: 2_300,
+                history_room: 8_000,
+            },
+        );
+        // Another turn's history is not this one's.
+        note(
+            &mut recording,
+            "another",
+            ContextNote::LeftOut(LeftOut {
+                messages_before: 9,
+                messages_after: 4,
+                tokens_before: 900,
+                tokens_available: 400,
+            }),
+        );
+        recording.ask("p", &[Message::user("summary")]);
+        recording.ask("p", &[Message::user("summary"), Message::user("more")]);
+
+        let record = recording.snapshot();
+        let context = record.rounds[1].context.expect("the notes are kept");
+        assert_eq!(context.history_tokens, Some(2_300));
+        assert_eq!(context.history_room, Some(8_000));
+        assert_eq!(context.summarized.map(|s| s.messages), Some(14));
+        assert_eq!(context.left_out, None);
+        // A note is about one request, not the ones after it.
+        assert_eq!(record.rounds[2].context, None);
+
+        let written = serde_json::to_value(&record.rounds[0]).expect("a round is JSON");
+        assert!(written.get("context").is_none(), "{written}");
+        let read: RoundRecord = serde_json::from_value(written).expect("an older round is read");
+        assert_eq!(read.context, None);
     }
 
     fn tokens(input: u64, output: u64) -> Usage {

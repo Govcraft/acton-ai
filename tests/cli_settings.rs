@@ -45,6 +45,9 @@ async fn invoke(dir: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
         .args(args)
+        // The folder's file is this test's own. One step points it at a
+        // far address, which a project's file may not do unasked.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
         .env_remove("ANTHROPIC_API_KEY")

@@ -37,6 +37,12 @@ pub enum PathValidationError {
         /// The pattern that matched.
         pattern: String,
     },
+    /// Path is in a folder the tools are kept out of, such as the one a
+    /// sign-in is stored in.
+    KeptOut {
+        /// The path that was rejected.
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for PathValidationError {
@@ -73,6 +79,14 @@ impl fmt::Display for PathValidationError {
                      access to paths with this pattern is blocked for security",
                     path.display(),
                     pattern
+                )
+            }
+            Self::KeptOut { path } => {
+                write!(
+                    f,
+                    "path '{}' is in a folder where a sign-in is kept, which no tool may \
+                     read or change; nothing there is needed for the task",
+                    path.display()
                 )
             }
         }
@@ -117,6 +131,9 @@ pub struct PathValidator {
     allowed_roots: Vec<PathBuf>,
     /// Patterns that are blocked from appearing in paths.
     denied_patterns: Vec<String>,
+    /// Folders nothing may be read from or written to, even inside an
+    /// allowed root.
+    kept_out: Vec<PathBuf>,
 }
 
 impl PathValidator {
@@ -140,6 +157,7 @@ impl PathValidator {
         Self {
             allowed_roots,
             denied_patterns: vec!["..".to_string(), ".git".to_string(), ".env".to_string()],
+            kept_out: Vec::new(),
         }
     }
 
@@ -157,6 +175,7 @@ impl PathValidator {
         Self {
             allowed_roots: vec![root],
             denied_patterns: vec!["..".to_string(), ".git".to_string(), ".env".to_string()],
+            kept_out: Vec::new(),
         }
     }
 
@@ -167,6 +186,45 @@ impl PathValidator {
     pub fn with_allowed_root(mut self, root: PathBuf) -> Self {
         self.allowed_roots.push(root);
         self
+    }
+
+    /// Keeps the tools out of `folders`, even where one lies inside an
+    /// allowed root: the folder a sign-in is stored in, say. A path is
+    /// compared by where it really is, so a link into such a folder is
+    /// refused as the folder is.
+    #[must_use]
+    pub fn with_kept_out<I, P>(mut self, folders: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.kept_out.extend(folders.into_iter().map(Into::into));
+        self
+    }
+
+    /// The folders the tools are kept out of, as they resolve. One that
+    /// does not exist yet is resolved as far as it does.
+    #[must_use]
+    pub fn kept_out(&self) -> Vec<PathBuf> {
+        self.kept_out
+            .iter()
+            .map(|folder| acton_sandbox::resolved(folder))
+            .collect()
+    }
+
+    /// Fails when `canonical` is a kept-out folder or lies in one. `named`
+    /// is the path the caller asked about.
+    fn refuse_kept_out(&self, canonical: &Path, named: &Path) -> Result<(), PathValidationError> {
+        if self
+            .kept_out()
+            .iter()
+            .any(|folder| canonical.starts_with(folder))
+        {
+            return Err(PathValidationError::KeptOut {
+                path: named.to_path_buf(),
+            });
+        }
+        Ok(())
     }
 
     /// Adds a denied pattern.
@@ -243,6 +301,10 @@ impl PathValidator {
                     path: path.to_path_buf(),
                     reason: e.to_string(),
                 })?;
+
+        // A kept-out folder is refused wherever it lies, and by where the
+        // path leads, not by what it is called.
+        self.refuse_kept_out(&canonical, path)?;
 
         // 3. Check if canonical path is within an allowed root
         if !roots.contain(&canonical) {
@@ -412,6 +474,7 @@ impl PathValidator {
                             reason: e.to_string(),
                         }
                     })?;
+                    self.refuse_kept_out(&canonical_ancestor, path)?;
 
                     if !roots.contain(&canonical_ancestor) {
                         return Err(PathValidationError::OutsideAllowedRoots {

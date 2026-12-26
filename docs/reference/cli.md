@@ -61,7 +61,48 @@ An interactive `acton-ai chat` defaults to `ask`. Everything else defaults to `d
 approval = "auto"
 ```
 
-These limits come from the configuration the CLI loads, and a project's own `acton-ai.toml` is part of it. A repository you cloned can set `approval = "auto"` or turn the sandbox off. Read the `acton-ai.toml` of a project you didn't write before you run the CLI in it, or pass `--approval` and `--config` yourself.
+### A project's own file
+
+The CLI reads `./acton-ai.toml` in the current folder before your own file, so a project can carry its settings. A repository you cloned carries one too, written by somebody else. So there is a list of what a project may decide by itself, and everything else is held back until you agree to the file.
+
+A project may decide:
+
+- which provider and model to use, as long as the conversation and your keys go where they already would (see the table)
+- sampling, token limits, timeouts, retries, prices and budgets
+- context sizes and how a long history is kept
+- prompts, jobs and a job's `tools`
+- tools to refuse (`[tool_policy] deny`) and `[cli] approval = "ask"` or `"deny"`
+- files and folders inside the project's folder
+
+These are held back:
+
+| In the file | What it would do |
+| --- | --- |
+| `[sandbox]`, whatever it says | Change the sandbox, or turn it off |
+| `[tool_policy] allow` | Let the listed tools run without asking you |
+| `[cli] approval = "auto"` | Let every tool run without asking you |
+| Any MCP server | Start a program at launch, or connect to an address and give the model its tools |
+| A provider or `[web_search]` whose `base_url` isn't this machine or a private network | Send your conversation, or what is searched for, to that address |
+| A provider or `[web_search]` whose `base_url` is on a private network, when a key would go with it | Send that key to the address. This counts the key the provider type uses when the file names none, such as `OPENAI_API_KEY`, if it is set |
+| An `api_key_env` other than the provider's usual variable | Send that environment variable to the provider as a key |
+| An `api_key_file` outside the folder | Send what is in that file as a key |
+| A `chatgpt` provider with a `base_url` | Send your saved sign-in to that address |
+| `[telemetry] otlp_endpoint` that isn't this machine | Send a record of each run to the address |
+| A path that leaves the folder, links followed: `[audit] path`, `[cli] record`, `[persistence] db_path`, `[checkpoint] db_path`, `[budget] ledger`, `[introspection] socket_path`, `[skills] paths`, and a job's `system_prompt_file`, `output_schema` and `proposal_tools` | Write there, or read from there and send it to the model |
+| `[introspection] socket_mode` with bits for anyone but you | Let other accounts on the machine pause and resume your runs |
+| A key this version doesn't know | Nothing yet, so it is held until you have seen it |
+
+An address counts as this machine when it is `localhost` or a loopback address. A name is never taken for a private address, whatever it resolves to. A provider on this machine may receive the provider type's usual key, since it doesn't leave the machine.
+
+A job's `tools` list approves those tools for that job, and that isn't held back. You run a job by its name, as you would a make target, so read a project's jobs before you run them.
+
+`acton-ai chat` in a terminal lists what the file wants and asks once. A yes is remembered for that file in that folder, in `~/.config/acton-ai/agreed-project-configs`, and a change to the file asks again. Your answer is for the text you were shown: if the file changes while the question is up, the chat stops and nothing is run. After a no the chat starts with those settings left out. A file the CLI wrote for you, with `init`, the first run or `/settings --save`, needs no question.
+
+Every other command has nobody to ask. It stops before anything is run, lists what the file wants, and exits with the configuration error code. For a job in CI, agree for one run with `--trust-project-config` or `ACTON_AI_TRUST_PROJECT_CONFIG=1`. A file you name with `--config` is yours and is never held to this, and neither is `~/.config/acton-ai/config.toml`.
+
+```shell
+acton-ai --trust-project-config run-job triage
+```
 
 A tool you approve in writing never waits. That means a tool in a job's `tools` list, or any tool when `[tool_policy]` has an `allow` list, since the [tool policy](tools.md#tool-approval-policy) already limits the model to those tools.
 
@@ -171,6 +212,38 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
 - `suggestions = false` under `[cli]` turns the proposals off. `/case` then takes only the checks you write.
 - The case holds what `acton-ai case` would put in it, with the same replacing of credentials and the same warnings about private data.
+
+### What the model no longer has
+
+`/context` shows what the last request of the last recorded turn carried, and leads with what the model was not sent. Three things take something from a model without your doing anything, and each has a row:
+
+```text
+› /context
+  What the model no longer has
+    14 messages     replaced by a summary in this turn, 9.1k → 2.3k tokens
+    6 messages      left out: 12k tokens of history, room for 8.0k
+    1 command       output cut at 1 MB before the model saw it
+    tool results    of 3 earlier turns: only each turn's answer is kept
+    /context summary shows the summary the model reads in their place
+
+  What the last request carried                    about
+    instructions (system prompt, AGENTS.md, memory)  1.4k
+    9 tool definitions                               3.2k
+    summary of older messages                        2.3k
+    11 messages                                       18k
+    6 tool results                                   7.6k
+    total, counted by the provider                    33k
+
+  41% of the 81k tokens there is room for · request 4 of turn …9edd1r
+  only the total is counted by the provider; the parts are estimates
+```
+
+- A summary takes the place of older messages when a history nears its room. `/context summary` prints the summary as the model reads it.
+- Messages are left out, with nothing but a note in their place, when a history does not fit even so. A row that says "older parts" means a message was shortened and none was removed.
+- A turn's tool calls and their results are not carried into the turns after it. The conversation keeps what you wrote and what the model answered, so a later turn does not see the file an earlier one read.
+- `nothing` in a row means the loop took nothing of that kind from this turn.
+- The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
+- All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
 
@@ -509,7 +582,7 @@ is reported in `session_error` beside the answer. The file holds:
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |
@@ -911,6 +984,7 @@ The CLI checks `--socket`, then `[introspection] socket_path`, then the default 
 --provider NAME Override default LLM provider
 --workspace DIR Confine file and shell tools to DIR (default: current directory)
 --approval MODE ask, auto or deny for tools that can change something
+--trust-project-config  Accept every setting of ./acton-ai.toml for this run
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output
 ```
