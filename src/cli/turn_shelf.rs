@@ -9,10 +9,16 @@
 //! What it never removes is a record of its own chat's conversation: the
 //! chat's `/receipt` and the setup of its last turn are read from those.
 //! So one very long conversation can pass the limit on its own, and is
-//! tidied when another conversation is open. A chat open in another
-//! process is not spared: its oldest records can go, and its next record
-//! is written all the same, because every write makes its folder.
+//! tidied when another conversation is open.
+//!
+//! Nor does it remove a record of a chat that is open in another process.
+//! A chat holds a lock on a file in its conversation's folder, the
+//! [mark](OpenMark), for as long as it is open, and a pass leaves alone
+//! every folder whose mark is held. The operating system lets the lock go
+//! when the chat ends, however it ends, so a chat that was killed spares
+//! nothing afterwards.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +34,90 @@ const MIB: u64 = 1024 * 1024;
 /// without it.
 const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
+/// The file in a conversation's folder that a chat holds a lock on while
+/// it is open.
+const MARK: &str = "open.lock";
+
+/// How often a chat tries to take its mark, and how long it waits between
+/// tries. A pass holds a mark for an instant when it clears out a folder.
+const MARK_TRIES: usize = 5;
+const MARK_WAIT: Duration = Duration::from_millis(20);
+
+/// A conversation's folder held open by this process. Dropping it lets
+/// the folder's records be removed like any other's.
+#[derive(Debug)]
+pub(crate) struct OpenMark {
+    /// Held for its lock, never read or written.
+    _file: File,
+}
+
+impl OpenMark {
+    /// Marks `folder` as open in this process. `None` when the mark could
+    /// not be taken: the folder cannot be written, the file system does
+    /// not lock files, or another process holds it, in which case the
+    /// folder is spared for that process's sake.
+    pub(crate) fn take(folder: &Path) -> Option<Self> {
+        crate::owner_only::create_dir_all(folder).ok()?;
+        let path = folder.join(MARK);
+        let open = || {
+            crate::owner_only::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        };
+        for _ in 0..MARK_TRIES {
+            let file = open().ok()?;
+            match file.try_lock() {
+                Ok(()) => {
+                    // A pass may have removed the file between the open
+                    // and the lock. Then the lock is on a file nobody can
+                    // find. The file at the path now is the one to hold:
+                    // if it is this one, a second lock on it is refused.
+                    return match open().ok().map(|again| (again.try_lock(), again)) {
+                        Some((Ok(()), again)) => Some(Self { _file: again }),
+                        _ => Some(Self { _file: file }),
+                    };
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(MARK_WAIT),
+                Err(TryLockError::Error(_)) => return None,
+            }
+        }
+        None
+    }
+}
+
+/// Whether a chat in another process has `folder` open: its mark is
+/// there and the lock on it is held.
+fn open_elsewhere(folder: &Path) -> bool {
+    File::options()
+        .write(true)
+        .open(folder.join(MARK))
+        .is_ok_and(|mark| matches!(mark.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// Removes a conversation's folder once no record is left in it. A mark
+/// nobody holds goes with it, removed while this pass holds it, so that a
+/// chat opening the conversation at that instant takes a new one.
+fn forget(folder: &Path) {
+    let only_the_mark = std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .all(|entry| entry.file_name().to_str() == Some(MARK))
+    });
+    if only_the_mark {
+        let path = folder.join(MARK);
+        if let Ok(mark) = File::options().write(true).open(&path) {
+            if mark.try_lock().is_err() {
+                return;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    // Fails, as it should, while the folder holds anything.
+    let _ = std::fs::remove_dir(folder);
+}
+
 /// One record on the shelf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kept {
@@ -36,14 +126,20 @@ struct Kept {
 }
 
 /// The records to remove so that the rest fit in `limit` bytes: the oldest
-/// first, and none from `open`, the folder of the open conversation.
+/// first, and none from `open`, the folders of the conversations that are
+/// open, in this chat or another.
 ///
 /// A record is named by its turn's id, and an id sorts by when the turn
 /// began, so the order of the names is the order the turns ran in,
 /// whichever conversations they belong to.
-fn to_remove(mut kept: Vec<Kept>, open: &Path, limit: u64) -> Vec<Kept> {
+fn to_remove(mut kept: Vec<Kept>, open: &[PathBuf], limit: u64) -> Vec<Kept> {
     let mut total: u64 = kept.iter().map(|record| record.bytes).sum();
-    kept.retain(|record| record.path.parent() != Some(open));
+    kept.retain(|record| {
+        !record
+            .path
+            .parent()
+            .is_some_and(|folder| open.iter().any(|open| open == folder))
+    });
     kept.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
     let mut going = Vec::new();
     for record in kept {
@@ -95,15 +191,22 @@ fn records_under(root: &Path) -> Vec<Kept> {
 /// went.
 fn sweep(root: &Path, open: &Path, limit: u64) -> Tidied {
     let mut tidied = Tidied::default();
-    for record in to_remove(records_under(root), open, limit) {
+    let kept = records_under(root);
+    // This chat's conversation, and every one a chat elsewhere has open.
+    let mut spared = vec![open.to_path_buf()];
+    for folder in kept.iter().filter_map(|record| record.path.parent()) {
+        if !spared.iter().any(|known| known == folder) && open_elsewhere(folder) {
+            spared.push(folder.to_path_buf());
+        }
+    }
+    for record in to_remove(kept, &spared, limit) {
         // Another chat may have removed it first. Then it is not counted.
         if std::fs::remove_file(&record.path).is_ok() {
             tidied.removed += 1;
             tidied.bytes += record.bytes;
-            // A conversation with no record left needs no folder. This
-            // fails, as it should, while the folder holds anything.
+            // A conversation with no record left needs no folder.
             if let Some(folder) = record.path.parent() {
-                let _ = std::fs::remove_dir(folder);
+                forget(folder);
             }
         }
     }
@@ -172,6 +275,9 @@ struct Shelf {
     root: PathBuf,
     /// The open conversation's folder.
     open: PathBuf,
+    /// What tells other chats' shelves that it is open. Held for as long
+    /// as this actor is, which is as long as the chat.
+    mark: Option<OpenMark>,
     limit: u64,
     /// Whether a pass is running.
     sweeping: bool,
@@ -191,6 +297,9 @@ pub(crate) async fn shelf(
 ) -> ActorHandle {
     let mut shelf = runtime.new_actor::<Shelf>();
     shelf.model.root = root;
+    // Taken here and not in a handler: it is the chat's from its first
+    // moment, before any record of it could be in another pass's way.
+    shelf.model.mark = OpenMark::take(&open);
     shelf.model.open = open;
     shelf.model.limit = limit_mb.saturating_mul(MIB);
 
@@ -275,7 +384,7 @@ mod tests {
             kept("conv_a", "turn_01", 400),
             kept("conv_b", "turn_02", 600),
         ];
-        assert!(to_remove(records, Path::new("turns/conv_b"), 1_000).is_empty());
+        assert!(to_remove(records, &[PathBuf::from("turns/conv_b")], 1_000).is_empty());
     }
 
     #[test]
@@ -290,7 +399,7 @@ mod tests {
         let open = Path::new("turns").join("conv_c");
         // 1,500 bytes against 700: three must go to get under.
         assert_eq!(
-            names(&to_remove(records, &open, 700)),
+            names(&to_remove(records, std::slice::from_ref(&open), 700)),
             ["turn_01", "turn_02", "turn_03"]
         );
     }
@@ -305,7 +414,10 @@ mod tests {
         let open = Path::new("turns").join("conv_open");
         // Over the limit even with the other conversation gone: its record
         // goes, and the open conversation keeps all of its own.
-        assert_eq!(names(&to_remove(records, &open, 500)), ["turn_02"]);
+        assert_eq!(
+            names(&to_remove(records, std::slice::from_ref(&open), 500)),
+            ["turn_02"]
+        );
     }
 
     #[test]
@@ -345,6 +457,55 @@ mod tests {
         let path = folder.join(format!("{turn}.json"));
         std::fs::write(&path, vec![b'x'; bytes]).expect("a record");
         path
+    }
+
+    #[test]
+    fn a_chat_open_in_another_process_keeps_its_records() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path();
+        let elsewhere = write(root, "conv_a", "turn_01", 600)
+            .parent()
+            .map(Path::to_path_buf);
+        let elsewhere = elsewhere.expect("a folder");
+        write(root, "conv_b", "turn_02", 600);
+        let own = write(root, "conv_c", "turn_03", 600)
+            .parent()
+            .map(Path::to_path_buf);
+        let own = own.expect("a folder");
+
+        // The other chat holds its mark. Its record is the oldest, and
+        // stays: the next oldest goes in its place.
+        let held = OpenMark::take(&elsewhere).expect("the mark is taken");
+        let tidied = sweep(root, &own, 1_300);
+        assert_eq!(tidied.removed, 1);
+        assert!(elsewhere.join("turn_01.json").exists());
+        assert!(!root.join("conv_b").exists());
+
+        // Once that chat has ended, however it ended, its records are
+        // like any other's, and a folder left with only a mark goes.
+        drop(held);
+        let tidied = sweep(root, &own, 700);
+        assert_eq!(tidied.removed, 1);
+        assert!(!elsewhere.exists(), "the folder and its mark are gone");
+        assert!(own.join("turn_03.json").exists());
+    }
+
+    #[test]
+    fn a_mark_is_held_once_and_is_no_record() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = dir.path().join("conv_a");
+
+        let held = OpenMark::take(&folder).expect("the folder is made and marked");
+        assert!(open_elsewhere(&folder));
+        // Nobody else gets it while it is held.
+        assert!(OpenMark::take(&folder).is_none());
+        assert!(records_under(dir.path()).is_empty());
+        assert!(!is_a_record(MARK));
+
+        drop(held);
+        assert!(!open_elsewhere(&folder));
+        // A folder that was never marked is not open anywhere.
+        assert!(!open_elsewhere(&dir.path().join("conv_b")));
     }
 
     #[tokio::test]
