@@ -29,7 +29,8 @@ const TOKIO_RELEASE: &str = r##"{
     "body": "# 1.55.0\n\nSwitches to parking_lot by default."
 }"##;
 
-/// A stand-in for GitHub's API. `answer` is given the path asked for.
+/// A stand-in for GitHub's API. `answer` is given the path asked for,
+/// with its query.
 async fn github<F, R>(answer: F) -> (String, Asked)
 where
     F: Fn(&str) -> R + Clone + Send + Sync + 'static,
@@ -42,7 +43,10 @@ where
             .lock()
             .expect("the record")
             .push((uri.to_string(), headers));
-        let response = answer(uri.path());
+        let response = answer(
+            uri.path_and_query()
+                .map_or(uri.path(), |asked| asked.as_str()),
+        );
         async move { response }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -188,7 +192,7 @@ async fn no_release_and_a_used_up_limit_each_say_so_and_point_to_a_search() {
         .await
         .expect_err("no release");
     let said = error.to_string();
-    assert!(said.contains("no release for python/cpython"), "{said}");
+    assert!(said.contains("no repository python/cpython"), "{said}");
     assert!(said.contains("web_search"), "{said}");
 
     let (base, _) = github(|_| {
@@ -276,4 +280,130 @@ async fn the_tool_is_offered_unless_it_is_switched_off_or_fetching_is_refused() 
 
     // Refusing search alone leaves it.
     assert!(offered(|builder| builder.tool_policy(ToolPolicy::new().deny(["web_search"]))).await);
+}
+
+/// A page of tags as GitHub lists them.
+fn tag_page(names: impl IntoIterator<Item = String>) -> String {
+    let tags: Vec<_> = names
+        .into_iter()
+        .map(|name| json!({ "name": name, "commit": { "sha": "0123abcd" } }))
+        .collect();
+    serde_json::to_string(&tags).expect("JSON")
+}
+
+/// A project that tags its versions and publishes no release: the tags
+/// are read to the end, the highest stable version is found on a later
+/// page, and its commit gives the date.
+#[tokio::test]
+async fn a_project_with_tags_only_gives_its_highest_stable_tag() {
+    let (base, asked) = github(|path| match path {
+        "/repos/python/cpython/releases/latest" => (
+            StatusCode::NOT_FOUND,
+            r#"{"message":"Not Found"}"#.to_string(),
+        ),
+        // A full page of old versions, in no useful order.
+        "/repos/python/cpython/tags?per_page=100&page=1" => (
+            StatusCode::OK,
+            tag_page((0..100).map(|n| format!("v3.9.{n}"))),
+        ),
+        "/repos/python/cpython/tags?per_page=100&page=2" => (
+            StatusCode::OK,
+            tag_page(
+                ["v3.14.11", "v3.16.0a1", "v3.15.3", "v3.15.0rc2"]
+                    .into_iter()
+                    .map(str::to_string),
+            ),
+        ),
+        "/repos/python/cpython/git/commits/0123abcd" => (
+            StatusCode::OK,
+            r#"{"sha":"0123abcd","committer":{"date":"2026-12-02T10:00:00Z"}}"#.to_string(),
+        ),
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unexpected {other}"),
+        ),
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "python/cpython" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v3.15.3");
+    assert_eq!(found["kind"], "tag");
+    assert_eq!(found["published"], "2026-12-02T10:00:00Z");
+    let note = found["note"].as_str().expect("a note");
+    assert!(note.contains("a tag, not a release"), "{note}");
+    assert!(note.contains("among its 104 tags"), "{note}");
+    assert_eq!(
+        paths(&asked),
+        [
+            "/repos/python/cpython/releases/latest",
+            "/repos/python/cpython/tags?per_page=100&page=1",
+            "/repos/python/cpython/tags?per_page=100&page=2",
+            "/repos/python/cpython/git/commits/0123abcd",
+        ]
+    );
+}
+
+/// Reading stops after ten pages and says so, and a date that cannot be
+/// had does not cost the answer.
+#[tokio::test]
+async fn a_very_long_list_of_tags_is_cut_and_says_so() {
+    let (base, asked) = github(|path| {
+        if path.contains("/tags?") {
+            let page: usize = path
+                .rsplit("page=")
+                .next()
+                .and_then(|page| page.parse().ok())
+                .unwrap_or(0);
+            (
+                StatusCode::OK,
+                tag_page((0..100).map(move |n| format!("v{page}.{n}.0"))),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"message":"Not Found"}"#.to_string(),
+            )
+        }
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "acme/many" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v10.99.0");
+    assert!(found.get("published").is_none());
+    let note = found["note"].as_str().expect("a note");
+    assert!(
+        note.contains("Only the first 1000 tags were read"),
+        "{note}"
+    );
+    // The release, ten pages of tags, the commit.
+    assert_eq!(paths(&asked).len(), 12);
+}
+
+#[tokio::test]
+async fn a_repository_with_neither_releases_nor_tags_says_so() {
+    let (base, _) = github(|path| {
+        if path.contains("/tags?") {
+            (StatusCode::OK, "[]")
+        } else {
+            (StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#)
+        }
+    })
+    .await;
+
+    let error = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "acme/empty" }))
+        .await
+        .expect_err("nothing");
+
+    let said = error.to_string();
+    assert!(said.contains("no releases and no tags"), "{said}");
+    assert!(said.contains("web_search"), "{said}");
 }

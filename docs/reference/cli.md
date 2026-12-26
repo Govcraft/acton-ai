@@ -537,7 +537,20 @@ ahead for being new. Any other search keeps the service's order. A recent
 date is not a recent page: a page published last week can still name an
 older version.
 
-**Page text.** With Tavily, two results also carry up to 2,500 characters of
+**News and today.** A search for the news ("headlines", "latest news",
+"breaking news") or for today ("today", "tonight", "yesterday", "this week") is
+limited to the last week unless the model set `recency` itself, because a
+service asked for today's headlines otherwise ranks last year's story of
+the same date first. For the news, Tavily's news index is asked, and a
+result dated more than a week ago is left out and counted in a `note`. The
+same is done for a `recency` the model set. A search that only says "today"
+keeps its older results, with their ages. The date and the age are the
+search service's estimate and can be wrong, and the notice says so.
+
+A query that is only `site:example.org` is refused before it is sent, with
+advice to put words in `query` and the site in `domains`.
+
+**Page text.** With Tavily, two results also carry up to 1,800 characters of
 their page's own text, marked as read whole or in part, so a model that does
 not open a page has still read something. They are the first two the service
 ranked, or the two newest when the search asks for the newest, and never a
@@ -563,6 +576,16 @@ the date and how long ago that is, the release's address and up to 2,000
 characters of its notes. Pre-releases and drafts are not counted. A search
 for a version ends with one line that points the model to this tool.
 
+Some projects, CPython among them, publish no releases on GitHub and only
+tag their versions. For those the tool reads the repository's tags and
+gives the highest stable version among them, said plainly to be a tag and
+not a release, with the date of the commit it names. Tags that look like
+pre-releases (`rc1`, `a2`, `-beta`, `.dev0`) are left out. GitHub promises
+no order for tags, so the tool reads up to 1,000 of them and sorts by
+version number itself, and says so when the list was longer. When a
+repository tags several things and none of the lines is clearly its own,
+the tool lists the highest of each and picks none.
+
 **What leaves the machine.** One request to `api.github.com` that names the
 repository, and nothing else. No key or token is sent, even when the
 environment holds a GitHub one. The tool builds the address itself from a
@@ -582,11 +605,11 @@ turn it on.
 latest_release = false
 ```
 
-**Limits.** GitHub allows 60 such requests an hour from one address. Over
-that, or when GitHub does not answer within 8 seconds, the model is told to
-search instead. A project that only tags its versions and publishes no
-releases on GitHub, such as CPython, has no answer here, and the model is
-told that too.
+**Limits.** GitHub allows 60 requests an hour from one address. A project
+with releases costs one. A project with tags only costs one for the missing
+release, one for every 100 tags, and one for the date: about ten for
+CPython. Over the limit, or when GitHub does not answer within 8 seconds,
+the model is told to search instead.
 
 ## Today's date
 
