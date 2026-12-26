@@ -764,7 +764,14 @@ mod tests {
         assert_eq!(sheet.keeps("context", "65536"), Keep::Saved);
         assert_eq!(sheet.keeps("approval", "deny"), Keep::Saved);
         assert_eq!(sheet.keeps("approval", "auto"), Keep::ThisChat);
-        assert_eq!(sheet.keeps("sandbox", "off"), Keep::ThisChat);
+        // Where there is no sandbox unless the file sets one up, "off"
+        // loosens nothing: the change is refused when it is proposed.
+        let sandbox_off = if crate::safe_defaults::SANDBOX_BY_DEFAULT {
+            Keep::ThisChat
+        } else {
+            Keep::Saved
+        };
+        assert_eq!(sheet.keeps("sandbox", "off"), sandbox_off);
         assert_eq!(sheet.keeps("provider", "claude"), Keep::ThisChat);
 
         // The file's own value is taken out of the file.

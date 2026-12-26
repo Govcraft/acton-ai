@@ -443,7 +443,9 @@ mod tests {
             run(4, Ending::Stopped, ""),
         ];
         let home = Some(Path::new("/data"));
-        let checked = text(&summary(&runs, true, Path::new("/data/again/t"), home));
+        // Joined, so the folder is written the way this system writes one.
+        let records = Path::new("/data").join("again").join("t");
+        let checked = text(&summary(&runs, true, &records, home));
         assert!(
             checked[0].contains("2 of 3 passed, pass rate 66.7% (standard error 27.2 points)"),
             "{checked:#?}"
@@ -454,7 +456,11 @@ mod tests {
             checked[2].contains("a stopped run's request counts at the most it could have cost"),
             "{checked:#?}"
         );
-        assert!(checked[3].contains("records in ~/again/t"), "{checked:#?}");
+        let from_home = Path::new("~").join("again").join("t");
+        assert!(
+            checked[3].contains(&format!("records in {}", from_home.display())),
+            "{checked:#?}"
+        );
 
         // Five of five is not certainty.
         let all: Vec<Run> = (1..=5).map(|n| run(n, Ending::Passed, "16")).collect();
