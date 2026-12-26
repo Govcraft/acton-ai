@@ -791,6 +791,9 @@ pub struct SkillsFileConfig {
 ///                            # unset, this is on where the window's size is known
 /// compact_threshold = 0.8    # trigger at 80% of the available budget
 /// keep_recent_turns = 3      # trailing exchanges kept verbatim
+/// keep_tool_rounds = true    # a chat keeps what its tools returned
+/// tool_history_tokens = 32000  # and at most this much of it; unset, a
+///                              # quarter of the window
 /// ```
 ///
 /// Per-provider `context_window_tokens` on `[providers.<name>]` overrides
@@ -825,6 +828,18 @@ pub struct ContextFileConfig {
     /// Must be at least 1. Defaults to 3.
     #[serde(default)]
     pub keep_recent_turns: Option<usize>,
+    /// Whether a conversation keeps each turn's tool calls and their
+    /// results in its history, so a later turn can use what an earlier one
+    /// read or ran. Defaults to `true`. `false` leaves a turn's message and
+    /// its final answer, as before 0.43.
+    #[serde(default)]
+    pub keep_tool_rounds: Option<bool>,
+    /// The most tokens that the results of tool calls may take in a
+    /// conversation's history. Past it, the oldest results are replaced by
+    /// a line saying they were dropped, until half of it is left. Defaults
+    /// to a quarter of the context window.
+    #[serde(default)]
+    pub tool_history_tokens: Option<usize>,
 }
 
 impl ContextFileConfig {

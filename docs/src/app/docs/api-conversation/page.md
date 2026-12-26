@@ -419,11 +419,11 @@ If you later call `run_chat()` or `run_chat_with()`, the exit tool is automatica
 pub fn keep_tool_rounds(self, keep: bool) -> Self
 ```
 
-Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. Off by default, and then a turn leaves its message and its final answer.
+Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. On unless the runtime says otherwise, with `ActonAIBuilder::keep_tool_rounds(false)` or `keep_tool_rounds = false` under `[context]`. Off, a turn leaves its message and its final answer, as before 0.43.
 
 ```rust
 let conv = runtime.conversation()
-    .keep_tool_rounds(true)
+    .keep_tool_rounds(false)
     .build()
     .await;
 ```
@@ -435,6 +435,18 @@ With it on:
 - Each kept call is named with a `ToolCallId` (`call_` and 26 characters) in place of the provider's own id, from the moment the call arrives. Tool events and results of that turn carry the same id. The history can then be sent to another provider as it stands.
 - An application that stores `history()` stores what the tools returned, including the contents of files that were read. `acton-ai chat` replaces the keys and sign-in tokens it knows with `[redacted]` in what it stores.
 - A turn that summarizes older messages to fit its window leaves the rounds from before the summary to the summary.
+
+See [What a turn's tools returned](/docs/conversation-management#what-a-turns-tools-returned) for what it costs and what gives way when the window fills.
+
+#### `tool_history_tokens()`
+
+```rust
+pub fn tool_history_tokens(self, tokens: usize) -> Self
+```
+
+The most tokens that the results of tool calls may take in the conversation's history. Unset, the runtime's number (`ActonAIBuilder::tool_history_tokens` or `tool_history_tokens` under `[context]`), or else a quarter of the context window. A conversation with no context window and no number has no cap.
+
+When a turn ends with the results over the cap, the oldest are replaced by a line saying the output was dropped, until half of the cap is left. The calls stay, and so does what the newest turn read.
 
 ### Building and running
 

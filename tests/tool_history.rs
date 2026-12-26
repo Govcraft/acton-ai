@@ -125,7 +125,7 @@ fn messages(request: &Value) -> &Vec<Value> {
 }
 
 #[tokio::test]
-async fn a_conversation_keeps_only_the_answer_unless_asked_to_keep_more() {
+async fn a_conversation_told_not_to_keeps_only_the_answer() {
     let server = MockServer::start(vec![
         Round::tool_call("provider_1", "look", json!({})),
         Round::text("It says hello."),
@@ -294,5 +294,118 @@ async fn a_turn_that_fails_keeps_the_rounds_it_had_done() {
         .expect("a second turn");
     assert_eq!(reply.text, "The second step failed.");
     assert_eq!(conversation.history().len(), history.len() + 2);
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// Two runtimes differ in one thing: the second was told not to keep tool
+/// work. A conversation that says nothing follows its runtime.
+#[tokio::test]
+async fn a_conversation_that_does_not_say_follows_its_runtime() {
+    for (keep, kept) in [(true, 4), (false, 2)] {
+        let server = MockServer::start(vec![
+            Round::tool_call("provider_1", "look", json!({})),
+            Round::text("It says hello."),
+        ])
+        .await;
+        let ai = ActonAI::builder()
+            .app_name("tool-history-default")
+            .provider(ProviderConfig::openai_compatible(
+                server.base_url(),
+                "mock-model",
+            ))
+            .keep_tool_rounds(keep)
+            .launch()
+            .await
+            .expect("launches");
+        assert_eq!(ai.keeps_tool_rounds(), keep);
+        let conversation = ai
+            .conversation()
+            .with_tool(definition("look"), |_args| async { Ok(json!("hello")) })
+            .expect("the name is free")
+            .build()
+            .await;
+
+        conversation
+            .send("What is in it?")
+            .await
+            .expect("an answer");
+
+        assert_eq!(conversation.history().len(), kept, "keep = {keep}");
+        ai.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Each turn reads a few hundred tokens against a cap of 1,000. Once the
+/// results pass it, the oldest give way until half of it is left. The
+/// calls stay where they were, so the model still sees what it did.
+#[tokio::test]
+async fn results_past_the_cap_give_way_oldest_first_and_the_calls_stay() {
+    const DROPPED: &str = "tool output exceeded the available model context";
+    let turns = 9;
+    let mut rounds = Vec::new();
+    for turn in 0..turns {
+        rounds.push(Round::tool_call(
+            &format!("provider_{turn}"),
+            "look",
+            json!({}),
+        ));
+        rounds.push(Round::text("Read."));
+    }
+    let server = MockServer::start(rounds).await;
+    let ai = ActonAI::builder()
+        .app_name("tool-history-cap")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .context_window(ContextWindow::new(ContextWindowConfig {
+            max_tokens: 100_000,
+            ..ContextWindowConfig::default()
+        }))
+        .tool_history_tokens(1_000)
+        .launch()
+        .await
+        .expect("launches");
+    assert_eq!(ai.tool_history_tokens(), Some(1_000));
+    let conversation = ai
+        .conversation()
+        .with_tool(definition("look"), |_args| async {
+            Ok(json!("word ".repeat(200)))
+        })
+        .expect("the name is free")
+        .build()
+        .await;
+
+    let mut dropped_after = Vec::new();
+    for turn in 0..turns {
+        conversation
+            .send(format!("Read file {turn}."))
+            .await
+            .expect("an answer");
+        let history = conversation.history();
+        // Nothing leaves the history: four messages a turn.
+        assert_eq!(history.len(), 4 * (turn + 1));
+        let results: Vec<bool> = history
+            .iter()
+            .filter(|message| message.role == MessageRole::Tool)
+            .map(|message| message.text().contains(DROPPED))
+            .collect();
+        // Whatever was dropped is the oldest.
+        let dropped = results.iter().filter(|dropped| **dropped).count();
+        assert!(
+            results[..dropped].iter().all(|dropped| *dropped),
+            "{results:?}"
+        );
+        // And never what the turn just read.
+        assert_eq!(results.last(), Some(&false));
+        dropped_after.push(dropped);
+    }
+    // Under the cap nothing is touched; passing it takes the results down
+    // to half, and the next turn then leaves the history as it was.
+    assert_eq!(dropped_after, [0, 0, 0, 3, 3, 3, 6, 6, 6]);
+    // The last turn's request carried every call, dropped result or not.
+    let (calls, results) = call_ids(&conversation.history());
+    assert_eq!(calls.len(), turns);
+    assert_eq!(calls, results);
     ai.shutdown().await.expect("shutdown");
 }
