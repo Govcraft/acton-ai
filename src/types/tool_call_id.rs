@@ -141,13 +141,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_creates_valid_memory_change_id() {
+    fn new_creates_valid_tool_call_id() {
         let id = ToolCallId::new();
         assert!(id.to_string().starts_with("call_"));
     }
 
     #[test]
-    fn parse_valid_memory_change_id() {
+    fn parse_valid_tool_call_id() {
         let id_str = ToolCallId::new().to_string();
         let parsed = ToolCallId::parse(&id_str);
         assert!(parsed.is_ok());
@@ -172,14 +172,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_change_ids_are_unique() {
+    fn tool_call_ids_are_unique() {
         let id1 = ToolCallId::new();
         let id2 = ToolCallId::new();
         assert_ne!(id1, id2);
     }
 
     #[test]
-    fn memory_change_id_can_be_used_as_hash_key() {
+    fn tool_call_id_can_be_used_as_hash_key() {
         use std::collections::HashSet;
 
         let mut set = HashSet::new();
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_id_is_not_a_memory_change_id() {
+    fn a_memory_id_is_not_a_tool_call_id() {
         let fact = crate::types::MemoryId::new().to_string();
         assert!(matches!(
             ToolCallId::parse(&fact),
