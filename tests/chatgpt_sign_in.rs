@@ -451,12 +451,33 @@ async fn signing_out_during_a_renewal_ends_the_session_the_renewal_made() {
     let mut rig = Rig::start().await;
     let chatgpt = signed_in(&mut rig).await;
     let refused = AccessToken::new(current(&chatgpt).await.unwrap());
-    rig.with(|service| service.refresh_delay = Duration::from_millis(300));
+    let hold = acton_ai_testkit::chatgpt::Hold::new();
+    rig.with(|service| service.refresh_hold = Some(hold.clone()));
     let tokens = chatgpt.access_tokens();
 
-    // The renewal is asked for first and is still waiting on the service
-    // when the sign-out arrives.
-    let (renewal, out) = tokio::join!(tokens.replace(&refused), chatgpt.sign_out());
+    // The renewal is at the service, proven by the hold and not by a
+    // delay, when the sign-out is asked for. Had the sign-out come first
+    // it would end the old session and the renewal would never be sent,
+    // which is right too and is not what this test is about.
+    let renewal = tokio::spawn(async move { tokens.replace(&refused).await });
+    hold.reached().await;
+    // The renewal is let go only once the session has taken the sign-out,
+    // which its status shows. Each turn of the loop is a question the
+    // session answers, so this waits on the session and not on a clock.
+    let released = async {
+        while chatgpt
+            .status()
+            .await
+            .unwrap()
+            .account
+            .is_some_and(|account| account.signed_in)
+        {
+            tokio::task::yield_now().await;
+        }
+        hold.release();
+    };
+    let (out, ()) = tokio::join!(chatgpt.sign_out(), released);
+    let renewal = renewal.await.expect("the renewal task ends");
 
     assert!(
         renewal.is_err(),
@@ -623,8 +644,12 @@ async fn a_sign_in_can_be_cancelled_while_something_waits_for_it() {
     let (outcome, ()) = tokio::join!(sign_in.finished(), cancel.cancel());
 
     assert_eq!(outcome.unwrap_err().kind, ChatGptErrorKind::Cancelled);
-    assert!(reqwest::get(&url).await.is_err(), "the address is closed");
+    // Every sign-in asks for the same port first, so another test's
+    // attempt may answer there by now. Whatever does, nobody is signed in
+    // and no code is exchanged.
+    let _ = reqwest::get(&url).await;
     assert_eq!(chatgpt.status().await.unwrap().account, None);
+    assert_eq!(rig.with(|service| service.access_token.clone()), None);
     // Pressing it again, after the attempt is over, does nothing.
     cancel.cancel().await;
     rig.stop().await;
