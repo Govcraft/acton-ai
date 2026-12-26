@@ -12,9 +12,11 @@
 //!   [`Expect::failures`] holds an answer against it.
 //! - [`Dataset::parse`] reads a dataset, and [`Dataset::keep`] adds a case
 //!   to one.
+//! - [`suggest`] asks a model which check a case should make.
 //!
-//! These are plain functions with no actor behind them. What they find is
-//! data: a front end says it in its own words.
+//! Apart from [`suggest`], these are plain functions with no actor behind
+//! them. What all of it finds is data: a front end says it in its own
+//! words.
 //!
 //! ```
 //! use acton_ai::case::{Case, CaseError, CaseOptions, Expect, Observed};
@@ -36,9 +38,11 @@ mod checks;
 mod dataset;
 mod error;
 mod made;
+pub mod suggest;
 
 pub use checks::{CheckFailure, JsonDifference, JsonDifferenceKind, Observed};
 pub use dataset::{Case, Dataset, Expect, KeptCase, Pattern, Said, Speaker, TakenId};
 pub use error::{CaseError, CaseErrorKind};
-pub(crate) use made::{said_before, text_of};
+pub(crate) use made::text_of;
+use made::{said_before, sent_first};
 pub use made::{CaseOptions, CaseOrigin, MadeCase};

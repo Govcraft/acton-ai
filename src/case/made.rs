@@ -348,19 +348,9 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
 /// said, then the turn's message. A turn that reached no model has no
 /// request, and its record's messages hold the same up to that message.
 pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
-    let first = &record["rounds"][0];
-    let sent = match first["messages_added"].as_array() {
-        Some(sent) if first["messages_carried"].as_u64() == Some(0) => sent,
-        _ => record["messages"]
-            .as_array()
-            .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessages))?,
-    };
-    let ours = sent
-        .iter()
-        .rposition(|message| message["role"].as_str() == Some("user"))
-        .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessageOfThePerson))?;
+    let (before, _) = sent_first(record)?;
     let mut earlier = Vec::new();
-    for message in &sent[..ours] {
+    for message in before {
         let role = match message["role"].as_str() {
             Some("system") => continue,
             Some("user") => Speaker::User,
@@ -377,6 +367,22 @@ pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
         }
     }
     Ok(earlier)
+}
+
+/// The turn's message as it was sent, and the messages before it.
+pub(super) fn sent_first(record: &Value) -> Result<(&[Value], &Value), CaseError> {
+    let first = &record["rounds"][0];
+    let sent = match first["messages_added"].as_array() {
+        Some(sent) if first["messages_carried"].as_u64() == Some(0) => sent,
+        _ => record["messages"]
+            .as_array()
+            .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessages))?,
+    };
+    let ours = sent
+        .iter()
+        .rposition(|message| message["role"].as_str() == Some("user"))
+        .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessageOfThePerson))?;
+    Ok((&sent[..ours], &sent[ours]))
 }
 
 /// The text of a recorded message: its content when that is text, or its

@@ -6,7 +6,7 @@
 //! checks. Whether it does loosen is decided in
 //! [`loosening`](crate::config::loosening).
 
-use crate::config::list::{dollars, grouped, number};
+use crate::config::list::{exact_dollars, grouped, number};
 
 /// What is said about a change to one key. `{0}` and `{1}` stand for the
 /// names the file chose, such as a provider's.
@@ -372,10 +372,7 @@ impl Unit {
         // A limit is a whole number, except in dollars and seconds.
         let whole = || grouped(amount.max(0.0) as u64);
         match self {
-            // An amount finer than a cent is not rounded: two different
-            // caps must not read the same.
-            Self::Dollars if (amount * 100.0).fract().abs() > 1e-6 => format!("${amount}"),
-            Self::Dollars => dollars(amount),
+            Self::Dollars => exact_dollars(amount),
             Self::Tokens => format!("{} tokens", whole()),
             Self::Milliseconds => format!("{} seconds", number(amount / 1000.0)),
             Self::Megabytes => format!("{} MB", whole()),

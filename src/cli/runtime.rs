@@ -451,6 +451,15 @@ impl CliRuntime {
         super::chat_records::directory(&self.db_path)
     }
 
+    /// Where a session of the database keeps what is typed in it.
+    pub(crate) fn typed(
+        &self,
+        id: &crate::types::ConversationId,
+        session: &str,
+    ) -> super::typed::Typed {
+        super::typed::Typed::of(&self.db_path, id, session)
+    }
+
     /// Opens a database connection and ensures the schema is initialized.
     ///
     /// Each call opens a fresh connection — callers should hold the

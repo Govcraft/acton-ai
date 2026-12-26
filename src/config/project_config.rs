@@ -246,6 +246,7 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("providers.*.pricing.cache_read_per_mtok", Free, Never),
     ("providers.*.pricing.input_per_mtok", Free, Never),
     ("providers.*.pricing.output_per_mtok", Free, Never),
+    ("providers.*.prompt_caching", Free, Never),
     ("providers.*.rate_limit.requests_per_minute", Free, Never),
     ("providers.*.rate_limit.tokens_per_minute", Free, Never),
     ("providers.*.reasoning_effort", Free, Never),

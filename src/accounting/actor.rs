@@ -49,6 +49,7 @@ use crate::accounting::budget::{
 };
 use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
+use crate::accounting::prices;
 use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
@@ -461,8 +462,8 @@ pub struct CostAccountant {
     requests: u64,
     /// Per-provider tallies, keyed by configured provider name.
     by_provider: HashMap<String, ProviderTally>,
-    /// Rates installed at spawn from configuration. Read only at snapshot
-    /// time, so it never sits on the fold path.
+    /// The rates in force. Read only at snapshot time, so it never sits on
+    /// the fold path.
     pricing: PricingTable,
     /// The caps to enforce, installed at spawn. `None` disables enforcement
     /// entirely: [`CheckBudget`] is never asked, and the fold does no extra
@@ -480,10 +481,12 @@ pub struct CostAccountant {
     /// a ledger keeps the count: the file already holds what was spent, and
     /// counting it here as well would count it twice.
     carried: SpendCarried,
-    /// Whether the caps are the configuration's, and so change when the
-    /// configuration keeper says its `[budget]` section did. False for
-    /// caps the program set on the builder: those are the program's.
-    follows_config: bool,
+    /// Set when the caps are the configuration's, and so change when the
+    /// configuration keeper says its `[budget]` section did. Prices then
+    /// follow it too, all but the ones in here, which are the program's
+    /// own. `None` for caps the program set on the builder: those are the
+    /// program's, and the prices stay the ones it checked them against.
+    follows: Option<PricingTable>,
 }
 
 impl CostAccountant {
@@ -510,22 +513,24 @@ impl CostAccountant {
         ledger: Option<DurableLedger>,
         carried: SpendCarried,
     ) -> ActorHandle {
-        Self::spawn_as(runtime, pricing, budget, ledger, carried, false).await
+        Self::spawn_as(runtime, pricing, budget, ledger, carried, None).await
     }
 
-    /// Spawns the accountant. With `follows_config` its caps are replaced
-    /// whenever the configuration keeper holds another `[budget]` section.
+    /// Spawns the accountant. With `follows`, which holds the prices that
+    /// are the program's own, its caps and every other price are replaced
+    /// whenever the configuration keeper holds others.
     pub(crate) async fn spawn_as(
         runtime: &mut ActorRuntime,
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
         ledger: Option<DurableLedger>,
         carried: SpendCarried,
-        follows_config: bool,
+        follows: Option<PricingTable>,
     ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
-        builder.model.follows_config = follows_config;
+        let follows_config = follows.is_some();
+        builder.model.follows = follows;
 
         // Installed directly on the idle builder rather than sent as a
         // message, so pricing is in place before the actor can receive
@@ -1191,15 +1196,29 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         })
     });
 
-    // The configuration keeper holds another configuration. When its
-    // `[budget]` section is another one, the caps are replaced: a
+    // The configuration keeper holds another configuration. When a price in
+    // it or its `[budget]` section is another one, they are replaced: a
     // mutation, so every check after it is against the new caps. What is
     // spent and what is set aside for requests in flight stay as they
     // are, so a cap now below what is spent refuses the next request in
     // the usual words. The ledger's file is the one opened at the start.
     builder.mutate_on_sync::<ConfigHeld>(|actor, envelope| {
         let held = envelope.message();
-        if !actor.model.follows_config || held.before.budget == held.after.budget {
+        let Some(own) = &actor.model.follows else {
+            return;
+        };
+        // The tallies are tokens and are priced when they are read, so a
+        // new price counts for what was used before it as well: a price
+        // that was missing or wrong is put right for the whole run. What a
+        // ledger file holds keeps the cost it was written with.
+        if !prices::moved(own, &held.before, &held.after).is_empty() {
+            actor.model.pricing = prices::with_config(own, &held.after);
+            tracing::info!(
+                revision = held.revision,
+                "the prices follow the configuration"
+            );
+        }
+        if held.before.budget == held.after.budget {
             return;
         }
         let caps = held

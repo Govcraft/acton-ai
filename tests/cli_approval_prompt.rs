@@ -210,7 +210,7 @@ async fn text_pasted_as_the_question_appears_does_not_answer_it() {
     // echo then sits between the question and the answer. An answer of
     // "always" does not survive the trim as "no".
     let answer = drawn
-        .split_once("[n] no")
+        .split_once("[tab] no, and say why")
         .map(|(_, after)| after.trim_start_matches(|c: char| c == 'a' || c.is_whitespace()));
     assert!(
         answer.is_some_and(|answer| answer.starts_with("no")),
