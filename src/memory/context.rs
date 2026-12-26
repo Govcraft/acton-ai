@@ -341,6 +341,20 @@ pub(crate) const OVERSIZED_TOOL_RESULT_PLACEHOLDER: &str =
     "[tool output exceeded the available model context and was dropped; \
      re-run the tool with a narrower query if the output is still needed]";
 
+/// How much of earlier turns' tool work one fit gave up so that a request
+/// fits its window: see
+/// [`ContextWindow::fit_turn_reporting`]. Nothing in the request stands
+/// for a round that was dropped whole, so only the fit can say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolWorkGivenUp {
+    /// Results that were replaced by the line saying the output was
+    /// dropped. Their calls are still in the request.
+    pub results_replaced: usize,
+    /// Rounds that were dropped whole: a request for calls together with
+    /// its results.
+    pub rounds_dropped: usize,
+}
+
 /// The least of a tool result worth sending in part. A smaller piece tells
 /// the model less than [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] does.
 const SHORTENED_RESULT_MIN_TOKENS: usize = 256;
@@ -676,6 +690,23 @@ impl ContextWindow {
     /// The prompt loop writes user messages of its own, such as a note about
     /// a rejected tool call. The newest one is then not what the user asked.
     pub(crate) fn fit_turn(&self, messages: &[Message], request: Option<&Message>) -> Vec<Message> {
+        self.fit_turn_reporting(messages, request).0
+    }
+
+    /// Fits a history like [`fit_turn`](Self::fit_turn), and says how much
+    /// of earlier turns' tool work gave way for it.
+    ///
+    /// The count is of what this fit did. A result the conversation had
+    /// already replaced at its cap (see
+    /// [`cap_tool_results`](Self::cap_tool_results)) arrives replaced and
+    /// is not counted; it reads [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] in
+    /// the request all the same.
+    pub(crate) fn fit_turn_reporting(
+        &self,
+        messages: &[Message],
+        request: Option<&Message>,
+    ) -> (Vec<Message>, ToolWorkGivenUp) {
+        let mut given_up = ToolWorkGivenUp::default();
         let available = self.available_tokens();
         let total = self.estimate_total_tokens(messages);
 
@@ -684,7 +715,8 @@ impl ContextWindow {
         } else {
             // What earlier turns read or ran goes before anything that was
             // said, and before any of the work of the turn in hand.
-            let spared = self.without_earlier_tool_work(messages, request, available);
+            let (spared, gave) = self.without_earlier_tool_work(messages, request, available);
+            given_up = gave;
             let messages = spared.as_slice();
             if self.estimate_total_tokens(messages) <= available {
                 spared
@@ -704,7 +736,7 @@ impl ContextWindow {
         };
 
         // Only ever removes messages, so the fitted budget still holds.
-        crate::llm::sanitize::sanitize_history(&fitted)
+        (crate::llm::sanitize::sanitize_history(&fitted), given_up)
     }
 
     /// `messages` with the tool work of earlier turns given up, as far as
@@ -722,7 +754,8 @@ impl ContextWindow {
         messages: &[Message],
         request: Option<&Message>,
         available: usize,
-    ) -> Vec<Message> {
+    ) -> (Vec<Message>, ToolWorkGivenUp) {
+        let mut given_up = ToolWorkGivenUp::default();
         let mut kept = messages.to_vec();
         let asked = request
             .and_then(|request| {
@@ -731,14 +764,14 @@ impl ContextWindow {
             })
             .or_else(|| kept.iter().rposition(asks_something));
         let Some(asked) = asked else {
-            return kept;
+            return (kept, given_up);
         };
         let mut total = self.estimate_total_tokens(&kept);
         let emptied = self.estimate_tokens(&Message::tool("", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
 
         for message in &mut kept[..asked] {
             if total <= available {
-                return kept;
+                return (kept, given_up);
             }
             if message.role != MessageRole::Tool {
                 continue;
@@ -749,6 +782,7 @@ impl ContextWindow {
             }
             message.content = OVERSIZED_TOOL_RESULT_PLACEHOLDER.into();
             total -= size - self.estimate_tokens(message).min(size);
+            given_up.results_replaced += 1;
         }
 
         let mut dropped = vec![false; kept.len()];
@@ -771,10 +805,14 @@ impl ContextWindow {
             total = total.saturating_sub(self.estimate_run_tokens(&kept[round.clone()]));
             dropped[round].fill(true);
             at += results + 1;
+            given_up.rounds_dropped += 1;
+            // Its results were counted as replaced a moment ago, and are
+            // now gone with the round: they are counted once, as dropped.
+            given_up.results_replaced = given_up.results_replaced.saturating_sub(results);
         }
         let mut dropped = dropped.into_iter();
         kept.retain(|_| !dropped.next().unwrap_or(false));
-        kept
+        (kept, given_up)
     }
 
     /// Holds what tool calls returned to `cap` tokens of `history`.
@@ -2901,7 +2939,20 @@ mod tests {
         let one_result = window_of(1_000_000).estimate_tokens(&history[2]);
 
         // Room for all but one result: the oldest goes, and only it.
-        let fitted = window_of(whole - one_result / 2).fit_messages(&history);
+        let (fitted, given_up) =
+            window_of(whole - one_result / 2).fit_turn_reporting(&history, None);
+        assert_eq!(
+            given_up,
+            ToolWorkGivenUp {
+                results_replaced: 1,
+                rounds_dropped: 0
+            }
+        );
+        // A history that fits gives nothing up.
+        assert_eq!(
+            window_of(whole).fit_turn_reporting(&history, None).1,
+            ToolWorkGivenUp::default()
+        );
         assert_eq!(fitted.len(), history.len());
         assert_eq!(fitted[2].text(), OVERSIZED_TOOL_RESULT_PLACEHOLDER);
         assert_eq!(fitted[6], history[6]);
@@ -2932,9 +2983,16 @@ mod tests {
             + window.estimate_tokens(&Message::tool("call_0", OVERSIZED_TOOL_RESULT_PLACEHOLDER));
         let room = window.estimate_total_tokens(&said) + emptied + emptied / 2;
 
-        let fitted = window_of(room).fit_messages(&history);
+        let (fitted, given_up) = window_of(room).fit_turn_reporting(&history, None);
 
         // The two oldest rounds are gone whole; the newest is kept, emptied.
+        assert_eq!(
+            given_up,
+            ToolWorkGivenUp {
+                results_replaced: 1,
+                rounds_dropped: 2
+            }
+        );
         let mut expected = said.clone();
         expected.splice(
             5..5,
