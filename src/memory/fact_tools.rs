@@ -97,6 +97,10 @@ impl MemoryTools {
 // What the model is told
 // =============================================================================
 
+/// Said with a correction that changed a fact's text and left its tags.
+const KEPT_TAGS_NOTE: &str = "The tags were kept as they were. If one no longer fits the new \
+                              text, call memory_update again with the full list of tags.";
+
 /// A fact as a tool reports it: its short ID, what it says, and where it
 /// came from.
 fn told(fact: &Fact) -> Value {
@@ -364,6 +368,7 @@ impl ToolExecutorTrait for UpdateTool {
         let tools = self.0.clone();
         Box::pin(async move {
             let args: UpdateArgs = arguments(MEMORY_UPDATE_TOOL, args)?;
+            let text_only = args.content.is_some() && args.tags.is_none();
             let request = UpdateFact {
                 project: tools.project.clone(),
                 reference: args.id,
@@ -384,6 +389,12 @@ impl ToolExecutorTrait for UpdateTool {
             let mut answer = told(&fact);
             if let Value::Object(map) = &mut answer {
                 map.insert("result".to_string(), json!("updated"));
+                // A corrected text often leaves a tag that named the old
+                // one. The model is shown them, in the answer and not in
+                // the prompt, so it can put that right.
+                if text_only && !fact.tags.is_empty() {
+                    map.insert("note".to_string(), json!(KEPT_TAGS_NOTE));
+                }
             }
             Ok(answer)
         })
@@ -501,6 +512,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_correction_says_the_tags_were_kept_only_when_it_left_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let tools = tools(&store);
+        let id = SaveTool(tools.clone())
+            .execute(json!({ "content": "The next release is Blue Heron", "tags": ["blue-heron"] }))
+            .await
+            .expect("the fact saves")["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let update = |args: Value| UpdateTool(tools.clone()).execute(args);
+
+        // The text changed and the tags were not mentioned.
+        let kept = update(json!({ "id": id, "content": "The next release is Grey Wagtail" }))
+            .await
+            .expect("the fact changes");
+        assert_eq!(kept["tags"], json!(["blue-heron"]));
+        assert_eq!(kept["note"], KEPT_TAGS_NOTE);
+
+        // The model said what the tags are, or changed only them.
+        let both =
+            update(json!({ "id": id, "content": "Next: Grey Wagtail", "tags": ["release"] }))
+                .await
+                .expect("the fact changes");
+        assert!(both.get("note").is_none(), "{both}");
+        let tags = update(json!({ "id": id, "tags": ["grey-wagtail"] }))
+            .await
+            .expect("the fact changes");
+        assert!(tags.get("note").is_none(), "{tags}");
+
+        // A fact with no tags has none to mention.
+        let bare = SaveTool(tools.clone())
+            .execute(json!({ "content": "Tests need cargo nextest" }))
+            .await
+            .expect("the fact saves");
+        let bare = update(json!({ "id": bare["id"], "content": "Tests need nextest" }))
+            .await
+            .expect("the fact changes");
+        assert!(bare.get("note").is_none(), "{bare}");
+
+        runtime.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
     async fn a_saved_fact_is_found_changed_and_forgotten_through_the_tools() {
         let dir = tempfile::tempdir().unwrap();
         let (_host, mut runtime, store) = store_with_session(&dir).await;
@@ -533,6 +589,9 @@ mod tests {
         assert_eq!(updated["content"], "Tests need cargo nextest");
         assert_eq!(updated["tags"], json!(["testing"]));
         assert!(updated["updated"].is_string());
+        // The text changed and the tags were not mentioned: the model is
+        // told they stayed, so it can drop one that named the old text.
+        assert_eq!(updated["note"], KEPT_TAGS_NOTE);
 
         let forgotten = ForgetTool(tools.clone())
             .execute(json!({ "id": id }))

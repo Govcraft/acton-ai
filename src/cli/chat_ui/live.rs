@@ -941,10 +941,22 @@ impl Chat<'_> {
                     Next::Go
                 }
                 slash::SlashAction::Receipt => {
+                    // With no turn in this sitting, the last one on record
+                    // is shown: an earlier sitting's, or a one-shot
+                    // message's.
+                    if carried.receipt.is_none() {
+                        if let Some(records) = &self.records {
+                            carried.receipt =
+                                records.last_record().await.map(|(turn, record, file)| {
+                                    Receipt::of(&turn, &record, Ok(file))
+                                        .set_up(&Setup::of_record(&record))
+                                });
+                        }
+                    }
                     let lines = match &carried.receipt {
                         Some(receipt) => receipt.lines(self.spend().await),
                         None if self.records.is_some() => {
-                            vec![Line::dim("  No turn has finished yet.")]
+                            vec![Line::dim("  No turn of this conversation is on record yet.")]
                         }
                         None => vec![Line::dim(
                             "  Turns are not recorded: record_chat is off under [cli] in your config.",
