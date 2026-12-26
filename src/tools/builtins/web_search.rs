@@ -116,6 +116,18 @@ impl SearchProvider {
         }
     }
 
+    /// The key the service is asked with, when it takes one.
+    ///
+    /// For whoever keeps secrets out of what a run writes down and out of
+    /// the commands it starts.
+    #[must_use]
+    pub fn api_key(&self) -> Option<&str> {
+        match self {
+            Self::Brave { api_key, .. } | Self::Tavily { api_key, .. } => Some(api_key),
+            Self::DuckDuckGo { .. } | Self::SearXng { .. } => None,
+        }
+    }
+
     fn url(&self) -> &str {
         match self {
             Self::DuckDuckGo { url }
@@ -317,9 +329,18 @@ impl WebSearchTool {
     /// A search tool that asks `provider`.
     #[must_use]
     pub fn with_provider(provider: SearchProvider) -> Self {
+        // A request that carries a key goes to the address it was made for
+        // and nowhere else: reqwest keeps a header such as
+        // `X-Subscription-Token` when a redirect changes the host, which
+        // would hand the key to wherever the answer pointed.
+        let redirects = match provider.api_key() {
+            Some(_) => reqwest::redirect::Policy::none(),
+            None => reqwest::redirect::Policy::default(),
+        };
         let client = reqwest::Client::builder()
             .timeout(SEARCH_TIMEOUT)
             .user_agent(concat!("acton-ai/", env!("CARGO_PKG_VERSION")))
+            .redirect(redirects)
             .build()
             .expect("failed to create HTTP client");
         Self {

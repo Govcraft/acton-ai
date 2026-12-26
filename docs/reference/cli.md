@@ -324,7 +324,13 @@ deny = ["web_search", "web_fetch"]
 ```
 
 **Approval.** A search runs without asking, because it reads and can reach
-only the one service above. `web_fetch` still asks.
+only the one service above. So whatever the model puts in a query leaves the
+machine unasked; `deny = ["web_search"]` under `[tool_policy]` turns that
+off. `web_fetch` still asks.
+
+**The key.** A search key is treated like a provider's key: shell commands
+the model runs are not given the variable that holds it, a run record does
+not hold its value, and a search that carries it does not follow a redirect.
 
 **Jobs and evals.** A job is not offered `web_search` unless its `tools`
 list names it, because what a search returns changes from day to day.

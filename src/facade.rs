@@ -3970,7 +3970,7 @@ impl ActonAIBuilder {
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
-        let withheld_env = variables_holding(
+        let mut withheld_env = variables_holding(
             self.providers
                 .values()
                 .map(|provider| provider.api_key.as_str()),
@@ -4089,6 +4089,14 @@ impl ActonAIBuilder {
                     },
                 )?;
                 tracing::info!(provider = tool.provider().name(), "web search configured");
+                // The search key is a secret like a provider's: a shell
+                // command the model runs is not given the variable.
+                withheld_env.extend(variables_holding(
+                    tool.provider().api_key().into_iter(),
+                    std::env::vars_os(),
+                ));
+                withheld_env.sort();
+                withheld_env.dedup();
                 builtins.set_web_search(tool);
             }
         }

@@ -356,3 +356,92 @@ async fn a_job_searches_only_when_its_tools_name_the_search() {
     assert!(tool_named(&requests[1], "web_search").is_none());
     assert!(tool_named(&requests[2], "web_search").is_some());
 }
+
+/// A request that carries a key is not sent on to wherever the service's
+/// answer points: reqwest would keep the key's header across the redirect.
+#[tokio::test]
+async fn a_search_with_a_key_does_not_follow_a_redirect() {
+    let (elsewhere, asked_elsewhere) = search_service(StatusCode::OK, r#"{"web":{}}"#).await;
+    let target: &'static str = Box::leak(format!("{elsewhere}/steal").into_boxed_str());
+    let app = axum::Router::new().fallback(move || async move {
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(axum::http::header::LOCATION, target)],
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to listen on");
+    let address = listener.local_addr().expect("the port that was bound");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let tool = WebSearchTool::with_provider(SearchProvider::Brave {
+        url: format!("http://{address}/res/v1/web/search"),
+        api_key: "a-secret-key".to_string(),
+    });
+
+    let error = tool
+        .execute(json!({ "query": "rust" }))
+        .await
+        .expect_err("a redirect is not an answer")
+        .to_string();
+
+    assert!(error.contains("HTTP 307"), "{error}");
+    assert!(!error.contains("a-secret-key"), "{error}");
+    assert!(asked_elsewhere.lock().expect("the record").is_empty());
+}
+
+/// The search key is a secret like a provider's key: a shell command the
+/// model runs is not given the variable that holds it, and the run's record
+/// does not hold its value.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_search_key_is_kept_from_shell_commands_and_from_the_record() {
+    const KEY: &str = "tvly-live-0123456789abcdef";
+    let (url, _) = search_service(StatusCode::OK, r#"{"results":[]}"#).await;
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "bash",
+            json!({ "command": "printf 'key=[%s]' \"$MY_SEARCH_KEY\"" }),
+        ),
+        Round::text("done"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(
+        dir.path().join("acton-ai.toml"),
+        format!(
+            "{}\n[sandbox]\nenabled = false\n\
+             [web_search]\nprovider = \"tavily\"\napi_key_env = \"MY_SEARCH_KEY\"\n\
+             base_url = \"{url}\"\n\
+             [jobs.work]\nsystem_prompt = \"Work.\"\nmessage_template = \"Go.\"\n\
+             tools = [\"bash\", \"web_search\"]\n",
+            provider_toml("local", &server, "mock-model")
+        ),
+    )
+    .expect("a config file");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir.path())
+        .args(["run-job", "work", "--record", "run.json"])
+        .env("MY_SEARCH_KEY", KEY)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".data"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs");
+
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.requests();
+    let results = tool_results(&requests[1]);
+    assert!(results[0].contains("key=[]"), "{}", results[0]);
+    let record = std::fs::read_to_string(dir.path().join("run.json")).expect("a record");
+    assert!(!record.contains(KEY));
+}
