@@ -618,15 +618,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nextest here", is worth saving. A correction replaces the whole fact, so
   it has to keep every part that still holds, and one fact holds one thing.
   The cost of memory per request is unchanged.
-- On Unix the session database is created readable by its owner only
-  (`0600`), and so are its `-wal` and `-shm` files, the chat's log and the
-  file of what you typed. They took the mode the umask left, so a database
-  beside a config in `/tmp` or in a listable home folder let every other
-  account read whole chats and saved facts. A database, log or history file
-  that is already there and is yours loses what it gave the group and
-  others the next time it is opened. Folders acton-ai makes for these and
-  for turn records are `0700`; a folder that was already there is not
-  changed.
 - The approval question for `memory_update` names the two texts `fact was`
   and `fact will be`. It showed the old one as "the fact now reads" above
   the new one, which could be taken for the new text. The memory tools also
