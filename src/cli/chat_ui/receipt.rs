@@ -3,8 +3,10 @@
 //! The line under a finished turn says how many tools it called, how long it
 //! took, what it cost and that it was recorded. `/receipt` says the rest:
 //! which model answered, who let each tool call run, the tokens, and where
-//! the record is. Everything here is plain data taken from the turn's
-//! [`RunRecord`], so it says what the record says and nothing else.
+//! the record is. The figures are the library's [`TurnReceipt`], so they say
+//! what the record says and nothing else. The words are here, with what
+//! only this screen knows: where the record went and what the person
+//! answered when asked.
 //!
 //! A cost is shown only when the record has one, which takes a price for
 //! every provider that answered. Without one the tokens stand in its place.
@@ -15,12 +17,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::accounting::UsageSnapshot;
-
 use crate::approval::desk::Answer;
-use crate::cli::setup::Setup;
 use crate::messages::Usage;
-use crate::record::{RunRecord, ToolDecision};
+use crate::record::{DecidedCall, RunRecord, TurnReceipt};
 use crate::types::TurnId;
 
 use super::text::{count, elapsed, Line, Tone};
@@ -56,7 +55,7 @@ impl Brief {
     }
 }
 
-pub(crate) use crate::accounting::SpendSoFar as Spend;
+pub(crate) use crate::accounting::{PlanUse, SpendSoFar as Spend};
 
 impl Spend {
     /// `$0.31 of $5`, or `$0.31` without a cap. `about $0.31` when part of
@@ -70,49 +69,10 @@ impl Spend {
     }
 }
 
-/// What one provider that is a ChatGPT plan has used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlanUse {
-    /// The tokens it has used: what its cap counts when it has one, which
-    /// can be more than this chat's own, and else what this chat used.
-    pub used_tokens: u64,
-    /// The person's cap on it, in tokens, when they set one.
-    pub cap_tokens: Option<u64>,
-}
-
 /// Every provider of this chat that is a ChatGPT plan, by name.
 pub(crate) type Plans = BTreeMap<String, PlanUse>;
 
 impl PlanUse {
-    /// What each of `plans` has used, read from the books.
-    pub(crate) fn of<'a>(usage: &UsageSnapshot, plans: impl IntoIterator<Item = &'a str>) -> Plans {
-        plans
-            .into_iter()
-            .map(|name| {
-                let capped = usage
-                    .budget
-                    .as_ref()
-                    .and_then(|budget| budget.provider_tokens.get(name));
-                let used = match capped {
-                    Some(standing) => standing.spent_tokens,
-                    None => usage.provider(name).map_or(0, |provider| {
-                        acton_inference_accounting::counted_tokens(&provider.usage)
-                    }),
-                };
-                let plan = Self {
-                    used_tokens: used,
-                    cap_tokens: capped.map(|standing| standing.limit_tokens),
-                };
-                (name.to_string(), plan)
-            })
-            .collect()
-    }
-
-    /// Whether the cap is used up, so that the next request is refused.
-    pub(crate) fn at_cap(self) -> bool {
-        self.cap_tokens.is_some_and(|cap| self.used_tokens >= cap)
-    }
-
     /// `412k of 2.0M tokens`, `412k tokens` without a cap, and nothing
     /// before the first request without one.
     pub(crate) fn tokens(self) -> Option<String> {
@@ -139,103 +99,39 @@ impl PlanUse {
 /// What a ChatGPT plan is called wherever the chat names it.
 pub(crate) const PLAN: &str = "ChatGPT plan";
 
-/// One tool call of the turn, as far as who decided it goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Call {
-    id: String,
-    name: String,
-    ran: bool,
-    decided_by: String,
-}
-
-/// What one turn took.
+/// What one turn took, and what this screen knows of it besides.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Receipt {
-    turn: String,
-    requests: usize,
-    duration_ms: u64,
-    /// The model and provider behind each request, each pair once, in the
-    /// order they first answered.
-    answered_by: Vec<(String, String)>,
-    calls: Vec<Call>,
-    usage: Usage,
-    cost_microusd: Option<u64>,
+    /// What the turn's record says.
+    took: TurnReceipt,
     /// Where the record is, or why there is none.
     record: Result<PathBuf, String>,
     /// What the person answered when asked about a call, by the call's id.
     answers: Vec<(String, Answer)>,
-    /// The id of the setup each provider answered with, by the provider's
-    /// name: the one first asked, then any that took over.
-    setups: Vec<(String, String)>,
-    /// The web pages the turn drew on, and how far each was read.
-    sources: Vec<crate::tools::Source>,
 }
 
 impl Receipt {
     /// Reads a turn's receipt from its record. `written` is where the record
     /// goes, or why there is none.
     pub(crate) fn of(turn: &TurnId, record: &RunRecord, written: Result<PathBuf, String>) -> Self {
-        let mut answered_by: Vec<(String, String)> = Vec::new();
-        for round in &record.rounds {
-            let pair = (round.model.clone(), round.provider.clone());
-            // A request that never reached a model names none.
-            if !pair.0.is_empty() && !answered_by.contains(&pair) {
-                answered_by.push(pair);
-            }
-        }
         Self {
-            turn: turn.to_string(),
-            requests: record.rounds.len(),
-            duration_ms: record.duration_ms,
-            answered_by,
-            calls: record
-                .tool_calls
-                .iter()
-                .map(|call| Call {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    ran: call.decision == ToolDecision::Approved,
-                    decided_by: call.decided_by.clone(),
-                })
-                .collect(),
-            usage: record.usage,
-            cost_microusd: record.cost.map(|cost| cost.total_microusd),
+            took: TurnReceipt::of(turn, record),
             record: written,
             answers: Vec::new(),
-            setups: Vec::new(),
-            sources: crate::tools::sources_recorded(&record.tool_calls),
         }
     }
 
     /// The web pages the turn drew on, as its record has them.
     pub(crate) fn sources(&self) -> &[crate::tools::Source] {
-        &self.sources
-    }
-
-    /// Adds what the turn was made with.
-    #[must_use]
-    pub(crate) fn set_up(mut self, setups: &[Setup]) -> Self {
-        self.setups = setups
-            .iter()
-            .map(|setup| (setup.provider.clone(), setup.id.to_string()))
-            .collect();
-        self
+        &self.took.sources
     }
 
     /// A turn nothing could be recorded of, and why.
     pub(crate) fn unrecorded(turn: &TurnId, why: String) -> Self {
         Self {
-            turn: turn.to_string(),
-            requests: 0,
-            duration_ms: 0,
-            answered_by: Vec::new(),
-            calls: Vec::new(),
-            usage: Usage::default(),
-            cost_microusd: None,
+            took: TurnReceipt::empty(turn),
             record: Err(why),
             answers: Vec::new(),
-            setups: Vec::new(),
-            sources: Vec::new(),
         }
     }
 
@@ -260,13 +156,14 @@ impl Receipt {
 
     /// What the line under the turn says of it.
     pub(crate) fn brief(&self) -> Brief {
-        let tail = self.turn.len().saturating_sub(SHORT_ID);
+        let turn = self.took.turn.to_string();
+        let tail = turn.len().saturating_sub(SHORT_ID);
         Brief {
-            cost_microusd: self.cost_microusd,
+            cost_microusd: self.took.cost_microusd,
             recorded: self
                 .record
                 .is_ok()
-                .then(|| self.turn.get(tail..).unwrap_or(&self.turn).to_string()),
+                .then(|| turn.get(tail..).unwrap_or(&turn).to_string()),
         }
     }
 
@@ -276,43 +173,33 @@ impl Receipt {
         self.lines_from(spend, plans, dirs::home_dir())
     }
 
-    /// The plan that answered this turn, when every provider that answered
-    /// is one. `None` for a turn a priced or unpriced provider had a part
-    /// in: its cost is then a matter of prices.
-    fn on_plan(&self, plans: &Plans) -> Option<PlanUse> {
-        let mut answered = self.answered_by.iter().map(|(_, provider)| provider);
-        let first = plans.get(answered.next()?)?;
-        answered
-            .all(|provider| plans.contains_key(provider))
-            .then_some(*first)
-    }
-
     /// [`lines`](Self::lines), with the home directory that paths are
     /// shortened against.
     fn lines_from(&self, spend: Option<Spend>, plans: &Plans, home: Option<PathBuf>) -> Vec<Line> {
-        let mut head = Line::plain("  ").with(Tone::Strong, self.turn.clone());
-        let requests = match self.requests {
+        let mut head = Line::plain("  ").with(Tone::Strong, self.took.turn.to_string());
+        let requests = match self.took.requests {
             1 => "1 request".to_string(),
             n => format!("{n} requests"),
         };
         head.push(
             Tone::Dim,
-            format!(" · {requests} · {}", elapsed(self.duration_ms / 1_000)),
+            format!(" · {requests} · {}", elapsed(self.took.duration_ms / 1_000)),
         );
         let mut lines = vec![head];
 
-        for (index, (model, provider)) in self.answered_by.iter().enumerate() {
+        for (index, by) in self.took.answered_by.iter().enumerate() {
             lines.push(row(
                 if index == 0 { "model" } else { "" },
-                Line::plain(model.clone()).with(Tone::Dim, format!(" from provider {provider}")),
+                Line::plain(by.model.clone())
+                    .with(Tone::Dim, format!(" from provider {}", by.provider)),
             ));
         }
-        for (index, (provider, id)) in self.setups.iter().enumerate() {
-            let mut said = Line::plain(id.clone());
+        for (index, setup) in self.took.setups.iter().enumerate() {
+            let mut said = Line::plain(setup.id().to_string());
             // The first is the turn's own. Another is a provider's that
             // took over, and is told apart by its name.
             if index > 0 {
-                said.push(Tone::Dim, format!(" for provider {provider}"));
+                said.push(Tone::Dim, format!(" for provider {}", setup.provider()));
             }
             lines.push(row(if index == 0 { "setup" } else { "" }, said));
         }
@@ -322,10 +209,10 @@ impl Receipt {
                 Line::plain(tools).with(Tone::Dim, format!("  {who}")),
             ));
         }
-        if !self.usage.is_empty() {
-            lines.push(row("tokens", Line::plain(tokens(&self.usage))));
+        if !self.took.usage.is_empty() {
+            lines.push(row("tokens", Line::plain(tokens(&self.took.usage))));
         }
-        match (self.cost_microusd, self.usage.is_empty()) {
+        match (self.took.cost_microusd, self.took.usage.is_empty()) {
             (Some(cost), _) => {
                 let mut said = Line::plain(usd(cost));
                 said.push(Tone::Dim, " at the prices in your config");
@@ -338,7 +225,7 @@ impl Receipt {
                 }
                 lines.push(row("cost", said));
             }
-            (None, false) => match self.on_plan(plans) {
+            (None, false) => match self.took.on_plan(plans) {
                 // A plan has no price to be missing. What it has used in
                 // all is said in tokens, against the cap when there is one.
                 Some(plan) => {
@@ -385,7 +272,7 @@ impl Receipt {
             }
             Err(why) => lines.push(row("record", Line::dim(format!("none: {why}")))),
         }
-        lines.extend(super::sources::lines(&self.sources));
+        lines.extend(super::sources::lines(&self.took.sources));
         lines
     }
 
@@ -393,7 +280,7 @@ impl Receipt {
     /// the tools it decided on, in the order each decider first decided.
     fn decisions(&self) -> Vec<(String, String)> {
         let mut groups: Vec<(String, Vec<(String, usize)>)> = Vec::new();
-        for call in &self.calls {
+        for call in &self.took.calls {
             let who = self.decider(call);
             let at = match groups.iter().position(|(known, _)| *known == who) {
                 Some(at) => at,
@@ -427,7 +314,7 @@ impl Receipt {
     ///
     /// The record names the part of the policy that decided. Only the screen
     /// knows which calls the person was asked about, and what they said.
-    fn decider(&self, call: &Call) -> String {
+    fn decider(&self, call: &DecidedCall) -> String {
         let asked = self
             .answers
             .iter()
@@ -545,36 +432,48 @@ fn round_usd(microusd: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::{AnsweredBy, Setup};
 
     fn receipt(calls: &[(&str, &str, bool, &str)]) -> Receipt {
+        let turn = TurnId::parse("turn_01maqgm5z0e9nv59tdwh9edd1r").expect("a turn's id");
+        let mut took = TurnReceipt::empty(&turn);
+        took.requests = 4;
+        took.duration_ms = 38_400;
+        took.answered_by = vec![AnsweredBy {
+            model: "sonnet".to_string(),
+            provider: "claude".to_string(),
+        }];
+        took.calls = calls
+            .iter()
+            .map(|(id, name, ran, decided_by)| DecidedCall {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+                ran: *ran,
+                decided_by: (*decided_by).to_string(),
+            })
+            .collect();
+        took.usage = Usage {
+            input_tokens: 14_210,
+            output_tokens: 1_932,
+            ..Usage::default()
+        };
+        took.cost_microusd = Some(41_300);
+        took.setups = vec![setup("setup_4yctm7dkwra53rjf4j5rtbpvdw", "claude")];
         Receipt {
-            turn: "turn_01maqgm5z0e9nv59tdwh9edd1r".to_string(),
-            requests: 4,
-            duration_ms: 38_400,
-            answered_by: vec![("sonnet".to_string(), "claude".to_string())],
-            calls: calls
-                .iter()
-                .map(|(id, name, ran, decided_by)| Call {
-                    id: (*id).to_string(),
-                    name: (*name).to_string(),
-                    ran: *ran,
-                    decided_by: (*decided_by).to_string(),
-                })
-                .collect(),
-            usage: Usage {
-                input_tokens: 14_210,
-                output_tokens: 1_932,
-                ..Usage::default()
-            },
-            cost_microusd: Some(41_300),
+            took,
             record: Ok(turns().join("turn_01maqgm5z0e9nv59tdwh9edd1r.json")),
             answers: Vec::new(),
-            setups: vec![(
-                "claude".to_string(),
-                "setup_4yctm7dkwra53rjf4j5rtbpvdw".to_string(),
-            )],
-            sources: Vec::new(),
         }
+    }
+
+    /// A setup as a record holds it.
+    fn setup(id: &str, provider: &str) -> Setup {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "provider": provider,
+            "parts": {}
+        }))
+        .expect("a setup")
     }
 
     /// A home directory, written as the system the tests run on writes one.
@@ -661,7 +560,7 @@ mod tests {
         );
 
         let mut unpriced = receipt(&[]);
-        unpriced.cost_microusd = None;
+        unpriced.took.cost_microusd = None;
         assert_eq!(
             unpriced
                 .brief()
@@ -720,10 +619,10 @@ mod tests {
         // A provider that took over has a setup of its own, told apart
         // by the provider's name.
         let mut failed_over = receipt.clone();
-        failed_over.setups.push((
-            "backup".to_string(),
-            "setup_5h3q0c2n8x9j7m4k6t1v0w2y3z".to_string(),
-        ));
+        failed_over
+            .took
+            .setups
+            .push(setup("setup_5h3q0c2n8x9j7m4k6t1v0w2y3z", "backup"));
         let lines = text(&failed_over.lines_from(None, &Plans::new(), Some(home())));
         assert_eq!(
             lines[2..4],
@@ -748,7 +647,7 @@ mod tests {
     #[test]
     fn a_turn_without_a_price_says_so_and_shows_no_dollars() {
         let mut receipt = receipt(&[]);
-        receipt.cost_microusd = None;
+        receipt.took.cost_microusd = None;
         let lines = text(&receipt.lines(None, &Plans::new()));
         assert!(
             lines.contains(
@@ -801,76 +700,9 @@ mod tests {
     }
 
     #[test]
-    fn what_a_plan_used_is_what_its_cap_counts_or_else_what_this_chat_used() {
-        use crate::accounting::{BudgetStatus, ProviderUsage, TokenStatus};
-
-        let mut usage = UsageSnapshot {
-            totals: Usage::default(),
-            requests: 2,
-            cost: None,
-            providers: BTreeMap::new(),
-            budget: None,
-            estimated_requests: 0,
-            carried: crate::accounting::SpendCarried::default(),
-            counted_microusd: 0,
-            unpriced: Vec::new(),
-        };
-        usage.providers.insert(
-            "plan".to_string(),
-            ProviderUsage {
-                usage: Usage {
-                    input_tokens: 900,
-                    output_tokens: 100,
-                    cache_read_tokens: 50,
-                    ..Usage::default()
-                },
-                requests: 2,
-                ..ProviderUsage::default()
-            },
-        );
-
-        // No cap: every token this chat's requests reported.
-        let plans = PlanUse::of(&usage, ["plan", "unused"]);
-        assert_eq!(
-            plans["plan"],
-            PlanUse {
-                used_tokens: 1_050,
-                cap_tokens: None
-            }
-        );
-        assert_eq!(
-            plans["unused"],
-            PlanUse {
-                used_tokens: 0,
-                cap_tokens: None
-            }
-        );
-        // A provider that is no plan is not in it, whatever it used.
-        assert_eq!(plans.len(), 2);
-
-        // A cap that outlives the process has counted more than this chat.
-        let mut budget = BudgetStatus::default();
-        budget.provider_tokens.insert(
-            "plan".to_string(),
-            TokenStatus {
-                limit_tokens: 2_000_000,
-                spent_tokens: 700_000,
-            },
-        );
-        usage.budget = Some(budget);
-        assert_eq!(
-            PlanUse::of(&usage, ["plan"])["plan"],
-            PlanUse {
-                used_tokens: 700_000,
-                cap_tokens: Some(2_000_000)
-            }
-        );
-    }
-
-    #[test]
     fn a_turn_on_a_plan_says_so_where_a_cost_would_be() {
         let mut receipt = receipt(&[]);
-        receipt.cost_microusd = None;
+        receipt.took.cost_microusd = None;
 
         let lines = text(&receipt.lines(None, &plan(412_000, Some(2_000_000))));
         let at = lines
@@ -895,9 +727,10 @@ mod tests {
         );
 
         // A turn another provider had a part in is a matter of prices.
-        receipt
-            .answered_by
-            .push(("m".to_string(), "local".to_string()));
+        receipt.took.answered_by.push(AnsweredBy {
+            model: "m".to_string(),
+            provider: "local".to_string(),
+        });
         let lines = text(&receipt.lines(None, &plan(412_000, None)));
         assert!(
             lines
