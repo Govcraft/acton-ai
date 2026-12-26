@@ -304,6 +304,8 @@ pub(crate) struct ActonAIInner {
     /// `None` is what lets the prompt loop skip the gate entirely rather than
     /// consult an empty policy on every call — the same shape `budget` uses.
     pub(crate) tool_policy: Option<crate::policy::ToolPolicy>,
+    /// Who rules on a tool call, as launch resolved it.
+    pub(crate) approval_in_force: crate::safe_defaults::ApprovalInForce,
     /// Handle to the audit log, when a trail was configured.
     pub(crate) audit: Option<ActorHandle>,
     /// The checkpoint store and resume policy, when checkpointing was
@@ -1308,6 +1310,16 @@ impl ActonAI {
             .map(|factory| crate::tools::sandbox::SandboxedExecution::new(Arc::clone(factory)))
     }
 
+    /// Who rules on a tool call before it runs, as launch resolved it from
+    /// the builder and the configuration.
+    ///
+    /// An application shows this so a person knows whether they will be
+    /// asked. For the sandbox, see [`sandbox_config`](Self::sandbox_config).
+    #[must_use]
+    pub fn approval_in_force(&self) -> crate::safe_defaults::ApprovalInForce {
+        self.inner.approval_in_force
+    }
+
     /// Returns the sandbox configuration this runtime is enforcing.
     ///
     /// `Some` exactly when [`sandboxed_execution`](Self::sandboxed_execution)
@@ -2089,6 +2101,11 @@ pub struct ActonAIBuilder {
     /// The approval hook, which has no TOML form and so is always the
     /// builder's. Attached to whichever policy resolves.
     tool_approval_hook: Option<Arc<dyn crate::policy::ApprovalHookFn>>,
+    /// Who rules on a call under
+    /// [`with_safe_defaults`](Self::with_safe_defaults). Kept until launch,
+    /// because whether anyone is asked depends on the tool policy that
+    /// wins, and a later builder call can still change which one does.
+    pub(crate) safe_approval: Option<crate::safe_defaults::Approval>,
     /// Audit settings set programmatically with [`audit`](Self::audit).
     audit: Option<crate::audit::AuditConfig>,
     /// The `[audit]` section, used only when the builder sets none.
@@ -3752,6 +3769,12 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Whether a sandbox has been set on this builder.
+    #[must_use]
+    pub(crate) fn has_sandbox(&self) -> bool {
+        !matches!(self.sandbox_mode, SandboxMode::None)
+    }
+
     /// Enables the [`ProcessSandbox`](crate::tools::sandbox::ProcessSandbox)
     /// with a custom configuration.
     ///
@@ -3926,7 +3949,7 @@ impl ActonAIBuilder {
         // enforcing anything in the meantime. `resolve_audit` also creates the
         // trail's directory, so an unwritable path fails the launch rather
         // than silently dropping every entry.
-        let tool_policy = self.resolve_tool_policy()?;
+        let (tool_policy, approval_in_force) = self.resolve_tool_policy()?;
         let audit_config = self.resolve_audit()?;
         let checkpoint_config = self.resolve_checkpoint();
 
@@ -4075,6 +4098,12 @@ impl ActonAIBuilder {
                         reason: format!("failed to initialize process sandbox: {err}"),
                     })
                 })?;
+                if factory.lacks_child_guard() {
+                    return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
+                        field: "sandbox".to_string(),
+                        reason: crate::tools::sandbox::process::runner::GUARD_MISSING.to_string(),
+                    }));
+                }
                 tracing::info!(
                     exe = %factory.exe().display(),
                     "process sandbox factory initialized"
@@ -4373,6 +4402,7 @@ impl ActonAIBuilder {
                 clock,
                 introspection,
                 tool_policy,
+                approval_in_force,
                 audit,
                 audit_config,
                 checkpoint,
@@ -4537,7 +4567,17 @@ impl ActonAIBuilder {
     /// rules and a builder that sets a hook are describing two halves of one
     /// policy rather than competing for the same slot. A hook with no rules
     /// at all is still a policy — every call goes to the callback.
-    fn resolve_tool_policy(&mut self) -> Result<Option<crate::policy::ToolPolicy>, ActonAIError> {
+    fn resolve_tool_policy(
+        &mut self,
+    ) -> Result<
+        (
+            Option<crate::policy::ToolPolicy>,
+            crate::safe_defaults::ApprovalInForce,
+        ),
+        ActonAIError,
+    > {
+        use crate::safe_defaults::{Approval, ApprovalInForce};
+
         let rules = match self.tool_policy.take() {
             Some(policy) => Some(policy),
             None => self
@@ -4547,21 +4587,38 @@ impl ActonAIBuilder {
                 .transpose()?,
         };
 
-        let hook = self.tool_approval_hook.take();
+        // Decided here, from the rules that won. An allowlist is approval
+        // in writing only if it is the one in force: a list in the file
+        // that a builder policy replaced approves nothing.
+        let has_allowlist = rules
+            .as_ref()
+            .is_some_and(|policy| policy.allowlist().is_some());
+        let (hook, in_force) = match (self.tool_approval_hook.take(), self.safe_approval.take()) {
+            (Some(hook), _) => (Some(hook), ApprovalInForce::Asked),
+            (None, Some(_)) if has_allowlist => (None, ApprovalInForce::Allowlist),
+            (None, Some(Approval::Ask(hook))) => (Some(hook), ApprovalInForce::Asked),
+            (None, Some(Approval::Refuse)) => (
+                Some(Arc::new(crate::safe_defaults::refuse_changes)
+                    as Arc<dyn crate::policy::ApprovalHookFn>),
+                ApprovalInForce::ChangesRefused,
+            ),
+            (None, Some(Approval::Everything) | None) => (None, ApprovalInForce::NotAsked),
+        };
 
-        match (rules, hook) {
+        let policy = match (rules, hook) {
             (Some(mut policy), Some(hook)) => {
                 policy.set_hook(hook);
-                Ok(Some(policy))
+                Some(policy)
             }
-            (Some(policy), None) => Ok(Some(policy)),
+            (Some(policy), None) => Some(policy),
             (None, Some(hook)) => {
                 let mut policy = crate::policy::ToolPolicy::new();
                 policy.set_hook(hook);
-                Ok(Some(policy))
+                Some(policy)
             }
-            (None, None) => Ok(None),
-        }
+            (None, None) => None,
+        };
+        Ok((policy, in_force))
     }
 
     /// Resolves the effective audit settings: builder first, then `[audit]`

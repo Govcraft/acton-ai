@@ -67,6 +67,7 @@
 pub mod accounting;
 pub mod actor_host;
 pub mod agent;
+pub mod approval;
 pub mod audit;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub mod chatgpt;
@@ -90,6 +91,7 @@ pub mod messages;
 pub mod policy;
 pub mod prompt;
 pub mod record;
+pub mod safe_defaults;
 pub use prompt::portable;
 pub mod stream;
 pub mod telemetry;

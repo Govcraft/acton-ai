@@ -165,7 +165,8 @@ pub(super) fn connect(
         updates: sender,
         wants_tokens: callbacks.on_token.is_some()
             || callbacks.token_target.is_some()
-            || callbacks.report_to.is_some(),
+            || callbacks.report_to.is_some()
+            || callbacks.heard.is_some(),
         watched_tools: tool_callbacks.keys().cloned().collect(),
     };
     let listener = Listener {
@@ -194,6 +195,11 @@ impl Listener {
                 Update::Token(text) => {
                     if let Some(callback) = &mut self.callbacks.on_token {
                         callback.get_mut()(&text);
+                    }
+                    // First, so the copy never lacks a token an actor was
+                    // sent.
+                    if let Some(heard) = &self.callbacks.heard {
+                        let _ = heard.send(text.clone());
                     }
                     if let Some(target) = &self.callbacks.token_target {
                         target

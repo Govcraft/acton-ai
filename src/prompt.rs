@@ -90,6 +90,19 @@ use tool_call::ToolOutcome;
 use turn::Prepared;
 pub(crate) use turn::{quiesce, start_turns};
 
+/// Where a turn's tokens collect when it was asked to keep them.
+pub(crate) type Heard = tokio::sync::mpsc::UnboundedReceiver<String>;
+
+/// Everything a turn streamed, in order. Call it once the turn's future has
+/// returned or been dropped: nothing more is added after that.
+pub(crate) fn streamed(heard: &mut Heard) -> String {
+    let mut text = String::new();
+    while let Ok(token) = heard.try_recv() {
+        text.push_str(&token);
+    }
+    text
+}
+
 /// Framework fallback for the agentic tool-call loop.
 ///
 /// Used when neither a `[defaults]` TOML block nor a builder override
@@ -453,6 +466,9 @@ struct StreamCallbacks {
     /// The actor the turn reports to: sent every token, and the reason to
     /// stop once it has gone.
     report_to: Option<ActorHandle>,
+    /// Takes a copy of every token, for whoever will want to say what a
+    /// turn had streamed when it was stopped.
+    heard: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 /// A fluent builder for constructing and sending LLM prompts.
@@ -1669,6 +1685,14 @@ impl PromptBuilder {
         self.hand_over().await?.listen().await
     }
 
+    /// Has the turn keep a copy of every token it streams, and returns
+    /// where they collect. Read it with [`streamed`] once the turn is over.
+    pub(crate) fn hearing(mut self) -> (Self, Heard) {
+        let (heard, tokens) = tokio::sync::mpsc::unbounded_channel();
+        self.callbacks.heard = Some(heard);
+        (self, tokens)
+    }
+
     /// Gives the turn to the supervisor and returns the caller's end of it.
     ///
     /// The supervisor knows the turn by its id once this returns, so a
@@ -1725,7 +1749,8 @@ impl PromptBuilder {
         }
         let turn_id = self.turn_id.get_or_insert_with(TurnId::new).clone();
         let turns = self.runtime.inner.turns.clone();
-        let listener = self.hand_over().await?;
+        let (turn, mut heard) = self.hearing();
+        let listener = turn.hand_over().await?;
 
         let ended = turn_id.clone();
         let report = async move {
@@ -1739,7 +1764,8 @@ impl PromptBuilder {
                     )))
                 })
                 .map(|(response, _)| response);
-            receiver.send(TurnEnded::new(ended, result)).await;
+            let ended = TurnEnded::new(ended, result).with_partial(streamed(&mut heard));
+            receiver.send(ended).await;
         };
         // Tracked by the supervisor, which ends every turn before it stops,
         // so this never outlives the runtime.

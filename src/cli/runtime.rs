@@ -29,7 +29,7 @@ use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
 use crate::memory::PersistenceConfig;
-use crate::tools::builtins::BuiltinTools;
+use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -249,17 +249,21 @@ impl CliRuntime {
                 .as_ref()
                 .is_some_and(|policy| policy.allow.is_some()),
         );
-        builder = builder.apply_config(config)?;
-        builder = builder.workspace(&trust.workspace);
-        if sandboxed_by_default {
-            builder = builder.with_process_sandbox_config(crate::cli::trust::default_sandbox());
-        }
-        if let Some(approvals) = &approvals {
-            let approvals = approvals.clone();
-            builder = builder.on_tool_approval(move |invocation| {
+        let mut defaults = SafeDefaults::new(&trust.workspace);
+        defaults = match &approvals {
+            Some(approvals) => {
                 let approvals = approvals.clone();
-                async move { approvals.decide(invocation).await }
-            });
+                defaults.ask(move |invocation| {
+                    let approvals = approvals.clone();
+                    async move { approvals.decide(invocation).await }
+                })
+            }
+            // Approved in writing: by `--approval auto`, an allowlist in the
+            // config, or a job's own list of tools.
+            None => defaults.approve_everything(),
+        };
+        if let Some(names) = tools {
+            defaults = defaults.builtin_tools(names.iter().copied());
         }
         tracing::info!(
             workspace = %trust.workspace.display(),
@@ -267,22 +271,13 @@ impl CliRuntime {
             sandbox_default = sandboxed_by_default,
             "trust settings",
         );
+        // One call, the same one an application makes: the config, the
+        // workspace, the sandbox, approval, then the built-in tools.
+        builder = builder.with_safe_defaults(config, defaults)?;
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
         }
-
-        builder = if let Some(names) = tools {
-            let mut builtins = BuiltinTools::available();
-            builtins.retain(|name| names.contains(name));
-            if builtins.is_empty() {
-                builder
-            } else {
-                builder.with_builtin_tools(&builtins)
-            }
-        } else {
-            builder.with_builtins()
-        };
 
         // Unconditional, and not something the config file can switch off: the
         // alternative to draining on SIGTERM is dying mid-turn, and a turn that

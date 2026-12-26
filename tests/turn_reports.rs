@@ -32,6 +32,7 @@ enum Seen {
     Ended {
         turn_id: TurnId,
         result: Result<CollectedResponse, ActonAIError>,
+        partial: Option<String>,
         /// The conversation's history as the handler found it.
         history: Vec<Message>,
     },
@@ -87,6 +88,7 @@ async fn session(
         actor.model.saw(Seen::Ended {
             turn_id: ended.turn_id.clone(),
             result: ended.result.clone(),
+            partial: ended.partial.clone(),
             history,
         });
     });
@@ -127,6 +129,7 @@ async fn until_ended(
                 turn_id,
                 result,
                 history,
+                ..
             } if &turn_id == turn => return (text, result, history),
             _ => {}
         }
@@ -477,6 +480,91 @@ async fn a_turn_cannot_be_started_with_nobody_to_report_to() {
     conv.sync().await.expect("synced");
     assert!(conv.is_empty(), "nothing joined the history");
     assert_eq!(server.request_count(), 0);
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// Reads on until `turn` has ended. Returns the tokens the session was sent
+/// and the ending's `partial`.
+async fn tokens_and_partial(
+    log: &mut mpsc::UnboundedReceiver<Seen>,
+    turn: &TurnId,
+) -> (String, Option<String>) {
+    let mut text = String::new();
+    loop {
+        match next(log).await {
+            Seen::Token(turn_id, token) if &turn_id == turn => text.push_str(&token),
+            Seen::Ended {
+                turn_id, partial, ..
+            } if &turn_id == turn => return (text, partial),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_turn_says_what_it_had_streamed() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-partial").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+
+    for round in 0..2 {
+        let turn = if round == 0 {
+            conv.start("Go on.", TurnOptions::new().report_to(&session))
+                .await
+                .expect("started")
+        } else {
+            ai.prompt("Go on.")
+                .report_to(&session)
+                .start()
+                .await
+                .expect("started")
+        };
+        let mut shown = String::new();
+        while shown.matches("word").count() < 3 {
+            if let Seen::Token(turn_id, token) = next(&mut log).await {
+                assert_eq!(turn_id, turn);
+                shown.push_str(&token);
+            }
+        }
+        ai.cancel_turn(&turn).await;
+        let (more, partial) = tokens_and_partial(&mut log, &turn).await;
+        shown.push_str(&more);
+
+        let partial = partial.expect("a turn stopped mid-answer says what it streamed");
+        assert!(
+            partial.starts_with(&shown),
+            "round {round}: every token shown is in it: shown {shown:?}, partial {partial:?}"
+        );
+        assert!(partial.starts_with("word1 word2 word3"), "{partial:?}");
+        assert!(!partial.contains("word40"), "it was stopped before the end");
+    }
+
+    // The history holds whole answers only.
+    conv.sync().await.expect("synced");
+    assert_eq!(roles(&conv.history()), [MessageRole::User]);
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_turn_that_answers_and_one_stopped_before_a_token_have_no_partial() {
+    let server = MockServer::start_looping(vec![Round::text("Whole."), slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-no-partial").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+    let options = || TurnOptions::new().report_to(&session);
+
+    let answered = conv.start("One.", options()).await.expect("started");
+    assert_eq!(tokens_and_partial(&mut log, &answered).await.1, None);
+
+    let running = conv.start("Two.", options()).await.expect("started");
+    let waiting = conv.start("Three.", options()).await.expect("started");
+    ai.cancel_turn(&waiting).await;
+    assert_eq!(tokens_and_partial(&mut log, &waiting).await.1, None);
+    ai.cancel_turn(&running).await;
+    let _ = tokens_and_partial(&mut log, &running).await;
 
     ai.shutdown().await.expect("shutdown");
 }

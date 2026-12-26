@@ -57,6 +57,9 @@ fn launching_and_a_turn_fit_on_the_smallest_main_stack() {
 /// is a failing test here, with room left, and not a crash on one platform.
 #[test]
 fn a_run_of_the_command_line_fits_in_a_quarter_of_its_stack() {
+    // The command line's `main` makes this call first, and launch needs it.
+    // It returns at once here: this test never starts a sandbox child.
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
     let dir = tempfile::tempdir().expect("a directory");
     let config = dir.path().join("acton-ai.toml");
 
