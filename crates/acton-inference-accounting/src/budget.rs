@@ -105,6 +105,8 @@ impl std::error::Error for BudgetError {}
 pub struct Budget {
     total_usd: Option<f64>,
     providers: BTreeMap<String, f64>,
+    /// Caps counted in tokens, for providers whose usage has no price.
+    provider_tokens: BTreeMap<String, u64>,
     warn_at_percent: u8,
     allow_unpriced: bool,
 }
@@ -123,6 +125,7 @@ impl Budget {
         Self {
             total_usd: Some(dollars),
             providers: BTreeMap::new(),
+            provider_tokens: BTreeMap::new(),
             warn_at_percent: DEFAULT_WARN_AT_PERCENT,
             allow_unpriced: false,
         }
@@ -149,9 +152,39 @@ impl Budget {
         Self {
             total_usd: None,
             providers,
+            provider_tokens: BTreeMap::new(),
             warn_at_percent: DEFAULT_WARN_AT_PERCENT,
             allow_unpriced: false,
         }
+    }
+
+    /// A cap on one provider counted in tokens, with no dollar ceiling.
+    ///
+    /// For a provider whose usage has no price, such as a subscription plan.
+    /// See [`Budget::provider_tokens`].
+    #[must_use]
+    pub fn for_provider_tokens(name: impl Into<String>, tokens: u64) -> Self {
+        let mut provider_tokens = BTreeMap::new();
+        provider_tokens.insert(name.into(), tokens);
+        Self {
+            total_usd: None,
+            providers: BTreeMap::new(),
+            provider_tokens,
+            warn_at_percent: DEFAULT_WARN_AT_PERCENT,
+            allow_unpriced: false,
+        }
+    }
+
+    /// Caps one provider at `tokens`, counted from the usage it reports:
+    /// input, cached input and output together.
+    ///
+    /// This is the cap for a provider with no price, where a dollar cap
+    /// would never be reached. Such a provider no longer counts as a blind
+    /// spot, and the dollar caps keep covering the priced providers only.
+    #[must_use]
+    pub fn provider_tokens(mut self, name: impl Into<String>, tokens: u64) -> Self {
+        self.provider_tokens.insert(name.into(), tokens);
+        self
     }
 
     /// Sets (or replaces) the process-wide cap.
@@ -261,7 +294,7 @@ impl Budget {
             providers.insert(name.clone(), validated_microusd(&field, *dollars)?);
         }
 
-        if total_microusd.is_none() && providers.is_empty() {
+        if total_microusd.is_none() && providers.is_empty() && self.provider_tokens.is_empty() {
             return Err(BudgetError::configuration(
                 "budget",
                 "a budget with no cap limits nothing; set total_usd, or at least one \
@@ -272,6 +305,7 @@ impl Budget {
         Ok(BudgetConfig {
             total_microusd,
             providers,
+            provider_tokens: self.provider_tokens.clone(),
             warn_at_percent: self.warn_at_percent,
             allow_unpriced: self.allow_unpriced,
         })
@@ -322,11 +356,30 @@ fn validated_microusd(field: &str, dollars: f64) -> Result<u64, BudgetError> {
 pub struct BudgetConfig {
     total_microusd: Option<u64>,
     providers: BTreeMap<String, u64>,
+    provider_tokens: BTreeMap<String, u64>,
     warn_at_percent: u8,
     allow_unpriced: bool,
 }
 
 impl BudgetConfig {
+    /// The token cap on `provider`, if it has one.
+    #[must_use]
+    pub fn provider_token_limit(&self, provider: &str) -> Option<u64> {
+        self.provider_tokens.get(provider).copied()
+    }
+
+    /// The providers that have a token cap, in name order.
+    pub fn token_capped_providers(&self) -> impl Iterator<Item = &str> {
+        self.provider_tokens.keys().map(String::as_str)
+    }
+
+    /// Whether any cap is counted in dollars. Without one, no provider
+    /// needs a price.
+    #[must_use]
+    pub fn has_dollar_cap(&self) -> bool {
+        self.total_microusd.is_some() || !self.providers.is_empty()
+    }
+
     /// The process-wide cap, when one is set.
     #[must_use]
     pub fn total_microusd(&self) -> Option<u64> {
@@ -374,6 +427,19 @@ pub struct Spend {
     by_provider: BTreeMap<String, u64>,
     /// Providers that recorded usage no pricing could be found for, sorted.
     unpriced: Vec<String>,
+    /// Tokens counted per provider, priced or not. See [`counted_tokens`].
+    tokens: BTreeMap<String, u64>,
+}
+
+/// The tokens a report counts for against a token cap: input, cached input
+/// read and written, and output. Reasoning is already part of the output.
+#[must_use]
+pub fn counted_tokens(usage: &Usage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_creation_tokens)
+        .saturating_add(usage.output_tokens)
 }
 
 impl Spend {
@@ -390,6 +456,10 @@ impl Spend {
         }
         let mut spend = Self::default();
         for (name, usage) in totals {
+            let tokens = counted_tokens(&usage);
+            if tokens > 0 {
+                spend.tokens.insert(name.to_owned(), tokens);
+            }
             match pricing.cost_for(name, &usage) {
                 Some(cost) => {
                     spend
@@ -442,6 +512,37 @@ impl Spend {
     pub fn for_provider(&self, provider: &str) -> u64 {
         self.by_provider.get(provider).copied().unwrap_or(0)
     }
+
+    /// Adds the tokens counted per provider to a snapshot built from a
+    /// ledger. Amounts for one provider add up.
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: impl IntoIterator<Item = (String, u64)>) -> Self {
+        for (name, count) in tokens {
+            let slot = self.tokens.entry(name).or_default();
+            *slot = slot.saturating_add(count);
+        }
+        self
+    }
+
+    /// Tokens counted for `provider`, or zero if it reported none.
+    #[must_use]
+    pub fn tokens_for(&self, provider: &str) -> u64 {
+        self.tokens.get(provider).copied().unwrap_or(0)
+    }
+
+    /// The providers whose unpriced usage no cap of `config` covers: those
+    /// with no token cap, while a dollar cap exists to be blind to them.
+    #[must_use]
+    pub fn uncovered(&self, config: &BudgetConfig) -> Vec<String> {
+        if !config.has_dollar_cap() {
+            return Vec::new();
+        }
+        self.unpriced
+            .iter()
+            .filter(|name| config.provider_token_limit(name).is_none())
+            .cloned()
+            .collect()
+    }
 }
 
 // =============================================================================
@@ -486,6 +587,26 @@ pub enum BudgetDecision {
         /// The most this request could cost, in micro-USD.
         request_microusd: u64,
     },
+    /// A provider's token cap is spent.
+    TokensSpent {
+        /// The provider the cap is on.
+        provider: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted so far.
+        spent_tokens: u64,
+    },
+    /// The request could take a provider past its token cap.
+    TokensWouldExceed {
+        /// The provider the cap is on.
+        provider: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted, plus those set aside for requests in flight.
+        committed_tokens: u64,
+        /// The most this request can use.
+        request_tokens: u64,
+    },
     /// The budget keeps a ledger file and a write to it failed, so spend
     /// would be forgotten by the next process. [`decide`] never returns
     /// this; whoever owns the file does.
@@ -503,10 +624,22 @@ pub enum BudgetDecision {
 /// both a provider cap and the total cap are breached, the provider one is
 /// reported, because that is the knob that has to change.
 pub fn decide(config: &BudgetConfig, spend: &Spend, provider: &str) -> BudgetDecision {
-    if !config.allow_unpriced && !spend.unpriced.is_empty() {
-        return BudgetDecision::Unpriced {
-            providers: spend.unpriced.clone(),
-        };
+    if !config.allow_unpriced {
+        let providers = spend.uncovered(config);
+        if !providers.is_empty() {
+            return BudgetDecision::Unpriced { providers };
+        }
+    }
+
+    if let Some(limit) = config.provider_token_limit(provider) {
+        let spent = spend.tokens_for(provider);
+        if spent >= limit {
+            return BudgetDecision::TokensSpent {
+                provider: provider.to_string(),
+                limit_tokens: limit,
+                spent_tokens: spent,
+            };
+        }
     }
 
     if let Some(limit) = config.provider_limit(provider) {
@@ -580,6 +713,28 @@ pub enum BudgetEvent {
         /// Spend in that scope, in micro-USD.
         spent_microusd: u64,
     },
+    /// A provider's counted tokens crossed the warning threshold of its
+    /// token cap.
+    TokenThresholdCrossed {
+        /// The provider the cap is on.
+        scope: BudgetScope,
+        /// Percentage of the cap now used, floored.
+        percent_used: u32,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted so far.
+        spent_tokens: u64,
+    },
+    /// A provider's counted tokens reached or passed its token cap. Further
+    /// requests to it are refused.
+    TokensExceeded {
+        /// The provider the cap is on.
+        scope: BudgetScope,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted so far.
+        spent_tokens: u64,
+    },
 }
 
 impl BudgetEvent {
@@ -587,7 +742,10 @@ impl BudgetEvent {
     #[must_use]
     pub fn scope(&self) -> &BudgetScope {
         match self {
-            Self::ThresholdCrossed { scope, .. } | Self::Exceeded { scope, .. } => scope,
+            Self::ThresholdCrossed { scope, .. }
+            | Self::Exceeded { scope, .. }
+            | Self::TokenThresholdCrossed { scope, .. }
+            | Self::TokensExceeded { scope, .. } => scope,
         }
     }
 }
@@ -615,6 +773,23 @@ impl fmt::Display for BudgetEvent {
                 "{scope} budget exceeded: {} of {}",
                 Usd::from_microusd(*spent_microusd),
                 Usd::from_microusd(*limit_microusd)
+            ),
+            Self::TokenThresholdCrossed {
+                scope,
+                percent_used,
+                limit_tokens,
+                spent_tokens,
+            } => write!(
+                f,
+                "{scope} token cap at {percent_used}%: {spent_tokens} of {limit_tokens} tokens"
+            ),
+            Self::TokensExceeded {
+                scope,
+                limit_tokens,
+                spent_tokens,
+            } => write!(
+                f,
+                "{scope} token cap reached: {spent_tokens} of {limit_tokens} tokens"
             ),
         }
     }
@@ -661,6 +836,29 @@ pub fn crossings(config: &BudgetConfig, before: &Spend, after: &Spend) -> Vec<Bu
             config.warn_at_percent,
             &mut events,
         );
+    }
+
+    for (name, limit) in &config.provider_tokens {
+        let scope = BudgetScope::Provider(name.clone());
+        let before_percent = percent_used(before.tokens_for(name), *limit);
+        let spent = after.tokens_for(name);
+        let after_percent = percent_used(spent, *limit);
+        let warn = u32::from(config.warn_at_percent);
+        if warn > 0 && before_percent < warn && after_percent >= warn {
+            events.push(BudgetEvent::TokenThresholdCrossed {
+                scope: scope.clone(),
+                percent_used: after_percent,
+                limit_tokens: *limit,
+                spent_tokens: spent,
+            });
+        }
+        if before_percent < 100 && after_percent >= 100 {
+            events.push(BudgetEvent::TokensExceeded {
+                scope,
+                limit_tokens: *limit,
+                spent_tokens: spent,
+            });
+        }
     }
 
     events
@@ -761,6 +959,35 @@ impl ScopeStatus {
     }
 }
 
+/// Where one provider stands against its token cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenStatus {
+    /// The cap, in tokens.
+    pub limit_tokens: u64,
+    /// Tokens counted so far.
+    pub spent_tokens: u64,
+}
+
+impl TokenStatus {
+    /// Tokens left before the cap is reached.
+    #[must_use]
+    pub fn remaining_tokens(&self) -> u64 {
+        self.limit_tokens.saturating_sub(self.spent_tokens)
+    }
+
+    /// Percentage of the cap used, floored.
+    #[must_use]
+    pub fn percent_used(&self) -> u32 {
+        percent_used(self.spent_tokens, self.limit_tokens)
+    }
+
+    /// Whether the cap is reached.
+    #[must_use]
+    pub fn is_exceeded(&self) -> bool {
+        self.spent_tokens >= self.limit_tokens
+    }
+}
+
 /// Current spend and limits for each configured scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetStatus {
@@ -768,6 +995,9 @@ pub struct BudgetStatus {
     pub total: Option<ScopeStatus>,
     /// Per-provider caps and their usage, keyed by configured provider name.
     pub providers: BTreeMap<String, ScopeStatus>,
+    /// Standing of each provider that has a token cap, by name.
+    #[serde(default)]
+    pub provider_tokens: BTreeMap<String, TokenStatus>,
     /// The warning threshold in force, as a percentage. `0` means warnings
     /// are disabled.
     pub warn_at_percent: u8,
@@ -803,6 +1033,7 @@ impl BudgetStatus {
     pub fn is_exceeded(&self) -> bool {
         self.total.is_some_and(|total| total.is_exceeded())
             || self.providers.values().any(ScopeStatus::is_exceeded)
+            || self.provider_tokens.values().any(TokenStatus::is_exceeded)
     }
 }
 
@@ -822,6 +1053,19 @@ pub fn status(config: &BudgetConfig, spend: &Spend) -> BudgetStatus {
                     ScopeStatus {
                         limit_microusd: *limit,
                         spent_microusd: spend.for_provider(name),
+                    },
+                )
+            })
+            .collect(),
+        provider_tokens: config
+            .provider_tokens
+            .iter()
+            .map(|(name, limit)| {
+                (
+                    name.clone(),
+                    TokenStatus {
+                        limit_tokens: *limit,
+                        spent_tokens: spend.tokens_for(name),
                     },
                 )
             })
@@ -874,6 +1118,7 @@ mod tests {
                 .iter()
                 .map(|(name, limit)| ((*name).to_string(), *limit))
                 .collect(),
+            provider_tokens: BTreeMap::new(),
             warn_at_percent: warn,
             allow_unpriced: allow,
         }
@@ -887,7 +1132,158 @@ mod tests {
                 .map(|(name, spent)| ((*name).to_string(), *spent))
                 .collect(),
             unpriced: unpriced.iter().map(|name| (*name).to_string()).collect(),
+            tokens: BTreeMap::new(),
         }
+    }
+
+    // -------------------------------------------------------------------
+    // Token caps
+    // -------------------------------------------------------------------
+
+    fn used(input: u64, output: u64) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn a_token_cap_alone_is_a_budget() {
+        let config = Budget::for_provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+
+        assert_eq!(config.provider_token_limit("plan"), Some(1_000));
+        assert_eq!(config.provider_token_limit("other"), None);
+        assert!(!config.has_dollar_cap());
+        assert_eq!(
+            config.token_capped_providers().collect::<Vec<_>>(),
+            ["plan"]
+        );
+    }
+
+    #[test]
+    fn every_kind_of_token_counts_and_reasoning_is_not_counted_twice() {
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 20,
+            reasoning_tokens: 15,
+            cache_read_tokens: 300,
+            cache_creation_tokens: 4_000,
+        };
+
+        assert_eq!(counted_tokens(&usage), 4_330);
+    }
+
+    #[test]
+    fn a_provider_with_no_price_is_stopped_by_its_token_cap() {
+        let config = Budget::for_provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+        let pricing = PricingTable::new();
+
+        let under = Spend::from_usage(&pricing, [("plan", used(600, 399))]);
+        assert_eq!(decide(&config, &under, "plan"), BudgetDecision::Allowed);
+
+        let at = Spend::from_usage(&pricing, [("plan", used(600, 400))]);
+        assert_eq!(
+            decide(&config, &at, "plan"),
+            BudgetDecision::TokensSpent {
+                provider: "plan".into(),
+                limit_tokens: 1_000,
+                spent_tokens: 1_000,
+            }
+        );
+        // The cap is on that provider only.
+        assert_eq!(decide(&config, &at, "other"), BudgetDecision::Allowed);
+    }
+
+    #[test]
+    fn a_token_cap_covers_its_provider_beside_a_dollar_cap_and_no_other() {
+        let config = Budget::usd(5.0)
+            .provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+        let pricing = PricingTable::new();
+
+        // The plan has no price, and its token cap covers it.
+        let plan_only = Spend::from_usage(&pricing, [("plan", used(10, 10))]);
+        assert_eq!(decide(&config, &plan_only, "plan"), BudgetDecision::Allowed);
+
+        // Another provider with no price is still a blind spot of the
+        // dollar cap.
+        let with_blind =
+            Spend::from_usage(&pricing, [("plan", used(10, 10)), ("mystery", used(1, 1))]);
+        assert_eq!(
+            decide(&config, &with_blind, "plan"),
+            BudgetDecision::Unpriced {
+                providers: vec!["mystery".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_dollar_cap_a_provider_without_a_price_is_no_blind_spot() {
+        let config = Budget::for_provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+        let spend = Spend::from_usage(&PricingTable::new(), [("mystery", used(1, 1))]);
+
+        assert_eq!(decide(&config, &spend, "mystery"), BudgetDecision::Allowed);
+    }
+
+    #[test]
+    fn crossing_a_token_cap_warns_once_and_then_says_it_is_reached() {
+        let config = Budget::for_provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+        let pricing = PricingTable::new();
+        let at = |tokens| Spend::from_usage(&pricing, [("plan", used(tokens, 0))]);
+        let scope = BudgetScope::Provider("plan".into());
+
+        assert_eq!(crossings(&config, &at(100), &at(799)), []);
+        assert_eq!(
+            crossings(&config, &at(799), &at(800)),
+            [BudgetEvent::TokenThresholdCrossed {
+                scope: scope.clone(),
+                percent_used: 80,
+                limit_tokens: 1_000,
+                spent_tokens: 800,
+            }]
+        );
+        assert_eq!(crossings(&config, &at(800), &at(900)), []);
+        let reached = crossings(&config, &at(900), &at(1_200));
+        assert_eq!(
+            reached,
+            [BudgetEvent::TokensExceeded {
+                scope: scope.clone(),
+                limit_tokens: 1_000,
+                spent_tokens: 1_200,
+            }]
+        );
+        assert_eq!(reached[0].scope(), &scope);
+        assert_eq!(
+            reached[0].to_string(),
+            "provider `plan` token cap reached: 1200 of 1000 tokens"
+        );
+    }
+
+    #[test]
+    fn status_reports_where_a_token_cap_stands() {
+        let config = Budget::for_provider_tokens("plan", 1_000)
+            .to_config()
+            .unwrap();
+        let spend = Spend::from_usage(&PricingTable::new(), [("plan", used(200, 50))]);
+
+        let standing = status(&config, &spend);
+        let plan = standing.provider_tokens["plan"];
+
+        assert_eq!(plan.spent_tokens, 250);
+        assert_eq!(plan.remaining_tokens(), 750);
+        assert_eq!(plan.percent_used(), 25);
+        assert!(!standing.is_exceeded());
+        assert_eq!(standing.total, None);
     }
 
     // -------------------------------------------------------------------

@@ -132,6 +132,16 @@ pub struct LLMRequest {
     /// provider's limit in force; a larger value is ignored.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Whether each tool call in the reply is named with an id of ours, a
+    /// [`ToolCallId`](crate::types::ToolCallId), in place of the provider's.
+    ///
+    /// A provider's ids are strings of its own making that another provider
+    /// may refuse. A turn whose tool calls are kept in a history asks for
+    /// ids every provider accepts, from the moment the call arrives, so the
+    /// call is the same bytes in every later request. `false` (the default)
+    /// passes the provider's ids on.
+    #[serde(default)]
+    pub own_call_ids: bool,
 }
 
 /// Asks a provider to stop working on one request.
@@ -174,6 +184,7 @@ impl LLMRequest {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            own_call_ids: false,
         }
     }
 
@@ -202,6 +213,7 @@ impl LLMRequest {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            own_call_ids: false,
         }
     }
 
@@ -365,6 +377,7 @@ impl LLMRequestBuilder {
             sampling: self.sampling,
             tool_choice: self.tool_choice,
             max_tokens: self.max_tokens,
+            own_call_ids: false,
         }
     }
 }

@@ -72,6 +72,7 @@ mod background;
 mod caller;
 mod collector;
 mod driver;
+mod kept;
 mod machine;
 mod origin;
 pub mod portable;
@@ -84,6 +85,7 @@ use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
+pub(crate) use kept::{rounds as kept_rounds, KeptRounds, KeptWork};
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
@@ -591,6 +593,9 @@ pub struct PromptBuilder {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where the turn writes its full record, when the caller asked for one.
     recorder: Option<crate::record::RunRecorder>,
+    /// Where the turn says what its tool work leaves for a history, when
+    /// the caller keeps one.
+    kept: Option<kept::Keeper>,
     /// The agent running the turn and the call that delegated it, if any.
     origin: Origin,
 }
@@ -626,6 +631,7 @@ impl PromptBuilder {
             turn_id: None,
             context_sources: Vec::new(),
             recorder: None,
+            kept: None,
             origin: Origin::default(),
         }
     }
@@ -1709,6 +1715,19 @@ impl PromptBuilder {
         (self, tokens)
     }
 
+    /// Has the turn say what its tool work leaves for a history, and
+    /// returns where that collects. Read it with [`kept_rounds`] once the
+    /// turn is over, however it ended.
+    ///
+    /// Such a turn names each tool call with an id of ours from the moment
+    /// the call arrives, so the messages it leaves can be sent to any
+    /// provider as they stand.
+    pub(crate) fn keeping_rounds(mut self) -> (Self, KeptRounds) {
+        let (keeper, rounds) = tokio::sync::mpsc::unbounded_channel();
+        self.kept = Some(keeper);
+        (self, rounds)
+    }
+
     /// Gives the turn to the supervisor and returns the caller's end of it.
     ///
     /// The supervisor knows the turn by its id once this returns, so a
@@ -1823,6 +1842,7 @@ impl PromptBuilder {
             turn_id: _,
             context_sources: _,
             recorder,
+            kept,
             origin,
         } = self;
 
@@ -2093,6 +2113,7 @@ impl PromptBuilder {
                     .collect(),
                 compacts: compaction.is_some(),
                 checkpointed: checkpoint.is_enabled(),
+                keeps_rounds: kept.is_some(),
             },
             seed,
         );
@@ -2125,6 +2146,7 @@ impl PromptBuilder {
                 .unwrap_or_default(),
             resumed,
             recorder,
+            kept,
             origin,
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
@@ -2452,6 +2474,7 @@ impl CompactionGate {
             sampling: None,
             tool_choice: None,
             max_tokens: None,
+            own_call_ids: false,
         };
 
         // The summary is set aside for like any other request. Checking
@@ -2569,7 +2592,10 @@ impl CompactionGate {
 fn outcome_for(error: &ActonAIError) -> &'static str {
     use crate::error::ActonAIErrorKind as Kind;
     match &error.kind {
-        Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
+        Kind::BudgetExceeded { .. }
+        | Kind::BudgetWouldBeExceeded { .. }
+        | Kind::TokenCapReached { .. }
+        | Kind::TokenCapWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
         // one says the work was long, these say the model was lost.
@@ -2728,12 +2754,36 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
             limit_microusd,
             spent_microusd,
         )),
+        BudgetDecision::TokensSpent {
+            provider,
+            limit_tokens,
+            spent_tokens,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::TokenCapReached {
+                provider,
+                limit_tokens,
+                spent_tokens,
+            },
+        )),
+        BudgetDecision::TokensWouldExceed {
+            provider,
+            limit_tokens,
+            committed_tokens,
+            request_tokens,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::TokenCapWouldBeExceeded {
+                provider,
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            },
+        )),
         BudgetDecision::Unpriced { providers } => Err(ActonAIError::configuration(
             "budget",
             format!(
                 "a budget is set but provider(s) {} reported usage with no configured pricing, \
-                 so the cap cannot be trusted; add [providers.<name>.pricing] for them, or \
-                 accept the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` \
+                 so the cap cannot be trusted; add [providers.<name>.pricing] for them, cap \
+                 them in tokens under [budget.provider_tokens], or accept the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` \
                  under [budget]",
                 providers
                     .iter()

@@ -255,7 +255,9 @@ pub enum Commands {
                             sends its requests on your ChatGPT plan instead of an API key. \
                             Opens your browser at OpenAI's sign-in page and waits for you to \
                             finish there. The sign-in is kept in the user configuration \
-                            folder, readable by you only, and never in a config file.\n\n\
+                            folder, readable by you only, and never in a config file. At a \
+                            terminal it then asks which model to use and adds the provider \
+                            to your config file; --model does that without asking.\n\n\
                             This uses OpenAI's Sign in with ChatGPT for open-source apps that \
                             run on your own machine. Requests count against your plan's \
                             limits: see https://chatgpt.com/settings/usage."
@@ -415,7 +417,7 @@ pub async fn run(mut cli: Cli) -> i32 {
             on_heap(|| commands::eval::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Case(args) => commands::eval::case::execute(args, &output, source),
-        Commands::Login(args) => on_heap(|| commands::login::login(args, &output)).await,
+        Commands::Login(args) => on_heap(|| commands::login::login(args, &output, source)).await,
         Commands::Logout(args) => on_heap(|| commands::login::logout(args, &output)).await,
         Commands::Session(args) => {
             on_heap(|| commands::session::execute(args, &output, source, provider)).await

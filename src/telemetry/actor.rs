@@ -65,6 +65,8 @@ impl TelemetryActor {
             let kind = match event {
                 BudgetEvent::ThresholdCrossed { .. } => "threshold_crossed",
                 BudgetEvent::Exceeded { .. } => "exceeded",
+                BudgetEvent::TokenThresholdCrossed { .. } => "token_threshold_crossed",
+                BudgetEvent::TokensExceeded { .. } => "tokens_exceeded",
                 _ => "other",
             };
             // The provider's *name* is deliberately not an attribute: caps are

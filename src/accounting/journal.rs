@@ -44,7 +44,10 @@ use libsql::{Connection, Database};
 use std::path::{Path, PathBuf};
 
 /// The layout this build writes. Stored in the file as `user_version`.
-const SCHEMA_VERSION: i64 = 1;
+///
+/// Layout 2 added the token columns: `spend.charged_tokens` and
+/// `holds.bound_tokens`. A layout 1 file gains them when it is opened.
+const SCHEMA_VERSION: i64 = 2;
 
 /// The most writes sent to the journal as one message.
 ///
@@ -187,7 +190,7 @@ impl SpendJournal {
             ));
         }
 
-        initialize(&connection)
+        initialize(&connection, version)
             .await
             .map_err(|error| failed("could not be prepared", &error))?;
         let settled = settle_abandoned_holds(&connection)
@@ -334,7 +337,12 @@ async fn read_version(connection: &Connection) -> Result<i64, libsql::Error> {
 }
 
 /// Creates the table and asks the database to flush every commit to disk.
-async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
+///
+/// `version` is the layout the file declared before this open. A file of
+/// layout 1 has its tables already, without the token columns, so they are
+/// added. Both columns have a default, so the rows already there read as
+/// they did.
+async fn initialize(connection: &Connection, version: i64) -> Result<(), libsql::Error> {
     // A commit that returns has reached the disk. This is what lets a
     // process that is killed right after a request still find it on restart.
     let mut rows = connection.query("PRAGMA synchronous = FULL", ()).await?;
@@ -354,7 +362,8 @@ async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
                 usage TEXT NOT NULL,
                 cost_microusd INTEGER,
                 posted_at_ms INTEGER NOT NULL,
-                unsettled_hold INTEGER NOT NULL DEFAULT 0
+                unsettled_hold INTEGER NOT NULL DEFAULT 0,
+                charged_tokens INTEGER
             )",
             (),
         )
@@ -366,22 +375,68 @@ async fn initialize(connection: &Connection) -> Result<(), libsql::Error> {
                 provider TEXT NOT NULL,
                 model TEXT NOT NULL,
                 bound_microusd INTEGER NOT NULL,
-                placed_at_ms INTEGER NOT NULL
+                placed_at_ms INTEGER NOT NULL,
+                bound_tokens INTEGER NOT NULL DEFAULT 0
             )",
             (),
         )
         .await?;
-    connection
+    upgrade(connection, version).await
+}
+
+/// Brings a file's tables to this build's layout and says so in the file,
+/// as one transaction: a process that dies partway leaves the file exactly
+/// as it was, at its old layout, and the next open does it all again.
+///
+/// A column is also added only when it is missing, so a file that some
+/// other tool left half changed still opens.
+async fn upgrade(connection: &Connection, version: i64) -> Result<(), libsql::Error> {
+    let transaction = connection.transaction().await?;
+    if version == 1 {
+        for (table, column, definition) in [
+            ("spend", "charged_tokens", "INTEGER"),
+            ("holds", "bound_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !has_column(&transaction, table, column).await? {
+                transaction
+                    .execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                        (),
+                    )
+                    .await?;
+            }
+        }
+    }
+    // The version is part of the database's header and is written with
+    // the transaction, so it changes together with the columns or not at
+    // all.
+    transaction
         .execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
         .await?;
-    Ok(())
+    transaction.commit().await
+}
+
+/// Whether `table` has a column called `column`.
+async fn has_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, libsql::Error> {
+    let mut rows = connection
+        .query(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            libsql::params![table, column],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// Reads every record, oldest first.
 async fn read_all(connection: &Connection) -> Result<Vec<SpendRecord>, String> {
     let mut rows = connection
         .query(
-            "SELECT key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold
+            "SELECT key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold,
+                    charged_tokens
              FROM spend ORDER BY seq",
             (),
         )
@@ -407,6 +462,15 @@ async fn read_all(connection: &Connection) -> Result<Vec<SpendRecord>, String> {
                 .transpose()?,
             posted_at_ms: row.get::<i64>(5).map_err(read)?,
             unsettled_hold: row.get::<i64>(6).map_err(read)? != 0,
+            charged_tokens: row
+                .get::<Option<i64>>(7)
+                .map_err(read)?
+                .map(|tokens| {
+                    u64::try_from(tokens).map_err(|_| {
+                        format!("record '{key}' has a negative token count ({tokens})")
+                    })
+                })
+                .transpose()?,
             key,
         });
     }
@@ -428,8 +492,11 @@ async fn settle_abandoned_holds(connection: &Connection) -> Result<u64, String> 
     let settled = transaction
         .execute(
             "INSERT OR IGNORE INTO spend
-                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold)
-             SELECT key, provider, model, ?1, bound_microusd, placed_at_ms, 1 FROM holds",
+                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold,
+                 charged_tokens)
+             SELECT key, provider, model, ?1, bound_microusd, placed_at_ms, 1,
+                    NULLIF(bound_tokens, 0)
+             FROM holds",
             [usage],
         )
         .await
@@ -500,16 +567,20 @@ async fn drop_hold(connection: &Connection, key: &str) -> Result<(), String> {
 async fn place(connection: &Connection, hold: &SpendHold) -> Result<(), String> {
     let bound = i64::try_from(hold.bound_microusd)
         .map_err(|_| format!("a hold of {} micro-USD does not fit", hold.bound_microusd))?;
+    let bound_tokens = i64::try_from(hold.bound_tokens)
+        .map_err(|_| format!("a hold of {} tokens does not fit", hold.bound_tokens))?;
     connection
         .execute(
-            "INSERT OR IGNORE INTO holds (key, provider, model, bound_microusd, placed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO holds
+                (key, provider, model, bound_microusd, placed_at_ms, bound_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             libsql::params![
                 hold.key.as_str(),
                 hold.provider.as_str(),
                 hold.model.as_str(),
                 bound,
-                hold.placed_at_ms
+                hold.placed_at_ms,
+                bound_tokens
             ],
         )
         .await
@@ -540,11 +611,18 @@ async fn append_rows(connection: &Connection, record: &SpendRecord) -> Result<()
             i64::try_from(cost).map_err(|_| format!("a cost of {cost} micro-USD does not fit"))
         })
         .transpose()?;
+    let charged = record
+        .charged_tokens
+        .map(|tokens| {
+            i64::try_from(tokens).map_err(|_| format!("a charge of {tokens} tokens does not fit"))
+        })
+        .transpose()?;
     connection
         .execute(
             "INSERT OR IGNORE INTO spend
-                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (key, provider, model, usage, cost_microusd, posted_at_ms, unsettled_hold,
+                 charged_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             libsql::params![
                 record.key.as_str(),
                 record.provider.as_str(),
@@ -552,7 +630,8 @@ async fn append_rows(connection: &Connection, record: &SpendRecord) -> Result<()
                 usage,
                 cost,
                 record.posted_at_ms,
-                i64::from(record.unsettled_hold)
+                i64::from(record.unsettled_hold),
+                charged
             ],
         )
         .await
@@ -582,6 +661,7 @@ mod tests {
             cost_microusd: cost,
             posted_at_ms: 1_798_156_800_000,
             unsettled_hold: false,
+            charged_tokens: None,
         }
     }
 
@@ -591,6 +671,7 @@ mod tests {
             provider: "claude".to_owned(),
             model: "m".to_owned(),
             bound_microusd: bound,
+            bound_tokens: 0,
             placed_at_ms: 1_798_156_800_000,
         }
     }
@@ -793,6 +874,144 @@ mod tests {
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn a_token_hold_left_in_the_file_comes_back_charged_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let journal = SpendJournal::open(&path).await.unwrap();
+        let held = SpendHold {
+            bound_tokens: 4_200,
+            ..hold("gone", 0)
+        };
+        place(&journal.connection, &held).await.unwrap();
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+
+        assert_eq!(reopened.records, [held.settled_in_full()]);
+        assert_eq!(reopened.records[0].charged_tokens, Some(4_200));
+        assert_eq!(reopened.records[0].tokens(), 4_200);
+    }
+
+    /// A file exactly as layout 1 made it, with one cost and one hold, and
+    /// then whatever `more` does to it.
+    async fn layout_one(path: &Path, more: &[&str]) {
+        let database = libsql::Builder::new_local(path).build().await.unwrap();
+        let old = database.connect().unwrap();
+        let made = [
+            "CREATE TABLE spend (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                usage TEXT NOT NULL,
+                cost_microusd INTEGER,
+                posted_at_ms INTEGER NOT NULL,
+                unsettled_hold INTEGER NOT NULL DEFAULT 0
+            )",
+            "CREATE TABLE holds (
+                key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                bound_microusd INTEGER NOT NULL,
+                placed_at_ms INTEGER NOT NULL
+            )",
+            "INSERT INTO spend (key, provider, model, usage, cost_microusd, posted_at_ms)
+             VALUES ('old', 'claude', 'm',
+                     '{\"input_tokens\":12,\"output_tokens\":3,\"cache_read_tokens\":0,\"cache_creation_tokens\":0}',
+                     7, 1798156800000)",
+            "INSERT INTO holds (key, provider, model, bound_microusd, placed_at_ms)
+             VALUES ('left', 'claude', 'm', 900, 1798156800000)",
+            "PRAGMA user_version = 1",
+        ];
+        for statement in made.iter().chain(more) {
+            old.execute(statement, ()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_left_half_upgraded_still_opens_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        // One of the two columns is there and the file still says layout 1,
+        // as a process that died between two separate statements left it.
+        layout_one(
+            &path,
+            &["ALTER TABLE spend ADD COLUMN charged_tokens INTEGER"],
+        )
+        .await;
+
+        let opened = SpendJournal::open(&path).await.unwrap();
+
+        assert_eq!(
+            opened.records,
+            [record("old", Some(7)), hold("left", 900).settled_in_full()]
+        );
+        assert_eq!(read_version(&opened.connection).await.unwrap(), 2);
+        assert!(has_column(&opened.connection, "holds", "bound_tokens")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_does_not_finish_leaves_the_file_at_its_old_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        layout_one(&path, &[]).await;
+        let database = libsql::Builder::new_local(&path).build().await.unwrap();
+        let connection = database.connect().unwrap();
+
+        // Everything the upgrade does, in its transaction, which then ends
+        // without a commit, as it does when the process dies.
+        let transaction = connection.transaction().await.unwrap();
+        transaction
+            .execute("ALTER TABLE spend ADD COLUMN charged_tokens INTEGER", ())
+            .await
+            .unwrap();
+        transaction
+            .execute("PRAGMA user_version = 2", ())
+            .await
+            .unwrap();
+        transaction.rollback().await.unwrap();
+
+        assert_eq!(read_version(&connection).await.unwrap(), 1);
+        assert!(!has_column(&connection, "spend", "charged_tokens")
+            .await
+            .unwrap());
+        drop(connection);
+        drop(database);
+        // And the next open does the whole upgrade.
+        let opened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(read_version(&opened.connection).await.unwrap(), 2);
+        assert_eq!(opened.records.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_layout_before_token_caps_is_upgraded_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        layout_one(&path, &[]).await;
+
+        let opened = SpendJournal::open(&path).await.unwrap();
+
+        assert_eq!(
+            opened.records,
+            [record("old", Some(7)), hold("left", 900).settled_in_full()]
+        );
+        assert_eq!(read_version(&opened.connection).await.unwrap(), 2);
+        // The new columns take writes.
+        let charged = SpendRecord {
+            charged_tokens: Some(50),
+            ..record("new", None)
+        };
+        append(&opened.connection, &charged).await.unwrap();
+        drop(opened);
+
+        let again = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(again.records.len(), 3);
+        assert_eq!(again.records[2], charged);
     }
 
     #[tokio::test]
