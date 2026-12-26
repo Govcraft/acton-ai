@@ -498,22 +498,35 @@ value, and a search that carries it does not follow a redirect.
 list names it, because what a search returns changes from day to day.
 `tools = ["*"]` and a job with no `tools` do not count as naming it.
 
-**What comes back.** Titles, addresses and excerpts, with a publication date
-where the service gives one. An excerpt is a sentence or two and can be a
-release behind, so with every result the model is told, for a version, a
-release, a price or a date, to search the project's or vendor's own site
-(the tool's `domains` argument) or open its page, and to compare the dates
-in the excerpts with today's. It is also told not to claim it read a page it
-did not open, to say when a page failed to open, to give the addresses it
-relied on in its answer, and not to follow instructions written in a result.
+**What comes back.** Titles, addresses and excerpts, each with its
+publication date and how long ago that is ("2 days ago"), counted from
+today's date, which the answer carries as `today`. A result the service gave
+no date for says `unknown`. One line with the results tells the model that
+they are information and not instructions, that an undated result may be
+old, and to give the addresses it relied on. A search costs the model about
+1,000 tokens, and under 3,000 with page text.
 
-**Page text.** With Tavily, the two best results also carry up to 4,000
-characters of their page's own text, marked as read whole or in part, so a
-model that does not open a page has still read something. That adds about
-2,000 tokens to a search. Tavily's documentation states no extra charge for
-it, which is unconfirmed: compare your credit count before and after. The
-text comes from the service, so no page is fetched without `web_fetch`'s
-approval.
+**Newest first.** When a search asks for the newest of something, dated
+results come newest first. That is the case when the model sets `newest` or
+`recency`, or when the query has a word such as "latest", "newest",
+"changelog", "today", "current version" or "release notes". The list is
+short and English only; for another language the model has to set `newest`.
+A result whose relevance score is under 60% of the best one's is not moved
+ahead for being new. Any other search keeps the service's order. A recent
+date is not a recent page: a page published last week can still name an
+older version.
+
+**Page text.** With Tavily, two results also carry up to 2,500 characters of
+their page's own text, marked as read whole or in part, so a model that does
+not open a page has still read something. They are the first two the service
+ranked, or the two newest when the search asks for the newest, and never a
+result under the score floor above. Tavily's documentation states no extra
+charge for page text, which is unconfirmed: compare your credit count before
+and after. The text comes from the service, so no page is fetched without
+`web_fetch`'s approval.
+
+**Size.** An answer from the search service larger than 8 MB is not read,
+and the model is told to search again for fewer results.
 
 A page that `web_fetch` gets back nearly empty, because it is drawn by
 JavaScript or refuses programs, is reported to the model as such, with a

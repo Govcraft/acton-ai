@@ -579,6 +579,7 @@ impl Recording {
 /// Serializes to plain JSON. See the [module documentation](self) for what
 /// the contents imply about where the file may go.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RunRecord {
     /// The layout version, [`RUN_RECORD_SCHEMA_VERSION`].
     #[serde(rename = "schemaVersion")]
@@ -656,6 +657,7 @@ impl RunRecord {
 
 /// One request to a provider and its answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RoundRecord {
     /// Position in [`RunRecord::rounds`].
     pub index: usize,

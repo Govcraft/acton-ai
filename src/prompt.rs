@@ -2802,6 +2802,12 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
                  file is writable and the process is restarted"
             ),
         )),
+        // `BudgetDecision` can grow. A decision this version does not know
+        // is not permission, so the request is refused.
+        other => Err(ActonAIError::configuration(
+            "budget",
+            format!("the accountant refused the request for a reason this version does not know: {other:?}"),
+        )),
     }
 }
 

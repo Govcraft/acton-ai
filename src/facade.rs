@@ -2350,8 +2350,9 @@ enum TelemetrySetup {
 }
 
 /// Starts one actor during launch.
-type EarlyActor =
-    Box<dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send>;
+type EarlyActor = Box<
+    dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send + Sync,
+>;
 
 impl ActonAIBuilder {
     /// Sets the application name for logging and identification.
@@ -3289,6 +3290,7 @@ impl ActonAIBuilder {
         mut self,
         spawn: impl for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()>
             + Send
+            + Sync
             + 'static,
     ) -> Self {
         self.early_actors.push(Box::new(spawn));
@@ -4638,6 +4640,9 @@ impl ActonAIBuilder {
                         })
                     },
                 )?;
+                // Results are aged against the runtime's clock, like the
+                // date line in the prompt.
+                let tool = tool.with_time_source(self.time_source.clone().unwrap_or_default());
                 tracing::info!(provider = tool.provider().name(), "web search configured");
                 // The search key is a secret like a provider's: a shell
                 // command the model runs is not given the variable.

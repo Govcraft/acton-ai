@@ -551,6 +551,7 @@ impl Spend {
 
 /// Permission to dispatch the next request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BudgetDecision {
     /// Nothing is over its cap; the request may go out.
     Allowed,
@@ -990,6 +991,7 @@ impl TokenStatus {
 
 /// Current spend and limits for each configured scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BudgetStatus {
     /// The process-wide cap and its usage, when one is configured.
     pub total: Option<ScopeStatus>,

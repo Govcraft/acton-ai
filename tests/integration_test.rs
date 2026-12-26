@@ -171,16 +171,12 @@ fn test_llm_request_creation() {
     let corr_id = CorrelationId::new();
     let agent_id = AgentId::new();
 
-    let request = LLMRequest {
-        correlation_id: corr_id.clone(),
-        agent_id: agent_id.clone(),
-        messages: vec![Message::system("You are helpful"), Message::user("Hello")],
-        tools: None,
-        sampling: None,
-        tool_choice: None,
-        max_tokens: None,
-        own_call_ids: false,
-    };
+    let request = LLMRequest::builder()
+        .correlation_id(corr_id.clone())
+        .agent_id(agent_id.clone())
+        .system("You are helpful")
+        .user("Hello")
+        .build();
 
     assert_eq!(request.correlation_id, corr_id);
     assert_eq!(request.agent_id, agent_id);
@@ -255,15 +251,8 @@ fn test_streaming_messages() {
     assert_eq!(token2.token, " World");
 
     // Stream end
-    let end = LLMStreamEnd {
-        usage: Usage::default(),
-        correlation_id: corr_id.clone(),
-        stop_reason: StopReason::EndTurn,
-        model: "mock-model".to_string(),
-        transient_error: None,
-        failure_reason: None,
-        sign_in_required: false,
-    };
+    let mut end = LLMStreamEnd::new(corr_id.clone(), StopReason::EndTurn);
+    end.model = "mock-model".to_string();
     assert_eq!(end.stop_reason, StopReason::EndTurn);
     assert_eq!(
         end.model, "mock-model",

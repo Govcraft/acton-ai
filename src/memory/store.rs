@@ -309,6 +309,7 @@ pub struct OperationCompleted {
 /// caller's identity for a session, so a collision is a caller bug, not a
 /// reason to hand back somebody else's conversation.
 #[acton_message]
+#[non_exhaustive]
 pub struct CreateSession {
     /// The caller's name for the session; unique across the store.
     pub name: String,
@@ -323,6 +324,42 @@ pub struct CreateSession {
     /// in a project that already has chats. `None` for a session of no
     /// project.
     pub project: Option<String>,
+}
+
+impl CreateSession {
+    /// A session by this name for this agent, with no system prompt, no
+    /// metadata and no project.
+    #[must_use]
+    pub fn named(name: impl Into<String>, agent_id: AgentId) -> Self {
+        Self {
+            name: name.into(),
+            agent_id,
+            system_prompt: None,
+            metadata: None,
+            project: None,
+        }
+    }
+
+    /// Sets the system prompt the session's conversation starts with.
+    #[must_use]
+    pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(system_prompt.into());
+        self
+    }
+
+    /// Sets the session's metadata, a JSON text of the application's own.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: impl Into<String>) -> Self {
+        self.metadata = Some(metadata.into());
+        self
+    }
+
+    /// Creates the session as another chat of this project.
+    #[must_use]
+    pub fn in_project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
 }
 
 /// Reply to [`CreateSession`].
