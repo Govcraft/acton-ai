@@ -262,7 +262,13 @@ model = {model}
 #
 # [tool_policy]
 # allow = ["read_file", "glob", "grep", "bash"]   # these never wait for approval
-# deny = ["web_fetch"]
+# deny = ["web_fetch", "web_search"]
+#
+# [web_search]
+# provider = "brave"   # brave, tavily, searxng or duckduckgo; the model's
+#                      # queries are sent to this service. Unset, a
+#                      # BRAVE_API_KEY or TAVILY_API_KEY chooses it, and
+#                      # without one DuckDuckGo is tried, which often refuses.
 #
 # [sandbox]
 # enabled = false      # run shell commands without the sandbox

@@ -38,6 +38,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     GET_CONTEXT_REMAINING_TOOL,
     EXIT_CONVERSATION_TOOL,
     STRUCTURED_OUTPUT_TOOL,
+    // A search reads, and can ask only the one service the operator's
+    // config names. `web_fetch` waits because it can POST to any address.
+    crate::tools::builtins::WEB_SEARCH_TOOL,
     // Looking a saved fact up changes nothing. Saving, correcting and
     // forgetting one change what every later chat is told, so they wait.
     MEMORY_SEARCH_TOOL,

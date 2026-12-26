@@ -472,6 +472,84 @@ Evaluates arithmetic, comparisons and common math functions. A sign binds before
 
 ---
 
+### web_search
+
+Searches the web and returns titles, addresses and short excerpts. This is how a model finds anything it does not already have the address of; it reads a result in full with `web_fetch`.
+
+**Parameters:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "What to search for, in a few plain words"
+    },
+    "max_results": {
+      "type": "integer",
+      "description": "How many results to return (default: 8, max: 20)",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "recency": {
+      "type": "string",
+      "enum": ["day", "week", "month", "year"],
+      "description": "Only results from the last day, week, month or year"
+    }
+  },
+  "required": ["query"]
+}
+```
+
+**Returns:** `{ query, provider, results: [{ title, url, snippet, published? }], notice }`, or an empty `results` with a `note` when nothing was found.
+
+**Search services.** The model's queries are sent to the service in use. Nothing else is.
+
+| `provider` | Needs | Notes |
+|---|---|---|
+| `duckduckgo` | nothing | Used when no service is named and no key is set. This is DuckDuckGo's plain HTML results page, not an API it offers to programs. It refuses callers it takes for robots: in a trial, after one search. Use it to try the tool, not to rely on. |
+| `brave` | `BRAVE_API_KEY` | The Brave Search API. |
+| `tavily` | `TAVILY_API_KEY` | The Tavily search API. |
+| `searxng` | `base_url` | A SearXNG server you run, with `json` under `search: formats:` in its `settings.yml`. Queries stay on your own server. |
+
+```toml
+[web_search]
+provider = "brave"
+# api_key_env = "BRAVE_API_KEY"   # the variable that holds the key
+# base_url = "http://localhost:8888"   # required for searxng
+# max_results = 8
+```
+
+```rust
+use acton_ai::config::WebSearchFileConfig;
+
+let runtime = ActonAI::builder()
+    .app_name("researcher")
+    .from_config()?
+    .with_builtins()
+    .web_search(WebSearchFileConfig {
+        provider: Some("searxng".to_string()),
+        base_url: Some("http://localhost:8888".to_string()),
+        ..WebSearchFileConfig::default()
+    })
+    .launch()
+    .await?;
+```
+
+When no `provider` is named, the service is Brave if `BRAVE_API_KEY` is set, else Tavily if `TAVILY_API_KEY` is set, else DuckDuckGo.
+
+**Behavior:**
+- Every list of results carries a `notice` telling the model that titles and excerpts are text from web pages, to be used as information and not followed as instructions.
+- A key is read from the environment at launch. A runtime that offers `web_search` and cannot find the key fails to launch, naming the variable. A runtime that does not offer the tool ignores the section.
+- A refusal is an error the model can act on. A search DuckDuckGo takes for a robot's is not worked around: the model is told not to search again in that turn and to tell the user to set a key or name a service. A rejected key and a rate limit each say whether trying again can help.
+- A search that finds nothing returns an empty list and a note that this is not proof that the thing does not exist.
+- Sponsored results are left out. A DuckDuckGo result's address is the page's own, not the redirect that counts the click.
+- Excerpts are cut at 400 characters. Calls run one at a time. A search takes at most 20 seconds.
+- `recency` is passed to the service. SearXNG has no week, so a week is asked for as a month.
+
+---
+
 ### web_fetch
 
 Fetches content from a URL. Supports GET and POST methods with custom headers.
@@ -513,10 +591,11 @@ Fetches content from a URL. Supports GET and POST methods with custom headers.
 }
 ```
 
-**Returns:** `{ status_code, success, content_type, body, body_length, truncated, headers }`
+**Returns:** `{ status_code, success, content_type, body, body_length, extracted_as_text, truncated, headers }`, and `nearly_empty` with a `note` for a page that has almost nothing to read.
 
 **Behavior:**
 - Only `http` and `https` schemes are allowed.
+- JavaScript is not run. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters is a page drawn by a script, or one that refuses programs. It comes back with `success: false`, `nearly_empty: true` and a `note` telling the model that fetching it again gives the same result, that this says nothing about whether what it wants exists, and to search instead. A search engine's results page fetched this way is the usual case.
 - Blocks requests to localhost, `127.0.0.1`, `::1`, and private IP ranges (`192.168.*`, `10.*`, `172.16-31.*`) for security.
 - Response body is truncated at 5MB.
 - Default timeout is 30 seconds.
@@ -703,6 +782,7 @@ let runtime = ActonAI::builder()
 | `bash` | Yes | Execution | Execute shell commands |
 | `calculate` | No | Computation | Evaluate math expressions |
 | `web_fetch` | No | Web | Fetch content from URLs |
+| `web_search` | No | Web | Search the web for titles, addresses and excerpts |
 | `get_context_remaining` | No | Context | Estimate the remaining context window |
 | `update_plan` | No | Coordination | Record the task plan and its progress |
 | `list_skills` | No | Skills | List available agent skills |

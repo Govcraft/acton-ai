@@ -216,6 +216,14 @@ impl CliRuntime {
             .map(config::NamedProviderConfig::resolve_api_key)
             .filter(|key| !key.is_empty())
             .collect();
+        // The search service's key is kept out of what the run writes down
+        // too. A section that cannot be resolved is the launch's to report.
+        let search = config.web_search.clone().unwrap_or_default();
+        if let Ok(provider) = crate::tools::builtins::SearchProvider::from_config(&search, |name| {
+            std::env::var(name).ok()
+        }) {
+            secrets.extend(provider.api_key().map(str::to_string));
+        }
         secrets.sort();
         secrets.dedup();
 
