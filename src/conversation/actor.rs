@@ -102,6 +102,10 @@ impl Request for Settle {
     type Response = Settled;
 }
 
+/// The part of a context window that kept tool results may take when no
+/// number was set: one in this many.
+const TOOL_HISTORY_SHARE: usize = 4;
+
 /// The running turn is over.
 #[derive(Clone, Debug)]
 struct TurnOver {
@@ -139,6 +143,8 @@ pub(super) struct Dialogue {
     pub(super) exit_tool_enabled: Arc<AtomicBool>,
     /// Whether a turn's tool calls and their results stay in the history.
     pub(super) keep_tool_rounds: bool,
+    /// The cap on what tool calls returned, when one was set.
+    pub(super) tool_history_tokens: Option<usize>,
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
@@ -368,6 +374,7 @@ impl Dialogue {
                     fold_summaries(history, running.sent, &mut response.compactions);
                     history.extend(rounds);
                     history.push(answer);
+                    self.cap_tool_results(history);
                 });
             }
             // No summary of a turn that did not answer is kept, so all of
@@ -381,7 +388,27 @@ impl Dialogue {
     /// after the message it was working on.
     fn keep(&mut self, rounds: Vec<Message>) {
         if !rounds.is_empty() {
-            self.change_history(|history| history.extend(rounds));
+            self.change_history(|history| {
+                history.extend(rounds);
+                self.cap_tool_results(history);
+            });
+        }
+    }
+
+    /// Holds what the kept tool calls returned to the cap, once a turn has
+    /// added its own: the number that was set, or a quarter of the window.
+    /// Only here, at the end of a turn, so the history a turn was sent is
+    /// the history the next one starts from unless the cap was passed.
+    fn cap_tool_results(&self, history: &mut [Message]) {
+        let Some(window) = &self.context_window else {
+            return;
+        };
+        let cap = self
+            .tool_history_tokens
+            .unwrap_or(window.config().max_tokens / TOOL_HISTORY_SHARE);
+        let replaced = window.cap_tool_results(history, cap);
+        if replaced > 0 {
+            tracing::debug!(replaced, cap, "older tool results left the history");
         }
     }
 

@@ -88,6 +88,13 @@ pub struct ChatArgs {
     /// or forget them. `[cli] memory = false` does the same for every chat.
     #[arg(long)]
     pub no_memory: bool,
+
+    /// Keep only each turn's message and answer in the chat, not what its
+    /// tools returned. Later turns then cannot use what an earlier one
+    /// read or ran, and requests stay smaller. The same as
+    /// `keep_tool_rounds = false` under `[context]`.
+    #[arg(long)]
+    pub no_tool_history: bool,
 }
 
 /// Keep the original chat fields in camelCase alongside the shared metadata.
@@ -534,6 +541,9 @@ pub async fn execute<'a>(
         .sampling(sampling)
         .restore(history)
         .with_exit_tool();
+    if args.no_tool_history {
+        conv = conv.keep_tool_rounds(false);
+    }
     if let Some(memory) = &memory {
         // The tools act for this project and this session and nothing
         // else. Each call is a request to the store actor, and is checked,
@@ -707,7 +717,14 @@ pub async fn execute<'a>(
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
-            for note in [&which_chat_note, &unprotected_note, &moved_note]
+            // A plan is used up by the request and not by the dollar, which
+            // a person watching a spend figure would otherwise not learn.
+            let plan_note = rt.ai.uses_chatgpt_plan(&provider_name).then(|| {
+                "Using your ChatGPT plan: requests count against its limits, which \
+                 https://chatgpt.com/settings/usage shows. They cost no dollars here."
+                    .to_string()
+            });
+            for note in [&which_chat_note, &unprotected_note, &moved_note, &plan_note]
                 .into_iter()
                 .flatten()
             {
@@ -776,6 +793,7 @@ pub async fn execute<'a>(
                 }),
                 facts: crate::cli::chat_ui::Facts {
                     session: session_name.clone(),
+                    provider: provider_name.clone(),
                     model: rt
                         .ai
                         .provider_model(&provider_name)

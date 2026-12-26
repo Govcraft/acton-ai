@@ -862,8 +862,11 @@ async fn a_turn_is_run_again_on_copies_of_the_files_and_counted_on_the_chats_cap
     let kept: Vec<_> = std::fs::read_dir(&again)
         .unwrap_or_else(|error| panic!("no records of the runs ({error}): {}", shown.ever))
         .flatten()
-        .flat_map(|turn| {
-            std::fs::read_dir(turn.path().join("records"))
+        // One folder for each `/again` of the turn.
+        .flat_map(|turn| std::fs::read_dir(turn.path()).into_iter().flatten())
+        .flatten()
+        .flat_map(|batch| {
+            std::fs::read_dir(batch.path().join("records"))
                 .into_iter()
                 .flatten()
         })

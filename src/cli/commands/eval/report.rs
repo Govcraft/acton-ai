@@ -1,6 +1,6 @@
 //! The evaluation as a person reads it at a terminal.
 
-use super::results::{percent, points, CaseResult, Comparison, Results, Summary};
+use super::results::{percent, CaseResult, Comparison, Results, Summary};
 use super::trial::seconds;
 use crate::accounting::pricing::Usd;
 use std::fmt::Write as _;
@@ -55,8 +55,20 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
         summary.trials,
         percent(summary.pass_rate)
     );
-    if let Some(error) = summary.pass_rate_stderr {
-        let _ = write!(text, " (standard error {})", points(error));
+    // Cases are the independent observations when there are several;
+    // with one case, its trials are.
+    let units = if summary.cases > 1 {
+        (summary.cases, "cases")
+    } else {
+        (summary.trials, "trials")
+    };
+    if let Some(trust) = super::results::trust(
+        summary.passed,
+        summary.trials,
+        units,
+        summary.pass_rate_stderr,
+    ) {
+        let _ = write!(text, " ({trust})");
     }
     text.push('\n');
     if summary.errors > 0 {

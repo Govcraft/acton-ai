@@ -247,6 +247,37 @@ let conv = runtime.conversation()
 let response = conv.send("Tell me more about its memory model.").await?;
 ```
 
+### What a turn's tools returned
+
+A conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. A later turn can then use what an earlier one read or ran without doing it again. Ask a chat to read three files and then which is longest, and it answers from what it read.
+
+**What it costs.** Every later request carries those results. Measured with a turn that read this repository's `README.md`, `Cargo.toml` and `src/lib.rs` (27 KB, about 7,200 tokens): the next turn's request held 6,907 tokens of history, where it held 46 with tool work not kept. That is paid on each later request until the results give way. A provider that caches prompts charges its cached rate for them after the first request, since the history is the same bytes each time; a provider without a cache charges the full input price.
+
+**The cap.** The results may take a quarter of the context window, or `tool_history_tokens`. When a turn ends with them over that, the oldest are replaced by a line saying the output was dropped, until half of the cap is left. The calls stay, so the model sees what it did and can run one again, and the newest turn's results are never among them. Trimming to half, and only when the cap is passed, leaves the history unchanged for many turns in a row, which a prompt cache needs.
+
+**When the window fills.** What is given up, in order: what earlier turns' calls returned, oldest first; then whole earlier rounds, a request for calls together with its results; and only then what was said, as described under [Context window management](#context-window-management). The work of the turn in hand outlasts all of it.
+
+**A turn that did not finish.** A turn that fails or is cancelled leaves the tool work it had done after its message. A call that had started is kept with the result `stopped before it finished; it may have partly run`, since it may have changed something. A call that had not started is left out.
+
+**What is stored.** An application that saves `history()` now saves what the tools returned, the contents of files included. `acton-ai chat` saves it in the session database with the keys and sign-in tokens it knows replaced by `[redacted]`. Any other secret a command printed or a file held is stored as the tool returned it.
+
+To keep only messages and answers:
+
+```toml
+[context]
+keep_tool_rounds = false      # every conversation of the runtime
+# tool_history_tokens = 32000 # or keep it, with a cap of your own
+```
+
+```rust
+let conv = runtime.conversation()
+    .keep_tool_rounds(false)
+    .build()
+    .await;
+```
+
+`acton-ai chat --no-tool-history` does it for one chat. Agents are not conversations and keep prompts and final answers as before.
+
 ---
 
 ## Context window management

@@ -173,7 +173,17 @@ async fn dropping_a_send_stops_its_turn_and_leaves_the_conversation_usable() {
 
     let second = soon("the next send", conversation.send("second")).await;
     assert_eq!(second.expect("an answer").text, "second answer");
-    assert_eq!(texts(&conversation), ["first", "second", "second answer"]);
+    // The stopped turn's call had started, so it is kept and says so.
+    assert_eq!(
+        texts(&conversation),
+        [
+            "first",
+            "",
+            "stopped before it finished; it may have partly run",
+            "second",
+            "second answer"
+        ]
+    );
     ai.shutdown().await.expect("shutdown");
 }
 
@@ -205,7 +215,14 @@ async fn a_send_abandoned_in_line_is_never_sent() {
     assert_eq!(server.request_count(), 3);
     assert_eq!(
         texts(&conversation),
-        ["first", "first answer", "third", "third answer"]
+        [
+            "first",
+            "",
+            "\"released\"",
+            "first answer",
+            "third",
+            "third answer"
+        ]
     );
     ai.shutdown().await.expect("shutdown");
 }
