@@ -59,6 +59,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::approval::desk::Approvals;
 use crate::approval::{needs_approval, refusal};
 use crate::config::ActonAIConfig;
 use crate::error::ActonAIError;
@@ -107,6 +108,8 @@ pub(crate) enum Approval {
     Refuse,
     /// The application's hook rules on every call.
     Ask(Arc<dyn ApprovalHookFn>),
+    /// The approval desk rules on every call.
+    Desk(Approvals),
     /// Every call runs.
     Everything,
 }
@@ -116,6 +119,7 @@ impl std::fmt::Debug for SafeDefaults {
         let approval = match self.approval {
             Approval::Refuse => "refuse",
             Approval::Ask(_) => "ask",
+            Approval::Desk(_) => "desk",
             Approval::Everything => "everything",
         };
         f.debug_struct("SafeDefaults")
@@ -164,6 +168,18 @@ impl SafeDefaults {
         H: ApprovalHookFn + 'static,
     {
         self.approval = Approval::Ask(Arc::new(hook));
+        self
+    }
+
+    /// Has the approval desk rule on every call before it runs: by the
+    /// approval mode, and by asking whoever [staffs](Approvals::staff) it.
+    ///
+    /// Launch opens the desk, and
+    /// [`ActonAI::approvals`](crate::facade::ActonAI::approvals) returns
+    /// it. Like a hook, it is not used when the configuration has a
+    /// `[tool_policy] allow` list, and then `approvals` returns `None`.
+    pub fn ask_through(mut self, approvals: &Approvals) -> Self {
+        self.approval = Approval::Desk(approvals.clone());
         self
     }
 
