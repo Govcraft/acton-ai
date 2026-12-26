@@ -60,6 +60,13 @@ async fn capture() -> (String, mpsc::Receiver<Value>, tokio::task::JoinHandle<()
     (base, rx, server)
 }
 
+/// Without cache marks, which would only be in the way here.
+fn claude(base: &str) -> ProviderConfig {
+    ProviderConfig::anthropic("key")
+        .with_base_url(base)
+        .without_prompt_caching()
+}
+
 fn question() -> Vec<Message> {
     vec![
         Message::system("Be brief."),
@@ -98,7 +105,7 @@ fn screenshot_round() -> Vec<Message> {
 #[tokio::test]
 async fn anthropic_sends_images_as_blocks_in_order() -> Result<(), LLMError> {
     let (base, mut bodies, server) = capture().await;
-    let client = build_client(&ProviderConfig::anthropic("key").with_base_url(&base))?;
+    let client = build_client(&claude(&base))?;
 
     let reply = client.send_request(ClientRequest::new(&question())).await?;
     let body = bodies.recv().await.unwrap();
@@ -126,7 +133,7 @@ async fn anthropic_sends_images_as_blocks_in_order() -> Result<(), LLMError> {
 #[tokio::test]
 async fn anthropic_keeps_a_tool_image_inside_its_result() -> Result<(), LLMError> {
     let (base, mut bodies, server) = capture().await;
-    let client = build_client(&ProviderConfig::anthropic("key").with_base_url(&base))?;
+    let client = build_client(&claude(&base))?;
 
     client
         .send_request(ClientRequest::new(&screenshot_round()))
@@ -250,7 +257,7 @@ async fn an_image_no_provider_takes_is_refused_before_anything_is_sent() -> Resu
     ];
 
     for config in [
-        ProviderConfig::anthropic("key").with_base_url(&base),
+        claude(&base),
         ProviderConfig::openai_compatible(format!("{base}/v1"), "local"),
     ] {
         let client = build_client(&config)?;

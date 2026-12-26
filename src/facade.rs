@@ -2975,6 +2975,10 @@ impl ActonAIBuilder {
     /// a call placed after `from_config()` overrides the file's rates and one
     /// placed before is overridden by them.
     ///
+    /// For an Anthropic provider, a cache rate that is still the input rate
+    /// is filled in at launch: see
+    /// [`ModelPricing::or_anthropic_cache_rates`](crate::accounting::ModelPricing::or_anthropic_cache_rates).
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -4683,6 +4687,18 @@ impl ActonAIBuilder {
                 field: "provider".to_string(),
                 reason: "no LLM provider configured; use ollama(), anthropic(), openai(), provider(), provider_named(), or from_config()".to_string(),
             }));
+        }
+
+        // Requests to Anthropic write to its cache, and a write costs more
+        // than plain input. Rates given without one would show less than
+        // was spent, and let a cap be passed.
+        for (name, config) in &self.providers {
+            if matches!(config.provider_type, crate::llm::ProviderType::Anthropic) {
+                if let Some(rates) = self.pricing.get(name).copied() {
+                    self.pricing
+                        .insert(name.clone(), rates.or_anthropic_cache_rates());
+                }
+            }
         }
 
         // Determine the default provider name.
