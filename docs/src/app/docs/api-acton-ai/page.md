@@ -158,7 +158,7 @@ A value is held to what `list_settings()` says its setting takes, for every call
 
 **A change that loosens waits for a typed word.** A person's change that takes away something that holds the model back, or sends a conversation, a key or the start of a program somewhere new, is not made when it is asked for. The keeper answers `SettingsOutcome::Held { ticket, word, means }` and changes nothing. Show the person `means` and the word, and send what they type with `confirm_change(ticket, word)` (the `ConfirmChange` message); `withdraw_change(ticket)` drops it. What counts: an approval mode that asks less, the sandbox off or reaching further, a spend or token cap raised or removed, unpriced spending allowed, fewer tools denied or a changed allow list, a default provider, failover or job that sends conversations beyond this machine and your own network, a provider's address moved there, an MCP server's command, address or environment, a telemetry or web search address, and the audit record switched off or moved. A saved change is judged against the file as well as against what the runtime holds, because the file is what every later run starts with. The word counts for the change as it was judged: when the file or the held settings changed in between, the change is judged again and held under a new ticket. One change is held at a time. `Held` is for a person's eyes: never return it to a model through a tool or put it into a conversation. The model and the program are refused every such change outright.
 
-**What is in force after a change.** The keeper holds the new value and announces it; whether a running program acts on it depends on the actor that uses the value. In a chat, the approval mode, temperature, reasoning effort and provider change at once, through `/settings` and `/model`. No other actor replaces its value on `ConfigChanged` yet. So for every other setting, `Changed` means held and announced, not in force: a saved change is in force from the next start, and a change for this run alone is in force nowhere until its actor listens. The list of settings that change in a running program grows release by release.
+**What is in force after a change.** The keeper holds the new value and announces it; whether a running program acts on it depends on the actor that uses the value. The library applies the spend and token caps, the context windows, the summaries policy, the round limits, and each provider's reasoning effort and temperature, except where code fixed them on the builder. In the `acton-ai` chat, the approval mode and the provider change at once too, through `/settings` and `/model`. No other actor replaces its value yet. So for every other setting, `Changed` means held and announced, not in force: a saved change is in force from the next start, and a change for this run alone is in force nowhere until its actor listens. The list of settings that change in a running program grows release by release.
 
 #### `providers()`
 
@@ -207,11 +207,89 @@ Each `SettingEntry` has:
 
 Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
 
-`AtOnce` says a running program can take the value. The caps are applied by the library: in a runtime that started with caps from its configuration's `[budget]` section, `caps_follow_configuration()` is true, the spend cap and the token caps are listed `AtOnce`, and the cost accountant replaces its caps as soon as a change to that section is made. The warning level, `allow_unpriced` and the per-provider dollar caps follow the same way. What was spent stays counted and requests in flight keep what was set aside for them, so a cap lowered below what is spent refuses the next request with the usual budget error. Caps set on the builder with `budget(..)` are the program's and do not follow, and a runtime that started with no cap takes a first one at its next start. A change that would leave a budget no runtime starts with is refused: a section with no cap in it, or a cap in dollars over a provider with no prices and no cap in tokens. The limits follow the same way: a provider's `context_window_tokens`, the `[context]` section's window and summaries keys, and the round limits under `[defaults]` are listed `AtOnce` where the runtime's limits keeper follows them, which is wherever code did not fix them on the builder. `windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say so, a turn that starts after the change takes the new value, and `LimitsChanged` is broadcast. See [Changing the window while a runtime runs](/docs/conversation-management#changing-the-window-while-a-runtime-runs). Four other entries say `AtOnce`: the provider, a provider's reasoning effort and temperature, and approval. The `acton-ai` chat applies those itself. A program that only uses the library applies them when it hears `ConfigChanged`, for example with `Conversation::set_provider`, until the actor that owns each value listens by itself. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
+`AtOnce` says a running program can take the value. The caps are applied by the library: in a runtime that started with caps from its configuration's `[budget]` section, `caps_follow_configuration()` is true, the spend cap and the token caps are listed `AtOnce`, and the cost accountant replaces its caps as soon as a change to that section is made. The warning level, `allow_unpriced` and the per-provider dollar caps follow the same way. What was spent stays counted and requests in flight keep what was set aside for them, so a cap lowered below what is spent refuses the next request with the usual budget error. Caps set on the builder with `budget(..)` are the program's and do not follow, and a runtime that started with no cap takes a first one at its next start. A change that would leave a budget no runtime starts with is refused: a section with no cap in it, or a cap in dollars over a provider with no prices and no cap in tokens. The limits follow the same way: a provider's `context_window_tokens`, the `[context]` section's window and summaries keys, and the round limits under `[defaults]` are listed `AtOnce` where the runtime's limits keeper follows them, which is wherever code did not fix them on the builder. `windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say so, a turn that starts after the change takes the new value, and `LimitsChanged` is broadcast. A provider's reasoning effort and temperature follow as well: a changed one goes out with the provider's next request, also in a turn that has already started, and `LimitsChanged::sampling` names the provider. A value that a conversation or a prompt sets for itself still comes first. See [Changing the window while a runtime runs](/docs/conversation-management#changing-the-window-while-a-runtime-runs). Two other entries say `AtOnce`: the provider and approval. The `acton-ai` chat applies those itself. A program that only uses the library applies them when it hears `ConfigChanged`, for example with `Conversation::set_provider`, until the actor that owns each value listens by itself. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
 
 The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
 
 `settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
+
+#### A settings tool for your application's model
+
+`acton_ai::config::tool::SettingsTool` gives a model one tool, `acton_settings`. Called with no arguments it answers with the file in use and every setting, with no credential. With an asker it also takes a proposal: one setting, one value, one reason. The proposal changes nothing. Your own actor, the asker, shows a person the question, and only their answer carries a change out, whatever the approval mode is.
+
+```rust
+use acton_ai::config::tool::{
+    PersonSpoke, ProposalAnswer, ProposalAnswered, ProposalWithdrawn, ProposeSetting,
+    SettingsTool,
+};
+use acton_ai::config::KeepSetting;
+use acton_ai::prelude::*;
+use acton_ai::types::ProposalId;
+
+/// The card on the screen: one open question, and whom to answer.
+#[acton_actor]
+struct Card {
+    open: Option<(ProposalId, OutboundEnvelope)>,
+}
+
+/// The person pressed a button on the card. `None` is no.
+#[acton_message]
+struct Pressed(Option<KeepSetting>);
+
+let mut runtime = ai.runtime().clone();
+let mut card = runtime.new_actor::<Card>();
+card.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
+    let asked = ctx.message();
+    println!(
+        "The model asks to change the {} from {} to {}. It says: \"{}\"",
+        asked.name, asked.shown_now, asked.shown, asked.reason
+    );
+    actor.model.open = Some((asked.id.clone(), ctx.reply_envelope()));
+});
+card.mutate_on::<Pressed>(|actor, ctx| {
+    let answer = match ctx.message().0 {
+        Some(keep) => ProposalAnswer::Keep(keep),
+        None => ProposalAnswer::Declined,
+    };
+    let open = actor.model.open.take();
+    Reply::pending(async move {
+        if let Some((id, tool)) = open {
+            tool.send(ProposalAnswered::new(id, answer)).await;
+        }
+    })
+});
+card.mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
+    // The turn was cancelled: take the card down.
+    actor.model.open.take_if(|(id, _)| *id == ctx.message().id);
+});
+let card = card.start().await;
+
+let tool = SettingsTool::for_runtime(&ai).asker(card).start().await;
+let conversation = tool.install(ai.conversation())?.build().await;
+
+// With every message the person sends, so that what they said no to
+// may be proposed again. Without it a no lasts for the whole chat.
+tool.proposals().send(PersonSpoke).await;
+conversation.send("Be more consistent, please.").await?;
+```
+
+| The asker answers | What happens |
+|---|---|
+| `Declined` | Nothing changes, and the model is told that the person said no |
+| `Keep(ThisRun)` or `Keep(Saved)` | The library makes the change, if the setting is still at the value the person was shown. Otherwise the model is told that the answer is out of date |
+| `Done { saved }` | The front end made the change itself. The only yes for a move to another provider, since only the front end can move its conversation, and for a value the conversation holds itself |
+| `Withdrawn` | The question was taken away. Not a no |
+
+- `may_propose` names what a model may ask for: `Effort` and `Temperature` unless you say otherwise, and `Provider` for a move to another configured provider on this machine or the person's own network. For anything else nobody is asked, and the model gets the sentence `for_the_person` returns.
+- After a no the same value is refused without a question, and after two noes to one setting every value for it is, until your front end sends `PersonSpoke` to `tool.proposals()`. A front end that never sends it keeps those refusals for the whole chat.
+- A turn that is cancelled while its question is open sends the asker a `ProposalWithdrawn`. An answer sent afterwards changes nothing. When the turn is cancelled after the person's yes, the change is still made, since they agreed. Read the setting from `ConfigChanged` or the list, not from the closed card.
+- Stopping the tool or the runtime with a question open answers the call with "withdrawn" and sends the asker a `ProposalWithdrawn`. When a whole runtime stops, the asker may have stopped first and then hears nothing.
+- An asker that has stopped is not waited for: the model is told that nobody could be asked and nothing changed.
+- Send `ConversationOn::provider(name)` to `tool.proposals()` when your front end moves the conversation to another provider. Effort and temperature are kept per provider.
+- A front end that sends an effort or a temperature of the conversation's own with each message says so in the same message: `ConversationOn::provider(name).effort(Some("high")).temperature(None)`. That value comes before the provider's, so the model reads it, the question shows it, and `ProposeSetting::conversations_own` is true. Change it yourself and answer `Done`. `Keep` is refused there, because the setting would change and the conversation would not. Send the message again whenever one of these values changes.
+- Without an asker the tool only reads.
+
+A `ChangeSettings` you send yourself with `Caller::Model` is carried out without a question, within the few keys a model may touch. Whoever sends one has asked the person first.
 
 An actor inside the system sends the keeper `ListSettings` or `CompareWithFile` and handles the `SettingsList` or `FileDifferences` reply as a message.
 
