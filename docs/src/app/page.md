@@ -6,7 +6,7 @@ An agentic AI framework where each agent is an actor, built in Rust.
 
 Acton AI combines the [actor model](https://en.wikipedia.org/wiki/Actor_model) with large language models. Connect to Anthropic, OpenAI, Ollama, or another OpenAI-compatible server. Stream responses, run tools in a process sandbox, and keep a conversation across turns.
 
-In Acton AI 0.42, every prompt, tool call and agent runs as a supervised actor, and [tools you mark as safe](/docs/tools-and-streaming) can run in parallel. See [what changed since 0.41](/docs/upgrading-to-0-42) before upgrading an existing project.
+In Acton AI 0.43, every prompt, tool call and agent runs as a supervised actor, and [tools you mark as safe](/docs/tools-and-streaming) can run in parallel. See [what changed since 0.42](/docs/upgrading-to-0-43) before upgrading an existing project.
 
 {% quick-links %}
 
