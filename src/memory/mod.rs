@@ -67,6 +67,7 @@ pub mod facts;
 pub mod note;
 pub mod persistence;
 mod project_memory;
+mod session_claims;
 mod store;
 
 // Re-export compaction types
@@ -125,13 +126,15 @@ pub use persistence::{
     SessionTurn,
 };
 
+pub use session_claims::SessionClaim;
 // Re-export session store messages
 pub use store::{
-    ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions, LoadConversationHistory,
-    LoadSessionSettings, OpenProjectSession, ProjectSessionOpened, ResolveSession,
-    SaveSessionSettings, SaveSessionTurn, SessionCreated, SessionList, SessionResolved,
-    SessionSettingsLoaded, SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle,
-    TouchSession, UpdateSessionMetadata,
+    ClaimSession, ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions,
+    LoadConversationHistory, LoadSessionSettings, OpenProjectSession, ProjectSessionOpened,
+    ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn, SessionClaimed,
+    SessionCreated, SessionList, SessionReleased, SessionResolved, SessionSettingsLoaded,
+    SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle, TouchSession,
+    UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages
