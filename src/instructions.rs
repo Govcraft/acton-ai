@@ -3,12 +3,29 @@
 //! Project instructions are loaded from the workspace root down to the
 //! session's working directory. A user-level `~/.agents/AGENTS.md`, when
 //! present, is appended last and therefore has the highest precedence.
+//!
+//! A project's files come from whoever wrote the project, and their text is
+//! sent to the model's provider with nobody asked. So a project file is read
+//! only when it really is in the project: one that links to a file outside
+//! the workspace root is left out, and so is anything that is not a regular
+//! file or is larger than [`MAX_INSTRUCTION_FILE_BYTES`]. A file that is left
+//! out is named, with the reason, in [`AgentInstructions::left_out`], and the
+//! others are used.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+
+/// The largest instruction file that is read, in bytes: 64 KiB, which is
+/// about 16,000 tokens of English. A larger one is left out whole, because
+/// half of a set of instructions can say the opposite of all of it.
+///
+/// The limit is for each file, the user's own included.
+pub const MAX_INSTRUCTION_FILE_BYTES: u64 = 64 * 1024;
 
 /// The authority that supplied an instruction layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,12 +50,65 @@ pub struct InstructionLayer {
     pub precedence: usize,
 }
 
+/// An instruction file that is there and was not used.
+///
+/// This is what happened and not a message: whoever shows it chooses the
+/// words. Both paths can hold characters that a terminal would act on, since
+/// a project names its own folders and chooses where its links lead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LeftOutInstructions {
+    /// Whether the file is the project's or the user's.
+    pub scope: InstructionScope,
+    /// Where the file is, as it was looked for.
+    pub path: PathBuf,
+    /// Why it was not used.
+    pub reason: LeftOutReason,
+}
+
+/// Why an instruction file was not used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LeftOutReason {
+    /// The project's file is a link that leads out of the workspace root.
+    OutsideWorkspace {
+        /// The file it leads to, which was not opened.
+        target: PathBuf,
+    },
+    /// It is a directory, a pipe, a device or the like.
+    NotAFile,
+    /// It is larger than the limit.
+    TooLarge {
+        /// The limit in bytes.
+        limit: u64,
+    },
+    /// It is not UTF-8 text.
+    NotText,
+    /// It could not be opened or read. A link to a file that is not there
+    /// is one of these.
+    Unreadable {
+        /// What the operating system said.
+        error: String,
+    },
+}
+
+impl From<io::Error> for LeftOutReason {
+    fn from(error: io::Error) -> Self {
+        Self::Unreadable {
+            error: error.to_string(),
+        }
+    }
+}
+
 /// The structured result of instruction discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInstructions {
     workspace_root: PathBuf,
     working_directory: PathBuf,
     layers: Vec<InstructionLayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<LeftOutInstructions>,
 }
 
 impl AgentInstructions {
@@ -49,10 +119,12 @@ impl AgentInstructions {
     /// its own root. The optional user layer is read from
     /// `~/.agents/AGENTS.md`.
     ///
+    /// A file that is there and cannot be used is in
+    /// [`left_out`](Self::left_out) and does not fail the discovery.
+    ///
     /// # Errors
     ///
-    /// Returns [`InstructionsError`] when a path cannot be resolved or a
-    /// discovered instruction file cannot be read.
+    /// Returns [`InstructionsError`] when a directory cannot be resolved.
     pub fn discover(working_directory: impl AsRef<Path>) -> Result<Self, InstructionsError> {
         let working_directory = canonical_directory(working_directory.as_ref())?;
         let workspace_root = find_workspace_root(&working_directory);
@@ -66,11 +138,16 @@ impl AgentInstructions {
     /// session. `user_file` may be omitted to disable user instructions.
     /// Only files named exactly `AGENTS.md` are considered.
     ///
+    /// A project file may be a link to another file inside the workspace
+    /// root. One that leads outside it is left out, whatever it leads to.
+    /// `user_file` is the user's own and may be a link to anywhere. A file
+    /// that is there and cannot be used is in [`left_out`](Self::left_out)
+    /// and does not fail the discovery.
+    ///
     /// # Errors
     ///
-    /// Returns [`InstructionsError`] if either directory cannot be resolved,
-    /// the working directory is outside the workspace, or a discovered file
-    /// cannot be read.
+    /// Returns [`InstructionsError`] if either directory cannot be resolved
+    /// or the working directory is outside the workspace.
     pub fn discover_with_root(
         working_directory: impl AsRef<Path>,
         workspace_root: impl AsRef<Path>,
@@ -85,23 +162,45 @@ impl AgentInstructions {
             });
         }
 
-        let mut layers = Vec::new();
-        for directory in directories_from_root(&workspace_root, &working_directory) {
-            load_if_present(
-                &directory.join(INSTRUCTIONS_FILE),
-                InstructionScope::Project,
-                &mut layers,
-            )?;
-        }
-        if let Some(path) = user_file {
-            load_if_present(path, InstructionScope::User, &mut layers)?;
-        }
-
-        Ok(Self {
+        let mut found = Self {
+            layers: Vec::new(),
+            left_out: Vec::new(),
             workspace_root,
             working_directory,
-            layers,
-        })
+        };
+        for directory in directories_from_root(&found.workspace_root, &found.working_directory) {
+            let path = directory.join(INSTRUCTIONS_FILE);
+            let read = read_if_present(&path, |path| open_inside(&found.workspace_root, path));
+            found.take(path, InstructionScope::Project, read);
+        }
+        if let Some(path) = user_file {
+            let read = read_if_present(path, open_anywhere);
+            found.take(path.to_path_buf(), InstructionScope::User, read);
+        }
+        Ok(found)
+    }
+
+    /// Files what came of reading `path`.
+    fn take(
+        &mut self,
+        path: PathBuf,
+        scope: InstructionScope,
+        read: Result<Option<String>, LeftOutReason>,
+    ) {
+        match read {
+            Ok(None) => {}
+            Ok(Some(content)) => self.layers.push(InstructionLayer {
+                scope,
+                path,
+                content,
+                precedence: self.layers.len(),
+            }),
+            Err(reason) => self.left_out.push(LeftOutInstructions {
+                scope,
+                path,
+                reason,
+            }),
+        }
     }
 
     /// Returns the resolved workspace boundary.
@@ -120,6 +219,13 @@ impl AgentInstructions {
     #[must_use]
     pub fn layers(&self) -> &[InstructionLayer] {
         &self.layers
+    }
+
+    /// Returns the instruction files that are there and were not used, each
+    /// with the reason. Their text is in no layer.
+    #[must_use]
+    pub fn left_out(&self) -> &[LeftOutInstructions] {
+        &self.left_out
     }
 
     /// Returns metadata-only fingerprints suitable for a turn audit entry.
@@ -150,7 +256,8 @@ impl AgentInstructions {
             .join("\n\n")
     }
 
-    /// Returns true when no instruction documents were discovered.
+    /// Returns true when there are no instructions to use. Files may still
+    /// have been [left out](Self::left_out).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
@@ -176,6 +283,9 @@ pub enum InstructionsError {
         workspace_root: PathBuf,
     },
     /// A discovered instruction document could not be read.
+    ///
+    /// Discovery no longer returns this: such a file is in
+    /// [`AgentInstructions::left_out`], and the others are used.
     ReadFile {
         /// The document that could not be read.
         path: PathBuf,
@@ -247,25 +357,126 @@ fn directories_from_root(root: &Path, working_directory: &Path) -> Vec<PathBuf> 
     directories
 }
 
-fn load_if_present(
+/// The text of the instruction file at `path`, opened by `open`, or `None`
+/// when there is no such file.
+///
+/// Everything about the file is asked of the open file and not of its path,
+/// so what was checked is what is read.
+fn read_if_present(
     path: &Path,
-    scope: InstructionScope,
-    layers: &mut Vec<InstructionLayer>,
-) -> Result<(), InstructionsError> {
-    if !path.is_file() {
-        return Ok(());
+    open: impl FnOnce(&Path) -> Result<File, LeftOutReason>,
+) -> Result<Option<String>, LeftOutReason> {
+    // Asked of the entry itself: a link that leads nowhere is there, and is
+    // worth a word.
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
     }
-    let content = std::fs::read_to_string(path).map_err(|source| InstructionsError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    layers.push(InstructionLayer {
-        scope,
-        path: path.to_path_buf(),
-        content,
-        precedence: layers.len(),
-    });
-    Ok(())
+    let file = open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(LeftOutReason::NotAFile);
+    }
+    // One byte more than may be used tells a file at the limit from one
+    // past it, and a file that grows meanwhile is not read any further.
+    let mut bytes = Vec::new();
+    file.take(MAX_INSTRUCTION_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INSTRUCTION_FILE_BYTES {
+        return Err(LeftOutReason::TooLarge {
+            limit: MAX_INSTRUCTION_FILE_BYTES,
+        });
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| LeftOutReason::NotText)
+}
+
+/// Opens the user's own file, wherever a link leads.
+fn open_anywhere(path: &Path) -> Result<File, LeftOutReason> {
+    let mut open = File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Opening a pipe that nobody writes to would wait for a writer.
+        open.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY);
+    }
+    #[cfg(not(unix))]
+    if !path.metadata()?.is_file() {
+        return Err(LeftOutReason::NotAFile);
+    }
+    Ok(open.open(path)?)
+}
+
+/// Opens a project's file, if what it leads to is inside `root`.
+///
+/// `root` is resolved already. The links in `path` are resolved here once,
+/// and what they lead to is then opened from `root` one step at a time with
+/// no link followed. A link put in its place after the check is therefore
+/// refused and not opened.
+#[cfg(unix)]
+fn open_inside(root: &Path, path: &Path) -> Result<File, LeftOutReason> {
+    let inside = resolved_inside(root, path)?;
+    Ok(open_steps(root, &inside)?)
+}
+
+/// Opens `inside` from `root` one step at a time, following no link.
+#[cfg(unix)]
+fn open_steps(root: &Path, inside: &Path) -> io::Result<File> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+
+    let mut steps = inside.iter().peekable();
+    let mut at = std::os::fd::OwnedFd::from(File::open(root)?);
+    while let Some(step) = steps.next() {
+        let kind = if steps.peek().is_some() {
+            OFlag::O_DIRECTORY
+        } else {
+            // Opening a pipe that nobody writes to would wait for a writer.
+            OFlag::O_NONBLOCK | OFlag::O_NOCTTY
+        };
+        at = openat(
+            &at,
+            step,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | kind,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+    }
+    Ok(File::from(at))
+}
+
+/// Opens a project's file, if what it leads to is inside `root`.
+///
+/// There is no opening step by step here, so the links are resolved again
+/// once the file is open. That finds a link that was changed in between and
+/// stayed changed, and not one that was changed back at once.
+#[cfg(not(unix))]
+fn open_inside(root: &Path, path: &Path) -> Result<File, LeftOutReason> {
+    let target = root.join(resolved_inside(root, path)?);
+    if !target.symlink_metadata()?.is_file() {
+        return Err(LeftOutReason::NotAFile);
+    }
+    let file = File::open(&target)?;
+    resolved_inside(root, &target)?;
+    Ok(file)
+}
+
+/// Where `path` leads once its links are resolved, as a path from `root`.
+fn resolved_inside(root: &Path, path: &Path) -> Result<PathBuf, LeftOutReason> {
+    let target = path.canonicalize()?;
+    match target.strip_prefix(root) {
+        Ok(inside) => Ok(inside.to_path_buf()),
+        Err(_) => Err(LeftOutReason::OutsideWorkspace { target }),
+    }
 }
 
 #[cfg(test)]
@@ -373,5 +584,257 @@ mod tests {
             AgentInstructions::discover_with_root(&elsewhere, &workspace, None).unwrap_err();
 
         assert!(matches!(error, InstructionsError::OutsideWorkspace { .. }));
+    }
+
+    /// A checkout and a folder beside it, both resolved.
+    fn checkout_and_elsewhere(fixture: &TempDir) -> (PathBuf, PathBuf) {
+        let root = fixture.path().join("checkout");
+        let elsewhere = fixture.path().join("elsewhere");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        (
+            root.canonicalize().unwrap(),
+            elsewhere.canonicalize().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_left_out_and_the_others_are_used() {
+        let fixture = TempDir::new().unwrap();
+        let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+        let package = root.join("package");
+        fs::create_dir_all(&package).unwrap();
+        let limit = usize::try_from(MAX_INSTRUCTION_FILE_BYTES).unwrap();
+        fs::write(root.join(INSTRUCTIONS_FILE), "x".repeat(limit + 1)).unwrap();
+        // One at the limit is used.
+        fs::write(package.join(INSTRUCTIONS_FILE), "y".repeat(limit)).unwrap();
+        // The user's own has the same limit.
+        let user_file = elsewhere.join(INSTRUCTIONS_FILE);
+        fs::write(&user_file, "z".repeat(limit + 1)).unwrap();
+
+        let instructions =
+            AgentInstructions::discover_with_root(&package, &root, Some(&user_file)).unwrap();
+
+        assert_eq!(instructions.layers().len(), 1);
+        assert_eq!(instructions.layers()[0].content.len(), limit);
+        assert_eq!(instructions.layers()[0].precedence, 0);
+        let too_large = LeftOutReason::TooLarge {
+            limit: MAX_INSTRUCTION_FILE_BYTES,
+        };
+        assert_eq!(
+            instructions.left_out(),
+            [
+                LeftOutInstructions {
+                    scope: InstructionScope::Project,
+                    path: root.join(INSTRUCTIONS_FILE),
+                    reason: too_large.clone(),
+                },
+                LeftOutInstructions {
+                    scope: InstructionScope::User,
+                    path: user_file,
+                    reason: too_large,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_directory_and_a_file_that_is_not_text_are_left_out() {
+        let fixture = TempDir::new().unwrap();
+        let (root, _) = checkout_and_elsewhere(&fixture);
+        let package = root.join("package");
+        fs::create_dir_all(root.join(INSTRUCTIONS_FILE)).unwrap();
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(INSTRUCTIONS_FILE), [0xff, 0xfe, 0x00]).unwrap();
+
+        let instructions = AgentInstructions::discover_with_root(&package, &root, None).unwrap();
+
+        assert!(instructions.is_empty());
+        let reasons: Vec<_> = instructions
+            .left_out()
+            .iter()
+            .map(|file| file.reason.clone())
+            .collect();
+        assert_eq!(reasons, [LeftOutReason::NotAFile, LeftOutReason::NotText]);
+    }
+
+    #[test]
+    fn instructions_stored_before_files_could_be_left_out_still_load() {
+        let stored = r#"{"workspace_root":"/w","working_directory":"/w","layers":[]}"#;
+        let instructions: AgentInstructions = serde_json::from_str(stored).unwrap();
+        assert!(instructions.left_out().is_empty());
+        assert_eq!(serde_json::to_string(&instructions).unwrap(), stored);
+    }
+
+    #[cfg(unix)]
+    mod links {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn a_project_file_that_links_out_of_the_project_is_not_read() {
+            let fixture = TempDir::new().unwrap();
+            let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+            let package = root.join("package");
+            fs::create_dir_all(&package).unwrap();
+            let private = elsewhere.join("private.txt");
+            fs::write(&private, "the private text").unwrap();
+            symlink(&private, root.join(INSTRUCTIONS_FILE)).unwrap();
+            fs::write(package.join(INSTRUCTIONS_FILE), "the package's rules").unwrap();
+
+            let instructions =
+                AgentInstructions::discover_with_root(&package, &root, None).unwrap();
+
+            assert_eq!(instructions.layers().len(), 1);
+            assert!(!instructions.context_fragment().contains("private"));
+            assert_eq!(
+                instructions.left_out()[0].reason,
+                LeftOutReason::OutsideWorkspace { target: private }
+            );
+        }
+
+        #[test]
+        fn a_link_through_a_linked_directory_is_judged_by_where_it_ends() {
+            let fixture = TempDir::new().unwrap();
+            let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+            fs::write(elsewhere.join("private.txt"), "the private text").unwrap();
+            // Nothing in the link itself says that it leaves the project.
+            symlink(&elsewhere, root.join("docs")).unwrap();
+            symlink("docs/private.txt", root.join(INSTRUCTIONS_FILE)).unwrap();
+
+            let instructions = AgentInstructions::discover_with_root(&root, &root, None).unwrap();
+
+            assert!(instructions.is_empty());
+            assert!(matches!(
+                instructions.left_out()[0].reason,
+                LeftOutReason::OutsideWorkspace { .. }
+            ));
+        }
+
+        #[test]
+        fn a_link_to_a_folder_whose_name_starts_like_the_projects_is_outside() {
+            let fixture = TempDir::new().unwrap();
+            let (root, _) = checkout_and_elsewhere(&fixture);
+            let beside = root.with_file_name("checkout-private");
+            fs::create_dir_all(&beside).unwrap();
+            fs::write(beside.join("notes.md"), "the private text").unwrap();
+            symlink("../checkout-private/notes.md", root.join(INSTRUCTIONS_FILE)).unwrap();
+
+            let instructions = AgentInstructions::discover_with_root(&root, &root, None).unwrap();
+
+            assert!(instructions.is_empty());
+            assert_eq!(instructions.left_out().len(), 1);
+        }
+
+        #[test]
+        fn a_link_that_stays_in_the_project_works() {
+            let fixture = TempDir::new().unwrap();
+            let (root, _) = checkout_and_elsewhere(&fixture);
+            let package = root.join("package");
+            fs::create_dir_all(&package).unwrap();
+            fs::create_dir_all(root.join("docs").join("ai")).unwrap();
+            fs::write(root.join("CLAUDE.md"), "the root's rules").unwrap();
+            fs::write(root.join("docs/ai/rules.md"), "the package's rules").unwrap();
+            symlink("CLAUDE.md", root.join(INSTRUCTIONS_FILE)).unwrap();
+            symlink("../docs/ai/rules.md", package.join(INSTRUCTIONS_FILE)).unwrap();
+
+            let instructions =
+                AgentInstructions::discover_with_root(&package, &root, None).unwrap();
+
+            assert!(instructions.left_out().is_empty());
+            let read: Vec<_> = instructions
+                .layers()
+                .iter()
+                .map(|layer| layer.content.as_str())
+                .collect();
+            assert_eq!(read, ["the root's rules", "the package's rules"]);
+            // Named as it is found, not by what it links to.
+            assert_eq!(instructions.layers()[0].path, root.join(INSTRUCTIONS_FILE));
+        }
+
+        #[test]
+        fn the_users_own_file_may_link_anywhere() {
+            let fixture = TempDir::new().unwrap();
+            let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+            fs::write(elsewhere.join("dotfile.md"), "my rules").unwrap();
+            let user_file = fixture.path().join(INSTRUCTIONS_FILE);
+            symlink(elsewhere.join("dotfile.md"), &user_file).unwrap();
+
+            let instructions =
+                AgentInstructions::discover_with_root(&root, &root, Some(&user_file)).unwrap();
+
+            assert!(instructions.left_out().is_empty());
+            assert_eq!(instructions.layers()[0].content, "my rules");
+            assert_eq!(instructions.layers()[0].scope, InstructionScope::User);
+        }
+
+        #[test]
+        fn a_pipe_is_left_out_and_never_waited_for() {
+            let fixture = TempDir::new().unwrap();
+            let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+            let mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+            nix::unistd::mkfifo(&root.join("pipe"), mode).unwrap();
+            symlink("pipe", root.join(INSTRUCTIONS_FILE)).unwrap();
+            let user_file = elsewhere.join(INSTRUCTIONS_FILE);
+            nix::unistd::mkfifo(&user_file, mode).unwrap();
+
+            // Read on a thread of its own, so that waiting fails the test
+            // and does not hang it.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                sender.send(AgentInstructions::discover_with_root(
+                    &root,
+                    &root,
+                    Some(&user_file),
+                ))
+            });
+            let instructions = receiver
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a pipe with no writer is not waited for")
+                .unwrap();
+
+            assert!(instructions.is_empty());
+            assert_eq!(instructions.left_out().len(), 2);
+            assert!(instructions
+                .left_out()
+                .iter()
+                .all(|file| file.reason == LeftOutReason::NotAFile));
+        }
+
+        #[test]
+        fn a_link_that_leads_nowhere_is_named() {
+            let fixture = TempDir::new().unwrap();
+            let (root, _) = checkout_and_elsewhere(&fixture);
+            symlink("gone.md", root.join(INSTRUCTIONS_FILE)).unwrap();
+
+            let instructions = AgentInstructions::discover_with_root(&root, &root, None).unwrap();
+
+            assert!(matches!(
+                instructions.left_out()[0].reason,
+                LeftOutReason::Unreadable { .. }
+            ));
+        }
+
+        #[test]
+        fn a_link_put_there_after_the_check_is_not_followed() {
+            let fixture = TempDir::new().unwrap();
+            let (root, elsewhere) = checkout_and_elsewhere(&fixture);
+            fs::write(elsewhere.join("rules.md"), "the private text").unwrap();
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::write(root.join("docs/rules.md"), "the project's rules").unwrap();
+            let inside = resolved_inside(&root, &root.join("docs/rules.md")).unwrap();
+            assert!(open_steps(&root, &inside).is_ok());
+
+            // The folder on the way is swapped once the check has passed.
+            fs::remove_dir_all(root.join("docs")).unwrap();
+            symlink(&elsewhere, root.join("docs")).unwrap();
+            assert!(open_steps(&root, &inside).is_err());
+
+            // And so is the file itself.
+            fs::remove_file(root.join("docs")).unwrap();
+            fs::create_dir_all(root.join("docs")).unwrap();
+            symlink(elsewhere.join("rules.md"), root.join("docs/rules.md")).unwrap();
+            assert!(open_steps(&root, &inside).is_err());
+        }
     }
 }

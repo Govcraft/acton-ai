@@ -394,6 +394,61 @@ fn characters_that_hide_or_reorder_text_are_replaced() {
     assert_eq!(make_safe("two\nlines\there"), "two\nlines here");
 }
 
+#[test]
+fn every_character_that_draws_nothing_is_replaced() {
+    let unseen = [
+        '\u{00AD}'..='\u{00AD}',
+        '\u{034F}'..='\u{034F}',
+        '\u{061C}'..='\u{061C}',
+        '\u{115F}'..='\u{1160}',
+        '\u{17B4}'..='\u{17B5}',
+        '\u{180B}'..='\u{180F}',
+        '\u{200B}'..='\u{200F}',
+        '\u{2028}'..='\u{202E}',
+        '\u{2060}'..='\u{206F}',
+        '\u{3164}'..='\u{3164}',
+        '\u{FE00}'..='\u{FE0F}',
+        '\u{FEFF}'..='\u{FEFF}',
+        '\u{FFA0}'..='\u{FFA0}',
+        '\u{FFF0}'..='\u{FFFB}',
+        '\u{1BCA0}'..='\u{1BCA3}',
+        '\u{1D173}'..='\u{1D17A}',
+        '\u{E0000}'..='\u{E0FFF}',
+    ];
+    for c in unseen.into_iter().flatten() {
+        assert_eq!(
+            make_safe(&format!("rm {c}x")),
+            "rm \u{FFFD}x",
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+    // Text in other scripts, and an emoji that is one character, stay.
+    let seen = "café 東京 한국어 ភាសា ᠮᠣᠩᠭᠣᠯ ✅ 🚀";
+    assert_eq!(make_safe(seen), seen);
+}
+
+#[test]
+fn the_emoji_mark_stays_only_where_it_can_be_seen() {
+    // After a symbol that it turns into an emoji.
+    assert_eq!(make_safe("⚠\u{FE0F} ❤\u{FE0F}"), "⚠\u{FE0F} ❤\u{FE0F}");
+    // A second one, or another selector, could carry something.
+    assert_eq!(
+        make_safe("⚠\u{FE0F}\u{FE0F}\u{FE01}"),
+        "⚠\u{FE0F}\u{FFFD}\u{FFFD}"
+    );
+    // After a letter, a digit, an emoji that is one already, or nothing.
+    for (text, safe) in [
+        ("a\u{FE0F}", "a\u{FFFD}"),
+        ("1\u{FE0F}", "1\u{FFFD}"),
+        ("✅\u{FE0F}", "✅\u{FFFD}"),
+        ("\u{FE0F}", "\u{FFFD}"),
+        ("⚠\n\u{FE0F}", "⚠\n\u{FFFD}"),
+    ] {
+        assert_eq!(make_safe(text), safe);
+    }
+}
+
 fn call(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
     ToolInvocation::new(
         tool,

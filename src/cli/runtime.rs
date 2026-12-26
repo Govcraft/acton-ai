@@ -43,7 +43,7 @@ pub struct CliRuntime {
     /// Database path for direct connection access.
     db_path: String,
     /// The workspace's `AGENTS.md` files, when the run uses them and any
-    /// exist.
+    /// exist, those that were left out among them.
     instructions: Option<crate::instructions::AgentInstructions>,
     /// The configuration the runtime was launched from, credentials
     /// removed. What a run record stores as the run's exact settings.
@@ -416,7 +416,7 @@ impl CliRuntime {
     /// unchanged when the run uses no instruction files.
     #[must_use]
     pub fn system_prompt(&self, base: &str) -> String {
-        match &self.instructions {
+        match self.instructions.as_ref().filter(|found| !found.is_empty()) {
             None => base.to_string(),
             Some(instructions) if base.trim().is_empty() => instructions.context_fragment(),
             Some(instructions) => format!("{base}\n\n{}", instructions.context_fragment()),
@@ -431,6 +431,34 @@ impl CliRuntime {
             .as_ref()
             .map(crate::instructions::AgentInstructions::context_sources)
             .unwrap_or_default()
+    }
+
+    /// One line for the person about each `AGENTS.md` file that is there and
+    /// was not used, with the reason.
+    ///
+    /// A project chooses where its link leads, so the path is made safe to
+    /// print.
+    #[must_use]
+    pub(crate) fn instructions_left_out(&self) -> Vec<String> {
+        self.instructions
+            .iter()
+            .flat_map(crate::instructions::AgentInstructions::left_out)
+            .map(|file| {
+                let said = format!("{} {}", file.path.display(), why_left_out(&file.reason));
+                format!(
+                    "Left out of the instructions: {}",
+                    crate::cli::chat_ui::printable(&said)
+                )
+            })
+            .collect()
+    }
+
+    /// Warns of each `AGENTS.md` file that was left out, for a run with no
+    /// screen of its own to say it on.
+    pub(crate) fn warn_of_instructions_left_out(&self) {
+        for note in self.instructions_left_out() {
+            tracing::warn!("{note}");
+        }
     }
 
     /// Everything that must not be written into a record that is started
@@ -537,17 +565,37 @@ impl CliRuntime {
     }
 }
 
+/// Why an instruction file was not used, as the end of a sentence that
+/// begins with its path.
+fn why_left_out(reason: &crate::instructions::LeftOutReason) -> String {
+    use crate::instructions::LeftOutReason;
+
+    match reason {
+        LeftOutReason::OutsideWorkspace { target } => {
+            format!(
+                "links to {}, which is outside the project",
+                target.display()
+            )
+        }
+        LeftOutReason::NotAFile => "is not a regular file".to_string(),
+        LeftOutReason::TooLarge { limit } => format!("is larger than {} KiB", limit / 1024),
+        LeftOutReason::NotText => "is not UTF-8 text".to_string(),
+        LeftOutReason::Unreadable { error } => format!("could not be read: {error}"),
+    }
+}
+
 /// Finds the `AGENTS.md` files that apply to the workspace.
 ///
-/// A file that cannot be read is reported and skipped rather than failing
-/// the run: instructions are advice to the model, and a run that refuses to
-/// start over an unreadable advice file helps nobody.
+/// A file that cannot be used is kept with its reason, for the command to
+/// tell the person, and does not fail the run: instructions are advice to the
+/// model, and a run that refuses to start over an unreadable advice file
+/// helps nobody.
 fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInstructions> {
     if !trust.agents_md {
         return None;
     }
     match crate::instructions::AgentInstructions::discover(&trust.workspace) {
-        Ok(instructions) if instructions.is_empty() => None,
+        Ok(instructions) if instructions.is_empty() && instructions.left_out().is_empty() => None,
         Ok(instructions) => {
             for layer in instructions.layers() {
                 tracing::info!(path = %layer.path.display(), "loaded AGENTS.md");

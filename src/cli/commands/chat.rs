@@ -610,6 +610,7 @@ pub async fn execute<'a>(
             if let Some(note) = &unprotected_note {
                 tracing::warn!("{note}");
             }
+            rt.warn_of_instructions_left_out();
             // Which provider answers is not what the configuration says.
             if let Some(note) = moved_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(note)?;
@@ -761,9 +762,11 @@ pub async fn execute<'a>(
                          https://chatgpt.com/settings/usage shows. They cost no dollars here."
                     .to_string(),
             });
+            let left_out = rt.instructions_left_out();
             for note in [&which_chat_note, &unprotected_note, &moved_note, &plan_note]
                 .into_iter()
                 .flatten()
+                .chain(&left_out)
             {
                 if !output.is_quiet() {
                     output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
