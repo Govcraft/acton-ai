@@ -313,6 +313,10 @@ async fn a_run_in_the_home_folder_starts_only_where_the_sign_in_is_safe() {
     let at_home = |args: &[&str]| {
         let mut command = acton(dir.path(), &stand_in, args);
         command.current_dir(dir.path());
+        // The file here turns the sandbox off, which a project's own file
+        // may do only once the person agrees. This test is about what the
+        // launch does with that setting, so it agrees.
+        command.env("ACTON_AI_TRUST_PROJECT_CONFIG", "1");
         command
     };
 
