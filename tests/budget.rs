@@ -473,6 +473,29 @@ async fn a_price_the_program_set_stays() {
     own_cap.shutdown().await.expect("clean shutdown");
 }
 
+/// A provider that the program priced can be counted, although the
+/// configuration names it without a price.
+#[tokio::test]
+async fn a_first_cap_counts_with_a_price_the_program_set() {
+    use acton_ai::config::SettingsOutcome;
+    let server = MockServer::start(vec![]).await;
+    let unpriced = provider_toml("claude", &server, "sonnet-mock");
+    let ai = ActonAI::builder()
+        .app_name("budget-program-price")
+        .apply_config(acton_ai::config::from_str(&unpriced).expect("it parses"))
+        .expect("it applies")
+        .pricing("claude", ModelPricing::from_dollars_per_mtok(3.0, 15.0))
+        .launch()
+        .await
+        .expect("launch");
+    let capped = ai.change_settings(a_cap_of(2.0)).await.expect("answered");
+    assert!(
+        matches!(capped, SettingsOutcome::Changed { .. }),
+        "{capped:?}"
+    );
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 // =============================================================================
 // 2. Status
 // =============================================================================
