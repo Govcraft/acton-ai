@@ -6,6 +6,12 @@ Acton AI 0.44 is in development. This page grows with it. If you only use the CL
 
 The [changelog entries](https://github.com/Govcraft/acton-ai/tree/main/changelog.d) list everything that has been merged for the release so far. Sections for this page that are not in it yet are beside them, in the files that end in `.guide.md`.
 
+## A record of every turn
+
+**Breaking.** `ToolCallRecord` is `#[non_exhaustive]` and has a new field, `answered`: who decided the call. A struct literal no longer compiles outside the library. Read a record, or take one from a `RunRecorder`.
+
+New: `record::TurnRecords` is an actor that keeps a record of every turn of the conversations you name, which only the CLI could do before. It writes each record while the turn runs, keeps your providers' keys out of it, says who decided each call, and removes the oldest records once they take more than the limit you set. See [Recording every turn](/docs/conversation-management#recording-every-turn).
+
 ## Instruction files
 
 **Breaking.** `InstructionLayer`, one `AGENTS.md` that was read, is `#[non_exhaustive]`. A struct literal no longer compiles outside the library. Build one with `InstructionLayer::new` and set the public fields you need. A pattern that names its fields needs `..` at the end.
@@ -171,5 +177,7 @@ New in `acton_ai::record`, each read from a turn's `RunRecord` as plain data, so
 - `TurnReceipt`: the models that answered, the tool calls with who decided them, the tokens, the cost and the web pages the turn drew on.
 - `ContextFigures`: how full the model's window was, what the last request carried and what the model no longer has.
 - `Setup`: the system prompt, tools, model, sampling and answer format a turn was made with, named by one code. `Setup::changed_since` says which of them differ from an earlier turn.
+
+`DecidedCall::decided_by` is a `DecidedBy`, the approval desk's own type, and `None` when a record from before 0.44 does not say.
 
 `UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.

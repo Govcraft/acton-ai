@@ -101,6 +101,7 @@ impl LiveSecrets {
 }
 
 /// A record being kept for one run.
+#[derive(Debug, Clone)]
 pub(crate) struct Recording {
     /// What the prompt writes into.
     pub(crate) recorder: RunRecorder,
@@ -143,6 +144,14 @@ impl Recording {
             }
             Err(error) => tracing::debug!(%error, "the running run could not be described"),
         }
+    }
+
+    /// Stops recording a run that goes on. What was written of it stays.
+    pub(crate) async fn abandon(self) {
+        // The recorder goes first, so that no change is on its way to a
+        // keeper that has stopped.
+        let _record = self.recorder.finish().await;
+        stop(&self.keeper).await;
     }
 
     /// Takes the record, complete or not, and writes the files that were

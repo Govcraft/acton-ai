@@ -17,6 +17,7 @@ mod first_run;
 pub mod output;
 mod overrides;
 use crate::project;
+mod chat_records;
 mod project_memory;
 mod run_record;
 pub mod runtime;
