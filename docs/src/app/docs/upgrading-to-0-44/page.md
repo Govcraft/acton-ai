@@ -154,7 +154,7 @@ New: `SessionTurn::starting_at` says how many messages the session holds before 
 
 ## Setting up a first model
 
-New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
+New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. `Choosing`, and `Chooser`, the actor that holds one, keep the state of the choice for a front end that shows it step by step. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
 
 ## Settings of one conversation
 

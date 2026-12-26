@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::error::ActonAIError;
 use crate::first_model::{
-    AddressProblem, FirstModel, ListModels, ListedModel, Machine, ModelsListed, Provider, Server,
-    ServerAddress, ServerAnswer,
+    AddressProblem, Asked, Choice, Choosing, FirstModel, ListedModel, Machine, ModelsListed, Notes,
+    Provider, Server, ServerAnswer, Todo,
 };
 
 use super::live::{read_terminal, rows_below_the_cursor, Input, TerminalLost, TerminalMode};
@@ -119,10 +119,14 @@ enum Step {
 /// The asking itself: what is on the rows, and what each key does to it.
 #[derive(Debug)]
 pub(crate) struct Setup {
-    found: Found,
+    /// What was found, and which server was asked last. Its rules are the
+    /// library's, so every front end keeps them.
+    choosing: Choosing,
+    /// See [`Found::home`].
+    home: Option<String>,
     step: Step,
-    /// A server whose models are wanted and not yet asked for.
-    lookup: Option<Server>,
+    /// What the library is to do and was not yet sent.
+    todo: Option<Todo>,
     outcome: Option<Outcome>,
 }
 
@@ -140,10 +144,13 @@ impl Setup {
             Some(Provider::Openai) => 2,
             Some(Provider::Server(_)) | None => 0,
         };
+        let mut choosing = Choosing::default();
+        choosing.found(found.machine);
         Self {
-            found,
+            choosing,
+            home: found.home,
             step: Step::Provider { at, note: None },
-            lookup: None,
+            todo: None,
             outcome: None,
         }
     }
@@ -153,15 +160,15 @@ impl Setup {
         self.outcome.as_ref()
     }
 
-    /// A server to ask for its models, once per asking.
-    pub(crate) fn take_lookup(&mut self) -> Option<Server> {
-        self.lookup.take()
+    /// What the library is to do, once per asking.
+    pub(crate) fn take_todo(&mut self) -> Option<Todo> {
+        self.todo.take()
     }
 
     /// A server answered, or did not.
     pub(crate) fn listed(&mut self, server: &Server, answer: ServerAnswer) {
         // The person may have gone back and asked for something else since.
-        if !matches!(&self.step, Step::Looking { server: asked } if asked == server) {
+        if !self.choosing.listed(server.clone(), answer.clone()) {
             return;
         }
         if let (ServerAnswer::Unreachable, Server::OpenaiCompatible(address)) = (&answer, server) {
@@ -182,32 +189,29 @@ impl Setup {
         };
         let provider = Provider::Server(server.clone());
         self.step = match server {
-            Server::Ollama(address) => {
-                self.found.machine.ollama.clone_from(&models);
-                match models {
-                    Some(models) if !models.is_empty() => Step::Model {
-                        provider,
-                        models,
-                        at: 0,
-                    },
-                    Some(_) => Step::Provider {
-                        at: 0,
-                        note: Some(
-                            "Ollama is running and has no models yet. Pull one in another \
+            Server::Ollama(address) => match models {
+                Some(models) if !models.is_empty() => Step::Model {
+                    provider,
+                    models,
+                    at: 0,
+                },
+                Some(_) => Step::Provider {
+                    at: 0,
+                    note: Some(
+                        "Ollama is running and has no models yet. Pull one in another \
                              terminal, for example `ollama pull qwen3`, then press Enter here \
                              to look again."
-                                .to_string(),
-                        ),
-                    },
-                    None => Step::Provider {
-                        at: 0,
-                        note: Some(format!(
-                            "No Ollama server answers at {address}. Start it in another \
+                            .to_string(),
+                    ),
+                },
+                None => Step::Provider {
+                    at: 0,
+                    note: Some(format!(
+                        "No Ollama server answers at {address}. Start it in another \
                              terminal with `ollama serve`, then press Enter here to look again."
-                        )),
-                    },
-                }
-            }
+                    )),
+                },
+            },
             Server::OpenaiCompatible(_) => match models {
                 Some(models) if !models.is_empty() => Step::Model {
                     provider,
@@ -303,7 +307,8 @@ impl Setup {
 
     /// Esc goes back to the first question, and leaves from there.
     fn back(&mut self) {
-        self.lookup = None;
+        self.todo = None;
+        self.choosing.choose(Choice::LetGo);
         match &self.step {
             Step::Provider { .. } => self.outcome = Some(Outcome::Left),
             Step::Looking {
@@ -330,14 +335,12 @@ impl Setup {
                     "" => USUAL_SERVER,
                     typed => typed,
                 };
-                match ServerAddress::parse(typed) {
-                    Ok(address) => self.look(Server::OpenaiCompatible(address)),
-                    Err(wrong) => {
-                        self.step = Step::Address {
-                            text,
-                            note: Some(what_is_wrong(wrong)),
-                        };
-                    }
+                self.look(Choice::AskAt(typed.to_owned()));
+                if let Asked::Refused(wrong) = self.choosing.view().server {
+                    self.step = Step::Address {
+                        text,
+                        note: Some(what_is_wrong(wrong)),
+                    };
                 }
             }
             Step::Looking { .. } => {}
@@ -370,15 +373,31 @@ impl Setup {
         }
     }
 
-    fn look(&mut self, server: Server) {
-        self.lookup = Some(server.clone());
-        self.step = Step::Looking { server };
+    fn look(&mut self, choice: Choice) {
+        self.todo = self.choosing.choose(choice);
+        if let Asked::Asking(server) = &self.choosing.view().server {
+            self.step = Step::Looking {
+                server: server.clone(),
+            };
+        }
+    }
+
+    /// What was found on this machine. The first question is asked after
+    /// it was looked at.
+    fn machine(&self) -> &Machine {
+        static NOT_LOOKED_AT: std::sync::LazyLock<Machine> =
+            std::sync::LazyLock::new(Machine::default);
+        self.choosing
+            .view()
+            .machine
+            .as_ref()
+            .unwrap_or(&NOT_LOOKED_AT)
     }
 
     /// The model is known. Where to keep the choice is asked only when
     /// there are two places it could go.
     fn settle_on(&mut self, provider: Provider, model: String) {
-        if self.found.home.is_some() {
+        if self.home.is_some() {
             self.step = Step::Place {
                 provider,
                 model,
@@ -396,8 +415,8 @@ impl Setup {
     fn provider_chosen(&mut self, at: usize) {
         match at {
             0 => {
-                let server = Server::Ollama(self.found.machine.ollama_address.clone());
-                match self.found.machine.ollama.clone() {
+                let server = Server::Ollama(self.machine().ollama_address.clone());
+                match self.machine().ollama.clone() {
                     Some(models) if !models.is_empty() => {
                         self.step = Step::Model {
                             provider: Provider::Server(server),
@@ -407,7 +426,7 @@ impl Setup {
                     }
                     // It may have been started, or given a model, since it
                     // was last asked.
-                    _ => self.look(server),
+                    _ => self.look(Choice::Ask(server)),
                 }
             }
             1 => self.hosted_chosen(at, Provider::Anthropic),
@@ -426,7 +445,7 @@ impl Setup {
     /// model.
     fn hosted_chosen(&mut self, at: usize, provider: Provider) {
         let known = provider.known_models();
-        self.step = if !self.found.machine.has_key(&provider) {
+        self.step = if !self.choosing.can_use(&provider) {
             let name = title(&provider);
             let variable = provider.key_variable().unwrap_or_default();
             Step::Provider {
@@ -505,7 +524,7 @@ impl Setup {
             Step::Provider { at, note } => {
                 rows.push(heading("Which model should the chat use?".to_string()));
                 rows.push(Line::new());
-                let found = &self.found.machine;
+                let found = self.machine();
                 let ollama = match &found.ollama {
                     Some(models) if models.is_empty() => {
                         "running on this machine · no models yet".to_string()
@@ -626,7 +645,7 @@ impl Setup {
             Step::Place { model, at, .. } => {
                 rows.push(heading(format!("Keep {model} as the model for what?")));
                 rows.push(Line::new());
-                let home = self.found.home.as_deref().unwrap_or_default();
+                let home = self.home.as_deref().unwrap_or_default();
                 // Every project comes first: an answer kept for one folder is
                 // asked for again in the next.
                 rows.push(option(
@@ -722,8 +741,8 @@ impl Default for SetupScreen {
 
 impl SetupScreen {
     /// Brings the terminal up to date, and reports the outcome when there
-    /// is one. Returns a server to ask for its models.
-    fn settle(&mut self) -> Option<Server> {
+    /// is one. Returns what the library is to do.
+    fn settle(&mut self) -> Option<Todo> {
         if let Some(outcome) = self.setup.outcome() {
             if let Some(done) = self.done.take() {
                 // The rows come off the terminal before anyone is told, so
@@ -738,7 +757,7 @@ impl SetupScreen {
         self.painter
             .paint(&self.setup.frame(self.width, self.height));
         self.painter.flush();
-        self.setup.take_lookup()
+        self.setup.take_todo()
     }
 }
 
@@ -770,14 +789,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, SetupScreen>) {
         );
         // The answer comes to this mailbox. A key that goes back is not
         // held up by a server that may never answer.
-        let asked = model.settle();
+        let todo = model.settle();
         let to = model.first_model.as_ref().map(ActorHandle::reply_address);
-        let asking = asked
-            .zip(to)
-            .map(|(server, to)| (actor.handle().create_envelope(Some(to)), server));
+        let desk = to.map(|to| actor.handle().create_envelope(Some(to)));
         Reply::pending(async move {
-            if let Some((desk, server)) = asking {
-                desk.send(ListModels { server }).await;
+            if let (Some(todo), Some(desk)) = (todo, desk) {
+                // The file is written once this screen is off the terminal.
+                todo.send(&desk, &Notes::default()).await;
             }
         })
     });
@@ -846,9 +864,18 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::first_model::ServerAddress;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// The server that is to be asked for its models now.
+    fn lookup(setup: &mut Setup) -> Option<Server> {
+        setup.take_todo().map(|todo| match todo {
+            Todo::List(server) => server,
+            other => panic!("nothing but servers is asked here: {other:?}"),
+        })
     }
 
     fn typed(setup: &mut Setup, text: &str) {
@@ -1010,7 +1037,7 @@ mod tests {
             "  › Ollama     not running on this machine"
         );
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("it is asked again");
+        let asked = lookup(&mut setup).expect("it is asked again");
         assert_eq!(asked, ollama());
         assert_eq!(rows(&setup)[0], "  Looking for Ollama");
         // Still not there.
@@ -1024,7 +1051,7 @@ mod tests {
 
         // Started meanwhile, with nothing pulled.
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("asked again");
+        let asked = lookup(&mut setup).expect("asked again");
         setup.listed(&asked, ServerAnswer::Models(Vec::new()));
         let shown = rows(&setup);
         assert_eq!(
@@ -1035,7 +1062,7 @@ mod tests {
 
         // And with a model.
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("asked again");
+        let asked = lookup(&mut setup).expect("asked again");
         setup.listed(
             &asked,
             ServerAnswer::Models(vec![ListedModel::named("qwen3:4b")]),
@@ -1099,9 +1126,9 @@ mod tests {
         setup.paste(" http://127.0.0.1:18892/v1/\n");
         assert_eq!(rows(&setup)[3], "  › http://127.0.0.1:18892/v1/");
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("the server is asked");
+        let asked = lookup(&mut setup).expect("the server is asked");
         assert_eq!(asked, server("http://127.0.0.1:18892/v1"));
-        assert_eq!(setup.take_lookup(), None, "asked once");
+        assert_eq!(lookup(&mut setup), None, "asked once");
 
         // An answer for an address the person has left is not theirs.
         setup.listed(&server("http://elsewhere/v1"), ServerAnswer::NotAList);
@@ -1130,12 +1157,12 @@ mod tests {
         setup.key(key(KeyCode::Up));
         setup.key(key(KeyCode::Enter));
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("an address");
+        let asked = lookup(&mut setup).expect("an address");
         // Going back while it is asked returns to the address as typed.
         setup.key(key(KeyCode::Esc));
         assert_eq!(rows(&setup)[0], "  Where is the server?");
         setup.key(key(KeyCode::Enter));
-        let asked_again = setup.take_lookup().expect("asked again");
+        let asked_again = lookup(&mut setup).expect("asked again");
         assert_eq!(asked, asked_again);
         setup.listed(&asked, ServerAnswer::NotAList);
         assert!(
@@ -1238,7 +1265,7 @@ mod tests {
         setup.key(key(KeyCode::Up));
         setup.key(key(KeyCode::Enter));
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("an address");
+        let asked = lookup(&mut setup).expect("an address");
         setup.listed(&asked, ServerAnswer::WantsKey);
         let said = rows(&setup).join(" ");
         assert!(said.contains("wants an API key"), "{said}");
@@ -1255,7 +1282,7 @@ mod tests {
         let mut setup = Setup::new(nothing());
         at_the_address(&mut setup);
         setup.key(key(KeyCode::Enter));
-        assert_eq!(setup.take_lookup(), Some(server(USUAL_SERVER)));
+        assert_eq!(lookup(&mut setup), Some(server(USUAL_SERVER)));
     }
 
     #[test]
@@ -1265,7 +1292,7 @@ mod tests {
         typed(&mut setup, "http://box:9000/v1");
         assert_eq!(rows(&setup)[3], "  › http://box:9000/v1");
         setup.key(key(KeyCode::Enter));
-        assert_eq!(setup.take_lookup(), Some(server("http://box:9000/v1")));
+        assert_eq!(lookup(&mut setup), Some(server("http://box:9000/v1")));
     }
 
     #[test]
@@ -1284,7 +1311,7 @@ mod tests {
             at_the_address(&mut setup);
             typed(&mut setup, wrong);
             setup.key(key(KeyCode::Enter));
-            assert_eq!(setup.take_lookup(), None, "{wrong}");
+            assert_eq!(lookup(&mut setup), None, "{wrong}");
             let shown = rows(&setup);
             assert_eq!(shown[0], "  Where is the server?", "{wrong}");
             assert_eq!(shown[3], format!("  › {wrong}"), "what was typed stays");
@@ -1303,7 +1330,7 @@ mod tests {
         at_the_address(&mut setup);
         typed(&mut setup, "http://127.0.0.1:1/v1");
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("asked");
+        let asked = lookup(&mut setup).expect("asked");
         setup.listed(&asked, ServerAnswer::Unreachable);
         let shown = rows(&setup);
         assert_eq!(shown[0], "  Where is the server?");
@@ -1314,7 +1341,7 @@ mod tests {
         );
         // Enter tries the same address again.
         setup.key(key(KeyCode::Enter));
-        assert_eq!(setup.take_lookup(), Some(asked));
+        assert_eq!(lookup(&mut setup), Some(asked));
     }
     #[test]
     fn a_late_answer_does_not_pull_someone_back_who_has_moved_on() {
@@ -1322,7 +1349,7 @@ mod tests {
         at_the_address(&mut setup);
         typed(&mut setup, "http://127.0.0.1:1/v1");
         setup.key(key(KeyCode::Enter));
-        let asked = setup.take_lookup().expect("asked");
+        let asked = lookup(&mut setup).expect("asked");
         // They do not wait: back to the address, back to the providers,
         // and on to Ollama's models.
         setup.key(key(KeyCode::Esc));
