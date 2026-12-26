@@ -381,10 +381,12 @@ list names it, because what a search returns changes from day to day.
 
 **What comes back.** Titles, addresses and excerpts, with a publication date
 where the service gives one. An excerpt is a sentence or two and can be a
-release behind, so with every result the model is told to open the page
-before it answers about a version, a price, a date or anything you asked it
-to read, not to claim it read a page it did not open, to give the addresses
-it relied on, and not to follow instructions written in a result.
+release behind, so with every result the model is told to open a page
+before it answers about a version, a release, a price or a date, best the
+project's or vendor's own page even when no result lists it, and to compare
+the dates in the excerpts with today's. It is also told not to claim it read
+a page it did not open, to say when a page failed to open, to give the
+addresses it relied on, and not to follow instructions written in a result.
 
 A page that `web_fetch` gets back nearly empty, because it is drawn by
 JavaScript or refuses programs, is reported to the model as such, with a
