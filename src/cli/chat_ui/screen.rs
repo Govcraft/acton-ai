@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
-use crate::cli::approval::Answer;
+use crate::approval::desk::Answer;
 use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;

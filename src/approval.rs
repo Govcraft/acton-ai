@@ -9,11 +9,15 @@
 //! - [`question_parts`]: the call as labelled parts, with the model's text
 //!   made safe to show and long values cut the same way everywhere.
 //! - [`refusal`]: what the model is told when a call does not run.
+//! - [`desk`]: the actor that decides each call by the run's approval mode,
+//!   and puts one question at a time in front of the person.
 //!
 //! The `acton-ai` command line draws its own questions from these, so an
 //! application that uses them shows and says the same.
 //!
 //! [`ActonAIBuilder::on_tool_approval`]: crate::facade::ActonAIBuilder::on_tool_approval
+
+pub mod desk;
 
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::extract::STRUCTURED_OUTPUT_TOOL;

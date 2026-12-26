@@ -24,7 +24,7 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
-use crate::cli::approval::{Answer, Answered, Question};
+use crate::approval::desk::{Answer, Answered, Question};
 use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
@@ -944,7 +944,7 @@ struct Chat<'a> {
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
     /// Who rules on this chat's tool calls, when anyone has to.
-    approvals: Option<&'a crate::cli::approval::Approvals>,
+    approvals: Option<&'a crate::approval::desk::Approvals>,
 }
 
 /// A check the model proposed for a turn, waiting for `/case keep`.
@@ -2249,7 +2249,7 @@ mod tests {
         }
     }
     use crate::actor_host::ActorHost;
-    use crate::cli::approval::Answer;
+    use crate::approval::desk::Answer;
     use crate::policy::ToolInvocation;
     use crate::types::{CorrelationId, TurnId};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

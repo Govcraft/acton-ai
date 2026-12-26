@@ -39,7 +39,7 @@ use acton_reactive::prelude::*;
 use indicatif::ProgressBar;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
-use crate::cli::approval::{Answered, Approvals, Question};
+use crate::approval::desk::{Answered, Approvals, Question};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;

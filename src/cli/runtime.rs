@@ -49,7 +49,7 @@ pub struct CliRuntime {
     /// removed. What a run record stores as the run's exact settings.
     effective: config::ActonAIConfig,
     /// The run's approvals, when any call can be refused or asked about.
-    approvals: Option<crate::cli::approval::Approvals>,
+    approvals: Option<crate::approval::desk::Approvals>,
     /// The API keys the providers are called with, so that a file the run
     /// writes can be checked for them.
     secrets: Vec<String>,
@@ -398,7 +398,7 @@ impl CliRuntime {
     ///
     /// `None` when the run never refuses or asks.
     #[must_use]
-    pub const fn approvals(&self) -> Option<&crate::cli::approval::Approvals> {
+    pub const fn approvals(&self) -> Option<&crate::approval::desk::Approvals> {
         self.approvals.as_ref()
     }
 

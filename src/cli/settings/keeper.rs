@@ -27,7 +27,7 @@ use acton_reactive::prelude::*;
 use mti::prelude::*;
 
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
-use crate::cli::approval::{Answer, Answered, Approvals};
+use crate::approval::desk::{Answer, Answered, Approvals};
 use crate::config::config_file;
 use crate::config::redact::Unprinted;
 use crate::config::tool::{shown_reason, Noes, DECLINED};
@@ -1163,7 +1163,7 @@ pub(crate) mod tests {
     }
 
     use crate::actor_host::ActorHost;
-    use crate::cli::approval::ApprovalRules;
+    use crate::approval::desk::ApprovalRules;
     use crate::config::keeper::{ConfigKeeper, Kept};
     use crate::config::ApprovalMode;
     use crate::policy::{ApprovalDecision, ToolInvocation};

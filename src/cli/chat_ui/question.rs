@@ -13,10 +13,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::text::{Line, Tone};
+use crate::approval::desk::Answer;
 use crate::approval::{
     fields_text, make_safe, question_fields, question_parts, ChangeKind, ChangeRow,
 };
-use crate::cli::approval::Answer;
 use crate::policy::ToolInvocation;
 
 /// What the person is shown: every argument of the call, by name.
