@@ -28,7 +28,7 @@ use crate::cli::ConfigSource;
 use crate::config;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::persistence;
-use crate::memory::PersistenceConfig;
+use crate::memory::{FactStore, FactStoreConfig, PersistenceConfig};
 use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
@@ -42,6 +42,8 @@ pub struct CliRuntime {
     pub ai: ActonAI,
     /// Database path for direct connection access.
     db_path: String,
+    /// Where project facts are kept.
+    fact_store: FactStoreConfig,
     /// The workspace's `AGENTS.md` files, when the run uses them and any
     /// exist, those that were left out among them.
     instructions: Option<crate::instructions::AgentInstructions>,
@@ -248,6 +250,7 @@ impl CliRuntime {
         }
 
         let db_path = resolve_db_path(config_path, &config);
+        let fact_store = FactStoreConfig::shared(&config, config_path.map(PathBuf::as_path));
 
         // The three defaults that make a fresh CLI safe to point at a
         // project: tools confined to the workspace, shell commands and file
@@ -387,6 +390,7 @@ impl CliRuntime {
         Ok(Self {
             ai,
             db_path,
+            fact_store,
             instructions: discover_instructions(trust),
             effective,
             approvals,
@@ -551,6 +555,23 @@ impl CliRuntime {
         Ok(store)
     }
 
+    /// Starts the actor that keeps project facts for this run. It is ready
+    /// when this returns, and stops with the runtime.
+    ///
+    /// # Errors
+    ///
+    /// When the file of facts cannot be opened, or a newer acton-ai set it
+    /// up in a way this one may not write to.
+    pub(crate) async fn open_facts(
+        &self,
+    ) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
+        let mut runtime = self.ai.runtime().clone();
+        let time = self.ai.time_source().clone();
+        FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
+            .await
+            .map_err(|error| CliError::request(format!("project memory: {error}")))
+    }
+
     /// Gracefully shut down the runtime.
     pub async fn shutdown(self) -> Result<(), CliError> {
         self.ai.shutdown().await?;
@@ -631,26 +652,14 @@ pub(crate) fn resolve_db_path(
     config_path: Option<&PathBuf>,
     config: &config::ActonAIConfig,
 ) -> String {
-    if let Some(path) = config.persistence.as_ref().and_then(|p| p.db_path.as_ref()) {
-        return path.clone();
-    }
-    // If a config path is given, put the DB next to it
-    if let Some(path) = config_path {
-        if let Some(parent) = path.parent() {
-            return parent.join("acton-ai.db").to_string_lossy().to_string();
+    let path = config::session_database(config, config_path.map(PathBuf::as_path));
+    // The folder in the person's data directory may not be there yet.
+    if let Some(folder) = dirs::data_dir().map(|data| data.join("acton-ai")) {
+        if std::path::Path::new(&path).parent() == Some(folder.as_path()) {
+            let _ = crate::owner_only::create_dir_all(&folder);
         }
     }
-
-    // Use XDG data directory
-    if let Some(data_dir) = dirs::data_dir() {
-        let acton_dir = data_dir.join("acton-ai");
-        // Ensure directory exists
-        let _ = crate::owner_only::create_dir_all(&acton_dir);
-        return acton_dir.join("acton-ai.db").to_string_lossy().to_string();
-    }
-
-    // Fallback
-    "acton-ai.db".to_string()
+    path
 }
 
 /// Where log lines go once the chat screen owns the terminal. Set once, by

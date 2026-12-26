@@ -167,6 +167,7 @@ Persistence and context window management. The `MemoryStore` actor handles all d
 
 Key types:
 - `MemoryStore` -- the persistence actor
+- `FactStore` -- the actor that keeps what is known about projects, in a file several applications share
 - `PersistenceConfig` -- database connection configuration
 - `Memory`, `ScoredMemory` -- memory entries with optional embeddings
 - `EmbeddingProvider` -- trait for embedding generation services
@@ -182,6 +183,16 @@ Key types:
 - `ConversationBuilder` -- configures system prompt, history restoration, exit tool
 - `ChatConfig` -- configuration for the interactive chat loop (`user_prompt`, `assistant_prompt`, `map_input`)
 - `StreamToken` -- individual streaming token message
+
+### `shell` (`src/shell.rs`)
+
+Commands the person runs themselves from a chat, such as the CLI's `!git status`. The `Shell` actor owns the one command that is running and reports to the front end's actor. It draws nothing.
+
+Key types:
+- `Shell`, `ShellOptions` -- starts the actor, one for each chat
+- `RunCommand`, `StopCommand`, `OutputShown` -- what a front end sends
+- `CommandStarted`, `CommandPrinted`, `CommandEnded` -- what it is sent
+- `OutputLine`, `OutputSpan`, `Paint` -- output as text and colours, with every other terminal instruction left out
 
 ### `prompt` (`src/prompt.rs`)
 
