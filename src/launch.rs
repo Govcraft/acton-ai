@@ -38,6 +38,13 @@ pub enum LaunchEvent {
         /// The notice.
         text: String,
     },
+    /// Something about what keeps the agent's tools out of a folder they
+    /// must not read, such as a saved sign-in: what it costs here, or that
+    /// it does not hold on this system.
+    Safeguard {
+        /// The notice.
+        text: String,
+    },
 }
 
 /// Takes a launch's [`LaunchEvent`]s as they happen.
@@ -73,6 +80,19 @@ impl Announcer {
                 });
             }
             None => tracing::warn!(provider, model, "{text}"),
+        }
+    }
+
+    /// Announces a notice about what keeps the tools out of a folder.
+    pub(crate) fn safeguard(&self, text: &str) {
+        match &self.reporter {
+            Some(report) => {
+                tracing::debug!("{text}");
+                report(LaunchEvent::Safeguard {
+                    text: text.to_string(),
+                });
+            }
+            None => tracing::warn!("{text}"),
         }
     }
 

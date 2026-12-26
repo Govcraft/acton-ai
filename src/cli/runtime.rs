@@ -274,6 +274,15 @@ impl CliRuntime {
         // One call, the same one an application makes: the config, the
         // workspace, the sandbox, approval, then the built-in tools.
         builder = builder.with_safe_defaults(config, defaults)?;
+        // With a desk, a shell command can always be put to a person; the
+        // desk is told below whether this run has to.
+        builder = builder.shell_asked_each_time(approvals.is_some());
+        // Whatever model this run uses, and whether or not anyone is
+        // signed in now: a sign-in made once, or made in another terminal
+        // while this run goes on, is not for its tools to read.
+        if let Some(folder) = crate::cli::chatgpt_dir() {
+            builder = builder.keep_tools_out_of(folder);
+        }
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
@@ -313,6 +322,9 @@ impl CliRuntime {
         // The hook above reaches a desk that needs the runtime to live on.
         if let Some(approvals) = &approvals {
             approvals.open(&mut ai.runtime().clone()).await;
+            if ai.shell_needs_asking() {
+                approvals.ask_each_time("bash").await;
+            }
         }
 
         // Skill and MCP tool names are only known after discovery. An

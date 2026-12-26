@@ -27,6 +27,8 @@ pub struct EditFileTool {
     /// sets this per workspace so the boundary is the workspace's, not the
     /// daemon's.
     root: Option<PathBuf>,
+    /// Folders this tool is kept out of, wherever they lie.
+    kept_out: Vec<PathBuf>,
 }
 
 /// Arguments for the edit_file tool.
@@ -57,6 +59,14 @@ impl EditFileTool {
         self
     }
 
+    /// Keeps this tool out of `folders`, even inside its root: where a
+    /// sign-in is stored, say.
+    #[must_use]
+    pub fn with_kept_out(mut self, folders: Vec<PathBuf>) -> Self {
+        self.kept_out = folders;
+        self
+    }
+
     /// The directory this tool is confined to, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
@@ -65,7 +75,7 @@ impl EditFileTool {
 
     /// The validator this tool's calls are checked against.
     fn validator(&self) -> PathValidator {
-        super::scoped_validator(self.root.as_ref())
+        super::scoped_validator(self.root.as_ref()).with_kept_out(self.kept_out.clone())
     }
 
     /// Returns the tool configuration for registration.

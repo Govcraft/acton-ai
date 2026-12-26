@@ -238,6 +238,9 @@ impl Approvals {
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
             actor.model.set_mode(ctx.message().mode);
         });
+        desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
+            actor.model.ask_each_time(&ctx.message().tool);
+        });
         // Answered in the mailbox's order, so it follows every change
         // sent before it.
         desk.mutate_on::<Mode>(|actor, ctx| {
@@ -273,6 +276,18 @@ impl Approvals {
         };
         desk.send(SetMode { mode }).await;
         true
+    }
+
+    /// From now on every call of `tool` is put to a person, whatever the
+    /// mode and whatever was approved in writing or with "always". For a
+    /// shell that nothing else keeps out of a sign-in.
+    pub async fn ask_each_time(&self, tool: &str) {
+        if let Some(desk) = self.desk.get() {
+            desk.send(AskEachTime {
+                tool: tool.to_owned(),
+            })
+            .await;
+        }
     }
 
     /// The mode the desk rules by now: the one it opened with, or the last
@@ -329,6 +344,12 @@ struct Staffed {
 #[acton_message]
 struct SetMode {
     mode: ApprovalMode,
+}
+
+/// Every call of this tool is asked about from now on.
+#[acton_message]
+struct AskEachTime {
+    tool: String,
 }
 
 /// Asks the desk which mode it rules by.
@@ -405,6 +426,9 @@ struct Desk {
     person: Option<ActorHandle>,
     /// Tools the person answered "always" for.
     remembered: BTreeSet<String>,
+    /// Tools a person is asked about every time, with no "always" and no
+    /// running unasked.
+    each_time: BTreeSet<String>,
     /// Tools already reported as refused, so the hint appears once each.
     warned: BTreeSet<String>,
     /// The question in front of the person.
@@ -415,7 +439,23 @@ struct Desk {
 }
 
 impl Desk {
+    /// Puts every call of `tool` to a person from now on, and forgets an
+    /// "always" given for it.
+    fn ask_each_time(&mut self, tool: &str) {
+        self.remembered.remove(tool);
+        self.each_time.insert(tool.to_owned());
+    }
+
     fn rule_on(&self, tool: &str) -> Ruling {
+        if self.each_time.contains(tool) {
+            // Nothing but the person reading the command stands between
+            // it and what it must not read. No mode and no list runs it
+            // unasked, and with nobody to ask it does not run.
+            return match (self.rules.mode, &self.person) {
+                (ApprovalMode::Deny, _) | (_, None) => Ruling::Refuse,
+                (_, Some(_)) => Ruling::Ask,
+            };
+        }
         if !needs_approval(tool) || self.is_preapproved(tool) {
             return Ruling::Approve;
         }
@@ -437,6 +477,11 @@ impl Desk {
     }
 
     fn is_preapproved(&self, tool: &str) -> bool {
+        // Nothing in writing and no "always" covers a tool that is asked
+        // about every time.
+        if self.each_time.contains(tool) {
+            return false;
+        }
         self.rules
             .preapproved
             .iter()
@@ -484,7 +529,11 @@ impl Desk {
         let decision = match answer {
             Answer::Yes => ApprovalDecision::Approve,
             Answer::Always => {
-                self.remembered.insert(tool);
+                // "Always" for a tool that is asked about every time is
+                // a yes to this call.
+                if !self.each_time.contains(&tool) {
+                    self.remembered.insert(tool);
+                }
                 ApprovalDecision::Approve
             }
             Answer::No => ApprovalDecision::deny(refusal::declined(&tool)),
@@ -873,6 +922,53 @@ mod tests {
             .decide(call("write_file", json!({"path": "a"})))
             .await;
         assert_eq!(asked(&person).await, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_tool_asked_about_each_time_is_never_run_unasked() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        // Approved in writing, and the person says "always".
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &["bash"]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+        approvals.ask_each_time("bash").await;
+
+        for _ in 0..3 {
+            let decision = approvals
+                .decide(call("bash", json!({"command": "ls"})))
+                .await;
+            assert!(matches!(decision, ApprovalDecision::Approve));
+        }
+        assert_eq!(
+            asked(&person).await,
+            3,
+            "each command was put to the person"
+        );
+
+        // Running everything unasked does not cover it either.
+        approvals.set_mode(ApprovalMode::Auto).await;
+        approvals
+            .decide(call("bash", json!({"command": "ls"})))
+            .await;
+        assert_eq!(asked(&person).await, 4);
+        approvals
+            .decide(call("write_file", json!({"path": "a"})))
+            .await;
+        assert_eq!(asked(&person).await, 4, "other tools follow the mode");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_tool_asked_about_each_time_does_not_run_with_nobody_to_ask() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Auto, &["bash"]).await;
+        approvals.ask_each_time("bash").await;
+
+        let decision = approvals
+            .decide(call("bash", json!({"command": "ls"})))
+            .await;
+        assert!(matches!(decision, ApprovalDecision::Deny { .. }));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

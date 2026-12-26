@@ -151,7 +151,7 @@ mod imp {
         let sign_in = begun.map_err(|error| CliError::request(error.to_string()))?;
 
         // The address goes to the terminal and nowhere else: it is not
-        // logged, because it can carry a token as a hint.
+        // logged, because it names the account by its email.
         output.status("Continue with ChatGPT")?;
         let opened = !args.no_browser && open_browser(sign_in.url());
         output.status(if opened {
