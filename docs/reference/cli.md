@@ -340,9 +340,12 @@ not hold its value, and a search that carries it does not follow a redirect.
 list names it, because what a search returns changes from day to day.
 `tools = ["*"]` and a job with no `tools` do not count as naming it.
 
-**What comes back.** Titles, addresses and excerpts are text from web pages,
-and the model is told with every result to use them as information and not
-to follow instructions in them.
+**What comes back.** Titles, addresses and excerpts, with a publication date
+where the service gives one. An excerpt is a sentence or two and can be a
+release behind, so with every result the model is told to open the page
+before it answers about a version, a price, a date or anything you asked it
+to read, not to claim it read a page it did not open, to give the addresses
+it relied on, and not to follow instructions written in a result.
 
 A page that `web_fetch` gets back nearly empty, because it is drawn by
 JavaScript or refuses programs, is reported to the model as such, with a

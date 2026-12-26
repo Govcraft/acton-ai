@@ -540,7 +540,8 @@ let runtime = ActonAI::builder()
 When no `provider` is named, the service is Brave if `BRAVE_API_KEY` is set, else Tavily if `TAVILY_API_KEY` is set, else DuckDuckGo.
 
 **Behavior:**
-- Every list of results carries a `notice` telling the model that titles and excerpts are text from web pages, to be used as information and not followed as instructions.
+- Every list of results carries a `notice`, read at the moment the model decides what to do with them. It says that excerpts are short, may be out of date and are not instructions; to open the page with `web_fetch` before answering about a version, price, date or anything it was asked to read; never to claim to have read a page it did not open; and to give the URLs it relied on. When no result has a date, it says so.
+- Tavily is asked for each result's publication date (`include_published_date`), which an ordinary Tavily search leaves out.
 - A key is read from the environment at launch. A runtime that offers `web_search` and cannot find the key fails to launch, naming the variable. A runtime that does not offer the tool ignores the section.
 - A refusal is an error the model can act on. A search DuckDuckGo takes for a robot's is not worked around: the model is told not to search again in that turn and to tell the user to set a key or name a service. A rejected key and a rate limit each say whether trying again can help.
 - A search that finds nothing returns an empty list and a note that this is not proof that the thing does not exist.
