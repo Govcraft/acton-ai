@@ -5233,15 +5233,25 @@ fn validate_budget_coverage(
     ))
 }
 
+/// What the launch probe prints when the sandbox refused the listing.
+const PROBE_REFUSED: &str = "acton-ai-probe:refused";
+
 /// Asks the sandbox whether a shell command started in `workspace` can list
-/// `folder`. A sandbox that cannot run a command at all keeps it out too.
+/// `folder`.
+///
+/// Only proof counts: the command has to have run and reported the refusal
+/// itself. A probe that timed out, could not start or answered anything
+/// else proves nothing, so the folder is treated as within the shell's reach.
 async fn shell_is_kept_out(
     factory: &Arc<dyn SandboxFactory>,
     workspace: Option<&Path>,
     folder: &Path,
 ) -> bool {
     let quoted = folder.to_string_lossy().replace('\'', "'\\''");
-    let command = format!("ls -A -- '{quoted}'");
+    let command = format!(
+        "if ls -A -- '{quoted}' >/dev/null 2>&1; then echo acton-ai-probe:listed; \
+         else echo {PROBE_REFUSED}; fi"
+    );
     let answer = crate::tools::sandbox::SandboxedExecution::new(Arc::clone(factory))
         .execute_in(
             workspace,
@@ -5249,9 +5259,17 @@ async fn shell_is_kept_out(
             serde_json::json!({ "command": command, "timeout": 10 }),
         )
         .await;
-    !answer.is_ok_and(|response| {
-        response.get("success").and_then(serde_json::Value::as_bool) == Some(true)
-    })
+    answer.is_ok_and(|response| probe_reports_refusal(&response))
+}
+
+/// Whether a probe's answer shows that the command ran to its end and that
+/// the listing was refused.
+fn probe_reports_refusal(response: &serde_json::Value) -> bool {
+    response.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && response
+            .get("stdout")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|out| out.lines().any(|line| line.trim() == PROBE_REFUSED))
 }
 
 /// The folders the built-in tools may reach: the workspace, or without one
@@ -6108,6 +6126,55 @@ pub(crate) enum CompactionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sandbox that never comes up, as on a system that cannot start one.
+    #[derive(Debug)]
+    struct NoSandbox;
+
+    impl SandboxFactory for NoSandbox {
+        fn create(&self) -> crate::tools::sandbox::SandboxFactoryFuture {
+            Box::pin(async {
+                Err(crate::tools::ToolError::sandbox_error(
+                    "the probe timed out",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_fails_or_proves_nothing_does_not_count_as_held() {
+        let folder = Path::new("/nowhere/sign-in");
+
+        let failing: Arc<dyn SandboxFactory> = Arc::new(NoSandbox);
+        assert!(
+            !shell_is_kept_out(&failing, None, folder).await,
+            "a probe that errored or timed out proves nothing"
+        );
+
+        // Answers without confining anything, and without the marker.
+        let unconfined: Arc<dyn SandboxFactory> =
+            Arc::new(crate::tools::sandbox::StubSandboxFactory::new());
+        assert!(
+            !shell_is_kept_out(&unconfined, None, folder).await,
+            "an answer without the refusal marker proves nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_command_that_ran_and_was_refused_shows_the_folder_is_held() {
+        let refused = serde_json::json!({ "success": true, "stdout": "acton-ai-probe:refused\n" });
+        assert!(probe_reports_refusal(&refused));
+
+        for unproven in [
+            serde_json::json!({ "success": true, "stdout": "acton-ai-probe:listed\n" }),
+            serde_json::json!({ "success": false, "stdout": "acton-ai-probe:refused\n" }),
+            serde_json::json!({ "success": false, "stdout": "", "stderr": "timed out" }),
+            serde_json::json!({ "success": true, "stdout": "" }),
+            serde_json::json!({ "status": "stub" }),
+        ] {
+            assert!(!probe_reports_refusal(&unproven), "{unproven}");
+        }
+    }
 
     #[test]
     fn a_sign_in_inside_what_the_tools_reach_is_found() {
