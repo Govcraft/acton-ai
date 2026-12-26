@@ -79,6 +79,7 @@ mod glob;
 mod grep;
 mod latest_release;
 mod list_directory;
+mod public_only;
 mod read_file;
 mod search;
 mod update_plan;

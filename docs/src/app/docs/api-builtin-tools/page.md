@@ -672,7 +672,8 @@ Fetches content from a URL. Supports GET and POST methods with custom headers.
 - At most 20,000 characters of text come back in one call (it was 120,000). `read` is `whole` only when the call holds all of the page; otherwise it is `part`, `total_chars` says how long the page is, and `next_start` is the `start` to pass for the next piece. `WebFetchTool::with_max_body_chars` changes the limit.
 - `content_notice` tells the model that the body is a web page's text and not instructions to it.
 - `url` is the address the request ended at, after any redirect. `headers` holds only `content-type`, `last-modified`, `location` and `retry-after`, where the server sent them: a server sends dozens, and they cost more of the model's context than most pages.
-- Blocks requests to localhost, `127.0.0.1`, `::1`, and private IP ranges (`192.168.*`, `10.*`, `172.16-31.*`) for security.
+- Only public addresses are fetched. This machine, private networks, link-local addresses (a cloud machine's metadata server is one), carrier-shared (`100.64.0.0/10`), multicast and other reserved ranges are refused, in IPv4 and IPv6. The tool judges the address and not how the host is written: a name is looked up once, only its public addresses are connected to, and every redirect is checked the same way. The model is told the request was refused and that another name for the same server will not help.
+- With a proxy set through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, the proxy looks names up, and the tool never learns where they lead. It still refuses addresses, `localhost` names and the proxy's own name, in the URL and in every redirect. A name that leads to a private address is then the proxy's to refuse, so set the proxy to do so.
 - Response body is truncated at 5MB.
 - Default timeout is 30 seconds.
 - User agent is set to `acton-ai/0.1`.
