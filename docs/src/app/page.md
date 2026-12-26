@@ -22,6 +22,62 @@ In Acton AI 0.42, every prompt, tool call and agent runs as a supervised actor, 
 
 ---
 
+## What the chat shows you
+
+`acton-ai chat` is an agent in your terminal, in your repository. Other agent CLIs answer. This one also lets you say why an answer was right, and find out whether it will be right again.
+
+### A turn becomes a test
+
+After any turn, `/case` asks the model, in a request of its own, what a right answer must pass, and checks this turn's answer against it. `/case keep` adds the case to `cases.jsonl` in your workspace. You can write the check yourself: `/case {"contains": "4 tests"}`.
+
+{% terminal name="chat-case" alt="A terminal. The person types /case after a turn. The chat shows a case named refund-test-count with the check contains 4 tests and tools_called bash, and says this turn's answer passes it. The person types /case keep and the chat says the case was added to cases.jsonl." /%}
+
+The case runs with [`eval`](/docs/running-jobs) like any other:
+
+```shell
+$ acton-ai eval chat --dataset cases.jsonl --approval auto
+[1/1] refund-test-count #1: pass (0.2s)
+eval chat: 1 cases x 1 trials on local (scripted-model)
+
+  PASS  refund-test-count  1/1
+
+1 of 1 trials passed, pass rate 100.0% (1 trials: the true rate may be as low as 21%)
+```
+
+`--approval auto` is there because the turn called a tool and `eval` has nobody to ask. Leave it out and the case fails with "the tool "bash" was not called".
+
+### One answer is a sample
+
+`/again 5` runs the same turn five more times and holds each answer to the case's check. In a git repository each run works on its own copy of your files, and commands run unasked only after the sandbox has refused a test write to your real workspace. A model you pay for by the request is described first, with what the runs can cost, and starts with `/again go`.
+
+{% terminal name="chat-again" alt="A terminal. The person types /again 5. The chat says the turn runs 5 more times, each on its own copy of the files, with tools running unasked because the sandbox refused a test write, and what it will cost. After /again go, five rows each say passed, then: 5 of 5 passed, pass rate 100.0%, 5 runs: the true rate may be as low as 57%." /%}
+
+Five passes out of five do not make a rate of 100%. The line says how low the true rate can still be.
+
+Outside a git repository there is no copy to make, so the runs happen in place and a call that could change something is refused. A turn that ran commands then fails its runs, and the screen says why.
+
+### Every turn leaves a record
+
+The line under an answer says what the turn called, what you approved, how long it took and what it cost, in dollars when your config gives the provider a price and in tokens otherwise. `/receipt` shows the rest. The record is a JSON file on your disk, with provider keys redacted, and it names the setup the turn was made with, so two turns can be compared.
+
+{% terminal name="chat-receipt" alt="A terminal. A question about tests, two bash commands each approved by the person, and the answer. Under it one line: 2 tool calls, 2 you approved, 10 seconds, 4 cents, recorded. Then /receipt lists the turn's id, model, setup id, tools, tokens, cost against a 5 dollar cap, and the record file." /%}
+
+### Where an answer came from
+
+An answer can say "according to the changelog" whether or not the model opened it. When a turn searched the web or fetched a page, the chat lists the pages under the answer: which it read, and which failed to open.
+
+{% terminal name="chat-sources" alt="A terminal. The model fetches two pages and answers that it could not confirm a change. Under the answer a Sources block lists one address as read and the other as failed to open." /%}
+
+### What the model lost
+
+In a long conversation a model stops seeing things without your doing anything: older messages are summarized or left out, and large tool results are dropped. `/context` leads with that, then shows what the last request carried.
+
+{% terminal name="chat-context" alt="A terminal. The person types /context. Under the heading What the model no longer has, a row says 2 tool results were replaced by a note that the output was dropped. Below it a table lists what the last request carried: instructions, tool definitions, messages, tool results and the provider's total." /%}
+
+These pictures were captured from a real session with a scripted model standing in for a provider. The figures in them show the layout and are not measurements.
+
+---
+
 ## Quick start
 
 Here is the fastest way to go from zero to a working AI prompt. This example uses [Ollama](https://ollama.com) running locally, so no API key is needed.

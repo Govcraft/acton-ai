@@ -6,6 +6,35 @@ Acton AI is a Rust framework and CLI for building AI agents. Define tools as Rus
 
 [Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Upgrade to 0.42](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-42)
 
+## What the chat shows you
+
+`acton-ai chat` is an agent in your terminal, in your repository. It is built for the engineer who has to say why an answer was right, and whether it will be right again.
+
+**A turn becomes a test.** After any turn, `/case` asks the model what a right answer must pass and checks this turn's answer against it. `/case keep` adds it to `cases.jsonl`, and `acton-ai eval chat --dataset cases.jsonl --approval auto` runs it like any other eval.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-case-light.png">
+  <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-case-dark.png" alt="A terminal. The person types /case after a turn. The chat shows a case named refund-test-count with the check contains 4 tests and tools_called bash, and says this turn's answer passes it. The person types /case keep and the chat says the case was added to cases.jsonl." width="760">
+</picture>
+
+**One answer is a sample.** `/again 5` runs the same turn five more times and holds every answer to the check. In a git repository each run works on its own copy of your files. The pass rate comes with how far off it can still be after that many runs.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-light.png">
+  <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-dark.png" alt="A terminal. The person types /again 5. The chat says the turn runs 5 more times, each on its own copy of the files, with tools running unasked because the sandbox refused a test write, and what it will cost. After /again go, five rows each say passed, then: 5 of 5 passed, pass rate 100.0%, 5 runs: the true rate may be as low as 57%." width="760">
+</picture>
+
+**Every turn leaves a record.** The line under an answer says what the turn called, what you approved, how long it took and what it cost, in dollars when your config gives the provider a price and in tokens otherwise. `/receipt` shows the rest, and the record is a JSON file on your disk.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-receipt-light.png">
+  <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-receipt-dark.png" alt="A terminal. A question about tests, two bash commands each approved by the person, and the answer. Under it one line: 2 tool calls, 2 you approved, 10 seconds, 4 cents, recorded. Then /receipt lists the turn's id, model, setup id, tools, tokens, cost against a 5 dollar cap, and the record file." width="760">
+</picture>
+
+<sub>Captured from a real session with a scripted model standing in for a provider. The figures show the layout and are not measurements.</sub>
+
+The chat also lists [the pages an answer drew on](https://govcraft.github.io/acton-ai/#where-an-answer-came-from) and shows [what the model no longer has](https://govcraft.github.io/acton-ai/#what-the-model-lost) in a long conversation. Install the CLI as [below](#run-a-job-from-the-command-line) and run `acton-ai chat`: the first run sets up a provider with you.
+
 ## Try it locally
 
 The [Rust](#give-an-agent-a-rust-function) and [CLI](#run-a-job-from-the-command-line) examples use [Ollama](https://ollama.com/) without an API key. If Ollama isn't running, start it with `ollama serve` in a separate terminal. Download the model once.
