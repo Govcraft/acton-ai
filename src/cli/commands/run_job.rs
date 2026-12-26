@@ -870,7 +870,7 @@ pub async fn execute<'a>(
             })
             .await;
             match (reported, unwritten) {
-                (Ok(()), Some(unwritten)) => Err(CliError::after_answer(unwritten)),
+                (Ok(()), Some(unwritten)) => Err(CliError::after_answer(unwritten.into())),
                 (reported, _) => reported,
             }
         }

@@ -793,7 +793,7 @@ pub async fn execute<'a>(
                 conversation_id: &conversation_id,
                 session_name: &session_name,
                 secrets: &provider_keys,
-                live: Some(rt.live_secrets()),
+                live: Some(crate::record::writer::LiveSecrets::of(&rt.ai)),
             };
 
             // Each turn is recorded as a run is, unless that is turned

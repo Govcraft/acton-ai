@@ -44,6 +44,8 @@ pub mod atif;
 mod context;
 mod receipt;
 pub(crate) mod setup;
+pub(crate) mod shelf;
+pub(crate) mod writer;
 
 pub use context::{ContextCarried, ContextFigures, ContextLost, HistoryRoom, PartSize};
 pub use receipt::{AnsweredBy, DecidedCall, TurnReceipt};

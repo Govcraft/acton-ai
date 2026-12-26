@@ -569,6 +569,12 @@ impl From<std::io::Error> for CliError {
     }
 }
 
+impl From<crate::record::writer::RecordError> for CliError {
+    fn from(error: crate::record::writer::RecordError) -> Self {
+        Self::request(error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
