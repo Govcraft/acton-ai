@@ -204,6 +204,8 @@ pub(crate) struct ActonAIInner {
     /// Folders no builtin may read or change, wherever they lie: where a
     /// sign-in is kept.
     pub(crate) kept_out: Vec<PathBuf>,
+    /// Folders the file tools refuse and a shell command can reach.
+    pub(crate) shielded: Vec<PathBuf>,
     /// Whether nothing but a person keeps a shell command out of the
     /// sign-in, so that each one must be asked about.
     pub(crate) shell_needs_asking: bool,
@@ -1678,11 +1680,11 @@ impl ActonAI {
     pub fn builtin_executor(&self, name: &str) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let kept_out = &self.inner.kept_out;
-        let confined = if kept_out.is_empty() {
+        let (kept_out, shielded) = (&self.inner.kept_out, &self.inner.shielded);
+        let confined = if kept_out.is_empty() && shielded.is_empty() {
             None
         } else {
-            crate::tools::builtins::confined_executor(name, None, kept_out)
+            crate::tools::builtins::shielded_executor(name, None, kept_out, shielded)
         };
         let executor = match self.shell_without_keys(name, None).or(confined) {
             Some(shell) => Arc::new(shell),
@@ -1726,7 +1728,12 @@ impl ActonAI {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
         let executor = match self.shell_without_keys(name, Some(root)).or_else(|| {
-            crate::tools::builtins::confined_executor(name, Some(root), &self.inner.kept_out)
+            crate::tools::builtins::shielded_executor(
+                name,
+                Some(root),
+                &self.inner.kept_out,
+                &self.inner.shielded,
+            )
         }) {
             Some(scoped) => Arc::new(scoped),
             None => builtins.get_executor(name)?,
@@ -3386,21 +3393,42 @@ impl ActonAIBuilder {
     /// asking, on every run, whichever provider the run uses. Tools that
     /// run outside the sandbox (an MCP server, a tool of your own) are not
     /// covered.
+    ///
+    /// This has a price where the workspace holds `folder`, such as a home
+    /// folder: no tool can then create a file directly in the workspace.
+    /// Use [`shield_from_tools`](Self::shield_from_tools) for a folder that
+    /// is not worth that.
     #[must_use]
     pub fn keep_tools_out_of(mut self, folder: impl Into<PathBuf>) -> Self {
         self.kept_out.push(folder.into());
         self
     }
 
-    /// Keeps every built-in tool out of `folder` as
-    /// [`keep_tools_out_of`](Self::keep_tools_out_of) does, and launches
-    /// all the same where the sandbox is off or cannot hold a shell command
-    /// back.
+    /// Has the built-in file tools refuse `folder`, wherever it lies and
+    /// whether or not it exists yet. A shell command can still reach it.
     ///
-    /// For what a tool must not change and a person may well read, such as
-    /// the folder of [`agreements::shared_file`](crate::agreements::shared_file).
-    /// Without a sandbox a shell command can change any file the person can,
-    /// and that is what a person who turned it off has chosen.
+    /// For what a tool should not change and costs little if it does, such
+    /// as the folder of
+    /// [`agreements::shared_file`](crate::agreements::shared_file). Choose
+    /// [`keep_tools_out_of`](Self::keep_tools_out_of) for what a tool must
+    /// not read, such as a credential.
+    ///
+    /// The two differ where the workspace is a folder that holds `folder`,
+    /// such as a home folder:
+    ///
+    /// - `keep_tools_out_of` also closes `folder` to sandboxed commands, once
+    ///   it exists. Then no command and no file tool can create, replace or
+    ///   delete an entry directly in the workspace, or in the folders
+    ///   between the two. Files that are there can still be changed. The
+    ///   launch says so, and it fails where nothing can hold a command back.
+    /// - `shield_from_tools` limits nothing else and never fails a launch. A
+    ///   command the model runs there can write in `folder`, as it can in a
+    ///   shell's start-up file.
+    ///
+    /// In a project's own folder the two are alike while the sandbox is on:
+    /// it keeps commands inside the workspace. Tools that run outside the
+    /// sandbox (an MCP server, a tool of your own) are not covered by
+    /// either.
     #[must_use]
     pub fn shield_from_tools(mut self, folder: impl Into<PathBuf>) -> Self {
         self.shielded.push(folder.into());
@@ -4887,12 +4915,10 @@ impl ActonAIBuilder {
                 .find_map(|folder| reaches(&reach, folder).map(|root| (folder.clone(), root)))
         };
         let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
-        // From here on these are kept out like the others.
-        kept_out.append(&mut self.shielded);
-        kept_out.sort();
-        kept_out.dedup();
+        let shielded = std::mem::take(&mut self.shielded);
         if let SandboxMode::Process(cfg) = &mut self.sandbox_mode {
             cfg.kept_out_paths.extend(kept_out.iter().cloned());
+            cfg.shielded_paths.extend(shielded.iter().cloned());
         }
 
         // Initialize sandbox if configured.
@@ -5409,6 +5435,7 @@ impl ActonAIBuilder {
                 workspace,
                 withheld_env,
                 kept_out,
+                shielded,
                 shell_needs_asking,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),

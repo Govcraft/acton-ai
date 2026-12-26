@@ -30,6 +30,8 @@ pub struct EditFileTool {
     root: Option<PathBuf>,
     /// Folders this tool is kept out of, wherever they lie.
     kept_out: Vec<PathBuf>,
+    /// Folders this tool refuses and a shell command can reach.
+    shielded: Vec<PathBuf>,
 }
 
 /// Arguments for the edit_file tool.
@@ -136,6 +138,14 @@ impl EditFileTool {
         self
     }
 
+    /// Has this tool refuse `folders` as well, which a shell command can
+    /// reach: they do not explain why the system refused a write.
+    #[must_use]
+    pub fn with_shielded(mut self, folders: Vec<PathBuf>) -> Self {
+        self.shielded = folders;
+        self
+    }
+
     /// The directory this tool is confined to, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
@@ -144,7 +154,9 @@ impl EditFileTool {
 
     /// The validator this tool's calls are checked against.
     fn validator(&self) -> PathValidator {
-        super::scoped_validator(self.root.as_ref()).with_kept_out(self.kept_out.clone())
+        super::scoped_validator(self.root.as_ref())
+            .with_kept_out(self.kept_out.clone())
+            .with_kept_out(self.shielded.clone())
     }
 
     /// Returns the tool configuration for registration.

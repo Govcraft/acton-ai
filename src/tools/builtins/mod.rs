@@ -273,11 +273,24 @@ pub fn confined_executor(
     root: Option<&std::path::Path>,
     kept_out: &[std::path::PathBuf],
 ) -> Option<BoxedToolExecutor> {
+    shielded_executor(name, root, kept_out, &[])
+}
+
+/// What [`confined_executor`] gives, with a file tool that refuses the
+/// `shielded` folders too. The shell is given nothing of those: it can
+/// reach them.
+pub(crate) fn shielded_executor(
+    name: &str,
+    root: Option<&std::path::Path>,
+    kept_out: &[std::path::PathBuf],
+    shielded: &[std::path::PathBuf],
+) -> Option<BoxedToolExecutor> {
     let kept = kept_out.to_vec();
+    let both = [kept_out, shielded].concat();
     /// Builds one tool with its root and the folders it is kept out of.
     macro_rules! confined {
-        ($tool:ty) => {{
-            let tool = <$tool>::new().with_kept_out(kept);
+        ($tool:expr) => {{
+            let tool = $tool;
             Some(Box::new(match root {
                 Some(root) => tool.with_root(root.to_path_buf()),
                 None => tool,
@@ -285,13 +298,17 @@ pub fn confined_executor(
         }};
     }
     match name {
-        "read_file" => confined!(ReadFileTool),
-        "write_file" => confined!(WriteFileTool),
-        "edit_file" => confined!(EditFileTool),
-        "list_directory" => confined!(ListDirectoryTool),
-        "glob" => confined!(GlobTool),
-        "grep" => confined!(GrepTool),
-        "bash" => confined!(BashTool),
+        "read_file" => confined!(ReadFileTool::new().with_kept_out(both)),
+        "write_file" => confined!(WriteFileTool::new()
+            .with_kept_out(kept)
+            .with_shielded(shielded.to_vec())),
+        "edit_file" => confined!(EditFileTool::new()
+            .with_kept_out(kept)
+            .with_shielded(shielded.to_vec())),
+        "list_directory" => confined!(ListDirectoryTool::new().with_kept_out(both)),
+        "glob" => confined!(GlobTool::new().with_kept_out(both)),
+        "grep" => confined!(GrepTool::new().with_kept_out(both)),
+        "bash" => confined!(BashTool::new().with_kept_out(kept)),
         _ => None,
     }
 }

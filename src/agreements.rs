@@ -18,8 +18,9 @@
 //! end that wants an answer given in one program to count in the other.
 //!
 //! An answer decides which text reaches the model, so a tool the model is
-//! given must not write there. Give the file's folder to
-//! [`ActonAIBuilder::shield_from_tools`](crate::facade::ActonAIBuilder::shield_from_tools).
+//! given should not write there. Give the file's folder to
+//! [`ActonAIBuilder::shield_from_tools`](crate::facade::ActonAIBuilder::shield_from_tools),
+//! which also says what a shell command can still do.
 //!
 //! Everything here is data. What the person is asked, and in which words, is
 //! the front end's.

@@ -297,7 +297,7 @@ impl CliRuntime {
         if let Some(folder) = crate::cli::chatgpt_dir() {
             builder = builder.keep_tools_out_of(folder);
         }
-        // What the person agreed to is theirs to say, and no tool's.
+        // What the person agreed to is theirs to say, and no file tool's.
         if let Some(folder) = crate::agreements::shared_file()
             .as_deref()
             .and_then(std::path::Path::parent)

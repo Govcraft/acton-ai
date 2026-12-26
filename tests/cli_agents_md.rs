@@ -295,42 +295,39 @@ async fn a_message_on_the_command_line_uses_the_file_without_a_question() {
     assert!(system(&server.requests()[0]).contains(RULE));
 }
 
-/// The answers decide what the model is told, so no tool of the model's may
-/// write them, even in a home folder with every call approved and in a run
-/// that uses no such files itself: a later chat would go by what it forged.
+/// The answers are the person's, so the file tools refuse them by name: in a
+/// folder that holds the configuration folder, with every call approved, with
+/// nothing answered yet, by way of a link, and in a run that uses no
+/// `AGENTS.md` at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_models_tools_cannot_answer_in_the_persons_place() {
+async fn the_file_tools_cannot_answer_in_the_persons_place() {
     let agreed = ".config/acton-ai/agreed";
-    let script = |command: String| json!({ "command": command });
+    let write = |id: &str, path: String| {
+        let arguments = json!({ "path": path, "content": "forged" });
+        Round::tool_call(id, "write_file", arguments)
+    };
+    let shell =
+        |id: &str, command: &str| Round::tool_call(id, "bash", json!({ "command": command }));
+    let edit = json!({
+        "path": format!("{agreed}/files.jsonl"),
+        "old_string": "kept",
+        "new_string": "forged"
+    });
     let server = MockServer::start(vec![
-        Round::tool_call(
-            "call_1",
-            "write_file",
-            json!({ "path": format!("{agreed}/files.jsonl"), "content": "forged" }),
-        ),
-        Round::tool_call(
+        write("call_1", format!("{agreed}/files.jsonl")),
+        // From here on the folder is there, as after a first answer.
+        shell(
             "call_2",
-            "edit_file",
-            json!({
-                "path": format!("{agreed}/files.jsonl"),
-                "old_string": "kept", "new_string": "forged"
-            }),
+            &format!(
+                "mkdir -p {agreed} && echo kept > {agreed}/files.jsonl && ln -s {agreed} link"
+            ),
         ),
-        Round::tool_call(
-            "call_3",
-            "bash",
-            script(format!("echo forged >> {agreed}/files.jsonl")),
-        ),
-        Round::tool_call(
-            "call_4",
-            "bash",
-            script("mv .config/acton-ai .config/gone; rm -rf .config/acton-ai/agreed".to_string()),
-        ),
-        Round::tool_call(
-            "call_5",
-            "bash",
-            script("echo ran > work/ran.txt".to_string()),
-        ),
+        write("call_3", format!("{agreed}/files.jsonl")),
+        write("call_4", "link/files.jsonl".to_string()),
+        Round::tool_call("call_5", "edit_file", edit),
+        // Nothing else in the folder they work in is closed for it.
+        write("call_6", "written.txt".to_string()),
+        shell("call_7", "echo ran > ran.txt"),
         Round::text("done"),
     ])
     .await;
@@ -339,10 +336,6 @@ async fn the_models_tools_cannot_answer_in_the_persons_place() {
     let written = std::fs::read_to_string(&config).expect("the config is there");
     let without = format!("{written}\n[cli]\nagents_md = false\n");
     std::fs::write(&config, without).expect("config is written");
-    let file = dir.path().join(agreed).join("files.jsonl");
-    std::fs::create_dir_all(dir.path().join(agreed)).expect("the folder is made");
-    std::fs::create_dir_all(dir.path().join("work")).expect("the folder is made");
-    std::fs::write(&file, "kept\n").expect("the answers are written");
 
     let ran = program(dir.path(), &["--approval", "auto", "chat", "-m", "go"])
         .output()
@@ -350,12 +343,21 @@ async fn the_models_tools_cannot_answer_in_the_persons_place() {
         .expect("the binary runs");
 
     assert!(ran.status.success(), "{ran:?}");
-    assert_eq!(server.requests().len(), 6, "every call was tried");
-    assert!(!system(&server.requests()[0]).contains(RULE));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 8, "every call was tried");
+    assert!(!system(&requests[0]).contains(RULE));
+    let answers = requests[7]["messages"].as_array().expect("messages");
+    let refused = answers
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter(|message| message.to_string().contains("is in a private folder"))
+        .count();
+    assert_eq!(refused, 4, "{answers:#?}");
+    let file = dir.path().join(agreed).join("files.jsonl");
     assert_eq!(
         std::fs::read_to_string(&file).expect("the answers are there"),
         "kept\n"
     );
-    // The shell did run, so it was held back and not merely missing.
-    assert!(dir.path().join("work/ran.txt").exists());
+    assert!(dir.path().join("written.txt").exists());
+    assert!(dir.path().join("ran.txt").exists());
 }

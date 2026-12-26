@@ -137,7 +137,7 @@ The CLI adds the project's `AGENTS.md` files to the system prompt of every chat 
 - `/agents` asks about the project's files again, to change an answer.
 - Your own `~/.agents/AGENTS.md` is used without a question.
 
-Your answers are kept in `agreed/files.jsonl` under the user configuration folder (`~/.config/acton-ai` on Linux), which other applications built on acton-ai can share. The model's file tools and the sandboxed shell can't read or change that folder on any run. With the sandbox off, a shell command can.
+Your answers are kept in `agreed/files.jsonl` under the user configuration folder (`~/.config/acton-ai` on Linux), which other applications built on acton-ai can share. The model's file tools refuse that folder on every run. In a project's own folder, the sandbox keeps shell commands away from it too. Two cases are open: with the sandbox off, and when you start in a folder that holds the configuration folder, such as your home folder, a command the model runs could write an answer there. Work in a project folder to avoid that.
 
 **Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
 

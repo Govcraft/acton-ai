@@ -474,7 +474,10 @@ impl PathValidator {
                             reason: e.to_string(),
                         }
                     })?;
-                    self.refuse_kept_out(&canonical_ancestor, path)?;
+                    // Where the file would be, once the folders on the way
+                    // are made: a kept-out folder may be one of them.
+                    let below = path.strip_prefix(next_parent).unwrap_or(path);
+                    self.refuse_kept_out(&canonical_ancestor.join(below), path)?;
 
                     if !roots.contain(&canonical_ancestor) {
                         return Err(PathValidationError::OutsideAllowedRoots {
@@ -947,6 +950,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn validate_parent_refuses_a_kept_out_folder_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let validator =
+            PathValidator::scoped(root.clone()).with_kept_out([root.join("config/app/private")]);
+
+        for refused in ["config/app/private/file", "config/app/private/deeper/file"] {
+            assert!(matches!(
+                validator.validate_parent(&root.join(refused)),
+                Err(PathValidationError::KeptOut { .. })
+            ));
+        }
+        for allowed in ["config/app/file", "config/app/private-notes/file"] {
+            assert!(validator.validate_parent(&root.join(allowed)).is_ok());
+        }
+    }
+
     #[test]
     fn validate_parent_refuses_a_symlink_to_a_file_that_does_not_exist() {
         let dir = tempfile::tempdir().unwrap();

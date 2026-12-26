@@ -51,7 +51,9 @@ if let Some(folder) = agreements::shared_file().as_deref().and_then(Path::parent
 }
 ```
 
-`shield_from_tools` keeps the built-in tools and the sandboxed shell out of a folder. Unlike `keep_tools_out_of` it never refuses a launch, so with the sandbox off a shell command can still reach the folder. `instructions::own_file()` is the path of the person's own `AGENTS.md`.
+The built-in file tools then refuse the folder. A shell command can still reach it with the sandbox off, or when the workspace holds the folder, as a home folder does. `instructions::own_file()` is the path of the person's own `AGENTS.md`.
+
+`keep_tools_out_of` is the stronger choice, and it has a price. It closes the folder to sandboxed commands as well, once the folder exists. In a workspace that holds it, no tool can then create a file directly in the workspace, and a launch where nothing can hold a command back fails. Use it for what a tool must not read, such as a credential.
 
 **Behavior.** An interactive `acton-ai chat` now shows a project's `AGENTS.md` and asks before the model gets it. `chat -m`, piped input, `run-job` and `eval` use it without a question, as before. See [Project instructions](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#project-instructions).
 
