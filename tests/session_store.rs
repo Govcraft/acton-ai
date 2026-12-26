@@ -433,6 +433,89 @@ async fn history(store: &ActorHandle, conversation_id: &ConversationId) -> Vec<S
         .collect()
 }
 
+async fn save(
+    store: &ActorHandle,
+    turn: SessionTurn,
+) -> Result<usize, acton_ai::memory::PersistenceError> {
+    store
+        .ask_with_timeout(SaveSessionTurn { turn }, REPLY_DEADLINE)
+        .await
+        .expect("the store must answer a save")
+        .result
+}
+
+/// A caller gave up on a save that was then written after all. It still
+/// counts the turn as unsaved and sends it with the next one, from the same
+/// position. The turn is not stored twice, and the answer says what is
+/// missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_sent_again_after_a_late_save_is_stored_once() {
+    use acton_ai::memory::PersistenceErrorKind;
+
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let conversation_id = create(&store, "api", None).await;
+    let opened = resolve(&store, "api").await.expect("the session is there");
+    let start = opened.message_count;
+
+    // The late one. Nobody waits for its answer.
+    store
+        .send(SaveSessionTurn {
+            turn: turn(&conversation_id, 1).starting_at(start),
+        })
+        .await;
+    let mut both = turn(&conversation_id, 1).starting_at(start);
+    let first = both.rows();
+    both.asked.append(&mut both.answered);
+    let second = turn(&conversation_id, 2);
+    both.asked.extend(second.asked.clone());
+    both.answered = second.answered.clone();
+
+    let refused = save(&store, both).await.expect_err("the first is saved");
+    assert_eq!(
+        refused.kind(),
+        &PersistenceErrorKind::TurnOutOfPlace {
+            expected: start,
+            found: start + first
+        }
+    );
+    // What the caller now knows to be missing.
+    save(&store, second.starting_at(start + first))
+        .await
+        .expect("it follows what is saved");
+    assert_eq!(
+        history(&store, &conversation_id).await,
+        ["ask 01", "answer 01", "ask 02", "answer 02"]
+    );
+    runtime.shutdown_all().await.expect("clean shutdown");
+}
+
+/// A turn that added no message does not move the position. Its note is
+/// what is kept once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_with_no_message_is_stored_once_too() {
+    use acton_ai::memory::{LoadTurnNotes, TurnNote};
+
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let conversation_id = create(&store, "api", None).await;
+    let stopped = SessionTurn::new("api", conversation_id.clone(), Vec::new(), Vec::new())
+        .with_note(TurnNote::new(TurnId::new(), "{}"))
+        .starting_at(0);
+
+    save(&store, stopped.clone()).await.expect("saved once");
+    save(&store, stopped).await.expect_err("and not again");
+
+    let notes = store
+        .ask_with_timeout(LoadTurnNotes { conversation_id }, REPLY_DEADLINE)
+        .await
+        .expect("the store must answer")
+        .result
+        .expect("the notes load");
+    assert_eq!(notes.len(), 1);
+    runtime.shutdown_all().await.expect("clean shutdown");
+}
+
 #[tokio::test]
 async fn turns_sent_to_the_store_are_saved_in_order_and_a_load_after_them_has_them_all() {
     let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
