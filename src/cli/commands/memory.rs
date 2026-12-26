@@ -6,8 +6,8 @@
 //! that: list what is saved and where each fact came from, add one, correct
 //! one, forget one, read the history of every change, and export the lot.
 //!
-//! The command needs no model. It starts the store actor on the session
-//! database, as `chat` does, and everything it reads or changes is asked of
+//! The command needs no model. It starts the store actor on the file of facts,
+//! as `chat` does, and everything it reads or changes is asked of
 //! that actor: a fact has one writer whoever is writing.
 
 use crate::approval::make_safe;
@@ -19,8 +19,8 @@ use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::memory::{
     EraseFactHistory, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin,
-    ForgetFact, InitMemoryStore, ListFactEvents, ListFactProjects, ListFacts, MemoryStore, NewFact,
-    PersistenceConfig, SaveFact, UpdateFact,
+    FactStore, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact, SaveFact,
+    UpdateFact,
 };
 use crate::prelude::ActorHost;
 use acton_reactive::prelude::*;
@@ -117,7 +117,7 @@ pub async fn execute<'a>(
     config_path: impl Into<ConfigSource<'a>>,
     trust: &TrustArgs,
 ) -> Result<(), CliError> {
-    let db_path = config_path.into().session_db()?;
+    let place = config_path.into().fact_store()?;
     // The project is found from the workspace, as `chat` finds it, so the
     // facts listed here are the ones a chat started here is told.
     let workspace = Trust::resolve(trust, None, false)?.workspace;
@@ -125,25 +125,20 @@ pub async fn execute<'a>(
 
     // Kept until the actors have shut down: dropping it stops them.
     let (_host, mut runtime) = ActorHost::launch().await?;
-    let store = MemoryStore::spawn(&mut runtime).await;
-    let opened = ask(
-        &store,
-        InitMemoryStore {
-            config: PersistenceConfig::new(&db_path),
-        },
-        "open the database",
-    )
-    .await;
-    let done = match opened.map(|opened| opened.result) {
-        Ok(Ok(())) => run(&Desk { store, project }, &args.command, output).await,
-        Ok(Err(error)) => Err(error.into()),
-        Err(error) => Err(error),
+    let done = match FactStore::start(&mut runtime, &place).await {
+        Ok(store) => run(&Desk { store, project }, &args.command, output).await,
+        Err(error) => Err(refused(&error)),
     };
     // The store is stopped whether or not the command worked, and what the
     // command said is what is reported.
     let stopped = runtime.shutdown_all().await;
     done?;
-    stopped.map_err(|error| CliError::request(format!("the session store did not stop: {error}")))
+    stopped.map_err(|error| CliError::request(format!("the fact store did not stop: {error}")))
+}
+
+/// The person, at this command.
+fn person() -> FactAuthor {
+    FactAuthor::person().in_app(crate::cli::APP_NAME)
 }
 
 /// Asks the store one thing and waits for the answer.
@@ -156,7 +151,7 @@ where
         .await
         .map_err(|error| {
             CliError::request(format!(
-                "the session store did not answer when asked to {what}: {error}"
+                "the fact store did not answer when asked to {what}: {error}"
             ))
         })
 }
@@ -289,7 +284,7 @@ async fn add(
             project: desk.project.clone(),
             content: text.to_string(),
             tags: tags.to_vec(),
-            author: FactAuthor::person(),
+            author: person(),
         },
     };
     let saved = ask(&desk.store, request, "save the fact")
@@ -321,7 +316,10 @@ async fn edit(
         project: desk.project.clone(),
         reference: id.to_string(),
         change,
-        author: FactAuthor::person(),
+        // The person typed what it should say, whatever it says now. What
+        // it said is in its history.
+        expected_revision: None,
+        author: person(),
     };
     let fact = ask(&desk.store, request, "change the fact")
         .await?
@@ -341,7 +339,8 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
     let request = ForgetFact {
         project: desk.project.clone(),
         reference: id.to_string(),
-        author: FactAuthor::person(),
+        expected_revision: None,
+        author: person(),
     };
     let forgotten = ask(&desk.store, request, "forget the fact").await?.result;
     let forgotten = match forgotten {
@@ -361,6 +360,7 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
             reference: forgotten
                 .as_ref()
                 .map_or_else(|| id.to_string(), |fact| fact.id.to_string()),
+            author: person(),
         };
         erased = Some(
             ask(&desk.store, request, "erase the fact's history")
@@ -373,7 +373,8 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
     match output.mode() {
         OutputMode::Json => output.write_json(&serde_json::json!({
             "forgotten": forgotten,
-            "history_lines_erased": erased,
+            "history_lines_erased": erased.as_ref().map(|erased| erased.lines),
+            "copies_left": erased.as_ref().map(|erased| &erased.copies_left),
         }))?,
         OutputMode::Plain => {
             if let Some(fact) = &forgotten {
@@ -383,7 +384,7 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
                     fact.content
                 )))?;
             }
-            match erased {
+            match erased.as_ref().map(|erased| erased.lines) {
                 Some(0) => output.status("Its history held no text to erase.")?,
                 Some(lines) => output.status(&format!(
                     "Erased what it said from {} of its history.",
@@ -394,6 +395,13 @@ async fn forget(desk: &Desk, id: &str, erase: bool, output: &OutputWriter) -> Re
                     crate::cli::program_name(),
                     forgotten.as_ref().map_or(id.to_string(), Fact::handle)
                 ))?,
+            }
+            for copy in erased.iter().flat_map(|erased| &erased.copies_left) {
+                output.status(&shown(&format!(
+                    "What it said is still in {}, which could not be reached. It will be \
+                     erased there the next time memory is used.",
+                    copy.display()
+                )))?;
             }
         }
     }
@@ -486,12 +494,18 @@ fn counted(n: usize, what: &str) -> String {
     }
 }
 
-/// Who, and from which session and turn: `model api:3`, `person`.
-fn source(by: FactOrigin, session: Option<&str>, turn: Option<u32>) -> String {
-    match (session, turn) {
+/// Who, and from which session and turn: `model api:3`, `person`. An
+/// application other than this one is named, `model api:3 in notes`, since
+/// its sessions are not the ones `acton-ai session list` shows.
+fn source(by: FactOrigin, app: Option<&str>, session: Option<&str>, turn: Option<u32>) -> String {
+    let who = match (session, turn) {
         (Some(session), Some(turn)) => format!("{by} {session}:{turn}"),
         (Some(session), None) => format!("{by} {session}"),
         (None, _) => by.to_string(),
+    };
+    match app {
+        Some(app) if app != crate::cli::APP_NAME => format!("{who} in {app}"),
+        _ => who,
     }
 }
 
@@ -519,6 +533,7 @@ fn fact_table(facts: &[Fact]) -> Vec<String> {
         .map(|fact| {
             source(
                 fact.source.origin,
+                fact.source.app.as_deref(),
                 fact.source.session.as_deref(),
                 fact.source.turn,
             )
@@ -561,7 +576,14 @@ fn fact_table(facts: &[Fact]) -> Vec<String> {
 fn event_lines(events: &[FactEvent]) -> Vec<String> {
     let sources: Vec<String> = events
         .iter()
-        .map(|event| source(event.by, event.session.as_deref(), event.turn))
+        .map(|event| {
+            source(
+                event.by,
+                event.app.as_deref(),
+                event.session.as_deref(),
+                event.turn,
+            )
+        })
         .collect();
     let wide = sources
         .iter()
@@ -611,6 +633,7 @@ mod tests {
                 } else {
                     FactOrigin::Person
                 },
+                app: None,
                 session: session.map(|(name, _)| name.to_string()),
                 turn: session.map(|(_, turn)| turn),
             },
@@ -703,6 +726,7 @@ mod tests {
                 content: Some(fact.content.clone()),
                 tags: Vec::new(),
                 by: fact.source.origin,
+                app: fact.source.app.clone(),
                 session: fact.source.session.clone(),
                 turn: fact.source.turn,
                 revision: 1,
@@ -723,6 +747,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fact_another_application_saved_says_which() {
+        let by = |app| source(FactOrigin::Model, app, Some("api"), Some(3));
+        assert_eq!(by(None), "model api:3");
+        assert_eq!(by(Some("acton-ai")), "model api:3");
+        assert_eq!(by(Some("notes")), "model api:3 in notes");
+        assert_eq!(
+            source(FactOrigin::Person, Some("notes"), None, None),
+            "person in notes"
+        );
+    }
+
+    #[test]
     fn the_history_names_each_change_and_keeps_an_erased_one_as_a_line() {
         let id = MemoryId::new();
         let text = id.to_string();
@@ -736,6 +772,7 @@ mod tests {
                 content: content.map(str::to_string),
                 tags: Vec::new(),
                 by,
+                app: None,
                 session: session.map(str::to_string),
                 turn: session.map(|_| 2),
                 revision: 1,

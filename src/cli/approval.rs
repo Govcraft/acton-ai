@@ -688,23 +688,11 @@ mod tests {
 
     /// A store with one fact saved about `/work/api`, and the fact's id as
     /// the model would give it.
-    async fn store_with_a_fact(
-        runtime: &mut ActorRuntime,
-        dir: &tempfile::TempDir,
-        content: &str,
-    ) -> (ActorHandle, String) {
-        use crate::memory::{
-            FactAuthor, InitMemoryStore, MemoryStore, NewFact, PersistenceConfig, SaveFact,
-        };
-        let store = MemoryStore::spawn(runtime).await;
-        store
-            .ask(InitMemoryStore {
-                config: PersistenceConfig::new(dir.path().join("facts.db").to_string_lossy()),
-            })
+    async fn store_with_a_fact(runtime: &mut ActorRuntime, content: &str) -> (ActorHandle, String) {
+        use crate::memory::{FactAuthor, FactStore, FactStoreConfig, NewFact, SaveFact};
+        let store = FactStore::start(runtime, &FactStoreConfig::in_memory())
             .await
-            .expect("the store answers")
-            .result
-            .expect("the database opens");
+            .expect("a store in memory opens");
         let saved = store
             .ask(SaveFact {
                 fact: NewFact {
@@ -724,9 +712,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_about_forgetting_or_correcting_a_fact_shows_what_it_says() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let dir = tempfile::tempdir().expect("a directory");
-        let (store, id) =
-            store_with_a_fact(&mut runtime, &dir, "The release is cut on Tuesdays").await;
+        let (store, id) = store_with_a_fact(&mut runtime, "The release is cut on Tuesdays").await;
         let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
         approvals.show_facts_of(&store, "/work/api");
         let person = person(&mut runtime, Answer::No).await;
@@ -799,8 +785,7 @@ mod tests {
     #[tokio::test]
     async fn a_fact_of_another_project_is_not_shown() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let dir = tempfile::tempdir().expect("a directory");
-        let (store, id) = store_with_a_fact(&mut runtime, &dir, "Only /work/api knows").await;
+        let (store, id) = store_with_a_fact(&mut runtime, "Only /work/api knows").await;
         let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
         approvals.show_facts_of(&store, "/work/web");
         let person = person(&mut runtime, Answer::No).await;
