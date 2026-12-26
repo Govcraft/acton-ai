@@ -245,6 +245,111 @@ async fn without_a_budget_nothing_is_refused() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// The person sets a cap in dollars for this run.
+fn a_cap_of(dollars: f64) -> acton_ai::config::ChangeSettings {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange};
+    ChangeSettings::for_this_run(
+        [SettingChange::set(["budget", "total_usd"], dollars)],
+        Caller::Person,
+    )
+}
+
+/// A runtime that started with no cap takes a first one while it runs, and
+/// what it spent before counts. So does another that spends on its books.
+#[tokio::test]
+async fn a_first_cap_set_while_running_counts_what_was_spent_before() {
+    use acton_ai::config::{SettingWhen, SettingsOutcome};
+    let server = MockServer::start(vec![
+        Round::text("first").with_usage(1_000_000, 0),
+        Round::text("never sent").with_usage(1_000_000, 0),
+    ])
+    .await;
+    let ai = runtime_from_toml(&toml_with_budget(&server, ""), "budget-first").await;
+    let beside = ActonAI::builder()
+        .app_name("budget-first-beside")
+        .apply_config(
+            acton_ai::config::from_str(&toml_with_budget(&server, "")).expect("it parses"),
+        )
+        .expect("it applies")
+        .spend_on(&ai)
+        .launch()
+        .await
+        .expect("launch");
+    assert!(ai.caps_follow_configuration());
+    let list = ai.list_settings().await.expect("listed");
+    let listed = list.get("budget.total_usd").expect("in the list");
+    assert_eq!(listed.when, SettingWhen::AtOnce);
+    assert!(listed.about.contains("since it started counts"));
+
+    // Three dollars, with nothing to hold them against.
+    ai.prompt("first").collect().await.expect("no cap");
+    flush_broadcasts(&ai).await;
+
+    let set = ai.change_settings(a_cap_of(2.0)).await.expect("answered");
+    assert!(matches!(set, SettingsOutcome::Changed { .. }), "{set:?}");
+    flush_broadcasts(&ai).await;
+    let budget = ai.usage().await.expect("usage").budget.expect("a cap");
+    let total = budget.total.expect("a total cap");
+    assert_eq!(
+        (total.limit_microusd, total.spent_microusd),
+        (2_000_000, 3_000_000)
+    );
+    for runtime in [&ai, &beside] {
+        let refused = runtime
+            .prompt("second")
+            .collect()
+            .await
+            .expect_err("more than the cap was spent before it was set");
+        assert!(refused.to_string().contains("$2.00"), "{refused}");
+    }
+
+    beside.shutdown().await.expect("clean shutdown");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A cap in dollars cannot count a provider this run has no price for, so
+/// it is refused, whether the configuration knows the provider or not.
+#[tokio::test]
+async fn a_first_cap_that_could_not_hold_in_this_run_is_refused() {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+    let server = MockServer::start(vec![]).await;
+    let unpriced = provider_toml("claude", &server, "sonnet-mock");
+    let ai = runtime_from_toml(&unpriced, "budget-blind").await;
+
+    // Priced from the next start, as the file would be. This run has read
+    // its prices already.
+    let price = |field: &str, rate: f64| {
+        SettingChange::set(["providers", "claude", "pricing", field], rate)
+    };
+    let priced = ChangeSettings::for_this_run(
+        [price("input_per_mtok", 3.0), price("output_per_mtok", 15.0)],
+        Caller::Person,
+    );
+    let priced = ai.change_settings(priced).await.expect("answered");
+    assert!(
+        matches!(priced, SettingsOutcome::Changed { .. }),
+        "{priced:?}"
+    );
+    let refused = ai.change_settings(a_cap_of(2.0)).await.expect("answered");
+    let SettingsOutcome::Refused { why } = refused else {
+        panic!("the cap would not hold: {refused:?}");
+    };
+    assert!(why.contains("claude has no price in this run"), "{why}");
+    assert!(ai.usage().await.expect("usage").budget.is_none());
+
+    // Held in tokens, it can be.
+    let held = ChangeSettings::for_this_run(
+        [
+            SettingChange::set(["budget", "provider_tokens", "claude"], 1_000),
+            SettingChange::set(["budget", "total_usd"], 2.0),
+        ],
+        Caller::Person,
+    );
+    let held = ai.change_settings(held).await.expect("answered");
+    assert!(matches!(held, SettingsOutcome::Changed { .. }), "{held:?}");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 // =============================================================================
 // 2. Status
 // =============================================================================

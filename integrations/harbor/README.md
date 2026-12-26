@@ -21,10 +21,25 @@ pip install harbor
 pip install ./integrations/harbor        # from a checkout of acton-ai
 
 export ANTHROPIC_API_KEY=...
-harbor run -d terminal-bench@2.0 \
+harbor run -d terminal-bench/terminal-bench-2-1 \
     --agent acton_ai_harbor:ActonAI \
     -m anthropic/claude-opus-5-6
 ```
+
+### Which task set
+
+| Dataset | Tasks | Time limit of a task |
+| --- | --- | --- |
+| `terminal-bench/terminal-bench@4.1.0` | 66, three of which need a GPU | 8 hours each |
+| `terminal-bench/terminal-bench-2-1` | 89 | mostly 15 to 60 minutes, at most 3 hours 20 minutes |
+
+Start with a few tasks of 2.1 to see that your model and key work: add
+`-i <task>` for each task to run. The defaults of this adapter suit both
+sets. Every request of a long task sends the whole conversation again, so
+give the prices of your model (see the options below) and look at the cost of
+a few trials before you start a whole set.
+
+### Which release of acton-ai
 
 The adapter needs acton-ai 0.43.0 or newer, which has `run-job --trajectory`.
 Until 0.43.0 is released, build acton-ai from this checkout for Linux and add
@@ -45,7 +60,7 @@ OpenAI-compatible endpoint, give its address and the variable that holds its
 key:
 
 ```sh
-harbor run -d terminal-bench@2.0 \
+harbor run -d terminal-bench/terminal-bench-2-1 \
     --agent acton_ai_harbor:ActonAI \
     -m together/meta-llama/Llama-4-70b \
     --ak api_base=https://api.together.xyz/v1 \
@@ -74,7 +89,7 @@ services:
 
 ```sh
 export LOCAL_KEY=unused       # any value, if the server asks for no key
-harbor run -d terminal-bench@2.0 \
+harbor run -d terminal-bench/terminal-bench-2-1 \
     --agent acton_ai_harbor:ActonAI \
     -m local/my-model \
     --ak api_base=http://127.0.0.1:8080/v1 \
@@ -95,8 +110,10 @@ Each is passed as `--ak name=value`.
 | `binary_path` | none | Upload this local Linux `acton-ai` binary instead of downloading a release. Use it to evaluate a build that is not released yet. |
 | `api_base` | none | The model endpoint, for a provider other than Anthropic, OpenAI or a local Ollama. |
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
-| `max_tool_rounds` | `100` | How many times the model may ask for tools before the run stops. |
-| `max_tokens` | acton-ai's own, 4096 | The most tokens the model may write in one reply. Raise it for a model that writes long files in one go. |
+| `max_tool_rounds` | `1000` | How many times the model may ask for tools before the run stops. It is high so that a task's time limit ends a run, and not a count. A model that only repeats itself is stopped much earlier, see below. |
+| `max_tokens` | `32000`, or the model's own limit in LiteLLM's table when that is lower | The most tokens the model may write in one reply. With most providers its reasoning counts too. Lower it if a provider refuses the number. A model with a small context window needs no change: acton-ai asks for no more than the conversation leaves of the window. |
+| `reasoning_effort` | the model's own | How much the model reasons before it answers, such as `low` or `high`. It is passed to acton-ai as written: a level that your release of acton-ai does not know ends the run at its start. acton-ai 0.43 knows `none`, `minimal`, `low`, `medium` and `high`, and does not send it to Anthropic's own API. |
+| `reply_timeout` | `1800` | How many seconds one reply may take, from the request to its last token. |
 | `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it. With `api_base` nothing is set: acton-ai asks the server what the model is loaded with, which llama.cpp, LM Studio, vLLM and OpenRouter all report. A server that does not say leaves the run with 8192 tokens and a warning in its log, so set this for one. With `ollama/...` nothing is set either: acton-ai has Ollama load the model with 16,384 tokens, or fewer if that does not fit in memory. A size set here is the size Ollama loads the model with. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
 | `workspace` | the task's working directory | The directory acton-ai's file tools are confined to. Shell commands are not confined. |
@@ -146,7 +163,8 @@ task's time limit leaves them as they stood, with `meta.status` still
 - Run end to end with Harbor 0.31.0 on rootless Podman's Docker-compatible
   socket, against a local model: a small task of our own and Terminal-Bench
   2.0 tasks, plus a run with the provider down and one stopped at the time
-  limit. Docker's own daemon and hosted providers have not been tried yet.
+  limit. Terminal-Bench 2.1 and 4.1, tasks of several hours, Docker's own
+  daemon and hosted providers have not been tried yet.
   Please report any rough edges.
 - The acton-ai release must have `run-job --trajectory`. The adapter checks
   this during setup and stops with a message if the release is too old.
