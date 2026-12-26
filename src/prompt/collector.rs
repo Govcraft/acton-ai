@@ -5,8 +5,10 @@ use super::{Hold, RoundResult};
 use crate::error::ActonAIError;
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, ToolCall,
+    LLMStreamToolCall, Message, RequestSent, ToolCall,
 };
+use crate::providers::ProviderFacts;
+use crate::record::RunRecorder;
 use crate::stream::StreamContext;
 use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
@@ -38,6 +40,8 @@ struct RegisterRound {
 struct CancelRound(CorrelationId);
 
 enum RoundEvent {
+    /// The request goes out to this model.
+    SentTo(String),
     Start,
     Token(String),
     End(Box<RoundResult>),
@@ -63,6 +67,12 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     });
     collector.mutate_on_sync::<CancelRound>(|actor, ctx| {
         actor.model.rounds.remove(&ctx.message().0);
+    });
+    collector.mutate_on_sync::<RequestSent>(|actor, ctx| {
+        let sent = ctx.message();
+        if let Some(round) = actor.model.rounds.get(&sent.correlation_id) {
+            let _ = round.events.send(RoundEvent::SentTo(sent.model.clone()));
+        }
     });
     collector.mutate_on_sync::<LLMStreamStart>(|actor, ctx| {
         if let Some(round) = actor.model.rounds.get(&ctx.message().correlation_id) {
@@ -118,6 +128,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
         }
     });
 
+    collector.handle().subscribe::<RequestSent>().await;
     collector.handle().subscribe::<LLMStreamStart>().await;
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamToolCall>().await;
@@ -182,11 +193,41 @@ impl Drop for PendingRound<'_> {
     }
 }
 
+/// A request that a turn's record holds.
+pub(super) struct RecordedRequest<'a> {
+    pub(super) recorder: &'a RunRecorder,
+    /// What is known of the provider the request goes to.
+    pub(super) provider: Option<&'a ProviderFacts>,
+    pub(super) correlation_id: CorrelationId,
+    /// The model the record takes it to go to.
+    pub(super) expected_model: &'a str,
+    /// The request's messages, with the reasoning of every model of the
+    /// provider that may serve it.
+    pub(super) messages: Vec<Message>,
+}
+
+impl RecordedRequest<'_> {
+    /// Notes the model the request goes to, and what that model is sent
+    /// when it is not what the expected one would have been.
+    async fn sent_to(&self, model: String) {
+        let messages = self
+            .provider
+            .filter(|_| model != self.expected_model)
+            .map(|provider| provider.messages_for(&model, self.messages.clone()));
+        self.recorder
+            .round_sent(self.correlation_id.to_string(), model, messages)
+            .await;
+    }
+}
+
 /// Sends one request and reports the round to the caller as it streams.
 ///
 /// `line` is `None` for a request the caller did not ask for. The collector
 /// never waits on a particular caller, and only turns asking for individual
 /// tokens queue a copy alongside the collected text.
+///
+/// `noted`, when there is one, puts into the turn's record which model the
+/// request goes to, as soon as the provider says so.
 pub(super) async fn run_stream_round(
     collector: &ActorHandle,
     provider: &ActorHandle,
@@ -194,6 +235,7 @@ pub(super) async fn run_stream_round(
     turn_id: &TurnId,
     line: Option<&Line>,
     hold: Option<Hold>,
+    noted: Option<RecordedRequest<'_>>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
     let (mut pending, mut receiver) = PendingRound::register(
@@ -217,6 +259,11 @@ pub(super) async fn run_stream_round(
 
     while let Some(event) = receiver.recv().await {
         match event {
+            RoundEvent::SentTo(model) => {
+                if let Some(noted) = &noted {
+                    noted.sent_to(model).await;
+                }
+            }
             RoundEvent::Start => {
                 if let Some(line) = line {
                     line.round_started(context.clone());

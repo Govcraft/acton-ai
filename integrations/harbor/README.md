@@ -34,7 +34,7 @@ harbor run -d terminal-bench/terminal-bench-2-1 \
 | `terminal-bench/terminal-bench-2-1` | 89 | mostly 15 to 60 minutes, at most 3 hours 20 minutes |
 
 Start with a few tasks of 2.1 to see that your model and key work: add
-`-i <task>` for each task to run. The defaults of this adapter suit both
+`-i terminal-bench/<task>` for each task to run. The defaults of this adapter suit both
 sets. Every request of a long task sends the whole conversation again, so
 give the prices of your model (see the options below) and look at the cost of
 a few trials before you start a whole set.

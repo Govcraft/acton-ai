@@ -2534,18 +2534,27 @@ impl CompactionGate {
                 turn_id: turn_id.clone(),
             })
             .await;
-        let round =
-            match run_stream_round(collector, &self.provider, request, turn_id, None, hold).await {
-                Ok(round) => round,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "summarization request failed; continuing this turn without compaction",
-                    );
-                    self.stalled = true;
-                    return pass;
-                }
-            };
+        let round = match run_stream_round(
+            collector,
+            &self.provider,
+            request,
+            turn_id,
+            None,
+            hold,
+            None,
+        )
+        .await
+        {
+            Ok(round) => round,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "summarization request failed; continuing this turn without compaction",
+                );
+                self.stalled = true;
+                return pass;
+            }
+        };
 
         // Spent whether or not the summary is usable.
         pass.token_count = round.token_count;

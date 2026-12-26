@@ -5,7 +5,7 @@
 //! [`Event`]; which command comes next is [`TurnMachine`]'s decision alone.
 
 use super::caller::Line;
-use super::collector::run_stream_round;
+use super::collector::{run_stream_round, RecordedRequest};
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
 use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
@@ -325,9 +325,11 @@ impl TurnDriver {
         let (name, handle) = &self.candidates[candidate];
         // A history can hold the reasoning of a model that answered before a
         // failover or before the person chose another. It is for that model.
-        // Taken out here and not only by the client, so that a record of the
-        // request holds what is sent.
-        if let Some(facts) = self.runtime.inner.provider_facts.get(name) {
+        // What the provider's fallback model wrote stays in, because a rate
+        // limit may send the request there: the client takes out what is not
+        // for its own model.
+        let facts = self.runtime.inner.provider_facts.get(name);
+        if let Some(facts) = facts {
             for message in &mut messages {
                 message
                     .reasoning_state
@@ -370,13 +372,32 @@ impl TurnDriver {
             dispatch,
         );
 
+        let mut noted = None;
         if let Some(recorder) = &self.recorder {
+            let expected_model = configured_model();
+            // The record holds what is sent, so it holds the reasoning for
+            // the model that serves. That is the configured one until the
+            // provider says otherwise.
+            let messages = match facts {
+                Some(facts) => facts.messages_for(expected_model, request.messages.clone()),
+                None => request.messages.clone(),
+            };
+            noted = Some(RecordedRequest {
+                recorder,
+                provider: facts,
+                correlation_id: correlation_id.clone(),
+                expected_model,
+                messages: request.messages.clone(),
+            });
             recorder
                 .round_started(
                     self.turn_id.to_string(),
-                    name.to_string(),
-                    dispatch,
+                    crate::record::Attempt {
+                        provider: name.to_string(),
+                        dispatch,
+                    },
                     &request,
+                    messages,
                     &self.origin,
                     self.runtime.sampling_sent(name, request.sampling.as_ref()),
                 )
@@ -391,6 +412,7 @@ impl TurnDriver {
             &self.turn_id,
             Some(&self.line),
             hold,
+            noted,
         )
         .await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -434,7 +456,12 @@ impl TurnDriver {
                 .round_finished(crate::record::RoundFinished {
                     correlation_id: correlation_id.to_string(),
                     elapsed: started.elapsed(),
-                    model: model.to_string(),
+                    served_by: result
+                        .as_ref()
+                        .ok()
+                        .map(|round| round.model.clone())
+                        .filter(|model| !model.is_empty()),
+                    configured_model: configured_model().to_string(),
                     end,
                 })
                 .await;

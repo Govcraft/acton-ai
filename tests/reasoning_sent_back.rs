@@ -164,3 +164,108 @@ async fn reasoning_does_not_follow_a_chat_to_another_provider() {
     );
     ai.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_record_holds_what_the_fallback_model_was_sent() {
+    // The second request is refused for a rate limit and goes to the
+    // fallback model, and so does the third.
+    let server = MockServer::start(vec![
+        Round::tool_call("call-1", "look", json!({})).with_reasoning("from the main model", 3),
+        Round::rate_limited(60),
+        Round::tool_call("call-2", "look", json!({})).with_reasoning("from the fallback", 3),
+        Round::text("done"),
+    ])
+    .await;
+    let ai = launch(
+        "reasoning-fallback",
+        provider(
+            "main",
+            &server,
+            "reasoning_field = \"reasoning_content\"\nfallback_model = \"cheap\"",
+        ),
+    )
+    .await;
+
+    let look = ToolDefinition {
+        name: "look".to_string(),
+        description: "For this test".to_string(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        idempotent: false,
+        parallel: false,
+    };
+    let recorder = ai.record_run().await;
+    ai.prompt("go")
+        .with_tool(look, |_args| async { Ok(json!("seen")) })
+        .record(&recorder)
+        .collect()
+        .await
+        .expect("an answer");
+    let record = recorder.finish().await.expect("a record");
+
+    let models: Vec<_> = record.rounds.iter().map(|round| &*round.model).collect();
+    assert_eq!(models, ["main", "cheap", "cheap"]);
+
+    let sent = server.requests();
+    assert_eq!(sent[1]["model"], "main", "refused");
+    // The refused try is not a request of its own in the record.
+    let served = [&sent[0], &sent[2], &sent[3]];
+    for (index, request) in served.into_iter().enumerate() {
+        let recorded: Vec<_> = record
+            .request_messages(index)
+            .expect("the request is recorded")
+            .into_iter()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .map(|message| message.reasoning_state.map(|state| state.text))
+            .collect();
+        // A field with nothing in it stands for reasoning that is missing.
+        let sent: Vec<_> = sent_back(request)
+            .into_iter()
+            .map(|text| {
+                text.filter(|text| !text.is_empty())
+                    .map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(recorded, sent, "request {index}");
+    }
+    assert_eq!(
+        sent_back(&sent[3])[1],
+        Some("from the fallback"),
+        "the fallback model gets back what it wrote itself"
+    );
+    assert_eq!(record.messages.len(), 6, "the whole conversation is there");
+}
+
+#[tokio::test]
+async fn a_record_names_the_model_while_the_request_is_still_running() {
+    let server = MockServer::start(vec![
+        Round::text_by_word(&"word ".repeat(400)).paced(std::time::Duration::from_millis(50))
+    ])
+    .await;
+    let ai = launch("record-running", provider("main", &server, "")).await;
+
+    let recorder = ai.record_run().await;
+    let (asking, noting) = (ai.clone(), recorder.clone());
+    let turn = tokio::spawn(async move { asking.prompt("go").record(&noting).collect().await });
+    // The provider says where the request goes before it sends it, and the
+    // turn passes that on.
+    let named = async {
+        loop {
+            let record = recorder.snapshot().await.expect("a record");
+            if record
+                .rounds
+                .first()
+                .is_some_and(|round| !round.model.is_empty())
+            {
+                break record;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let record = tokio::time::timeout(std::time::Duration::from_secs(10), named)
+        .await
+        .expect("the record names the model");
+    assert_eq!(record.rounds[0].model, "main");
+    assert_eq!(record.rounds[0].stop_reason, None, "still running");
+    turn.abort();
+    let _ = turn.await;
+}
