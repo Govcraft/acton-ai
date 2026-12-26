@@ -72,6 +72,7 @@ impl Request for GetUsage {
 /// tallying.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UsageSnapshot {
     /// Grand total across every provider.
     pub totals: Usage,
@@ -92,9 +93,90 @@ pub struct UsageSnapshot {
     /// `None` means no budget is configured — never "a budget with nothing
     /// spent against it".
     pub budget: Option<BudgetStatus>,
+    /// How many of [`requests`](Self::requests) were counted by estimate,
+    /// because the provider reported no usage for them. When this is not
+    /// zero, the tokens and costs above are partly the runtime's own
+    /// estimate and are best shown as approximate.
+    #[serde(default)]
+    pub estimated_requests: u64,
+    /// What this runtime was started with from an earlier one, through
+    /// [`ActonAIBuilder::spend_carried`](crate::facade::ActonAIBuilder::spend_carried).
+    ///
+    /// It is counted in [`budget`](Self::budget) and in
+    /// [`spend`](Self::spend) against a cap, and is no part of `totals`,
+    /// `requests`, `cost` or `providers`, which are this runtime's own
+    /// work. Empty when nothing was carried, and when a ledger file keeps
+    /// the count.
+    #[serde(default)]
+    pub carried: SpendCarried,
+}
+
+/// What earlier runtimes used, to start the next one's caps from.
+///
+/// An application that starts a runtime for each piece of work, one after
+/// another, takes this from the one that stopped and gives it to the next:
+///
+/// ```rust,ignore
+/// let carried = first.usage().await?.to_carry();
+/// first.shutdown().await?;
+/// let second = ActonAI::builder()
+///     .from_config()?
+///     .spend_carried(carried)
+///     .launch()
+///     .await?;
+/// ```
+///
+/// It holds tokens by provider and no dollar amounts: the next runtime
+/// prices them with its own rates, as it prices its own requests, so a cap
+/// in dollars and a cap in tokens both go on from where they stood. It can
+/// be stored and read back with `serde`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SpendCarried {
+    /// What was used, by configured provider name.
+    pub providers: BTreeMap<String, Usage>,
+    /// Whether any of it was counted by estimate.
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl SpendCarried {
+    /// Nothing carried.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds what one provider used.
+    #[must_use]
+    pub fn with_provider(mut self, name: impl Into<String>, usage: Usage) -> Self {
+        *self.providers.entry(name.into()).or_default() += usage;
+        self
+    }
+
+    /// Whether there is nothing to carry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.providers.values().all(Usage::is_empty)
+    }
 }
 
 impl UsageSnapshot {
+    /// What to start the next runtime's caps from: this runtime's own use,
+    /// and what it was itself started with.
+    ///
+    /// Take it once the runtime's work is done. A request still running is
+    /// not in it.
+    #[must_use]
+    pub fn to_carry(&self) -> SpendCarried {
+        let mut carried = self.carried.clone();
+        for (name, provider) in &self.providers {
+            *carried.providers.entry(name.clone()).or_default() += provider.usage;
+        }
+        carried.estimated |= self.estimated_requests > 0;
+        carried
+    }
+
     /// The tally for one configured provider, if it recorded anything.
     #[must_use]
     pub fn provider(&self, name: &str) -> Option<&ProviderUsage> {
@@ -119,12 +201,14 @@ impl UsageSnapshot {
             return Some(SpendSoFar {
                 spent_microusd: total.spent_microusd,
                 cap_microusd: Some(total.limit_microusd),
+                estimated: self.estimated_requests > 0 || self.carried.estimated,
             });
         }
         let cost = self.cost.filter(|_| self.requests > 0)?;
         Some(SpendSoFar {
             spent_microusd: cost.total_microusd,
             cap_microusd: None,
+            estimated: self.estimated_requests > 0,
         })
     }
 }
@@ -133,11 +217,16 @@ impl UsageSnapshot {
 ///
 /// Read it from [`UsageSnapshot::spend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SpendSoFar {
     /// Spent so far, in micro-USD.
     pub spent_microusd: u64,
     /// The process-wide cap, in micro-USD, when one is set.
     pub cap_microusd: Option<u64>,
+    /// Whether part of the figure is the runtime's estimate, because a
+    /// provider reported no usage for a request. Show it as approximate.
+    #[serde(default)]
+    pub estimated: bool,
 }
 
 impl SpendSoFar {
@@ -156,11 +245,16 @@ impl SpendSoFar {
 
 /// One provider's slice of a [`UsageSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProviderUsage {
     /// Total usage across every model this provider served.
     pub usage: Usage,
     /// Requests this provider reported.
     pub requests: u64,
+    /// How many of them were counted by estimate, because the provider
+    /// reported no usage.
+    #[serde(default)]
+    pub estimated_requests: u64,
     /// Cost, or `None` when this provider has no configured pricing.
     pub cost: Option<CostBreakdown>,
     /// Per-model breakdown, keyed by model name.
@@ -177,6 +271,7 @@ impl ProviderUsage {
 
 /// One model's slice of a [`ProviderUsage`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelUsage {
     /// Usage attributed to this model.
     pub usage: Usage,
@@ -192,6 +287,7 @@ pub struct ModelUsage {
 struct ProviderTally {
     usage: Usage,
     requests: u64,
+    estimated_requests: u64,
     by_model: HashMap<String, ModelTally>,
 }
 
@@ -343,6 +439,14 @@ pub struct CostAccountant {
     /// read from it and so includes what earlier processes spent. Without
     /// one, spend is priced from this process's tallies.
     ledger: Option<DurableLedger>,
+    /// Requests counted by estimate, because the provider reported no
+    /// usage for them.
+    estimated_requests: u64,
+    /// What earlier runtimes used, counted against the caps beside this
+    /// one's own tallies. Installed at spawn and never changed. Empty when
+    /// a ledger keeps the count: the file already holds what was spent, and
+    /// counting it here as well would count it twice.
+    carried: SpendCarried,
 }
 
 impl CostAccountant {
@@ -358,7 +462,7 @@ impl CostAccountant {
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
     ) -> ActorHandle {
-        Self::spawn_with_ledger(runtime, pricing, budget, None).await
+        Self::spawn_with_ledger(runtime, pricing, budget, None, SpendCarried::default()).await
     }
 
     /// Spawns the accountant with a budget that keeps a ledger file.
@@ -367,6 +471,7 @@ impl CostAccountant {
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
         ledger: Option<DurableLedger>,
+        carried: SpendCarried,
     ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
@@ -376,6 +481,14 @@ impl CostAccountant {
         // anything at all.
         builder.model.pricing = pricing;
         builder.model.budget = budget;
+        // The count an earlier runtime handed on arrives as starting state,
+        // like the rates: in place before the first message. With a ledger
+        // it is left out, because the file is the count.
+        builder.model.carried = if ledger.is_some() {
+            SpendCarried::default()
+        } else {
+            carried
+        };
         builder.model.ledger = ledger;
 
         configure_handlers(&mut builder);
@@ -394,6 +507,10 @@ impl CostAccountant {
         let provider = self.by_provider.entry(report.provider.clone()).or_default();
         provider.usage += report.usage;
         provider.requests += 1;
+        if report.estimated {
+            self.estimated_requests += 1;
+            provider.estimated_requests += 1;
+        }
 
         let model = provider.by_model.entry(report.model.clone()).or_default();
         model.usage += report.usage;
@@ -463,9 +580,13 @@ impl CostAccountant {
             charged_tokens: None,
         };
         // A request with a hold is not posted yet. What it reported is kept
-        // until the provider says how it ended.
+        // until the provider says how it ended. An estimate is not kept:
+        // the request then settles as one that reported nothing, and its
+        // whole hold is charged, which is the larger and safer figure.
         if ledger.book.hold(&record.key).is_some() {
-            ledger.reported.insert(record.key.clone(), record);
+            if !report.estimated {
+                ledger.reported.insert(record.key.clone(), record);
+            }
             return None;
         }
         ledger.post(record)
@@ -547,7 +668,13 @@ impl CostAccountant {
             &self.pricing,
             self.by_provider
                 .iter()
-                .map(|(name, tally)| (name.as_str(), tally.usage)),
+                .map(|(name, tally)| (name.as_str(), tally.usage))
+                .chain(
+                    self.carried
+                        .providers
+                        .iter()
+                        .map(|(name, usage)| (name.as_str(), *usage)),
+                ),
         )
     }
 
@@ -748,6 +875,7 @@ impl CostAccountant {
                 ProviderUsage {
                     usage: tally.usage,
                     requests: tally.requests,
+                    estimated_requests: tally.estimated_requests,
                     cost,
                     models,
                 },
@@ -763,6 +891,8 @@ impl CostAccountant {
                 .budget
                 .as_ref()
                 .map(|budget| budget::status(budget, &self.spend())),
+            estimated_requests: self.estimated_requests,
+            carried: self.carried.clone(),
         }
     }
 }
@@ -1124,6 +1254,7 @@ mod tests {
                 output_tokens: output,
                 ..Usage::default()
             },
+            estimated: false,
         }
     }
 
@@ -1339,6 +1470,151 @@ mod tests {
                 spent_microusd: 3_000_000,
             }
         );
+    }
+
+    // ---- A count carried from an earlier runtime ----
+
+    fn carried(provider: &str, input: u64) -> SpendCarried {
+        SpendCarried::new().with_provider(
+            provider,
+            Usage {
+                input_tokens: input,
+                ..Usage::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_carried_count_fills_a_dollar_cap_before_this_runtime_spends_anything() {
+        let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(2.00));
+        // 1 MTok of input at $3/MTok: $3.00 spent by the runtime before.
+        accountant.carried = carried("claude", 1_000_000);
+
+        assert_eq!(
+            accountant.check("claude"),
+            BudgetDecision::Denied {
+                scope: crate::accounting::BudgetScope::Total,
+                limit_microusd: 2_000_000,
+                spent_microusd: 3_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn a_carried_count_and_this_runtimes_own_add_up_against_a_cap() {
+        let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(2.00));
+        accountant.carried = carried("claude", 400_000);
+        assert_eq!(accountant.check("claude"), BudgetDecision::Allowed);
+
+        // $1.20 carried and $1.20 of its own is $2.40, past $2.00.
+        accountant.record(&report("claude", "sonnet", 400_000, 0));
+        assert!(matches!(
+            accountant.check("claude"),
+            BudgetDecision::Denied {
+                spent_microusd: 2_400_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_carried_count_fills_a_token_cap_for_a_provider_with_no_price() {
+        let budget = crate::accounting::Budget::for_provider_tokens("plan", 1_000);
+        let mut accountant = budgeted(PricingTable::new(), budget);
+        accountant.carried = carried("plan", 1_200);
+
+        assert!(matches!(
+            accountant.check("plan"),
+            BudgetDecision::TokensSpent {
+                limit_tokens: 1_000,
+                spent_tokens: 1_200,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn what_was_carried_is_shown_apart_from_this_runtimes_own_work() {
+        let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(10.00));
+        accountant.carried = carried("claude", 1_000_000);
+        accountant.record(&report("claude", "sonnet", 500_000, 0));
+
+        let snapshot = accountant.snapshot();
+        assert_eq!(snapshot.totals.input_tokens, 500_000, "its own work only");
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.carried, carried("claude", 1_000_000));
+        let total = snapshot
+            .budget
+            .as_ref()
+            .and_then(|b| b.total)
+            .expect("a cap");
+        assert_eq!(total.spent_microusd, 4_500_000, "the cap counts both");
+        assert_eq!(
+            snapshot.spend().map(|spend| spend.spent_microusd),
+            Some(4_500_000)
+        );
+    }
+
+    #[test]
+    fn handing_a_count_on_twice_keeps_every_runtimes_share() {
+        let mut second = budgeted(claude_pricing(), crate::accounting::Budget::usd(10.00));
+        second.carried = carried("claude", 1_000_000);
+        second.record(&report("claude", "sonnet", 500_000, 0));
+        second.record(&report("local", "gemma", 70, 0));
+
+        let handed_on = second.snapshot().to_carry();
+        assert_eq!(handed_on.providers["claude"].input_tokens, 1_500_000);
+        assert_eq!(handed_on.providers["local"].input_tokens, 70);
+        assert!(!handed_on.estimated);
+    }
+
+    #[tokio::test]
+    async fn with_a_ledger_file_a_carried_count_is_left_out() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("spend.jsonl");
+        let mut runtime = ActonApp::launch_async().await;
+        let ledger = ledger_at(&mut runtime, &path, &claude_pricing(), false).await;
+        let budget = crate::accounting::Budget::usd(2.00)
+            .to_config()
+            .expect("a valid budget");
+        let accountant = CostAccountant::spawn_with_ledger(
+            &mut runtime,
+            claude_pricing(),
+            Some(budget),
+            Some(ledger),
+            carried("claude", 1_000_000),
+        )
+        .await;
+
+        let snapshot: UsageSnapshot = accountant.ask(GetUsage).await.expect("an answer");
+        assert!(snapshot.carried.is_empty(), "the file is the count");
+        let total = snapshot.budget.and_then(|b| b.total).expect("a cap");
+        assert_eq!(total.spent_microusd, 0);
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
+    // ---- Requests counted by estimate ----
+
+    #[test]
+    fn an_estimated_request_is_counted_and_marked() {
+        let budget = crate::accounting::Budget::for_provider_tokens("local", 100);
+        let mut accountant = budgeted(PricingTable::new(), budget);
+        let mut estimate = report("local", "gemma", 90, 30);
+        estimate.estimated = true;
+        accountant.record(&estimate);
+        accountant.record(&report("local", "gemma", 1, 1));
+
+        assert!(matches!(
+            accountant.check("local"),
+            BudgetDecision::TokensSpent {
+                spent_tokens: 122,
+                ..
+            }
+        ));
+        let snapshot = accountant.snapshot();
+        assert_eq!(snapshot.estimated_requests, 1);
+        assert_eq!(snapshot.providers["local"].estimated_requests, 1);
+        assert!(snapshot.to_carry().estimated, "the mark travels on");
     }
 
     #[test]
@@ -1713,6 +1989,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -1741,6 +2018,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -2122,6 +2400,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -2169,6 +2448,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -2217,6 +2497,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -2246,6 +2527,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
         let request = || LLMRequest {
@@ -2363,6 +2645,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 
@@ -2407,6 +2690,7 @@ mod tests {
             claude_pricing(),
             Some(budget),
             Some(ledger),
+            SpendCarried::default(),
         )
         .await;
 

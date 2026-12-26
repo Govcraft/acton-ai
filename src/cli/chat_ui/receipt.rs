@@ -59,11 +59,13 @@ impl Brief {
 pub(crate) use crate::accounting::SpendSoFar as Spend;
 
 impl Spend {
-    /// `$0.31 of $5`, or `$0.31` without a cap.
+    /// `$0.31 of $5`, or `$0.31` without a cap. `about $0.31` when part of
+    /// the figure is an estimate, because a provider reported no usage.
     pub(crate) fn said(self) -> String {
+        let about = if self.estimated { "about " } else { "" };
         match self.cap_microusd {
-            Some(cap) => format!("{} of {}", usd(self.spent_microusd), round_usd(cap)),
-            None => usd(self.spent_microusd),
+            Some(cap) => format!("{about}{} of {}", usd(self.spent_microusd), round_usd(cap)),
+            None => format!("{about}{}", usd(self.spent_microusd)),
         }
     }
 }
@@ -637,11 +639,13 @@ mod tests {
         let capped = Spend {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
+            estimated: false,
         };
         assert_eq!(capped.said(), "$0.31 of $5");
         let free = Spend {
             spent_microusd: 310_000,
             cap_microusd: None,
+            estimated: false,
         };
         assert_eq!(free.said(), "$0.31");
     }
@@ -687,6 +691,7 @@ mod tests {
         let spend = Spend {
             spent_microusd: 310_000,
             cap_microusd: Some(5_000_000),
+            estimated: false,
         };
         let within = PathBuf::from("~")
             .join("data")
@@ -802,6 +807,8 @@ mod tests {
             cost: None,
             providers: BTreeMap::new(),
             budget: None,
+            estimated_requests: 0,
+            carried: crate::accounting::SpendCarried::default(),
         };
         usage.providers.insert(
             "plan".to_string(),

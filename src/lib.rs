@@ -146,8 +146,8 @@ pub mod prelude {
     pub use crate::accounting::{
         dollars_to_microusd, Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope,
         BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
-        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, SpendSoFar, TokenStatus,
-        UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
+        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, SpendCarried, SpendSoFar,
+        TokenStatus, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
     };
     pub use crate::actor_host::ActorHost;
     pub use crate::audit::{

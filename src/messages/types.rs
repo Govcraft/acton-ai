@@ -519,6 +519,7 @@ impl LLMStreamEnd {
 /// which governs only whether the accountant actor exists.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UsageReport {
     /// The **configured** provider name — the key under which the runtime
     /// registered it, not the vendor (`"claude"`, not `"anthropic"`).
@@ -530,7 +531,47 @@ pub struct UsageReport {
     /// The agent that made the request.
     pub agent_id: AgentId,
     /// What the provider reported. May be [`Usage::default()`].
+    ///
+    /// When [`estimated`](Self::estimated) is set, it is what the runtime
+    /// worked out for a request the provider reported nothing for.
     pub usage: Usage,
+    /// Whether `usage` is the runtime's estimate and not the provider's
+    /// figures.
+    ///
+    /// Some servers send no usage, most often when streaming. A request
+    /// that was answered still used tokens, so the provider actor counts
+    /// one token for every three bytes of what was sent and of what came
+    /// back, which overstates most text, and says so here.
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl UsageReport {
+    /// A report of what a provider said a request used.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        correlation_id: CorrelationId,
+        agent_id: AgentId,
+        usage: Usage,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            correlation_id,
+            agent_id,
+            usage,
+            estimated: false,
+        }
+    }
+
+    /// Marks the usage as the runtime's estimate.
+    #[must_use]
+    pub const fn estimated(mut self) -> Self {
+        self.estimated = true;
+        self
+    }
 }
 
 /// Broadcast once when a request to a provider is over, after any
