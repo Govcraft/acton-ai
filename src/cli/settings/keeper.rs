@@ -26,7 +26,7 @@ use mti::prelude::*;
 
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
 use crate::cli::approval::Approvals;
-use crate::cli::config_file;
+use crate::config::config_file;
 use crate::config::{
     Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
 };

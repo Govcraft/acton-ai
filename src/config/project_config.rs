@@ -921,7 +921,7 @@ pub(crate) fn ask(held: &[Held]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::project_config_probe::keys_of;
+    use crate::config::project_config_probe::keys_of;
     use std::collections::BTreeSet;
 
     fn table(text: &str) -> Table {
@@ -967,7 +967,7 @@ mod tests {
             unclassed.is_empty(),
             "these settings are new to the rule for a project's own acton-ai.toml. Decide for \
              each whether a project may set it without the person agreeing, and add a row to \
-             CLASSES in src/cli/project_config.rs: {unclassed:?}"
+             CLASSES in src/config/project_config.rs: {unclassed:?}"
         );
         let gone: Vec<&String> = classed.difference(&accepted).collect();
         assert!(

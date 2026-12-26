@@ -500,7 +500,7 @@ fn without_secrets(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
             .position(|window| window == needle)
         {
             cleaned.extend_from_slice(&rest[..at]);
-            cleaned.extend_from_slice(crate::cli::redact::REDACTED.as_bytes());
+            cleaned.extend_from_slice(crate::config::redact::REDACTED.as_bytes());
             rest = &rest[at + needle.len()..];
         }
         cleaned.extend_from_slice(rest);

@@ -2,8 +2,8 @@
 //! file values and CLI values go through the same types and invariants.
 
 use super::error::CliError;
-use super::project_config::{self, Held};
 use super::runtime::resolve_db_path;
+use crate::config::project_config::{self, Held};
 use crate::config::{self, ActonAIConfig};
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use serde::Deserialize;

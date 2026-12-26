@@ -1263,16 +1263,50 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
 /// facade's `usage_tracking` toggle, which governs only whether the
 /// accountant actor exists — the provider has no opinion and holds no handle
 /// to it.
-async fn report_usage(ctx: &DispatchContext, request: &LLMRequest, usage: Usage) {
-    ctx.broker
-        .broadcast(UsageReport {
-            provider: ctx.configured_name.clone(),
-            model: ctx.model.clone(),
-            correlation_id: request.correlation_id.clone(),
-            agent_id: request.agent_id.clone(),
-            usage,
-        })
-        .await;
+async fn report_usage(ctx: &DispatchContext, request: &LLMRequest, usage: Usage, estimated: bool) {
+    let mut report = UsageReport::new(
+        ctx.configured_name.clone(),
+        ctx.model.clone(),
+        request.correlation_id.clone(),
+        request.agent_id.clone(),
+        usage,
+    );
+    report.estimated = estimated;
+    ctx.broker.broadcast(report).await;
+}
+
+/// What to count for a request that was answered: the provider's figures,
+/// or an estimate when it sent none.
+///
+/// Some servers report no usage, most often when streaming. Counting such
+/// a request as nothing leaves a cap that never fills, which is worse than
+/// one that is a little off. The estimate is one token for every three
+/// bytes of the request and of what came back, the same rule the budget
+/// uses to set a request's worst case aside, and it overstates most text.
+///
+/// Nothing is estimated for a request that brought nothing back: one the
+/// server refused used no tokens.
+fn usage_or_estimate(
+    request: &LLMRequest,
+    reported: Usage,
+    text: &str,
+    tool_calls: &[crate::messages::ToolCall],
+) -> (Usage, bool) {
+    if !reported.is_empty() || (text.is_empty() && tool_calls.is_empty()) {
+        return (reported, false);
+    }
+    let calls = if tool_calls.is_empty() {
+        0
+    } else {
+        serde_json::to_vec(tool_calls).map_or(0, |json| json.len())
+    };
+    let output_bytes = text.len().saturating_add(calls);
+    let estimate = Usage {
+        input_tokens: crate::prompt::counted_input_estimate(request),
+        output_tokens: u64::try_from(output_bytes.div_ceil(3)).unwrap_or(u64::MAX),
+        ..Usage::default()
+    };
+    (estimate, true)
 }
 
 /// Everything a dispatched request needs to report back to the actor system.
@@ -1831,7 +1865,9 @@ async fn process_streaming_request(
             // a caller that asks what its request cost gets an answer that
             // includes it. The caller walking away is no evidence for or
             // against the provider, so the breaker hears nothing about it.
-            report_usage(ctx, request, usage).await;
+            let (counted, estimated) =
+                usage_or_estimate(request, usage, &accumulated_text, &tool_calls);
+            report_usage(ctx, request, counted, estimated).await;
             // A stream that was cut short may be billed for more than it
             // reported, so only a clean end counts as a known cost.
             let outcome = if stop_reason == StopReason::Error {
@@ -1939,7 +1975,9 @@ async fn process_non_streaming_request(
             let stop_reason = response.stop_reason;
 
             // Settled before the round ends, as for a streamed one.
-            report_usage(ctx, request, usage).await;
+            let (counted, estimated) =
+                usage_or_estimate(request, usage, &response.content, &response.tool_calls);
+            report_usage(ctx, request, counted, estimated).await;
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
 
@@ -2025,6 +2063,90 @@ fn estimate_tokens(request: &LLMRequest) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn figures_a_provider_reports_are_counted_as_they_are() {
+        let request = LLMRequest::simple("hello");
+        let reported = Usage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Usage::default()
+        };
+        assert_eq!(
+            usage_or_estimate(&request, reported, "hi", &[]),
+            (reported, false)
+        );
+    }
+
+    #[test]
+    fn an_answer_with_no_usage_is_counted_by_estimate() {
+        let request = LLMRequest::simple("hello");
+        let (usage, estimated) = usage_or_estimate(&request, Usage::default(), "twelve bytes", &[]);
+        assert!(estimated);
+        assert_eq!(usage.output_tokens, 4, "one token for every three bytes");
+        assert_eq!(
+            usage.input_tokens,
+            crate::prompt::input_token_estimate(&request),
+            "without an image, the rule a hold uses"
+        );
+        assert!(usage.input_tokens > 0);
+    }
+
+    #[test]
+    fn an_image_is_counted_as_one_image_and_not_by_its_bytes() {
+        // A megabyte of picture is some 450,000 tokens by its base64.
+        let picture = crate::messages::Image::from_bytes("image/png", &vec![7u8; 1_000_000]);
+        let with_picture = LLMRequest::builder()
+            .message(crate::messages::Message::user(
+                crate::messages::Content::default()
+                    .text("What is this?")
+                    .image(picture),
+            ))
+            .build();
+        let without = LLMRequest::builder()
+            .message(crate::messages::Message::user("What is this?"))
+            .build();
+
+        let (usage, estimated) =
+            usage_or_estimate(&with_picture, Usage::default(), "A square.", &[]);
+        let (plain, _) = usage_or_estimate(&without, Usage::default(), "A square.", &[]);
+
+        assert!(estimated);
+        let image_tokens = u64::try_from(acton_llm::DEFAULT_IMAGE_TOKENS).unwrap();
+        assert!(
+            usage.input_tokens >= plain.input_tokens + image_tokens
+                && usage.input_tokens <= plain.input_tokens + image_tokens + 50,
+            "the text as before and one image: {} against {}",
+            usage.input_tokens,
+            plain.input_tokens
+        );
+        assert!(
+            crate::prompt::input_token_estimate(&with_picture) > 400_000,
+            "a hold still sets the whole request aside"
+        );
+    }
+
+    #[test]
+    fn a_tool_call_with_no_usage_is_counted_by_estimate() {
+        let request = LLMRequest::simple("hello");
+        let call = crate::messages::ToolCall {
+            id: "call_1".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        };
+        let (usage, estimated) = usage_or_estimate(&request, Usage::default(), "", &[call]);
+        assert!(estimated);
+        assert!(usage.output_tokens > 0);
+    }
+
+    #[test]
+    fn a_request_that_brought_nothing_back_is_not_estimated() {
+        let request = LLMRequest::simple("hello");
+        assert_eq!(
+            usage_or_estimate(&request, Usage::default(), "", &[]),
+            (Usage::default(), false)
+        );
+    }
     use super::*;
     use crate::actor_host::ActorHost;
     use crate::llm::{OpenAIClient, RateLimitConfig};

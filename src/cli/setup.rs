@@ -104,7 +104,7 @@ impl Setup {
             "provider",
             [
                 text(&provider["type"]),
-                crate::cli::redact::url(&text(&provider["base_url"])),
+                crate::config::redact::url(&text(&provider["base_url"])),
             ]
             .into_iter()
             .filter(|said| !said.is_empty())

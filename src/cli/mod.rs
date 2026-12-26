@@ -12,18 +12,13 @@ pub mod approval;
 mod chat_session;
 pub mod chat_ui;
 pub mod commands;
-pub(crate) mod config_file;
 pub mod error;
 mod files_copy;
 mod first_run;
 pub mod output;
 mod overrides;
 use crate::project;
-pub(crate) mod project_config;
-#[cfg(test)]
-mod project_config_probe;
 mod project_memory;
-pub(crate) mod redact;
 mod run_record;
 pub mod runtime;
 mod session_lock;

@@ -2,7 +2,7 @@
 
 use super::catalog::{approval_shown, dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
-use crate::cli::config_file::Edit;
+use crate::config::config_file::Edit;
 use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
 
@@ -690,7 +690,7 @@ fn effort(level: &str) -> Option<ReasoningEffort> {
 mod tests {
     use super::super::catalog::tests::{running, sheet_of, FILE};
     use super::*;
-    use crate::cli::config_file::edited;
+    use crate::config::config_file::edited;
 
     fn in_chat() -> Sheet {
         sheet_of(FILE, Some(&running()))

@@ -95,8 +95,8 @@ use acton_reactive::prelude::*;
 
 use super::loosening::{self, Loosens};
 use super::ActonAIConfig;
-use crate::cli::config_file::{self, Edit, Turns};
-use crate::cli::redact::is_secret_name;
+use crate::config::config_file::{self, Edit, Turns};
+use crate::config::redact::is_secret_name;
 use crate::types::SettingsTicket;
 
 /// Asks a runtime's configuration keeper for the settings it holds.
@@ -363,7 +363,7 @@ impl Kept {
     /// `config` as the keeper may hold it: without a credential.
     pub(crate) fn of(config: &ActonAIConfig, file: Option<PathBuf>) -> Self {
         Self {
-            shown: crate::cli::commands::config::scrub_secrets(config.clone()),
+            shown: crate::config::scrub::scrub_secrets(config.clone()),
             file,
             save_to: None,
             turns: None,
@@ -624,12 +624,12 @@ impl ConfigKeeper {
     /// before; this is the part of the project-file rule that goes by a
     /// value. What the configuration already held is not counted.
     fn stays_inside(&self, after: &str, by: Caller) -> Result<(), String> {
-        let folder = self
-            .save_to
-            .as_deref()
-            .map_or_else(|| PathBuf::from("."), crate::cli::project_config::folder_of);
-        let before = crate::cli::project_config::held_in(&self.text, &folder);
-        let new: Vec<String> = crate::cli::project_config::held_in(after, &folder)
+        let folder = self.save_to.as_deref().map_or_else(
+            || PathBuf::from("."),
+            crate::config::project_config::folder_of,
+        );
+        let before = crate::config::project_config::held_in(&self.text, &folder);
+        let new: Vec<String> = crate::config::project_config::held_in(after, &folder)
             .into_iter()
             .filter(|held| !before.contains(held))
             .map(|held| format!("`{}` {}", held.key, held.does))
@@ -687,7 +687,7 @@ impl ConfigKeeper {
 fn scrubbed(text: &str) -> Result<String, String> {
     let config = crate::config::from_str(text)
         .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
-    toml::to_string(&crate::cli::commands::config::scrub_secrets(config))
+    toml::to_string(&crate::config::scrub::scrub_secrets(config))
         .map_err(|why| format!("The changed configuration could not be written down: {why}."))
 }
 
@@ -744,7 +744,7 @@ fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
 /// `providers.local`, is not a key the rule lists; it is the person's
 /// only when what is under it is, which the keys under it say.
 fn is_the_persons(key: &[String]) -> bool {
-    use crate::cli::project_config::{class_of, is_section, looser_of, Class, Looser};
+    use crate::config::project_config::{class_of, is_section, looser_of, Class, Looser};
 
     // Whatever a person has to give a word for, nobody else changes.
     if !is_section(key) && looser_of(key) != Looser::Never {
@@ -766,7 +766,7 @@ fn is_the_persons(key: &[String]) -> bool {
         // Not a key of the configuration. It is one of its sections when
         // some key the rule knows lies under it, and then the keys under
         // it are checked one by one. Anything else is unknown.
-        None => !crate::cli::project_config::CLASSES
+        None => !crate::config::project_config::CLASSES
             .iter()
             .any(|(pattern, _, _)| {
                 let wanted: Vec<&str> = pattern.split('.').collect();
