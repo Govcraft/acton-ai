@@ -409,13 +409,18 @@ impl CliRuntime {
             .unwrap_or_default()
     }
 
-    /// The API keys this run's providers are called with.
-    ///
-    /// For keeping them out of what the run writes down. Tool output is
-    /// recorded as the model received it, and a command can print a key.
-    #[must_use]
-    pub(crate) fn secrets(&self) -> &[String] {
-        &self.secrets
+    /// Everything that must not be written into a record that is started
+    /// now: the API keys, and the tokens of a ChatGPT sign-in as they are
+    /// at this moment. Those are replaced about once an hour, so this is
+    /// asked for each record and not once for the run.
+    pub(crate) async fn record_secrets(&self) -> Vec<String> {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(chatgpt) = self.ai.chatgpt() {
+            let mut secrets = self.secrets.clone();
+            secrets.extend(chatgpt.tokens_to_scrub().await);
+            return secrets;
+        }
+        self.secrets.clone()
     }
 
     /// Where the records of a conversation's chat turns are kept: a

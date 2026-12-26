@@ -93,7 +93,7 @@ impl Recording {
         let files = Files {
             record,
             trajectory: trajectory.map(Path::to_path_buf),
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
         };
         Some(Self {
             recorder: rt.ai.record_run().await,
@@ -108,7 +108,7 @@ impl Recording {
         let files = Files {
             record,
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
         };
         Self {
             recorder: rt.ai.record_run().await,
@@ -126,7 +126,7 @@ impl Recording {
         let files = Files {
             record: Some(chat_turn_file(directory, &id)),
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
         };
         Self {
             recorder: rt.ai.record_run().await,

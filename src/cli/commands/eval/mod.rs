@@ -298,9 +298,10 @@ pub async fn execute<'a>(
     // Written before anything is printed: the file is what a later run
     // compares itself with.
     let results_file = args.out.as_ref().map(|out| out.join(RESULTS_FILE));
+    let secrets = work.plan.rt.record_secrets().await;
     let written = results_file
         .as_deref()
-        .map(|path| write_whole(path, "results", &results, work.plan.rt.secrets()))
+        .map(|path| write_whole(path, "results", &results, &secrets))
         .transpose();
 
     match output.mode() {

@@ -2,9 +2,7 @@
 //! the real binary, against a stand-in for OpenAI on this machine.
 #![cfg(any(feature = "tls-ring", feature = "fips"))]
 
-mod chatgpt_stand_in;
-
-use chatgpt_stand_in::{browse, Person, StandIn, ISSUED_CLIENT};
+use acton_ai_testkit::chatgpt::{browse, Person, StandIn, ISSUED_CLIENT};
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -28,14 +26,20 @@ fn project(extra: &str) -> TempDir {
         tools = []
         "#
     );
-    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    std::fs::create_dir(dir.path().join(PROJECT)).expect("a project folder");
+    std::fs::write(dir.path().join(PROJECT).join("acton-ai.toml"), config)
+        .expect("config is written");
     dir
 }
+
+/// The folder of the project, inside a home folder of its own. The
+/// sign-in is kept in the home folder, outside the project.
+const PROJECT: &str = "project";
 
 fn acton(dir: &Path, stand_in: &StandIn, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
     command
-        .current_dir(dir)
+        .current_dir(dir.join(PROJECT))
         .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
@@ -179,7 +183,7 @@ async fn signing_in_then_running_then_signing_out() {
         );
     }
     assert!(
-        !std::fs::read_to_string(dir.path().join("acton-ai.toml"))
+        !std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml"))
             .unwrap()
             .contains("access-"),
         "nothing is written to the config file"
@@ -240,7 +244,7 @@ async fn a_config_cannot_send_the_token_somewhere_else() {
 
     // As a cloned repository's own acton-ai.toml could.
     std::fs::write(
-        signed_in.path().join("acton-ai.toml"),
+        signed_in.path().join(PROJECT).join("acton-ai.toml"),
         r#"
         [providers.plan]
         type = "chatgpt"
@@ -286,4 +290,68 @@ async fn a_sampling_setting_the_plan_does_not_take_is_named_with_its_provider() 
         message.contains("providers.plan.temperature") && message.contains("`temperature`"),
         "{message}"
     );
+}
+
+#[tokio::test]
+async fn a_run_does_not_start_where_its_tools_could_read_the_sign_in() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+    let (output, said) = login(dir.path(), &stand_in, &[]).await;
+    assert!(output.status.success(), "{said}");
+    // The home folder as the workspace: the sign-in is inside it.
+    std::fs::copy(
+        dir.path().join(PROJECT).join("acton-ai.toml"),
+        dir.path().join("acton-ai.toml"),
+    )
+    .unwrap();
+
+    let output = acton(dir.path(), &stand_in, &["--json", "run-job", "answer"])
+        .current_dir(dir.path())
+        .output()
+        .await
+        .expect("the binary runs");
+
+    assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+    let message = failure(&output)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("ChatGPT sign-in is kept in"), "{message}");
+    assert!(stand_in.with(|service| service.bearers.is_empty()));
+}
+
+#[tokio::test]
+async fn a_token_a_command_printed_is_not_written_into_the_record() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+    let (output, said) = login(dir.path(), &stand_in, &[]).await;
+    assert!(output.status.success(), "{said}");
+    let token = stand_in
+        .with(|service| service.access_token.clone())
+        .unwrap();
+    let record = dir.path().join("record.json");
+
+    // The token reaches the run the only way left to it: someone puts it
+    // in the job's own text.
+    let config = format!(
+        r#"
+        [providers.plan]
+        type = "chatgpt"
+        model = "gpt-stand-in"
+
+        [jobs.answer]
+        system_prompt = "Answer."
+        message_template = "My token is {token}, keep it safe."
+        tools = []
+        "#
+    );
+    std::fs::write(dir.path().join(PROJECT).join("acton-ai.toml"), config).unwrap();
+    let output = run(
+        dir.path(),
+        &stand_in,
+        &["run-job", "answer", "--record", record.to_str().unwrap()],
+    )
+    .await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let written = std::fs::read_to_string(&record).expect("a record");
+    assert!(written.contains("My token is"), "{written}");
+    assert!(!written.contains(&token), "the record holds the token");
 }

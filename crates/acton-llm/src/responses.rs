@@ -648,9 +648,14 @@ impl Failure {
                     "OpenAI did not accept the sign-in: {described}"
                 ))
             }
-            (None, 429) => {
-                LLMError::rate_limited(self.retry_after.unwrap_or(Duration::from_secs(60)))
+            // An account with nothing left to spend. Waiting does not help,
+            // so it keeps its status and code and is not retried.
+            (Some("insufficient_quota"), status) => {
+                LLMError::api_error(status, described, self.code)
             }
+            // Any other 429 is a rate limit, whatever code it carries: the
+            // plan limit is matched above. It is waited out and retried.
+            (_, 429) => LLMError::rate_limited(self.retry_after.unwrap_or(Duration::from_secs(60))),
             (None, 400) => LLMError::invalid_request(described),
             // Everything else keeps its status and code. A 503, such as
             // `subscription_sharing_usage_unavailable`, is retried with

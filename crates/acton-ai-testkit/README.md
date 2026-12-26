@@ -78,6 +78,32 @@ let server = MockServer::start_looping(vec![
 For a config file or a CLI test, `server.provider_toml(name, model)` renders
 the provider block of an `acton-ai.toml`.
 
+## Stand in for "Sign in with ChatGPT"
+
+With the `chatgpt` feature, `acton_ai_testkit::chatgpt::StandIn` is a local
+stand-in for OpenAI's sign-in service and the API a ChatGPT plan is used
+through. It checks what the real service checks (the registration client ID
+on a first sign-in, the PKCE proof, a refresh token that works once) and
+signs its ID tokens with a key that exists only for tests.
+
+```toml
+[dev-dependencies]
+acton-ai-testkit = { version = "0.1", features = ["chatgpt"] }
+```
+
+```rust,ignore
+use acton_ai_testkit::chatgpt::{browse, Person, StandIn};
+
+let stand_in = StandIn::start("my-app").await;
+// Point acton-ai's `ChatGptApp::with_endpoints` at `stand_in.base`,
+// begin a sign-in, then play the person:
+stand_in.with(|service| service.person = Person::Declines);
+let page = browse(sign_in.url()).await;
+```
+
+`stand_in.with(|service| ...)` also reads what it saw: the bearer token of
+each API request, the tokens revoked at sign-out, how many refreshes.
+
 ## Limits
 
 The server speaks the OpenAI chat completions format only. It does not check

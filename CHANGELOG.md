@@ -293,6 +293,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its own credentials. A ChatGPT token is sent to OpenAI's API only: a
   `base_url` on such a provider is refused at launch, since a configuration
   file in a cloned repository could otherwise send the token elsewhere.
+- The agent cannot read your ChatGPT sign-in. A run that uses a ChatGPT
+  plan does not start when the folder the sign-in is kept in lies inside
+  the workspace, or, with no workspace, inside the working directory or the
+  temporary folder, since the file tools and the sandboxed shell read there.
+  In practice: run `acton-ai` in a project's folder, not in your home
+  folder. A run record never holds the sign-in's tokens either: they are
+  removed like an API key, including a token renewed during the run. With
+  the sandbox off, or on a system that has none, a shell command the agent
+  runs can read any file you can; approvals are what stand between it and
+  the sign-in there. `ChatGpt::tokens_to_scrub` gives an app the same list
+  for what it writes down.
+- `SignIn::canceller()` gives a handle that cancels a sign-in from another
+  task while `finished()` waits, as a Cancel button does. `finished()` then
+  returns `ChatGptErrorKind::Cancelled`, which `SignIn::cancel` now reports
+  too, in place of `TimedOut`.
+- `ActonAIBuilder::chatgpt_service` takes a sign-in service that is already
+  running, for an app that keeps one sign-in while it stops and starts
+  runtimes. `ChatGpt::credential_dir` names the folder it keeps.
+- `acton-ai-testkit` has a `chatgpt` feature: `chatgpt::StandIn` is a local
+  stand-in for OpenAI's sign-in service and plan API, so an app's sign-in
+  can be tested without an account.
 - A ChatGPT plan that has run out and a sign-in that has ended do not count
   against a provider's circuit breaker. `LLMError::is_account_state` tells
   them apart from a provider that is failing. A refusal the model streams
@@ -475,6 +496,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   installed a tracing subscriber. It leaves that subscriber alone, silently,
   and never writes to stderr itself.
 
+- A rate limit on a ChatGPT plan is waited out when the refusal carries an
+  error code, such as `rate_limit_exceeded`. Only a 429 with no code was,
+  and the rest failed the turn at once. A plan that has run out and an
+  account with nothing left are still not retried.
 - Stopping a shell command stops everything it started. A turn stopped with
   Esc or Ctrl+C, a command out of time and a dropped `execute` future ended
   only the process they had started, with and without the sandbox. The
