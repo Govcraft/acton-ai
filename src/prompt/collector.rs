@@ -112,6 +112,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 model: end.model.clone(),
                 transient_error: end.transient_error.clone(),
                 failure_reason: end.failure_reason.clone(),
+                sign_in_required: end.sign_in_required,
             }));
         }
     });
@@ -290,6 +291,7 @@ mod tests {
                 model: "degraded".to_owned(),
                 transient_error: None,
                 failure_reason: None,
+                sign_in_required: false,
             })
             .await;
         let Some(RoundEvent::End(result)) = events.recv().await else {

@@ -481,6 +481,14 @@ pub struct LLMStreamEnd {
     /// said stays in the provider's log.
     #[serde(default)]
     pub failure_reason: Option<String>,
+    /// Whether the round failed because the sign-in it needs is missing or
+    /// has ended, which only the person can mend by signing in again.
+    ///
+    /// `true` only alongside [`StopReason::Error`]. It is what lets a
+    /// caller tell this from a provider that is failing: no retry and no
+    /// other key helps, and the person has to be asked.
+    #[serde(default)]
+    pub sign_in_required: bool,
 }
 
 impl LLMStreamEnd {
@@ -498,6 +506,7 @@ impl LLMStreamEnd {
             model: String::new(),
             transient_error: None,
             failure_reason: None,
+            sign_in_required: false,
         }
     }
 }

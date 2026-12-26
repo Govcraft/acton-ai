@@ -671,6 +671,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         // refused identically.
                         transient_error: None,
                         failure_reason: told,
+                        sign_in_required: false,
                     })
                     .await;
             })
@@ -1436,7 +1437,13 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         model,
         transient_error: None,
         failure_reason: None,
+        sign_in_required: false,
     }
+}
+
+/// Whether the failure is a sign-in that is missing or has ended.
+fn needs_sign_in(error: &LLMError) -> bool {
+    matches!(error.kind, acton_llm::LLMErrorKind::SignInRequired { .. })
 }
 
 /// [`failed_round`] for a request the client could not complete, saying why
@@ -1448,6 +1455,7 @@ fn failed_round_because(
 ) -> LLMStreamEnd {
     LLMStreamEnd {
         failure_reason: failure_reason(error, &model),
+        sign_in_required: needs_sign_in(error),
         ..failed_round(correlation_id, model)
     }
 }
@@ -1687,6 +1695,7 @@ async fn process_streaming_request(
             let mut transient_error: Option<String> = None;
             // What the caller may be told about a failure, if anything.
             let mut told: Option<String> = None;
+            let mut sign_in_required = false;
             let mut was_cancelled = false;
 
             // Taken once per round and cleared by the first token, which is
@@ -1796,6 +1805,7 @@ async fn process_streaming_request(
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
                         told = failure_reason(&e, &ctx.model);
+                        sign_in_required = needs_sign_in(&e);
                         stop_reason = StopReason::Error;
                         break;
                     }
@@ -1842,6 +1852,7 @@ async fn process_streaming_request(
                     model: ctx.model.clone(),
                     transient_error,
                     failure_reason: told,
+                    sign_in_required,
                 })
                 .await;
 
@@ -1958,6 +1969,7 @@ async fn process_non_streaming_request(
                     model: ctx.model.clone(),
                     transient_error: None,
                     failure_reason: None,
+                    sign_in_required: false,
                 })
                 .await;
         }

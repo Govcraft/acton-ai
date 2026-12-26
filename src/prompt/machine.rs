@@ -751,7 +751,12 @@ impl TurnMachine {
         self.usage += result.usage;
 
         if result.stop_reason == StopReason::Error {
-            return self.round_failed(walk, result.transient_error, result.failure_reason);
+            return self.round_failed(
+                walk,
+                result.transient_error,
+                result.failure_reason,
+                result.sign_in_required,
+            );
         }
         if walk.candidate > 0 {
             tracing::info!(
@@ -769,6 +774,7 @@ impl TurnMachine {
         mut walk: Walk,
         transient_error: Option<String>,
         failure_reason: Option<String>,
+        sign_in_required: bool,
     ) -> Step {
         let provider = self.provider(walk.candidate);
 
@@ -809,6 +815,12 @@ impl TurnMachine {
         }
 
         let why = match (self.config.providers.len() > 1, failure_reason) {
+            // Alone, a sign-in that has ended is told apart from a provider
+            // that is failing: the person signs in again and nothing else
+            // helps. In a chain the next provider may still answer.
+            (false, Some(reason)) if sign_in_required => {
+                Unserved::Rejected(ActonAIError::sign_in_required(provider.clone(), reason))
+            }
             // In a chain the reason is listed beside the provider's name.
             (true, Some(reason)) => Unserved::Unavailable(reason),
             (true, None) => {
@@ -1282,6 +1294,7 @@ mod tests {
                 model: "model".to_string(),
                 transient_error: None,
                 failure_reason: None,
+                sign_in_required: false,
             },
         }
     }
@@ -1940,6 +1953,42 @@ mod tests {
             assert_eq!(messages.len(), 2, "the same feedback is not repeated");
             assert!(messages[1].text().contains("'nope'"));
         }
+    }
+
+    /// A round that failed for want of a sign-in.
+    fn failed_for_a_sign_in() -> Event {
+        let mut event = failed_because("the sign-in has ended; sign in again");
+        if let Event::RoundEnded { result, .. } = &mut event {
+            result.sign_in_required = true;
+        }
+        event
+    }
+
+    #[test]
+    fn a_sign_in_that_ended_is_its_own_error_and_is_not_retried() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        let Next::Finish(Err(error)) = machine.step(failed_for_a_sign_in()).next else {
+            panic!("the turn did not fail");
+        };
+        assert!(error.is_sign_in_required(), "{error}");
+        assert!(error.to_string().contains("sign in again"), "{error}");
+        assert_eq!(machine.dispatches(), 1);
+    }
+
+    #[test]
+    fn in_a_chain_a_sign_in_that_ended_passes_the_round_on() {
+        let mut machine = start(TurnConfig {
+            providers: vec!["plan".to_string(), "backup".to_string()],
+            ..config()
+        });
+        admit(&mut machine);
+        // The next provider is asked: its own budget check comes first.
+        let step = machine.step(failed_for_a_sign_in());
+        assert!(
+            !matches!(step.next, Next::Finish(_)),
+            "another provider may still answer"
+        );
     }
 
     #[test]

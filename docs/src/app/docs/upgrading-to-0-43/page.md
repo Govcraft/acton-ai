@@ -75,7 +75,7 @@ A pattern that names the fields of one of these types needs `..` at its end.
 These types the library builds and you read. A test of your own hook or handler that built one with a literal calls the constructor:
 
 - `ToolInvocation::new(tool_name, arguments, tool_call_id, correlation_id, turn_id)`. It has two new fields, `agent` and `delegated_by`, both `None` from the constructor.
-- `LLMStreamEnd::new(correlation_id, stop_reason)`. It has a new field, `failure_reason`.
+- `LLMStreamEnd::new(correlation_id, stop_reason)`. It has two new fields, `failure_reason` and `sign_in_required`, which says that the round failed for want of a sign-in.
 - `LLMStreamToolResult::new(correlation_id, turn_id, tool_call_id, tool_name, success, summary)`. It has a new field, `output`.
 - `AuditEntry` (new fields `agent` and `delegated_by`), `SessionInfo` (new fields `project` and `title`), `SessionSummary`, `UsageSummary` (new fields `cache_read_tokens` and `cache_creation_tokens`), `RunRecord` and `RoundRecord` have no constructor: they come from the library, or from `serde` when you read a stored one.
 - In `acton-inference-accounting`, `BudgetStatus` has a new field, `provider_tokens`, and `BudgetDecision` has four new variants: `WouldExceed`, `TokensSpent`, `TokensWouldExceed` and `LedgerUnavailable`. A `match` on `BudgetDecision` needs a wildcard arm. Treat a decision you do not know as a refusal: only `Allowed` is permission.
@@ -370,6 +370,7 @@ touch_session(&conn, "main", time.now()).await?;
 - `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.
 
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
+- `ActonAIErrorKind` has another new variant, `SignInRequired { provider, reason }`. A turn on a single provider whose sign-in is missing or has ended, such as a ChatGPT plan nobody is signed in to, now fails with it where it failed with `ProviderError`. Test for it with `ActonAIError::is_sign_in_required` and ask the person to sign in again: no retry helps. In a failover chain the round still passes to the next provider.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
 - `ActonAIBuilder::spend_on(&other)` launches a runtime that keeps no books of its own: its requests are counted by `other`'s accountant against `other`'s budget. For a runtime that does part of another's work in the same process.

@@ -243,6 +243,7 @@ impl CliError {
             CliErrorKind::SignInRequired { .. } => FailureClass::SignInRequired,
             CliErrorKind::Framework(error) => match &error.kind {
                 Kind::Configuration { .. } => FailureClass::Configuration,
+                Kind::SignInRequired { .. } => FailureClass::SignInRequired,
                 Kind::ProviderError { .. }
                 | Kind::StreamError { .. }
                 | Kind::AllProvidersFailed { .. } => FailureClass::Provider,
@@ -427,7 +428,11 @@ impl CliError {
             CliErrorKind::NoInput => Some(format!(
                 "pipe input (`echo hi | {program} chat`) or pass `-m \"...\"`"
             )),
-            CliErrorKind::SignInRequired { .. } => Some(format!(
+            CliErrorKind::SignInRequired { .. }
+            | CliErrorKind::Framework(ActonAIError {
+                kind: crate::error::ActonAIErrorKind::SignInRequired { .. },
+                ..
+            }) => Some(format!(
                 "run `{program} login chatgpt` in a terminal on this machine; it opens your \
                  browser"
             )),
