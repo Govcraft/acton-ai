@@ -143,6 +143,14 @@ pub async fn execute<'a>(
         }
         (config, _, config_file) = CliRuntime::load_config(source)?;
     }
+    // A case made from a turn must not hold a provider's key, wherever the
+    // conversation repeated it.
+    let provider_keys: Vec<String> = config
+        .providers
+        .values()
+        .map(crate::config::NamedProviderConfig::resolve_api_key)
+        .filter(|key| !key.is_empty())
+        .collect();
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
 
     // What `/settings` lists: the configuration as this chat runs with it,
@@ -636,6 +644,11 @@ pub async fn execute<'a>(
                         trust.approval,
                     ),
                     workspace: Some(trust.workspace.clone()),
+                },
+                cases: crate::cli::chat_ui::CaseDesk {
+                    dataset: trust.workspace.join("cases.jsonl"),
+                    keys: provider_keys.clone(),
+                    suggest: defaults.suggestions.unwrap_or(true),
                 },
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,

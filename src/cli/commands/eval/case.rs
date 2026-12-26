@@ -321,10 +321,111 @@ pub fn execute<'a>(
     };
 
     output.write_line(&line)?;
-    for note in notes(args, &made, cases) {
+    for note in notes(args.dataset.as_deref(), &made, cases) {
         let _ = output.status(&note);
     }
     Ok(())
+}
+
+/// The record of one turn, read for the chat's `/case`: what a suggestion
+/// is asked about, whether a check holds for what the turn answered, and
+/// the case itself.
+pub(crate) struct RecordedTurn {
+    record: Value,
+}
+
+impl RecordedTurn {
+    /// Reads the record in `file`.
+    pub(crate) fn read(file: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
+        let record = serde_json::from_str(&text)
+            .map_err(|error| format!("the record is not JSON: {error}"))?;
+        Ok(Self { record })
+    }
+
+    /// The turn's own id.
+    pub(crate) fn id(&self) -> &str {
+        self.record["meta"]["id"].as_str().unwrap_or_default()
+    }
+
+    /// What the turn answered, when it did.
+    fn answer(&self) -> Option<&str> {
+        self.record["meta"]["answer"]["text"].as_str()
+    }
+
+    /// The turn as a suggestion is asked about it.
+    pub(crate) fn about(&self) -> Result<crate::cli::suggestions::About, String> {
+        let meta = &self.record["meta"];
+        Ok(crate::cli::suggestions::About {
+            earlier: said_before(&self.record)?
+                .into_iter()
+                .map(|(role, said)| (role.to_string(), said))
+                .collect(),
+            input: meta["input"]["stdin"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            answer: self.answer().map(str::to_string),
+            tools: self.record["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["name"].as_str())
+                .map(str::to_string)
+                .collect(),
+            failure: meta["error"].as_str().map(str::to_string),
+        })
+    }
+
+    /// What `expect` finds wrong with what the turn answered, as `eval`
+    /// would: empty when the recorded answer passes. `Err` when `expect`
+    /// is not a set of checks `eval` knows.
+    pub(crate) fn held_against(&self, expect: &Value) -> Result<Vec<String>, String> {
+        let expect: dataset::Expect =
+            serde_json::from_value(expect.clone()).map_err(|error| error.to_string())?;
+        if expect.is_empty() {
+            return Err("it names no check".to_string());
+        }
+        let tool_calls: Vec<crate::record::ToolCallRecord> =
+            serde_json::from_value(self.record["tool_calls"].clone()).unwrap_or_default();
+        Ok(super::checks::failures(
+            &expect,
+            &super::checks::Observed {
+                answer: self.answer().unwrap_or_default(),
+                value: None,
+                tool_calls: &tool_calls,
+            },
+        ))
+    }
+
+    /// Adds the turn to the dataset at `path` as a case that makes the
+    /// checks in `expect`, with the credentials in `known` removed. Returns
+    /// what to tell the person.
+    pub(crate) fn keep(
+        &self,
+        id: Option<&str>,
+        expect: &Value,
+        path: &Path,
+        known: &[String],
+    ) -> Result<Vec<String>, String> {
+        let made = from_record(
+            &self.record,
+            &Shape {
+                id,
+                expect: Some(expect),
+                credentials: Some(known),
+            },
+        )?;
+        let line = serde_json::to_string(&made.case).map_err(|error| error.to_string())?;
+        dataset::parse(&line).map_err(|problem| {
+            format!(
+                "the case is not one `eval` can run: {}",
+                problem.trim_start_matches("line 1: ")
+            )
+        })?;
+        let cases = add(path, &line).map_err(|error| error.to_string())?;
+        Ok(notes(Some(path), &made, Some(cases)))
+    }
 }
 
 /// The API keys of the configured providers, when a config can be read.
@@ -371,10 +472,10 @@ fn add(path: &Path, line: &str) -> Result<usize, CliError> {
 }
 
 /// What the person is told beside the case itself.
-fn notes(args: &CaseArgs, made: &Made, cases: Option<usize>) -> Vec<String> {
+fn notes(dataset: Option<&Path>, made: &Made, cases: Option<usize>) -> Vec<String> {
     let mut notes = Vec::new();
     let job = &made.case.meta.job;
-    match (&args.dataset, cases) {
+    match (dataset, cases) {
         (Some(path), Some(cases)) => notes.push(format!(
             "added case '{}' to {} ({cases} in all). Run it with: {} eval {job} \
              --dataset {}",

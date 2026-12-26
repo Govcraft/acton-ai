@@ -23,6 +23,9 @@ pub enum SlashAction<'a> {
     Settings(&'a str),
     /// `/receipt` — what the last turn took.
     Receipt,
+    /// `/case` — keep the last turn as a test case. Carries what follows
+    /// the command: nothing, `keep`, or the checks as JSON.
+    Case(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -47,6 +50,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/retry" => SlashAction::Retry,
         "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
         "/receipt" => SlashAction::Receipt,
+        "/case" => SlashAction::Case(rest),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -63,6 +67,10 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 change one for this chat, or for every chat\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
+     /case             keep the last turn as a test case: the model proposes\n  \
+     \x20                 the check, and /case keep adds it to cases.jsonl\n  \
+     /case {\"contains\": \"…\"}\n  \
+     \x20                 keep it with a check you write\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -74,13 +82,14 @@ pub const HELP_TEXT: &str = "Commands:\n  \
 /// The commands Tab offers, with what each does. One name per command: the
 /// aliases still work when typed, and offering them too would only make the
 /// list longer.
-pub const COMMANDS: [(&str, &str); 7] = [
+pub const COMMANDS: [(&str, &str); 8] = [
     ("/help", "show the commands and keys"),
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
     ("/settings", "show the settings and change one"),
     ("/receipt", "show what the last turn took"),
+    ("/case", "keep the last turn as a test case"),
     ("/exit", "end the session"),
 ];
 
