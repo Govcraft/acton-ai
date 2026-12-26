@@ -33,7 +33,7 @@ use crate::launch::Announcer;
 use crate::llm::{HoldWindow, ModelDescription};
 use crate::memory::{CompactionConfig, ContextWindow, ContextWindowSource};
 use acton_reactive::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -159,6 +159,10 @@ pub(crate) struct LimitsKeeper {
     seeds: HashMap<String, WindowSeed>,
     asked: HashMap<String, Asked>,
     providers: HashMap<String, ActorHandle>,
+    /// The providers whose server is being asked right now. One question
+    /// a provider at most: an answer moves the provider itself, so two of
+    /// them could settle in either order and leave it on the older size.
+    open: HashSet<String>,
     context: Option<ContextFileConfig>,
     per_provider: HashMap<String, usize>,
     wait: Duration,
@@ -180,6 +184,7 @@ impl Default for LimitsKeeper {
             seeds: HashMap::new(),
             asked: HashMap::new(),
             providers: HashMap::new(),
+            open: HashSet::new(),
             context: None,
             per_provider: HashMap::new(),
             wait: acton_llm::limits::MODEL_LIMITS_TIMEOUT,
@@ -208,6 +213,32 @@ struct Question {
     handle: ActorHandle,
     seed: WindowSeed,
     wanted: Option<usize>,
+}
+
+/// Asks a provider's server off the keeper's mailbox.
+///
+/// Asking can take as long as the server takes to load a model, and the
+/// mailbox must not wait for that. The task ends with the actor, and its
+/// answer comes back as a message.
+fn ask(keeper: &ActorHandle, question: Question, wait: Duration) {
+    let me = keeper.clone();
+    keeper.tracker().spawn(async move {
+        let answer = describe_model(
+            &question.handle,
+            &question.provider,
+            &question.seed,
+            question.wanted,
+            wait,
+            &Announcer::default(),
+        )
+        .await;
+        me.send(Described {
+            provider: question.provider,
+            wanted: question.wanted,
+            answer,
+        })
+        .await;
+    });
 }
 
 /// Whether two windows trim a history the same way.
@@ -244,6 +275,7 @@ impl LimitsKeeper {
             seeds: founding.seeds,
             asked: founding.asked,
             providers: founding.providers,
+            open: HashSet::new(),
             context: founding.context,
             per_provider: founding.per_provider,
             wait: founding.wait,
@@ -252,30 +284,8 @@ impl LimitsKeeper {
         builder.mutate_on::<ConfigHeld>(|actor, envelope| {
             let held = envelope.message();
             let (moved, questions) = actor.model.follow(&held.before, &held.after);
-            let me = actor.handle().clone();
             for question in questions {
-                let me = me.clone();
-                let wait = actor.model.wait;
-                // Asking can take as long as the server takes to load a
-                // model, and the mailbox must not wait for that. The task
-                // ends with the actor; its answer comes back as a message.
-                actor.handle().tracker().spawn(async move {
-                    let answer = describe_model(
-                        &question.handle,
-                        &question.provider,
-                        &question.seed,
-                        question.wanted,
-                        wait,
-                        &Announcer::default(),
-                    )
-                    .await;
-                    me.send(Described {
-                        provider: question.provider,
-                        wanted: question.wanted,
-                        answer,
-                    })
-                    .await;
-                });
+                ask(actor.handle(), question, actor.model.wait);
             }
             let announce = actor.model.publish(moved);
             let broker = actor.broker().clone();
@@ -292,6 +302,10 @@ impl LimitsKeeper {
             let outcome = actor.model.answered(described);
             let announce = match outcome {
                 Answered::Stale => None,
+                Answered::AskAgain(question) => {
+                    ask(actor.handle(), question, actor.model.wait);
+                    None
+                }
                 Answered::Refused(kept) => {
                     return Reply::pending(async move { broker.broadcast(kept).await });
                 }
@@ -388,7 +402,13 @@ impl LimitsKeeper {
                 if was == is && !context_changed {
                     continue;
                 }
-                if let Some(question) = self.question_for(&name) {
+                // Its server is being asked. What is wanted now is on
+                // record, and the answer is measured against it.
+                if self.open.contains(&name) {
+                    continue;
+                }
+                if let Some(question) = self.question_for(&name, false) {
+                    self.open.insert(name.clone());
                     questions.push(question);
                 } else {
                     self.resize(&name, &mut moved);
@@ -400,7 +420,11 @@ impl LimitsKeeper {
 
     /// The question `provider`'s server has to answer before its window
     /// can be sized by the settings as they stand, if there is one.
-    fn question_for(&self, provider: &str) -> Option<Question> {
+    ///
+    /// `again` asks a server that loads the model with the window even for
+    /// a size it has answered for: its provider was moved to another size
+    /// since, and only the answer moves it back.
+    fn question_for(&self, provider: &str, again: bool) -> Option<Question> {
         let seed = self.seeds.get(provider)?;
         let settings = self.settings();
         if !settings.asks(provider, seed) {
@@ -410,7 +434,7 @@ impl LimitsKeeper {
         let known = self.asked.get(provider).is_some_and(|asked| {
             // A server that loads the model with the window is asked for
             // each size. Any other says the same whatever is set.
-            !seed.sized_per_request || asked.wanted == wanted
+            !seed.sized_per_request || (asked.wanted == wanted && !again)
         });
         if known {
             return None;
@@ -474,13 +498,26 @@ impl LimitsKeeper {
             wanted,
             answer,
         } = described;
+        self.open.remove(&provider);
         let Some(seed) = self.seeds.get(&provider) else {
             return Answered::Stale;
         };
-        // The setting moved again while the server was asked. Whatever
-        // moved it sized the window, or asked again.
+        // The setting moved again while the server was asked, and nothing
+        // was asked meanwhile. The answer is to a question nobody asks any
+        // more, but a provider that names the window on each request took
+        // its size from it, or kept an older one when it was refused. So
+        // the server is asked for the size wanted now, also one it has
+        // answered for before.
         if self.settings().wanted(&provider) != wanted {
-            return Answered::Stale;
+            if let Some(question) = self.question_for(&provider, true) {
+                self.open.insert(provider);
+                return Answered::AskAgain(question);
+            }
+            // Nothing is asked for the settings as they stand: what is
+            // known sizes the window.
+            let mut moved = Moved::default();
+            self.resize(&provider, &mut moved);
+            return Answered::Settled { moved, hold: None };
         }
         if let Some(reason) = answer.as_ref().and_then(|answer| answer.refusal.clone()) {
             tracing::warn!(
@@ -537,6 +574,9 @@ impl LimitsKeeper {
 enum Answered {
     /// It answers a question nobody is asking any more.
     Stale,
+    /// It answers for a size that is not wanted any more: the server is
+    /// asked for the one that is.
+    AskAgain(Question),
     /// The model cannot have the window: nothing changes.
     Refused(WindowKept),
     /// The window was sized by it.
