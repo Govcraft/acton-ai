@@ -1139,6 +1139,7 @@ async fn flush_new_messages(
         // What tools returned is stored as a run record stores it.
         answered: crate::config::redact::stored(answered, &known),
         note: None,
+        position: None,
     };
     crate::cli::chat_session::save_turn(ctx.store, turn)
         .await

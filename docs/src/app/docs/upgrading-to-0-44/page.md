@@ -82,6 +82,22 @@ if let Some(news) = memory.ask(NewsForTurn).await?.result? {
 - `ConversationCleared` says that the model has forgotten everything but its system prompt.
 - `FactWatch::start` sends a `ProjectMemoryChanged` with the project's facts to an actor of yours, at once and within about two seconds of a change, also one that another application made. Stop it when nobody looks.
 
+## Saved sessions
+
+**Breaking.** `PersistenceConfig` has a new public field, `session_locks`. Code that lists every field has to name it. `PersistenceConfig::new` and `Default` do not change.
+
+A `MemoryStore` says who may write to a session. Send `ClaimSession` before you read a session you are going to write to, and `ReleaseSession` when you are done:
+
+- `Held` and `HeldHere`: this store has the session, and no other program gets it.
+- `OpenElsewhere`: another program has it. Read nothing and write nothing.
+- `Unprotected`: the lock could not be taken, for example because the file system has none. You can go on, but say so to the person.
+
+`DeleteSession` refuses a session that another store has claimed. The error's `is_session_open_elsewhere()` is then true.
+
+Programs that share a database share its claims, because the locks are in `session-locks` beside it. Name another folder with `with_session_locks` only for a database that no other program uses.
+
+New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
+
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
