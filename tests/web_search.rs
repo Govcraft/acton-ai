@@ -120,6 +120,24 @@ async fn the_number_of_results_is_the_callers_to_set() {
     assert_eq!(answer["results"].as_array().map(Vec::len), Some(1));
 }
 
+/// A service gone wrong can send without end. The answer is read up to a
+/// limit and then refused, and the model is told what to try.
+#[tokio::test]
+async fn an_answer_too_large_to_read_is_refused_and_says_so() {
+    let huge: &'static str = Box::leak("x".repeat(9 * 1024 * 1024).into_boxed_str());
+    let (url, _) = search_service(StatusCode::OK, huge).await;
+    let tool = WebSearchTool::with_provider(SearchProvider::SearXng { url });
+
+    let error = tool
+        .execute(json!({ "query": "rust" }))
+        .await
+        .expect_err("too large")
+        .to_string();
+
+    assert!(error.contains("larger than 8 MB"), "{error}");
+    assert!(error.contains("smaller max_results"), "{error}");
+}
+
 /// The case that started this: a search engine that answers a program with
 /// a page that has no results. The model has to be told the search was
 /// refused, or it reads the silence as "this does not exist".

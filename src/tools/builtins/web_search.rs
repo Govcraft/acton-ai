@@ -23,7 +23,7 @@
 //! there is nothing here for an actor to own.
 
 use crate::config::WebSearchFileConfig;
-use crate::tools::builtins::web_fetch::{asks_for_javascript, html_to_text};
+use crate::tools::builtins::web_fetch::{asks_for_javascript, html_to_text, read_capped};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -78,6 +78,11 @@ const MAX_PAGE_CHARS: usize = 4_000;
 
 /// Page text shorter than this is a page that was not read.
 const MIN_PAGE_CHARS: usize = 200;
+
+/// The most of a service's answer that is read, in bytes. Twenty results
+/// with their pages' whole text are well under it; an answer over it is a
+/// service gone wrong, and is refused before it fills memory.
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many sites one search may be limited to.
 const MAX_DOMAINS: usize = 5;
@@ -583,13 +588,24 @@ impl ToolExecutorTrait for WebSearchTool {
             })?;
 
             let status = response.status().as_u16();
-            let body = response.text().await.map_err(|error| {
-                failed(format!(
-                    "the {} search service's answer could not be read: {}",
+            let (body, cut) = read_capped(response, MAX_ANSWER_BYTES)
+                .await
+                .map_err(|error| {
+                    failed(format!(
+                        "the {} search service's answer could not be read: {}",
+                        provider.name(),
+                        error.without_url()
+                    ))
+                })?;
+            if cut {
+                return Err(failed(format!(
+                    "the {} search service's answer was larger than {} MB and was not read. \
+                     Search again with a smaller max_results.",
                     provider.name(),
-                    error.without_url()
-                ))
-            })?;
+                    MAX_ANSWER_BYTES / (1024 * 1024)
+                )));
+            }
+            let body = String::from_utf8_lossy(&body).into_owned();
             if let Some(refusal) = refusal(&provider, status, &body) {
                 return Err(failed(refusal));
             }
