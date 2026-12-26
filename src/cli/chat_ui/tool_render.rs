@@ -6,6 +6,7 @@
 //! tools ran on their behalf — a clig.dev "transparency" win and a
 //! safety-relevant signal for destructive tools (bash, write_file, edit_file).
 
+use crate::approval::headline;
 use crate::cli::chat_ui::style::Theme;
 use crate::messages::ToolCall;
 use crate::tools::plan::{Plan, PlanStepStatus};
@@ -111,48 +112,18 @@ pub fn render_plan(plan: &Plan, theme: &Theme) {
     }
 }
 
-/// Produce a one-line preview of tool arguments for inline rendering.
-///
-/// For the common cases (`{ command: "..." }`, `{ path: "..." }`) this picks
-/// the single most informative field. Falls back to a truncated JSON
-/// rendering for less-structured argument payloads.
+/// A one-line preview of a call's arguments: the one that says what the
+/// call does, or all of them as JSON when none stands out.
 pub(super) fn args_preview(args: &serde_json::Value) -> String {
-    let object = match args.as_object() {
-        Some(obj) => obj,
-        None => return truncate(&args.to_string(), ARGS_PREVIEW_MAX),
+    let headline = headline(args);
+    let text = match (headline.argument.as_deref(), headline.within) {
+        (_, Some(within)) => format!("{}  in {within}", headline.text),
+        // The release tool asks GitHub, and the row says so: it is the one
+        // built-in tool besides search and fetch that leaves the machine.
+        (Some("repository"), None) => format!("{} on GitHub", headline.text),
+        _ => headline.text,
     };
-
-    let text = |key: &str| object.get(key).and_then(|v| v.as_str());
-
-    // A search names what it looks for and, often, where. The pattern is
-    // the part the reader needs, so it leads and is never dropped for the
-    // path: `grep` and `glob` both take the two together.
-    if let (None, Some(pattern)) = (text("command"), text("pattern")) {
-        let preview = match text("path") {
-            Some(path) => format!("{pattern}  in {path}"),
-            None => pattern.to_string(),
-        };
-        return truncate(&preview, ARGS_PREVIEW_MAX);
-    }
-
-    // The release tool asks GitHub, and the row says so: it is the one
-    // built-in tool besides search and fetch that leaves the machine.
-    if let (1, Some(repository)) = (object.len(), text("repository")) {
-        return truncate(&format!("{repository} on GitHub"), ARGS_PREVIEW_MAX);
-    }
-
-    // Common single-field shortcuts — show just the salient value.
-    // `content` comes last: a file write names its path, and a fact being
-    // saved has nothing else to show.
-    for key in ["command", "path", "query", "expression", "url", "content"] {
-        if let Some(value) = text(key) {
-            return truncate(value, ARGS_PREVIEW_MAX);
-        }
-    }
-
-    // Generic fallback: compact JSON.
-    let rendered = serde_json::to_string(args).unwrap_or_else(|_| "<args>".to_string());
-    truncate(&rendered, ARGS_PREVIEW_MAX)
+    truncate(&text, ARGS_PREVIEW_MAX)
 }
 
 /// Neutralise characters that would let tool-supplied text rewrite or spoof

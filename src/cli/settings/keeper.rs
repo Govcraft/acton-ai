@@ -18,7 +18,6 @@
 //! Each change that takes effect is also broadcast as a
 //! [`SettingChanged`], for whoever shows or records the setup.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -28,10 +27,10 @@ use acton_reactive::prelude::*;
 use mti::prelude::*;
 
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
-use crate::approval::cannot_be_seen;
 use crate::cli::approval::{Answer, Answered, Approvals};
 use crate::config::config_file;
 use crate::config::redact::Unprinted;
+use crate::config::tool::{shown_reason, Noes, DECLINED};
 use crate::config::{
     Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
 };
@@ -153,30 +152,6 @@ pub(crate) struct Staffed {
 #[acton_message]
 pub(crate) struct PersonSpoke;
 
-/// The longest reason shown, in characters.
-const REASON_MAX_CHARS: usize = 120;
-
-/// A model's reason as the person is shown it: one line of printable
-/// text, so that it cannot draw a second question, an answer, or
-/// anything else a terminal would act on.
-pub(crate) fn shown_reason(reason: &str) -> String {
-    let mut plain = String::new();
-    for word in reason
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|word| !word.is_empty())
-    {
-        if !plain.is_empty() {
-            plain.push(' ');
-        }
-        plain.extend(word.chars().filter(|c| !cannot_be_seen(*c)));
-    }
-    if plain.chars().count() > REASON_MAX_CHARS {
-        plain = plain.chars().take(REASON_MAX_CHARS - 1).collect();
-        plain.push('…');
-    }
-    plain
-}
-
 /// The settings a model may ask to have changed, each by the name the
 /// tool's description gives it.
 pub(crate) const MAY_PROPOSE: [(Id, &str); 3] = [
@@ -184,25 +159,6 @@ pub(crate) const MAY_PROPOSE: [(Id, &str); 3] = [
     (Id::Temperature, "temperature"),
     (Id::Provider, "provider"),
 ];
-
-/// What a model is told when the person said no.
-const DECLINED: &str = "The person said no. Nothing changed. Do not propose this again \
-                        unless they ask for it. Tell them that they said no and nothing \
-                        changed, not that it could not be changed.";
-
-/// What a model is told when it proposes again what was just declined.
-const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so they \
-                                were not asked again. Nothing changed.";
-
-/// What a model is told when it goes on proposing values for a setting
-/// the person has said no to twice.
-const DECLINED_TWICE: &str = "The person said no to two values for this setting, so they \
-                              were not asked again. Nothing changed. Leave it as it is \
-                              unless they ask for a change.";
-
-/// How many times the person says no to one setting before every value
-/// for it is turned away, until they have spoken.
-const NOES_PER_SETTING: usize = 2;
 
 /// What a model is told about a setting it may not ask to have changed.
 ///
@@ -371,7 +327,7 @@ struct Keeper {
     questions: u64,
     /// What the person said no to since their last message: the setting
     /// and the value proposed.
-    declined: BTreeSet<(Id, String)>,
+    declined: Noes<Id>,
     /// Whether the change being saved is one a model proposed.
     saving_for_model: bool,
 }
@@ -537,18 +493,8 @@ impl Keeper {
         if !asks || elsewhere || proposal.loosens.is_some() {
             return Err(self.for_the_person(Some(proposal.id), &ask.named, &ask.value));
         }
-        if self.declined.contains(&(proposal.id, proposal.to.clone())) {
-            return Err(DECLINED_ALREADY.to_string());
-        }
-        // One value after another is one question after another. Two
-        // noes to a setting close it until the person has spoken.
-        let noes = self
-            .declined
-            .iter()
-            .filter(|(id, _)| *id == proposal.id)
-            .count();
-        if noes >= NOES_PER_SETTING {
-            return Err(DECLINED_TWICE.to_string());
+        if let Some(why) = self.declined.why_not(proposal.id, &proposal.to) {
+            return Err(why.to_string());
         }
         // A provider is where the conversation goes. The person makes
         // one the default themselves.
@@ -574,7 +520,7 @@ impl Keeper {
         match answer {
             Answer::No => {
                 self.declined
-                    .insert((asked.proposal.id, asked.proposal.to.clone()));
+                    .add(asked.proposal.id, asked.proposal.to.clone());
                 Step::refused(DECLINED)
             }
             Answer::Always if asked.can_save => {
@@ -1197,6 +1143,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
 pub(crate) mod tests {
     use super::super::catalog::tests::{running, sheet_of, FILE};
     use super::*;
+    use crate::config::tool::{DECLINED_ALREADY, DECLINED_TWICE, REASON_MAX_CHARS};
 
     /// The sheet of a chat, for the tests of what shows it.
     pub(crate) fn a_sheet() -> Sheet {
