@@ -291,7 +291,7 @@ pub(crate) fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
         return Some(format!("the {} service", provider.provider_type));
     };
     crate::providers::ProviderLocation::at(address)
-        .host()
+        .hosted_host()
         .map(str::to_string)
 }
 

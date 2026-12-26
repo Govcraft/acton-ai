@@ -2,8 +2,8 @@
 //! one.
 //!
 //! A model picker needs four answers for every configured provider: its
-//! name and model, whether a conversation sent to it leaves this machine or
-//! network, how large its model's context window is, and which reasoning
+//! name and model, whether a conversation sent to it stays on this machine, goes to
+//! another on a private network or leaves for a host beyond it, how large its model's context window is, and which reasoning
 //! efforts a request to it carries. [`ActonAI::providers`] gives them, read
 //! from the runtime that is running rather than from a config file, so they
 //! describe what the next request will do.
@@ -54,13 +54,19 @@ pub struct ProviderInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderLocation {
-    /// This machine, or a private network: a loopback, private or
-    /// link-local address, a bare host name, or a name under `.local`,
-    /// `.localhost` or `.internal`.
+    /// This machine: a loopback or unspecified address, `localhost`, or a
+    /// name under `.localhost`. The conversation stays here.
+    ThisMachine,
+    /// Another machine on a private network: a private or link-local
+    /// address, a bare host name, or a name under `.local` or `.internal`.
     ///
     /// Judged from the address alone. A private address can still be
     /// somebody else's machine.
-    Near,
+    PrivateNetwork {
+        /// The machine, without scheme, port, path or anything before an
+        /// `@`.
+        host: String,
+    },
     /// A host beyond this machine and network, named as a person would
     /// recognise it: `api.anthropic.com`.
     Hosted {
@@ -102,37 +108,50 @@ impl ProviderLocation {
                 .rsplit_once(':')
                 .map_or(authority, |(host, _)| host),
         };
-        let near = match host.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(ip)) => {
-                ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        let host = host.to_string();
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) if ip.is_loopback() || ip.is_unspecified() => Self::ThisMachine,
+            Ok(std::net::IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => {
+                Self::PrivateNetwork { host }
             }
-            Ok(std::net::IpAddr::V6(ip)) => {
-                ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00
+            // The addresses set aside for a site's own use, `fc00::/7`.
+            Ok(std::net::IpAddr::V6(ip)) if (ip.segments()[0] & 0xfe00) == 0xfc00 => {
+                Self::PrivateNetwork { host }
             }
+            Ok(_) => Self::Hosted { host },
             Err(_) => {
                 let name = host.to_ascii_lowercase();
-                name == "localhost"
-                    || name.ends_with(".localhost")
-                    || name.ends_with(".local")
+                if name == "localhost" || name.ends_with(".localhost") {
+                    Self::ThisMachine
+                } else if name.ends_with(".local")
                     || name.ends_with(".internal")
                     || !name.contains('.')
-            }
-        };
-        if near {
-            Self::Near
-        } else {
-            Self::Hosted {
-                host: host.to_string(),
+                {
+                    Self::PrivateNetwork { host }
+                } else {
+                    Self::Hosted { host }
+                }
             }
         }
     }
 
-    /// The host a conversation leaves for, when it leaves.
+    /// The machine a conversation is sent to when that is not this one:
+    /// the host on a private network or beyond it.
     #[must_use]
     pub fn host(&self) -> Option<&str> {
         match self {
+            Self::PrivateNetwork { host } | Self::Hosted { host } => Some(host),
+            Self::ThisMachine | Self::Unknown => None,
+        }
+    }
+
+    /// The host a conversation leaves this machine and network for, when
+    /// it does. `None` for a machine on a private network.
+    #[must_use]
+    pub fn hosted_host(&self) -> Option<&str> {
+        match self {
             Self::Hosted { host } => Some(host),
-            Self::Near | Self::Unknown => None,
+            Self::ThisMachine | Self::PrivateNetwork { .. } | Self::Unknown => None,
         }
     }
 }
@@ -181,23 +200,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_address_on_this_machine_or_network_is_near() {
+    fn an_address_on_this_machine_stays_here() {
         for address in [
             "http://127.0.0.1:8080/v1",
             "http://localhost:11434",
             "http://[::1]:8080/v1",
-            "http://192.168.1.20/v1",
-            "http://10.0.0.4:9000",
-            "http://archie:18892/v1",
-            "http://gpu.local/v1",
-            "https://models.corp.internal/v1",
-            "http://[fd00::1]/v1",
+            "http://0.0.0.0:8000/v1",
+            "http://models.localhost/v1",
         ] {
+            let location = ProviderLocation::at(address);
+            assert_eq!(location, ProviderLocation::ThisMachine, "{address}");
+            assert_eq!(location.host(), None);
+        }
+    }
+
+    #[test]
+    fn another_machine_on_the_network_is_named_and_is_not_hosted() {
+        for (address, host) in [
+            ("http://192.168.1.20/v1", "192.168.1.20"),
+            ("http://10.0.0.4:9000", "10.0.0.4"),
+            ("http://169.254.3.4/v1", "169.254.3.4"),
+            ("http://someone:a-password@archie:18892/v1", "archie"),
+            ("http://gpu.local/v1", "gpu.local"),
+            ("https://models.corp.internal/v1", "models.corp.internal"),
+            ("http://[fd00::1]/v1", "fd00::1"),
+        ] {
+            let location = ProviderLocation::at(address);
             assert_eq!(
-                ProviderLocation::at(address),
-                ProviderLocation::Near,
+                location,
+                ProviderLocation::PrivateNetwork {
+                    host: host.to_string()
+                },
                 "{address}"
             );
+            assert_eq!(location.host(), Some(host));
+            assert_eq!(location.hosted_host(), None, "{address}");
         }
     }
 
@@ -205,14 +242,15 @@ mod tests {
     fn an_address_beyond_it_is_named_by_its_host_alone() {
         let location =
             ProviderLocation::at("https://someone:a-password@api.example.com:8443/v1?x=1");
+        assert_eq!(location.hosted_host(), Some("api.example.com"));
         assert_eq!(location.host(), Some("api.example.com"));
         assert!(!format!("{location:?}").contains("a-password"));
         assert_eq!(
-            ProviderLocation::at("https://api.anthropic.com").host(),
+            ProviderLocation::at("https://api.anthropic.com").hosted_host(),
             Some("api.anthropic.com")
         );
         assert_eq!(
-            ProviderLocation::at("https://8.8.8.8/v1").host(),
+            ProviderLocation::at("https://8.8.8.8/v1").hosted_host(),
             Some("8.8.8.8")
         );
     }

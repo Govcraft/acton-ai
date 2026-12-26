@@ -352,13 +352,13 @@ async fn a_runtime_lists_its_providers_for_someone_choosing_one() {
     let small = &listed[0];
     assert!(small.is_default);
     assert_eq!(small.model, "small-model");
-    assert_eq!(small.location, ProviderLocation::Near);
+    assert_eq!(small.location, ProviderLocation::ThisMachine);
     assert_eq!(small.reasoning_efforts.len(), 5);
     assert!(small.context_window.is_some());
 
     let claude = &listed[1];
     assert!(!claude.is_default);
-    assert_eq!(claude.location.host(), Some("api.anthropic.com"));
+    assert_eq!(claude.location.hosted_host(), Some("api.anthropic.com"));
     assert!(claude.reasoning_efforts.is_empty());
     assert!(
         !format!("{listed:?}").contains("sk-ant-not-a-real-key"),
