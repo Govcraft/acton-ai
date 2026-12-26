@@ -32,7 +32,7 @@ struct WriteFileArgs {
     /// Set by the prompt loop, never by the model: how often this very
     /// call has been made before in the turn.
     #[serde(rename = "_sent_before", default)]
-    sent_before: u32,
+    sent_before: Option<u32>,
 }
 
 /// The tool's name, as the model calls it.
@@ -105,8 +105,10 @@ impl ToolExecutorTrait for WriteFileTool {
 
             // A call that ran its arguments together would put its own
             // syntax at the end of the file. A file can really end that
-            // way, so it is refused once: sent again, it is written.
-            if args.sent_before == 0 {
+            // way, so it is refused once: sent again, it is written. Only
+            // where the turn counts the calls: one nobody counted would be
+            // refused every time, so it is written as it is.
+            if args.sent_before == Some(0) {
                 if let Some(why) = super::edit_feedback::garbled_end(
                     "content",
                     &args.content,
@@ -212,11 +214,13 @@ mod tests {
         let path = dir.path().join("nested").join("page.html");
 
         let tool = WriteFileTool::new();
+        // In a turn, which counts its calls, each of these is the first.
+        let first = |sent| super::super::edit_file::mark_sent_before(WRITE_FILE_TOOL, sent, &[]);
         let error = tool
-            .execute(json!({
+            .execute(first(json!({
                 "path": path.to_str().unwrap(),
                 "content": "<p>hello</p>\",\"path\":\""
-            }))
+            })))
             .await
             .unwrap_err()
             .to_string();
@@ -225,7 +229,7 @@ mod tests {
 
         // A file can really end that way. Sent again, it is written.
         let sent = json!({"path": path.to_str().unwrap(), "content": "see also, path:"});
-        assert!(tool.execute(sent.clone()).await.is_err());
+        assert!(tool.execute(first(sent.clone())).await.is_err());
         let call = crate::messages::ToolCall {
             id: "1".to_string(),
             name: WRITE_FILE_TOOL.to_string(),
@@ -241,6 +245,17 @@ mod tests {
             .await
             .expect("the second time it is written");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "see also, path:");
+
+        // A call nobody counted is written the first time: the tool could
+        // not tell a second one from it.
+        let uncounted = dir.path().join("uncounted.txt");
+        tool.execute(json!({"path": uncounted.to_str().unwrap(), "content": "see also, path:"}))
+            .await
+            .expect("written without a count");
+        assert_eq!(
+            std::fs::read_to_string(&uncounted).unwrap(),
+            "see also, path:"
+        );
 
         // A file about the tool's arguments is written as it is.
         let content = "fields:\n  - path: where to write\n  - content: what to write\npath:\n";

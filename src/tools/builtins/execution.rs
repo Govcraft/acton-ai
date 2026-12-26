@@ -117,7 +117,7 @@ impl BuiltinExecutor {
     /// other tool hears of it.
     pub(crate) fn call_again(&self, args: Value, sent_before: usize) -> ToolFuture {
         if matches!(self.tool_name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL) {
-            self.call(with_sent_before(args, sent_before))
+            self.call(with_sent_before(args, Some(sent_before)))
         } else {
             self.call(args)
         }
