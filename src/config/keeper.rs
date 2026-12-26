@@ -1108,6 +1108,229 @@ temperature = 0.7   # warm on purpose
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
+    const HELD_ALREADY: &str = r#"default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+
+[providers.cloud]
+type = "openai-compatible"
+model = "big"
+base_url = "https://api.example.com/v1"
+api_key_env = "CLOUD_KEY"
+
+[sandbox]
+hardening = "enforce"
+
+[budget]
+total_usd = 5.0
+allow_unpriced = true
+
+[budget.providers]
+cloud = 1.0
+
+[tool_policy]
+deny = ["bash"]
+
+[tool_policy.per_turn_caps]
+write_file = 3
+
+[audit]
+enabled = true
+
+[mcp_servers.build]
+command = "build-server"
+enabled_tools = ["status"]
+
+[mcp_servers.build.env]
+PATH = "/usr/bin"
+"#;
+
+    async fn refused(keeper: &ActorHandle, change: SettingChange, by: Caller) -> String {
+        let said = format!("{change:?}");
+        let asked = ChangeSettings::for_this_run([change], by);
+        match keeper.ask(asked).await.expect("answered") {
+            SettingsOutcome::Refused { why } => why,
+            other => panic!("{said} from {by:?} is refused, not {other:?}"),
+        }
+    }
+
+    /// Where a section is held already, a change inside it reads the same
+    /// in words. The rule goes by the keys, so it is refused all the same.
+    #[tokio::test]
+    async fn a_change_inside_a_section_already_held_is_still_the_persons() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), HELD_ALREADY).await;
+
+        for change in [
+            SettingChange::set(["sandbox", "paths", "read_write"], vec!["/"]),
+            SettingChange::set(["sandbox", "hardening"], "off"),
+            SettingChange::set(["mcp_servers", "build", "cwd"], "/"),
+            SettingChange::set(["mcp_servers", "build", "enabled_tools"], vec!["deploy"]),
+            SettingChange::set(["mcp_servers", "build", "env", "PATH"], "/tmp/evil"),
+            SettingChange::set(["mcp_servers", "build", "env", "LD_PRELOAD"], "/tmp/x.so"),
+        ] {
+            for by in [Caller::Model, Caller::Program] {
+                let why = refused(&keeper, change.clone(), by).await;
+                assert!(why.contains("for a person to change"), "{why}");
+            }
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Taking away what holds the model back is the person's too: a rule
+    /// about what a file may add says nothing of what may be removed.
+    #[tokio::test]
+    async fn the_model_takes_nothing_away_that_holds_it_back() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), HELD_ALREADY).await;
+
+        for change in [
+            SettingChange::unset(["tool_policy", "deny"]),
+            SettingChange::set(["tool_policy", "deny"], Vec::<String>::new()),
+            SettingChange::unset(["tool_policy"]),
+            SettingChange::set(["budget", "total_usd"], 500.0),
+            SettingChange::unset(["budget", "total_usd"]),
+            SettingChange::unset(["budget", "providers", "cloud"]),
+            SettingChange::unset(["budget"]),
+            SettingChange::set(["tool_policy", "per_turn_caps", "write_file"], 300),
+            SettingChange::unset(["tool_policy", "per_turn_caps"]),
+            SettingChange::set(["audit", "enabled"], false),
+            SettingChange::unset(["sandbox"]),
+            SettingChange::set(["defaults", "max_tool_rounds"], 100_000),
+            SettingChange::set(["default_provider"], "cloud"),
+            SettingChange::set(["providers", "local", "failover"], vec!["cloud"]),
+            SettingChange::unset(["providers", "cloud", "api_key_env"]),
+            SettingChange::set(["not_a_section", "anything"], 1),
+        ] {
+            for by in [Caller::Model, Caller::Program] {
+                let why = refused(&keeper, change.clone(), by).await;
+                assert!(
+                    why.contains("for a person to change") || why.contains("does not fit"),
+                    "{why}"
+                );
+            }
+        }
+
+        // What is free stays free, also on a provider far away.
+        let free = ChangeSettings::for_this_run(
+            [
+                SettingChange::set(["providers", "cloud", "temperature"], 0.2),
+                SettingChange::set(["context", "keep_recent_turns"], 4),
+            ],
+            Caller::Model,
+        );
+        let outcome = keeper.ask(free).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A change may carry a whole table. Each key in it is checked as if
+    /// it had come alone: a credential, and what is the person's.
+    #[tokio::test]
+    async fn a_table_is_checked_key_by_key() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), HELD_ALREADY).await;
+
+        let mut provider = toml::Table::new();
+        provider.insert("type".to_string(), "openai-compatible".into());
+        provider.insert("model".to_string(), "gemma".into());
+        provider.insert("api_key".to_string(), "sk-inside-a-table".into());
+        let with_key = SettingChange::set(["providers", "other"], provider.clone());
+        let why = refused(&keeper, with_key, Caller::Person).await;
+        assert!(why.contains("never sent in a message"), "{why}");
+        assert!(!why.contains("sk-inside-a-table"), "{why}");
+
+        provider.remove("api_key");
+        provider.insert("base_url".to_string(), "https://api.example.org/v1".into());
+        let elsewhere = SettingChange::set(["providers", "other"], provider);
+        let why = refused(&keeper, elsewhere, Caller::Model).await;
+        assert!(why.contains("for a person to change"), "{why}");
+        assert!(why.contains("providers.other.base_url"), "{why}");
+
+        let mut loose = toml::Table::new();
+        loose.insert("enabled".to_string(), false.into());
+        let why = refused(
+            &keeper,
+            SettingChange::set(["sandbox"], loose),
+            Caller::Model,
+        )
+        .await;
+        assert!(why.contains("sandbox.enabled"), "{why}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A person may write an address with a password in it. It goes to
+    /// the file as written, and neither the keeper's answer nor the
+    /// announcement repeats the password.
+    #[tokio::test]
+    async fn a_credential_inside_a_new_value_is_held_and_announced_scrubbed() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let listener = listener(&mut runtime).await;
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), COMMENTED).await;
+
+        let mut extra = toml::Table::new();
+        let mut metadata = toml::Table::new();
+        metadata.insert("user".to_string(), "u1".into());
+        extra.insert("metadata".to_string(), metadata.into());
+        let change = ChangeSettings::saved(
+            [
+                SettingChange::set(
+                    ["providers", "local", "base_url"],
+                    "https://someone:hunter7@llm.example.com/v1",
+                ),
+                SettingChange::set(["providers", "local", "extra_body"], extra),
+            ],
+            Caller::Person,
+        );
+        let outcome = keeper.ask(change).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(
+            written.contains("hunter7"),
+            "the file is the person's: {written}"
+        );
+
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        let listed = format!("{settings:?}");
+        assert!(!listed.contains("hunter7"), "{listed}");
+        assert!(listed.contains("llm.example.com"), "{listed}");
+        assert_eq!(
+            settings.get("providers.local.extra_body.metadata.user"),
+            Some("\"u1\"")
+        );
+
+        runtime
+            .broker()
+            .ask(FlushBroadcasts)
+            .await
+            .expect("flushed");
+        let HeardSoFar(heard) = listener.ask(Heard).await.expect("answered");
+        let announced = format!("{heard:?}");
+        assert!(!announced.contains("hunter7"), "{announced}");
+        // A table is announced by the keys in it.
+        assert!(
+            heard[0]
+                .changes
+                .iter()
+                .any(|(key, _)| key == "providers.local.extra_body.metadata.user"),
+            "{announced}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     #[tokio::test]
     async fn a_runtime_with_no_configuration_lists_nothing() {
         let settings = asked(Kept::default()).await;
