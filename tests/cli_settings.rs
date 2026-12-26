@@ -345,7 +345,11 @@ mod in_a_chat {
             .flatten()
             .filter_map(|conversation| std::fs::read_dir(conversation.path()).ok())
             .flat_map(|turns| turns.flatten().map(|turn| turn.path()))
-            .next()
+            // The folder also holds the lock that says the chat is open.
+            .find(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
             .unwrap_or_else(|| panic!("the turn was recorded under {}", turns.display()));
         let record: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(&record).expect("the record can be read"),
@@ -405,6 +409,11 @@ mod in_a_chat {
             .flatten()
             .filter_map(|conversation| std::fs::read_dir(conversation.path()).ok())
             .flat_map(|turns| turns.flatten().map(|turn| turn.path()))
+            // The folder also holds the lock that says the chat is open.
+            .filter(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
             .collect();
         // A turn's id sorts by when the turn began.
         files.sort();
