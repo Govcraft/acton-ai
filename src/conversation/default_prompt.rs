@@ -103,7 +103,12 @@ const STYLE: &str = "\nRESPONSE STYLE:\n- Be concise. One or two short paragraph
 const ENDING: &str = "\n\nENDING:\nCall `exit_conversation` with a short friendly farewell when the user clearly wants to leave: bye, goodbye, quit, exit, stop, done, that's all, see ya, later, no more questions, I'm good.";
 
 /// Which of the tools the default prompt names a request is offered.
+///
+/// The prompt may come to name more tools, so start from
+/// [`default`](Self::default), [`all`](Self::all) or
+/// [`offered`](Self::offered) and set fields on that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct DefaultPromptTools {
     /// `list_skills` is offered.
     pub list_skills: bool,
