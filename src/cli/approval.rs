@@ -890,6 +890,10 @@ mod tests {
             panic!("a declined call must not run");
         };
         assert!(reason.contains("declined"), "{reason}");
+        // A model that announced the change before the question is told
+        // to take it back.
+        assert!(reason.contains("nothing was changed"), "{reason}");
+        assert!(reason.contains("tell them it was not"), "{reason}");
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

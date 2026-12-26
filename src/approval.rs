@@ -58,10 +58,15 @@ pub fn needs_approval(tool_name: &str) -> bool {
 /// the model neither retries it nor reports work it did not do.
 pub mod refusal {
     /// The person was asked and said no.
+    ///
+    /// A model often announces a change before the question about it comes
+    /// up ("I've saved that"). After a no that sentence is on the screen and
+    /// false, so the refusal says nothing changed and asks for a correction.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!(
-            "The user declined this `{tool}` call, so it did not run. Do not retry it \
+            "The user declined this `{tool}` call, so it did not run and nothing was \
+             changed. If you said it was done, tell them it was not. Do not retry it \
              unless they ask. Continue another way, or ask them what to do instead."
         )
     }
