@@ -286,7 +286,7 @@ pub(crate) fn sheet(
 /// Where a provider's requests go, when that is somewhere other than this
 /// machine or a private network. A provider with no address of its own is
 /// its maker's service.
-fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
+pub(crate) fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
     let Some(address) = provider.base_url.as_deref() else {
         return Some(format!("the {} service", provider.provider_type));
     };

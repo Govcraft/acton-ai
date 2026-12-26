@@ -582,7 +582,11 @@ mod in_a_chat {
                 typed: &[b"\x03", b"\x04"],
             },
         ];
-        let first = MockServer::start(vec![Round::text("from the first")]).await;
+        let first = MockServer::start(vec![
+            Round::text("from the first"),
+            Round::text("from the first again"),
+        ])
+        .await;
         let second = MockServer::start(vec![
             Round::text("from the second"),
             Round::text("from the second again"),
@@ -624,6 +628,42 @@ mod in_a_chat {
             "the conversation went along"
         );
         assert_eq!(config(dir.path()), two, "nothing was saved to the file");
+
+        // The provider the session is on is taken out of the configuration.
+        // The default is on this machine too, so the session goes there and
+        // says so, where a script's answer is not.
+        let one = two
+            .split("[providers.second]")
+            .next()
+            .expect("the start")
+            .to_string()
+            + "[cli]\napproval = \"ask\"\n";
+        std::fs::write(dir.path().join("acton-ai.toml"), &one).expect("config is written");
+        let back = invoke(dir.path(), &["chat", "--session", "settings", "-m", "four"]).await;
+        assert!(back.status.success(), "{back:?}");
+        let noted = String::from_utf8_lossy(&back.stderr);
+        assert!(
+            noted.contains("was on the provider 'second', which the configuration no longer has"),
+            "{noted}"
+        );
+        assert_eq!(first.requests().len(), 2);
+
+        // With a default that is somewhere else, a conversation that never
+        // left this machine is not sent there for want of being asked.
+        let hosted = one.replace(
+            &format!("base_url = \"{}\"", first.base_url()),
+            "base_url = \"https://api.example.invalid/v1\"\ncontext_window_tokens = 8192",
+        );
+        assert_ne!(hosted, one);
+        std::fs::write(dir.path().join("acton-ai.toml"), &hosted).expect("config is written");
+        let refused = invoke(dir.path(), &["chat", "--session", "settings", "-m", "five"]).await;
+        assert!(!refused.status.success(), "{refused:?}");
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            why.contains("api.example.invalid") && why.contains("Nothing was sent"),
+            "{why}"
+        );
+        assert_eq!(first.requests().len(), 2);
     }
 
     /// The word has to be typed. A paste that holds the word and its Enter

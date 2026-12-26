@@ -29,7 +29,7 @@ pub(crate) mod keeper;
 mod propose;
 pub(crate) mod remembered;
 
-pub(crate) use catalog::{sheet, tilde, Flags, Launch, Ready, Relist, Running};
+pub(crate) use catalog::{hosted_at, sheet, tilde, Flags, Launch, Ready, Relist, Running};
 pub(crate) use propose::Proposal;
 pub(crate) use remembered::Remembered;
 

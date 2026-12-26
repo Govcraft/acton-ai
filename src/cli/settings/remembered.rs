@@ -19,6 +19,13 @@ pub(crate) struct Remembered {
     /// person moved it to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provider: Option<String>,
+    /// Where that provider's requests went, when that was somewhere other
+    /// than this machine or the person's own network. A chat that finds
+    /// the provider gone from the configuration reads it to tell whether
+    /// the conversation has ever left. A session that does not say is
+    /// taken to have stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_hosted_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,7 +77,11 @@ impl Remembered {
     pub(crate) fn take(&mut self, live: &Live, kept: bool) -> bool {
         let before = self.clone();
         match live {
-            Live::Provider(name) => self.provider = kept.then(|| name.clone()),
+            Live::Provider(name) => {
+                self.provider = kept.then(|| name.clone());
+                // The keeper says where, once it has looked the provider up.
+                self.provider_hosted_at = None;
+            }
             Live::Effort(level) => self.reasoning_effort = level.filter(|_| kept),
             Live::Temperature(value) => self.temperature = value.filter(|_| kept),
             Live::Approval(_) => {}

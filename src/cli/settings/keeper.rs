@@ -345,16 +345,33 @@ impl Keeper {
         // saved is the file's, and the session follows the file again. So
         // does a session that went back to what the chat started with.
         let own = keep == Keep::ThisChat && !proposal.back_to_file;
+        // Where a provider the chat moved to has its requests sent. The
+        // person reads it on the line that reports the move, and the
+        // session keeps it for the day the provider is gone.
+        let host = match &live {
+            Some(Live::Provider(name)) => {
+                let moved = sheet.context.providers.iter().find(|p| &p.name == name);
+                moved.and_then(|provider| provider.hosted_at.clone())
+            }
+            _ => None,
+        };
+        let note = note.or_else(|| {
+            let host = host.as_ref()?;
+            Some(format!(
+                "From your next message this conversation is sent to {host}."
+            ))
+        });
         let remember =
             self.reach
                 .session
                 .as_mut()
                 .zip(live.as_ref())
                 .and_then(|(session, live)| {
-                    session
-                        .remembered
-                        .take(live, own)
-                        .then(|| session.remembered.written())
+                    let changed = session.remembered.take(live, own);
+                    if session.remembered.provider.is_some() {
+                        session.remembered.provider_hosted_at.clone_from(&host);
+                    }
+                    changed.then(|| session.remembered.written())
                 });
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
         let key = sheet
@@ -893,8 +910,12 @@ pub(crate) mod tests {
         );
         assert!(changed.in_effect && changed.remembered);
         assert_eq!(
+            changed.note.as_deref(),
+            Some("From your next message this conversation is sent to the anthropic service.")
+        );
+        assert_eq!(
             kept_by(&store).await.as_deref(),
-            Some(r#"{"provider":"claude"}"#)
+            Some(r#"{"provider":"claude","provider_hosted_at":"the anthropic service"}"#)
         );
 
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
@@ -917,7 +938,14 @@ pub(crate) mod tests {
 
         // Back, with nothing to warn of: no word is asked for.
         let back = ask(&keeper, change("provider", "local", Keep::ThisChat)).await;
-        assert!(matches!(back, Outcome::Changed(_)), "{back:?}");
+        let Outcome::Changed(changed) = back else {
+            panic!("nothing to confirm: {back:?}");
+        };
+        assert_eq!(changed.note, None, "it stays on this machine");
+        assert_eq!(
+            kept_by(&store).await.as_deref(),
+            Some(r#"{"provider":"local"}"#)
+        );
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         assert_eq!(sheet.find("temperature").expect("listed").shown, "0.7");
         runtime.shutdown_all().await.expect("a clean shutdown");
