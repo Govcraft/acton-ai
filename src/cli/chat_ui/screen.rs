@@ -24,7 +24,7 @@ use crate::types::TurnId;
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
-use super::receipt::{tokens_in_short, Brief, Spend};
+use super::receipt::{tokens_in_short, Brief, Plans, Spend};
 use super::shell::{self, Ending, Shared};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{Did, Kept, Viewer};
@@ -105,6 +105,8 @@ pub struct Facts {
     pub session: String,
     /// The provider or model answering.
     pub model: String,
+    /// The name of the provider answering, as the configuration has it.
+    pub provider: String,
     /// How tool calls are held back, such as `sandbox on · asks before
     /// changes`.
     pub safety: String,
@@ -346,6 +348,8 @@ pub(crate) struct Screen {
     failure: Vec<Line>,
     /// What the session has spent, when every request could be priced.
     spend: Option<Spend>,
+    /// What each provider that is a ChatGPT plan has used.
+    plans: Plans,
     /// What the chat showed only part of, oldest first, for the person to
     /// open whole.
     kept: Vec<Kept>,
@@ -398,6 +402,7 @@ impl Screen {
             brief: None,
             failure: Vec::new(),
             spend: None,
+            plans: Plans::new(),
             kept: Vec::new(),
             viewer: None,
             setup: None,
@@ -528,6 +533,17 @@ impl Screen {
     /// known: a provider without a price has answered.
     pub(crate) fn spent(&mut self, spend: Option<Spend>) {
         self.spend = spend;
+    }
+
+    /// What each provider that is a ChatGPT plan has used so far. The row
+    /// shows the one that is answering.
+    pub(crate) fn plans(&mut self, plans: Plans) {
+        self.plans = plans;
+    }
+
+    /// Another provider answers from now on.
+    pub(crate) fn provider_changed(&mut self, provider: String) {
+        self.facts.provider = provider;
     }
 
     /// The setup the chat's turns are made with, in its short form, once
@@ -1980,6 +1996,12 @@ impl Screen {
 
     fn idle_gauge(&self, with_help: bool) -> Line {
         let mut parts: Vec<(Tone, String)> = Vec::new();
+        // A plan is not paid for by the request, so it is named before any
+        // dollars, which are other providers'.
+        if let Some(plan) = self.plans.get(&self.facts.provider) {
+            let tone = if plan.at_cap() { Tone::Busy } else { Tone::Dim };
+            parts.push((tone, plan.said()));
+        }
         if let Some(spend) = self.spend {
             // At the cap the next request is refused, which is worth more
             // than a dim figure.
@@ -2202,6 +2224,7 @@ mod tests {
             Facts {
                 session: String::new(),
                 model: "qwen3".to_string(),
+                provider: "local".to_string(),
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: Some("/work/app".into()),
@@ -3600,6 +3623,7 @@ mod tests {
             Facts {
                 session: String::new(),
                 model: "claude-sonnet-5-6".to_string(),
+                provider: "claude".to_string(),
                 safety: "sandbox on · asks before changes".to_string(),
                 safety_short: "sandbox · asks".to_string(),
                 workspace: None,
@@ -3652,6 +3676,48 @@ mod tests {
         assert!(row.contains(" · claude-sonnet-5-6 · "), "{row}");
         assert!(!row.contains("indeed"), "{row}");
         assert!(row.starts_with("  a-session-with-a-very"), "{row}");
+    }
+
+    #[test]
+    fn the_status_row_names_a_plan_that_is_answering_with_its_tokens() {
+        use super::super::receipt::PlanUse;
+
+        let now = Instant::now();
+        let plans = |used_tokens| {
+            Plans::from([(
+                "plan".to_string(),
+                PlanUse {
+                    used_tokens,
+                    cap_tokens: Some(2_000_000),
+                },
+            )])
+        };
+        let mut screen = wide(120);
+        screen.context(4_100, 10_000);
+        screen.plans(plans(412_000));
+
+        // Another provider is answering: the plan is not this chat's.
+        let row = status(&screen, now);
+        assert!(!row.contains("ChatGPT"), "{row}");
+
+        screen.provider_changed("plan".to_string());
+        let row = status(&screen, now);
+        assert!(
+            row.ends_with("ChatGPT plan · 412k of 2.0M tokens · 41% context · /help"),
+            "{row}"
+        );
+
+        // At the cap the next request is refused, so it stands out.
+        assert_eq!(
+            screen.idle_gauge(false),
+            Line::dim("ChatGPT plan · 412k of 2.0M tokens · 41% context")
+        );
+        screen.plans(plans(2_000_000));
+        assert_eq!(
+            screen.idle_gauge(false),
+            Line::of(Tone::Busy, "ChatGPT plan · 2.0M of 2.0M tokens")
+                .with(Tone::Dim, " · 41% context")
+        );
     }
 
     #[test]
@@ -4018,6 +4084,7 @@ mod tests {
             Facts {
                 session: String::new(),
                 model: "qwen3".to_string(),
+                provider: "local".to_string(),
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: None,
