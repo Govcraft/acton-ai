@@ -593,6 +593,77 @@ async fn an_answer_that_reports_no_usage_is_charged_its_whole_hold() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// A runtime that has spent $0.00018 on one answered request and whose
+/// second request waits for its turn, behind a limit of one a minute.
+///
+/// The cap has room for the hold of one more request and not of two, so a
+/// third request that is refused shows that the second one has its hold.
+async fn with_a_request_that_waits(
+    server: &MockServer,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> (ActonAI, tokio::task::JoinHandle<()>) {
+    let limit = "[providers.claude.rate_limit]\n\
+         requests_per_minute = 1\ntokens_per_minute = 0\n";
+    let budget = format!("{limit}{}", ledger_budget(dir, 0.10));
+    let ai = runtime_from_toml(&toml_with_budget(server, &budget), name).await;
+    ai.prompt("first").collect().await.expect("an answer");
+    assert_eq!(spent(&ai).await, 180);
+
+    let asking = ai.clone();
+    let waiting = tokio::spawn(async move {
+        let _ = asking.prompt("second").collect().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let refused = ai.prompt("third").collect().await.expect_err("no room");
+    assert!(refused.is_budget_exceeded(), "{refused}");
+    assert!(!waiting.is_finished(), "the second request still waits");
+    assert_eq!(server.request_count(), 1, "and was not sent");
+    (ai, waiting)
+}
+
+#[tokio::test]
+async fn a_request_cancelled_while_it_waits_its_turn_costs_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![Round::text("one").with_usage(10, 10)]).await;
+    let (ai, waiting) = with_a_request_that_waits(&server, &dir, "budget-waiting-left").await;
+
+    waiting.abort();
+    let _ = waiting.await;
+
+    let last = ai
+        .shutdown_with_usage(std::time::Duration::from_secs(20))
+        .await;
+    assert!(last.settled, "it left the queue");
+    let usage = last.usage.expect("usage");
+    assert_eq!((usage.requests, usage.estimated_requests), (1, 0));
+    assert_only_the_first_was_charged(&server, &dir).await;
+}
+
+#[tokio::test]
+async fn a_request_that_waits_its_turn_when_the_runtime_stops_costs_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![Round::text("one").with_usage(10, 10)]).await;
+    let (ai, waiting) = with_a_request_that_waits(&server, &dir, "budget-waiting-stop").await;
+
+    ai.shutdown().await.expect("clean shutdown");
+    waiting.abort();
+    let _ = waiting.await;
+
+    assert_only_the_first_was_charged(&server, &dir).await;
+}
+
+/// Opens the ledger file again: a hold left in it would be charged now.
+async fn assert_only_the_first_was_charged(server: &MockServer, dir: &tempfile::TempDir) {
+    let ai = runtime_from_toml(
+        &toml_with_budget(server, &ledger_budget(dir, 0.10)),
+        "budget-waiting-reopened",
+    )
+    .await;
+    assert_eq!(spent(&ai).await, 180);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 /// A server that accepts connections and never answers. It says so on the
 /// channel each time a request has started to arrive.
 async fn silent_server() -> (
