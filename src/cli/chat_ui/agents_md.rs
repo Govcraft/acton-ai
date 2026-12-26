@@ -33,6 +33,8 @@ const SHOWN_CHARS: usize = 2_000;
 
 /// Said under a file that the question shows only the start of.
 pub(super) const SHORTENED: &str = "This is not all of it. Ctrl+O opens the whole file.";
+/// What Ctrl+O opens at a shortened question.
+pub(super) const WHOLE_FILE: &str = "the whole file";
 
 /// What the person said about a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

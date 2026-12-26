@@ -243,6 +243,26 @@ What you can rely on:
 - **It never outlives its front end.** `StopCommand`, the end of the actor you named and the end of the shell each stop the command and everything it started.
 - **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model.
 
+In a saved chat the command is a user message, like a question. `memory::note::read` tells the two apart, so a front end can draw each as what it is:
+
+```rust
+use acton_ai::memory::note::{self, Noted};
+
+for message in conv.history() {
+    let Some(said) = note::read(&message) else { continue }; // not a user message
+    for noted in &said.notes {
+        if let Noted::Command(ran) = noted {
+            window.command(&ran.command, &ran.printed, ran.ending.as_ref());
+        }
+    }
+    if said.asks {
+        window.question(&said.words);
+    }
+}
+```
+
+`asks` is false for a message that holds only notes: there is nothing in it to answer or to try again. `Noted` has other kinds too, such as `MemoryChanged`, which the person did not say. `printed` is what the model was given: the start and the end of a long output, without colours.
+
 The command runs as the person, outside the sandbox and without approval. Send `RunCommand` only for what they entered, never for text a model or a tool wrote. It gets your application's environment: an app started from the Dock on macOS can have a shorter `PATH` than a terminal does.
 
 ---

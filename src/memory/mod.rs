@@ -155,7 +155,7 @@ pub use facts::{
     Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin, FactSource,
     NewFact, PromptFacts, SavedFact,
 };
-pub(crate) use project_memory::{changes_noted, MEMORY_REPLY};
+pub(crate) use project_memory::MEMORY_REPLY;
 pub use project_memory::{
     CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryNews, MemoryTold,
     NewsForTurn, NewsFound, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
