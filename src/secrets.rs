@@ -135,8 +135,12 @@ impl Secrets {
     }
 
     /// `message` as it can be saved: every known secret replaced in its
-    /// text, in the arguments of its tool calls down to the names of their
-    /// fields, and in the reasoning a provider wants handed back.
+    /// text and in the arguments of its tool calls, down to the names of
+    /// their fields.
+    ///
+    /// The reasoning a provider wants handed back can be signed, and a
+    /// provider refuses it when a word of it was changed. Where it holds a
+    /// secret it is left out whole.
     ///
     /// Everything else stays as it is, so a model gets its tool work back
     /// when the chat is opened again.
@@ -162,12 +166,15 @@ impl Secrets {
         for call in cleaned.tool_calls.iter_mut().flatten() {
             clean_value(&mut call.arguments, &clean);
         }
-        for item in cleaned
-            .reasoning_state
-            .iter_mut()
-            .flat_map(|state| &mut state.items)
-        {
-            clean_value(item, &clean);
+        let told = cleaned.reasoning_state.iter_mut().any(|state| {
+            state.items.iter_mut().any(|item| {
+                let before = item.clone();
+                clean_value(item, &clean);
+                *item != before
+            })
+        });
+        if told {
+            cleaned.reasoning_state = None;
         }
         cleaned
     }
@@ -272,6 +279,24 @@ mod tests {
         ] {
             assert_eq!(known(near, key), [key]);
         }
+    }
+
+    #[test]
+    fn reasoning_that_holds_a_secret_is_left_out_and_any_other_kept() {
+        let reasoned = |text: &str| {
+            let mut message = Message::assistant("Done.");
+            message.reasoning_state = Some(acton_llm::ReasoningState::new(
+                "p",
+                vec![serde_json::json!({ "thinking": text, "signature": "s" })],
+            ));
+            message
+        };
+        let secrets = Secrets::new([KEY]);
+
+        let kept = reasoned("They want a list.");
+        assert_eq!(secrets.clean(&kept), kept);
+        let told = secrets.clean(&reasoned(&format!("The key is {KEY}.")));
+        assert_eq!(told, Message::assistant("Done."));
     }
 
     #[test]
