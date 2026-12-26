@@ -713,6 +713,32 @@ let runtime = ActonAI::builder()
 
 ---
 
+## What a person writes
+
+`acton_ai::input` holds the rules around a text box, with no box in them. The CLI's chat goes by the same ones.
+
+`MessageQueue` keeps what is sent while the model works. Hold one in the actor that owns the conversation:
+
+```rust
+use acton_ai::input::MessageQueue;
+
+let mut queue = MessageQueue::default();
+queue.write("then run the tests");
+
+// A turn ended. `true` when its answer failed: nothing goes by itself then.
+queue.answered(false);
+if let Some(next) = queue.pop() {
+    // Send `next.text`.
+}
+```
+
+- An answer that arrived, or one the person stopped, lets the next message go. One that failed holds them all until the person sends the next with `send_next`.
+- `take_back` and `take_back_last` return a message to change or drop. `waiting` lists what is there, and the queue is cheap to clone into what a window draws.
+- To name the messages yourself, use `push(Waiting::new(id, text))` with an ID type of your own. `write` gives each a `MessageId`.
+- An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`.
+
+`Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
+
 ## Common patterns
 
 ### Minimal setup with Ollama

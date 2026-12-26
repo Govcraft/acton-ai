@@ -647,6 +647,7 @@ mod tests {
                 }
                 // A screen that is busy says nothing yet.
                 if actor.model.busy {
+                    actor.model.saw("printed".to_string());
                     return Reply::ready();
                 }
                 let reply = ctx.reply_envelope();
@@ -950,11 +951,9 @@ mod tests {
             let mut started = started_with(&mut runtime, true).await;
 
             let id = started.run("yes").await;
-            while let Some(what) = started.saw.recv().await {
-                if what == "line y" {
-                    break;
-                }
-            }
+            // Which need not hold a whole line: the first read can end before
+            // the first line does.
+            started.sees("printed").await;
             started.stop(id).await;
             let (ending, _) = started.end().await;
             assert_eq!(ending, Ending::Stopped);
@@ -1118,7 +1117,9 @@ mod tests {
                 // command is soon read no further and waits to write.
                 let mut started = started_with(&mut runtime, true).await;
                 started.run("echo $$ > pid; yes").await;
-                started.sees("line y").await;
+                // Not "line y": the first read can end before the first line
+                // does, and a front end this busy is sent nothing more.
+                started.sees("printed").await;
                 let pid = std::fs::read_to_string(started.dir.path().join("pid"))
                     .expect("the command wrote its process id")
                     .trim()
