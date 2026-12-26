@@ -55,36 +55,6 @@ use crate::types::ConversationId;
 pub use self::screen::Facts;
 use self::style::Theme;
 
-/// Resolve the on-disk reedline history file for the given session, creating
-/// parent directories if necessary. Returns `None` when the platform has no
-/// stable data directory.
-#[must_use]
-pub fn history_path_for_session(session: &str) -> Option<PathBuf> {
-    let data_dir = dirs::data_dir()?;
-    let dir = data_dir.join("acton-ai").join("history");
-    crate::owner_only::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}.txt", sanitize_session_for_path(session)));
-    // It holds what the person typed. The line editor would create it with
-    // the umask's mode, so it is made here first, for the owner only.
-    let _ = crate::owner_only::file(&path);
-    Some(path)
-}
-
-/// Replace any character that is not alphanumeric, dash, or underscore with
-/// `_` so a session name is safe to use as a file-name fragment.
-fn sanitize_session_for_path(session: &str) -> String {
-    session
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// The chat screen: everything that draws during a turn.
 ///
 /// One actor owns the spinner and the per-turn display state, so tokens,
@@ -1849,14 +1819,6 @@ mod tests {
         }
 
         ai.shutdown().await.expect("clean shutdown");
-    }
-
-    #[test]
-    fn sanitize_session_rejects_path_separators() {
-        assert_eq!(sanitize_session_for_path("main"), "main");
-        assert_eq!(sanitize_session_for_path("foo/bar"), "foo_bar");
-        assert_eq!(sanitize_session_for_path("../etc"), "___etc");
-        assert_eq!(sanitize_session_for_path("work-1_2"), "work-1_2");
     }
 
     #[test]

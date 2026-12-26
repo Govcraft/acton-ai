@@ -7,6 +7,7 @@ use crate::cli::chat_records;
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::typed::{self, Typed};
 use crate::cli::ConfigSource;
 use crate::clock::TimeSource;
 use crate::memory::persistence::{
@@ -55,6 +56,17 @@ struct SessionShowResponse {
     #[serde(flatten)]
     session: SessionInfo,
     recent_messages: Vec<MessageSummary>,
+}
+
+/// What `session delete` says as JSON.
+#[derive(Serialize)]
+struct SessionDeletedResponse<'a> {
+    deleted: &'a str,
+    conversation_id: &'a ConversationId,
+    records_deleted: usize,
+    /// The file an earlier version kept for every session of this name. It
+    /// is left, and can hold messages typed in this one.
+    typed_messages_left: Option<&'a std::path::Path>,
 }
 
 /// Compact message representation for JSON output.
@@ -226,13 +238,37 @@ async fn delete(
     }
     .await;
     let stopped = runtime.shutdown_all().await;
-    let records = chat_records::remove(db_path, &deleted?).await?;
-    let and_records = match records {
-        0 => String::new(),
-        1 => " The record of its turn is deleted too.".to_string(),
-        n => format!(" The records of its {n} turns are deleted too."),
-    };
-    output.status(&format!("Deleted session '{name}'.{and_records}"))?;
+    let conversation = deleted?;
+    // Each is tried whatever became of the other, so that as little as can
+    // be is left behind.
+    let typed = Typed::of(db_path, &conversation, name).remove().await;
+    let records = chat_records::remove(db_path, &conversation).await?;
+    let left = typed?;
+    match output.mode() {
+        OutputMode::Json => output.write_json(&SessionDeletedResponse {
+            deleted: name,
+            conversation_id: &conversation,
+            records_deleted: records,
+            typed_messages_left: left.as_deref(),
+        })?,
+        OutputMode::Plain => {
+            let and_records = match records {
+                0 => String::new(),
+                1 => " The record of its turn is deleted too.".to_string(),
+                n => format!(" The records of its {n} turns are deleted too."),
+            };
+            output.status(&format!("Deleted session '{name}'.{and_records}"))?;
+            if let Some(left) = &left {
+                output.status(&format!(
+                    "An earlier version kept what you typed in one file for every session \
+                     named '{name}'. It is left, because it may hold messages of this session \
+                     and of others of that name: {}\nTo remove it: {}",
+                    left.display(),
+                    typed::removal_of(left)
+                ))?;
+            }
+        }
+    }
     stopped.map_err(|error| {
         CliError::request(format!(
             "the session is deleted, but the session store did not stop cleanly: {error}"
