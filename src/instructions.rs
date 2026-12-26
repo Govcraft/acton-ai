@@ -11,6 +11,18 @@
 //! file or is larger than [`MAX_INSTRUCTION_FILE_BYTES`]. A file that is left
 //! out is named, with the reason, in [`AgentInstructions::left_out`], and the
 //! others are used.
+//!
+//! [`InstructionFiles`] is an actor for one chat whose front end asks the
+//! person before a project's file is used.
+
+mod files;
+mod state;
+
+pub use files::{
+    AnswerAbout, AnswerError, AnswerTaken, AskAgain, InForceNow, InForceSaid, InstructionFiles,
+    InstructionFilesConfig, InstructionsChanged, LookNow, LookedNow,
+};
+pub use state::{InForce, InstructionFile, InstructionsView, Standing};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -203,6 +215,44 @@ impl AgentInstructions {
             found.take(path.to_path_buf(), InstructionScope::User, read);
         }
         Ok(found)
+    }
+
+    /// Discovers instructions for a chat whose tools work in `folder`: the
+    /// project's, from its root down to the folder, and then the person's
+    /// `own` file.
+    ///
+    /// A chat with no folder has no project and gets the person's own file
+    /// alone. `None` when there is neither a folder nor a place for that
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InstructionsError`] when a directory cannot be resolved.
+    pub fn for_chat(
+        folder: Option<&Path>,
+        own: Option<&Path>,
+    ) -> Result<Option<Self>, InstructionsError> {
+        if let Some(folder) = folder {
+            let folder = canonical_directory(folder)?;
+            let root = find_workspace_root(&folder);
+            return Self::discover_with_root(&folder, &root, own).map(Some);
+        }
+        let Some((own, beside)) = own.and_then(|own| Some((own, own.parent()?))) else {
+            return Ok(None);
+        };
+        if !beside.is_dir() {
+            return Ok(None);
+        }
+        let beside = canonical_directory(beside)?;
+        let mut found = Self {
+            layers: Vec::new(),
+            left_out: Vec::new(),
+            workspace_root: beside.clone(),
+            working_directory: beside,
+        };
+        let read = read_if_present(own, open_anywhere);
+        found.take(own.to_path_buf(), InstructionScope::User, read);
+        Ok(Some(found))
     }
 
     /// Files what came of reading `path`.
@@ -539,6 +589,38 @@ fn resolved_inside(root: &Path, path: &Path) -> Result<PathBuf, LeftOutReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_with_no_folder_gets_the_persons_own_file_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let own = home.path().join("AGENTS.md");
+        let read = |own| AgentInstructions::for_chat(None, own).unwrap();
+        assert!(read(Some(&own)).is_some_and(|found| found.is_empty()));
+        std::fs::write(&own, "Be brief.").unwrap();
+
+        let found = read(Some(&own)).expect("the file is there");
+
+        assert_eq!(found.layers().len(), 1);
+        assert_eq!(found.layers()[0].scope, InstructionScope::User);
+        assert!(read(None).is_none());
+        assert!(read(Some(Path::new("/no/such/AGENTS.md"))).is_none());
+    }
+
+    #[test]
+    fn a_chat_in_a_folder_gets_the_project_from_its_root_down() {
+        let project = tempfile::tempdir().unwrap();
+        let inner = project.path().join("inner");
+        std::fs::create_dir_all(project.path().join(".git")).unwrap();
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(project.path().join("AGENTS.md"), "Of the project.").unwrap();
+        std::fs::write(inner.join("AGENTS.md"), "Of the folder.").unwrap();
+
+        let found = AgentInstructions::for_chat(Some(&inner), None).unwrap();
+
+        let found = found.expect("there is a folder");
+        let texts: Vec<&str> = found.layers().iter().map(|l| &l.content[..]).collect();
+        assert_eq!(texts, ["Of the project.", "Of the folder."]);
+    }
     use std::fs;
     use tempfile::TempDir;
 

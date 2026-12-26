@@ -39,7 +39,7 @@ use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::record::RunRecorder;
 use crate::stream::CollectedResponse;
-use crate::types::{ConversationId, TurnId};
+use crate::types::{ConversationId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -251,7 +251,10 @@ impl TurnOptions {
     /// Names the actor a turn begun with [`Conversation::start`] reports
     /// to. It is sent a [`StreamToken`] for each token and one
     /// [`TurnEnded`] when the turn is over, so it needs a handler for the
-    /// second and, to show the answer as it grows, for the first.
+    /// second and, to show the answer as it grows, for the first. The rest
+    /// is there for an actor that has a use for it: [`RoundStarted`],
+    /// [`ToolStarted`], [`ToolEnded`], and [`TurnSettled`] when nothing of
+    /// the turn runs any more.
     ///
     /// The turn is for that actor. If it has stopped by the time a token is
     /// due, the turn is cancelled rather than left to run unseen.
@@ -386,7 +389,8 @@ impl StreamToken {
 ///
 /// A call that is still running when its turn is cancelled may get no
 /// [`ToolEnded`]. Close whatever is still open for a turn when its
-/// [`TurnEnded`] arrives.
+/// [`TurnEnded`] arrives. Such a call was cut short, and has stopped by
+/// the time [`TurnSettled`] arrives.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ToolStarted {
@@ -418,6 +422,38 @@ pub struct ToolEnded {
     pub success: bool,
     /// One line about the result, the error or the refusal.
     pub summary: String,
+    /// What the tool returned, or for a call that failed, its error in
+    /// full as a string. `None` when the call never ran.
+    ///
+    /// It is whole and **not redacted**: it can hold a password the tool
+    /// read. Before you store it or show it to anyone but the person at the
+    /// screen, pass it through a
+    /// [`Redactor`](crate::audit::Redactor), such as the one of the trail
+    /// in use ([`AuditConfig::redactor`](crate::audit::AuditConfig::redactor)).
+    /// A redactor goes by the names of keys, so it does not find a secret
+    /// inside a text.
+    pub output: Option<serde_json::Value>,
+}
+
+/// A request of a turn that reports to an actor has begun: the provider
+/// took it up, and the model's words follow.
+///
+/// Sent to the actor named with `report_to`, in one order with the turn's
+/// other messages: before the first [`StreamToken`] of the round, and after
+/// the last [`ToolEnded`] of the round before. A turn has one for each
+/// request it sends, so also one more when a request that broke off is sent
+/// again.
+///
+/// The provider broadcasts
+/// [`LLMStreamStart`](crate::messages::LLMStreamStart) at the same moment,
+/// for every request in the runtime and without the turn it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RoundStarted {
+    /// The turn the request belongs to.
+    pub turn_id: TurnId,
+    /// The request, as named on the provider's broadcasts about it.
+    pub correlation_id: CorrelationId,
 }
 
 /// A turn that reports to an actor is over, and this is how it went.
@@ -427,6 +463,9 @@ pub struct ToolEnded {
 /// turn's last [`StreamToken`], with none after it, whether the turn
 /// answered, failed or was cancelled. A turn of a [`Conversation`] has
 /// joined the history by the time this arrives.
+///
+/// A tool of a cancelled turn may still be letting go of its work.
+/// [`TurnSettled`] follows when nothing of the turn runs any more.
 ///
 /// A cancelled turn's `result` is an error whose
 /// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true, and
@@ -480,6 +519,47 @@ impl TurnEnded {
         let streamed = streamed.into();
         self.partial = (self.result.is_err() && !streamed.is_empty()).then_some(streamed);
         self
+    }
+}
+
+/// Nothing of a turn that reports to an actor is running any more.
+///
+/// [`TurnEnded`] comes the moment the outcome is known, so a stop shows at
+/// once, while a call of the turn may still be on its way to stopping. This
+/// follows it, once, for every turn: one that answered, failed, was
+/// cancelled or died. By then the turn has accounted for itself, and it,
+/// its tool calls and every turn delegated below it have stopped. It is
+/// the moment to close a record of the turn, or to start work that must not
+/// run beside one of its tools.
+///
+/// It says nothing about the outcome, and a [`ToolStarted`] that had no
+/// [`ToolEnded`] gets none here either: that call was cut short, and
+/// whether it had done its work is not known.
+///
+/// Tokens and tool events of the next turn may arrive before it. A turn whose
+/// [`Conversation`] stops in the middle of it, as at a shutdown, is sent
+/// neither this nor a [`TurnEnded`].
+///
+/// # What can outlive it
+///
+/// A call is stopped by dropping its future. Work the tool has handed to
+/// something that does not stop with it goes on: a blocking closure, a
+/// task or thread of its own, a program started without being tied to the
+/// call, or an MCP server that keeps working on a request nobody waits
+/// for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TurnSettled {
+    /// The turn that has stopped.
+    pub turn_id: TurnId,
+}
+
+impl TurnSettled {
+    /// Says that the turn `turn_id` has stopped. For an actor's own tests:
+    /// the library makes the ones it sends.
+    #[must_use]
+    pub fn new(turn_id: TurnId) -> Self {
+        Self { turn_id }
     }
 }
 

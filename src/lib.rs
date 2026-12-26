@@ -171,8 +171,8 @@ pub mod prelude {
         PricingFileConfig, RateLimitFileConfig, ToolPolicyFileConfig,
     };
     pub use crate::conversation::{
-        ChatConfig, Conversation, ConversationBuilder, StreamToken, ToolEnded, ToolStarted,
-        TurnEnded, TurnOptions, DEFAULT_SYSTEM_PROMPT,
+        ChatConfig, Conversation, ConversationBuilder, RoundStarted, StreamToken, ToolEnded,
+        ToolStarted, TurnEnded, TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
@@ -181,8 +181,8 @@ pub mod prelude {
     };
     pub use crate::fips::{install_crypto_provider, is_fips_build};
     pub use crate::instructions::{
-        AgentInstructions, InstructionLayer, InstructionScope, InstructionsError,
-        LeftOutInstructions, LeftOutReason,
+        AgentInstructions, InstructionFiles, InstructionFilesConfig, InstructionLayer,
+        InstructionScope, InstructionsError, LeftOutInstructions, LeftOutReason,
     };
     pub use crate::introspection::{AdmissionGate, AdmissionState, IntrospectionConfig};
     pub use crate::launch::{LaunchEvent, LaunchReporter};
