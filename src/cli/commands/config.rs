@@ -459,6 +459,9 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         if let Some(on) = cli.record_chat {
             lines.push(format!("  record_chat:           {on}"));
         }
+        if let Some(most) = cli.record_chat_max_mb {
+            lines.push(format!("  record_chat_max_mb:    {most}"));
+        }
         if !lines.is_empty() {
             output.write_line("")?;
             output.write_line("CLI defaults:")?;

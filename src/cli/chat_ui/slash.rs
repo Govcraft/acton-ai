@@ -61,7 +61,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--save]\n  \
      \x20                 change one for this chat, or for every chat\n  \
-     /receipt          show what the last turn took and where its record is\n  \
+     /receipt          show what the last turn took and where its record is.\n  \
+     \x20                 The oldest records are removed past a size limit.\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \

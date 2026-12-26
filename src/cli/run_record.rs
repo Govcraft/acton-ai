@@ -688,6 +688,9 @@ pub(super) struct ChatRecords<'a> {
     pub(super) config_file: Option<&'a Path>,
     /// The project memory the chat's turns are told, when they are.
     pub(super) memory: Option<crate::cli::project_memory::MemoryUse>,
+    /// What removes the oldest records once they take too much room, and
+    /// the most they may take, in MiB. `None` when there is no limit.
+    pub(super) shelf: Option<(ActorHandle, u64)>,
 }
 
 /// How a turn of a chat ended.
@@ -718,6 +721,36 @@ impl ChatRecords<'_> {
             Some(approvals) => approvals.mode().await.unwrap_or(self.trust.approval),
             None => self.trust.approval,
         }
+    }
+
+    /// Starts what keeps the records of `rt`'s chats within `limit_mb`,
+    /// for a chat on the conversation whose records are in `directory`.
+    /// Nothing is started for no limit, which is 0.
+    pub(super) async fn shelf_for(
+        rt: &CliRuntime,
+        directory: &Path,
+        limit_mb: u64,
+    ) -> Option<(ActorHandle, u64)> {
+        let root = directory.parent()?.to_path_buf();
+        if limit_mb == 0 {
+            return None;
+        }
+        let shelf = crate::cli::turn_shelf::shelf(
+            &mut rt.ai.runtime().clone(),
+            root,
+            directory.to_path_buf(),
+            limit_mb,
+        )
+        .await;
+        Some((shelf, limit_mb))
+    }
+
+    /// Makes room for the record that was just written, by removing the
+    /// oldest records of other conversations when together they take more
+    /// than the limit. Returns what to tell the person, when any went.
+    pub(super) async fn make_room(&self) -> Option<String> {
+        let (shelf, limit_mb) = self.shelf.as_ref()?;
+        crate::cli::turn_shelf::tidy(shelf).await.said(*limit_mb)
     }
 
     /// The file a turn's record is written to.

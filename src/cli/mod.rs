@@ -21,6 +21,7 @@ pub(crate) mod settings;
 mod setup;
 pub mod stopping;
 pub mod trust;
+mod turn_shelf;
 
 use clap::{Parser, Subcommand};
 use error::exit_code;
