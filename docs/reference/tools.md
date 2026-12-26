@@ -146,7 +146,30 @@ runtime
     .await?;
 ```
 
-`context_sources` adds each layer's scope, resolved path, and content hash to the audit entry. The entry omits the file contents. To record a refusal before a prompt starts, call `record_refused_turn` with the size of the rejected prompt.
+`context_sources` adds each layer's scope, resolved path, and content hash to the audit entry. The entry omits the file contents. In a conversation, give them for each turn with `TurnOptions::context_sources`.
+
+A project's instructions come from whoever wrote the project. To ask the person before they are used, keep the answers with the `Agreements` actor. An answer covers the path, the text, and where a linked file leads, so a change to any of them asks again.
+
+```rust
+use acton_ai::agreements::{Agreements, Answer, CheckAgreement, FileShown};
+
+// A file the project cannot write to. Several programs may share it.
+let agreements = Agreements::spawn(&mut actors, config_folder.join("agreed-instructions")).await;
+
+let mut agreed = Vec::new();
+for layer in instructions.layers() {
+    let shown = FileShown::from(layer);
+    let state = agreements.ask(CheckAgreement { shown }).await?.result?;
+    if layer.scope == InstructionScope::User || state.answer() == Some(Answer::Use) {
+        agreed.push(layer.path.clone());
+    }
+}
+let instructions = instructions.keeping(|layer| agreed.contains(&layer.path));
+```
+
+A state without an answer is `NeverAsked` or `ChangedSince`, which has the earlier answer and its date. Show the layer's text, and `leads_to` when it is a link, then send `RecordAnswer`. The library supplies no wording. The CLI uses `AGENTS.md` files without asking.
+
+To record a refusal before a prompt starts, call `record_refused_turn` with the size of the rejected prompt.
 
 ```rust
 let prompt = "Review this change";
