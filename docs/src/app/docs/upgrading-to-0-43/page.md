@@ -8,17 +8,18 @@ This page covers the message and client changes. The [changelog](https://github.
 
 ## A project's `acton-ai.toml` needs your agreement
 
-**Breaking for the command line.** `./acton-ai.toml` in the current folder used to decide everything, also in a repository somebody else wrote. Settings that change what a run may do to your machine, or where your keys go, are now held back until you agree to the file:
+**Breaking for the command line.** `./acton-ai.toml` in the current folder used to decide everything, also in a repository somebody else wrote. A project's file may now decide the model, sampling, limits, context sizes, prompts, jobs, tools to refuse and paths inside its own folder. Everything else is held back until you agree to the file:
 
-- a `[sandbox]` section
-- `[tool_policy] allow`
-- `[cli] approval = "auto"`
-- an MCP server with a `command`, or with a `url` and an `auth_token_env`
-- a provider with a `base_url` and an `api_key_env` or `api_key_file`
-- a `[web_search]` section with a `base_url` and an `api_key_env`
-- `[telemetry] otlp_endpoint`
+- a `[sandbox]` section, whatever it says
+- `[tool_policy] allow` and `[cli] approval = "auto"`
+- every MCP server
+- a provider or `[web_search]` with a `base_url` that isn't this machine or a private network
+- a provider or `[web_search]` that would send a key somewhere new: an `api_key_env` other than the usual one, an `api_key_file` outside the folder, or a `base_url` on a private network while the provider type's own key, such as `OPENAI_API_KEY`, is set
+- `[telemetry] otlp_endpoint` that isn't this machine
+- a path that leaves the folder: the audit record, run records, databases, the spend ledger, the control socket, skill folders and a job's files
+- `[introspection] socket_mode` that lets other accounts in
 
-A file with none of these works as before.
+The full list is in [A project's own file](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#a-projects-own-file). A file with none of these works as before. That includes the common one: a provider on `localhost` and paths inside the project.
 
 If your file has one of them:
 

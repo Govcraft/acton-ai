@@ -14,6 +14,8 @@ pub mod output;
 mod overrides;
 mod project;
 mod project_config;
+#[cfg(test)]
+mod project_config_probe;
 mod project_memory;
 mod redact;
 mod run_record;

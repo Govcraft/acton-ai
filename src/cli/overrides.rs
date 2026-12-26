@@ -110,9 +110,22 @@ impl fmt::Debug for ConfigOverrides {
 pub struct ConfigSource<'a> {
     pub(super) explicit: Option<&'a PathBuf>,
     overrides: &'a ConfigOverrides,
-    /// Whether a run may go on with settings of the folder's file held
-    /// back. Without it such a run stops and says what was held.
-    held_ok: bool,
+    /// The mark of the folder's file as the person was shown it and
+    /// answered. A run goes on with settings held back only for that
+    /// text; without an answer such a run stops and says what was held.
+    answered: Option<blake3::Hash>,
+}
+
+/// The selected file, read once.
+#[derive(Default)]
+struct FileRead {
+    /// The text as it was on disk, when there is a file.
+    text: Option<String>,
+    /// The file as a table, without what was held back.
+    table: Table,
+    /// What was held back, when it is the folder's own file and the
+    /// person has not agreed to it.
+    held: Vec<Held>,
 }
 
 impl<'a> From<Option<&'a PathBuf>> for ConfigSource<'a> {
@@ -134,49 +147,65 @@ impl<'a> ConfigSource<'a> {
         Self {
             explicit,
             overrides,
-            held_ok: false,
+            answered: None,
         }
     }
 
-    /// The folder's own file as a table, with what it may not decide alone
-    /// taken out, and what that was. Nothing is taken out of a file the
-    /// person named, agreed to, or accepted for this run.
-    fn folders_table(self, resolved: Option<&Path>) -> Result<(Table, Vec<Held>), CliError> {
-        let table = read_table(resolved.filter(|path| path.exists()))?;
-        let Some(path) = resolved
-            .filter(|path| self.explicit.is_none() && project_config::is_the_folders_file(path))
-        else {
-            return Ok((table, Vec::new()));
+    /// Reads the selected file once. Everything a command then shows,
+    /// remembers or loads comes from this one text, with what the folder's
+    /// own file may not decide alone taken out. Nothing is taken out of a
+    /// file the person named, agreed to, or accepted for this run.
+    fn read(self, resolved: Option<&Path>) -> Result<FileRead, CliError> {
+        let Some(path) = resolved.filter(|path| path.exists()) else {
+            return Ok(FileRead::default());
         };
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            CliError::configuration(format!("cannot read config {}: {e}", path.display()))
+        })?;
+        let table = parse_table(path, &text)?;
+        let whole = FileRead {
+            text: Some(text),
+            table,
+            held: Vec::new(),
+        };
+        if self.explicit.is_some() || !project_config::is_the_folders_file(path) {
+            return Ok(whole);
+        }
         if self.overrides.trust_project || project_config::agreed_by_environment() {
-            return Ok((table, Vec::new()));
+            return Ok(whole);
         }
-        let mut kept = table.clone();
-        let held = project_config::hold_back(&mut kept);
-        if held.is_empty() {
-            return Ok((table, held));
+        let mut kept = whole.table.clone();
+        let held = project_config::hold_back(&mut kept, &project_config::folder_of(path));
+        if held.is_empty() || project_config::is_agreed(path, whole.text.as_deref().unwrap_or("")) {
+            return Ok(whole);
         }
-        let content = std::fs::read_to_string(path).unwrap_or_default();
-        if project_config::is_agreed(path, &content) {
-            return Ok((table, Vec::new()));
-        }
-        Ok((kept, held))
+        Ok(FileRead {
+            table: kept,
+            held,
+            ..whole
+        })
     }
 
     /// Settles, with the person at the terminal, what the folder's own
-    /// file may decide. A yes is remembered for that file as it reads now.
-    /// After a no the run goes on with those settings held back.
+    /// file may decide. A yes is remembered for the text that was shown.
+    /// After a no the run goes on with those settings held back. Either
+    /// way the answer is for that text only: a file that reads otherwise
+    /// when it is loaded stops the run.
     pub(crate) fn asked(mut self) -> Result<Self, CliError> {
         let resolved = self.resolve();
-        let (_, held) = self.folders_table(resolved.as_deref())?;
-        if !held.is_empty() && project_config::ask(&held) {
-            if let Some(path) = resolved.as_deref() {
-                project_config::remember(path).map_err(|error| {
-                    CliError::configuration(format!("cannot remember your answer: {error}"))
-                })?;
-            }
+        let read = self.read(resolved.as_deref())?;
+        let (Some(path), Some(text)) = (resolved.as_deref(), read.text.as_deref()) else {
+            return Ok(self);
+        };
+        if read.held.is_empty() {
+            return Ok(self);
         }
-        self.held_ok = true;
+        if project_config::ask(&read.held) {
+            project_config::remember(path, text).map_err(|error| {
+                CliError::configuration(format!("cannot remember your answer: {error}"))
+            })?;
+        }
+        self.answered = Some(project_config::mark(path, text));
         Ok(self)
     }
 
@@ -190,29 +219,52 @@ impl<'a> ConfigSource<'a> {
 
     pub(super) fn load(self) -> Result<(ActonAIConfig, Option<PathBuf>), CliError> {
         let resolved = self.resolve();
-        let (table, held) = self.folders_table(resolved.as_deref())?;
-        if !held.is_empty() && !self.held_ok {
-            return Err(CliError::configuration(project_config::refusal(&held)));
-        }
-        let mut config = if !held.is_empty() {
+        let read = self.read(resolved.as_deref())?;
+        if !read.held.is_empty() {
+            // Held settings stop a run, unless the person was shown this
+            // very text and answered.
+            let this_text = resolved
+                .as_deref()
+                .zip(read.text.as_deref())
+                .map(|(path, text)| project_config::mark(path, text));
+            match self.answered {
+                Some(answered) if Some(answered) == this_text => {}
+                Some(_) => {
+                    return Err(CliError::configuration(
+                        project_config::changed_since_asked(),
+                    ))
+                }
+                None => return Err(CliError::configuration(project_config::refusal(&read.held))),
+            }
             tracing::warn!(
-                held = %held.iter().map(|item| item.key.as_str()).collect::<Vec<_>>().join(", "),
+                held = %read.held.iter().map(|item| item.key.as_str()).collect::<Vec<_>>().join(", "),
                 "settings of the folder's acton-ai.toml are held back until you agree to them"
             );
-            self.overrides.apply(table)?
-        } else if self.overrides.is_empty() {
-            match resolved.as_deref() {
-                Some(path) => config::from_path(path).map_err(|e| {
-                    CliError::configuration(format!(
-                        "failed to load config from {}: {e}",
-                        path.display()
-                    ))
-                })?,
-                None => ActonAIConfig::default(),
-            }
-        } else {
-            self.overrides.apply(read_table(resolved.as_deref())?)?
+        }
+        let untouched = read.held.is_empty() && self.overrides.is_empty();
+        let loaded = match (resolved.as_deref(), read.text.as_deref()) {
+            // The text as it was read, so that a mistake is reported
+            // against the file's own lines.
+            (Some(path), Some(text)) if untouched => config::from_str(text).map_err(|e| {
+                CliError::configuration(format!(
+                    "failed to load config from {}: {e}",
+                    path.display()
+                ))
+            }),
+            (None, _) if untouched => Ok(ActonAIConfig::default()),
+            _ => self.overrides.apply(read.table),
         };
+        let mut config = loaded.map_err(|error| {
+            if read.held.is_empty() {
+                return error;
+            }
+            // What is left may not stand without what was held.
+            CliError::configuration(format!(
+                "{error}\nThese settings of ./acton-ai.toml were held back because you have not \
+                 agreed to them:\n{}",
+                project_config::describe(&read.held)
+            ))
+        })?;
         resolve_persistence(&mut config, resolved.as_deref());
         Ok((config, resolved))
     }
@@ -224,7 +276,7 @@ impl<'a> ConfigSource<'a> {
     pub(super) fn origins(self) -> Result<Origins, CliError> {
         let file = self.resolve();
         // A setting that is held back is not a value the run has.
-        let (in_file, _) = self.folders_table(file.as_deref())?;
+        let in_file = self.read(file.as_deref())?.table;
         let mut overridden = Vec::new();
         for assignment in &self.overrides.set {
             if let Some((key, _)) = split_assignment(assignment) {
@@ -311,7 +363,11 @@ fn read_table(path: Option<&Path>) -> Result<Table, CliError> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         CliError::configuration(format!("cannot read config {}: {e}", path.display()))
     })?;
-    toml::from_str(&text).map_err(|e| {
+    parse_table(path, &text)
+}
+
+fn parse_table(path: &Path, text: &str) -> Result<Table, CliError> {
+    toml::from_str(text).map_err(|e| {
         CliError::configuration(format!(
             "cannot parse config {}: {}",
             path.display(),

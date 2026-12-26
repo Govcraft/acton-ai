@@ -63,20 +63,40 @@ approval = "auto"
 
 ### A project's own file
 
-The CLI reads `./acton-ai.toml` in the current folder before your own file, so a project can carry its settings. A repository you cloned carries one too, written by somebody else. Most of what such a file says is harmless. These settings are held back until you agree to the file, because they decide what a run may do to your machine or where your keys go:
+The CLI reads `./acton-ai.toml` in the current folder before your own file, so a project can carry its settings. A repository you cloned carries one too, written by somebody else. So there is a list of what a project may decide by itself, and everything else is held back until you agree to the file.
+
+A project may decide:
+
+- which provider and model to use, as long as the conversation and your keys go where they already would (see the table)
+- sampling, token limits, timeouts, retries, prices and budgets
+- context sizes and how a long history is kept
+- prompts, jobs and a job's `tools`
+- tools to refuse (`[tool_policy] deny`) and `[cli] approval = "ask"` or `"deny"`
+- files and folders inside the project's folder
+
+These are held back:
 
 | In the file | What it would do |
 | --- | --- |
-| `[sandbox]` | Change the sandbox, or turn it off |
+| `[sandbox]`, whatever it says | Change the sandbox, or turn it off |
 | `[tool_policy] allow` | Let the listed tools run without asking you |
 | `[cli] approval = "auto"` | Let every tool run without asking you |
-| An MCP server with a `command` | Start that program at launch |
-| An MCP server with a `url` and an `auth_token_env` | Send that environment variable to the address |
-| A provider with a `base_url` and an `api_key_env` or `api_key_file` | Send that key to the address |
-| `[web_search]` with a `base_url` and an `api_key_env` | Send that environment variable to the address |
-| `[telemetry] otlp_endpoint` | Send a record of each run to the address |
+| Any MCP server | Start a program at launch, or connect to an address and give the model its tools |
+| A provider or `[web_search]` whose `base_url` isn't this machine or a private network | Send your conversation, or what is searched for, to that address |
+| A provider or `[web_search]` whose `base_url` is on a private network, when a key would go with it | Send that key to the address. This counts the key the provider type uses when the file names none, such as `OPENAI_API_KEY`, if it is set |
+| An `api_key_env` other than the provider's usual variable | Send that environment variable to the provider as a key |
+| An `api_key_file` outside the folder | Send what is in that file as a key |
+| A `chatgpt` provider with a `base_url` | Send your saved sign-in to that address |
+| `[telemetry] otlp_endpoint` that isn't this machine | Send a record of each run to the address |
+| A path that leaves the folder, links followed: `[audit] path`, `[cli] record`, `[persistence] db_path`, `[checkpoint] db_path`, `[budget] ledger`, `[introspection] socket_path`, `[skills] paths`, and a job's `system_prompt_file`, `output_schema` and `proposal_tools` | Write there, or read from there and send it to the model |
+| `[introspection] socket_mode` with bits for anyone but you | Let other accounts on the machine pause and resume your runs |
+| A key this version doesn't know | Nothing yet, so it is held until you have seen it |
 
-`acton-ai chat` in a terminal lists what the file wants and asks once. A yes is remembered for that file in that folder, in `~/.config/acton-ai/agreed-project-configs`, and a change to the file asks again. After a no the chat starts with those settings left out. A file the CLI wrote for you, with `init`, the first run or `/settings --save`, needs no question.
+An address counts as this machine when it is `localhost` or a loopback address. A name is never taken for a private address, whatever it resolves to. A provider on this machine may receive the provider type's usual key, since it doesn't leave the machine.
+
+A job's `tools` list approves those tools for that job, and that isn't held back. You run a job by its name, as you would a make target, so read a project's jobs before you run them.
+
+`acton-ai chat` in a terminal lists what the file wants and asks once. A yes is remembered for that file in that folder, in `~/.config/acton-ai/agreed-project-configs`, and a change to the file asks again. Your answer is for the text you were shown: if the file changes while the question is up, the chat stops and nothing is run. After a no the chat starts with those settings left out. A file the CLI wrote for you, with `init`, the first run or `/settings --save`, needs no question.
 
 Every other command has nobody to ask. It stops before anything is run, lists what the file wants, and exits with the configuration error code. For a job in CI, agree for one run with `--trust-project-config` or `ACTON_AI_TRUST_PROJECT_CONFIG=1`. A file you name with `--config` is yours and is never held to this, and neither is `~/.config/acton-ai/config.toml`.
 

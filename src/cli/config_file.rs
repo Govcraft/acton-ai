@@ -357,14 +357,13 @@ fn replace(path: &Path, text: &str, existed: bool) -> Result<(), CliError> {
     // way: an edit of one line does not accept the others.
     let theirs = !existed
         || std::fs::read_to_string(path).is_ok_and(|before| {
-            let nothing_held = toml::from_str::<toml::Table>(&before)
-                .map(|mut table| crate::cli::project_config::hold_back(&mut table).is_empty())
-                .unwrap_or(false);
-            nothing_held || crate::cli::project_config::is_agreed(path, &before)
+            let folder = crate::cli::project_config::folder_of(path);
+            crate::cli::project_config::held_in(&before, &folder).is_empty()
+                || crate::cli::project_config::is_agreed(path, &before)
         });
     draft.persist(path).map_err(|e| failed("write", &e.error))?;
     if theirs {
-        let _ = crate::cli::project_config::remember(path);
+        let _ = crate::cli::project_config::remember(path, text);
     }
     Ok(())
 }

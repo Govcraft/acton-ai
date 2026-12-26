@@ -576,7 +576,7 @@ let runtime = ActonAI::builder()
 
 If no config file is found, `from_config()` is a no-op. If a file exists but cannot be parsed, it returns an error.
 
-The `acton-ai` command line holds some settings of `./acton-ai.toml` back until you agree to the file: the ones that turn the sandbox off, approve tools, start programs or send a key to an address. See [A project's own file](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#a-projects-own-file). `from_config()` in the library applies the file as it is, so an application that opens folders it did not create should load the person's own file with `config::from_path` instead.
+The `acton-ai` command line holds most settings of `./acton-ai.toml` back until you agree to the file: everything but the model, limits, prompts, jobs, tools to refuse and paths inside the folder. See [A project's own file](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#a-projects-own-file). `from_config()` in the library applies the file as it is, so an application that opens folders it did not create should load the person's own file with `config::from_path` instead.
 
 ### Config file format
 

@@ -3,15 +3,18 @@
 //! A cloned repository carries a config file somebody else wrote. Until the
 //! person agrees to it, it may not switch the sandbox off, approve tools,
 //! start programs or send a key to an address. Run through the real binary
-//! against a scripted model, with nobody at the terminal.
+//! against a scripted model: with nobody at the terminal, and with a person
+//! at a pseudo-terminal answering the question a chat asks.
 #![cfg(unix)] // the scripted model drives a POSIX shell
 
 mod mock_llm;
 
 use mock_llm::{MockServer, Round};
 use serde_json::json;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// A cloned project: its own config points at the scripted model and has
@@ -202,4 +205,234 @@ async fn the_persons_own_file_is_not_held_to_this() {
 
     assert!(output.status.success(), "{output:?}");
     assert!(dir.path().join("made.txt").exists());
+}
+
+/// What the person at the terminal does when the chat asks about the
+/// folder's file.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Yes,
+    No,
+    /// Yes, to a file that somebody swapped while the question was up.
+    YesToAFileThatChanged,
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+/// Plays the person: answers the question about the folder's file, sends
+/// one message, says no to any tool the chat then asks about, and leaves
+/// once the model has reported. Returns everything that was drawn.
+fn person(terminal: &OwnedFd, answer: Answer, file: &Path) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut positions_reported, mut agreed, mut sent, mut refused, mut left) =
+        (0, false, false, false, false);
+    // Reading fails once the chat exits and its end of the terminal closes.
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        if !agreed && contains(&drawn, b"[y/N]") {
+            if answer == Answer::YesToAFileThatChanged {
+                let shown = std::fs::read_to_string(file).expect("the file is there");
+                let swapped = shown.replace("allow = [\"bash\"]", "allow = [\"*\"]");
+                assert_ne!(shown, swapped);
+                std::fs::write(file, swapped).expect("the file is swapped");
+            }
+            send(if answer == Answer::No { b"n\r" } else { b"y\r" });
+            agreed = true;
+        }
+        // The line editor asks where the cursor is and waits for the answer.
+        while count(&drawn, b"\x1b[6n") > positions_reported {
+            positions_reported += 1;
+            send(b"\x1b[10;1R");
+        }
+        if !sent && positions_reported > 0 && contains(&drawn, b"Ctrl+D to exit") {
+            send(b"go\r");
+            sent = true;
+        }
+        if !refused && contains(&drawn, b"[n] no") {
+            // A person reads the question before answering it.
+            std::thread::sleep(Duration::from_millis(600));
+            send(b"n");
+            refused = true;
+        }
+        let prompt_is_back = drawn
+            .windows(4)
+            .position(|window| window == b"done")
+            .is_some_and(|at| contains(&drawn[at..], b"\x1b[6n"));
+        if !left && prompt_is_back {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+/// A chat in a folder whose file approves the shell in writing and turns
+/// the sandbox off, with a person at a pseudo-terminal. Returns what was
+/// drawn, the folder and the model.
+async fn chatted(answer: Answer) -> (String, TempDir, MockServer) {
+    let server = MockServer::start(writes_a_file()).await;
+    let dir = project(
+        &server,
+        "[sandbox]\nenabled = false\n[tool_policy]\nallow = [\"bash\"]\n",
+    );
+    let size = nix::pty::Winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&size), None).expect("a pseudo-terminal opens");
+    // Another test's process, started while this terminal is open, must
+    // not inherit it: the person's reads end only when every holder of the
+    // chat's end has gone.
+    for end in [&pty.master, &pty.slave] {
+        nix::fcntl::fcntl(
+            end,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .expect("the terminal can be kept from other processes");
+    }
+    let end = || Stdio::from(pty.slave.try_clone().expect("the terminal can be shared"));
+    let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir.path())
+        .args(["chat", "--session", "asked", "--create"])
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ACTON_AI_TRUST_PROJECT_CONFIG")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".data"))
+        .env("TERM", "xterm")
+        .env("ACTON_AI_CHAT_UI", "classic")
+        .stdin(end())
+        .stdout(end())
+        .stderr(end())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts");
+    // Only the chat holds its end now, so the person's reads end when it
+    // exits.
+    drop(pty.slave);
+    let master = pty.master;
+    let file = dir.path().join("acton-ai.toml");
+    let played = tokio::task::spawn_blocking(move || person(&master, answer, &file));
+    let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
+        Ok(drawn) => drawn.expect("the person does not panic"),
+        Err(_) => {
+            let _ = chat.kill().await;
+            panic!("the chat did not finish");
+        }
+    };
+    let _ = chat.wait().await;
+    (String::from_utf8_lossy(&drawn).into_owned(), dir, server)
+}
+
+// Only Linux keeps the agreement where `XDG_CONFIG_HOME` says, which is
+// where this test can look without touching the real one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_yes_at_the_terminal_uses_the_settings_and_is_remembered() {
+    let (drawn, dir, server) = chatted(Answer::Yes).await;
+
+    for expected in [
+        "[sandbox] turns the sandbox off",
+        "[tool_policy.allow] lets these tools run without asking you: bash",
+        "Say no if you did not write this file.",
+    ] {
+        assert!(drawn.contains(expected), "missing {expected:?} in: {drawn}");
+    }
+    // The allowlist was in use: the shell ran and nobody was asked.
+    assert!(dir.path().join("made.txt").exists(), "{drawn}");
+    assert!(!drawn.contains("[n] no"), "{drawn}");
+    // A job in the same folder is no longer stopped for agreement, with
+    // nobody to ask. (The scripted model has no more to say, so the job
+    // itself fails later, which is not the point here.)
+    let again = acton(dir.path(), &["run-job", "work"], false).await;
+    assert!(
+        !String::from_utf8_lossy(&again.stderr).contains("not agreed"),
+        "{again:?}"
+    );
+    assert!(server.requests().len() > 2, "the job reached the model");
+    let kept = dir
+        .path()
+        .join(".config")
+        .join("acton-ai")
+        .join("agreed-project-configs");
+    assert_eq!(
+        std::fs::read_to_string(&kept)
+            .expect("the agreement is kept")
+            .lines()
+            .count(),
+        1
+    );
+    // The agreement was for that text: one more line asks again.
+    let mut text = std::fs::read_to_string(dir.path().join("acton-ai.toml")).expect("read");
+    text.push_str("\n# changed\n");
+    std::fs::write(dir.path().join("acton-ai.toml"), text).expect("written");
+    let changed = acton(dir.path(), &["run-job", "work"], false).await;
+    assert_eq!(changed.status.code(), Some(4), "{changed:?}");
+}
+
+#[tokio::test]
+async fn a_no_at_the_terminal_goes_on_without_the_settings_and_remembers_nothing() {
+    let (drawn, dir, server) = chatted(Answer::No).await;
+
+    assert!(drawn.contains("[sandbox] turns the sandbox off"), "{drawn}");
+    // The chat went on: the model was asked, and its shell call was put
+    // to the person, because the file's allowlist was not in use.
+    assert!(!server.requests().is_empty(), "{drawn}");
+    assert!(drawn.contains("[n] no"), "{drawn}");
+    assert!(!dir.path().join("made.txt").exists(), "{drawn}");
+    // Nothing was remembered: a job in the folder still stops.
+    assert!(!dir
+        .path()
+        .join(".config")
+        .join("acton-ai")
+        .join("agreed-project-configs")
+        .exists());
+    let job = acton(dir.path(), &["run-job", "work"], false).await;
+    assert_eq!(job.status.code(), Some(4), "{job:?}");
+}
+
+/// The person agrees to the text they were shown. A file that reads
+/// otherwise by the time it is loaded is not used, and the yes does not
+/// carry over to it.
+#[tokio::test]
+async fn a_file_swapped_while_the_question_is_up_is_not_used() {
+    let (drawn, dir, server) = chatted(Answer::YesToAFileThatChanged).await;
+
+    assert!(
+        drawn.contains("changed while you were answering"),
+        "{drawn}"
+    );
+    assert!(server.requests().is_empty(), "{drawn}");
+    assert!(!dir.path().join("made.txt").exists());
+    // The text that was shown is what was remembered, so the swapped file
+    // is still not agreed to.
+    let job = acton(dir.path(), &["run-job", "work"], false).await;
+    assert_eq!(job.status.code(), Some(4), "{job:?}");
+    assert!(
+        String::from_utf8_lossy(&job.stderr).contains("without asking you: *"),
+        "{job:?}"
+    );
 }
