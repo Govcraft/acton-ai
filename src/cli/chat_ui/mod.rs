@@ -39,7 +39,7 @@ use acton_reactive::prelude::*;
 use indicatif::ProgressBar;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
-use crate::cli::approval::{Answered, Approvals, Question};
+use crate::approval::desk::{Answered, Approvals, Question};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
@@ -1139,6 +1139,7 @@ async fn flush_new_messages(
         // What tools returned is stored as a run record stores it.
         answered: crate::config::redact::stored(answered, &known),
         note: None,
+        position: None,
     };
     crate::cli::chat_session::save_turn(ctx.store, turn)
         .await

@@ -1121,6 +1121,10 @@ pub struct SessionTurn {
     /// A turn that added no message, because it was stopped or failed, can
     /// still carry one.
     pub note: Option<TurnNote>,
+    /// How many messages the conversation holds before this turn, for a
+    /// turn that must not be saved anywhere else. See
+    /// [`starting_at`](Self::starting_at).
+    pub position: Option<usize>,
 }
 
 impl SessionTurn {
@@ -1140,6 +1144,7 @@ impl SessionTurn {
             compactions: Vec::new(),
             answered,
             note: None,
+            position: None,
         }
     }
 
@@ -1154,6 +1159,31 @@ impl SessionTurn {
     #[must_use]
     pub fn with_note(mut self, note: TurnNote) -> Self {
         self.note = Some(note);
+        self
+    }
+
+    /// Saves the turn only where the conversation holds `position` messages.
+    ///
+    /// A caller that stops waiting for a save does not know whether it was
+    /// written, and it may still be written later. Sent again without a
+    /// position, the turn could then be stored twice. With one, the store
+    /// refuses the copy that comes second
+    /// ([`PersistenceErrorKind::TurnOutOfPlace`]) and says how many
+    /// messages it holds, which tells the caller what it has to send.
+    ///
+    /// The first position is the
+    /// [`message_count`](SessionInfo::message_count) of the session as it
+    /// was opened. Each saved turn moves it on by the [`rows`](Self::rows)
+    /// the turn added.
+    ///
+    /// A turn that adds no message leaves the position where it is, so this
+    /// cannot tell a second copy of it. The store keeps one note for a turn
+    /// ID, and refuses the second copy for that.
+    ///
+    /// [`PersistenceErrorKind::TurnOutOfPlace`]: crate::memory::PersistenceErrorKind::TurnOutOfPlace
+    #[must_use]
+    pub const fn starting_at(mut self, position: usize) -> Self {
+        self.position = Some(position);
         self
     }
 
@@ -1205,8 +1235,10 @@ impl TurnNote {
 /// # Errors
 ///
 /// A busy error when another process holds the database for longer than
-/// [`BUSY_WAIT`], and otherwise the failure of the first row that could not
-/// be written. Nothing of the turn is kept in either case.
+/// [`BUSY_WAIT`]. An error with both numbers when the turn names a position
+/// and the conversation is somewhere else. Otherwise the failure of the
+/// first row that could not be written. Nothing of the turn is kept in any
+/// of these cases.
 pub async fn save_session_turn(
     conn: &Connection,
     turn: &SessionTurn,
@@ -1240,6 +1272,15 @@ pub async fn save_session_turn(
         .await
         .map_err(failed)?;
 
+    // Read under the write lock, so nothing is added between the count and
+    // the rows that follow.
+    if let Some(expected) = turn.position {
+        let found = count_messages(&work, &turn.conversation_id).await?;
+        if found != expected {
+            return Err(PersistenceError::turn_out_of_place(expected, found));
+        }
+    }
+
     for message in &turn.asked {
         insert_message(&work, &turn.conversation_id, message, None).await?;
     }
@@ -1271,6 +1312,27 @@ pub async fn save_session_turn(
 
     work.commit().await.map_err(failed)?;
     Ok(turn.rows())
+}
+
+/// How many messages a conversation holds, summaries included.
+async fn count_messages(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<usize, PersistenceError> {
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+            [conversation_id.to_string()],
+        )
+        .await
+        .map_err(failed("count_messages"))?;
+    let count = match rows.next().await.map_err(failed("count_messages"))? {
+        Some(row) => row
+            .get::<i64>(0)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?,
+        None => 0,
+    };
+    Ok(usize::try_from(count).unwrap_or_default())
 }
 
 /// The notes of a conversation's turns, in the order the turns were saved.
@@ -4119,6 +4181,7 @@ CREATE TABLE IF NOT EXISTS sessions (
                 .collect(),
             answered: answered.map(Message::assistant).into_iter().collect(),
             note: None,
+            position: None,
         }
     }
 

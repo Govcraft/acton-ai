@@ -320,6 +320,30 @@ async fn a_session_that_cannot_be_locked_can_still_be_used_and_deleted() {
     fixture.stop().await;
 }
 
+/// A session is claimed before it is created. One that never was leaves an
+/// empty file, which the next store to start removes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_starts_clears_the_locks_of_sessions_that_never_were() {
+    let mut fixture = Fixture::new().await;
+    let config = fixture.config();
+    let first = fixture.store(config.clone()).await;
+    for name in ["saved", "typo", "open"] {
+        assert_eq!(claim(&first, name).await, SessionClaim::Held);
+    }
+    create(&first, "saved").await;
+    release(&first, "saved").await;
+    release(&first, "typo").await;
+
+    let second = fixture.store(config).await;
+
+    assert!(fixture.lock_file("saved").exists());
+    assert!(!fixture.lock_file("typo").exists());
+    // Claimed and not created yet: it is still the first store's.
+    assert_eq!(claim(&second, "open").await, SessionClaim::OpenElsewhere);
+    fixture.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_with_no_database_claims_nothing() {
     let mut fixture = Fixture::new().await;

@@ -85,6 +85,7 @@ pub mod error;
 pub mod extract;
 pub mod facade;
 pub mod fips;
+pub mod first_model;
 pub mod instructions;
 pub mod introspection;
 pub mod launch;

@@ -17,6 +17,17 @@ New, for an application that asks a person before it uses a file somebody else w
 - `AgentInstructions::keeping` drops the layers a person left out.
 - `TurnOptions::context_sources` names the files a turn was told of in the audit trail.
 
+## Approvals
+
+**Breaking.** The approval desk moved from `acton_ai::cli::approval` to `acton_ai::approval::desk`, for any front end. Its types keep their names:
+
+- `ApprovalRules` and `Question` are `#[non_exhaustive]`. Build rules with `ApprovalRules::new(mode)` and `preapprove(names)`.
+- `Approvals::open` is gone. Pass the approvals to `SafeDefaults::ask_through(&approvals)`, and launch opens the desk.
+- `Approvals::set_mode` is gone. Change `cli.approval` with `ActonAI::change_settings`. The desk follows the configuration while the runtime runs.
+- A `ToolInvocation` has a `conversation`: the one the call came from, also through delegations.
+
+New: `Approvals::staff_while` refuses what is open when the person leaves, `never_unasked` asks where the mode is `auto`, and `CallAnswered` is broadcast with who decided each call. See [The approval desk](/docs/tools-and-streaming#the-approval-desk).
+
 ## Project memory
 
 Facts about projects move out of the sessions database into a file of their own, `project-memory.db`, which every application of one person can share. They are copied with their history the first time 0.44 uses memory, and the old copy stays for a 0.43 that still uses it. Nothing needs to be done by hand. See [Where facts are kept](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#where-facts-are-kept). The schema of the sessions database is unchanged.
@@ -67,9 +78,29 @@ if let Some(news) = memory.ask(NewsForTurn).await?.result? {
 - `WhatWasTold` gives the text for the system prompt, and the facts in it as data.
 - `NewsForTurn` gives what others changed since the model last heard. `MemoryNews` has the text for the model and lists of the facts that were saved, changed and forgotten, for your own words to the person.
 - When you open a saved conversation again, pass its history through `told.resume(history)`. News from last time then gives way to the list in the new prompt.
-- `LookUpCall` gives the fact that a call to `memory_update` or `memory_forget` names, to show when you ask the person about the call. If the error's `refuses_the_call()` is true, refuse the call with that error's text and ask nobody.
+- `LookUpCall` gives the fact that a call to `memory_update` or `memory_forget` names, to show when you ask the person about the call. If the error's `refuses_the_call()` is true, refuse the call with that error's text and ask nobody. The library's approval desk does all of this once you call `Approvals::show_facts_of(&memory)`.
 - `ConversationCleared` says that the model has forgotten everything but its system prompt.
 - `FactWatch::start` sends a `ProjectMemoryChanged` with the project's facts to an actor of yours, at once and within about two seconds of a change, also one that another application made. Stop it when nobody looks.
+
+## Saved sessions
+
+**Breaking.** `PersistenceConfig` has a new public field, `session_locks`. Code that lists every field has to name it. `PersistenceConfig::new` and `Default` do not change.
+
+A `MemoryStore` says who may write to a session. Send `ClaimSession` before you read a session you are going to write to, and `ReleaseSession` when you are done:
+
+- `Held` and `HeldHere`: this store has the session, and no other program gets it.
+- `OpenElsewhere`: another program has it. Read nothing and write nothing.
+- `Unprotected`: the lock could not be taken, for example because the file system has none. You can go on, but say so to the person.
+
+`DeleteSession` refuses a session that another store has claimed. The error's `is_session_open_elsewhere()` is then true.
+
+Programs that share a database share its claims, because the locks are in `session-locks` beside it. Name another folder with `with_session_locks` only for a database that no other program uses.
+
+New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
+
+## Setting up a first model
+
+New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
 
 ## Commands and other notes in saved chats
 
