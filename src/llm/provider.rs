@@ -1325,7 +1325,7 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
         .await;
 }
 
-/// Broadcasts what a completed request cost.
+/// Broadcasts what a request that is over cost.
 ///
 /// Published unconditionally: the message is tiny, and with no subscriber a
 /// broadcast is a no-op. Whether anything tallies it is decided by the
@@ -1344,38 +1344,76 @@ async fn report_usage(ctx: &DispatchContext, request: &LLMRequest, usage: Usage,
     ctx.broker.broadcast(report).await;
 }
 
-/// What to count for a request that was answered: the provider's figures,
-/// or an estimate when it sent none.
+/// What a request brought back, as far as an estimate of its cost needs to
+/// know.
+#[derive(Default)]
+struct CameBack<'a> {
+    /// The answer's text.
+    text: &'a str,
+    /// How many bytes of reasoning arrived.
+    reasoning_bytes: usize,
+    /// The tool calls the model made.
+    tool_calls: &'a [crate::messages::ToolCall],
+    /// The provider answered with an error, or the request never left.
+    refused: bool,
+}
+
+impl CameBack<'_> {
+    /// The size of everything the model wrote, in bytes.
+    fn bytes(&self) -> usize {
+        let calls = if self.tool_calls.is_empty() {
+            0
+        } else {
+            serde_json::to_vec(self.tool_calls).map_or(0, |json| json.len())
+        };
+        self.text
+            .len()
+            .saturating_add(self.reasoning_bytes)
+            .saturating_add(calls)
+    }
+}
+
+/// What to count for a request that is over: the provider's figures, or an
+/// estimate when it sent none.
 ///
-/// Some servers report no usage, most often when streaming. Counting such
-/// a request as nothing leaves a cap that never fills, which is worse than
-/// one that is a little off. The estimate is one token for every three
-/// bytes of the request and of what came back, the same rule the budget
-/// uses to set a request's worst case aside, and it overstates most text.
+/// Some servers report no usage, most often when streaming, and no server
+/// reports any for a request that was cancelled, timed out or lost its
+/// connection. Counting such a request as nothing leaves a cap that never
+/// fills, which is worse than one that is a little off. The estimate is one
+/// token for every three bytes of the request and of what came back, the
+/// same rule the budget uses to set a request's worst case aside, and it
+/// overstates most text.
 ///
-/// Nothing is estimated for a request that brought nothing back: one the
-/// server refused used no tokens.
+/// Nothing is estimated for a request the provider refused before it wrote
+/// anything, or one that never left: neither used any tokens.
 fn usage_or_estimate(
     request: &LLMRequest,
     reported: Usage,
-    text: &str,
-    tool_calls: &[crate::messages::ToolCall],
+    came_back: &CameBack<'_>,
 ) -> (Usage, bool) {
-    if !reported.is_empty() || (text.is_empty() && tool_calls.is_empty()) {
+    let bytes = came_back.bytes();
+    if !reported.is_empty() || (bytes == 0 && came_back.refused) {
         return (reported, false);
     }
-    let calls = if tool_calls.is_empty() {
-        0
-    } else {
-        serde_json::to_vec(tool_calls).map_or(0, |json| json.len())
-    };
-    let output_bytes = text.len().saturating_add(calls);
     let estimate = Usage {
         input_tokens: crate::prompt::counted_input_estimate(request),
-        output_tokens: u64::try_from(output_bytes.div_ceil(3)).unwrap_or(u64::MAX),
+        output_tokens: u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX),
         ..Usage::default()
     };
     (estimate, true)
+}
+
+/// Closes the books on a request that ended before any answer arrived.
+///
+/// When the provider may have received it and worked on it, the request is
+/// counted by estimate. One that was refused or never left is not counted.
+async fn settle_unanswered(ctx: &DispatchContext, request: &LLMRequest, outcome: RoundOutcome) {
+    if outcome == RoundOutcome::Unknown {
+        let (counted, estimated) =
+            usage_or_estimate(request, Usage::default(), &CameBack::default());
+        report_usage(ctx, request, counted, estimated).await;
+    }
+    settle_round(&ctx.broker, &request.correlation_id, outcome).await;
 }
 
 /// Everything a dispatched request needs to report back to the actor system.
@@ -1502,9 +1540,10 @@ async fn settle_round(broker: &ActorHandle, correlation_id: &CorrelationId, outc
 /// connection that could not be made, because then nothing was sent. A
 /// timeout or a connection lost after the request went out says nothing
 /// either way: the provider may have received it and worked on it. So does
-/// a client that panicked, which may have sent the request first.
+/// a client that panicked, which may have sent the request first, and a
+/// provider that stopped while the request was under way.
 fn outcome_of_failure(error: &LLMError) -> RoundOutcome {
-    if error.never_sent() {
+    if error.never_sent() && error.kind != acton_llm::LLMErrorKind::ShuttingDown {
         return RoundOutcome::NotServed;
     }
     match error.kind {
@@ -1891,6 +1930,9 @@ async fn process_streaming_request(
             let mut sign_in_required = false;
             let mut reasoning_state = None;
             let mut was_cancelled = false;
+            // For an estimate of what the round cost, should one be needed.
+            let mut reasoning_bytes = 0usize;
+            let mut refused = false;
 
             // Taken once per round and cleared by the first token, which is
             // what keeps a long stream from re-recording on every chunk.
@@ -1908,7 +1950,10 @@ async fn process_streaming_request(
                             }
                             // Reasoning is available from the direct client.
                             // Keep it out of answer broadcasts and history.
-                            LLMStreamEvent::Reasoning { .. } => {}
+                            // Only its size is noted.
+                            LLMStreamEvent::Reasoning { text } => {
+                                reasoning_bytes = reasoning_bytes.saturating_add(text.len());
+                            }
                             // Kept for the next request of the turn, and
                             // told to nobody but whoever runs the turn.
                             LLMStreamEvent::ReasoningState { state } => {
@@ -1975,6 +2020,7 @@ async fn process_streaming_request(
                                 if in_band_error_is_transient(&error_type) {
                                     transient_error = Some(format!("{error_type}: {message}"));
                                 }
+                                refused = true;
                                 stop_reason = StopReason::Error;
                                 break;
                             }
@@ -2011,6 +2057,7 @@ async fn process_streaming_request(
                         .then_some(reason);
                         told = ctx.failure_reason(&e);
                         sign_in_required = needs_sign_in(&e);
+                        refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
                         stop_reason = StopReason::Error;
                         break;
                     }
@@ -2036,8 +2083,16 @@ async fn process_streaming_request(
             // a caller that asks what its request cost gets an answer that
             // includes it. The caller walking away is no evidence for or
             // against the provider, so the breaker hears nothing about it.
-            let (counted, estimated) =
-                usage_or_estimate(request, usage, &accumulated_text, &tool_calls);
+            let (counted, estimated) = usage_or_estimate(
+                request,
+                usage,
+                &CameBack {
+                    text: &accumulated_text,
+                    reasoning_bytes,
+                    tool_calls: &tool_calls,
+                    refused,
+                },
+            );
             report_usage(ctx, request, counted, estimated).await;
             // A stream that was cut short may be billed for more than it
             // reported, so only a clean end counts as a known cost.
@@ -2082,7 +2137,7 @@ async fn process_streaming_request(
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
             // It was sent. Whether the provider worked on it is not known.
-            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
+            settle_unanswered(ctx, request, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -2111,7 +2166,7 @@ async fn process_streaming_request(
             // caller-side re-dispatch exists only for streams that died after
             // they started.
             if !will_retry {
-                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
+                settle_unanswered(ctx, request, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
@@ -2151,8 +2206,16 @@ async fn process_non_streaming_request(
                 .filter(|state| reasoning_is_wanted(state, stop_reason));
 
             // Settled before the round ends, as for a streamed one.
-            let (counted, estimated) =
-                usage_or_estimate(request, usage, &response.content, &response.tool_calls);
+            let (counted, estimated) = usage_or_estimate(
+                request,
+                usage,
+                &CameBack {
+                    text: &response.content,
+                    reasoning_bytes: response.reasoning.as_ref().map_or(0, String::len),
+                    tool_calls: &response.tool_calls,
+                    refused: false,
+                },
+            );
             report_usage(ctx, request, counted, estimated).await;
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
             ctx.provider.send(RequestOutcome { succeeded: true }).await;
@@ -2191,7 +2254,7 @@ async fn process_non_streaming_request(
         Err(Halted::Cancelled) => {
             tracing::debug!(correlation_id = %correlation_id, "Request cancelled");
             // It was sent. Whether the provider worked on it is not known.
-            settle_round(broker, correlation_id, RoundOutcome::Unknown).await;
+            settle_unanswered(ctx, request, RoundOutcome::Unknown).await;
             broker
                 .broadcast(failed_round(correlation_id.clone(), ctx.model.clone()))
                 .await;
@@ -2207,7 +2270,7 @@ async fn process_non_streaming_request(
             let will_retry = e.retry_after().is_some();
             report_failure(ctx, request, &e).await;
             if !will_retry {
-                settle_round(broker, correlation_id, outcome_of_failure(&e)).await;
+                settle_unanswered(ctx, request, outcome_of_failure(&e)).await;
                 broker
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
@@ -2250,7 +2313,7 @@ mod tests {
             ..Usage::default()
         };
         assert_eq!(
-            usage_or_estimate(&request, reported, "hi", &[]),
+            usage_or_estimate(&request, reported, &text("hi")),
             (reported, false)
         );
     }
@@ -2258,7 +2321,8 @@ mod tests {
     #[test]
     fn an_answer_with_no_usage_is_counted_by_estimate() {
         let request = LLMRequest::simple("hello");
-        let (usage, estimated) = usage_or_estimate(&request, Usage::default(), "twelve bytes", &[]);
+        let (usage, estimated) =
+            usage_or_estimate(&request, Usage::default(), &text("twelve bytes"));
         assert!(estimated);
         assert_eq!(usage.output_tokens, 4, "one token for every three bytes");
         assert_eq!(
@@ -2285,8 +2349,8 @@ mod tests {
             .build();
 
         let (usage, estimated) =
-            usage_or_estimate(&with_picture, Usage::default(), "A square.", &[]);
-        let (plain, _) = usage_or_estimate(&without, Usage::default(), "A square.", &[]);
+            usage_or_estimate(&with_picture, Usage::default(), &text("A square."));
+        let (plain, _) = usage_or_estimate(&without, Usage::default(), &text("A square."));
 
         assert!(estimated);
         let image_tokens = u64::try_from(acton_llm::DEFAULT_IMAGE_TOKENS).unwrap();
@@ -2311,19 +2375,59 @@ mod tests {
             name: "read_file".to_string(),
             arguments: serde_json::json!({"path": "a.txt"}),
         };
-        let (usage, estimated) = usage_or_estimate(&request, Usage::default(), "", &[call]);
+        let (usage, estimated) = usage_or_estimate(
+            &request,
+            Usage::default(),
+            &CameBack {
+                tool_calls: &[call],
+                ..CameBack::default()
+            },
+        );
         assert!(estimated);
         assert!(usage.output_tokens > 0);
     }
 
     #[test]
-    fn a_request_that_brought_nothing_back_is_not_estimated() {
+    fn reasoning_with_no_answer_yet_is_counted_by_estimate() {
         let request = LLMRequest::simple("hello");
+        let (usage, estimated) = usage_or_estimate(
+            &request,
+            Usage::default(),
+            &CameBack {
+                reasoning_bytes: 30,
+                ..CameBack::default()
+            },
+        );
+        assert!(estimated);
+        assert_eq!(usage.output_tokens, 10);
+        assert!(usage.input_tokens > 0);
+    }
+
+    #[test]
+    fn a_request_that_brought_nothing_back_counts_only_when_it_may_have_been_worked_on() {
+        let request = LLMRequest::simple("hello");
+        let (usage, estimated) =
+            usage_or_estimate(&request, Usage::default(), &CameBack::default());
+        assert!(estimated && usage.input_tokens > 0);
+        assert_eq!(usage.output_tokens, 0);
+
+        let refused = CameBack {
+            refused: true,
+            ..CameBack::default()
+        };
         assert_eq!(
-            usage_or_estimate(&request, Usage::default(), "", &[]),
+            usage_or_estimate(&request, Usage::default(), &refused),
             (Usage::default(), false)
         );
     }
+
+    fn text(text: &str) -> CameBack<'_> {
+        CameBack {
+            text,
+            ..CameBack::default()
+        }
+    }
+
     use super::*;
     use crate::actor_host::ActorHost;
     use crate::llm::{OpenAIClient, RateLimitConfig};
@@ -2951,6 +3055,11 @@ mod tests {
         // books must not call it free.
         assert_eq!(
             outcome_of_failure(&LLMError::client_panicked("a bug")),
+            RoundOutcome::Unknown
+        );
+        // The provider went away while the request was under way.
+        assert_eq!(
+            outcome_of_failure(&LLMError::shutting_down()),
             RoundOutcome::Unknown
         );
         // An error the provider answered with still cost nothing.
