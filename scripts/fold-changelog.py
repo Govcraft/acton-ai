@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Fold the entries in changelog.d/ into CHANGELOG.md.
+"""Fold the entries in changelog.d/ into CHANGELOG.md and the upgrade guide.
 
-A pull request does not edit CHANGELOG.md: every pull request would change
-the same lines, and each merge would then conflict with all the others. It
-adds changelog.d/<PR number>.md, and this script moves those entries into
-the changelog when a release is prepared. See changelog.d/README.md.
+A pull request does not edit CHANGELOG.md or the upgrade guide: every pull
+request would change the same lines, and each merge would then conflict with
+all the others. It adds changelog.d/<PR number>.md for the changelog and
+changelog.d/<PR number>.guide.md for the guide, and this script moves them
+to their places when a release is prepared. See changelog.d/README.md.
 
     scripts/fold-changelog.py --check            entries are well formed
     scripts/fold-changelog.py                    fold into "## Unreleased"
@@ -39,7 +40,8 @@ SECTIONS = [
     "Internal",
 ]
 
-NAME = re.compile(r"^[0-9]+(-[a-z0-9]+)*\.md$")
+NAME = re.compile(r"^[0-9]+(-[a-z0-9]+)*(\.guide)?\.md$")
+GUIDE_SUFFIX = ".guide.md"
 
 
 class Problem(Exception):
@@ -47,7 +49,7 @@ class Problem(Exception):
 
 
 def entry_files():
-    """The entry files, lowest pull request number first."""
+    """The entry files of both kinds, lowest pull request number first."""
     if not ENTRIES.is_dir():
         return []
     files = [p for p in ENTRIES.iterdir() if p.name != "README.md"]
@@ -55,7 +57,7 @@ def entry_files():
         if not path.is_file() or not NAME.match(path.name):
             raise Problem(
                 f"{rel(path)}: name an entry file after its pull request, "
-                "such as 96.md or 96-windows.md"
+                "such as 96.md, 96-windows.md or 96.guide.md"
             )
     return sorted(files, key=lambda p: (int(p.name.split(".")[0].split("-")[0]), p.name))
 
@@ -105,7 +107,7 @@ def read_entry(path):
 
 def read_all():
     """Returns ({section: [text, ...]}, [files])."""
-    files = entry_files()
+    files = [p for p in entry_files() if not p.name.endswith(GUIDE_SUFFIX)]
     merged = {}
     for path in files:
         for section, text in read_entry(path).items():
@@ -175,8 +177,116 @@ def body_sections(body):
     return [m.group(1) for m in (re.match(r"^### (.+?)\s*$", l) for l in body) if m]
 
 
+def guide_path():
+    """The upgrade guide of the version in Cargo.toml."""
+    manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.', manifest, re.MULTILINE)
+    if not match:
+        raise Problem("Cargo.toml has no version to find the upgrade guide by")
+    page = f"upgrading-to-{match.group(1)}-{match.group(2)}"
+    return ROOT / "docs" / "src" / "app" / "docs" / page / "page.md"
+
+
+def split_at(lines, level):
+    """Splits `lines` at the headings of `level`, such as "## ".
+
+    Returns (lines before the first one, [[heading, following lines], ...]).
+    A line inside a fenced code block is no heading.
+    """
+    before, parts, fence = [], [], None
+    for line in lines:
+        mark = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if mark and fence is None:
+            fence = mark.group(1)
+        elif mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+            fence = None
+        elif fence is None and line.startswith(level):
+            parts.append([line.rstrip(), []])
+            continue
+        (parts[-1][1] if parts else before).append(line)
+    return before, parts
+
+
+def title(heading):
+    """What a heading is found and sorted by."""
+    return heading.lstrip("#").replace("`", "").strip().casefold()
+
+
+def read_guide_entry(path):
+    """Returns [[heading, lines], ...] for one file of guide sections."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    before, sections = split_at(lines, "## ")
+    if any(l.strip() for l in before) or not sections:
+        raise Problem(
+            f"{rel(path)}: start the file with the heading of a section of "
+            "the upgrade guide, such as '## Saved sessions'"
+        )
+    seen = set()
+    for heading, body in sections:
+        if not title(heading):
+            raise Problem(f"{rel(path)}: a '## ' heading has no text")
+        if title(heading) in seen:
+            raise Problem(f"{rel(path)}: '{heading}' appears twice")
+        seen.add(title(heading))
+        if not any(l.strip() for l in body):
+            raise Problem(f"{rel(path)}: '{heading}' has nothing under it")
+        if split_at(body, "# ")[1]:
+            raise Problem(f"{rel(path)}: '# ' is the page's own title; use '## '")
+    return sections
+
+
+def joined(*blocks):
+    """The blocks of lines that hold text, with one empty line between."""
+    texts = ["\n".join(b).strip("\n") for b in blocks]
+    return "\n\n".join(t for t in texts if t.strip()).splitlines()
+
+
+def fold_into_guide(lines, sections):
+    """Adds `sections` to the guide's `lines`.
+
+    A new section goes after the last one whose title sorts before it. Text
+    for a section the guide has goes at the end of that section, but above
+    its '### ' parts, which it would otherwise become a part of.
+    """
+    before, guide = split_at(lines, "## ")
+    for heading, body in sections:
+        there = next((s for s in guide if title(s[0]) == title(heading)), None)
+        if there is None:
+            earlier = [i for i, s in enumerate(guide) if title(s[0]) < title(heading)]
+            guide.insert(earlier[-1] + 1 if earlier else 0, [heading, body])
+            continue
+        old, old_parts = split_at(there[1], "### ")
+        new, new_parts = split_at(body, "### ")
+        parts = [[h, *b] for h, b in old_parts + new_parts]
+        there[1] = joined(old, new, *parts)
+    out = joined(before)
+    for heading, body in guide:
+        out += ["", heading, ""] + joined(body)
+    return out
+
+
+def folded_guide():
+    """Returns (the guide's path, its new lines, [files]).
+
+    The path is `None` when no file holds a section for it.
+    """
+    files = [p for p in entry_files() if p.name.endswith(GUIDE_SUFFIX)]
+    sections = [s for path in files for s in read_guide_entry(path)]
+    if not files:
+        return None, [], []
+    path = guide_path()
+    if not path.is_file():
+        raise Problem(
+            f"{rel(files[0])}: there is no {rel(path)} to fold it into; add "
+            "the page with its title and introduction"
+        )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return path, fold_into_guide(lines, sections), files
+
+
 def fold(version):
     merged, files = read_all()
+    guide, guide_lines, guide_files = folded_guide()
     before, body, after = split_changelog()
     if version and any(l.startswith(f"## {version} ") or l == f"## {version}" for l in after):
         raise Problem(f"CHANGELOG.md already has a '## {version}' section")
@@ -188,16 +298,24 @@ def fold(version):
         today = datetime.date.today().isoformat()
         before = before + ["", f"## {version} - {today}"]
     CHANGELOG.write_text("\n".join(before + body + after) + "\n", encoding="utf-8")
-    for path in files:
+    if guide:
+        guide.write_text("\n".join(guide_lines) + "\n", encoding="utf-8")
+    for path in files + guide_files:
         path.unlink()
     print(f"Folded {len(files)} entry file(s) into CHANGELOG.md.")
+    if guide:
+        print(f"Folded {len(guide_files)} file(s) into {rel(guide)}.")
     if version:
         print(f"Unreleased is now {version}.")
 
 
 def check():
     _, files = read_all()
-    print(f"{len(files)} changelog entry file(s), all well formed.")
+    _, _, guide_files = folded_guide()
+    print(
+        f"{len(files)} changelog entry file(s) and {len(guide_files)} upgrade "
+        "guide file(s), all well formed."
+    )
 
 
 def check_release(version):
