@@ -436,3 +436,86 @@ async fn a_file_swapped_while_the_question_is_up_is_not_used() {
         "{job:?}"
     );
 }
+
+/// Looking runs nothing, so the listings work before the person has
+/// agreed: they leave the held settings out, as a run would, and name
+/// each one. A change still stops.
+#[tokio::test]
+async fn the_listings_work_before_agreement_and_mark_what_is_held() {
+    let server = MockServer::start(Vec::new()).await;
+    let dir = project(&server, LOOSENED);
+
+    for command in ["config", "settings"] {
+        let plain = acton(dir.path(), &[command], false).await;
+        assert!(plain.status.success(), "{command}: {plain:?}");
+        let said = String::from_utf8_lossy(&plain.stdout);
+        for expected in [
+            "Held back until you agree to ./acton-ai.toml",
+            "[sandbox] turns the sandbox off",
+            "[mcp_servers.build] starts a program at launch",
+            "--trust-project-config",
+        ] {
+            assert!(
+                said.contains(expected),
+                "{command}: missing {expected:?} in: {said}"
+            );
+        }
+
+        let json = acton(dir.path(), &["--json", command], false).await;
+        assert!(json.status.success(), "{command}: {json:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&json.stdout).expect("a JSON report");
+        let held: Vec<&str> = report["held_back"]
+            .as_array()
+            .expect("a list of what is held")
+            .iter()
+            .filter_map(|item| item["key"].as_str())
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "sandbox",
+                "tool_policy.allow",
+                "mcp_servers.build",
+                "providers.far"
+            ],
+            "{command}"
+        );
+        assert!(
+            report["held_back"][0]["does"]
+                .as_str()
+                .is_some_and(|does| does == "turns the sandbox off"),
+            "{report}"
+        );
+    }
+
+    // What is held is not shown as if it were in use.
+    let json = acton(dir.path(), &["--json", "config"], false).await;
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("a JSON report");
+    assert!(
+        report["config"]["providers"].get("far").is_none(),
+        "{report}"
+    );
+    assert!(
+        report["config"]["providers"].get("local").is_some(),
+        "{report}"
+    );
+
+    // A change is not a look.
+    let change = acton(dir.path(), &["settings", "set", "model", "other"], false).await;
+    assert_eq!(change.status.code(), Some(4), "{change:?}");
+    // Nothing was started by any of it.
+    assert!(!dir.path().join("mcp-ran.txt").exists());
+    assert!(server.requests().is_empty());
+
+    // A folder with nothing held lists as before, with an empty list.
+    let quiet = project(&server, "");
+    let json = acton(quiet.path(), &["--json", "config"], false).await;
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("a JSON report");
+    assert_eq!(report["held_back"], serde_json::json!([]));
+    let plain = acton(quiet.path(), &["settings"], false).await;
+    assert!(
+        !String::from_utf8_lossy(&plain.stdout).contains("Held back"),
+        "{plain:?}"
+    );
+}

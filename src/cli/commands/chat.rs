@@ -430,9 +430,10 @@ pub async fn execute<'a>(
         (None, _) => None,
     };
     let instructed = rt.system_prompt(&system);
-    let system_prompt = memory
-        .as_ref()
-        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
+    let system_prompt = memory.as_ref().map_or_else(
+        || instructed.clone(),
+        |memory| memory.after(&instructed, true),
+    );
 
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
@@ -789,6 +790,7 @@ pub async fn execute<'a>(
                     suggest: defaults.suggestions.unwrap_or(true),
                     again: Some(again.clone()),
                 },
+                memory: memory.is_some(),
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,
                     trust: &trust,

@@ -170,6 +170,9 @@ pub struct RunOptions<'a> {
     pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
+    /// Whether the chat has the tools that change project memory. An
+    /// answer that speaks of a change none of them made is then said so.
+    pub memory: bool,
 }
 
 /// Where `/case` keeps cases, and how.
@@ -365,6 +368,8 @@ pub async fn run(
         // nothing it could not show.
         records: _,
         cases: _,
+        // The line prompt adds nothing under an answer.
+        memory: _,
     } = options;
 
     let theme = Theme::resolve();

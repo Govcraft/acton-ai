@@ -540,7 +540,7 @@ impl JobPlan {
     pub(crate) fn system_prompt_sent(&self) -> String {
         let instructed = self.rt.system_prompt(&self.system_prompt);
         match &self.memory {
-            Some(memory) => memory.after(&instructed),
+            Some(memory) => memory.after(&instructed, false),
             None => instructed,
         }
     }

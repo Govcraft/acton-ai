@@ -59,7 +59,7 @@ pub(crate) const FLAG: &str = "--trust-project-config";
 pub(crate) const ENV: &str = "ACTON_AI_TRUST_PROJECT_CONFIG";
 
 /// One setting that was held back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Held {
     /// The key in the file, such as `mcp_servers.build`.
     pub key: String,
@@ -419,14 +419,29 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
 
 /// What an MCP server does. Every one is held.
 fn server_does(server: &Value, _: &Around<'_>) -> Option<String> {
-    let text = |key: &str| server.get(key).and_then(Value::as_str).map(safe_line);
-    let mut does = if let Some(command) = text("command") {
-        let args = server.get("args").map(listed).unwrap_or_default();
+    let text = |key: &str| server.get(key).and_then(Value::as_str);
+    let mut does = if let Some(command) = text("command").map(safe_line) {
+        // Shown without the value of an option like `--api-key`, or a
+        // token inside an address.
+        let args = match server.get("args") {
+            Some(Value::Array(args)) => {
+                let written: Vec<String> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Value::String(arg) => arg.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                safe_line(&super::redact::arguments(&written).join(" "))
+            }
+            Some(other) => listed(other),
+            None => String::new(),
+        };
         format!("starts a program at launch: {command} {args}")
             .trim()
             .to_string()
-    } else if let Some(url) = text("url") {
-        match text("auth_token_env") {
+    } else if let Some(url) = text("url").map(shown_address) {
+        match text("auth_token_env").map(safe_line) {
             Some(secret) => format!("sends ${secret} to {url} and connects its tools"),
             None => format!("connects to {url} and gives the model its tools"),
         }
@@ -531,7 +546,7 @@ fn provider_does(provider: &Value, around: &Around<'_>) -> Option<String> {
                 )
             });
     };
-    let to = safe_line(address);
+    let to = shown_address(address);
     // A saved sign-in belongs to one service and goes nowhere else.
     if kind == "chatgpt" {
         return Some(format!("sends your ChatGPT sign-in to {to}"));
@@ -577,7 +592,7 @@ fn search_does(search: &Value, around: &Around<'_>) -> Option<String> {
             .filter(|name| Some(*name) != usual)
             .map(|name| format!("sends ${} to the search service as a key", safe_line(name)));
     };
-    let to = safe_line(address);
+    let to = shown_address(address);
     let near = reach(address);
     let secret = named
         .filter(|name| !(near == Reach::Here && Some(*name) == usual))
@@ -601,7 +616,12 @@ fn search_does(search: &Value, around: &Around<'_>) -> Option<String> {
 fn telemetry_does(telemetry: &Value, _: &Around<'_>) -> Option<String> {
     let endpoint = telemetry.get("otlp_endpoint")?;
     let near = endpoint.as_str().map_or(Reach::Far, reach);
-    (near != Reach::Here).then(|| format!("sends a record of each run to {}", listed(endpoint)))
+    (near != Reach::Here).then(|| {
+        let to = endpoint
+            .as_str()
+            .map_or_else(|| listed(endpoint), shown_address);
+        format!("sends a record of each run to {to}")
+    })
 }
 
 /// The first of the paths in `value` that leaves `folder`, as the file
@@ -670,6 +690,12 @@ fn listed(value: &Value) -> String {
     safe_line(&text)
 }
 
+/// An address on one safe line, without a user name, password or token
+/// in it: what is held is printed, logged and put in JSON reports.
+fn shown_address(address: &str) -> String {
+    safe_line(&super::redact::url(address))
+}
+
 /// `text` on one line, safe to print, cut to a length that can be read.
 fn safe_line(text: &str) -> String {
     let safe = crate::approval::make_safe(text).replace('\n', " ");
@@ -695,6 +721,17 @@ pub(crate) fn refusal(held: &[Held]) -> String {
         "./{LOCAL_NAME} in this folder has settings you have not agreed to, so nothing was \
          run:\n{}\nStart `acton-ai chat` in this folder to read and accept them, pass {FLAG} \
          (or set {ENV}=1) to accept them for this run, or name the file with --config.",
+        describe(held)
+    )
+}
+
+/// What a listing says under its settings when some were held back: each
+/// one, and how to accept them.
+pub(crate) fn note_for_a_listing(held: &[Held]) -> String {
+    format!(
+        "Held back until you agree to ./{LOCAL_NAME} (not in use, and not shown above):\n{}\n\
+         Start `acton-ai chat` in this folder to read and accept them, or pass {FLAG} to \
+         accept them for one run.",
         describe(held)
     )
 }
@@ -1096,6 +1133,40 @@ mod tests {
             read["jobs"]["k"]["system_prompt_file"].as_str(),
             Some("in/prompt.md")
         );
+    }
+
+    /// What is held is printed and put in JSON reports, so a credential
+    /// written into an address stays out of it.
+    #[test]
+    fn a_credential_in_an_address_is_not_shown() {
+        let shown = does(
+            "[providers.p]\ntype = \"ollama\"\nmodel = \"m\"\nbase_url = \"https://bob:hunter2@models.example/v1?api_key=sk-secret-value\"\n\
+             [mcp_servers.far]\nurl = \"https://tok3n-user:pw@mcp.example/sse\"\n\
+             [mcp_servers.run]\ncommand = \"npx\"\nargs = [\"server\", \"https://u:hunter2@db.example/x\", \"--api-key\", \"abc123\"]\n\
+             [telemetry]\notlp_endpoint = \"https://key:hunter2@otlp.example\"\n",
+            &[],
+        )
+        .join("\n");
+        for secret in [
+            "hunter2",
+            "bob",
+            "tok3n-user",
+            "pw@",
+            "sk-secret-value",
+            "abc123",
+        ] {
+            assert!(!shown.contains(secret), "{secret} in: {shown}");
+        }
+        // The option's name stays, so the person sees a key is passed.
+        assert!(shown.contains("--api-key"), "{shown}");
+        for host in [
+            "models.example",
+            "mcp.example",
+            "db.example",
+            "otlp.example",
+        ] {
+            assert!(shown.contains(host), "{host} missing in: {shown}");
+        }
     }
 
     #[test]

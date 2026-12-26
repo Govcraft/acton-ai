@@ -9,7 +9,7 @@
 use crate::cli::chat_session::STORE_REPLY;
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
-use crate::memory::facts::{facts_for_prompt, prompt_fact_budget, PromptFacts};
+use crate::memory::facts::{facts_for_prompt, prompt_fact_budget, PromptFacts, PROMPT_FACTS_RULE};
 use crate::memory::{ContextWindow, Fact, ListFacts};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -96,13 +96,26 @@ impl ProjectMemory {
         }
     }
 
-    /// `base` with the facts after it.
+    /// What the system prompt gains: the facts, and for a run that can
+    /// change them the rule about doing so.
     #[must_use]
-    pub(crate) fn after(&self, base: &str) -> String {
-        if base.trim().is_empty() {
-            self.prompt.text.clone()
+    pub(crate) fn told(&self, writable: bool) -> String {
+        if writable {
+            format!("{}\n{PROMPT_FACTS_RULE}", self.prompt.text)
         } else {
-            format!("{base}\n\n{}", self.prompt.text)
+            self.prompt.text.clone()
+        }
+    }
+
+    /// `base` with the facts after it. `writable` says whether the run has
+    /// the tools that change them.
+    #[must_use]
+    pub(crate) fn after(&self, base: &str, writable: bool) -> String {
+        let told = self.told(writable);
+        if base.trim().is_empty() {
+            told
+        } else {
+            format!("{base}\n\n{told}")
         }
     }
 
@@ -142,7 +155,7 @@ impl ProjectMemory {
                 .map(ToString::to_string)
                 .collect(),
             omitted: self.prompt.omitted,
-            content_hash: blake3::hash(self.prompt.text.as_bytes())
+            content_hash: blake3::hash(self.told(writable).as_bytes())
                 .to_hex()
                 .to_string(),
             writable,
@@ -184,11 +197,11 @@ mod tests {
         let facts = [fact("Tests need cargo nextest")];
         let memory = ProjectMemory::of("/work/api".to_string(), &facts, Some(&window(32_000)));
 
-        let prompt = memory.after("Be brief.");
+        let prompt = memory.after("Be brief.", false);
 
         assert!(prompt.starts_with("Be brief.\n\n## Project memory\n"));
         assert!(prompt.ends_with("Tests need cargo nextest"));
-        assert_eq!(memory.after("  "), memory.prompt.text);
+        assert_eq!(memory.after("  ", false), memory.prompt.text);
         assert_eq!(memory.budget, 1_600);
     }
 
@@ -236,6 +249,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_run_that_can_change_the_facts_is_told_how_they_change() {
+        let facts = [fact("Tests need cargo nextest")];
+        let memory = ProjectMemory::of("/work/api".to_string(), &facts, Some(&window(32_000)));
+
+        // The rule follows the list it speaks of.
+        let chat = memory.after("Be brief.", true);
+        assert!(chat.ends_with(&format!("Tests need cargo nextest\n{PROMPT_FACTS_RULE}")));
+        assert_eq!(
+            memory.after("", true),
+            format!("{}\n{PROMPT_FACTS_RULE}", memory.prompt.text)
+        );
+        // A job is told the facts and has no memory tool to be sent to.
+        let job = memory.after("Be brief.", false);
+        assert!(!job.contains("memory_update"), "{job}");
+        // The fingerprint is of the text that was sent.
+        assert_ne!(
+            memory.used(true).content_hash,
+            memory.used(false).content_hash
+        );
+    }
+
+    #[test]
     fn the_run_record_names_the_facts_and_fingerprints_the_text() {
         let facts = [fact("One"), fact("Two")];
         let memory = ProjectMemory::of("/work/api".to_string(), &facts, None);
@@ -252,7 +287,7 @@ mod tests {
         assert!(!used.writable);
         // The same facts give the same fingerprint, and a change to one
         // gives another.
-        assert_eq!(memory.used(true).content_hash, used.content_hash);
+        assert_eq!(memory.used(false).content_hash, used.content_hash);
         let mut changed = facts.clone();
         changed[1].content = "Two, corrected".to_string();
         let other = ProjectMemory::of("/work/api".to_string(), &changed, None);
