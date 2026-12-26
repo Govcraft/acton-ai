@@ -17,8 +17,8 @@ use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::memory::fact_store::{ForgetFact, ListFacts, SaveFact, UpdateFact};
 use crate::memory::facts::{
-    find_fact, search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS,
-    MAX_FACT_TAGS,
+    find_fact, says_nearly_the_same, search_facts, Fact, FactAuthor, FactChange, FactError,
+    NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
 };
 use crate::memory::persistence::BUSY_WAIT;
 use crate::messages::ToolDefinition;
@@ -109,6 +109,47 @@ impl MemoryTools {
             .ok()?;
         find_fact(&held, reference).ok().cloned()
     }
+
+    /// The project's fact that says nearly what `content` says in other
+    /// words, when there is one. A fact with the very same text is not
+    /// one: the store answers that itself.
+    async fn says_nearly(&self, content: &str) -> Option<Fact> {
+        let request = ListFacts {
+            project: self.project.clone(),
+        };
+        let held = self
+            .store
+            .ask_with_timeout(request, STORE_REPLY)
+            .await
+            .ok()?
+            .result
+            .ok()?;
+        held.into_iter().find(|fact| {
+            !fact.content.eq_ignore_ascii_case(content.trim())
+                && says_nearly_the_same(&fact.content, content)
+        })
+    }
+}
+
+/// What `memory_save` answers when the fact was there word for word.
+const ALREADY_SAVED: &str = "already saved, nothing changed";
+
+/// What `memory_save` answers when a fact says nearly the same.
+const NEARLY_SAVED: &str = "not saved, this fact already says nearly the same";
+
+/// What the model is to do about it.
+const NEARLY_SAVED_NEXT: &str = "Nothing changed. If the new wording is better, call \
+                                 memory_update with this id. Otherwise tell the user it was \
+                                 already saved.";
+
+/// Whether a memory tool's answer says that it left the project's facts
+/// as they were.
+#[must_use]
+pub fn changed_nothing(answer: &Value) -> bool {
+    matches!(
+        answer["result"].as_str(),
+        Some(ALREADY_SAVED | NEARLY_SAVED)
+    )
 }
 
 // =============================================================================
@@ -212,6 +253,17 @@ impl ToolExecutorTrait for SaveTool {
         let tools = self.0.clone();
         Box::pin(async move {
             let args: SaveArgs = arguments(MEMORY_SAVE_TOOL, args)?;
+            // The same thing in other words would be a second fact. The
+            // one that is there is shown instead, for the model to correct
+            // if the new wording is the better one.
+            if let Some(near) = tools.says_nearly(&args.content).await {
+                let mut answer = told(&near);
+                if let Value::Object(map) = &mut answer {
+                    map.insert("result".to_string(), json!(NEARLY_SAVED));
+                    map.insert("next".to_string(), json!(NEARLY_SAVED_NEXT));
+                }
+                return Ok(answer);
+            }
             let request = SaveFact {
                 fact: NewFact {
                     project: tools.project.clone(),
@@ -235,7 +287,7 @@ impl ToolExecutorTrait for SaveTool {
                     json!(if saved.created {
                         "saved"
                     } else {
-                        "already saved, nothing changed"
+                        ALREADY_SAVED
                     }),
                 );
             }
@@ -671,6 +723,44 @@ mod tests {
         assert!(events.iter().all(|e| e.by == FactOrigin::Model));
         assert!(events.iter().all(|e| e.session.as_deref() == Some("api")));
         assert!(events.iter().all(|e| e.turn == Some(1)));
+
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saving_a_fact_in_other_words_points_at_the_one_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, mut runtime, store) = store_with_session(&dir).await;
+        let tool = SaveTool(tools(&store));
+
+        let first = tool
+            .execute(json!({ "content": "The user always tests with cargo nextest" }))
+            .await
+            .unwrap();
+        // What the live trial saw saved beside it in 7 of 10 chats.
+        let again = tool
+            .execute(json!({ "content": "We always test with cargo nextest" }))
+            .await
+            .unwrap();
+
+        assert_eq!(again["result"], NEARLY_SAVED);
+        assert_eq!(again["id"], first["id"]);
+        assert_eq!(again["content"], "The user always tests with cargo nextest");
+        assert!(changed_nothing(&again));
+        assert!(!changed_nothing(&first));
+
+        // Another fact about the same thing is still saved.
+        let other = tool
+            .execute(json!({ "content": "We never test with cargo test" }))
+            .await
+            .unwrap();
+        assert_eq!(other["result"], "saved");
+
+        let held = SearchTool(tools(&store))
+            .execute(Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(held["found"], 2);
 
         runtime.shutdown_all().await.unwrap();
     }

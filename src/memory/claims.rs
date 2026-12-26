@@ -34,7 +34,15 @@ pub fn claims_a_change_it_did_not_make(response: &CollectedResponse) -> bool {
             .iter()
             .any(|call| call.result.is_ok() && names(&call.name))
     };
-    if ran(&|name| MEMORY_WRITE_TOOLS.contains(&name)) {
+    // A save that found the fact already there ran, and changed nothing.
+    let changed_memory = response.tool_calls.iter().any(|call| {
+        MEMORY_WRITE_TOOLS.contains(&call.name.as_str())
+            && call
+                .result
+                .as_ref()
+                .is_ok_and(|answer| !crate::memory::changed_nothing(answer))
+    });
+    if changed_memory {
         return false;
     }
     // A turn that wrote a file or ran a command may well have "noted" or
@@ -218,6 +226,23 @@ mod tests {
         assert!(claims_a_change_it_did_not_make(&answer(
             said,
             vec![refused(MEMORY_SAVE_TOOL)]
+        )));
+    }
+
+    #[test]
+    fn a_save_that_found_the_fact_already_there_changed_nothing() {
+        // From the live trial: the save answered "already saved, nothing
+        // changed" and the model said it had updated the project memory.
+        let already = ExecutedToolCall::success(
+            "call_1",
+            MEMORY_SAVE_TOOL,
+            json!({}),
+            json!({ "result": "already saved, nothing changed" }),
+        );
+        let said = "I've updated the project memory.";
+        assert!(claims_a_change_it_did_not_make(&answer(
+            said,
+            vec![already]
         )));
     }
 
