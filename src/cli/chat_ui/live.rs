@@ -43,7 +43,7 @@ use crate::types::TurnId;
 
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
-use super::receipt::{Brief, Receipt, Spend};
+use super::receipt::{Brief, PlanUse, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
 use super::shell::{
@@ -280,6 +280,8 @@ struct TurnOver {
     brief: Option<Brief>,
     /// What has been spent, now that the turn has been paid for.
     spend: Option<Spend>,
+    /// What each ChatGPT plan has used, now that the turn is counted.
+    plans: Plans,
     /// The setup the turn was made with, in its short form, when the turn
     /// asked a model.
     setup: Option<String>,
@@ -300,6 +302,8 @@ struct Settled {
 #[acton_message]
 struct Spent {
     spend: Option<Spend>,
+    /// What each provider that is a ChatGPT plan has used.
+    plans: Plans,
 }
 
 impl Request for TurnOver {
@@ -592,6 +596,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             failure,
             brief,
             spend,
+            plans,
             setup,
             notes,
         } = ctx.message().clone();
@@ -602,6 +607,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             screen.recorded(brief);
         }
         screen.spent(spend);
+        screen.plans(plans);
         if setup.is_some() {
             screen.set_up(setup);
         }
@@ -613,7 +619,9 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(async move { reply.send(Settled { answers }).await })
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
-        actor.model.screen.spent(ctx.message().spend);
+        let Spent { spend, plans } = ctx.message().clone();
+        actor.model.screen.spent(spend);
+        actor.model.screen.plans(plans);
         actor.model.settle();
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
@@ -654,8 +662,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
                 let named = desk.models.iter().find(|(name, _)| name == provider);
                 named.map(|(_, model)| model.clone())
             });
+            // The row names a plan by the provider that answers.
+            if let Some(provider) = &changed.value {
+                actor.model.screen.provider_changed(provider.clone());
+            }
             if let Some(model) = model {
                 actor.model.screen.model_changed(model);
+            }
+            if changed.value.is_some() {
                 actor.model.settle();
             }
             return;
@@ -936,6 +950,7 @@ impl Chat<'_> {
         self.screen
             .send(Spent {
                 spend: self.spend().await,
+                plans: self.plans().await,
             })
             .await;
         loop {
@@ -1021,7 +1036,7 @@ impl Chat<'_> {
                         }
                     }
                     let lines = match &carried.receipt {
-                        Some(receipt) => receipt.lines(self.spend().await),
+                        Some(receipt) => receipt.lines(self.spend().await, &self.plans().await),
                         None if self.records.is_some() => {
                             vec![Line::dim("  No turn of this conversation is on record yet.")]
                         }
@@ -1258,6 +1273,7 @@ impl Chat<'_> {
                 failure,
                 brief: receipt.as_ref().map(Receipt::brief),
                 spend: self.spend().await,
+                plans: self.plans().await,
                 setup: setups.first().map(Setup::short),
                 notes,
             })
@@ -1510,6 +1526,7 @@ impl Chat<'_> {
         self.screen
             .send(Spent {
                 spend: self.spend().await,
+                plans: self.plans().await,
             })
             .await;
         match finished {
@@ -1775,6 +1792,24 @@ impl Chat<'_> {
     async fn spend(&self) -> Option<Spend> {
         self.ai.usage().await.ok()?.spend()
     }
+
+    /// What each provider that is a ChatGPT plan has used, for the status
+    /// row and the receipt. Empty when no provider is one, and when the
+    /// books cannot be read.
+    async fn plans(&self) -> Plans {
+        let plans: Vec<&str> = self
+            .ai
+            .provider_names()
+            .filter(|name| self.ai.uses_chatgpt_plan(name))
+            .collect();
+        if plans.is_empty() {
+            return Plans::new();
+        }
+        match self.ai.usage().await {
+            Ok(usage) => PlanUse::of(&usage, plans),
+            Err(_) => Plans::new(),
+        }
+    }
 }
 
 /// A line that says something was not done.
@@ -1971,6 +2006,7 @@ mod tests {
             failure: Vec::new(),
             brief: None,
             spend: None,
+            plans: Plans::new(),
             setup: None,
             notes: Vec::new(),
         }
@@ -2199,6 +2235,7 @@ mod tests {
                     spent_microusd: 310_000,
                     cap_microusd: Some(5_000_000),
                 }),
+                plans: Plans::new(),
                 setup: Some("rtbpvd".to_string()),
                 notes: Vec::new(),
             })

@@ -672,17 +672,33 @@ async fn login_with_a_token_cap_adds_the_plan_beside_a_dollar_budget_and_it_laun
     assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
 }
 
-/// `login chatgpt` at a terminal: the program runs under `script`, which
-/// gives it a terminal of its own, and each answer is typed once its
-/// question has been printed. Returns everything the terminal showed.
+/// `login chatgpt` at a terminal, with each answer typed once its question
+/// has been printed. Returns everything the terminal showed.
 #[cfg(target_os = "linux")]
 async fn login_at_a_terminal(dir: &Path, stand_in: &StandIn, answers: &[(&str, &str)]) -> String {
+    let typed: Vec<(&str, String)> = answers
+        .iter()
+        .map(|(question, answer)| (*question, format!("{answer}\n")))
+        .collect();
+    at_a_terminal(dir, stand_in, "login chatgpt --no-browser", true, &typed).await
+}
+
+/// The program at a terminal: it runs under `script`, which gives it a
+/// terminal of its own. With `signs_in`, the address it prints first is
+/// opened as a person would. Then each of `steps` waits for its words to
+/// be on the terminal and types its keys. Returns everything the terminal
+/// showed.
+#[cfg(target_os = "linux")]
+async fn at_a_terminal(
+    dir: &Path,
+    stand_in: &StandIn,
+    command: &str,
+    signs_in: bool,
+    steps: &[(&str, String)],
+) -> String {
     use tokio::io::AsyncWriteExt;
 
-    let program = format!(
-        "{} login chatgpt --no-browser",
-        env!("CARGO_BIN_EXE_acton-ai")
-    );
+    let program = format!("{} {command}", env!("CARGO_BIN_EXE_acton-ai"));
     let mut command = acton(dir, stand_in, &[]);
     let mut child = {
         let std = command.as_std_mut();
@@ -726,16 +742,18 @@ async fn login_at_a_terminal(dir: &Path, stand_in: &StandIn, answers: &[(&str, &
         }
     }
 
-    let start = until(&mut screen, &mut shown, 0, "http").await - "http".len();
-    let end = until(&mut screen, &mut shown, start, "\n").await;
-    browse(shown[start..end].trim()).await;
-
-    let mut from = end;
-    for (question, answer) in answers {
-        from = until(&mut screen, &mut shown, from, question).await;
-        keys.write_all(format!("{answer}\n").as_bytes())
+    let mut from = 0;
+    if signs_in {
+        let start = until(&mut screen, &mut shown, 0, "http").await - "http".len();
+        from = until(&mut screen, &mut shown, start, "\n").await;
+        browse(shown[start..from].trim()).await;
+    }
+    for (wanted, typed) in steps {
+        from = until(&mut screen, &mut shown, from, wanted).await;
+        keys.write_all(typed.as_bytes())
             .await
-            .expect("the answer is typed");
+            .expect("the keys are typed");
+        keys.flush().await.expect("the keys are sent");
     }
     let mut rest = String::new();
     screen
@@ -816,4 +834,43 @@ async fn at_a_terminal_an_empty_answer_about_the_cap_leaves_the_config_alone() {
         EVERY_QUESTION
     );
     assert!(saved(dir.path()).contains("access-"), "the sign-in stands");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_chat_on_the_plan_says_so_and_counts_its_tokens_against_the_cap() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+    let file = dir.path().join(PROJECT).join("acton-ai.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{config}\n[budget.provider_tokens]\nplan = 2000000\n"),
+    )
+    .unwrap();
+    let (output, said) = login(dir.path(), &stand_in, &["--no-setup"]).await;
+    assert!(output.status.success(), "{said}");
+
+    let shown = at_a_terminal(
+        dir.path(),
+        &stand_in,
+        "chat",
+        false,
+        &[
+            // The row under the box, before anything is asked.
+            ("ChatGPT plan · 0 of 2.0M tokens", "hello\r".to_string()),
+            ("recorded", "/receipt\r".to_string()),
+            ("counts against your plan's limits", "/quit\r".to_string()),
+        ],
+    )
+    .await;
+
+    assert!(shown.contains("Using your ChatGPT plan"), "{shown}");
+    assert!(shown.contains("chatgpt.com/settings/usage"), "{shown}");
+    assert!(
+        !shown.contains('$'),
+        "a plan is not shown in dollars:\n{shown}"
+    );
+    assert!(shown.contains("of your 2.0M token cap"), "{shown}");
+    assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
 }

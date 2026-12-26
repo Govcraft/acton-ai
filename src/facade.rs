@@ -689,7 +689,18 @@ impl ActonAI {
                 .get(name)
                 .map(|(window, source)| (window.config().max_tokens, *source)),
             reasoning_efforts: facts.reasoning_efforts.clone(),
+            uses_chatgpt_plan: facts.chatgpt_plan,
         })
+    }
+
+    /// Whether the provider `name` is a person's ChatGPT plan. `false` for
+    /// a name this runtime does not have.
+    #[must_use]
+    pub fn uses_chatgpt_plan(&self, name: &str) -> bool {
+        self.inner
+            .provider_facts
+            .get(name)
+            .is_some_and(|facts| facts.chatgpt_plan)
     }
 
     /// The sampling settings a request to `name` is sent with.
