@@ -13,72 +13,20 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::text::{Line, Tone};
+use crate::approval::{
+    fields_text, make_safe, question_fields, question_parts, ChangeKind, ChangeRow,
+};
 use crate::cli::approval::Answer;
 use crate::policy::ToolInvocation;
 
-/// Longest stretch of one argument shown before a question.
-const VALUE_MAX_CHARS: usize = 2000;
-
-/// How much of a cut argument is taken from its end. A command's last words
-/// can matter as much as its first, so both ends stay on screen.
-const TAIL_CHARS: usize = 500;
-
-/// The arguments that say what a call does, shown before the others.
-const LEADING: [&str; 3] = ["command", "path", "url"];
-
 /// What the person is shown: every argument of the call, by name.
 ///
-/// Nothing is left out because another argument looked more important. A
-/// file write shows what it writes as well as where, and a command shows
-/// the directory it runs in. A value too long to show whole keeps its start
-/// and its end and says how much of the middle is missing.
+/// The parts and their rules are the library's, in [`crate::approval`], so
+/// a window asks about the same call in the same words.
 #[must_use]
 pub(super) fn describe(invocation: &ToolInvocation) -> String {
-    let serde_json::Value::Object(fields) = &invocation.arguments else {
-        return shown(&invocation.arguments);
-    };
-    if fields.is_empty() {
-        return "(no arguments)".to_string();
-    }
-    let mut names: Vec<&String> = fields.keys().collect();
-    // Stable, so the rest stay in the order the map holds them.
-    names.sort_by_key(|name| !LEADING.contains(&name.as_str()));
-    names
-        .into_iter()
-        .map(|name| {
-            let name_shown = sanitize_block(name).replace('\n', " ");
-            let value = shown(&fields[name]);
-            if value.contains('\n') {
-                format!("{name_shown}:\n{value}")
-            } else {
-                format!("{name_shown}: {value}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    fields_text(&question_fields(invocation))
 }
-
-/// The most rows of a change shown before a question.
-const CHANGE_ROWS: usize = 80;
-
-/// How many of those rows are taken from the end of a longer change.
-const CHANGE_TAIL_ROWS: usize = 20;
-
-/// The longest `similar` may spend comparing the two texts of an edit. Past
-/// it the comparison is coarser, never wrong: every removed and every added
-/// line is still shown.
-const COMPARE_FOR: Duration = Duration::from_millis(200);
-
-/// The longest row of a change shown before a question. A minified file is
-/// one line, and must not fill the scrollback.
-const ROW_MAX_CHARS: usize = 400;
-
-/// How much of a cut row is taken from its end.
-const ROW_TAIL_CHARS: usize = 100;
-
-// The longest fact there can be fits a row, so a person who says yes to a
-// fact has read all of it. A limit raised past the row fails the build.
-const _: () = assert!(crate::memory::facts::MAX_FACT_CHARS <= ROW_MAX_CHARS);
 
 /// What the pinned chat shows before a question.
 pub(super) struct Shown {
@@ -91,157 +39,45 @@ pub(super) struct Shown {
 }
 
 /// The call's arguments, with the change a file edit or a file write would
-/// make drawn as a diff.
-///
-/// The rule of [`describe`] holds here too. Every argument is shown and the
-/// two texts of an edit line by line. A change with too many rows keeps its
-/// start and its end and says how many rows are missing, and so does a row
-/// that is too long.
+/// make drawn as a diff: a mark and a colour for what goes, comes and
+/// stays.
 #[must_use]
 pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
-    let plain = |text: String| -> Vec<Line> { text.lines().map(Line::plain).collect() };
-    let as_written = |invocation: &ToolInvocation| Shown {
-        rows: plain(describe(invocation)),
-        whole_edit: false,
-    };
-    let serde_json::Value::Object(fields) = &invocation.arguments else {
-        return as_written(invocation);
-    };
-    let text = |name: &str| fields.get(name).and_then(serde_json::Value::as_str);
-    let (change, drawn, edit): (Change, &[&str], bool) =
-        match (text("old_string"), text("new_string")) {
-            (Some(old), Some(new)) => (compared(old, new), &["old_string", "new_string"], true),
-            _ => match text("content") {
-                Some(content) => (compared("", content), &["content"], false),
-                None => return as_written(invocation),
-            },
+    let parts = question_parts(invocation);
+    let Some(change) = &parts.change else {
+        return Shown {
+            rows: parts.fields_text().lines().map(Line::plain).collect(),
+            whole_edit: false,
         };
-    let mut rest = fields.clone();
-    for name in drawn {
-        rest.remove(*name);
-    }
-    let mut rows = if rest.is_empty() {
+    };
+    let mut rows: Vec<Line> = if parts.fields.is_empty() {
         Vec::new()
     } else {
-        plain(describe(&ToolInvocation {
-            arguments: serde_json::Value::Object(rest),
-            ..invocation.clone()
-        }))
+        parts.fields_text().lines().map(Line::plain).collect()
     };
-    let whole_edit = edit && change.whole && change.rows.len() <= CHANGE_ROWS;
-    rows.extend(shortened(change.rows));
-    Shown { rows, whole_edit }
-}
-
-/// The rows of a change, and whether each is there in full.
-struct Change {
-    rows: Vec<Line>,
-    whole: bool,
-}
-
-/// Two texts line by line: what goes, what comes, and what stays between.
-fn compared(old: &str, new: &str) -> Change {
-    let (old, new) = (sanitize_block(old), sanitize_block(new));
-    let diff = similar::TextDiff::configure()
-        .timeout(COMPARE_FOR)
-        .diff_lines(&old, &new);
-    let mut whole = true;
-    let rows = diff
-        .iter_all_changes()
-        .map(|change| {
-            let (mark, tone) = match change.tag() {
-                similar::ChangeTag::Delete => ("- ", Tone::Bad),
-                similar::ChangeTag::Insert => ("+ ", Tone::Good),
-                similar::ChangeTag::Equal => ("  ", Tone::Dim),
-            };
-            let text = change.value();
-            let text = text.strip_suffix('\n').unwrap_or(text);
-            let mut line = Line::of(tone, mark);
-            match cut_row(text) {
-                None => line.push(tone, text),
-                Some((head, hidden, total, tail)) => {
-                    whole = false;
-                    line.push(tone, head);
-                    line.push(
-                        Tone::Busy,
-                        format!(" [... {hidden} of {total} characters not shown ...] "),
-                    );
-                    line.push(tone, tail);
-                }
-            }
-            line
-        })
-        .collect();
-    Change { rows, whole }
-}
-
-/// A row too long to show: its start, how many characters are left out of
-/// how many, and its end.
-fn cut_row(text: &str) -> Option<(String, usize, usize, String)> {
-    let total = text.chars().count();
-    if total <= ROW_MAX_CHARS {
-        return None;
+    rows.extend(change.rows.iter().map(drawn));
+    Shown {
+        rows,
+        whole_edit: change.is_edit && change.whole,
     }
-    let head = text.chars().take(ROW_MAX_CHARS - ROW_TAIL_CHARS).collect();
-    let tail = text.chars().skip(total - ROW_TAIL_CHARS).collect();
-    Some((head, total - ROW_MAX_CHARS, total, tail))
 }
 
-/// The rows of a change, or its start and its end around a row that says
-/// how many are not shown.
-fn shortened(mut rows: Vec<Line>) -> Vec<Line> {
-    if rows.len() <= CHANGE_ROWS {
-        return rows;
-    }
-    let total = rows.len();
-    let tail = rows.split_off(total - CHANGE_TAIL_ROWS);
-    rows.truncate(CHANGE_ROWS - CHANGE_TAIL_ROWS);
-    let hidden = total - CHANGE_ROWS;
-    rows.push(Line::of(
-        Tone::Busy,
-        format!("[... {hidden} of {total} lines not shown ...]"),
-    ));
-    rows.extend(tail);
-    rows
-}
-
-/// One argument's value as text: a string as written, anything else as JSON.
-fn shown(value: &serde_json::Value) -> String {
-    let text = match value {
-        serde_json::Value::String(text) => text.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+/// One row of a change as the terminal draws it.
+fn drawn(row: &ChangeRow) -> Line {
+    let (mark, tone) = match row.kind {
+        ChangeKind::Removed => ("- ", Tone::Bad),
+        ChangeKind::Added => ("+ ", Tone::Good),
+        ChangeKind::NotShown => return Line::of(Tone::Busy, row.text.clone()),
+        // `Kept`, and any kind added later, reads as context.
+        _ => ("  ", Tone::Dim),
     };
-    cut(&sanitize_block(&text))
-}
-
-/// Shortens a value that is too long to read at a prompt, and says so.
-fn cut(text: &str) -> String {
-    let total = text.chars().count();
-    if total <= VALUE_MAX_CHARS {
-        return text.to_string();
+    let mut line = Line::of(tone, mark);
+    line.push(tone, row.text.clone());
+    if let Some(cut) = &row.cut {
+        line.push(Tone::Busy, cut.note.clone());
+        line.push(tone, cut.tail.clone());
     }
-    let head: String = text.chars().take(VALUE_MAX_CHARS - TAIL_CHARS).collect();
-    let tail: String = text.chars().skip(total - TAIL_CHARS).collect();
-    let hidden = total - VALUE_MAX_CHARS;
-    format!("{head}\n[... {hidden} of {total} characters not shown ...]\n{tail}")
-}
-
-/// Removes anything that could make the terminal show a different call from
-/// the one being approved: control characters and Unicode direction
-/// overrides. Line breaks stay, because a multi-line command has to be read
-/// in full.
-fn sanitize_block(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\n' => '\n',
-            '\t' => ' ',
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                char::REPLACEMENT_CHARACTER
-            }
-            c => c,
-        })
-        .collect()
+    line
 }
 
 /// Shows one call on the controlling terminal and waits for a key.
@@ -250,7 +86,7 @@ fn sanitize_block(text: &str) -> String {
 /// its question down. The terminal is back in its normal mode by the time
 /// this returns, whichever way it ends.
 pub(super) async fn ask(invocation: &ToolInvocation, mut leash: watch::Receiver<()>) -> Answer {
-    let tool = sanitize_block(&invocation.tool_name).replace('\n', " ");
+    let tool = make_safe(&invocation.tool_name).replace('\n', " ");
     let preview = describe(invocation);
     // Tells the reading thread to give the terminal back. Set when the call
     // is abandoned, and when this future is dropped mid-question.
@@ -405,6 +241,7 @@ fn read_answer(tool: &str, preview: &str, stop: &AtomicBool) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::{CHANGE_ROWS, VALUE_MAX_CHARS};
     use crate::types::{CorrelationId, TurnId};
     use serde_json::json;
 

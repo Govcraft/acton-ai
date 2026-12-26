@@ -292,6 +292,38 @@ A tool that runs out of time is stopped, and the model is told so it can try som
 
 A tool that blocks its thread cannot be stopped. The turn moves on without it, and the tool keeps running until it returns.
 
+## Safe defaults in one call
+
+The `acton-ai` command line is safe to point at a project because of three defaults: tools confined to a workspace, shell commands and file writes in a sandbox that starts there, and a yes from a person before a call that can change something. An application gets the same three, in the same order, from one builder call:
+
+```rust
+use acton_ai::prelude::*;
+use acton_ai::safe_defaults::SafeDefaults;
+
+let config = acton_ai::config::load()?;
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .with_safe_defaults(
+        config,
+        SafeDefaults::new("/path/to/project").ask(|call| async move {
+            // Show the call to a person and wait for the answer.
+            ApprovalDecision::deny(acton_ai::approval::refusal::declined(&call.tool_name))
+        }),
+    )?
+    .launch()
+    .await?;
+```
+
+It applies the configuration, sets the workspace, turns on `safe_defaults::default_sandbox()` when the file has no `[sandbox]` section (on Unix), installs the approval hook unless `[tool_policy]` has an `allow` list, and adds the built-in tools. Without `ask`, a call that can change something is refused and the model is told why. `approve_everything()` lets every call run, and `builtin_tools([...])` offers only the named tools.
+
+### Asking about a call
+
+The hook from `ask` is given every call. `acton_ai::approval` has the parts that are the same in a terminal and a window:
+
+- `needs_approval(tool_name)` is false only for tools that read, compute, or talk to the runtime itself.
+- `question_parts(&call)` returns every argument as a labelled field, `command`, `path` and `url` first. For a file edit or a file write it also returns the change as rows that are removed, added or kept. All of the model's text has been made safe to show: control characters and direction overrides are replaced. A long value keeps its start and its end and says how much is missing. `Change::whole` says whether the person saw every line.
+- `refusal::declined`, `refusal::not_approved` and `refusal::unavailable` are the sentences the command line gives the model when a call does not run. Use them as the reason of `ApprovalDecision::deny` so the model reacts the same in your application.
+
 ## Built-in tools
 
 acton-ai ships with a set of ready-to-use tools. Enable them at the builder level:

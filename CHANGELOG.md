@@ -81,6 +81,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the answer or the error, after the last token. A conversation's
   history holds the answer before `TurnEnded` is sent. If the actor has
   stopped when a token is due, the turn is cancelled.
+- `TurnEnded::partial` holds the text a turn had streamed when it ended in
+  an error, such as a cancel. The conversation's history is left as it was.
+- `ActonAIBuilder::with_safe_defaults(config, SafeDefaults::new(workspace))`
+  applies a configuration, confines the tools to a workspace, turns on the
+  default sandbox when the file has no `[sandbox]`, asks before a call that
+  can change something unless `[tool_policy]` has an `allow` list, and adds
+  the built-in tools. The command line launches through the same call.
+  With no hook from `SafeDefaults::ask`, such calls are refused.
+  `safe_defaults::default_sandbox` is that sandbox.
+- `acton_ai::approval` has what an application needs to ask a person about
+  a tool call: `needs_approval(tool)`, `question_parts(&invocation)` (every
+  argument by name, and the change of a file edit or write line by line,
+  with the model's text made safe to show and long values cut at both
+  ends), `make_safe(text)`, and the sentences the model is told when a call
+  does not run, in `approval::refusal`. The command line's own questions
+  are drawn from these.
 - A turn can be cancelled by its id: broadcast `CancelTurn`, or call
   `ActonAI::cancel_turn`. It ends as a turn whose caller stopped waiting
   does: its spend is settled and it is recorded as interrupted. Whoever

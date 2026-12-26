@@ -156,6 +156,7 @@ What you can rely on:
 - **No lost cancel.** A cancel sent any time after `start` returns reaches the turn.
 - **Order.** `TurnEnded` follows the turn's last `StreamToken`, and no token of that turn follows it, also after a cancel. Tokens of the next turn in line can arrive before the `TurnEnded` of the one before, so tell them apart by `turn_id`.
 - **After a cancel.** The history keeps your message without an answer, as it does when a caller of `send` stops waiting, and the next message is sent as if it had not been asked. The turn's spend is settled and it is recorded as interrupted.
+- **What a stopped turn had said.** When a turn ends in an error after text was streamed, `TurnEnded::partial` holds that text, the same as the `StreamToken`s put together. The history does not get it. It is `None` for a turn that answered and for one that ended before its first token.
 - **An actor that stops.** If the actor has stopped when a token is due, the turn is cancelled. A turn in the middle of a tool call notices at its next token.
 
 Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.
