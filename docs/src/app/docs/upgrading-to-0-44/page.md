@@ -70,3 +70,9 @@ if let Some(news) = memory.ask(NewsForTurn).await?.result? {
 - `LookUpCall` gives the fact that a call to `memory_update` or `memory_forget` names, to show when you ask the person about the call. If the error's `refuses_the_call()` is true, refuse the call with that error's text and ask nobody.
 - `ConversationCleared` says that the model has forgotten everything but its system prompt.
 - `FactWatch::start` sends a `ProjectMemoryChanged` with the project's facts to an actor of yours, at once and within about two seconds of a change, also one that another application made. Stop it when nobody looks.
+
+## Commands and other notes in saved chats
+
+`memory::note::read` takes a user message apart: what the person said, and the notes in it by kind, such as a command they ran with its output and ending. See [Let the person run a command](/docs/conversation-management#let-the-person-run-a-command).
+
+`SessionSummary::opening` passes over notes. It is the start of the person's first question, or the first command they ran, as `!cargo test`, when they asked nothing.

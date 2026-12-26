@@ -10,6 +10,7 @@ use crate::checkpoint::{
 use crate::clock::EventTime;
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
+use crate::memory::note::{self, Noted};
 use crate::messages::{Content, Message, MessageRole};
 use crate::owner_only;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId, TurnId};
@@ -2520,9 +2521,10 @@ pub struct SessionSummary {
     pub last_active: String,
     /// Number of messages in the conversation.
     pub message_count: usize,
-    /// The start of the first thing the person said, at most
-    /// [`SESSION_OPENING_CHARS`] characters. `None` for a session nobody
-    /// has written in.
+    /// The start of the first thing the person asked, at most
+    /// [`SESSION_OPENING_CHARS`] characters. Notes are passed over. In a
+    /// session with no question it is the first command the person ran, as
+    /// they entered it: `!cargo test`. `None` for a session with neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
     /// What the person calls the session, when they have named it.
@@ -2548,13 +2550,16 @@ pub async fn list_session_summaries(
     let mut rows = conn
         .query(
             &format!(
+                // A note is a user message too, and is not what was asked.
                 "SELECT s.name, s.conversation_id, s.project, s.created_at, s.last_active,
                         (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
                         (SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
                           WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
+                            AND NOT {}
                           ORDER BY m.rowid LIMIT 1),
                         s.title
-                 FROM sessions s ORDER BY s.last_active DESC"
+                 FROM sessions s ORDER BY s.last_active DESC",
+                note::is_a_note_in_sql("m.content")
             ),
             (),
         )
@@ -2577,7 +2582,45 @@ pub async fn list_session_summaries(
             title: row.get(7).map_err(read)?,
         });
     }
+    // Few sessions hold messages and no question.
+    for session in &mut sessions {
+        if session.opening.is_none() && session.message_count > 0 {
+            session.opening = first_command(conn, &session.conversation_id).await?;
+        }
+    }
     Ok(sessions)
+}
+
+/// The first command the person ran in a conversation, as they entered it,
+/// cut to [`SESSION_OPENING_CHARS`].
+async fn first_command(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Option<String>, PersistenceError> {
+    const OPERATION: &str = "list_session_summaries";
+    let mut rows = conn
+        .query(
+            "SELECT content FROM messages
+             WHERE conversation_id = ?1 AND role = 'user' ORDER BY rowid",
+            [conversation_id.to_string()],
+        )
+        .await
+        .map_err(failed(OPERATION))?;
+    while let Some(row) = rows.next().await.map_err(failed(OPERATION))? {
+        let content: String = row
+            .get(0)
+            .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+        let notes = note::read(&Message::user(content)).map_or_else(Vec::new, |said| said.notes);
+        let ran = notes.into_iter().find_map(|noted| match noted {
+            Noted::Command(ran) => Some(ran.command),
+            _ => None,
+        });
+        if let Some(command) = ran {
+            let entered = std::iter::once(crate::shell::MARK).chain(command.chars());
+            return Ok(Some(entered.take(SESSION_OPENING_CHARS).collect()));
+        }
+    }
+    Ok(None)
 }
 
 /// Deletes a session and its backing conversation.
@@ -3431,6 +3474,64 @@ CREATE TABLE IF NOT EXISTS sessions (
 
     fn at(text: &str) -> EventTime {
         EventTime::parse_rfc3339(text).expect("a valid timestamp")
+    }
+
+    #[tokio::test]
+    async fn a_session_is_listed_by_its_first_question_and_else_by_its_first_command() {
+        let db = open_database(&PersistenceConfig::in_memory())
+            .await
+            .expect("an in-memory database opens");
+        let conn = db.connect().expect("a connection opens");
+        initialize_schema(&conn).await.expect("the schema applies");
+        let ran = |command: &str| {
+            let opening = crate::shell::NOTE_OPENING;
+            Message::user(note::wrap(&format!(
+                "{opening}\n$ {command}\nsome output\n[exit code 0]"
+            )))
+        };
+        let noted = || Message::user(note::wrap("It rains outside."));
+        let long = "x".repeat(SESSION_OPENING_CHARS * 2);
+        // Only a whole note is passed over, not what merely starts like one.
+        let quoted = "[note note_01h455vb4pex5vsknk084sn02q] what does this line mean?";
+        let cut_question = &long[..SESSION_OPENING_CHARS];
+        let cut_command = format!("!{}", &long[1..SESSION_OPENING_CHARS]);
+        let sessions: [(&str, Vec<Message>, Option<&str>); 7] = [
+            (
+                "asked-later",
+                vec![ran("ls"), noted(), Message::user("What is this?")],
+                Some("What is this?"),
+            ),
+            (
+                "only-commands",
+                vec![noted(), ran("git status"), ran("ls")],
+                Some("!git status"),
+            ),
+            ("only-a-note", vec![noted()], None),
+            ("quoted", vec![Message::user(quoted)], Some(quoted)),
+            (
+                "long",
+                vec![Message::user(long.as_str())],
+                Some(cut_question),
+            ),
+            ("long-command", vec![ran(&long)], Some(&cut_command)),
+            ("empty", Vec::new(), None),
+        ];
+        for (name, messages, _) in &sessions {
+            let conversation = create_session(&conn, name, &AgentId::new(), None, None)
+                .await
+                .expect("a session");
+            for message in messages {
+                save_message(&conn, &conversation, message)
+                    .await
+                    .expect("saving succeeds");
+            }
+        }
+
+        let listed = list_session_summaries(&conn).await.expect("a list");
+        for (name, _, opening) in &sessions {
+            let session = listed.iter().find(|s| s.name == *name).expect("listed");
+            assert_eq!(session.opening.as_deref(), *opening, "{name}");
+        }
     }
 
     #[tokio::test]
