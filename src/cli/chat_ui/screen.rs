@@ -276,6 +276,8 @@ pub(crate) struct Screen {
     turn: Option<Turn>,
     /// The command of the person's own that is running.
     command: Option<Shelling>,
+    /// Whether the person has run a command of their own in this chat.
+    ran_own: bool,
     /// After a turn is stopped, what its stream still sends stays hidden
     /// until the next turn begins.
     muted: bool,
@@ -353,6 +355,7 @@ impl Screen {
             busy: false,
             turn: None,
             command: None,
+            ran_own: false,
             muted: false,
             running: Vec::new(),
             summary: Summary::No,
@@ -616,6 +619,7 @@ impl Screen {
 
     /// A command the person entered has started.
     pub(crate) fn command_began(&mut self, command: &str, now: Instant) {
+        self.ran_own = true;
         self.command = Some(Shelling {
             command: command.to_string(),
             began: now,
@@ -1277,10 +1281,14 @@ impl Screen {
     /// Covers the window with the newest output the chat showed part of.
     fn open_output(&mut self, at: Instant) {
         if self.kept.is_empty() {
-            self.notice = Some((
-                "Nothing to open yet: Ctrl+O shows the whole output of a command.".to_string(),
-                at + NOTICE,
-            ));
+            // After a long output of their own, "nothing yet" reads as a
+            // fault: say why there is nothing to open.
+            let said = if self.ran_own {
+                "Nothing to open: your own commands are already shown in full."
+            } else {
+                "Nothing to open yet: Ctrl+O shows the whole output of a command."
+            };
+            self.notice = Some((said.to_string(), at + NOTICE));
         } else {
             self.viewer = Some(Viewer::newest(&self.kept));
         }
@@ -4018,6 +4026,29 @@ mod tests {
         let mut screen = after_a_command(3, now);
         screen.key(control('o'), now);
         assert!(screen.cover().is_none());
+    }
+
+    #[test]
+    fn after_only_ones_own_commands_control_o_says_they_are_shown_in_full() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_none());
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Nothing to open: your own commands are already shown")),
+            "{rows:?}"
+        );
+
+        // Once the model's command has left something to open, it opens.
+        let mut screen = after_a_command(30, now);
+        screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
     }
 
     #[test]
