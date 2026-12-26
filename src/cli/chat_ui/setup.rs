@@ -123,6 +123,10 @@ pub struct Chosen {
 pub enum Outcome {
     /// A model was chosen.
     Chosen(Chosen),
+    /// The person wants to sign in with ChatGPT and use their plan. The
+    /// sign-in happens outside this screen, where the terminal can show an
+    /// address that can be copied.
+    SignIn,
     /// The person left without choosing.
     Left,
 }
@@ -198,7 +202,10 @@ pub(crate) struct Setup {
 }
 
 /// The providers offered, in the order of their rows.
-const PROVIDERS: usize = 4;
+const PROVIDERS: usize = 5;
+
+/// The row of the ChatGPT plan among them.
+const PLAN_ROW: usize = 3;
 
 impl Setup {
     pub(crate) fn new(found: Found) -> Self {
@@ -520,6 +527,7 @@ impl Setup {
                     note: "Type the name of the OpenAI model to use.",
                 };
             }
+            PLAN_ROW => self.outcome = Some(Outcome::SignIn),
             _ => {
                 self.step = Step::Address {
                     text: String::new(),
@@ -605,6 +613,10 @@ impl Setup {
                     ("Ollama", ollama),
                     ("Anthropic", key(found.anthropic_key, ANTHROPIC_KEY)),
                     ("OpenAI", key(found.openai_key, OPENAI_KEY)),
+                    (
+                        "ChatGPT",
+                        "sign in with your Plus or Pro plan · no API key".to_string(),
+                    ),
                     ("Another OpenAI-compatible server…", String::new()),
                 ];
                 for (row, (name, detail)) in options.iter().enumerate() {
@@ -720,6 +732,17 @@ impl Setup {
         }
         let mut rows: Vec<Line> = rows.into_iter().map(|row| row.fit(width)).collect();
         let full = FRAME_ROWS.min(height.max(1));
+        // In a window too low for a step, its empty rows go first, from
+        // the bottom up: what is asked and what can be chosen stay.
+        while rows.len() > full {
+            let Some(empty) = rows.iter().rposition(|row| row.width() == 0) else {
+                break;
+            };
+            rows.remove(empty);
+            if let Some((row, _)) = caret.as_mut().filter(|(row, _)| *row > empty) {
+                *row -= 1;
+            }
+        }
         while rows.len() < full {
             rows.push(Line::new());
         }
@@ -1131,6 +1154,7 @@ mod tests {
                 "  › Ollama     running on this machine · 2 models",
                 "    Anthropic  ANTHROPIC_API_KEY is not set",
                 "    OpenAI     OPENAI_API_KEY is not set",
+                "    ChatGPT    sign in with your Plus or Pro plan · no API key",
                 "    Another OpenAI-compatible server…",
                 "",
                 "  ↑↓ choose · enter select · esc leave",
@@ -1212,7 +1236,7 @@ mod tests {
         let shown = rows(&setup);
         assert_eq!(shown[3], "  › Anthropic  ANTHROPIC_API_KEY is not set");
         assert!(
-            shown[7].starts_with("  Anthropic needs an API key in ANTHROPIC_API_KEY"),
+            shown[8].starts_with("  Anthropic needs an API key in ANTHROPIC_API_KEY"),
             "{shown:?}"
         );
         // Moving on takes what was said about that choice away.
@@ -1220,11 +1244,11 @@ mod tests {
         setup.key(key(KeyCode::Enter));
         let shown = rows(&setup);
         assert!(
-            shown[7].starts_with("  OpenAI needs an API key in OPENAI_API_KEY"),
+            shown[8].starts_with("  OpenAI needs an API key in OPENAI_API_KEY"),
             "{shown:?}"
         );
         setup.key(key(KeyCode::Up));
-        assert_eq!(rows(&setup).len(), 8);
+        assert_eq!(rows(&setup).len(), 9);
     }
 
     #[test]
@@ -1247,7 +1271,7 @@ mod tests {
         setup.listed(&asked, None);
         let shown = rows(&setup);
         assert!(
-            shown[7].starts_with("  No Ollama server answers at http://localhost:11434."),
+            shown[8].starts_with("  No Ollama server answers at http://localhost:11434."),
             "{shown:?}"
         );
         assert_eq!(setup.outcome(), None);
@@ -1261,7 +1285,7 @@ mod tests {
             shown[2],
             "  › Ollama     running on this machine · no models yet"
         );
-        assert!(shown[7].contains("ollama pull"), "{shown:?}");
+        assert!(shown[8].contains("ollama pull"), "{shown:?}");
 
         // And with a model.
         setup.key(key(KeyCode::Enter));
@@ -1432,6 +1456,17 @@ mod tests {
         let shown = rows(&setup);
         assert_eq!(shown[1 + LIST_ROWS], "  › model-20  2.5 GB");
         assert_eq!(shown[2 + LIST_ROWS], "    12 more above");
+    }
+
+    #[test]
+    fn the_chatgpt_plan_is_chosen_without_a_key_and_ends_the_asking() {
+        let mut setup = Setup::new(nothing());
+        for _ in 0..PLAN_ROW {
+            setup.key(key(KeyCode::Down));
+        }
+        assert!(rows(&setup)[2 + PLAN_ROW].starts_with("  › ChatGPT"));
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(setup.outcome(), Some(&Outcome::SignIn));
     }
 
     #[test]

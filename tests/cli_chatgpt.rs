@@ -973,6 +973,53 @@ async fn a_chat_signs_in_and_out_without_being_left() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn a_first_run_signs_in_with_chatgpt_and_goes_on_to_the_chat() {
+    let stand_in = StandIn::start("acton-ai").await;
+    // No config anywhere and no key: the chat asks which model to use.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir(dir.path().join(PROJECT)).expect("a project folder");
+
+    let shown = at_a_terminal(
+        dir.path(),
+        &stand_in,
+        "chat",
+        false,
+        &[
+            // Down to the ChatGPT row, and Enter.
+            (
+                "sign in with your Plus or Pro plan",
+                "\x1b[B\x1b[B\x1b[B\r".to_string(),
+            ),
+            ("http", OPEN.to_string()),
+            ("Type a number, or press Enter", "1\n".to_string()),
+            // The chat itself, on the plan, with nothing run in between.
+            ("asks before changes", "hello\r".to_string()),
+            ("recorded", String::new()),
+            ("Message the model", "/quit\r".to_string()),
+        ],
+    )
+    .await;
+
+    assert!(shown.contains("gpt-stand-in"), "{shown}");
+    assert!(shown.contains("your ChatGPT plan"), "{shown}");
+    let written = std::fs::read_to_string(dir.path().join(".config/acton-ai/config.toml"))
+        .expect("the provider is written for every project");
+    let written: toml::Value = toml::from_str(&written).unwrap();
+    assert_eq!(
+        written["providers"]["chatgpt"]["type"].as_str(),
+        Some("chatgpt")
+    );
+    assert_eq!(
+        written["providers"]["chatgpt"]["model"].as_str(),
+        Some("gpt-stand-in")
+    );
+    // The project's folder got no file, and the file has no token.
+    assert!(!dir.path().join(PROJECT).join("acton-ai.toml").exists());
+    assert!(!written.to_string().contains("access-"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn esc_gives_a_sign_in_up_and_the_chat_goes_on() {
     let stand_in = StandIn::start("acton-ai").await;
     let dir = project("");

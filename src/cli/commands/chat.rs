@@ -146,7 +146,7 @@ pub async fn execute<'a>(
         && crate::cli::first_run::can_settle(&config).is_err()
         && crate::cli::first_run::can_ask(source.explicit.is_some(), provider_override.is_some());
     if asked {
-        if !crate::cli::first_run::ask().await? {
+        if !crate::cli::first_run::ask(output, source).await? {
             // They left without choosing, and were told how to come back.
             // Nothing failed.
             return Ok(());
@@ -733,7 +733,8 @@ pub async fn execute<'a>(
                 // The chat starts all the same: the person is here, and
                 // signing in is one command away.
                 Some(reason) => format!(
-                    "This chat uses your ChatGPT plan, and {reason}. Type /login to sign in."
+                    "This chat uses your ChatGPT plan, and {reason}. {}",
+                    how_to_sign_in(crate::cli::chat_ui::pinned())
                 ),
                 None => "Using your ChatGPT plan: requests count against its limits, which \
                          https://chatgpt.com/settings/usage shows. They cost no dollars here."
@@ -908,6 +909,20 @@ struct AskedFor {
     workspace: bool,
 }
 
+/// What a chat that starts with nobody signed in says to do about it.
+/// `/login` is the chat screen's, so a terminal without that screen is
+/// given the shell command.
+fn how_to_sign_in(has_the_chat_screen: bool) -> String {
+    if has_the_chat_screen {
+        "Type /login to sign in.".to_string()
+    } else {
+        format!(
+            "Leave the chat and run `{} login chatgpt` to sign in.",
+            crate::cli::program_name()
+        )
+    }
+}
+
 /// Truncate `s` to `max` chars for log previews, appending `…` when cut.
 fn preview(s: &str, max: usize) -> String {
     let compact = s.replace('\n', " ");
@@ -957,6 +972,13 @@ fn resolve_message(args: &ChatArgs) -> Result<Option<String>, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_without_the_chat_screen_is_given_the_shell_command_to_sign_in() {
+        assert_eq!(how_to_sign_in(true), "Type /login to sign in.");
+        let said = how_to_sign_in(false);
+        assert!(said.contains("login chatgpt") && !said.contains("/login"));
+    }
 
     #[test]
     fn the_screen_note_follows_the_prompt_the_operator_wrote() {
