@@ -3,7 +3,9 @@
 use crate::config::SamplingParams;
 use crate::error::LLMError;
 use crate::limits::ModelLimits;
-use crate::messages::{Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage};
+use crate::messages::{
+    Message, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+};
 use async_trait::async_trait;
 use futures::Stream;
 use std::fmt;
@@ -179,6 +181,13 @@ pub enum LLMStreamEvent {
         /// The tool call details
         tool_call: ToolCall,
     },
+    /// Reasoning the provider wants handed back with this reply's
+    /// assistant message on the next request of the turn. Arrives at most
+    /// once, before [`Self::End`]. Not for showing: see [`ReasoningState`].
+    ReasoningState {
+        /// What to keep on the assistant message.
+        state: ReasoningState,
+    },
     /// The stream has ended
     End {
         /// The reason the stream ended
@@ -207,6 +216,10 @@ impl fmt::Debug for LLMStreamEvent {
             Self::Start { id } => f.debug_struct("Start").field("id", id).finish(),
             Self::Token { text } => f.debug_struct("Token").field("text", text).finish(),
             Self::Reasoning { .. } => f.debug_struct("Reasoning").finish_non_exhaustive(),
+            Self::ReasoningState { state } => f
+                .debug_struct("ReasoningState")
+                .field("state", state)
+                .finish(),
             Self::ToolCall { tool_call } => f
                 .debug_struct("ToolCall")
                 .field("tool_call", tool_call)
@@ -259,6 +272,9 @@ pub struct LLMClientResponse {
     ///
     /// [`Usage::default()`] when the provider reported none.
     pub usage: Usage,
+    /// Reasoning to hand back with this reply's assistant message on the
+    /// next request of the turn. `None` from a provider that has none.
+    pub reasoning_state: Option<ReasoningState>,
 }
 
 impl LLMClientResponse {
@@ -271,7 +287,15 @@ impl LLMClientResponse {
             tool_calls: Vec::new(),
             stop_reason,
             usage: Usage::default(),
+            reasoning_state: None,
         }
+    }
+
+    /// Adds reasoning to hand back on the next request of the turn.
+    #[must_use]
+    pub fn with_reasoning_state(mut self, state: ReasoningState) -> Self {
+        self.reasoning_state = Some(state);
+        self
     }
 
     /// Adds reasoning text the provider shared.
@@ -310,6 +334,9 @@ impl LLMClientResponse {
                 .into_iter()
                 .map(|tool_call| LLMStreamEvent::ToolCall { tool_call }),
         );
+        if let Some(state) = self.reasoning_state {
+            events.push(LLMStreamEvent::ReasoningState { state });
+        }
         events.push(LLMStreamEvent::End {
             stop_reason: self.stop_reason,
             usage: self.usage,
@@ -326,6 +353,7 @@ impl fmt::Debug for LLMClientResponse {
             .field("tool_calls", &self.tool_calls)
             .field("stop_reason", &self.stop_reason)
             .field("usage", &self.usage)
+            .field("reasoning_state", &self.reasoning_state)
             .finish()
     }
 }
@@ -563,6 +591,7 @@ mod tests {
             tool_calls: vec![],
             stop_reason: StopReason::EndTurn,
             usage: Usage::default(),
+            reasoning_state: None,
         };
         let debug_str = format!("{:?}", response);
         assert!(debug_str.contains("Hello"));
@@ -586,6 +615,7 @@ mod tests {
                 output_tokens: 4,
                 ..Usage::default()
             },
+            reasoning_state: None,
         };
         let cloned = response.clone();
         assert_eq!(cloned.content, "Hello");

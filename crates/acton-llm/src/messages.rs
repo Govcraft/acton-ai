@@ -40,9 +40,11 @@ pub struct Message {
     /// Reasoning a provider wants handed back with this assistant message,
     /// in a form only that provider can read. See [`ReasoningState`].
     ///
-    /// `None` on every message today: no client fills it in or sends it
-    /// yet. The field is here so that carrying reasoning between the rounds
-    /// of a turn can be added without changing this type again.
+    /// Set by whoever runs a turn, from
+    /// [`LLMClientResponse::reasoning_state`](crate::LLMClientResponse::reasoning_state),
+    /// on the message that holds the reply's tool calls. The client for a
+    /// ChatGPT plan returns it and sends it back; the other clients ignore
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_state: Option<ReasoningState>,
 }

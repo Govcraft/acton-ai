@@ -213,6 +213,10 @@ impl Rig {
             .await
     }
 
+    fn requests(&self) -> Vec<Value> {
+        self.seen.lock().unwrap().clone()
+    }
+
     fn only_request(&self) -> Value {
         let seen = self.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "one request was expected");
@@ -381,6 +385,98 @@ async fn a_tool_call_ends_the_round_as_tool_use() -> Result<(), LLMError> {
             ..
         })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_returned_with_a_call_goes_back_before_it_on_the_next_request(
+) -> Result<(), LLMError> {
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+        "encrypted_content": "gAAAA-only-the-api-reads-this"});
+    let rig = Rig::streaming(vec![
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.output_item.done", "item": reasoning.clone()}),
+        // One with nothing to hand back is not kept.
+        json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_2"}}),
+        json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": "call_9", "namespace": "tools",
+            "name": "echo", "arguments": "{\"value\": 7}"}}),
+        completed(json!({"input_tokens": 3, "output_tokens": 2})),
+    ])
+    .await;
+    let tools = [echo_tool()];
+
+    // The first request of the turn: the reply carries its reasoning.
+    let reply = rig
+        .client
+        .send_request(ClientRequest::new(&[Message::user("Echo 7")]).tools(&tools))
+        .await?;
+    let state = reply.reasoning_state.expect("reasoning to hand back");
+    assert_eq!(state.provider, "chatgpt");
+    assert_eq!(state.items, vec![reasoning.clone()]);
+    // It is not for showing, and does not print.
+    assert!(!format!("{state:?}").contains("gAAAA"));
+
+    // The next one: the item stands before the call it led to, as it came.
+    let call = reply.tool_calls[0].clone();
+    let asked = Message::assistant_with_tools("", vec![call]).with_reasoning_state(state.clone());
+    // Reasoning another provider returned is not this route's to read.
+    let mut foreign = state;
+    foreign.provider = "anthropic".into();
+    let earlier = Message::assistant_with_tools(
+        "",
+        vec![ToolCall {
+            id: "call_1".into(),
+            name: "echo".into(),
+            arguments: json!({}),
+        }],
+    )
+    .with_reasoning_state(foreign);
+    let messages = [
+        Message::user("Echo 1"),
+        earlier,
+        Message::tool("call_1", "1"),
+        Message::user("Echo 7"),
+        asked,
+        Message::tool("call_9", "7"),
+    ];
+    rig.events(ClientRequest::new(&messages).tools(&tools))
+        .await?;
+
+    let bodies = rig.requests();
+    assert_eq!(
+        bodies[1]["input"],
+        json!([
+            {"role": "user", "content": "Echo 1"},
+            {"type": "function_call", "call_id": "call_1", "namespace": "tools",
+             "name": "echo", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "1"},
+            {"role": "user", "content": "Echo 7"},
+            reasoning,
+            {"type": "function_call", "call_id": "call_9", "namespace": "tools",
+             "name": "echo", "arguments": "{\"value\":7}"},
+            {"type": "function_call_output", "call_id": "call_9", "output": "7"},
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_of_a_reply_that_calls_nothing_is_not_kept() -> Result<(), LLMError> {
+    let mut events = hello();
+    events.insert(
+        1,
+        json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_1",
+            "encrypted_content": "gAAAA"}}),
+    );
+    let rig = Rig::streaming(events).await;
+
+    let reply = rig
+        .client
+        .send_request(ClientRequest::new(&[Message::user("Hello")]))
+        .await?;
+
+    assert!(reply.reasoning_state.is_none());
     Ok(())
 }
 

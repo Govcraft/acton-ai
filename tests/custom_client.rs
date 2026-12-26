@@ -312,6 +312,97 @@ async fn a_tool_call_from_the_client_runs_and_its_result_goes_back() {
     ai.shutdown().await.unwrap();
 }
 
+/// A tool that gives its argument back.
+fn echo() -> ToolDefinition {
+    ToolDefinition::new(
+        "echo",
+        "Echoes its argument back.",
+        json!({
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }),
+    )
+}
+
+#[tokio::test]
+async fn reasoning_a_client_returns_with_its_calls_goes_back_for_the_rest_of_the_turn() {
+    let item = json!({"type": "reasoning", "encrypted_content": "only-the-provider-reads-this"});
+    let reasoned = |id: &str| {
+        calls(id, "echo", json!({"value": id})).map(|reply| {
+            reply.with_reasoning_state(ReasoningState::new("mine", vec![item.clone()]))
+        })
+    };
+    for streaming in [true, false] {
+        let client = ScriptedClient::new([
+            reasoned("call-1"),
+            // A round whose calls came with no reasoning has none sent.
+            calls("call-2", "echo", json!({"value": "again"})),
+            answer("done"),
+            answer("and again"),
+        ]);
+        let ai = ActonAI::builder()
+            .app_name("custom-client-reasoning")
+            .provider_client(
+                "mine",
+                if streaming {
+                    config()
+                } else {
+                    config().without_streaming()
+                },
+                client.clone(),
+            )
+            .with_tool(echo(), |args| async move { Ok(args) })
+            .launch()
+            .await
+            .expect("the runtime must launch");
+        let conversation = ai.conversation().build().await;
+
+        let recorder = ai.record_run().await;
+        conversation
+            .send_with("echo", TurnOptions::new().record(&recorder))
+            .await
+            .unwrap();
+        // The record of the turn has the calls and not the reasoning.
+        let record = recorder.finish().await.expect("the recorder answers");
+        let written = serde_json::to_string(&record).expect("a record is JSON");
+        assert!(written.contains("call-1"), "{written}");
+        assert!(
+            !written.contains("only-the-provider-reads-this"),
+            "{written}"
+        );
+
+        let seen = client.seen();
+        assert_eq!(seen.len(), 3, "streaming: {streaming}");
+        // Every later request of the turn carries it, on the message whose
+        // calls it led to and on no other.
+        for request in &seen[1..] {
+            let with: Vec<&Message> = request
+                .messages
+                .iter()
+                .filter(|message| message.reasoning_state.is_some())
+                .collect();
+            assert_eq!(with.len(), 1, "streaming: {streaming}");
+            assert_eq!(with[0].role, MessageRole::Assistant);
+            assert!(with[0].tool_calls.is_some());
+            let state = with[0].reasoning_state.as_ref().unwrap();
+            assert_eq!(state.provider, "mine");
+            assert_eq!(state.items, vec![item.clone()]);
+        }
+
+        // The next turn's history is without the reasoning: it is kept
+        // for the turn it belongs to and stored nowhere.
+        conversation.send("more").await.unwrap();
+        let next = client.seen().pop().expect("a fourth request");
+        assert_eq!(client.seen().len(), 4);
+        assert!(next
+            .messages
+            .iter()
+            .all(|message| message.reasoning_state.is_none()));
+        ai.shutdown().await.unwrap();
+    }
+}
+
 // =============================================================================
 // What the provider actor does around the client
 // =============================================================================
