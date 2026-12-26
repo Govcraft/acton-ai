@@ -28,7 +28,7 @@ use crate::cli::approval::{Answer, Answered, Question};
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
 use crate::cli::setup::{self, Setup};
-use crate::conversation::{Conversation, StreamToken, TurnOptions};
+use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{note, ContextWindow};
@@ -47,7 +47,9 @@ use super::shell::{
     StopCommand,
 };
 use super::text::{Line, Tone};
-use super::{flush_new_messages, question, slash, PersistCtx, RunOptions, SettingsDesk};
+use super::{
+    flush_new_messages, question, slash, PersistCtx, RunOptions, Sent, SettingsDesk, Turn,
+};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, SettingChanged, Withdraw};
 use crate::cli::settings::Sheet;
 
@@ -895,10 +897,13 @@ impl Chat<'_> {
             let next = match slash::parse(text.trim()) {
                 slash::SlashAction::NotSlash => {
                     last_message = Some(text.clone());
-                    self.turn(&text, heard, &mut carried).await?
+                    self.turn(Sent::new(&text), heard, &mut carried).await?
                 }
                 slash::SlashAction::Retry => match last_message.clone() {
-                    Some(previous) => self.turn(&previous, heard, &mut carried).await?,
+                    Some(previous) => {
+                        let sent = Sent::again(self.conv, &previous, carried.saved);
+                        self.turn(sent, heard, &mut carried).await?
+                    }
                     None => {
                         self.say(vec![Line::dim("  There is no message to send again.")])
                             .await;
@@ -1026,7 +1031,7 @@ impl Chat<'_> {
         if !matches!(finished.ending, Ending::Failed(_)) {
             self.conv.note(finished.note).await;
             self.conv.sync().await?;
-            flush_new_messages(self.conv, &self.persist, saved, &[]).await?;
+            flush_new_messages(self.conv, &self.persist, saved, Turn::added()).await?;
         }
         if finished.ending == Ending::Exited(Some(0))
             && shell::changes_only_its_own_shell(&finished.command)
@@ -1047,17 +1052,18 @@ impl Chat<'_> {
     /// would lose what is said from here.
     async fn turn(
         &self,
-        content: &str,
+        sent: Sent<'_>,
         heard: &mut mpsc::Receiver<Signal>,
         carried: &mut Carried,
     ) -> Result<Next, ActonAIError> {
+        let content = sent.text;
         self.screen.send(TurnBegan).await;
 
         let recording = match &self.records {
             Some(records) => Some(records.begin(content).await),
             None => None,
         };
-        let mut options = TurnOptions::new().stream_to(self.screen);
+        let mut options = sent.options().stream_to(self.screen);
         if let Some(recording) = &recording {
             options = options
                 .record(&recording.recorder)
@@ -1178,7 +1184,8 @@ impl Chat<'_> {
 
         match outcome {
             Some(Ok(response)) => {
-                flush_new_messages(self.conv, &self.persist, saved, &response.compactions).await?;
+                let turn = sent.turn(&response.compactions);
+                flush_new_messages(self.conv, &self.persist, saved, turn).await?;
                 // The model can say goodbye; only the person ends the
                 // chat.
                 if self.conv.should_exit() {
@@ -1190,9 +1197,9 @@ impl Chat<'_> {
             Some(Err(_)) => {
                 // The message, and any tool calls that finished before the
                 // failure, are part of the session.
-                flush_new_messages(self.conv, &self.persist, saved, &[]).await?;
+                flush_new_messages(self.conv, &self.persist, saved, sent.turn(&[])).await?;
             }
-            None => flush_new_messages(self.conv, &self.persist, saved, &[]).await?,
+            None => flush_new_messages(self.conv, &self.persist, saved, sent.turn(&[])).await?,
         }
         Ok(if leaving { Next::Leave } else { Next::Go })
     }

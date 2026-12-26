@@ -53,6 +53,9 @@ pub(super) struct SendTurn {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// The id the caller chose for the turn, when it chose one.
     pub(super) turn_id: Option<TurnId>,
+    /// Whether this is a message sent again, which takes the place of the
+    /// same message left unanswered at the end of the history.
+    pub(super) again: bool,
     pub(super) asker: Asker,
 }
 
@@ -238,13 +241,19 @@ impl Dialogue {
             token_target,
             recorder,
             turn_id,
+            again,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
         if asker.has_left() {
             return;
         }
-        self.change_history(|history| history.push(Message::user(content)));
+        let asked = Message::user(content);
+        self.change_history(|history| {
+            if !(again && awaits_answer(history, &asked)) {
+                history.push(asked);
+            }
+        });
 
         let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
@@ -399,6 +408,12 @@ impl Dialogue {
         }
         (prompt, sent)
     }
+}
+
+/// Whether `history` ends with `asked` and no answer to it: what a turn
+/// that failed or was stopped leaves behind.
+pub(super) fn awaits_answer(history: &[Message], asked: &Message) -> bool {
+    history.last() == Some(asked)
 }
 
 /// Puts each of a turn's summaries in place of the messages it covers in

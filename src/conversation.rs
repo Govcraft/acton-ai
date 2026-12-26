@@ -249,6 +249,7 @@ pub struct TurnOptions {
     report_to: Option<ActorHandle>,
     recorder: Option<RunRecorder>,
     turn_id: Option<TurnId>,
+    again: bool,
 }
 
 impl TurnOptions {
@@ -296,6 +297,27 @@ impl TurnOptions {
     #[must_use]
     pub fn turn_id(mut self, id: TurnId) -> Self {
         self.turn_id = Some(id);
+        self
+    }
+
+    /// Sends a message again after its turn failed or was stopped.
+    ///
+    /// Such a turn leaves the message at the end of the history without an
+    /// answer. Sent again in the ordinary way it would be added a second
+    /// time, and the history would show it asked twice. With this, a
+    /// message that is the same as the unanswered one at the end of the
+    /// history takes its place: the history holds it once, and the answer
+    /// follows it. Any other message is sent as usual.
+    ///
+    /// ```rust,ignore
+    /// let asked = "Summarise the report.";
+    /// if conv.send(asked).await.is_err() {
+    ///     let answer = conv.send_with(asked, TurnOptions::new().again()).await?;
+    /// }
+    /// ```
+    #[must_use]
+    pub fn again(mut self) -> Self {
+        self.again = true;
         self
     }
 }
@@ -654,6 +676,7 @@ impl Conversation {
                 token_target: options.token_target,
                 recorder: options.recorder,
                 turn_id: Some(turn_id.clone()),
+                again: options.again,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -674,6 +697,7 @@ impl Conversation {
                 token_target: options.token_target,
                 recorder: options.recorder,
                 turn_id: options.turn_id,
+                again: options.again,
                 asker: Asker::Waiting(caller),
             }))
             .await;
