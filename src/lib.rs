@@ -181,8 +181,8 @@ pub mod prelude {
     };
     pub use crate::fips::{install_crypto_provider, is_fips_build};
     pub use crate::instructions::{
-        AgentInstructions, InstructionLayer, InstructionScope, InstructionsError,
-        LeftOutInstructions, LeftOutReason,
+        AgentInstructions, InstructionFiles, InstructionFilesConfig, InstructionLayer,
+        InstructionScope, InstructionsError, LeftOutInstructions, LeftOutReason,
     };
     pub use crate::introspection::{AdmissionGate, AdmissionState, IntrospectionConfig};
     pub use crate::launch::{LaunchEvent, LaunchReporter};
