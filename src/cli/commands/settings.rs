@@ -84,6 +84,9 @@ struct Report {
     file: String,
     file_exists: bool,
     settings: Vec<Listed>,
+    /// Settings of the folder's own file that are held back until the
+    /// person agrees to it. They are not among `settings`.
+    held_back: Vec<crate::cli::project_config::Held>,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,7 +113,15 @@ pub async fn execute<'a>(
     trust: &TrustArgs,
 ) -> Result<(), CliError> {
     let source = config_path.into();
-    let (mut config, _) = source.load()?;
+    // Looking is always allowed. A change is made on the whole file, so it
+    // stops as a run does while settings are held back.
+    let only_looking = matches!(args.action, None | Some(SettingsAction::List));
+    let (mut config, held_back) = if only_looking {
+        let (config, _, held) = source.listed()?;
+        (config, held)
+    } else {
+        (source.load()?.0, Vec::new())
+    };
     let provider_from = config
         .providers
         .is_empty()
@@ -130,7 +141,7 @@ pub async fn execute<'a>(
     )?;
 
     match &args.action {
-        None | Some(SettingsAction::List) => list(output, &sheet),
+        None | Some(SettingsAction::List) => list(output, &sheet, held_back),
         Some(SettingsAction::Set { name, value }) => {
             let asker = Terminal;
             change(output, &Turns::own(), &sheet, name, value, &asker).await
@@ -142,12 +153,23 @@ pub async fn execute<'a>(
     }
 }
 
-fn list(output: &OutputWriter, sheet: &Sheet) -> Result<(), CliError> {
+fn list(
+    output: &OutputWriter,
+    sheet: &Sheet,
+    held_back: Vec<crate::cli::project_config::Held>,
+) -> Result<(), CliError> {
     match output.mode() {
-        OutputMode::Json => output.write_json(&report(sheet))?,
+        OutputMode::Json => output.write_json(&Report {
+            held_back,
+            ..report(sheet)
+        })?,
         OutputMode::Plain => {
             for row in table(sheet, terminal_width()) {
                 output.write_line(&row)?;
+            }
+            if !held_back.is_empty() {
+                output.write_line("")?;
+                output.write_line(&crate::cli::project_config::note_for_a_listing(&held_back))?;
             }
         }
     }
@@ -159,6 +181,7 @@ fn report(sheet: &Sheet) -> Report {
         schema_version: 1,
         file: sheet.file.display().to_string(),
         file_exists: sheet.file_exists,
+        held_back: Vec::new(),
         settings: sheet
             .entries
             .iter()
