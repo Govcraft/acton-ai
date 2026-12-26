@@ -617,6 +617,7 @@ pub async fn execute<'a>(
                     session: &session_name,
                     config_file: config_file.as_deref(),
                     memory: memory.as_ref().map(|memory| memory.used(true)),
+                    tool_history: conv.keeps_tool_rounds(),
                 })
             } else {
                 None
@@ -824,6 +825,7 @@ pub async fn execute<'a>(
                     shelf,
                     // A chat has the tools to change what is saved.
                     memory: memory.as_ref().map(|memory| memory.used(true)),
+                    tool_history: conv.keeps_tool_rounds(),
                 }),
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;

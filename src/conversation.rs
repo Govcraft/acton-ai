@@ -519,6 +519,8 @@ pub struct Conversation {
     history_len: Arc<AtomicUsize>,
     /// Broadcast receiver for system prompt changes.
     system_prompt_rx: watch::Receiver<Option<String>>,
+    /// Whether the actor keeps its turns' tool work. Decided at build.
+    keeps_tool_rounds: bool,
 }
 
 // Compile-time assertion: Conversation is Clone + Send + 'static.
@@ -542,6 +544,7 @@ impl Clone for Conversation {
             history_rx: self.history_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
+            keeps_tool_rounds: self.keeps_tool_rounds,
         }
     }
 }
@@ -834,6 +837,14 @@ impl Conversation {
     #[must_use]
     pub fn len(&self) -> usize {
         self.history_len.load(Ordering::SeqCst)
+    }
+
+    /// Whether the conversation keeps each turn's tool calls and their
+    /// results in its history. Decided when it was built: see
+    /// [`ConversationBuilder::keep_tool_rounds`].
+    #[must_use]
+    pub fn keeps_tool_rounds(&self) -> bool {
+        self.keeps_tool_rounds
     }
 
     /// Returns true if the conversation history is empty.
@@ -1585,6 +1596,9 @@ impl ConversationBuilder {
         // of the trail itself.
         let conversation_id = ConversationId::new();
 
+        let keeps_tool_rounds = self
+            .keep_tool_rounds
+            .unwrap_or_else(|| self.runtime.keeps_tool_rounds());
         let handle = actor::start(Dialogue {
             runtime: self.runtime.clone(),
             sampling: self.sampling,
@@ -1598,9 +1612,7 @@ impl ConversationBuilder {
             system_prompt: system_prompt_tx,
             exit_requested: exit_requested.clone(),
             exit_tool_enabled: exit_tool_enabled.clone(),
-            keep_tool_rounds: self
-                .keep_tool_rounds
-                .unwrap_or_else(|| self.runtime.keeps_tool_rounds()),
+            keep_tool_rounds: keeps_tool_rounds,
             tool_history_tokens: self
                 .tool_history_tokens
                 .or_else(|| self.runtime.tool_history_tokens()),
@@ -1619,6 +1631,7 @@ impl ConversationBuilder {
             history_rx,
             history_len,
             system_prompt_rx,
+            keeps_tool_rounds,
         }
     }
 

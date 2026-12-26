@@ -115,17 +115,22 @@ impl Setup {
         part("system prompt", digest(&json!(system)));
         part("tools", digest(&Value::Array(tools)));
         part("sampling", digest(&asked.sampling));
-        part(
-            "limits",
-            digest(&json!({
-                "max_tool_rounds": meta["settings"]["max_tool_rounds"],
-                "defaults": configured["defaults"],
-                "context": configured["context"],
-                "context_window_tokens": provider["context_window_tokens"],
-                "max_tokens": provider["max_tokens"],
-                "timeout_secs": provider["timeout_secs"],
-            })),
-        );
+        let mut limits = json!({
+            "max_tool_rounds": meta["settings"]["max_tool_rounds"],
+            "defaults": configured["defaults"],
+            "context": configured["context"],
+            "context_window_tokens": provider["context_window_tokens"],
+            "max_tokens": provider["max_tokens"],
+            "timeout_secs": provider["timeout_secs"],
+        });
+        // Whether later turns are sent what earlier ones read decides what
+        // the model is asked, and a flag can set it where the config does
+        // not. Only a chat says, so a job's code is what it was.
+        let tool_history = &meta["settings"]["tool_history"];
+        if !tool_history.is_null() {
+            limits["tool_history"] = tool_history.clone();
+        }
+        part("limits", digest(&limits));
         part(
             "safety",
             digest(&json!({
@@ -332,6 +337,25 @@ mod tests {
             .into_iter()
             .next()
             .expect("a run that sent a request has a setup")
+    }
+
+    #[test]
+    fn a_chat_that_keeps_no_tool_work_has_another_code() {
+        let said = |kept: bool| {
+            setup(&with(move |record| {
+                record["meta"]["settings"]["tool_history"] = json!(kept);
+            }))
+        };
+        let (kept, not_kept) = (said(true), said(false));
+        assert_ne!(kept.id, not_kept.id);
+        assert_eq!(not_kept.changed_since(&kept), ["limits"]);
+        // A record that does not say is not a chat's, and its code is the
+        // one it had before chats said.
+        let silent = setup(&with(|record| {
+            record["meta"]["settings"]["tool_history"] = Value::Null;
+        }));
+        assert_eq!(silent.id, setup(&record()).id);
+        assert_ne!(silent.id, kept.id);
     }
 
     /// One thing to change about a record.
