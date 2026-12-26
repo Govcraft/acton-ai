@@ -14,7 +14,7 @@
 
 use super::persistence::PersistenceConfig;
 use acton_reactive::prelude::runtime::task;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -174,6 +174,50 @@ impl SessionLocks {
         }
         Locked::Unprotected(format!("{} kept being removed", path.display()))
     }
+
+    /// Removes the lock files of sessions that are not among `kept` and
+    /// that nobody has open, and says how many.
+    ///
+    /// A session is claimed before it is created, and one that never was
+    /// leaves its file. The work on the disk is done on the pool for work
+    /// that blocks.
+    pub(super) async fn clear(self, kept: Vec<String>) -> usize {
+        task::spawn_blocking(move || self.clear_now(&kept))
+            .await
+            .unwrap_or_default()
+    }
+
+    fn clear_now(&self, kept: &[String]) -> usize {
+        // Where a lock file is never removed there is nothing to clear.
+        let (true, Ok(Some(folder))) = (cfg!(unix), self.folder()) else {
+            return 0;
+        };
+        // No folder yet means no session was ever claimed.
+        let Ok(files) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        let kept: HashSet<&str> = kept.iter().map(String::as_str).collect();
+        files
+            .filter_map(Result::ok)
+            // What a lock file holds is nothing. Anything else in the
+            // folder is somebody's.
+            .filter(|file| {
+                file.metadata()
+                    .is_ok_and(|file| file.is_file() && file.len() == 0)
+            })
+            .filter_map(|file| session_of(file.file_name().to_str()?))
+            .filter(|session| !kept.contains(session.as_str()))
+            // Taken before it is removed, so a session that is open and
+            // not created yet keeps its file.
+            .filter(|session| match self.lock_now(session) {
+                Locked::Held(hold) => {
+                    hold.retire_now();
+                    true
+                }
+                Locked::OpenElsewhere | Locked::Unprotected(_) => false,
+            })
+            .count()
+    }
 }
 
 impl SessionHold {
@@ -247,6 +291,24 @@ fn file_name(session: &str) -> String {
     }
     name.push_str(ENDING);
     name
+}
+
+/// The session a lock file is named after. `None` for a name that
+/// [`file_name`] does not make.
+fn session_of(name: &str) -> Option<String> {
+    let mut rest = name.strip_suffix(ENDING)?.bytes();
+    let mut session = Vec::with_capacity(name.len());
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let digits = [rest.next()?, rest.next()?];
+            let digits = std::str::from_utf8(&digits).ok()?;
+            session.push(u8::from_str_radix(digits, 16).ok()?);
+        } else {
+            session.push(byte);
+        }
+    }
+    let session = String::from_utf8(session).ok()?;
+    (file_name(&session) == name).then_some(session)
 }
 
 /// Where a handler leaves the session it took.
@@ -390,6 +452,58 @@ mod tests {
         assert_eq!(file_name("a b"), "a%20b.lock");
         assert_ne!(file_name("a/b"), file_name("a%2fb"));
         assert_eq!(file_name("é"), "%c3%a9.lock");
+    }
+
+    #[test]
+    fn a_lock_file_says_which_session_it_is_for() {
+        for session in ["api-2_x", "../etc", "a b", "a%2fb", "é", ""] {
+            assert_eq!(session_of(&file_name(session)).as_deref(), Some(session));
+        }
+        for other in [
+            "api",
+            "notes.txt",
+            "a b.lock",
+            "%.lock",
+            "%zz.lock",
+            "%2F.lock",
+            "%ff.lock",
+        ] {
+            assert_eq!(session_of(other), None, "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_empty_lock_files_of_sessions_nobody_has_are_cleared() {
+        let (folder, locks) = locks();
+        // There is no folder before the first claim, and none is made.
+        assert_eq!(locks.clear_now(&[]), 0);
+        assert!(!folder.path().join(FOLDER).exists());
+
+        for session in ["saved chat", "never saved"] {
+            drop(held(locks.lock_now(session)));
+        }
+        let _open = held(locks.lock_now("open"));
+        let folder = folder.path().join(FOLDER);
+        std::fs::write(folder.join("notes.txt"), b"").expect("written");
+        std::fs::write(folder.join("written.lock"), b"not a lock").expect("written");
+
+        assert_eq!(locks.clear_now(&["saved chat".to_string()]), 1);
+
+        let mut left: Vec<String> = std::fs::read_dir(&folder)
+            .expect("the folder stays")
+            .map(|file| file.expect("an entry").file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "notes.txt",
+                "open.lock",
+                "saved%20chat.lock",
+                "written.lock"
+            ]
+        );
     }
 
     #[test]
