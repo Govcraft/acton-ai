@@ -8,7 +8,6 @@
 //! between releases: anything in it can change or go in any version. Build
 //! an application on the rest of the crate.
 
-pub mod approval;
 mod chat_session;
 pub mod chat_ui;
 pub mod commands;

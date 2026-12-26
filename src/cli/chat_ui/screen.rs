@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
+use crate::approval::desk::Answer;
 use crate::approval::make_safe;
-use crate::cli::approval::Answer;
 use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
@@ -2414,6 +2414,7 @@ mod tests {
             tool_call_id: "call_1".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            conversation: None,
             agent: None,
             delegated_by: None,
         }

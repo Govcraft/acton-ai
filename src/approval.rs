@@ -13,12 +13,16 @@
 //! - [`headline`] and [`outcome`]: what a call does and what came of it, as
 //!   data for a line of your own.
 //! - [`refusal`]: what the model is told when a call does not run.
+//! - [`desk`]: the actor that decides each call by the run's approval mode,
+//!   and puts one question at a time in front of the person.
 //!
 //! These say what is there to show. The screen, the layout and the words
 //! around it are the front end's: the `acton-ai` command line draws its
 //! questions and its tool lines from the same parts.
 //!
 //! [`ActonAIBuilder::on_tool_approval`]: crate::facade::ActonAIBuilder::on_tool_approval
+
+pub mod desk;
 
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::extract::STRUCTURED_OUTPUT_TOOL;
@@ -127,6 +131,20 @@ pub mod refusal {
         format!("`{tool}`{NOT_APPROVED}")
     }
 
+    /// The approval mode refuses every call that could change something.
+    /// The person set it so, and can change it while the runtime runs.
+    #[must_use]
+    pub fn by_mode(tool: &str) -> String {
+        format!("`{tool}`{BY_MODE}")
+    }
+
+    /// The call needs a yes, and whoever gives it is not there now. That
+    /// is not a no: the person was not asked, or went away first.
+    #[must_use]
+    pub fn unanswered(tool: &str) -> String {
+        format!("`{tool}`{UNANSWERED}")
+    }
+
     /// Whatever decides approvals could not be reached. Nothing runs
     /// unapproved because the approval machinery broke.
     #[must_use]
@@ -141,9 +159,16 @@ pub mod refusal {
     /// another hook ("not on Fridays") gets the gate's own advice around it.
     #[must_use]
     pub fn is_whole_message(reason: &str) -> bool {
-        [DECLINED, DECLINED_ALREADY, NOT_APPROVED, UNAVAILABLE]
-            .iter()
-            .any(|rest| reason.ends_with(rest))
+        [
+            DECLINED,
+            DECLINED_ALREADY,
+            NOT_APPROVED,
+            BY_MODE,
+            UNANSWERED,
+            UNAVAILABLE,
+        ]
+        .iter()
+        .any(|rest| reason.ends_with(rest))
     }
 
     const DECLINED: &str = " call, so it did not run and changed nothing. Say that they \
@@ -159,6 +184,14 @@ pub mod refusal {
     const NOT_APPROVED: &str = " is not approved for this run and there is nobody to ask, so \
         it did not run and will not later in this run. Do not retry it. Continue without it, \
         or say what you could not do.";
+
+    const BY_MODE: &str = " did not run: the approval mode refuses every tool that can change \
+        something. Do not retry it while that is so. Continue without it, or say what you could \
+        not do.";
+
+    const UNANSWERED: &str = " needs a yes and nobody is there to give one, so it did not run. \
+        The person did not decline it. Do not retry it now. Continue without it, or say what \
+        you could not do.";
 
     const UNAVAILABLE: &str = " could not be approved, so it did not run. Do not retry it. \
         Continue without it, or say what you could not do.";

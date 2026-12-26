@@ -343,6 +343,36 @@ The hook from `ask` is given every call. `acton_ai::approval` has the parts that
 - `headline(&arguments)` returns the argument that says what a call does, and `outcome(&arguments, success, summary, output)` what came of it: an exit code, lines added and removed, matches found. Both are data, and the words are yours.
 - `refusal::declined`, `refusal::not_approved` and `refusal::unavailable` are the sentences the command line gives the model when a call does not run. Use them as the reason of `ApprovalDecision::deny` so the model reacts the same in your application.
 
+### The approval desk
+
+A hook of your own has to queue the questions, remember an "always", and notice that a turn was cancelled. The approval desk does that. It is one actor for each runtime. It rules on every call by the approval mode and puts one question at a time to an actor of yours:
+
+```rust
+use acton_ai::approval::desk::Approvals;
+use acton_ai::safe_defaults::SafeDefaults;
+
+let approvals = Approvals::as_configured().never_unasked();
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .with_safe_defaults(
+        config,
+        SafeDefaults::new("/path/to/project").ask_through(&approvals),
+    )?
+    .launch()
+    .await?;
+
+let (open, leash) = tokio::sync::watch::channel(());
+approvals.staff_while(&window, leash).await;
+```
+
+- **The mode** is `[cli] approval` from the configuration: `ask`, `auto` or `deny`. A change made with `runtime.change_settings(..)` counts for the calls that come after it. `Approvals::new(ApprovalRules::new(mode))` starts with a mode of the program's own instead.
+- **Stricter than the mode.** `never_unasked()` asks where the mode is `auto`. `ask_each_time(tool)` asks about every call of one tool, with no "always". Nothing makes the desk looser than the mode.
+- **A question** arrives as a `Question` message. Its `invocation` says which conversation and which turn the call came from. Answer with `Answered { ticket, answer }` through the reply envelope. Take the question down when its `leash` closes: the turn was cancelled.
+- **Nobody there.** `staff_while` names the actor that answers until `open` is dropped. Then the open question, the calls behind it and every later one are refused, and the model is told that nobody could be asked, not that the person said no.
+- **Who decided** each call is broadcast as `CallAnswered`, before the call runs.
+
+"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force there is no desk, and `runtime.approvals()` returns `None`.
+
 ## Built-in tools
 
 acton-ai ships with a set of ready-to-use tools. Enable them at the builder level:
