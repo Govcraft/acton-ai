@@ -8,7 +8,7 @@
 //! a call was.
 
 use crate::policy::TurnCounts;
-use crate::types::TurnId;
+use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 
 /// Who runs a turn, and on whose behalf.
@@ -40,6 +40,10 @@ impl Origin {
 pub(crate) struct Delegation {
     /// The turn that made the call.
     pub(crate) by: TurnId,
+    /// The conversation that turn belongs to, through any number of
+    /// delegations. A question about a tool of the delegated turn is for
+    /// the person in that conversation.
+    pub(crate) conversation: Option<ConversationId>,
     /// The delegated turn's depth: one when a caller's own turn delegated it.
     pub(crate) depth: usize,
     /// The call itself, which is an actor. It hears when one of the

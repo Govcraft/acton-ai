@@ -64,11 +64,12 @@
 //! whoever asks: see [`ListSettings`].
 //!
 //! The keeper holds the new value and announces it. Whether it is in
-//! force depends on the actor that uses it. In a chat, the approval mode
-//! and the provider change at once, through `/settings` and `/model`. The
-//! chat also applies a changed effort or temperature itself, as values of
-//! its conversation. The cost accountant takes the `[budget]`
-//! section when the runtime started with caps from the configuration:
+//! force depends on the actor that uses it. The
+//! [approval desk](crate::approval::desk) takes a changed approval mode for
+//! the tool calls that come after it. In a chat, the provider changes at
+//! once, through `/settings` and `/model`. The chat also applies a changed
+//! effort or temperature itself, as values of its conversation. The cost
+//! accountant takes the `[budget]` section when the runtime started with caps from the configuration:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the
 //! round limits, and each provider's reasoning effort and temperature:
@@ -107,7 +108,7 @@ use acton_reactive::prelude::*;
 
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
-use super::ActonAIConfig;
+use super::{ActonAIConfig, ApprovalMode};
 use crate::config::config_file::{self, Edit, Saved, Turns};
 use crate::config::redact::{is_secret_name, Unprinted};
 use crate::types::SettingsTicket;
@@ -408,6 +409,16 @@ impl Kept {
             turns: None,
             caps_live: false,
             limits_live: crate::config::list::LimitsLive::default(),
+        }
+    }
+
+    /// The runtime starts under the approval mode `mode`. Where the
+    /// configuration says another, or says nothing and `mode` is not what
+    /// that means, the program gave it.
+    pub(crate) fn approval_is(&mut self, mode: ApprovalMode) {
+        let named = self.shown.cli.as_ref().and_then(|cli| cli.approval);
+        if named.unwrap_or(ApprovalMode::Ask) != mode {
+            self.shown.cli.get_or_insert_with(Default::default).approval = Some(mode);
         }
     }
 }
