@@ -142,6 +142,8 @@ Acton AI checks a budget before sending each request. Configure prices per milli
 
 Add the following tables to the two-provider configuration above. Replace the illustrative prices with your actual rates.
 
+Input that a provider reads from its cache or writes to it has rates of its own, `cache_read_per_mtok` and `cache_creation_per_mtok`. A rate you leave out is the input rate, so cached input is never counted as free by accident and a cap stops early, not late. Write `0` for a provider that does not charge for it. Where a provider charges more than the input rate to write to its cache, set `cache_creation_per_mtok`, or the figure for those requests is too low.
+
 ```toml
 [providers.ollama.pricing]
 input_per_mtok = 0.0
@@ -150,6 +152,8 @@ output_per_mtok = 0.0
 [providers.claude.pricing]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
+cache_read_per_mtok = 0.30       # the input rate when left out
+cache_creation_per_mtok = 3.75   # the input rate when left out
 
 [budget]
 total_usd = 5.00
