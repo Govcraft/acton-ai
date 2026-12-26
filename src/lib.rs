@@ -91,6 +91,7 @@ pub mod messages;
 mod owner_only;
 pub mod policy;
 pub mod prompt;
+pub mod providers;
 pub mod record;
 pub mod safe_defaults;
 pub use prompt::portable;

@@ -154,6 +154,9 @@ pub(crate) struct ActonAIInner {
     ///
     /// Read by the prompt loop to label round spans and latency metrics.
     pub(crate) provider_models: HashMap<String, String>,
+    /// Where each provider sends a conversation and which reasoning efforts
+    /// its requests carry, keyed by provider name.
+    pub(crate) provider_facts: HashMap<String, crate::providers::ProviderFacts>,
     /// Sampling defaults configured on each provider, keyed by provider name.
     ///
     /// The provider actor merges these under whatever a request asks for.
@@ -584,6 +587,44 @@ impl ActonAI {
     #[must_use]
     pub fn provider_model(&self, name: &str) -> Option<&str> {
         self.inner.provider_models.get(name).map(String::as_str)
+    }
+
+    /// Every configured provider, as someone choosing between them sees it:
+    /// the default first, then the others by name.
+    ///
+    /// This is what a model picker lists. Each entry has the provider's
+    /// name and model, whether a conversation sent to it leaves this
+    /// machine or network, the size of its context window, and the
+    /// reasoning efforts a request to it can carry. No key or address is in
+    /// it.
+    #[must_use]
+    pub fn providers(&self) -> Vec<crate::providers::ProviderInfo> {
+        let mut names: Vec<&str> = self.provider_names().collect();
+        names.sort_unstable_by_key(|name| (*name != self.default_provider_name(), *name));
+        names
+            .into_iter()
+            .filter_map(|name| self.provider_info(name))
+            .collect()
+    }
+
+    /// One configured provider as [`providers`](Self::providers) lists it,
+    /// or `None` for a name that is not a configured provider.
+    #[must_use]
+    pub fn provider_info(&self, name: &str) -> Option<crate::providers::ProviderInfo> {
+        let facts = self.inner.provider_facts.get(name)?;
+        let model = self.inner.provider_models.get(name)?;
+        Some(crate::providers::ProviderInfo {
+            name: name.to_string(),
+            model: model.clone(),
+            is_default: name == self.default_provider_name(),
+            location: facts.location.clone(),
+            context_window: self
+                .inner
+                .context_windows
+                .get(name)
+                .map(|(window, source)| (window.config().max_tokens, *source)),
+            reasoning_efforts: facts.reasoning_efforts.clone(),
+        })
     }
 
     /// The sampling settings a request to `name` is sent with.
@@ -4181,6 +4222,7 @@ impl ActonAIBuilder {
         // latency metrics — the provider actor knows it, but by then the
         // telemetry has already been recorded.
         let mut provider_models = HashMap::new();
+        let mut provider_facts = HashMap::new();
         let mut provider_sampling = HashMap::new();
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
@@ -4246,6 +4288,7 @@ impl ActonAIBuilder {
         };
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
+            provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
             if !config.sampling.is_empty() {
                 provider_sampling.insert(name.clone(), config.sampling.clone());
             }
@@ -4723,6 +4766,7 @@ impl ActonAIBuilder {
                 providers,
                 default_provider: default_provider_name,
                 provider_models,
+                provider_facts,
                 provider_sampling,
                 provider_failover,
                 builtins,
