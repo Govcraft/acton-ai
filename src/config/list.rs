@@ -381,6 +381,79 @@ pub(crate) fn approval_shown(mode: &str) -> &'static str {
     }
 }
 
+impl SettingKind {
+    /// Whether a setting of this kind takes `value`. The error says what
+    /// it takes instead, as the end of a sentence, or for a setting that
+    /// is not changed here, why not.
+    pub(crate) fn takes(&self, value: &toml::Value) -> Result<(), Untaken> {
+        let takes = |what: String| Err(Untaken::Takes(what));
+        match self {
+            Self::Choice(choices) => {
+                if choices.iter().any(|choice| &choice.value == value) {
+                    return Ok(());
+                }
+                let labels: Vec<&str> = choices
+                    .iter()
+                    .map(|choice| choice.label.as_str())
+                    .collect();
+                takes(format!("one of {}", labels.join(", ")))
+            }
+            Self::Whole { least, most } => {
+                let fits = value
+                    .as_integer()
+                    .and_then(|whole| u64::try_from(whole).ok())
+                    .is_some_and(|whole| (*least..=*most).contains(&whole));
+                if fits {
+                    return Ok(());
+                }
+                takes(format!(
+                    "a whole number from {} to {}",
+                    grouped(*least),
+                    grouped(*most)
+                ))
+            }
+            Self::Decimal { least, most } => {
+                if amount(value).is_some_and(|amount| (*least..=*most).contains(&amount)) {
+                    return Ok(());
+                }
+                takes(format!(
+                    "a number from {} to {}",
+                    number(*least),
+                    number(*most)
+                ))
+            }
+            Self::Dollars => {
+                if amount(value).is_some_and(|amount| amount.is_finite() && amount > 0.0) {
+                    return Ok(());
+                }
+                takes("an amount in dollars above zero".to_string())
+            }
+            Self::Tokens => {
+                if value.as_integer().is_some_and(|tokens| tokens > 0) {
+                    return Ok(());
+                }
+                takes("a whole number of tokens above zero".to_string())
+            }
+            Self::Text => {
+                if value.is_str() {
+                    return Ok(());
+                }
+                takes("text".to_string())
+            }
+            Self::Fixed { why } => Err(Untaken::Fixed(why.clone())),
+        }
+    }
+}
+
+/// Why a setting does not take a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Untaken {
+    /// What it takes instead, as the end of "it takes …".
+    Takes(String),
+    /// It is not changed here at all, and why.
+    Fixed(String),
+}
+
 fn key<const N: usize>(parts: [&str; N]) -> Vec<String> {
     parts.iter().map(ToString::to_string).collect()
 }
