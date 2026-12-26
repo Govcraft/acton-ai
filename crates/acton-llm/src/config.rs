@@ -451,6 +451,21 @@ pub struct ProviderConfig {
     /// returns to [`model`](Self::model) with no operator action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+    /// Whether requests ask the provider to cache their prompt.
+    ///
+    /// Read by the Anthropic client, which has to ask; other providers cache
+    /// on their own or not at all. `true` by default: a chat, or a turn with
+    /// tools, sends the same text again every round, and a cached token
+    /// costs a tenth of its price or less. Writing one costs a quarter more
+    /// than plain input, so turn this off for a workload whose requests
+    /// share nothing.
+    #[serde(default = "default_prompt_caching")]
+    pub prompt_caching: bool,
+}
+
+/// Serde default for [`ProviderConfig::prompt_caching`].
+const fn default_prompt_caching() -> bool {
+    true
 }
 
 /// Serde default for [`ProviderConfig::streaming`].
@@ -579,6 +594,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: true,
         }
     }
 
@@ -618,6 +634,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: true,
         }
     }
 
@@ -670,6 +687,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: true,
         }
     }
 
@@ -706,6 +724,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: true,
         }
     }
 
@@ -772,6 +791,7 @@ impl ProviderConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: true,
         }
     }
 
@@ -929,6 +949,26 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_fallback_model(mut self, model: impl Into<String>) -> Self {
         self.fallback_model = Some(model.into());
+        self
+    }
+
+    /// Stops requests from asking the provider to cache their prompt.
+    ///
+    /// See [`prompt_caching`](Self::prompt_caching) for when that is worth
+    /// doing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use acton_llm::ProviderConfig;
+    ///
+    /// let config = ProviderConfig::anthropic("key").without_prompt_caching();
+    ///
+    /// assert!(!config.prompt_caching);
+    /// ```
+    #[must_use]
+    pub fn without_prompt_caching(mut self) -> Self {
+        self.prompt_caching = false;
         self
     }
 

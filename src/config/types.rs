@@ -1137,6 +1137,13 @@ pub struct NamedProviderConfig {
     /// throttled, rather than moving it to a different vendor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+
+    /// Whether requests ask the provider to cache their prompt. On when
+    /// left out. Only Anthropic has to be asked, so it changes nothing for
+    /// other providers. `false` saves the higher price of a cache write for
+    /// a workload whose requests share nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<bool>,
 }
 
 /// Per-provider pricing, from `[providers.<name>.pricing]` in TOML.
@@ -1158,6 +1165,10 @@ pub struct NamedProviderConfig {
 /// input is input the provider was sent, and a spend cap that counted it as
 /// free could be passed unseen. Write `0` for a provider that does not
 /// charge for it.
+///
+/// Anthropic's are the exception, since a write there costs more than input
+/// and a read far less: left out, they are 1.25 times the input rate and a
+/// tenth of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PricingFileConfig {
     /// Dollars per million uncached input tokens.
@@ -1234,6 +1245,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: None,
         }
     }
 
@@ -1264,6 +1276,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: None,
         }
     }
 
@@ -1294,6 +1307,7 @@ impl NamedProviderConfig {
             circuit_breaker: None,
             failover: Vec::new(),
             fallback_model: None,
+            prompt_caching: None,
         }
     }
 
@@ -1510,6 +1524,10 @@ impl NamedProviderConfig {
 
         if let Some(ref model) = self.fallback_model {
             config = config.with_fallback_model(model);
+        }
+
+        if self.prompt_caching == Some(false) {
+            config = config.without_prompt_caching();
         }
 
         let sampling = SamplingParams {

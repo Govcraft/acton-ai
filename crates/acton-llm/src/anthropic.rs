@@ -3,6 +3,10 @@
 //! HTTP client for communicating with the Anthropic Claude API,
 //! including streaming SSE response handling.
 
+mod cache;
+
+use cache::CacheControl;
+
 use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 use crate::config::{ProviderConfig, SamplingParams};
 use crate::content::{Content, ContentPart, ImageSource};
@@ -37,7 +41,7 @@ struct MessagesRequest {
     model: String,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    system: Option<ApiSystem>,
     messages: Vec<ApiMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<ApiTool>>,
@@ -54,6 +58,14 @@ struct MessagesRequest {
     stop_sequences: Option<Vec<String>>,
     #[serde(flatten)]
     extra_body: ExtraBody,
+}
+
+/// The system prompt: a string, or a block when it carries a cache mark.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+enum ApiSystem {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
 }
 
 /// A message in the API format.
@@ -76,20 +88,42 @@ enum ApiContent {
 #[serde(tag = "type")]
 enum ContentBlock {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
         content: ToolResultContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     #[serde(rename = "image")]
-    Image { source: ApiImageSource },
+    Image {
+        source: ApiImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+impl ContentBlock {
+    /// A text block with no cache mark.
+    fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            cache_control: None,
+        }
+    }
 }
 
 /// What a tool returned: a string, or text and image blocks when the result
@@ -117,7 +151,7 @@ fn content_blocks(content: &Content) -> Vec<ContentBlock> {
         .iter()
         .filter_map(|part| match part {
             ContentPart::Text(text) if text.trim().is_empty() => None,
-            ContentPart::Text(text) => Some(ContentBlock::Text { text: text.clone() }),
+            ContentPart::Text(text) => Some(ContentBlock::text(text)),
             ContentPart::Image(image) => Some(ContentBlock::Image {
                 source: match &image.source {
                     ImageSource::Base64 { media_type, data } => ApiImageSource::Base64 {
@@ -127,6 +161,7 @@ fn content_blocks(content: &Content) -> Vec<ContentBlock> {
                     ImageSource::Url(url) => ApiImageSource::Url { url: url.clone() },
                     // `ImageSource` is non-exhaustive for callers, not here.
                 },
+                cache_control: None,
             }),
             // `ContentPart` is non-exhaustive for callers, not here.
         })
@@ -148,6 +183,8 @@ struct ApiTool {
     name: String,
     description: String,
     input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
 
 /// Tool-choice constraint in the Anthropic Messages API format.
@@ -479,10 +516,10 @@ impl AnthropicClient {
         crate::validate_images(messages)?;
         let (system, api_messages) = self.convert_messages(messages);
 
-        Ok(MessagesRequest {
+        let mut body = MessagesRequest {
             model: self.config.model.clone(),
             max_tokens,
-            system,
+            system: system.map(ApiSystem::Text),
             messages: api_messages,
             tools: tools.map(|t| self.convert_tools(t)),
             tool_choice: tool_choice.map(ApiToolChoice::from),
@@ -492,7 +529,11 @@ impl AnthropicClient {
             top_p: sampling.and_then(|s| s.top_p),
             stop_sequences: sampling.and_then(|s| s.stop_sequences.clone()),
             extra_body,
-        })
+        };
+        if self.config.prompt_caching {
+            cache::mark(&mut body);
+        }
+        Ok(body)
     }
 
     /// The `max_tokens` to send: the request's own limit, never above the
@@ -653,14 +694,13 @@ impl AnthropicClient {
                         // An empty text block is rejected outright, and a
                         // tool call with no preamble text is the common case.
                         if !msg.content.is_blank() {
-                            blocks.push(ContentBlock::Text {
-                                text: msg.content.to_text().into_owned(),
-                            });
+                            blocks.push(ContentBlock::text(msg.content.to_text()));
                         }
                         blocks.extend(tool_calls.iter().map(|tc| ContentBlock::ToolUse {
                             id: tc.id.clone(),
                             name: tc.name.clone(),
                             input: tc.arguments.clone(),
+                            cache_control: None,
                         }));
                         ApiContent::Blocks(blocks)
                     } else {
@@ -681,6 +721,7 @@ impl AnthropicClient {
                                 } else {
                                     ToolResultContent::Text(msg.content.to_text().into_owned())
                                 },
+                                cache_control: None,
                             }]),
                         );
                     }
@@ -699,6 +740,7 @@ impl AnthropicClient {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 input_schema: t.input_schema.clone(),
+                cache_control: None,
             })
             .collect()
     }
@@ -957,12 +999,12 @@ fn push_or_coalesce(messages: &mut Vec<ApiMessage>, role: &str, content: ApiCont
 /// the two representations can be joined.
 fn append_content(existing: &mut ApiContent, incoming: ApiContent) {
     let mut blocks = match std::mem::replace(existing, ApiContent::Blocks(Vec::new())) {
-        ApiContent::Text(text) => vec![ContentBlock::Text { text }],
+        ApiContent::Text(text) => vec![ContentBlock::text(text)],
         ApiContent::Blocks(blocks) => blocks,
     };
 
     match incoming {
-        ApiContent::Text(text) => blocks.push(ContentBlock::Text { text }),
+        ApiContent::Text(text) => blocks.push(ContentBlock::text(text)),
         ApiContent::Blocks(incoming) => blocks.extend(incoming),
     }
 
