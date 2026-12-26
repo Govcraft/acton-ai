@@ -27,8 +27,9 @@ harbor run -d terminal-bench@2.0 \
 ```
 
 The adapter needs acton-ai 0.43.0 or newer, which has `run-job --trajectory`.
-Until 0.43.0 is released, build acton-ai from this checkout for Linux and add
-`--ak binary_path=/path/to/acton-ai`. A static build works in every task image:
+It downloads the latest release. To evaluate a build of this checkout instead,
+build it for Linux and add `--ak binary_path=/path/to/acton-ai`. A static build
+works in every task image:
 
 ```sh
 sudo apt-get install -y clang make musl-tools

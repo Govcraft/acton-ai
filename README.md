@@ -4,7 +4,7 @@ Acton AI is a Rust framework and CLI for building AI agents. Define tools as Rus
 
 [Acton Reactive](https://govcraft.github.io/acton-reactive/) supervises each agent, prompt, and tool call. You can set tool timeouts, switch providers on failure, or let an [ESP32 control the agent loop](#run-the-agent-loop-on-an-esp32) while a host handles inference.
 
-[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Upgrade to 0.42](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-42)
+[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Upgrade to 0.43](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-43)
 
 ## What the chat shows you
 
@@ -50,7 +50,7 @@ You can also [configure Anthropic, OpenAI, or an OpenAI-compatible endpoint](htt
 With [stable Rust](https://rustup.rs/) installed, run `cargo new warehouse`. From the `warehouse` directory, add the dependencies.
 
 ```sh
-cargo add acton-ai@0.42
+cargo add acton-ai@0.43
 cargo add tokio --features macros,rt-multi-thread
 ```
 
