@@ -295,6 +295,10 @@ CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_conversation
 pub struct PersistenceConfig {
     /// Path to the database file
     pub db_path: String,
+    /// The folder where sessions are locked, so that one store at a time
+    /// writes to each. `None` is a folder of the database's own, beside it:
+    /// see [`with_session_locks`](Self::with_session_locks).
+    pub session_locks: Option<PathBuf>,
 }
 
 impl PersistenceConfig {
@@ -303,6 +307,7 @@ impl PersistenceConfig {
     pub fn new(db_path: impl Into<String>) -> Self {
         Self {
             db_path: db_path.into(),
+            session_locks: None,
         }
     }
 
@@ -311,6 +316,7 @@ impl PersistenceConfig {
     pub fn in_memory() -> Self {
         Self {
             db_path: ":memory:".to_string(),
+            session_locks: None,
         }
     }
 
@@ -321,7 +327,21 @@ impl PersistenceConfig {
             .join(format!("{}.db", agent_id))
             .to_string_lossy()
             .to_string();
-        Self { db_path }
+        Self::new(db_path)
+    }
+
+    /// Locks sessions in `folder` and not in `session-locks` beside the
+    /// database.
+    ///
+    /// Two stores keep out of each other's sessions only when they lock
+    /// them in the same folder. The default follows the database, so any
+    /// two programs on one database do. Name a folder only for a database
+    /// that no store with another folder opens, or for one given as a
+    /// `file:` address, which has no default.
+    #[must_use]
+    pub fn with_session_locks(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.session_locks = Some(folder.into());
+        self
     }
 
     /// Returns true if this is an in-memory database.

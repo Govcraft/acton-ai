@@ -12,11 +12,13 @@
 
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
-use crate::cli::session_lock::{Claim, SessionLock, SessionLocks};
+use crate::clock::TimeSource;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
-    CreateSession, ListSessions, LoadConversationHistory, NewProjectSession, OpenProjectSession,
-    ResolveSession, SaveSessionTurn, SessionInfo, SessionTurn, TouchSession,
+    ClaimSession, CreateSession, DeleteSession, InitMemoryStore, ListSessions,
+    LoadConversationHistory, MemoryStore, NewProjectSession, OpenProjectSession, PersistenceConfig,
+    ReleaseSession, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, SessionTurn,
+    TouchSession,
 };
 use crate::messages::Message;
 use crate::types::{AgentId, ConversationId};
@@ -95,37 +97,108 @@ pub(crate) struct OpenedSession {
     pub(crate) others: Vec<String>,
 }
 
-/// A session this process has open, and what keeps another process out of
-/// it for as long as this is held.
+/// A session this chat has open. The store has it claimed until the store
+/// stops, so no other process writes to it.
 #[derive(Debug)]
 pub(crate) struct Held {
     /// The session.
     pub(crate) session: OpenedSession,
-    /// The lock on it. `None` when it could not be taken for a reason of
-    /// the machine's, which `unprotected` gives.
-    pub(crate) lock: Option<SessionLock>,
     /// Why the session is not protected from a second process, when it is
     /// not.
     pub(crate) unprotected: Option<String>,
 }
 
-impl Held {
-    /// The session held, or its name when another process has it.
-    fn of(session: OpenedSession, claim: Claim) -> Result<Self, String> {
-        match claim {
-            Claim::Held(lock) => Ok(Self {
-                session,
-                lock: Some(lock),
-                unprotected: None,
-            }),
-            Claim::Unprotected(why) => Ok(Self {
-                session,
-                lock: None,
-                unprotected: Some(why),
-            }),
-            Claim::OpenElsewhere => Err(session.name),
+/// A session this process may write to.
+#[derive(Debug)]
+pub(crate) struct Writable {
+    /// Why nothing keeps a second process out of it, when nothing does.
+    pub(crate) unprotected: Option<String>,
+}
+
+/// Claims `name` for this process. `None` when another one has it.
+///
+/// # Errors
+///
+/// When the store does not answer, or has no database.
+pub(crate) async fn claim(store: &ActorHandle, name: &str) -> Result<Option<Writable>, CliError> {
+    let claim = store
+        .ask_with_timeout(
+            ClaimSession {
+                name: name.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("claim the session", &error))?
+        .result?;
+    Ok(match claim {
+        // A command has a store of its own and opens one session in it, so
+        // an earlier claim is this command's too.
+        SessionClaim::Held | SessionClaim::HeldHere => Some(Writable { unprotected: None }),
+        SessionClaim::Unprotected { why } => Some(Writable {
+            unprotected: Some(why),
+        }),
+        SessionClaim::OpenElsewhere => None,
+    })
+}
+
+/// Looks a session up by its name.
+///
+/// # Errors
+///
+/// When the store does not answer or cannot read the session.
+pub(crate) async fn find(store: &ActorHandle, name: &str) -> Result<Option<SessionInfo>, CliError> {
+    Ok(store
+        .ask_with_timeout(
+            ResolveSession {
+                name: name.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("look the session up", &error))?
+        .result?)
+}
+
+/// Deletes a session and its conversation.
+///
+/// # Errors
+///
+/// A refusal when another process has the session open. Otherwise whatever
+/// kept the store from deleting it.
+pub(crate) async fn delete(store: &ActorHandle, name: &str) -> Result<(), CliError> {
+    let deleted = store
+        .ask_with_timeout(
+            DeleteSession {
+                name: name.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("delete the session", &error))?;
+    deleted.result.map_err(|error| {
+        if error.is_session_open_elsewhere() {
+            CliError::request(format!(
+                "session '{name}' is open in another terminal. Close it there before deleting it"
+            ))
+        } else {
+            error.into()
         }
-    }
+    })
+}
+
+/// Lets go of a session that turned out not to be the one to open.
+async fn release(store: &ActorHandle, name: &str) -> Result<(), CliError> {
+    store
+        .ask_with_timeout(
+            ReleaseSession {
+                name: name.to_string(),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| unanswered("let the session go", &error))?;
+    Ok(())
 }
 
 /// How many of a project's chats a start passes over before it gives up.
@@ -159,16 +232,7 @@ const MOST_GONE: usize = 3;
 /// Whether the session this process now holds is still the one the store
 /// answered with: there, and with the same conversation.
 async fn still_there(store: &ActorHandle, held: &OpenedSession) -> Result<bool, CliError> {
-    let now = store
-        .ask_with_timeout(
-            ResolveSession {
-                name: held.name.clone(),
-            },
-            STORE_REPLY,
-        )
-        .await
-        .map_err(|error| unanswered("look the session up", &error))?
-        .result?;
+    let now = find(store, &held.name).await?;
     Ok(now.is_some_and(|session| session.conversation_id == held.conversation_id))
 }
 
@@ -203,6 +267,36 @@ impl OpenedSession {
             others: Vec::new(),
         }
     }
+}
+
+/// Starts the actor that owns the session database at `db_path`, and
+/// answers once it is ready.
+///
+/// # Errors
+///
+/// When the database cannot be opened, or another process kept it busy for
+/// longer than the store waits.
+pub(crate) async fn start_store(
+    runtime: &mut ActorRuntime,
+    time: TimeSource,
+    db_path: &str,
+) -> Result<ActorHandle, CliError> {
+    let store = MemoryStore::spawn_with_time_source(runtime, time).await;
+    store
+        .ask_with_timeout(
+            InitMemoryStore {
+                config: PersistenceConfig::new(db_path),
+            },
+            STORE_REPLY,
+        )
+        .await
+        .map_err(|error| {
+            CliError::request(format!(
+                "the session store did not come up for '{db_path}': {error}"
+            ))
+        })?
+        .result?;
+    Ok(store)
 }
 
 /// The store did not answer: it has stopped, or the deadline passed.
@@ -296,18 +390,17 @@ pub(crate) async fn touch(store: &ActorHandle, name: &str) -> Result<(), CliErro
 /// open elsewhere. Otherwise whatever kept the store from answering.
 pub(crate) async fn open(
     store: &ActorHandle,
-    locks: &SessionLocks,
     choice: &SessionChoice,
     project: &Project,
     system_prompt: &str,
 ) -> Result<Held, CliError> {
     match choice {
         SessionChoice::Project => {
-            // Which chat is free is known by the locks, and which chats
-            // there are by the store. The store is asked for one that is
-            // not among those found locked, and the lock then settles
-            // whether this process has it: another may have taken it in
-            // between, and then the store is asked again.
+            // Which chat is free is not in the database. The store is
+            // asked for one that is not among those found open elsewhere,
+            // and claiming it then settles whether this process has it:
+            // another may have taken it in between, and then the store is
+            // asked again.
             let mut open_elsewhere = Vec::new();
             let mut gone = 0;
             while open_elsewhere.len() < MOST_PASSED_OVER {
@@ -327,23 +420,27 @@ pub(crate) async fn open(
                     .await
                     .map_err(|error| unanswered("open this project's chat", &error))?
                     .result?;
-                let claim = locks.claim(&opened.session.name);
+                let claimed = claim(store, &opened.session.name).await?;
                 let session = OpenedSession {
                     open_elsewhere: open_elsewhere.clone(),
                     others: opened.others,
                     ..OpenedSession::found(opened.session, opened.created, true)
                 };
-                match Held::of(session, claim) {
-                    Ok(held) => {
-                        // Between the store's answer and the lock, the
+                match claimed {
+                    Some(Writable { unprotected }) => {
+                        // Between the store's answer and the claim, the
                         // session may have been deleted, and a session of
                         // the same name made anew. What is held is then
                         // not what was answered with, and its saves would
                         // go to a conversation that is gone. The store is
-                        // asked again, with the lock let go.
-                        if still_there(store, &held.session).await? {
-                            return Ok(held);
+                        // asked again, with the claim let go.
+                        if still_there(store, &session).await? {
+                            return Ok(Held {
+                                session,
+                                unprotected,
+                            });
                         }
+                        release(store, &session.name).await?;
                         gone += 1;
                         if gone > MOST_GONE {
                             return Err(CliError::request(
@@ -352,7 +449,7 @@ pub(crate) async fn open(
                             ));
                         }
                     }
-                    Err(taken) => open_elsewhere.push(taken),
+                    None => open_elsewhere.push(session.name),
                 }
             }
             Err(CliError::request(format!(
@@ -364,26 +461,20 @@ pub(crate) async fn open(
             name,
             create_if_missing,
         } => {
-            // The lock is on the name, so it is taken before the session
+            // The claim is on the name, so it is made before the session
             // is looked up or made: nothing is created that cannot be had.
-            let claim = locks.claim(name);
-            if matches!(claim, Claim::OpenElsewhere) {
+            let Some(Writable { unprotected }) = claim(store, name).await? else {
                 return Err(open_elsewhere(name, &crate::cli::program_name()));
-            }
-            let held = |session| {
-                Held::of(session, claim)
-                    .map_err(|taken| open_elsewhere(&taken, &crate::cli::program_name()))
             };
-            let resolved = store
-                .ask_with_timeout(ResolveSession { name: name.clone() }, STORE_REPLY)
-                .await
-                .map_err(|error| unanswered("look the session up", &error))?
-                .result?;
-            if let Some(session) = resolved {
+            if let Some(session) = find(store, name).await? {
                 let of_project = session.project.as_deref() == Some(project.key().as_str());
-                return held(OpenedSession::found(session, false, of_project));
+                return Ok(Held {
+                    session: OpenedSession::found(session, false, of_project),
+                    unprotected,
+                });
             }
             if !create_if_missing {
+                release(store, name).await?;
                 let available = list(store)
                     .await
                     .map(|sessions| sessions.into_iter().map(|s| s.name).collect())
@@ -404,14 +495,17 @@ pub(crate) async fn open(
                 .await
                 .map_err(|error| unanswered("create the session", &error))?
                 .result?;
-            held(OpenedSession {
-                name: name.clone(),
-                conversation_id,
-                system_prompt: Some(system_prompt.to_string()),
-                created: true,
-                of_project: false,
-                open_elsewhere: Vec::new(),
-                others: Vec::new(),
+            Ok(Held {
+                session: OpenedSession {
+                    name: name.clone(),
+                    conversation_id,
+                    system_prompt: Some(system_prompt.to_string()),
+                    created: true,
+                    of_project: false,
+                    open_elsewhere: Vec::new(),
+                    others: Vec::new(),
+                },
+                unprotected,
             })
         }
     }
@@ -527,7 +621,6 @@ mod tests {
     #[tokio::test]
     async fn a_session_deleted_and_made_again_is_not_the_one_that_was_opened() {
         use crate::actor_host::ActorHost;
-        use crate::memory::{DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig};
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let store = MemoryStore::spawn(&mut runtime).await;
