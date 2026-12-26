@@ -1552,7 +1552,7 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
 
 fn help() -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
-    for (name, what) in slash::COMMANDS {
+    for &(name, what) in slash::COMMANDS {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{name:<20}"))
