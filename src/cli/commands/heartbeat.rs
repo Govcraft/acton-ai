@@ -79,6 +79,7 @@ pub async fn execute<'a>(
     trust: &crate::cli::trust::TrustArgs,
 ) -> Result<(), CliError> {
     let rt = CliRuntime::new(config_path, provider_override, &[], trust).await?;
+    rt.warn_of_instructions_left_out();
     let report = run_pass(&rt, args.session.as_deref(), rt.ai.now(), None, output).await?;
     output.write_json(&report)?;
 
