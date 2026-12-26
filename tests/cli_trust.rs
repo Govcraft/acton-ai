@@ -427,6 +427,32 @@ async fn an_agents_md_that_links_out_of_the_project_is_named_and_never_sent() {
     }
 }
 
+/// The trail of a chat says which files steered it, as a job's does.
+#[tokio::test]
+async fn a_chat_and_a_job_name_their_agents_md_in_the_audit_trail() {
+    for args in [&["run-job", "work"][..], &["chat", "-m", "hello"][..]] {
+        let server = MockServer::start(vec![Round::text("done")]).await;
+        let dir = project(&server, "");
+        let trail = dir.path().join("audit.jsonl");
+        let config = dir.path().join("acton-ai.toml");
+        let mut text = std::fs::read_to_string(&config).expect("a config");
+        text.push_str(&format!("\n[audit]\npath = {trail:?}\n"));
+        std::fs::write(&config, text).expect("a config");
+        std::fs::write(dir.path().join("AGENTS.md"), "Be brief.").expect("a file");
+
+        let output = acton(dir.path(), args).await;
+
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let trail = std::fs::read_to_string(&trail).expect("a trail");
+        let turn = trail
+            .lines()
+            .find(|line| line.contains("context_sources"))
+            .unwrap_or_else(|| panic!("{args:?}: {trail}"));
+        assert!(turn.contains("AGENTS.md"), "{args:?}: {turn}");
+        assert!(!trail.contains("Be brief."), "{args:?}: {trail}");
+    }
+}
+
 /// With nothing else to say, the prompt is what the operator wrote.
 #[tokio::test]
 async fn an_agents_md_that_is_left_out_leaves_the_prompt_as_it_was() {

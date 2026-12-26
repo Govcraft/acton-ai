@@ -45,6 +45,9 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
+use crate::agreements::{self, Answer, FileShown};
+use crate::clock::TimeSource;
+
 /// The name the command line looks for in the folder it is run from.
 const LOCAL_NAME: &str = "acton-ai.toml";
 
@@ -831,7 +834,9 @@ pub(crate) fn changed_since_asked() -> String {
     )
 }
 
-/// The mark kept for an agreed file: where it is and what it says.
+/// One value for where a file is and what it says, to tell whether a file
+/// is still the one the person answered about. Up to 0.43 it was also what
+/// was kept for an agreed file.
 pub(crate) fn mark(path: &Path, content: &str) -> blake3::Hash {
     let place = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut hasher = blake3::Hasher::new();
@@ -851,9 +856,25 @@ pub(crate) fn is_agreed(path: &Path, content: &str) -> bool {
 }
 
 fn is_agreed_in(store: &Path, path: &Path, content: &str) -> bool {
+    match agreements::state_in(store, &shown(path, content)).map(|state| state.answer()) {
+        Ok(Some(answer)) => answer == Answer::Use,
+        // Only where there is no newer word about this very text.
+        Ok(None) => is_agreed_by_mark(store, path, content),
+        Err(_) => false,
+    }
+}
+
+/// Whether `store` holds the mark that 0.43 kept for an agreed file.
+fn is_agreed_by_mark(store: &Path, path: &Path, content: &str) -> bool {
     let wanted = mark(path, content).to_hex();
-    std::fs::read_to_string(store)
+    agreements::read(store)
         .is_ok_and(|agreed| agreed.lines().any(|line| line.trim() == wanted.as_str()))
+}
+
+/// The folder's file as the person was shown it.
+fn shown(path: &Path, content: &str) -> FileShown {
+    let place = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    FileShown::new(place, content)
 }
 
 /// Remembers that the person agreed to the file at `path` reading
@@ -874,21 +895,17 @@ pub(crate) fn remember(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 fn remember_in(store: &Path, path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-
     // A file with nothing to hold back needs no agreement, and most files
     // are like that: nothing is kept for them.
     if held_in(content, &folder_of(path)).is_empty() || is_agreed_in(store, path, content) {
         return Ok(());
     }
-    if let Some(folder) = store.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(store)?;
-    writeln!(file, "{}", mark(path, content).to_hex())
+    agreements::record_in(
+        store,
+        &shown(path, content),
+        Answer::Use,
+        TimeSource::system().now(),
+    )
 }
 
 /// Whether the variable accepts the folder's file for this run. It is read
@@ -1328,6 +1345,43 @@ mod tests {
         let other = elsewhere.path().join(LOCAL_NAME);
         std::fs::write(&other, content).expect("written");
         assert!(!is_agreed_in(&store, &other, content));
+    }
+
+    /// An agreement given to 0.43 is not asked for again.
+    #[test]
+    fn a_mark_kept_by_an_earlier_version_still_counts() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = folder.path().join(AGREED_FILE);
+        let file = folder.path().join(LOCAL_NAME);
+        let content = "[sandbox]\nenabled = false\n";
+        std::fs::write(&file, content).expect("written");
+        std::fs::write(&store, format!("{}\n", mark(&file, content).to_hex())).expect("kept");
+
+        assert!(is_agreed_in(&store, &file, content));
+        let other = "[tool_policy]\nallow = [\"*\"]\n";
+        assert!(!is_agreed_in(&store, &file, other));
+        remember_in(&store, &file, other).expect("remembered beside it");
+        assert!(is_agreed_in(&store, &file, other));
+        assert!(is_agreed_in(&store, &file, content));
+    }
+
+    /// A no is newer than any mark, so it is the one that stands.
+    #[test]
+    fn a_later_no_wins_over_a_mark_kept_by_an_earlier_version() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = folder.path().join(AGREED_FILE);
+        let file = folder.path().join(LOCAL_NAME);
+        let content = "[sandbox]\nenabled = false\n";
+        std::fs::write(&file, content).expect("written");
+        std::fs::write(&store, format!("{}\n", mark(&file, content).to_hex())).expect("kept");
+        let about = shown(&file, content);
+        let now = TimeSource::system().now();
+        agreements::record_in(&store, &about, Answer::LeaveOut, now).expect("kept");
+
+        assert!(!is_agreed_in(&store, &file, content));
+
+        remember_in(&store, &file, content).expect("a new yes is kept");
+        assert!(is_agreed_in(&store, &file, content));
     }
 
     /// What is remembered is the text that was shown, not what the file
