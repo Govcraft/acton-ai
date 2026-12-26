@@ -533,7 +533,7 @@ impl Default for Words {
 #[must_use = "the tool does nothing until it is started and installed"]
 pub struct SettingsTool {
     runtime: ActonAI,
-    asker: Option<ActorHandle>,
+    asker: Option<Asker>,
     may: Vec<Proposable>,
     words: Words,
     also: Vec<(String, String)>,
@@ -556,8 +556,14 @@ impl SettingsTool {
     /// The actor that puts a proposal in front of a person. It handles
     /// [`ProposeSetting`] and [`ProposalWithdrawn`], and sends a
     /// [`ProposalAnswered`] back.
-    pub fn asker(mut self, asker: ActorHandle) -> Self {
-        self.asker = Some(asker);
+    ///
+    /// A plain handle names one run of an actor. For an asker that a
+    /// supervisor starts again, give its [`SupervisedChild`]: the next
+    /// proposal then goes to the one that runs now. A question that was
+    /// open when the asker ended is closed, and the model is told that
+    /// nobody could be asked.
+    pub fn asker(mut self, asker: impl Into<Asker>) -> Self {
+        self.asker = Some(asker.into());
         self
     }
 
@@ -637,6 +643,48 @@ impl SettingsTool {
             proposals: builder.start().await,
             may,
         }
+    }
+}
+
+/// Who [`SettingsTool::asker`] asks: an [`ActorHandle`], or a
+/// [`SupervisedChild`] for an actor that may be started again.
+#[derive(Debug, Clone)]
+pub struct Asker(Reached);
+
+/// How an asker is reached.
+#[derive(Debug, Clone)]
+enum Reached {
+    Plain(ActorHandle),
+    Child(SupervisedChild),
+    Supervisor(SupervisedChild<Supervising>),
+}
+
+impl Asker {
+    /// The asker that runs now, or `None` while a supervised one is down.
+    fn current(&self) -> Option<ActorHandle> {
+        match &self.0 {
+            Reached::Plain(asker) => Some(asker.clone()),
+            Reached::Child(child) => child.status().handle().cloned(),
+            Reached::Supervisor(child) => child.status().handle().cloned(),
+        }
+    }
+}
+
+impl From<ActorHandle> for Asker {
+    fn from(asker: ActorHandle) -> Self {
+        Self(Reached::Plain(asker))
+    }
+}
+
+impl From<SupervisedChild> for Asker {
+    fn from(asker: SupervisedChild) -> Self {
+        Self(Reached::Child(asker))
+    }
+}
+
+impl From<SupervisedChild<Supervising>> for Asker {
+    fn from(asker: SupervisedChild<Supervising>) -> Self {
+        Self(Reached::Supervisor(asker))
     }
 }
 
@@ -896,8 +944,9 @@ struct Judged {
 enum Stage {
     /// The keeper is asked for the list, to judge the proposal by.
     Judging,
-    /// The asker has the question.
-    Asking(Judged),
+    /// The asker has the question. The handle is the one it was sent to:
+    /// an asker that was started again since knows nothing of it.
+    Asking(Judged, ActorHandle),
     /// The keeper is asked to make the change.
     Changing(Judged, KeepSetting),
 }
@@ -917,7 +966,7 @@ struct Open {
 #[acton_actor]
 struct SettingProposals {
     keeper: Option<ActorHandle>,
-    asker: Option<ActorHandle>,
+    asker: Option<Asker>,
     may: Vec<Proposable>,
     /// The providers a conversation may be moved to: those on this
     /// machine or the person's own network.
@@ -1182,12 +1231,16 @@ fn envelope_to(actor: &Proposals, to: &ActorHandle) -> OutboundEnvelope {
 
 /// Tells the asker that a proposal which is no longer open was withdrawn,
 /// when it had the question.
-fn take_down(actor: &Proposals, open: Option<Open>) -> Step {
-    let asked = open.filter(|open| matches!(open.stage, Stage::Asking(_)));
-    let (Some(open), Some(asker)) = (asked, actor.model.asker.clone()) else {
+fn take_down(open: Option<Open>) -> Step {
+    let Some(Open {
+        id,
+        stage: Stage::Asking(_, asker),
+        ..
+    }) = open
+    else {
         return Reply::ready();
     };
-    Reply::pending(async move { asker.send(ProposalWithdrawn { id: open.id }).await })
+    Reply::pending(async move { asker.send(ProposalWithdrawn { id }).await })
 }
 
 /// Ends the open proposal, telling the tool call `answer`.
@@ -1218,7 +1271,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             .model
             .open
             .take_if(|open| open.leash.has_changed().is_err());
-        let taken_down = take_down(actor, abandoned);
+        let taken_down = take_down(abandoned);
         let refusal = if actor.model.open.is_some() {
             Some(
                 "Another proposal is in front of the person. Nothing changed. Wait for their \
@@ -1294,7 +1347,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             // Withdrawn, answered before, or never asked: nothing changes.
             return Reply::ready();
         };
-        let Stage::Asking(judged) = open.stage.clone() else {
+        let Stage::Asking(judged, _) = open.stage.clone() else {
             return Reply::ready();
         };
         match answered.answer {
@@ -1390,17 +1443,13 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
     builder.mutate_on::<Abandoned>(|actor, ctx| -> Step {
         let id = &ctx.message().id;
         let abandoned = actor.model.open.take_if(|open| open.id == *id);
-        take_down(actor, abandoned)
+        take_down(abandoned)
     });
 
     builder.mutate_on::<CheckAsker>(|actor, ctx| -> Step {
         let id = ctx.message().id.clone();
-        let asking = actor
-            .model
-            .open
-            .as_ref()
-            .is_some_and(|open| open.id == id && matches!(open.stage, Stage::Asking(_)));
-        let (true, Some(asker)) = (asking, actor.model.asker.clone()) else {
+        let asked = actor.model.open.as_ref().filter(|open| open.id == id);
+        let Some(Stage::Asking(_, asker)) = asked.map(|open| open.stage.clone()) else {
             return Reply::ready();
         };
         let me = actor.handle().clone();
@@ -1438,14 +1487,16 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         actor.model.stopping.send_replace(());
         // Whoever is waiting for an answer gets one.
         let open = actor.model.open.as_ref().map(|open| {
-            let asking = matches!(open.stage, Stage::Asking(_));
-            (open.id.clone(), open.reply.clone(), asking)
+            let asker = match &open.stage {
+                Stage::Asking(_, asker) => Some(asker.clone()),
+                Stage::Judging | Stage::Changing(..) => None,
+            };
+            (open.id.clone(), open.reply.clone(), asker)
         });
-        let asker = actor.model.asker.clone();
         Reply::pending(async move {
-            if let Some((id, reply, asking)) = open {
+            if let Some((id, reply, asker)) = open {
                 reply.send(Proposed::unchanged(WITHDRAWN)).await;
-                if let (true, Some(asker)) = (asking, asker) {
+                if let Some(asker) = asker {
                     asker.send(ProposalWithdrawn { id }).await;
                 }
             }
@@ -1496,7 +1547,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                 Ok(reason) => reason,
                 Err(why) => return close(actor, Proposed::unchanged(why)),
             };
-            let Some(asker) = actor.model.asker.clone() else {
+            let Some(asker) = actor.model.asker.as_ref().and_then(Asker::current) else {
                 return close(actor, Proposed::unchanged(NOBODY_TO_ASK));
             };
             let question = ProposeSetting {
@@ -1518,7 +1569,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
             let every = actor.model.check_asker_every;
             let ask = envelope_to(actor, &asker);
             if let Some(open) = actor.model.open.as_mut() {
-                open.stage = Stage::Asking(judged);
+                open.stage = Stage::Asking(judged, asker);
             }
             Reply::pending(async move {
                 if ask.try_send(question).await.is_ok() {
@@ -1528,7 +1579,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                 }
             })
         }
-        Stage::Asking(_) | Stage::Changing(..) => Reply::ready(),
+        Stage::Asking(..) | Stage::Changing(..) => Reply::ready(),
     }
 }
 
@@ -1713,6 +1764,65 @@ mod tests {
 
         tool.stop().await;
         told.stop().await.unwrap();
+        ai.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_asker_that_was_started_again_is_the_one_asked_next() {
+        let ai = launched("asker-again").await;
+        let mut runtime = ai.runtime().clone();
+        let supervisor = runtime
+            .new_supervisor::<Mute>(SupervisionStrategy::OneForOne)
+            .start()
+            .await;
+        let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let config =
+            ActorConfig::for_supervised_child("card", supervisor.clone(), Some(runtime.broker()))
+                .unwrap();
+        let mut card = supervisor
+            .supervise_with::<Mute, _>(&runtime, config, move |card| {
+                let asks = asks.clone();
+                card.mutate_on::<ProposeSetting>(move |_, ctx| {
+                    asks.send((ctx.message().clone(), ctx.reply_envelope()))
+                        .unwrap();
+                    Reply::ready()
+                });
+            })
+            .await
+            .unwrap();
+        let first = card.wait_running().await.unwrap();
+        let tool = SettingsTool::for_runtime(&ai)
+            .asker(card.clone())
+            .check_asker_every(Duration::from_millis(10))
+            .start()
+            .await;
+        let propose = |value: f64| {
+            tokio::spawn(tool.executor().execute(json!({"propose": {
+                "setting": "temperature", "value": value, "reason": "steadier"
+            }})))
+        };
+
+        // The one that had the question is gone, and the one that runs now
+        // never saw it. The model is not left waiting for an answer.
+        let lost = propose(0.2);
+        asked.recv().await.unwrap();
+        let again = card.status().generation().next();
+        // Its supervisor starts it again.
+        first.stop().await.unwrap();
+        assert_eq!(lost.await.unwrap().unwrap()["answer"], NOBODY_TO_ASK);
+
+        // The next question goes to the asker that runs now.
+        card.wait_generation(again).await.unwrap();
+        let second = propose(0.3);
+        let (question, reply) = asked.recv().await.unwrap();
+        assert_eq!(question.value, toml::Value::Float(0.3));
+        reply
+            .send(ProposalAnswered::new(question.id, ProposalAnswer::Declined))
+            .await;
+        assert_eq!(second.await.unwrap().unwrap()["answer"], DECLINED);
+
+        tool.stop().await;
+        supervisor.stop().await.unwrap();
         ai.shutdown().await.unwrap();
     }
 
