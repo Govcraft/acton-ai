@@ -626,8 +626,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let Some(Ok(mode)) = changed.value.as_deref().map(str::parse) else {
             return;
         };
-        let safety = super::safety_summary(desk.sandboxed, mode);
-        let short = super::safety_in_short(desk.sandboxed, mode);
+        let safety = super::safety_summary(desk.sandboxed, mode, desk.allowlist);
+        let short = super::safety_in_short(desk.sandboxed, mode, desk.allowlist);
         actor.model.screen.safety_changed(safety, short);
         actor.model.settle();
     });

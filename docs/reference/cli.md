@@ -61,7 +61,28 @@ An interactive `acton-ai chat` defaults to `ask`. Everything else defaults to `d
 approval = "auto"
 ```
 
-These limits come from the configuration the CLI loads, and a project's own `acton-ai.toml` is part of it. A repository you cloned can set `approval = "auto"` or turn the sandbox off. Read the `acton-ai.toml` of a project you didn't write before you run the CLI in it, or pass `--approval` and `--config` yourself.
+### A project's own file
+
+The CLI reads `./acton-ai.toml` in the current folder before your own file, so a project can carry its settings. A repository you cloned carries one too, written by somebody else. Most of what such a file says is harmless. These settings are held back until you agree to the file, because they decide what a run may do to your machine or where your keys go:
+
+| In the file | What it would do |
+| --- | --- |
+| `[sandbox]` | Change the sandbox, or turn it off |
+| `[tool_policy] allow` | Let the listed tools run without asking you |
+| `[cli] approval = "auto"` | Let every tool run without asking you |
+| An MCP server with a `command` | Start that program at launch |
+| An MCP server with a `url` and an `auth_token_env` | Send that environment variable to the address |
+| A provider with a `base_url` and an `api_key_env` or `api_key_file` | Send that key to the address |
+| `[web_search]` with a `base_url` and an `api_key_env` | Send that environment variable to the address |
+| `[telemetry] otlp_endpoint` | Send a record of each run to the address |
+
+`acton-ai chat` in a terminal lists what the file wants and asks once. A yes is remembered for that file in that folder, in `~/.config/acton-ai/agreed-project-configs`, and a change to the file asks again. After a no the chat starts with those settings left out. A file the CLI wrote for you, with `init`, the first run or `/settings --save`, needs no question.
+
+Every other command has nobody to ask. It stops before anything is run, lists what the file wants, and exits with the configuration error code. For a job in CI, agree for one run with `--trust-project-config` or `ACTON_AI_TRUST_PROJECT_CONFIG=1`. A file you name with `--config` is yours and is never held to this, and neither is `~/.config/acton-ai/config.toml`.
+
+```shell
+acton-ai --trust-project-config run-job triage
+```
 
 A tool you approve in writing never waits. That means a tool in a job's `tools` list, or any tool when `[tool_policy]` has an `allow` list, since the [tool policy](tools.md#tool-approval-policy) already limits the model to those tools.
 
@@ -857,6 +878,7 @@ The CLI checks `--socket`, then `[introspection] socket_path`, then the default 
 --provider NAME Override default LLM provider
 --workspace DIR Confine file and shell tools to DIR (default: current directory)
 --approval MODE ask, auto or deny for tools that can change something
+--trust-project-config  Accept every setting of ./acton-ai.toml for this run
 -v / -vv / -vvv Increase verbosity
 -q             Suppress stderr output
 ```

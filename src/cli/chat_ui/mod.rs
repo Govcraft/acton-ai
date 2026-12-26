@@ -177,26 +177,42 @@ pub struct SettingsDesk {
     pub(crate) keeper: ActorHandle,
     /// Whether commands run in the sandbox, for the status row.
     pub(crate) sandboxed: bool,
+    /// Whether an allowlist took the place of asking, for the status row.
+    pub(crate) allowlist: bool,
 }
 
 impl SettingsDesk {
     /// The settings kept by `keeper`.
     #[must_use]
-    pub(crate) fn new(keeper: ActorHandle, sandboxed: bool) -> Self {
-        Self { keeper, sandboxed }
+    pub(crate) fn new(keeper: ActorHandle, sandboxed: bool, allowlist: bool) -> Self {
+        Self {
+            keeper,
+            sandboxed,
+            allowlist,
+        }
     }
 }
 
 /// How tool calls are held back, in the few words the status row has
 /// room for.
+///
+/// `allowlist` says that the tool policy in force has an `allow` list
+/// ([`ApprovalInForce::Allowlist`](crate::safe_defaults::ApprovalInForce)).
+/// Nobody is asked then, whatever the approval mode is set to, and the row
+/// must not say otherwise.
 #[must_use]
-pub fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+pub fn safety_summary(
+    sandboxed: bool,
+    approval: crate::config::ApprovalMode,
+    allowlist: bool,
+) -> String {
     let sandbox = if sandboxed {
         "sandbox on"
     } else {
         "sandbox off"
     };
     let approval = match approval {
+        _ if allowlist => "listed tools run without asking",
         crate::config::ApprovalMode::Ask => "asks before changes",
         crate::config::ApprovalMode::Auto => "changes without asking",
         crate::config::ApprovalMode::Deny => "refuses changes",
@@ -206,9 +222,14 @@ pub fn safety_summary(sandboxed: bool, approval: crate::config::ApprovalMode) ->
 
 /// [`safety_summary`] in the few words a narrow window has room for.
 #[must_use]
-pub fn safety_in_short(sandboxed: bool, approval: crate::config::ApprovalMode) -> String {
+pub fn safety_in_short(
+    sandboxed: bool,
+    approval: crate::config::ApprovalMode,
+    allowlist: bool,
+) -> String {
     let sandbox = if sandboxed { "sandbox" } else { "no sandbox" };
     let approval = match approval {
+        _ if allowlist => "allowlist",
         crate::config::ApprovalMode::Ask => "asks",
         crate::config::ApprovalMode::Auto => "auto",
         crate::config::ApprovalMode::Deny => "refuses",
@@ -984,6 +1005,27 @@ mod tests {
         LoadConversation, MemoryStore, PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
     };
     use crate::messages::StopReason;
+
+    #[test]
+    fn the_status_row_does_not_say_it_asks_when_an_allowlist_replaced_asking() {
+        use crate::config::ApprovalMode;
+        assert_eq!(
+            safety_summary(false, ApprovalMode::Ask, false),
+            "sandbox off · asks before changes"
+        );
+        assert_eq!(
+            safety_summary(false, ApprovalMode::Ask, true),
+            "sandbox off · listed tools run without asking"
+        );
+        assert_eq!(
+            safety_in_short(true, ApprovalMode::Ask, true),
+            "sandbox · allowlist"
+        );
+        assert_eq!(
+            safety_in_short(true, ApprovalMode::Deny, false),
+            "sandbox · refuses"
+        );
+    }
 
     /// Answers every question in a line, and a summarization in another.
     #[derive(Debug)]

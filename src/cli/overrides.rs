@@ -2,6 +2,7 @@
 //! file values and CLI values go through the same types and invariants.
 
 use super::error::CliError;
+use super::project_config::{self, Held};
 use super::runtime::resolve_db_path;
 use crate::config::{self, ActonAIConfig};
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
@@ -18,6 +19,10 @@ pub struct ConfigOverrides {
 
     /// Config keys to remove before applying assignments.
     pub unset: Vec<String>,
+
+    /// Whether the person agreed, for this run, to whatever the folder's
+    /// own file says. Set from `--trust-project-config`, not by clap here.
+    pub trust_project: bool,
 }
 
 // Clap propagates the deepest occurrence of a global argument, dropping
@@ -105,6 +110,9 @@ impl fmt::Debug for ConfigOverrides {
 pub struct ConfigSource<'a> {
     pub(super) explicit: Option<&'a PathBuf>,
     overrides: &'a ConfigOverrides,
+    /// Whether a run may go on with settings of the folder's file held
+    /// back. Without it such a run stops and says what was held.
+    held_ok: bool,
 }
 
 impl<'a> From<Option<&'a PathBuf>> for ConfigSource<'a> {
@@ -112,6 +120,7 @@ impl<'a> From<Option<&'a PathBuf>> for ConfigSource<'a> {
         static EMPTY: ConfigOverrides = ConfigOverrides {
             set: Vec::new(),
             unset: Vec::new(),
+            trust_project: false,
         };
         Self::new(explicit, &EMPTY)
     }
@@ -125,7 +134,50 @@ impl<'a> ConfigSource<'a> {
         Self {
             explicit,
             overrides,
+            held_ok: false,
         }
+    }
+
+    /// The folder's own file as a table, with what it may not decide alone
+    /// taken out, and what that was. Nothing is taken out of a file the
+    /// person named, agreed to, or accepted for this run.
+    fn folders_table(self, resolved: Option<&Path>) -> Result<(Table, Vec<Held>), CliError> {
+        let table = read_table(resolved.filter(|path| path.exists()))?;
+        let Some(path) = resolved
+            .filter(|path| self.explicit.is_none() && project_config::is_the_folders_file(path))
+        else {
+            return Ok((table, Vec::new()));
+        };
+        if self.overrides.trust_project || project_config::agreed_by_environment() {
+            return Ok((table, Vec::new()));
+        }
+        let mut kept = table.clone();
+        let held = project_config::hold_back(&mut kept);
+        if held.is_empty() {
+            return Ok((table, held));
+        }
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        if project_config::is_agreed(path, &content) {
+            return Ok((table, Vec::new()));
+        }
+        Ok((kept, held))
+    }
+
+    /// Settles, with the person at the terminal, what the folder's own
+    /// file may decide. A yes is remembered for that file as it reads now.
+    /// After a no the run goes on with those settings held back.
+    pub(crate) fn asked(mut self) -> Result<Self, CliError> {
+        let resolved = self.resolve();
+        let (_, held) = self.folders_table(resolved.as_deref())?;
+        if !held.is_empty() && project_config::ask(&held) {
+            if let Some(path) = resolved.as_deref() {
+                project_config::remember(path).map_err(|error| {
+                    CliError::configuration(format!("cannot remember your answer: {error}"))
+                })?;
+            }
+        }
+        self.held_ok = true;
+        Ok(self)
     }
 
     fn resolve(self) -> Option<PathBuf> {
@@ -138,7 +190,17 @@ impl<'a> ConfigSource<'a> {
 
     pub(super) fn load(self) -> Result<(ActonAIConfig, Option<PathBuf>), CliError> {
         let resolved = self.resolve();
-        let mut config = if self.overrides.is_empty() {
+        let (table, held) = self.folders_table(resolved.as_deref())?;
+        if !held.is_empty() && !self.held_ok {
+            return Err(CliError::configuration(project_config::refusal(&held)));
+        }
+        let mut config = if !held.is_empty() {
+            tracing::warn!(
+                held = %held.iter().map(|item| item.key.as_str()).collect::<Vec<_>>().join(", "),
+                "settings of the folder's acton-ai.toml are held back until you agree to them"
+            );
+            self.overrides.apply(table)?
+        } else if self.overrides.is_empty() {
             match resolved.as_deref() {
                 Some(path) => config::from_path(path).map_err(|e| {
                     CliError::configuration(format!(
@@ -161,7 +223,8 @@ impl<'a> ConfigSource<'a> {
     /// says which of them the file holds and which the command line gave.
     pub(super) fn origins(self) -> Result<Origins, CliError> {
         let file = self.resolve();
-        let in_file = read_table(file.as_deref().filter(|path| path.exists()))?;
+        // A setting that is held back is not a value the run has.
+        let (in_file, _) = self.folders_table(file.as_deref())?;
         let mut overridden = Vec::new();
         for assignment in &self.overrides.set {
             if let Some((key, _)) = split_assignment(assignment) {

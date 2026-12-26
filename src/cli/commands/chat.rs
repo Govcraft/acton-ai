@@ -126,7 +126,10 @@ pub async fn execute<'a>(
     // the approval desk once it is up.
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
 
-    let source = config_path.into();
+    let source: ConfigSource<'_> = config_path.into();
+    // What the folder's own file may decide is settled with the person
+    // before anything is launched from it.
+    let source = if interactive { source.asked()? } else { source };
     let (mut config, _, mut config_file) = CliRuntime::load_config(source)?;
     // A first run has no provider to chat with. Somebody at a terminal is
     // asked which to use, and the chat goes on with the file that answer
@@ -553,13 +556,21 @@ pub async fn execute<'a>(
             };
 
             let started_at = std::time::Instant::now();
+            // Read from what launch settled, not from the mode: with an
+            // allowlist in force nobody is asked, whatever the mode says.
+            let allowlist =
+                rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
             let run_options = crate::cli::chat_ui::RunOptions {
                 history_path,
                 persist: Some(persist),
                 render_markdown: args.render,
                 approvals: rt.approvals().cloned(),
                 settings: keeper.clone().map(|keeper| {
-                    crate::cli::chat_ui::SettingsDesk::new(keeper, rt.ai.sandbox_config().is_some())
+                    crate::cli::chat_ui::SettingsDesk::new(
+                        keeper,
+                        rt.ai.sandbox_config().is_some(),
+                        allowlist,
+                    )
                 }),
                 facts: crate::cli::chat_ui::Facts {
                     session: session_name.clone(),
@@ -571,10 +582,12 @@ pub async fn execute<'a>(
                     safety: crate::cli::chat_ui::safety_summary(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
+                        allowlist,
                     ),
                     safety_short: crate::cli::chat_ui::safety_in_short(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
+                        allowlist,
                     ),
                     workspace: Some(trust.workspace.clone()),
                 },

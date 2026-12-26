@@ -6,6 +6,29 @@ Acton AI 0.43.0 lets a message carry images and lets you plug in your own model 
 
 This page covers the message and client changes. The [changelog](https://github.com/Govcraft/acton-ai/blob/main/CHANGELOG.md) lists everything else in the release.
 
+## A project's `acton-ai.toml` needs your agreement
+
+**Breaking for the command line.** `./acton-ai.toml` in the current folder used to decide everything, also in a repository somebody else wrote. Settings that change what a run may do to your machine, or where your keys go, are now held back until you agree to the file:
+
+- a `[sandbox]` section
+- `[tool_policy] allow`
+- `[cli] approval = "auto"`
+- an MCP server with a `command`, or with a `url` and an `auth_token_env`
+- a provider with a `base_url` and an `api_key_env` or `api_key_file`
+- a `[web_search]` section with a `base_url` and an `api_key_env`
+- `[telemetry] otlp_endpoint`
+
+A file with none of these works as before.
+
+If your file has one of them:
+
+- **`acton-ai chat` in a terminal** lists them and asks once. Say yes and it is remembered for that file, until the file changes.
+- **`run-job`, `eval`, `heartbeat`, `serve` and `chat -m`** stop before anything runs, with exit code 4 (`configuration`). The message, also in the `--json` error, names each setting and how to accept it. Nothing is left out silently and no job runs with other settings than its file asks for.
+- **In CI or a script**, add `--trust-project-config` to the command, or set `ACTON_AI_TRUST_PROJECT_CONFIG=1` in the job's environment. Either accepts the file for that run.
+- **A file named with `--config`** and your own `~/.config/acton-ai/config.toml` are not affected.
+
+The library is unchanged: `from_config()` and `config::load()` apply the file as it is.
+
 ## Update Rust dependencies
 
 Run the command for each crate your project uses directly, and update them together.
