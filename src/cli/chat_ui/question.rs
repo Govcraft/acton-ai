@@ -56,11 +56,18 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
         parts.fields_text().lines().map(Line::plain).collect()
     };
     rows.extend(change.rows.iter().map(drawn));
+    if change.looks_the_same {
+        rows.push(Line::of(Tone::Busy, LOOKS_THE_SAME));
+    }
     Shown {
         rows,
         whole_edit: change.is_edit && change.whole,
     }
 }
+
+/// Said under a change whose rows cannot show the difference.
+const LOOKS_THE_SAME: &str = "Some lines look the same and differ in what does not show: a tab, a \
+     space at the end, or the last line break.";
 
 /// One row of a change as the terminal draws it.
 fn drawn(row: &ChangeRow) -> Line {

@@ -7,14 +7,14 @@
 //! reading goes underneath: the diff of an edit, the end of a command's
 //! output, the reason for a failure.
 //!
-//! Results are told apart by their shape, not by the tool's name, so a tool
-//! from an MCP server that answers like `bash` or returns a `diff` is shown
-//! the same way as the built-in one.
+//! What came of a call is told by [`crate::approval::outcome`], from the
+//! shape of its result. Here it gets this screen's words and rows.
 
 use serde_json::Value;
 
 use super::ansi::Shown;
 use super::text::{count, truncate, Line, Tone};
+use crate::approval::{outcome, Diff, DiffRow, Outcome};
 
 /// The most rows of a diff shown under an edit.
 const DIFF_ROWS: usize = 16;
@@ -23,12 +23,6 @@ const DIFF_ROWS: usize = 16;
 const OUTPUT_ROWS: usize = 5;
 /// The most characters of the reason a call failed.
 const REASON_CHARS: usize = 400;
-
-/// Why a call failed, without the words every failure starts with.
-fn reason(said: &str) -> &str {
-    said.split_once("execution failed: ")
-        .map_or(said, |(_, why)| why)
-}
 
 /// A finished call, as the screen shows it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -51,27 +45,140 @@ pub(crate) struct View {
 
 /// What to show of a call that was made with `args` and ended with
 /// `summary` and, when it worked, `output`.
+///
+/// What came of it is the library's to say, in [`outcome`]. The words, and
+/// what goes under the line, are this screen's.
 pub(crate) fn view(args: &Value, success: bool, summary: &str, output: Option<&Value>) -> View {
-    if !success {
-        // The reason in full when there is one: the summary is cut short.
-        let said = output.and_then(Value::as_str).unwrap_or(summary);
-        return View {
-            failed: true,
-            note: String::new(),
-            body: one_row(reason(said), Tone::Bad)
+    let ended = outcome(args, success, summary, output);
+    let text = |key: &str| {
+        output
+            .and_then(|output| output.get(key))
+            .and_then(Value::as_str)
+    };
+    let failed = ended.failed();
+    let view = match ended {
+        Outcome::Failed { reason, .. } => View {
+            body: one_row(&reason, Tone::Bad)
                 .into_iter()
                 .map(|row| Line::of(Tone::Bad, truncate(&row.text(), REASON_CHARS)))
                 .collect(),
             prose: true,
-            whole: None,
-        };
-    }
-    match output {
-        Some(Value::Object(fields)) => {
-            of_fields(args, fields).unwrap_or_else(|| View::of_body(one_row(summary, Tone::Dim)))
+            ..View::default()
+        },
+        Outcome::Edited { added, removed, .. } => {
+            let diff = text("diff").and_then(Diff::read);
+            View {
+                note: format!("+{added} −{removed}"),
+                body: diff
+                    .as_ref()
+                    .map_or_else(Vec::new, |diff| diff_rows(diff, DIFF_ROWS)),
+                whole: diff
+                    .filter(|diff| diff.rows.len() > DIFF_ROWS)
+                    .map(|diff| diff_rows(&diff, usize::MAX)),
+                ..View::default()
+            }
         }
-        Some(Value::String(text)) => of_text(text),
+        // How the command ended, and the end of what it printed.
+        Outcome::Ran { exit_code, .. } => {
+            let out = text("stdout").unwrap_or_default();
+            let err = text("stderr").unwrap_or_default();
+            let printed = if out.trim().is_empty() || (failed && !err.trim().is_empty()) {
+                err
+            } else {
+                out
+            };
+            let (body, cut) = excerpt(printed);
+            // What the other stream said is not under the line at all.
+            let more_elsewhere = !out.trim().is_empty() && !err.trim().is_empty();
+            View {
+                note: if failed {
+                    format!("exit {exit_code}")
+                } else {
+                    String::new()
+                },
+                body,
+                whole: (cut || more_elsewhere).then(|| printed_whole(out, err)),
+                ..View::default()
+            }
+        }
+        Outcome::Read {
+            first, last, total, ..
+        } => View::of_note(if last.saturating_add(1).saturating_sub(first) >= total {
+            lines(total)
+        } else {
+            format!("lines {first}–{last} of {}", count(total))
+        }),
+        Outcome::Wrote {
+            bytes,
+            lines: written,
+            ..
+        } => View::of_note(match written {
+            Some(written) => format!("{} · {}", lines(written), size(bytes)),
+            None => size(bytes),
+        }),
+        Outcome::Matched {
+            matches,
+            files,
+            more,
+            ..
+        } => {
+            let what = match (matches, files) {
+                (0, _) => "nothing found".to_string(),
+                (1, Some(_)) => "1 match".to_string(),
+                (n, Some(files)) => format!("{} matches in {}", count(n), plural(files, "file")),
+                (n, None) => plural(n, "file"),
+            };
+            View::of_note(if more {
+                format!("{what}, and more")
+            } else {
+                what
+            })
+        }
+        Outcome::Listed { entries: 0, .. } => View::of_note("empty"),
+        Outcome::Listed { entries, .. } => View::of_note(plural(entries, "entry")),
+        Outcome::Fetched { status, bytes, .. } => View::of_note(match bytes {
+            Some(bytes) => format!("{status} · {}", size(bytes)),
+            None => status.to_string(),
+        }),
+        Outcome::Calculated { answer, .. } => View::of_note(format!("= {answer}")),
+        Outcome::Recalled { facts: 0, .. } => View::of_note("nothing found"),
+        Outcome::Recalled { facts, .. } => View::of_note(plural(facts, "fact")),
+        // Which fact, and what it says now, since that is what later chats
+        // will be told.
+        Outcome::Fact {
+            done, id, content, ..
+        } => View {
+            note: format!("{done} [{id}]"),
+            body: one_row(&content, Tone::Dim),
+            prose: true,
+            ..View::default()
+        },
+        Outcome::Said {
+            first,
+            lines: printed,
+            ..
+        } => said(&first, printed, output),
+        Outcome::Done { summary, .. } => View::of_body(one_row(&summary, Tone::Dim)),
+        // A web search among them: its summary names what it found.
         _ => View::of_body(one_row(summary, Tone::Dim)),
+    };
+    View { failed, ..view }
+}
+
+/// Plain text: itself when it is a few words, its first line otherwise.
+fn said(first: &str, printed: u64, output: Option<&Value>) -> View {
+    match printed {
+        0 => View::default(),
+        1 if first.chars().count() <= 40 => View::of_note(first.trim()),
+        1 => View::of_body(one_row(first, Tone::Dim)),
+        n => View {
+            note: format!("{} · {OPENS_ALL}", lines(n)),
+            body: one_row(first, Tone::Dim),
+            whole: output
+                .and_then(Value::as_str)
+                .map(|text| printed_whole(text, "")),
+            ..View::default()
+        },
     }
 }
 
@@ -88,164 +195,6 @@ impl View {
             body,
             ..Self::default()
         }
-    }
-}
-
-type Fields = serde_json::Map<String, Value>;
-
-fn of_fields(args: &Value, fields: &Fields) -> Option<View> {
-    let number = |key: &str| fields.get(key).and_then(Value::as_u64);
-    let text = |key: &str| fields.get(key).and_then(Value::as_str);
-    let list = |key: &str| fields.get(key).and_then(Value::as_array);
-    let cut_short = fields.get("truncated").and_then(Value::as_bool) == Some(true);
-
-    // An edit: what changed.
-    if let Some(diff) = text("diff").and_then(Diff::read) {
-        return Some(View {
-            failed: false,
-            note: format!("+{} −{}", diff.added, diff.removed),
-            body: diff.rows(DIFF_ROWS),
-            whole: (diff.rows.len() > DIFF_ROWS).then(|| diff.rows(usize::MAX)),
-            ..View::default()
-        });
-    }
-    // A command: how it ended and the end of what it printed.
-    if let Some(code) = fields.get("exit_code").and_then(Value::as_i64) {
-        let failed = code != 0;
-        let out = text("stdout").unwrap_or_default();
-        let err = text("stderr").unwrap_or_default();
-        let printed = if out.trim().is_empty() || (failed && !err.trim().is_empty()) {
-            err
-        } else {
-            out
-        };
-        let (body, cut) = excerpt(printed);
-        // What the other stream said is not under the line at all.
-        let more_elsewhere = !out.trim().is_empty() && !err.trim().is_empty();
-        return Some(View {
-            failed,
-            note: if failed {
-                format!("exit {code}")
-            } else {
-                String::new()
-            },
-            body,
-            whole: (cut || more_elsewhere).then(|| printed_whole(out, err)),
-            ..View::default()
-        });
-    }
-    // A file read: how much of it.
-    if let (Some(total), Some(first), Some(last)) = (
-        number("total_lines"),
-        number("start_line"),
-        number("end_line"),
-    ) {
-        let read = (last + 1).saturating_sub(first);
-        return Some(View::of_note(if read >= total {
-            lines(total)
-        } else {
-            format!("lines {first}–{last} of {}", count(total))
-        }));
-    }
-    // A file written: how much.
-    if let Some(bytes) = number("bytes_written") {
-        let written = args.get("content").and_then(Value::as_str);
-        return Some(View::of_note(match written {
-            Some(content) => format!(
-                "{} · {}",
-                lines(content.lines().count() as u64),
-                size(bytes)
-            ),
-            None => size(bytes),
-        }));
-    }
-    // A search: how much was found.
-    if let Some(matches) = list("matches") {
-        let found = matches.len() as u64;
-        let mut files: Vec<&str> = matches
-            .iter()
-            .filter_map(|found| found.get("file").and_then(Value::as_str))
-            .collect();
-        let in_files = !files.is_empty();
-        files.sort_unstable();
-        files.dedup();
-        let what = match (found, in_files) {
-            (0, _) => "nothing found".to_string(),
-            (1, true) => "1 match".to_string(),
-            (n, true) => format!(
-                "{} matches in {}",
-                count(n),
-                plural(files.len() as u64, "file")
-            ),
-            (n, false) => plural(n, "file"),
-        };
-        return Some(View::of_note(if cut_short {
-            format!("{what}, and more")
-        } else {
-            what
-        }));
-    }
-    if let Some(entries) = list("entries") {
-        return Some(View::of_note(match entries.len() as u64 {
-            0 => "empty".to_string(),
-            n => plural(n, "entry"),
-        }));
-    }
-    // A page fetched: its status and size.
-    if let Some(status) = number("status_code") {
-        return Some(View {
-            failed: status >= 400,
-            note: match number("body_length") {
-                Some(bytes) => format!("{status} · {}", size(bytes)),
-                None => status.to_string(),
-            },
-            body: Vec::new(),
-            ..View::default()
-        });
-    }
-    if let Some(answer) = text("formatted") {
-        return Some(View::of_note(format!("= {answer}")));
-    }
-    // Saved facts looked up: how many.
-    if let (Some(facts), Some(_)) = (list("facts"), number("found")) {
-        return Some(View::of_note(match facts.len() as u64 {
-            0 => "nothing found".to_string(),
-            n => plural(n, "fact"),
-        }));
-    }
-    // A fact saved, corrected or forgotten: which one, and what it says
-    // now, since that is what later chats will be told.
-    if let (Some(done), Some(id), Some(content)) = (text("result"), text("id"), text("content")) {
-        return Some(View {
-            note: format!("{done} [{id}]"),
-            body: one_row(content, Tone::Dim),
-            prose: true,
-            ..View::default()
-        });
-    }
-    None
-}
-
-/// Plain text: itself when it is a few words, its first line otherwise.
-fn of_text(text: &str) -> View {
-    let mut rows = text.lines().filter(|row| !row.trim().is_empty());
-    let Some(first) = rows.next() else {
-        return View::default();
-    };
-    let more = rows.count();
-    if more == 0 && first.chars().count() <= 40 {
-        return View::of_note(first.trim());
-    }
-    View {
-        failed: false,
-        note: if more == 0 {
-            String::new()
-        } else {
-            format!("{} · {OPENS_ALL}", lines(more as u64 + 1))
-        },
-        body: one_row(first, Tone::Dim),
-        whole: (more > 0).then(|| printed_whole(text, "")),
-        ..View::default()
     }
 }
 
@@ -339,99 +288,35 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// A unified diff, read back into rows.
-#[derive(Debug, PartialEq, Eq)]
-struct Diff {
-    added: usize,
-    removed: usize,
-    rows: Vec<Row>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Row {
-    /// Lines were left out between this place and the last.
-    Gap,
-    Same(usize, String),
-    Removed(usize, String),
-    Added(usize, String),
-}
-
-impl Diff {
-    /// `None` when `text` is not a unified diff with something in it.
-    fn read(text: &str) -> Option<Self> {
-        let mut diff = Self {
-            added: 0,
-            removed: 0,
-            rows: Vec::new(),
-        };
-        // The number of the next line on each side, once a hunk has begun.
-        let mut at: Option<(usize, usize)> = None;
-        for row in text.lines() {
-            if let Some(header) = row.strip_prefix("@@ ") {
-                let mut starts = header.split(' ').map(|range| {
-                    range
-                        .trim_start_matches(['-', '+'])
-                        .split(',')
-                        .next()
-                        .and_then(|start| start.parse::<usize>().ok())
-                });
-                let (old, new) = (starts.next()??, starts.next()??);
-                if at.is_some() {
-                    diff.rows.push(Row::Gap);
-                }
-                at = Some((old, new));
-                continue;
-            }
-            let Some((old, new)) = at.as_mut() else {
-                continue;
-            };
-            if let Some(line) = row.strip_prefix('-') {
-                diff.rows.push(Row::Removed(*old, line.to_string()));
-                diff.removed += 1;
-                *old += 1;
-            } else if let Some(line) = row.strip_prefix('+') {
-                diff.rows.push(Row::Added(*new, line.to_string()));
-                diff.added += 1;
-                *new += 1;
-            } else if let Some(line) = row.strip_prefix(' ') {
-                diff.rows.push(Row::Same(*new, line.to_string()));
-                *old += 1;
-                *new += 1;
-            }
-        }
-        (diff.added + diff.removed > 0).then_some(diff)
+/// A diff as at most `most` rows, each with its line number.
+fn diff_rows(diff: &Diff, most: usize) -> Vec<Line> {
+    let widest = diff
+        .rows
+        .iter()
+        .map(|row| match row {
+            DiffRow::Gap => 0,
+            DiffRow::Same(n, _) | DiffRow::Removed(n, _) | DiffRow::Added(n, _) => *n,
+        })
+        .max()
+        .unwrap_or(0)
+        .to_string()
+        .len();
+    let numbered = |n: &usize| Line::dim(format!("{n:>widest$} "));
+    let mut shown: Vec<Line> = diff
+        .rows
+        .iter()
+        .take(most)
+        .map(|row| match row {
+            DiffRow::Gap => Line::dim(format!("{:>widest$} ", "⋮")),
+            DiffRow::Same(n, text) => numbered(n).with(Tone::Plain, format!("  {text}")),
+            DiffRow::Removed(n, text) => numbered(n).with(Tone::Bad, format!("- {text}")),
+            DiffRow::Added(n, text) => numbered(n).with(Tone::Good, format!("+ {text}")),
+        })
+        .collect();
+    if diff.rows.len() > most {
+        shown.push(Line::dim(more_lines(diff.rows.len() - most)));
     }
-
-    /// The diff as at most `most` rows, each with its line number.
-    fn rows(&self, most: usize) -> Vec<Line> {
-        let widest = self
-            .rows
-            .iter()
-            .map(|row| match row {
-                Row::Gap => 0,
-                Row::Same(n, _) | Row::Removed(n, _) | Row::Added(n, _) => *n,
-            })
-            .max()
-            .unwrap_or(0)
-            .to_string()
-            .len();
-        let numbered = |n: &usize| Line::dim(format!("{n:>widest$} "));
-        let mut shown: Vec<Line> = self
-            .rows
-            .iter()
-            .take(most)
-            .map(|row| match row {
-                Row::Gap => Line::dim(format!("{:>widest$} ", "⋮")),
-                Row::Same(n, text) => numbered(n).with(Tone::Plain, format!("  {text}")),
-                Row::Removed(n, text) => numbered(n).with(Tone::Bad, format!("- {text}")),
-                Row::Added(n, text) => numbered(n).with(Tone::Good, format!("+ {text}")),
-            })
-            .collect();
-        if self.rows.len() > most {
-            shown.push(Line::dim(more_lines(self.rows.len() - most)));
-        }
-        shown
-    }
+    shown
 }
 
 #[cfg(test)]
@@ -522,7 +407,7 @@ mod tests {
     #[test]
     fn the_changed_rows_of_a_diff_are_coloured() {
         let diff = Diff::read("@@ -1 +1 @@\n-old\n+new\n").expect("a diff");
-        let rows = diff.rows(10);
+        let rows = diff_rows(&diff, 10);
         assert_eq!(rows[0].0[1].tone, Tone::Bad);
         assert_eq!(rows[1].0[1].tone, Tone::Good);
     }

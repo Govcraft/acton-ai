@@ -8,12 +8,17 @@
 //! - [`needs_approval`]: which tools can change something.
 //! - [`question_parts`]: the call as labelled parts, with the model's text
 //!   made safe to show and long values cut the same way everywhere.
+//!   [`call_parts`] does the same for a call that is not waiting, such as a
+//!   saved one, with your own [`Limits`] or in full.
+//! - [`headline`] and [`outcome`]: what a call does and what came of it, as
+//!   data for a line of your own.
 //! - [`refusal`]: what the model is told when a call does not run.
 //! - [`desk`]: the actor that decides each call by the run's approval mode,
 //!   and puts one question at a time in front of the person.
 //!
-//! The `acton-ai` command line draws its own questions from these, so an
-//! application that uses them shows and says the same.
+//! These say what is there to show. The screen, the layout and the words
+//! around it are the front end's: the `acton-ai` command line draws its
+//! questions and its tool lines from the same parts.
 //!
 //! [`ActonAIBuilder::on_tool_approval`]: crate::facade::ActonAIBuilder::on_tool_approval
 
@@ -24,7 +29,13 @@ use crate::extract::STRUCTURED_OUTPUT_TOOL;
 use crate::memory::MEMORY_SEARCH_TOOL;
 use crate::policy::ToolInvocation;
 use crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL;
+use std::collections::HashMap;
 use std::time::Duration;
+
+mod outcome;
+
+pub use outcome::{headline, outcome, Headline, Outcome};
+pub(crate) use outcome::{Diff, DiffRow};
 
 /// Tools that only read, compute, or talk to the harness itself.
 ///
@@ -193,8 +204,11 @@ pub const VALUE_MAX_CHARS: usize = 2000;
 /// can matter as much as its first, so both ends stay in view.
 const TAIL_CHARS: usize = 500;
 
+/// The most of one call's arguments, in bytes, shown in full when asked.
+const WHOLE_MAX_BYTES: usize = 200_000;
+
 /// The arguments that say what a call does, shown before the others.
-const LEADING: [&str; 3] = ["command", "path", "url"];
+const LEADING: [&str; 6] = ["command", "path", "file_path", "url", "pattern", "query"];
 
 /// The most rows of a change shown before a question.
 pub const CHANGE_ROWS: usize = 80;
@@ -218,6 +232,81 @@ const ROW_TAIL_CHARS: usize = 100;
 // fact has read all of it. A limit raised past the row fails the build.
 const _: () = assert!(crate::memory::facts::MAX_FACT_CHARS <= ROW_MAX_CHARS);
 
+/// How much of a call [`call_parts`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Extent {
+    /// What is longer than the [`Limits`] keeps its start and its end.
+    Short,
+    /// All of it, because the person asked. A call past
+    /// [`Limits::whole_bytes`] is shortened all the same, and
+    /// [`Showing::TooLong`] says so.
+    Whole,
+}
+
+/// Where a front end cuts what is long. The defaults are the ones of
+/// [`question_parts`]; change the fields that do not suit your screen.
+///
+/// ```
+/// use acton_ai::approval::Limits;
+///
+/// let mut limits = Limits::default();
+/// limits.rows = 30;
+/// limits.tail_rows = 10;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// The longest argument shown whole, in characters.
+    pub value_chars: usize,
+    /// How many of those are taken from the end of a longer one.
+    pub value_tail_chars: usize,
+    /// The most rows of a change shown.
+    pub rows: usize,
+    /// How many of those are taken from the end of a longer change.
+    pub tail_rows: usize,
+    /// The longest row of a change shown whole, in characters.
+    pub row_chars: usize,
+    /// How many of those are taken from the end of a longer row.
+    pub row_tail_chars: usize,
+    /// The most a call's arguments may take, in bytes, to be shown in full
+    /// at all.
+    pub whole_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            value_chars: VALUE_MAX_CHARS,
+            value_tail_chars: TAIL_CHARS,
+            rows: CHANGE_ROWS,
+            tail_rows: CHANGE_TAIL_ROWS,
+            row_chars: ROW_MAX_CHARS,
+            row_tail_chars: ROW_TAIL_CHARS,
+            whole_bytes: WHOLE_MAX_BYTES,
+        }
+    }
+}
+
+/// How much of a call a [`QuestionParts`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Showing {
+    /// All of it.
+    All,
+    /// Its long parts keep their start and their end. [`Extent::Whole`]
+    /// gives the rest.
+    Shortened,
+    /// Not all of it, and [`Extent::Whole`] would not give it either: the
+    /// arguments take this many bytes, more than [`Limits::whole_bytes`].
+    /// A front end that lets nobody allow what they cannot read refuses
+    /// the call here.
+    TooLong {
+        /// The size of the arguments.
+        bytes: usize,
+    },
+}
+
 /// A call as a person is shown it, in parts with their names.
 ///
 /// Every argument of the call is here. Nothing is left out because another
@@ -236,6 +325,13 @@ pub struct QuestionParts {
     pub fields: Vec<Field>,
     /// What a file edit or a file write would change, line by line.
     pub change: Option<Change>,
+    /// The tool's name, on one line.
+    pub tool: String,
+    /// How much of the call this is.
+    pub showing: Showing,
+    /// Whether the call has parts that [`Extent::Short`] shortens. With
+    /// [`Showing::All`] it says that there is a shorter form to go back to.
+    pub long: bool,
 }
 
 impl QuestionParts {
@@ -273,17 +369,19 @@ pub fn fields_text(fields: &[Field]) -> String {
 /// terminal line. [`question_parts`] draws the change instead.
 #[must_use]
 pub fn question_fields(invocation: &ToolInvocation) -> Vec<Field> {
+    let mut cutter = Cutter::new(Extent::Short, Limits::default());
     match &invocation.arguments {
-        serde_json::Value::Object(fields) => fields_of(fields, &[]),
-        bare => vec![Field {
-            label: String::new(),
-            text: shown(bare),
-        }],
+        serde_json::Value::Object(fields) => fields_of(fields, &[], &mut cutter),
+        bare => vec![cutter.field(String::new(), bare)],
     }
 }
 
 /// The arguments by name, apart from `drawn`, the leading ones first.
-fn fields_of(fields: &serde_json::Map<String, serde_json::Value>, drawn: &[&str]) -> Vec<Field> {
+fn fields_of(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    drawn: &[&str],
+    cutter: &mut Cutter,
+) -> Vec<Field> {
     let mut names: Vec<&String> = fields
         .keys()
         .filter(|name| !drawn.contains(&name.as_str()))
@@ -292,10 +390,7 @@ fn fields_of(fields: &serde_json::Map<String, serde_json::Value>, drawn: &[&str]
     names.sort_by_key(|name| !LEADING.contains(&name.as_str()));
     names
         .into_iter()
-        .map(|name| Field {
-            label: make_safe(name).replace('\n', " "),
-            text: shown(&fields[name]),
-        })
+        .map(|name| cutter.field(on_one_line(name), &fields[name]))
         .collect()
 }
 
@@ -305,8 +400,28 @@ fn fields_of(fields: &serde_json::Map<String, serde_json::Value>, drawn: &[&str]
 pub struct Field {
     /// The argument's name, on one line.
     pub label: String,
-    /// Its value: a string as written, anything else as JSON.
+    /// Its value: a string as written, anything else as JSON. A value
+    /// that was cut has its two ends here with a line between them that
+    /// says how much is missing, so this text alone never passes for the
+    /// whole value.
     pub text: String,
+    /// The same two ends as data, for a front end with its own words for
+    /// what is missing. `None` for a value that is here whole.
+    pub cut: Option<Cut>,
+}
+
+/// The two ends of a text too long to show whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cut {
+    /// How it starts.
+    pub start: String,
+    /// How it ends.
+    pub end: String,
+    /// How many characters between the two are missing.
+    pub hidden: usize,
+    /// How many characters the whole text has.
+    pub total: usize,
 }
 
 /// What a call would change in a file.
@@ -327,6 +442,18 @@ pub struct Change {
     /// Whether every line of the change is in `rows`, each in full. The
     /// person has then read the whole change.
     pub whole: bool,
+    /// How many lines come, those left out of `rows` among them.
+    pub added: usize,
+    /// How many lines go, those left out of `rows` among them.
+    pub removed: usize,
+    /// How many lines are left out of `rows`. Their place is the
+    /// [`ChangeKind::NotShown`] row.
+    pub left_out: usize,
+    /// Whether a line that goes and a line that comes look the same as
+    /// shown and are not: they differ in a tab for a space, a space at the
+    /// end, a missing last line break, or which unseen character was
+    /// replaced. The rows alone cannot tell the person, so say it.
+    pub looks_the_same: bool,
 }
 
 /// One line of a [`Change`].
@@ -351,6 +478,10 @@ pub struct CutRow {
     pub note: String,
     /// The line's end.
     pub tail: String,
+    /// How many characters are missing.
+    pub hidden: usize,
+    /// How many characters the whole line has.
+    pub total: usize,
 }
 
 /// What happens to a line of a [`Change`].
@@ -367,51 +498,215 @@ pub enum ChangeKind {
     NotShown,
 }
 
-/// The call as labelled parts, ready to draw.
+/// The call as labelled parts, ready to draw, shortened to the default
+/// [`Limits`]. [`call_parts`] takes other limits, or gives all of it.
 ///
 /// The parts are worked out from the call's arguments alone. A call with
 /// `old_string` and `new_string` is an edit and a call with `content` is a
 /// file write, and either gets a [`Change`].
 #[must_use]
 pub fn question_parts(invocation: &ToolInvocation) -> QuestionParts {
-    let serde_json::Value::Object(fields) = &invocation.arguments else {
-        return QuestionParts {
-            fields: vec![Field {
-                label: String::new(),
-                text: shown(&invocation.arguments),
-            }],
-            change: None,
-        };
-    };
-    let text = |name: &str| fields.get(name).and_then(serde_json::Value::as_str);
-    let (change, drawn): (Option<Change>, &[&str]) = match (text("old_string"), text("new_string"))
-    {
-        (Some(old), Some(new)) => (
-            Some(compared(old, new, true)),
-            &["old_string", "new_string"],
-        ),
-        _ => match text("content") {
-            Some(content) => (Some(compared("", content, false)), &["content"]),
-            None => (None, &[]),
-        },
+    call_parts(
+        &invocation.tool_name,
+        &invocation.arguments,
+        Extent::Short,
+        &Limits::default(),
+    )
+}
+
+/// Any call as labelled parts: one that waits for a yes, one that has run,
+/// or one read back from a saved conversation.
+///
+/// [`QuestionParts::showing`] says whether this is all of the call.
+///
+/// ```
+/// use acton_ai::approval::{call_parts, Extent, Limits, Showing};
+/// use serde_json::json;
+///
+/// let arguments = json!({ "command": "x".repeat(5_000) });
+/// let limits = Limits::default();
+///
+/// let short = call_parts("bash", &arguments, Extent::Short, &limits);
+/// assert_eq!(short.showing, Showing::Shortened);
+///
+/// let whole = call_parts("bash", &arguments, Extent::Whole, &limits);
+/// assert_eq!(whole.showing, Showing::All);
+/// ```
+#[must_use]
+pub fn call_parts(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    extent: Extent,
+    limits: &Limits,
+) -> QuestionParts {
+    let bytes = size(arguments);
+    let too_long = bytes > limits.whole_bytes;
+    let extent = if too_long { Extent::Short } else { extent };
+    let mut cutter = Cutter::new(extent, *limits);
+
+    let (fields, change) = match arguments {
+        serde_json::Value::Object(fields) => {
+            let text = |name: &str| fields.get(name).and_then(serde_json::Value::as_str);
+            let (change, drawn): (Option<Change>, &[&str]) =
+                match (text("old_string"), text("new_string"), text("content")) {
+                    (Some(old), Some(new), _) => (
+                        Some(compared(old, new, true, &mut cutter)),
+                        &["old_string", "new_string"],
+                    ),
+                    (_, _, Some(content)) => (
+                        Some(compared("", content, false, &mut cutter)),
+                        &["content"],
+                    ),
+                    _ => (None, &[]),
+                };
+            (fields_of(fields, drawn, &mut cutter), change)
+        }
+        bare => (vec![cutter.field(String::new(), bare)], None),
     };
 
     QuestionParts {
-        fields: fields_of(fields, drawn),
+        fields,
         change,
+        tool: on_one_line(tool_name),
+        showing: match (too_long, cutter.long, extent) {
+            (true, _, _) => Showing::TooLong { bytes },
+            (false, true, Extent::Short) => Showing::Shortened,
+            (false, _, _) => Showing::All,
+        },
+        long: cutter.long,
+    }
+}
+
+/// How many bytes a call's arguments take as text.
+fn size(arguments: &serde_json::Value) -> usize {
+    let of = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => text.len(),
+        other => other.to_string().len(),
+    };
+    match arguments {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| name.len() + of(value))
+            .sum(),
+        other => of(other),
+    }
+}
+
+/// Shortens what is long, and remembers whether anything was.
+struct Cutter {
+    extent: Extent,
+    limits: Limits,
+    /// Whether something was longer than the limits, cut or not.
+    long: bool,
+}
+
+impl Cutter {
+    fn new(extent: Extent, limits: Limits) -> Self {
+        Self {
+            extent,
+            limits,
+            long: false,
+        }
+    }
+
+    /// The two ends of `text` when it has more than `most` characters and
+    /// is to be shortened.
+    fn cut(&mut self, text: &str, most: usize, tail: usize) -> Option<Cut> {
+        let total = text.chars().count();
+        if total <= most {
+            return None;
+        }
+        self.long = true;
+        if self.extent == Extent::Whole {
+            return None;
+        }
+        let tail = tail.min(most);
+        Some(Cut {
+            start: text.chars().take(most - tail).collect(),
+            end: text.chars().skip(total - tail).collect(),
+            hidden: total - most,
+            total,
+        })
+    }
+
+    /// One argument: a string as written, anything else as JSON.
+    fn field(&mut self, label: String, value: &serde_json::Value) -> Field {
+        let text = match value {
+            serde_json::Value::String(text) => make_safe(text),
+            other => make_safe(
+                &serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+            ),
+        };
+        let cut = self.cut(&text, self.limits.value_chars, self.limits.value_tail_chars);
+        let text = match &cut {
+            None => text,
+            Some(cut) => format!(
+                "{}\n[... {} of {} characters not shown ...]\n{}",
+                cut.start, cut.hidden, cut.total, cut.end
+            ),
+        };
+        Field { label, text, cut }
+    }
+
+    /// One line of a change, as it was written.
+    fn row(&mut self, kind: ChangeKind, text: &str) -> ChangeRow {
+        let text = make_safe(text.strip_suffix('\n').unwrap_or(text));
+        match self.cut(&text, self.limits.row_chars, self.limits.row_tail_chars) {
+            None => ChangeRow {
+                kind,
+                text,
+                cut: None,
+            },
+            Some(cut) => ChangeRow {
+                kind,
+                text: cut.start,
+                cut: Some(CutRow {
+                    note: format!(
+                        " [... {} of {} characters not shown ...] ",
+                        cut.hidden, cut.total
+                    ),
+                    tail: cut.end,
+                    hidden: cut.hidden,
+                    total: cut.total,
+                }),
+            },
+        }
+    }
+
+    /// The rows of a change, or its start and its end around a row that
+    /// says how many are not shown. With them, how many that is.
+    fn rows(&mut self, mut rows: Vec<ChangeRow>) -> (Vec<ChangeRow>, usize) {
+        let (total, most) = (rows.len(), self.limits.rows);
+        if total <= most {
+            return (rows, 0);
+        }
+        self.long = true;
+        if self.extent == Extent::Whole {
+            return (rows, 0);
+        }
+        let tail = self.limits.tail_rows.min(most);
+        let end = rows.split_off(total - tail);
+        rows.truncate(most - tail);
+        let hidden = total - most;
+        rows.push(ChangeRow {
+            kind: ChangeKind::NotShown,
+            text: format!("[... {hidden} of {total} lines not shown ...]"),
+            cut: None,
+        });
+        rows.extend(end);
+        (rows, hidden)
     }
 }
 
 /// Two texts line by line: what goes, what comes, and what stays between.
-fn compared(old: &str, new: &str, is_edit: bool) -> Change {
+fn compared(old: &str, new: &str, is_edit: bool, cutter: &mut Cutter) -> Change {
     // The texts are compared as the model sent them, and each row is made
     // safe only to be shown. Cleaning first would hide a change that is
     // made of the cleaned characters, such as a tab that becomes a space.
     let diff = similar::TextDiff::configure()
         .timeout(COMPARE_FOR)
         .diff_lines(old, new);
-    let mut whole = true;
-    let rows: Vec<ChangeRow> = diff
+    let lines: Vec<(ChangeKind, &str)> = diff
         .iter_all_changes()
         .map(|change| {
             let kind = match change.tag() {
@@ -419,75 +714,65 @@ fn compared(old: &str, new: &str, is_edit: bool) -> Change {
                 similar::ChangeTag::Insert => ChangeKind::Added,
                 similar::ChangeTag::Equal => ChangeKind::Kept,
             };
-            let text = change.value();
-            let text = make_safe(text.strip_suffix('\n').unwrap_or(text));
-            let total = text.chars().count();
-            if total <= ROW_MAX_CHARS {
-                return ChangeRow {
-                    kind,
-                    text,
-                    cut: None,
-                };
-            }
-            whole = false;
-            let hidden = total - ROW_MAX_CHARS;
-            ChangeRow {
-                kind,
-                text: text.chars().take(ROW_MAX_CHARS - ROW_TAIL_CHARS).collect(),
-                cut: Some(CutRow {
-                    note: format!(" [... {hidden} of {total} characters not shown ...] "),
-                    tail: text.chars().skip(total - ROW_TAIL_CHARS).collect(),
-                }),
-            }
+            (kind, change.value())
         })
         .collect();
-    let whole = whole && rows.len() <= CHANGE_ROWS;
+    // Counted before anything is left out.
+    let count = |kind: ChangeKind| lines.iter().filter(|(of, _)| *of == kind).count();
+    let (added, removed) = (count(ChangeKind::Added), count(ChangeKind::Removed));
+    let rows: Vec<ChangeRow> = lines
+        .iter()
+        .map(|(kind, text)| cutter.row(*kind, text))
+        .collect();
+    let every_row_whole = rows.iter().all(|row| row.cut.is_none());
+    let (rows, left_out) = cutter.rows(rows);
     Change {
-        rows: shortened(rows),
+        rows,
         is_edit,
         replaces_file: !is_edit,
-        whole,
+        whole: every_row_whole && left_out == 0,
+        added,
+        removed,
+        left_out,
+        looks_the_same: looks_the_same(&lines),
     }
 }
 
-/// The rows of a change, or its start and its end around a row that says
-/// how many are not shown.
-fn shortened(mut rows: Vec<ChangeRow>) -> Vec<ChangeRow> {
-    if rows.len() <= CHANGE_ROWS {
-        return rows;
-    }
-    let total = rows.len();
-    let tail = rows.split_off(total - CHANGE_TAIL_ROWS);
-    rows.truncate(CHANGE_ROWS - CHANGE_TAIL_ROWS);
-    let hidden = total - CHANGE_ROWS;
-    rows.push(ChangeRow {
-        kind: ChangeKind::NotShown,
-        text: format!("[... {hidden} of {total} lines not shown ...]"),
-        cut: None,
-    });
-    rows.extend(tail);
-    rows
-}
-
-/// One argument's value as text: a string as written, anything else as JSON.
-fn shown(value: &serde_json::Value) -> String {
-    let text = match value {
-        serde_json::Value::String(text) => text.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+/// Whether some line that goes and some line that comes differ, and look
+/// the same once they are safe to show.
+fn looks_the_same(lines: &[(ChangeKind, &str)]) -> bool {
+    let look = |text: &str| -> String {
+        let shown: String = make_safe(text)
+            .chars()
+            // Every space of a letter's width or less looks like a space.
+            .map(|c| {
+                if c.is_whitespace() && c != '\u{3000}' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        shown.trim_end().to_string()
     };
-    cut(&make_safe(&text))
+    let mut gone: HashMap<String, Vec<&str>> = HashMap::new();
+    for (kind, text) in lines {
+        if *kind == ChangeKind::Removed {
+            gone.entry(look(text)).or_default().push(text);
+        }
+    }
+    !gone.is_empty()
+        && lines.iter().any(|(kind, text)| {
+            *kind == ChangeKind::Added
+                && gone
+                    .get(&look(text))
+                    .is_some_and(|gone| gone.iter().any(|gone| gone != text))
+        })
 }
 
-/// Shortens a value that is too long to read before a question, and says so.
-fn cut(text: &str) -> String {
-    let total = text.chars().count();
-    if total <= VALUE_MAX_CHARS {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(VALUE_MAX_CHARS - TAIL_CHARS).collect();
-    let tail: String = text.chars().skip(total - TAIL_CHARS).collect();
-    let hidden = total - VALUE_MAX_CHARS;
-    format!("{head}\n[... {hidden} of {total} characters not shown ...]\n{tail}")
+/// Safe text on one line.
+fn on_one_line(text: &str) -> String {
+    make_safe(text).replace('\n', " ")
 }
 
 /// Removes anything that could make a screen show a different call from
