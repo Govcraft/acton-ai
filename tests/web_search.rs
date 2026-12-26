@@ -78,7 +78,7 @@ async fn duckduckgo_results_reach_the_model_as_titles_addresses_and_excerpts() {
     let mut answer = answer;
     let notice = answer["notice"].take();
     let notice = notice.as_str().expect("a notice");
-    assert!(notice.contains("open the page with web_fetch"), "{notice}");
+    assert!(notice.contains("open a page with web_fetch"), "{notice}");
     // DuckDuckGo's page gives no dates, and the model is told so.
     assert!(notice.contains("carry no dates"), "{notice}");
     assert_eq!(

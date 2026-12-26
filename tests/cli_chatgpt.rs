@@ -51,6 +51,9 @@ fn acton(dir: &Path, stand_in: &StandIn, args: &[&str]) -> tokio::process::Comma
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
         .env("ACTON_AI_CHATGPT_STAND_IN", &stand_in.base)
+        // Windows has no variable that moves the user configuration
+        // folder, and a test must not sign in to the machine's own.
+        .env("ACTON_AI_CHATGPT_DIR", dir.join(".config/acton-ai/chatgpt"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -292,8 +295,11 @@ async fn a_sampling_setting_the_plan_does_not_take_is_named_with_its_provider() 
     );
 }
 
+/// A job that reads the file it is told to with the `read_file` tool.
+/// The stand-in model does not call tools, so the file's fate is read
+/// from what the run is refused or allowed at launch.
 #[tokio::test]
-async fn a_run_does_not_start_where_its_tools_could_read_the_sign_in() {
+async fn a_run_in_the_home_folder_starts_only_where_the_sign_in_is_safe() {
     let stand_in = StandIn::start("acton-ai").await;
     let dir = project("");
     let (output, said) = login(dir.path(), &stand_in, &[]).await;
@@ -304,17 +310,66 @@ async fn a_run_does_not_start_where_its_tools_could_read_the_sign_in() {
         dir.path().join("acton-ai.toml"),
     )
     .unwrap();
+    let at_home = |args: &[&str]| {
+        let mut command = acton(dir.path(), &stand_in, args);
+        command.current_dir(dir.path());
+        // The file here turns the sandbox off, which a project's own file
+        // may do only once the person agrees. This test is about what the
+        // launch does with that setting, so it agrees.
+        command.env("ACTON_AI_TRUST_PROJECT_CONFIG", "1");
+        command
+    };
 
-    let output = acton(dir.path(), &stand_in, &["--json", "run-job", "answer"])
-        .current_dir(dir.path())
+    // With the sandbox off and nobody asked, nothing keeps a shell command
+    // out of the sign-in, and the run does not start.
+    let config = |sandbox: bool| {
+        format!(
+            r#"
+            [providers.plan]
+            type = "chatgpt"
+            model = "gpt-stand-in"
+
+            [jobs.answer]
+            system_prompt = "Answer."
+            message_template = "Hello"
+            tools = ["bash"]
+
+            [sandbox]
+            enabled = {sandbox}
+            "#
+        )
+    };
+    std::fs::write(dir.path().join("acton-ai.toml"), config(false)).unwrap();
+    let output = at_home(&["--json", "--approval", "auto", "run-job", "answer"])
         .output()
         .await
         .expect("the binary runs");
-
-    assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+    let said = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{said}");
     let message = failure(&output)["message"].as_str().unwrap().to_owned();
-    assert!(message.contains("ChatGPT sign-in is kept in"), "{message}");
+    assert!(
+        message.contains("keeps a shell command out of it"),
+        "{message}"
+    );
     assert!(stand_in.with(|service| service.bearers.is_empty()));
+
+    // With the sandbox on, the run starts: where the kernel confines a
+    // process the shell is kept out, and where it does not the launch
+    // finds that out and refuses for the same reason.
+    std::fs::write(dir.path().join("acton-ai.toml"), config(true)).unwrap();
+    let output = at_home(&["--json", "--approval", "auto", "run-job", "answer"])
+        .output()
+        .await
+        .expect("the binary runs");
+    if output.status.success() {
+        assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
+    } else {
+        let message = failure(&output)["message"].as_str().unwrap().to_owned();
+        assert!(
+            message.contains("keeps a shell command out of it"),
+            "{message}"
+        );
+    }
 }
 
 #[tokio::test]

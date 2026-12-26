@@ -67,11 +67,39 @@ struct Pending {
     scope: &'static str,
 }
 
+/// Holds the exchange of a code for tokens until a test lets it go, so the
+/// test can act while the app is in the middle of that exchange.
+#[derive(Clone, Default)]
+pub struct Hold {
+    reached: Arc<tokio::sync::Notify>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl Hold {
+    /// A hold nothing has reached yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits until an exchange has arrived and is being held.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the held exchange go on.
+    pub fn release(&self) {
+        self.released.notify_one();
+    }
+}
+
 /// What the stand-in does and what it has seen. Change and read it with
 /// [`StandIn::with`].
 pub struct Service {
     /// How long a refresh takes to answer.
     pub refresh_delay: std::time::Duration,
+    /// Holds each exchange of a code until released.
+    pub exchange_hold: Option<Hold>,
     /// The name a first sign-in must register under.
     pub app_name: String,
     /// The stand-in's own address, which is also its issuer.
@@ -215,6 +243,13 @@ async fn token(
     let delay = service.lock().unwrap().refresh_delay;
     if form.get("grant_type").map(String::as_str) == Some("refresh_token") && !delay.is_zero() {
         tokio::time::sleep(delay).await;
+    }
+    let hold = service.lock().unwrap().exchange_hold.clone();
+    if let (Some(hold), Some("authorization_code")) =
+        (hold, form.get("grant_type").map(String::as_str))
+    {
+        hold.reached.notify_one();
+        hold.released.notified().await;
     }
     let mut service = service.lock().unwrap();
     let get = |name: &str| form.get(name).cloned().unwrap_or_default();
@@ -371,6 +406,7 @@ impl StandIn {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let service = Arc::new(Mutex::new(Service {
             refresh_delay: std::time::Duration::ZERO,
+            exchange_hold: None,
             app_name: app_name.to_owned(),
             base: base.clone(),
             person: Person::Approves,

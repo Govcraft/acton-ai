@@ -11,13 +11,20 @@ Complete API reference for `Conversation`, `ConversationBuilder`, `ChatConfig`, 
 ### `DEFAULT_SYSTEM_PROMPT`
 
 ```rust
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant with access to various tools. \
-Use tools when appropriate to help the user. \
-When the user wants to end the conversation (says goodbye, bye, quit, exit, etc.), \
-use the exit_conversation tool.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant in a terminal. You have tools. Use them correctly. ...";
 ```
 
-The default system prompt used by `Conversation::run_chat()` when no system prompt has been set. It instructs the LLM to use tools and detect when the user wants to exit.
+The default system prompt used by `Conversation::run_chat()` and by `acton-ai chat` when no system prompt has been set. It gives the model a short list of rules for using tools, and names three tools: `list_skills`, `activate_skill` and `exit_conversation`. The constant is the prompt as it reads when all three are offered.
+
+A request is never told about a tool it is not offered. When a system prompt holds this text, the lines about a tool the request does not offer are left out of what is sent, and the remaining rules are numbered without a gap. This happens where the request is put together, so it applies to `chat`, `chat -m`, jobs, `run_chat` and a conversation of your own that set `.system(DEFAULT_SYSTEM_PROMPT)`. Text before or after the default is kept. A system prompt of your own is sent as you wrote it.
+
+### `default_system_prompt`
+
+```rust
+pub fn default_system_prompt(tools: DefaultPromptTools) -> String
+```
+
+The default prompt for a given set of offered tools. `DefaultPromptTools::all()` gives `DEFAULT_SYSTEM_PROMPT`; `DefaultPromptTools::offered(names)` reads the three flags off a list of tool names.
 
 ---
 

@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_reactive::prelude::{ActorHandleInterface, SupervisedChild};
+use futures::future::join_all;
+
+use acton_reactive::prelude::{ActorHandleInterface, SupervisedChild, SupervisorHandle};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as RmcpTool};
 use serde_json::{Map, Value};
 
@@ -289,9 +291,46 @@ pub struct McpTools {
     configs: BTreeMap<String, ToolConfig>,
     executors: BTreeMap<String, Arc<BoxedToolExecutor>>,
     servers: BTreeMap<String, SupervisedChild>,
+    /// The actor that supervises the servers, once they are up.
+    supervisor: Option<SupervisorHandle>,
 }
 
 impl McpTools {
+    /// Records the actor that supervises the servers, which is what stops
+    /// them in order.
+    pub(crate) fn supervised_by(&mut self, supervisor: SupervisorHandle) {
+        self.supervisor = Some(supervisor);
+    }
+
+    /// Stops every server, and then their supervisor.
+    ///
+    /// In that order, and each server through the supervisor. A child tells
+    /// its supervisor when it has stopped. Stopped together with everything
+    /// else, the supervisor closes its mailbox first and each server's last
+    /// word arrives at a closed mailbox, which the framework reports as a
+    /// failed delivery at the end of a run that went well. Taken out of
+    /// supervision one by one, each has stopped, and has been heard, before
+    /// the supervisor goes.
+    ///
+    /// [`ActonAI::shutdown`](crate::ActonAI::shutdown) does this. Call it
+    /// before `shutdown_all` when the servers were launched on a runtime of
+    /// your own. Calling it again does nothing.
+    pub async fn stop(&self) {
+        let Some(supervisor) = &self.supervisor else {
+            return;
+        };
+        // Stopped already, by an earlier call: a second word to a
+        // supervisor that has gone would be the failed delivery itself.
+        if self
+            .servers
+            .values()
+            .all(|server| server.current().is_none())
+        {
+            return;
+        }
+        stop_in_order(supervisor, self.servers.values()).await;
+    }
+
     /// Creates an empty registry.
     #[must_use]
     pub fn new() -> Self {
@@ -370,6 +409,49 @@ impl McpTools {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.configs.is_empty()
+    }
+}
+
+/// How long the servers and their supervisor are given to stop in order.
+///
+/// A server stops when its actor has let go of its connection, and one that
+/// is stuck there must not keep a person from leaving. When the limit
+/// passes, whatever has not stopped is left to the shutdown of everything
+/// else, which has a limit of its own.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+/// Stops `servers`, each through `supervisor`, and then the supervisor.
+///
+/// A server that is already down, or was never registered, has nothing left
+/// to say, and a supervisor that has stopped has nobody left to hear it.
+pub(crate) async fn stop_in_order<'a>(
+    supervisor: &SupervisorHandle,
+    servers: impl IntoIterator<Item = &'a SupervisedChild>,
+) {
+    stop_in_order_within(STOP_LIMIT, supervisor, servers).await;
+}
+
+/// [`stop_in_order`] with the limit given. The servers stop side by side,
+/// so the slowest one sets the time, not their number.
+async fn stop_in_order_within<'a>(
+    limit: Duration,
+    supervisor: &SupervisorHandle,
+    servers: impl IntoIterator<Item = &'a SupervisedChild>,
+) {
+    let stopping = async {
+        join_all(
+            servers
+                .into_iter()
+                .map(|server| supervisor.unsupervise(server.ern())),
+        )
+        .await;
+        let _ = supervisor.stop().await;
+    };
+    if tokio::time::timeout(limit, stopping).await.is_err() {
+        tracing::warn!(
+            limit_ms = limit.as_millis(),
+            "an MCP server did not stop in time; carrying on without waiting for it"
+        );
     }
 }
 
@@ -546,5 +628,57 @@ mod tests {
         assert!(tools.is_empty());
         assert_eq!(tools.len(), 0);
         assert!(tools.get_config("anything").is_none());
+    }
+
+    /// A server whose actor never finishes stopping.
+    #[acton_reactive::prelude::acton_actor]
+    struct Stuck;
+
+    /// One server stops and one never does. The stop gives up at its limit
+    /// and returns, so whoever asked can carry on and leave.
+    #[tokio::test]
+    async fn a_server_that_never_stops_holds_the_stop_up_only_to_its_limit() {
+        use crate::actor_host::ActorHost;
+        use acton_reactive::prelude::{ActorConfig, Idle, ManagedActor};
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let supervisor = crate::mcp::launch::spawn_mcp_supervisor(&mut runtime)
+            .await
+            .expect("a supervisor");
+        let child = |name: &str| {
+            ActorConfig::for_supervised_child(name, supervisor.clone(), Some(runtime.broker()))
+                .expect("a name")
+        };
+        let stuck = supervisor
+            .supervise_with::<Stuck, _>(
+                &runtime,
+                child("mcp-stuck"),
+                |actor: &mut ManagedActor<Idle, Stuck>| {
+                    actor.before_stop(|_| std::future::pending::<()>());
+                },
+            )
+            .await
+            .expect("supervised");
+        let quick = supervisor
+            .supervise_with::<Stuck, _>(
+                &runtime,
+                child("mcp-quick"),
+                |_: &mut ManagedActor<Idle, Stuck>| {},
+            )
+            .await
+            .expect("supervised");
+        let mut waiting = stuck.clone();
+        waiting.wait_running().await.expect("the stuck one runs");
+        let mut waiting = quick.clone();
+        waiting.wait_running().await.expect("the quick one runs");
+
+        let limit = Duration::from_millis(300);
+        let began = std::time::Instant::now();
+        stop_in_order_within(limit, &supervisor, [&stuck, &quick]).await;
+        let took = began.elapsed();
+
+        assert!(took >= limit, "it waited for the stuck one: {took:?}");
+        assert!(took < limit * 10, "and gave up at the limit: {took:?}");
+        assert!(quick.current().is_none(), "the other server stopped");
     }
 }

@@ -269,12 +269,16 @@ pub async fn launch_mcp_servers(
     }
 
     let supervisor = spawn_mcp_supervisor(runtime).await?;
-    let result = register_servers(runtime, &supervisor, specs, &mut tools).await;
+    let mut started = Vec::with_capacity(specs.len());
+    let result = register_servers(runtime, &supervisor, specs, &mut tools, &mut started).await;
     if let Err(error) = result {
-        // A sibling can already be receiving events when a later server fails.
-        let _ = supervisor.stop().await;
+        // A sibling can already be receiving events when a later server
+        // fails. Each is stopped before the supervisor, so its last word
+        // finds the supervisor's mailbox open.
+        super::tools::stop_in_order(&supervisor, &started).await;
         return Err(error);
     }
+    tools.supervised_by(supervisor);
     Ok(tools)
 }
 
@@ -283,10 +287,12 @@ async fn register_servers(
     supervisor: &SupervisorHandle,
     specs: &[McpServerSpec],
     tools: &mut McpTools,
+    started: &mut Vec<SupervisedChild>,
 ) -> Result<(), McpError> {
     let mut children = Vec::with_capacity(specs.len());
     for spec in specs {
         let child = spawn_mcp_server(runtime, supervisor, spec).await?;
+        started.push(child.clone());
         children.push(child);
     }
 

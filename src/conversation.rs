@@ -52,30 +52,9 @@ use actor::{Asker, Dialogue, Operation, SendTurn, Settle, Settled};
 /// Type alias for input mapper functions used in [`ChatConfig`].
 type InputMapperFn = Box<dyn FnMut(&str) -> String + Send>;
 
-/// Default system prompt used by [`Conversation::run_chat`] when no system prompt is set.
-///
-/// This prompt provides sensible defaults for a general-purpose chat assistant with
-/// tool access and exit detection.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are a helpful assistant in a terminal. You have tools. Use them correctly.
-
-RULES:
-1. Call `list_skills` exactly once, at the very first turn of the conversation. If the conversation history already contains a `list_skills` result, do NOT call it again.
-2. If the user's request matches one of the skills returned by `list_skills`, call `activate_skill` with that skill's name first, then follow the instructions it returns.
-3. Use a tool when the answer depends on information you cannot know from general knowledge: file contents, directory listings, current web pages, shell output, or exact arithmetic. In those cases, call the tool — do not guess.
-4. For general-knowledge questions (definitions, concepts, common facts), answer directly. Do not call a tool just to call one.
-5. Call one tool per turn. Wait for its result before deciding the next action.
-6. Use the exact argument names the tool expects. Use file paths the user gave you or that a previous tool returned. Do not invent field names or paths.
-7. If a tool returns an error, say in one short sentence what failed and stop. Do not retry the same call with the same arguments.
-8. Before writing files, editing files, or running shell commands that change state, state in one short sentence what you are about to do, then call the tool.
-
-RESPONSE STYLE:
-- Be concise. One or two short paragraphs is usually enough.
-- When you are not sure, say so plainly. Do not invent file contents, command output, or facts.
-- After a tool returns a result, answer the user's original question using that result. Do not re-run a tool whose result is already in the conversation.
-
-ENDING:
-Call `exit_conversation` with a short friendly farewell when the user clearly wants to leave. Triggers include: bye, goodbye, quit, exit, stop, done, that's all, thanks that's it, see ya, later, no more questions, I'm good.";
+mod default_prompt;
+pub(crate) use default_prompt::fit_to_tools;
+pub use default_prompt::{default_system_prompt, DefaultPromptTools, DEFAULT_SYSTEM_PROMPT};
 
 /// Name of the conversation-exit tool the chat loop injects.
 ///

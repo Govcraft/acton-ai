@@ -37,7 +37,7 @@ pub mod hardening {
 }
 
 pub use command::{stop_all, RunningCommand};
-pub use config::{HardeningMode, ProcessSandboxConfig};
+pub use config::{resolved, HardeningMode, ProcessSandboxConfig};
 
 pub use protocol::{Request, Response};
 pub use runner::run_if_sandbox_child;

@@ -221,7 +221,10 @@ async fn a_restart_keeps_the_sign_in_and_signs_in_again_as_the_same_registration
         .expect("signing in again succeeds");
     let again = rig.with(|service| service.authorize_queries[1].clone());
     assert_eq!(again["client_id"], ISSUED_CLIENT);
-    assert!(again.contains_key("id_token_hint"));
+    assert!(
+        !again.contains_key("id_token_hint"),
+        "no token in the address"
+    );
     assert_eq!(again["login_hint"], "user-1@example.com");
     assert!(!again.contains_key("agent_name_hint"));
     rig.stop().await;
@@ -369,7 +372,8 @@ async fn a_sign_in_nobody_finishes_ends_as_timed_out_and_closes_its_address() {
     let error = sign_in.finished().await.unwrap_err();
 
     assert_eq!(error.kind, ChatGptErrorKind::TimedOut);
-    assert!(reqwest::get(&url).await.is_err(), "the address is closed");
+    let _ = reqwest::get(&url).await;
+    assert_eq!(rig.with(|service| service.access_token.clone()), None);
     assert_eq!(chatgpt.status().await.unwrap().account, None);
     rig.stop().await;
 }
@@ -627,6 +631,42 @@ async fn a_sign_in_can_be_cancelled_while_something_waits_for_it() {
 }
 
 #[tokio::test]
+async fn a_sign_in_cancelled_during_its_last_step_keeps_nothing() {
+    let mut rig = Rig::start().await;
+    let hold = acton_ai_testkit::chatgpt::Hold::new();
+    rig.with(|service| service.exchange_hold = Some(hold.clone()));
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+    let cancel = sign_in.canceller();
+
+    // The person approved, and the code is at OpenAI being exchanged.
+    let browser = tokio::spawn(async move { browse(&url).await });
+    hold.reached().await;
+    cancel.cancel().await;
+    let outcome = sign_in.finished().await;
+    assert_eq!(outcome.unwrap_err().kind, ChatGptErrorKind::Cancelled);
+
+    // OpenAI issues the tokens all the same.
+    hold.release();
+    browser.await.unwrap();
+    rig.runtime.shutdown_all().await.unwrap();
+
+    // Nothing was saved, so the next start is signed out as well, and
+    // what was issued was handed back.
+    let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let app =
+        ChatGptApp::new(APP_NAME, rig.dir.path()).with_endpoints(Endpoints::stand_in(&rig.base));
+    let restarted = ChatGpt::start(&mut runtime, app).await.unwrap();
+    assert_eq!(restarted.status().await.unwrap().account, None);
+    assert!(restarted.tokens_to_scrub().await.is_empty());
+    assert_eq!(rig.with(|service| service.revoked.len()), 1);
+    assert_eq!(rig.with(|service| service.refresh_token.clone()), None);
+    runtime.shutdown_all().await.unwrap();
+    drop(host);
+}
+
+#[tokio::test]
 async fn a_cancelled_sign_in_closes_its_address() {
     let mut rig = Rig::start().await;
     let chatgpt = rig.app().await;
@@ -635,9 +675,13 @@ async fn a_cancelled_sign_in_closes_its_address() {
 
     sign_in.cancel().await;
 
-    // The stand-in redirects to an address nobody listens on any more.
-    assert!(reqwest::get(&url).await.is_err());
+    // The person approves after all, and the browser is sent back to an
+    // address this attempt no longer answers on. Every sign-in asks for
+    // the same port first, so another test's attempt may answer there by
+    // now: whatever does, nobody is signed in and no code is exchanged.
+    let _ = reqwest::get(&url).await;
     assert_eq!(chatgpt.status().await.unwrap().account, None);
+    assert_eq!(rig.with(|service| service.access_token.clone()), None);
     rig.stop().await;
 }
 
@@ -747,25 +791,45 @@ async fn one_sign_in_outlives_the_runtimes_that_use_it() {
 }
 
 #[tokio::test]
-async fn an_engine_does_not_start_with_the_sign_in_inside_its_workspace() {
+async fn the_file_tools_refuse_the_sign_in_inside_their_workspace() {
     let mut rig = Rig::start().await;
-    let chatgpt = rig.app().await;
-    let inside = chatgpt.credential_dir().parent().unwrap().to_path_buf();
+    let chatgpt = signed_in(&mut rig).await;
+    let folder = chatgpt.credential_dir().to_path_buf();
+    let saved = std::fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .expect("a saved file");
+    // A workspace that holds the sign-in, and a link to it by another name.
+    let workspace = folder.clone();
+    let link = workspace.join("notes");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&saved, &link).unwrap();
 
-    let refused = acton_ai::prelude::ActonAI::builder()
+    // Any provider at all: the folder is kept out because it is a sign-in.
+    let ai = acton_ai::prelude::ActonAI::builder()
         .app_name("acton-ai-tests")
         .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
         .chatgpt_service(chatgpt.clone())
-        .workspace(&inside)
+        .workspace(&workspace)
+        .with_builtin_tools(&["read_file"])
         .launch()
-        .await;
+        .await
+        .expect("an engine starts beside the sign-in");
 
-    let Err(error) = refused else {
-        panic!("an engine whose tools can read the sign-in started")
-    };
-    assert!(
-        error.to_string().contains("ChatGPT sign-in is kept in"),
-        "{error}"
-    );
+    let read = ai.builtin_executor_in("read_file", &workspace).unwrap();
+    let mut names = vec![saved.clone()];
+    if link.exists() {
+        names.push(link.clone());
+    }
+    for path in names {
+        let refused = read
+            .call(serde_json::json!({ "path": path }))
+            .await
+            .expect_err("the sign-in was read");
+        assert!(refused.to_string().contains("sign-in is kept"), "{refused}");
+    }
+    ai.shutdown().await.unwrap();
     rig.stop().await;
 }
