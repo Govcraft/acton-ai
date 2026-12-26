@@ -59,6 +59,10 @@ pub struct Trust {
     pub workspace: PathBuf,
     /// What happens to a call nobody approved in writing.
     pub approval: ApprovalMode,
+    /// Whether somebody named that mode, with the flag or in the
+    /// configuration. A `deny` that is only this run's default leaves the
+    /// tools that were approved in writing running.
+    pub approval_named: bool,
     /// Whether `AGENTS.md` files join the system prompt.
     pub agents_md: bool,
     /// Tool names the operator approved for this run, beyond the config's
@@ -113,18 +117,17 @@ impl Trust {
             )));
         }
 
-        let approval = args
-            .approval
-            .or_else(|| cli.and_then(|cli| cli.approval))
-            .unwrap_or(if interactive {
-                ApprovalMode::Ask
-            } else {
-                ApprovalMode::Deny
-            });
+        let named = args.approval.or_else(|| cli.and_then(|cli| cli.approval));
+        let approval = named.unwrap_or(if interactive {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::Deny
+        });
 
         Ok(Self {
             workspace,
             approval,
+            approval_named: named.is_some(),
             agents_md: cli.and_then(|cli| cli.agents_md).unwrap_or(true),
             preapproved: Vec::new(),
             only_preapproved: false,
@@ -167,19 +170,27 @@ impl Trust {
     /// prompt loop keeps its no-policy fast path: the mode is `auto`, the
     /// config carries an allowlist and every call that reaches the hook has
     /// therefore already been approved in writing, or the run offers only
-    /// tools its definition approved. A run whose mode can change keeps its
-    /// approvals in `auto` too, where they approve every call until the
-    /// mode is changed.
+    /// tools its definition approved. Two runs keep their approvals all the
+    /// same: one whose mode can change, and one that was told to refuse,
+    /// which comes before any list.
     #[must_use]
     pub fn approvals(&self, config_has_allowlist: bool) -> Option<Approvals> {
-        let never_asks = self.approval == ApprovalMode::Auto && !self.adjustable;
-        if never_asks || config_has_allowlist || self.only_preapproved {
+        let told_to_refuse = self.approval_named && self.approval == ApprovalMode::Deny;
+        let nothing_to_ask =
+            self.approval == ApprovalMode::Auto || config_has_allowlist || self.only_preapproved;
+        if nothing_to_ask && !told_to_refuse && !self.adjustable {
             return None;
         }
-        Some(Approvals::new(ApprovalRules {
-            mode: self.approval,
-            preapproved: self.preapproved.clone(),
-        }))
+        Some(if self.approval_named {
+            Approvals::new(ApprovalRules {
+                mode: self.approval,
+                preapproved: self.preapproved.clone(),
+            })
+        } else if self.approval == ApprovalMode::Deny {
+            Approvals::refusing_by_default(self.preapproved.iter().cloned())
+        } else {
+            Approvals::as_configured()
+        })
     }
 }
 
@@ -195,6 +206,7 @@ mod tests {
         Trust {
             workspace: PathBuf::from("/"),
             approval: mode,
+            approval_named: false,
             agents_md: true,
             preapproved: Vec::new(),
             only_preapproved: false,
@@ -278,8 +290,18 @@ mod tests {
     fn a_run_whose_mode_can_change_keeps_its_approvals_while_it_is_auto() {
         let chat = trust(ApprovalMode::Auto).adjustable();
         assert!(chat.approvals(false).is_some());
-        // A written allowlist still decides everything by itself.
-        assert!(chat.approvals(true).is_none());
+        // Also with an allowlist, which a change to `deny` comes before.
+        assert!(chat.approvals(true).is_some());
+    }
+
+    #[test]
+    fn a_run_that_was_told_to_refuse_keeps_its_approvals_beside_a_list() {
+        let told = Trust {
+            approval_named: true,
+            ..trust(ApprovalMode::Deny)
+        };
+        assert!(told.approvals(true).is_some());
+        assert!(told.with_only(["bash"]).approvals(false).is_some());
     }
 
     /// The profile has to be one the sandbox accepts on the platform it is

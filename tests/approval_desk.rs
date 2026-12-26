@@ -291,6 +291,23 @@ async fn a_call_nobody_can_answer_is_refused_and_says_so() {
     app.done().await;
 }
 
+/// A call nobody could read all of never reaches the window, and the
+/// record says why it did not run.
+#[tokio::test]
+async fn a_call_too_long_to_read_is_refused_without_a_question() {
+    let mut app = App::launch("", Approvals::as_configured()).await;
+    app.approvals.staff(&app.window).await;
+    let mut long = invocation("write_file");
+    long.arguments = json!({"path": "a", "content": "x".repeat(250_000)});
+
+    let approvals = app.approvals.clone();
+    let told = refusal(tokio::spawn(async move { approvals.decide(long).await })).await;
+    assert!(told.contains("smaller calls"), "{told}");
+    assert!(app.asked.try_recv().is_err());
+    assert_eq!(app.decided().await, [(DecidedBy::TooLong, false)]);
+    app.done().await;
+}
+
 /// Another window takes over while a question is open: it is put to the
 /// new one, and the old one closing takes nothing down.
 #[tokio::test]
@@ -393,4 +410,95 @@ async fn a_question_names_the_conversation_it_is_for() {
     assert_eq!(heard_calls, calls);
     assert_eq!(heard[1].tool, "write_file");
     app.done().await;
+}
+
+/// The config's list of tools lets a call run with nobody asked, until the
+/// mode becomes `deny`. That comes first, and both ways round the desk says
+/// what decided.
+#[tokio::test]
+async fn a_deny_comes_before_the_allow_list_while_the_runtime_runs() {
+    let list = "[tool_policy]\nallow = [\"bash\"]\n";
+    let app = App::launch(list, Approvals::as_configured()).await;
+    assert_eq!(app.ai.approval_in_force(), ApprovalInForce::Allowlist);
+    let ran = app.call("bash").await.expect("decided");
+    assert_eq!(ran, ApprovalDecision::AsListed);
+
+    app.set_mode("deny").await;
+    let told = refusal(app.call("bash")).await;
+    assert!(told.contains("the approval mode refuses"), "{told}");
+    assert_eq!(
+        app.decided().await,
+        [(DecidedBy::Listed, true), (DecidedBy::Mode, false)]
+    );
+    app.done().await;
+}
+
+/// A runtime with nobody to ask refuses by default, which is not a word
+/// against the tools that were approved in writing. The settings list
+/// shows the refusal, and as a default.
+#[tokio::test]
+async fn refusing_by_default_leaves_the_listed_tools_running() {
+    let app = App::launch("", Approvals::refusing_by_default(["bash"])).await;
+    let ran = app.call("bash").await.expect("decided");
+    assert_eq!(ran, ApprovalDecision::Approve);
+    refusal(app.call("write_file")).await;
+    let settings = app.ai.list_settings().await.expect("listed");
+    let entry = settings
+        .entries
+        .iter()
+        .find(|entry| entry.key == ["cli", "approval"])
+        .expect("the approval mode");
+    assert_eq!(entry.value, Some("deny".into()));
+    assert_eq!(entry.source, SettingSource::Default);
+    app.done().await;
+
+    let written = "[cli]\napproval = \"deny\"\n";
+    let app = App::launch(written, Approvals::refusing_by_default(["bash"])).await;
+    refusal(app.call("bash")).await;
+    app.done().await;
+}
+
+/// An application that asks through its own function gets the same rule
+/// from the configuration, and so does one that asks nobody.
+#[tokio::test]
+async fn a_written_deny_comes_before_the_list_without_a_desk_too() {
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    for written in [true, false] {
+        for asks in [true, false] {
+            let server = MockServer::start(vec![
+                Round::tool_call("call_1", "write_file", json!({"path": "a", "content": "a"})),
+                Round::text("done"),
+            ])
+            .await;
+            let mode = if written { "approval = \"deny\"" } else { "" };
+            let config: ActonAIConfig = toml::from_str(&format!(
+                "default_provider = \"mock\"\n{}\n[sandbox]\nenabled = false\n\
+                 [tool_policy]\nallow = [\"write_file\"]\n[cli]\n{mode}\n",
+                server.provider_toml("mock", "mock-model")
+            ))
+            .expect("it parses");
+            let folder = tempfile::tempdir().expect("a folder");
+            let mut defaults = SafeDefaults::new(folder.path());
+            if asks {
+                defaults = defaults.ask(|_| async { ApprovalDecision::Approve });
+            }
+            let ai = ActonAI::builder()
+                .app_name("approval-list")
+                .with_safe_defaults(config, defaults)
+                .expect("the defaults apply")
+                .launch()
+                .await
+                .expect("launches");
+            let in_force = if written {
+                ApprovalInForce::ChangesRefused
+            } else {
+                ApprovalInForce::Allowlist
+            };
+            assert_eq!(ai.approval_in_force(), in_force);
+            let conversation = ai.conversation().build().await;
+            conversation.send("please").await.expect("the turn ends");
+            assert_eq!(folder.path().join("a").exists(), !written, "asks: {asks}");
+            ai.shutdown().await.expect("a clean shutdown");
+        }
+    }
 }

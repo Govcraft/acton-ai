@@ -15,7 +15,8 @@ use tokio::sync::watch;
 use super::text::{Line, Tone};
 use crate::approval::desk::Answer;
 use crate::approval::{
-    fields_text, make_safe, question_fields, question_parts, ChangeKind, ChangeRow,
+    call_parts, fields_text, make_safe, question_fields, ChangeKind, ChangeRow, Extent, Limits,
+    QuestionParts, Showing,
 };
 use crate::policy::ToolInvocation;
 
@@ -36,6 +37,8 @@ pub(super) struct Shown {
     /// Whether the rows hold every line of an edit, whole. The person has
     /// then read the change, and its result need not draw it again.
     pub whole_edit: bool,
+    /// All of the call, when the rows leave part of it out.
+    pub whole: Option<Vec<Line>>,
 }
 
 /// The call's arguments, with the change a file edit or a file write would
@@ -43,12 +46,45 @@ pub(super) struct Shown {
 /// stays.
 #[must_use]
 pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
-    let parts = question_parts(invocation);
+    let parts = parts(invocation, Extent::Short);
+    let mut rows = drawn_parts(&parts);
+    let whole = whole(invocation);
+    if whole.is_some() {
+        rows.push(Line::of(Tone::Busy, SHORTENED));
+    }
+    Shown {
+        rows,
+        whole_edit: parts
+            .change
+            .as_ref()
+            .is_some_and(|change| change.is_edit && change.whole),
+        whole,
+    }
+}
+
+/// Said under a call that the question shows only the ends of.
+const SHORTENED: &str = "This is not all of it. Ctrl+O opens the whole call.";
+
+fn parts(invocation: &ToolInvocation, extent: Extent) -> QuestionParts {
+    call_parts(
+        &invocation.tool_name,
+        &invocation.arguments,
+        extent,
+        &Limits::default(),
+    )
+}
+
+/// Every line of a call that has more than a question shows. `None` for a
+/// call the question shows whole.
+fn whole(invocation: &ToolInvocation) -> Option<Vec<Line>> {
+    let parts = parts(invocation, Extent::Whole);
+    (parts.long && parts.showing == Showing::All).then(|| drawn_parts(&parts))
+}
+
+/// The arguments, and the change under them.
+fn drawn_parts(parts: &QuestionParts) -> Vec<Line> {
     let Some(change) = &parts.change else {
-        return Shown {
-            rows: parts.fields_text().lines().map(Line::plain).collect(),
-            whole_edit: false,
-        };
+        return parts.fields_text().lines().map(Line::plain).collect();
     };
     let mut rows: Vec<Line> = if parts.fields.is_empty() {
         Vec::new()
@@ -59,10 +95,7 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     if change.looks_the_same {
         rows.push(Line::of(Tone::Busy, LOOKS_THE_SAME));
     }
-    Shown {
-        rows,
-        whole_edit: change.is_edit && change.whole,
-    }
+    rows
 }
 
 /// Said under a change whose rows cannot show the difference.
@@ -95,12 +128,15 @@ fn drawn(row: &ChangeRow) -> Line {
 pub(super) async fn ask(invocation: &ToolInvocation, mut leash: watch::Receiver<()>) -> Answer {
     let tool = make_safe(&invocation.tool_name).replace('\n', " ");
     let preview = describe(invocation);
+    let whole = whole_text(invocation);
     // Tells the reading thread to give the terminal back. Set when the call
     // is abandoned, and when this future is dropped mid-question.
     let stop = Arc::new(AtomicBool::new(false));
     let _release = StopOnDrop(Arc::clone(&stop));
     let reader = Arc::clone(&stop);
-    let mut read = tokio::task::spawn_blocking(move || read_answer(&tool, &preview, &reader));
+    let mut read = tokio::task::spawn_blocking(move || {
+        read_answer(&tool, &preview, whole.as_deref(), &reader)
+    });
 
     tokio::select! {
         biased;
@@ -192,15 +228,35 @@ fn discard_pending_input(terminal: impl std::os::fd::AsFd) {
     }
 }
 
-fn read_answer(tool: &str, preview: &str, stop: &AtomicBool) -> Answer {
+/// All of a call as text, when [`describe`] leaves part of it out.
+fn whole_text(invocation: &ToolInvocation) -> Option<String> {
+    let cut = question_fields(invocation)
+        .iter()
+        .any(|field| field.cut.is_some());
+    let parts = parts(invocation, Extent::Whole);
+    (cut && parts.showing == Showing::All).then(|| {
+        let rows: Vec<String> = drawn_parts(&parts).iter().map(Line::text).collect();
+        rows.join("\n")
+    })
+}
+
+/// The question's last line: its answers, and the key that shows the rest
+/// of a call that was shortened.
+fn choices(shortened: bool) -> &'static str {
+    if shortened {
+        "  [y] yes   [a] always this session   [n] no   [w] show the whole call  "
+    } else {
+        "  [y] yes   [a] always this session   [n] no  "
+    }
+}
+
+fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool) -> Answer {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
     let mut stderr = std::io::stderr();
     let indented = preview.replace('\n', "\n    ");
-    let _ = write!(
-        stderr,
-        "\n  Allow {tool}?\n    {indented}\n  [y] yes   [a] always this session   [n] no  "
-    );
+    let choices = choices(whole.is_some());
+    let _ = write!(stderr, "\n  Allow {tool}?\n    {indented}\n{choices}");
     let _ = stderr.flush();
 
     if crossterm::terminal::enable_raw_mode().is_err() {
@@ -229,6 +285,23 @@ fn read_answer(tool: &str, preview: &str, stop: &AtomicBool) -> Answer {
             KeyCode::Char('y' | 'Y') => break Answer::Yes,
             KeyCode::Char('a' | 'A') => break Answer::Always,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => break Answer::No,
+            KeyCode::Char('w' | 'W') if !control => {
+                let Some(whole) = whole else { continue };
+                // Raw mode would leave each line where the last one ended.
+                let _ = crossterm::terminal::disable_raw_mode();
+                let indented = whole.replace('\n', "\n    ");
+                let _ = write!(
+                    stderr,
+                    "whole call\n\n    {indented}\n\n  Allow {tool}?\n{choices}"
+                );
+                let _ = stderr.flush();
+                if crossterm::terminal::enable_raw_mode().is_err() {
+                    let _ = writeln!(stderr, "no (cannot read the terminal)");
+                    return Answer::No;
+                }
+                // Only a key pressed after all of it was shown answers.
+                discard_typed_ahead();
+            }
             _ => {}
         }
     };
@@ -271,7 +344,9 @@ mod tests {
 
     #[test]
     fn an_edit_is_asked_about_as_the_lines_that_go_and_come() {
-        let Shown { rows, whole_edit } = rows(&call(
+        let Shown {
+            rows, whole_edit, ..
+        } = rows(&call(
             "edit_file",
             json!({
                 "path": "src/calc.py",
@@ -384,10 +459,10 @@ mod tests {
             ))
             .rows,
         );
-        assert_eq!(rows.len(), 1 + CHANGE_ROWS + 1);
+        assert_eq!(rows.len(), 1 + CHANGE_ROWS + 2);
         assert_eq!(rows[1], "+ line 1");
         assert_eq!(rows[61], "[... 120 of 200 lines not shown ...]");
-        assert_eq!(rows.last().map(String::as_str), Some("+ line 200"));
+        assert_eq!(rows[rows.len() - 2..], ["+ line 200", SHORTENED]);
     }
 
     #[test]
@@ -507,5 +582,23 @@ mod tests {
             describe(&call("get_context_remaining", json!({}))),
             "(no arguments)"
         );
+    }
+
+    #[test]
+    fn the_classic_prompt_offers_the_whole_call_only_when_it_was_shortened() {
+        let short = call("edit_file", json!({ "path": "a", "old_string": "x" }));
+        assert_eq!(whole_text(&short), None);
+
+        let long = format!("{} middle {}", "a".repeat(3_000), "b".repeat(3_000));
+        let long = call(
+            "edit_file",
+            json!({
+                "path": "a", "old_string": "x", "new_string": long
+            }),
+        );
+        assert!(!describe(&long).contains("middle"));
+        let whole = whole_text(&long).expect("it was shortened");
+        assert!(whole.contains("- x\n") && whole.contains(" middle "));
+        assert!(choices(true).contains("[w]") && !choices(false).contains("[w]"));
     }
 }

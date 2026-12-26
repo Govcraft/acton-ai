@@ -329,7 +329,7 @@ The sandbox runs each shell command and file write in a second copy of your prog
 
 It applies the configuration, sets the workspace, turns on `safe_defaults::default_sandbox()` when the file has no `[sandbox]` section and no sandbox was set on the builder before (on Unix), and adds the built-in tools. Without `ask`, a call that can change something is refused and the model is told why. `approve_everything()` lets every call run, and `builtin_tools([...])` offers only the named tools.
 
-Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. With a list in force the hook from `ask` is left out, also when it would have refused: a file with `[cli] approval = "deny"` and an `allow` list still runs the listed tools. A front end that wants the last word gives its hook to `.on_tool_approval(..)`, which is always installed and is asked about every call the list lets through. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
+Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. With a list in force the hook from `ask` is left out, also when it would have refused. An `approval = "deny"` under `[cli]` comes before the list all the same: every call that can change something is refused. A front end that wants the last word gives its hook to `.on_tool_approval(..)`, which is always installed and is asked about every call the list lets through. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
 
 ### Asking about a call
 
@@ -337,7 +337,7 @@ The hook from `ask` is given every call. `acton_ai::approval` has the parts that
 
 - `needs_approval(tool_name)` is false only for tools that read, compute, or talk to the runtime itself.
 - `question_parts(&call)` returns every argument as a labelled field, the ones that say what the call does first, such as `command` and `path`. For a file edit or a file write it also returns the change as rows that are removed, added or kept. The texts are compared as the model sent them, and each row is then made safe to show: control characters, direction marks, characters with no width and tag characters are replaced with `�`. A long value keeps its start and its end and says how much is missing. `Change::whole` says whether the person saw every line. `Change::replaces_file` is set for a file write: the rows are the whole new content and whatever the file holds now goes, so say that beside the rows.
-- `QuestionParts::showing` says whether that is all of the call: `All`, `Shortened`, or `TooLong { bytes }` for a call that cannot be shown in full at all. An application that lets nobody allow what they cannot read refuses the last one.
+- `QuestionParts::showing` says whether that is all of the call: `All`, `Shortened`, or `TooLong { bytes }` for a call that cannot be shown in full at all. Refuse the last one before asking anyone: `too_long_to_ask(name, &arguments, &limits)` gives the reason to deny it with, and `None` for every other call.
 - `call_parts(name, &arguments, extent, &limits)` gives the same parts for any call, waiting, finished or read back from a saved conversation. `Extent::Whole` gives all of it, and `Limits` says where `Extent::Short` cuts. What is cut is there as data too, in `Field::cut` and `ChangeRow::cut`, for an application with its own words for it.
 - `Change::added` and `Change::removed` count the lines, those left out among them. `Change::looks_the_same` is set when a line that goes and a line that comes read the same on screen and differ in a tab, a space at the end or a line break.
 - `headline(&arguments)` returns the argument that says what a call does, and `outcome(&arguments, success, summary, output)` what came of it: an exit code, lines added and removed, matches found. Both are data, and the words are yours.
@@ -366,12 +366,15 @@ approvals.staff_while(&window, leash).await;
 ```
 
 - **The mode** is `[cli] approval` from the configuration: `ask`, `auto` or `deny`. A change made with `runtime.change_settings(..)` counts for the calls that come after it. `Approvals::new(ApprovalRules::new(mode))` starts with a mode of the program's own instead.
+- **Too long to read.** A call that needs a yes and has more than 200,000 bytes of arguments is refused without a question. `CallAnswered::by` is then `DecidedBy::TooLong`.
 - **Stricter than the mode.** `never_unasked()` asks where the mode is `auto`. `ask_each_time(tool)` asks about every call of one tool, with no "always". Nothing makes the desk looser than the mode.
 - **A question** arrives as a `Question` message. Its `invocation` says which conversation and which turn the call came from. Answer with `Answered { ticket, answer }` through the reply envelope. Take the question down when its `leash` closes: the turn was cancelled.
 - **Nobody there.** `staff_while` names the actor that answers until `open` is dropped. Then the open question, the calls behind it and every later one are refused, and the model is told that nobody could be asked, not that the person said no.
 - **Who decided** each call is broadcast as `CallAnswered`, before the call runs.
 
-"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force there is no desk, and `runtime.approvals()` returns `None`.
+"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force, the listed tools run without a question under `ask` and `auto`. Under `deny` they are refused too.
+
+For a run with nobody to ask, use `Approvals::refusing_by_default(tools)`. Where the configuration names no mode, it refuses every call that can change something except those by `tools`, or by the allow list. A `deny` that the configuration names, or that you give to `Approvals::new`, refuses those as well.
 
 ## Built-in tools
 

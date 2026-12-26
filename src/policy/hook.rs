@@ -96,6 +96,11 @@ pub enum ApprovalDecision {
         /// The arguments to run instead.
         arguments: serde_json::Value,
     },
+    /// Run the tool as the rules admitted it: nobody was asked, because the
+    /// operator named the tool in the policy's `allow` list.
+    ///
+    /// The call is recorded as the rules' decision and not the hook's.
+    AsListed,
     /// Do not run the tool. The reason is fed back to the model.
     ///
     /// When a person was asked and said no, answer with

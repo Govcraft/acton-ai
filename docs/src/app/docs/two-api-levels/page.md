@@ -86,6 +86,7 @@ The low-level API gives you direct access to the actor primitives. Use it when y
 | `LLMProvider` | LLM API client actor. Handles rate limiting, retries, streaming. |
 | `MemoryStore` | Persistent conversation storage and semantic memory retrieval actor. |
 | `FactStore` | Actor that keeps the facts of project memory, which several applications share. |
+| `ProjectMemory` | Actor that knows what one chat's model was told of those facts, and what changed since. |
 | `LLMRequest` / `LLMStreamToken` / etc. | The raw messages that flow between actors. |
 
 ### A complete low-level example
