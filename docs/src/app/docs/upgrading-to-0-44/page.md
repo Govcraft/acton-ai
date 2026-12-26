@@ -61,6 +61,16 @@ Programs that share a database share its claims, because the locks are in `sessi
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
 
+## What a turn took
+
+New in `acton_ai::record`, each read from a turn's `RunRecord` as plain data, so an application shows it in its own words:
+
+- `TurnReceipt`: the models that answered, the tool calls with who decided them, the tokens, the cost and the web pages the turn drew on.
+- `ContextFigures`: how full the model's window was, what the last request carried and what the model no longer has.
+- `Setup`: the system prompt, tools, model, sampling and answer format a turn was made with, named by one code. `Setup::changed_since` says which of them differ from an earlier turn.
+
+`UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.
+
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
