@@ -198,6 +198,12 @@ pub(crate) struct ActonAIInner {
     /// The environment variables that hold this runtime's provider API
     /// keys. Shell commands the model writes do not inherit them.
     pub(crate) withheld_env: Vec<String>,
+    /// Folders no builtin may read or change, wherever they lie: where a
+    /// sign-in is kept.
+    pub(crate) kept_out: Vec<PathBuf>,
+    /// Whether nothing but a person keeps a shell command out of the
+    /// sign-in, so that each one must be asked about.
+    pub(crate) shell_needs_asking: bool,
     /// Default `max_tool_rounds` seeded into every new `PromptBuilder`.
     ///
     /// Resolved at launch from the cascade:
@@ -1388,7 +1394,13 @@ impl ActonAI {
     pub fn builtin_executor(&self, name: &str) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let executor = match self.shell_without_keys(name, None) {
+        let kept_out = &self.inner.kept_out;
+        let confined = if kept_out.is_empty() {
+            None
+        } else {
+            crate::tools::builtins::confined_executor(name, None, kept_out)
+        };
+        let executor = match self.shell_without_keys(name, None).or(confined) {
             Some(shell) => Arc::new(shell),
             None => builtins.get_executor(name)?,
         };
@@ -1429,10 +1441,9 @@ impl ActonAI {
     ) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let executor = match self
-            .shell_without_keys(name, Some(root))
-            .or_else(|| crate::tools::builtins::scoped_executor(name, root))
-        {
+        let executor = match self.shell_without_keys(name, Some(root)).or_else(|| {
+            crate::tools::builtins::confined_executor(name, Some(root), &self.inner.kept_out)
+        }) {
             Some(scoped) => Arc::new(scoped),
             None => builtins.get_executor(name)?,
         };
@@ -1465,6 +1476,7 @@ impl ActonAI {
             return None;
         }
         let shell = crate::tools::builtins::BashTool::new()
+            .with_kept_out(self.inner.kept_out.clone())
             .without_env(self.inner.withheld_env.iter().cloned());
         Some(Box::new(match root {
             Some(root) => shell.with_root(root.to_path_buf()),
@@ -1479,6 +1491,16 @@ impl ActonAI {
     #[must_use]
     pub fn mcp(&self) -> Option<&crate::mcp::McpTools> {
         self.inner.mcp.as_ref()
+    }
+
+    /// Whether a person must be asked about every shell command, because
+    /// nothing else keeps one out of a sign-in kept inside the folder the
+    /// tools work in. True only after a launch that was given
+    /// [`ActonAIBuilder::shell_asked_each_time`]. A front end then offers
+    /// no "always allow" for the shell.
+    #[must_use]
+    pub fn shell_needs_asking(&self) -> bool {
+        self.inner.shell_needs_asking
     }
 
     /// Returns whether built-in tools are enabled.
@@ -1899,6 +1921,11 @@ impl ActonAI {
         ) {
             crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
         }
+        // The MCP servers stop before their supervisor, each through it, so
+        // none reports its end to a mailbox that has closed.
+        if let Some(mcp) = self.inner.mcp.as_ref() {
+            mcp.stop().await;
+        }
         // A turn that has just answered is still stopping, and the turn
         // supervisor tidies up after it with a message to itself. That
         // message must not find the supervisor's mailbox closed.
@@ -2133,6 +2160,10 @@ pub struct ActonAIBuilder {
     /// because whether anyone is asked depends on the tool policy that
     /// wins, and a later builder call can still change which one does.
     pub(crate) safe_approval: Option<crate::safe_defaults::Approval>,
+    /// The host's word that a person is asked about every shell command.
+    shell_asked_each_time: bool,
+    /// Folders no builtin may read or change.
+    kept_out: Vec<PathBuf>,
     /// Audit settings set programmatically with [`audit`](Self::audit).
     audit: Option<crate::audit::AuditConfig>,
     /// The `[audit]` section, used only when the builder sets none.
@@ -2887,6 +2918,43 @@ impl ActonAIBuilder {
         H: crate::policy::ApprovalHookFn + 'static,
     {
         self.tool_approval_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Keeps every built-in tool out of `folder`, wherever it lies and
+    /// whether or not it exists yet: a credential store, say.
+    ///
+    /// The file tools refuse it by where a path really leads, so a link
+    /// into it is refused too, and searches do not enter it. The sandboxed
+    /// shell is given everything around it and not the folder itself; see
+    /// [`shell_asked_each_time`](Self::shell_asked_each_time) for a system
+    /// where the sandbox cannot do that.
+    ///
+    /// The folder of [`chatgpt`](Self::chatgpt) and of
+    /// [`chatgpt_service`](Self::chatgpt_service) is kept out without
+    /// asking, on every run, whichever provider the run uses. Tools that
+    /// run outside the sandbox (an MCP server, a tool of your own) are not
+    /// covered.
+    #[must_use]
+    pub fn keep_tools_out_of(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.kept_out.push(folder.into());
+        self
+    }
+
+    /// The host's word that a person is asked about every shell command,
+    /// one at a time, with no way to approve the rest in advance.
+    ///
+    /// It matters in one case: a folder the tools are
+    /// [kept out of](Self::keep_tools_out_of), such as a ChatGPT sign-in,
+    /// lies inside the folder they work in, as in a session started in the
+    /// home folder, and the sandbox is off or cannot confine a process on
+    /// this system. A shell command can then read it, and a launch is
+    /// refused unless this is set. A person reading each command is not a
+    /// guarantee; the sandbox is. [`ActonAI::shell_needs_asking`] says
+    /// whether the launch came to rely on it.
+    #[must_use]
+    pub const fn shell_asked_each_time(mut self, asked: bool) -> Self {
+        self.shell_asked_each_time = asked;
         self
     }
 
@@ -4126,6 +4194,20 @@ impl ActonAIBuilder {
         // One sign-in serves every ChatGPT provider. Its client is built
         // here, where a base URL the token may not be sent to stops the
         // launch, and is then owned by its provider like a supplied one.
+        // The folder is kept from the tools whether or not a provider uses
+        // the sign-in on this run.
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        let sign_in_folder: Option<PathBuf> = self
+            .chatgpt_service
+            .as_ref()
+            .map(|service| service.credential_dir().to_path_buf())
+            .or_else(|| {
+                self.chatgpt
+                    .as_ref()
+                    .map(|app| app.credential_dir().to_path_buf())
+            });
+        #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+        let sign_in_folder: Option<PathBuf> = None;
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt = {
             let service = match (self.chatgpt_service.take(), self.chatgpt.take()) {
@@ -4205,26 +4287,24 @@ impl ActonAIBuilder {
             }
         };
 
-        // The agent's tools read and write inside the workspace. A sign-in
-        // kept there is a sign-in the model can be talked into reading.
-        #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        if let Some(credentials) = chatgpt
-            .as_ref()
-            .map(crate::chatgpt::ChatGpt::credential_dir)
-        {
+        // No tool may read the folder a sign-in is kept in. The file tools
+        // refuse it by name, and the sandbox grants its child everything
+        // around it. Whether that holds here is checked below, once there
+        // is a sandbox to ask.
+        let mut kept_out = std::mem::take(&mut self.kept_out);
+        kept_out.extend(sign_in_folder);
+        kept_out.sort();
+        kept_out.dedup();
+        let within_reach = {
             let reach = tool_reach(workspace.as_deref());
-            if let Some(root) = reaches(&reach, credentials) {
-                return Err(ActonAIError::configuration(
-                    "workspace",
-                    format!(
-                        "the ChatGPT sign-in is kept in '{}', which is inside '{}', where the \
-                         agent's tools can read files; start in a project's own folder, or \
-                         keep the sign-in somewhere else",
-                        credentials.display(),
-                        root.display()
-                    ),
-                ));
-            }
+            // One that does not exist holds nothing a command could read.
+            kept_out
+                .iter()
+                .filter(|folder| folder.is_dir())
+                .find_map(|folder| reaches(&reach, folder).map(|root| (folder.clone(), root)))
+        };
+        if let SandboxMode::Process(cfg) = &mut self.sandbox_mode {
+            cfg.kept_out_paths.extend(kept_out.iter().cloned());
         }
 
         // Initialize sandbox if configured.
@@ -4273,6 +4353,66 @@ impl ActonAIBuilder {
                         reason: e.to_string(),
                     })
                 })?)
+            }
+        };
+
+        // A sign-in inside what the shell is given: the sandbox has to keep
+        // the shell out of it, and here it is asked whether it does. Where
+        // it does not, only a person reading each command is left.
+        let announcer = Announcer::new(self.launch_reporter.take());
+        let has_shell = builtins
+            .as_ref()
+            .is_some_and(|builtins| builtins.get_config("bash").is_some());
+        let shell_needs_asking = match &within_reach {
+            Some((folder, root)) if has_shell => {
+                let held = match &sandbox_factory {
+                    Some(factory) => shell_is_kept_out(factory, workspace.as_deref(), folder).await,
+                    None => false,
+                };
+                if !held && !self.shell_asked_each_time {
+                    return Err(ActonAIError::configuration(
+                        "sandbox",
+                        format!(
+                            "a sign-in is kept in '{}', inside '{}', and nothing here \
+                             keeps a shell command out of it: the sandbox is off or cannot \
+                             confine a process on this system, and commands run without \
+                             being asked about. Turn the sandbox on, ask before each command, \
+                             or start in a project's own folder",
+                            folder.display(),
+                            root.display()
+                        ),
+                    ));
+                }
+                if held {
+                    announcer.safeguard(&format!(
+                        "A sign-in is kept inside this folder, so commands cannot create or \
+                         list entries directly in '{}' or the folders between it and the \
+                         sign-in. Start in a project folder to work without that limit.",
+                        root.display()
+                    ));
+                } else {
+                    announcer.safeguard(
+                        "A sign-in is kept inside this folder and the sandbox does not keep \
+                         commands out of it here, so every shell command will be asked about.",
+                    );
+                }
+                !held
+            }
+            _ => {
+                // Outside the workspace the sandbox keeps commands away
+                // from it. Without one, nothing does, anywhere.
+                let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
+                if has_shell
+                    && sign_in_exists
+                    && sandbox_factory.is_none()
+                    && !self.shell_asked_each_time
+                {
+                    announcer.safeguard(
+                        "The sandbox is off and commands run without being asked about: a \
+                         shell command can read any file you can, a saved sign-in included.",
+                    );
+                }
+                false
             }
         };
 
@@ -4351,7 +4491,6 @@ impl ActonAIBuilder {
         // its configuration asks for one with `inherit_env`. The names go
         // into its configuration, which its connector keeps, so a server
         // the supervisor restarts loses the same ones.
-        let announcer = Announcer::new(self.launch_reporter.take());
         let mut mcp_launch_notices: HashMap<String, Vec<String>> = HashMap::new();
         let mut mcp_names: Vec<String> = self.mcp_servers.keys().cloned().collect();
         mcp_names.sort();
@@ -4593,6 +4732,8 @@ impl ActonAIBuilder {
                 sandbox_config,
                 workspace,
                 withheld_env,
+                kept_out,
+                shell_needs_asking,
                 default_max_tool_rounds,
                 default_max_repeated_rounds,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
@@ -5132,9 +5273,47 @@ fn validate_budget_coverage(
     ))
 }
 
+/// What the launch probe prints when the sandbox refused the listing.
+const PROBE_REFUSED: &str = "acton-ai-probe:refused";
+
+/// Asks the sandbox whether a shell command started in `workspace` can list
+/// `folder`.
+///
+/// Only proof counts: the command has to have run and reported the refusal
+/// itself. A probe that timed out, could not start or answered anything
+/// else proves nothing, so the folder is treated as within the shell's reach.
+async fn shell_is_kept_out(
+    factory: &Arc<dyn SandboxFactory>,
+    workspace: Option<&Path>,
+    folder: &Path,
+) -> bool {
+    let quoted = folder.to_string_lossy().replace('\'', "'\\''");
+    let command = format!(
+        "if ls -A -- '{quoted}' >/dev/null 2>&1; then echo acton-ai-probe:listed; \
+         else echo {PROBE_REFUSED}; fi"
+    );
+    let answer = crate::tools::sandbox::SandboxedExecution::new(Arc::clone(factory))
+        .execute_in(
+            workspace,
+            "bash",
+            serde_json::json!({ "command": command, "timeout": 10 }),
+        )
+        .await;
+    answer.is_ok_and(|response| probe_reports_refusal(&response))
+}
+
+/// Whether a probe's answer shows that the command ran to its end and that
+/// the listing was refused.
+fn probe_reports_refusal(response: &serde_json::Value) -> bool {
+    response.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && response
+            .get("stdout")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|out| out.lines().any(|line| line.trim() == PROBE_REFUSED))
+}
+
 /// The folders the built-in tools may reach: the workspace, or without one
 /// the working directory and the system's temporary folder.
-#[cfg(any(feature = "tls-ring", feature = "fips"))]
 fn tool_reach(workspace: Option<&Path>) -> Vec<PathBuf> {
     workspace.map_or_else(
         || {
@@ -5149,7 +5328,6 @@ fn tool_reach(workspace: Option<&Path>) -> Vec<PathBuf> {
 
 /// The first of `roots` that `folder` is inside of, or is. Links are
 /// followed on both sides, since a tool follows them too.
-#[cfg(any(feature = "tls-ring", feature = "fips"))]
 fn reaches(roots: &[PathBuf], folder: &Path) -> Option<PathBuf> {
     let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let folder = resolved(folder);
@@ -5989,7 +6167,55 @@ pub(crate) enum CompactionPolicy {
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    /// A sandbox that never comes up, as on a system that cannot start one.
+    #[derive(Debug)]
+    struct NoSandbox;
+
+    impl SandboxFactory for NoSandbox {
+        fn create(&self) -> crate::tools::sandbox::SandboxFactoryFuture {
+            Box::pin(async {
+                Err(crate::tools::ToolError::sandbox_error(
+                    "the probe timed out",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_fails_or_proves_nothing_does_not_count_as_held() {
+        let folder = Path::new("/nowhere/sign-in");
+
+        let failing: Arc<dyn SandboxFactory> = Arc::new(NoSandbox);
+        assert!(
+            !shell_is_kept_out(&failing, None, folder).await,
+            "a probe that errored or timed out proves nothing"
+        );
+
+        // Answers without confining anything, and without the marker.
+        let unconfined: Arc<dyn SandboxFactory> =
+            Arc::new(crate::tools::sandbox::StubSandboxFactory::new());
+        assert!(
+            !shell_is_kept_out(&unconfined, None, folder).await,
+            "an answer without the refusal marker proves nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_command_that_ran_and_was_refused_shows_the_folder_is_held() {
+        let refused = serde_json::json!({ "success": true, "stdout": "acton-ai-probe:refused\n" });
+        assert!(probe_reports_refusal(&refused));
+
+        for unproven in [
+            serde_json::json!({ "success": true, "stdout": "acton-ai-probe:listed\n" }),
+            serde_json::json!({ "success": false, "stdout": "acton-ai-probe:refused\n" }),
+            serde_json::json!({ "success": false, "stdout": "", "stderr": "timed out" }),
+            serde_json::json!({ "success": true, "stdout": "" }),
+            serde_json::json!({ "status": "stub" }),
+        ] {
+            assert!(!probe_reports_refusal(&unproven), "{unproven}");
+        }
+    }
+
     #[test]
     fn a_sign_in_inside_what_the_tools_reach_is_found() {
         let home = tempfile::tempdir().expect("a temporary folder");

@@ -39,6 +39,17 @@ pub struct TrustArgs {
     /// already approved.
     #[arg(long, global = true, value_name = "MODE")]
     pub approval: Option<ApprovalMode>,
+
+    /// Accept, for this run, every setting of ./acton-ai.toml in the
+    /// current folder.
+    ///
+    /// A file found in the folder may not switch the sandbox off, approve
+    /// tools, start programs or send a key to an address until you agree to
+    /// it. A chat asks. Other commands stop and say what the file wants,
+    /// unless this flag is given or ACTON_AI_TRUST_PROJECT_CONFIG=1 is set.
+    /// A file named with --config needs neither.
+    #[arg(long, global = true)]
+    pub trust_project_config: bool,
 }
 
 /// The resolved answers for one invocation.

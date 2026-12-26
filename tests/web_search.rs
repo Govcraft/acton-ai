@@ -78,7 +78,7 @@ async fn duckduckgo_results_reach_the_model_as_titles_addresses_and_excerpts() {
     let mut answer = answer;
     let notice = answer["notice"].take();
     let notice = notice.as_str().expect("a notice");
-    assert!(notice.contains("open the page with web_fetch"), "{notice}");
+    assert!(notice.contains("open a page with web_fetch"), "{notice}");
     // DuckDuckGo's page gives no dates, and the model is told so.
     assert!(notice.contains("carry no dates"), "{notice}");
     assert_eq!(
@@ -296,6 +296,9 @@ async fn chat_searches_without_asking_for_approval() {
 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir.path())
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(["chat", "-m", "What is the latest Rust?"])
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
@@ -341,6 +344,9 @@ async fn a_job_searches_only_when_its_tools_name_the_search() {
     for job in ["every", "star", "asks"] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
             .current_dir(dir.path())
+            // The config in this folder is the test's own, as a person's who
+            // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+            .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
             .args(["run-job", job])
             .env_remove("ACTON_SESSION")
             .env_remove("ACTON_PROVIDER")
@@ -430,6 +436,9 @@ async fn the_search_key_is_kept_from_shell_commands_and_from_the_record() {
 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir.path())
+        // The config in this folder is the test's own, as a person's who
+        // agreed to it. `tests/cli_project_config.rs` covers one they did not.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .args(["run-job", "work", "--record", "run.json"])
         .env("MY_SEARCH_KEY", KEY)
         .env_remove("ACTON_SESSION")

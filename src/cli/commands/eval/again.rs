@@ -249,6 +249,9 @@ impl Runs {
                 // The person's own files: nothing may change them.
                 (None, _) => Some(ApprovalMode::Deny),
             },
+            // The config was read, and what its folder may decide was
+            // settled, when the chat started. No file is read here.
+            ..TrustArgs::default()
         };
         let sampling = SamplingArgs::default();
         let setup = JobSetup {

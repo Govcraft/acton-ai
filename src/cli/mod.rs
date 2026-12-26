@@ -14,6 +14,9 @@ mod first_run;
 pub mod output;
 mod overrides;
 mod project;
+mod project_config;
+#[cfg(test)]
+mod project_config_probe;
 mod project_memory;
 mod redact;
 mod run_record;
@@ -61,12 +64,12 @@ pub(crate) fn program_name() -> String {
 /// shares the one sign-in.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub(crate) fn chatgpt_app() -> Result<crate::chatgpt::ChatGptApp, error::CliError> {
-    let folder = crate::config::xdg_config_dir().ok_or_else(|| {
+    let folder = chatgpt_dir().ok_or_else(|| {
         error::CliError::configuration(
             "there is no user configuration folder to keep the ChatGPT sign-in in",
         )
     })?;
-    let app = crate::chatgpt::ChatGptApp::new("acton-ai", folder.join("chatgpt"));
+    let app = crate::chatgpt::ChatGptApp::new("acton-ai", folder);
     // For this project's own tests, which sign in to a stand-in on this
     // machine. An address that is neither OpenAI's nor local is refused
     // when the sign-in starts.
@@ -77,6 +80,20 @@ pub(crate) fn chatgpt_app() -> Result<crate::chatgpt::ChatGptApp, error::CliErro
         _ => app,
     })
 }
+
+/// The folder the CLI keeps its ChatGPT sign-in in, whether or not anyone
+/// has signed in: `chatgpt` under the user configuration folder, or the
+/// folder `ACTON_AI_CHATGPT_DIR` names. No tool of any run may read it.
+pub(crate) fn chatgpt_dir() -> Option<std::path::PathBuf> {
+    match std::env::var_os(CHATGPT_DIR_ENV) {
+        Some(folder) if !folder.is_empty() => Some(folder.into()),
+        _ => crate::config::xdg_config_dir().map(|folder| folder.join("chatgpt")),
+    }
+}
+
+/// Names another folder to keep the ChatGPT sign-in in. Windows has no
+/// other way to move it, which this project's tests need.
+pub(crate) const CHATGPT_DIR_ENV: &str = "ACTON_AI_CHATGPT_DIR";
 
 /// Points the ChatGPT sign-in at a stand-in on this machine, for tests.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
@@ -363,7 +380,8 @@ where
 /// Run the CLI with the parsed arguments.
 ///
 /// Returns the process exit code.
-pub async fn run(cli: Cli) -> i32 {
+pub async fn run(mut cli: Cli) -> i32 {
+    cli.overrides.trust_project = cli.trust.trust_project_config;
     runtime::init_tracing(cli.verbose, cli.quiet);
 
     let mode = if cli.json {
