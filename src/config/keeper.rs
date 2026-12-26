@@ -41,14 +41,38 @@
 //!
 //! A change says who asks: a [`Caller`]. A person may change any setting;
 //! the front end that sends `Caller::Person` vouches that a person asked
-//! for exactly this, and confirmed it where it loosens something. The
-//! model and the program may change only what a project's own file may
-//! decide by itself. Anything else (looser approvals, no sandbox, a
-//! program to start, an address to send to) is refused for them, with the
-//! reason, and is the person's to make.
+//! for exactly this, and confirmed it where it loosens something.
 //!
-//! No caller sends a credential: a change to a key named like one is
-//! refused. Name the environment variable that holds it instead.
+//! The model and the program are held to the keys they change, whether
+//! they set one or take it out. Refused for them, with the reason: any
+//! key under `sandbox`, `tool_policy`, `budget` or `audit`; the approval
+//! mode; the limits on tool rounds; the default provider and a provider's
+//! failover list, which decide where a conversation is sent; every key
+//! the project-file rule judges by its value or does not know (a
+//! provider's address and key source, MCP servers, telemetry and search
+//! addresses); and a path that leaves the project's folder. What is left
+//! is theirs: a temperature, a context size, a price.
+//!
+//! A change that carries a table is checked key by key, as if each had
+//! come alone. No caller sends a credential: a change that sets a key
+//! named like one is refused. Name the environment variable that holds it
+//! instead.
+//!
+//! # What a change does to a running program
+//!
+//! The keeper holds the new value and announces it. Whether it is in
+//! force depends on the actor that uses it. In a chat, the approval mode,
+//! temperature, reasoning effort and provider change at once, through
+//! `/settings` and `/model`. No other actor replaces its value on
+//! [`ConfigChanged`] yet, so every other setting is held and announced
+//! only: a saved one is in force from the next start, and one changed for
+//! the run alone is in force nowhere until its actor listens.
+//!
+//! # No credential in what is held
+//!
+//! A person may write a value that holds a credential, such as an address
+//! with a password. The file gets it as written. What the keeper holds,
+//! lists and announces is scrubbed first, the same way as at the start.
 //!
 //! # What it holds, and what it does not
 //!
@@ -71,6 +95,7 @@ use acton_reactive::prelude::*;
 
 use super::ActonAIConfig;
 use crate::cli::config_file::{self, Edit, Turns};
+use crate::cli::redact::is_secret_name;
 
 /// Asks a runtime's configuration keeper for the settings it holds.
 ///
@@ -410,20 +435,50 @@ impl ConfigKeeper {
         if change.changes.is_empty() {
             return Err("No setting was named.".to_string());
         }
-        if let Some(named) = change.changes.iter().find(|one| names_a_credential(one)) {
+        // Every check below is made on the keys a change really touches:
+        // a table is as many changes as it has keys.
+        let held: toml::Table = self.text.parse().unwrap_or_default();
+        if let Some(named) = change
+            .changes
+            .iter()
+            .flat_map(set_leaves)
+            .find(|key| key.last().is_some_and(|name| is_secret_name(name)))
+        {
             return Err(format!(
                 "`{}` holds a credential, and a credential is never sent in a message. \
                  Name the environment variable that holds it instead, or write it to the \
                  file yourself.",
-                named.key.join(".")
+                named.join(".")
             ));
+        }
+        if change.by != Caller::Person {
+            let who = match change.by {
+                Caller::Model => "the model",
+                _ => "a program",
+            };
+            let theirs: Vec<String> = change
+                .changes
+                .iter()
+                .flat_map(|one| touched(one, &held))
+                .filter(|key| is_the_persons(key))
+                .map(|key| format!("`{}`", key.join(".")))
+                .collect();
+            if !theirs.is_empty() {
+                return Err(format!(
+                    "This is for a person to change, not {who}: {}.",
+                    theirs.join(", ")
+                ));
+            }
         }
         let edits: Vec<Edit> = change.changes.iter().map(SettingChange::edit).collect();
         let after = config_file::edited(&self.text, &edits)
             .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
         if change.by != Caller::Person {
-            self.within_what_needs_no_person(&after, change.by)?;
+            self.stays_inside(&after, change.by)?;
         }
+        // What is held, listed and announced holds no credential, also
+        // when the new value does.
+        let after = scrubbed(&after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
             KeepSetting::Saved => match &self.save_to {
@@ -440,10 +495,11 @@ impl ConfigKeeper {
         }
     }
 
-    /// Refuses a change from the model or the program that brings in
-    /// something a project's own file could not decide by itself. What
-    /// the configuration already held is not counted against the change.
-    fn within_what_needs_no_person(&self, after: &str, by: Caller) -> Result<(), String> {
+    /// Refuses a change from the model or the program that points a
+    /// path out of the project's folder. The keys themselves were checked
+    /// before; this is the part of the project-file rule that goes by a
+    /// value. What the configuration already held is not counted.
+    fn stays_inside(&self, after: &str, by: Caller) -> Result<(), String> {
         let folder = self
             .save_to
             .as_deref()
@@ -469,24 +525,30 @@ impl ConfigKeeper {
 
     /// Counts `change` as made: the keeper holds `after` from now on.
     fn apply(&mut self, change: &ChangeSettings, after: String) -> ConfigChanged {
+        let before: toml::Table = self.text.parse().unwrap_or_default();
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
+        let mut keys: Vec<String> = change
+            .changes
+            .iter()
+            .flat_map(|one| touched(one, &before))
+            .map(|key| key.join("."))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
         ConfigChanged {
             revision: self.revision,
-            changes: change
-                .changes
-                .iter()
-                .map(|one| {
-                    let key = one.key.join(".");
-                    // Read back from what is held, so that what is
-                    // announced went through the same scrubbing.
+            // Each value is read back from what is held, which was
+            // scrubbed. A key that is no longer there was taken out.
+            changes: keys
+                .into_iter()
+                .map(|key| {
                     let value = self
                         .entries
                         .binary_search_by(|setting| setting.key.as_str().cmp(&key))
                         .ok()
-                        .map(|at| self.entries[at].value.clone())
-                        .or_else(|| one.value.as_ref().map(ToString::to_string));
+                        .map(|at| self.entries[at].value.clone());
                     (key, value)
                 })
                 .collect(),
@@ -496,13 +558,96 @@ impl ConfigKeeper {
     }
 }
 
-/// Whether a change would carry a credential in its message.
-fn names_a_credential(change: &SettingChange) -> bool {
-    change.value.is_some()
-        && change
-            .key
-            .last()
-            .is_some_and(|name| crate::cli::redact::is_secret_name(name))
+/// `text` as the keeper may hold it: read as a configuration, its
+/// credentials taken out, and written as TOML again.
+fn scrubbed(text: &str) -> Result<String, String> {
+    let config = crate::config::from_str(text)
+        .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
+    toml::to_string(&crate::cli::commands::config::scrub_secrets(config))
+        .map_err(|why| format!("The changed configuration could not be written down: {why}."))
+}
+
+/// The keys under `key` that `value` holds: one for each value that is
+/// not a table, and the key itself for an empty table.
+fn leaves_of(key: &[String], value: &toml::Value, found: &mut Vec<Vec<String>>) {
+    match value {
+        toml::Value::Table(table) if !table.is_empty() => {
+            for (name, inner) in table {
+                let mut under = key.to_vec();
+                under.push(name.clone());
+                leaves_of(&under, inner, found);
+            }
+        }
+        _ => found.push(key.to_vec()),
+    }
+}
+
+/// The keys a change gives a value to.
+fn set_leaves(change: &SettingChange) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    if let Some(value) = &change.value {
+        leaves_of(&change.key, value, &mut found);
+    }
+    found
+}
+
+/// Every key a change touches: the ones it gives a value to, and the
+/// ones `held` has under its key, which it replaces or takes out. The
+/// key itself is always among them.
+fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
+    let mut found = set_leaves(change);
+    let mut at: Option<&toml::Value> = None;
+    let mut table = Some(held);
+    for name in &change.key {
+        at = table.and_then(|table| table.get(name));
+        table = at.and_then(toml::Value::as_table);
+    }
+    if let Some(there) = at {
+        leaves_of(&change.key, there, &mut found);
+    }
+    found.push(change.key.clone());
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Whether `key` is one that only a person changes, set or taken out.
+///
+/// The sections that hold the model back are closed whole, and so is
+/// what decides where a conversation is sent. Beyond those, the rule for
+/// a project's own file is asked: a key it judges by its value or does
+/// not know at all is the person's. A section's own name, such as
+/// `providers.local`, is not a key the rule lists; it is the person's
+/// only when what is under it is, which the keys under it say.
+fn is_the_persons(key: &[String]) -> bool {
+    use crate::cli::project_config::{class_of, Class};
+
+    let parts: Vec<&str> = key.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["sandbox" | "tool_policy" | "budget" | "audit", ..]
+        | ["cli", "approval"]
+        | ["defaults", "max_tool_rounds" | "max_repeated_rounds"]
+        | ["default_provider"]
+        | ["providers", _, "failover"] => return true,
+        _ => {}
+    }
+    match class_of(key) {
+        Some(Class::Judged) => true,
+        Some(Class::Free | Class::Inside(_)) => false,
+        // Not a key of the configuration. It is one of its sections when
+        // some key the rule knows lies under it, and then the keys under
+        // it are checked one by one. Anything else is unknown.
+        None => !crate::cli::project_config::CLASSES
+            .iter()
+            .any(|(pattern, _)| {
+                let wanted: Vec<&str> = pattern.split('.').collect();
+                wanted.len() > parts.len()
+                    && wanted
+                        .iter()
+                        .zip(&parts)
+                        .all(|(wanted, given)| *wanted == "*" || wanted == given)
+            }),
+    }
 }
 
 type Doing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
