@@ -125,6 +125,8 @@ The default `best_effort` mode queues entries asynchronously. Add `durability = 
 
 Inspect instruction sources before adding them to a prompt. From the nearest checkout root to the working directory, `AgentInstructions::discover` reads files named `AGENTS.md`, then the user-level `~/.agents/AGENTS.md`. Use `discover_with_root` to supply a workspace boundary.
 
+A project file that links to a file outside the workspace root is not read, and no file larger than `instructions::MAX_INSTRUCTION_FILE_BYTES` (64 KiB) is. The user-level file may be a link to anywhere. `left_out()` names each file that is there and was not used, with the reason; the other files are still in `layers()`. Show those to the person: the project may be missing instructions it relies on.
+
 ```rust
 use acton_ai::prelude::*;
 
