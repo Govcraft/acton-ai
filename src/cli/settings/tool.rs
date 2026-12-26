@@ -4,16 +4,23 @@
 //! see to go by, and the one in the workspace is not always the one the
 //! chat was started with. This tool asks the settings keeper, which knows:
 //! the file a chat runs on, every setting, its value and where the value
-//! came from. It reads. A key is never in the answer, only whether one is
-//! set. A person changes a setting with `/settings` or `/model`, and the
-//! answer says so.
+//! came from. A key is never in the answer, only whether one is set.
+//!
+//! The same tool lets the model propose a change to a few settings: how
+//! hard it thinks, how freely it samples, and a move to another local
+//! provider. The proposal goes to the keeper, which asks the person on
+//! the screen, whatever the approval mode. The tool changes nothing and
+//! could not: the person's key is what the keeper acts on. Everything
+//! else a person changes with `/settings` or `/model`, and the answer
+//! says so.
 
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
-use super::keeper::Look;
+use super::keeper::{Look, Outcome, Propose};
 use super::{Entry, Kind, Sheet, When};
 use crate::approval::SETTINGS_TOOL;
 use crate::conversation::ConversationBuilder;
@@ -23,6 +30,10 @@ use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 
 /// How long the keeper has to answer. It answers from memory.
 const KEEPER_REPLY: Duration = Duration::from_secs(5);
+
+/// How long a person has to answer a proposal: as long as they like, as
+/// for a call that waits for their yes.
+const PERSON_REPLY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Gives `builder`'s conversation the tool, answered by `keeper`.
 pub(crate) fn install(
@@ -39,15 +50,29 @@ fn definition() -> ToolDefinition {
                       running on, the session, provider, model, approval mode, sandbox and the \
                       rest, each with where its value came from. Use it for any question about \
                       acton-ai's settings or its config file, instead of searching for files: \
-                      a config file in the workspace may not be the one in use. Read-only."
+                      a config file in the workspace may not be the one in use. With `propose` \
+                      it asks the person to change effort, temperature or the provider."
             .to_string(),
         input_schema: json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "propose": {
+                    "type": "object",
+                    "description": "Leave out to read. The person is asked and may say no.",
+                    "properties": {
+                        "setting": {"type": "string", "description": "Its `name` in the list."},
+                        "value": {"type": "string"},
+                        "reason": {"type": "string", "description": "One short sentence."}
+                    },
+                    "required": ["setting", "value", "reason"]
+                }
+            },
             "required": []
         }),
-        idempotent: true,
-        parallel: true,
+        // A proposal asks a person something, so a call is not repeated
+        // for free and two are not put to them side by side.
+        idempotent: false,
+        parallel: false,
     }
 }
 
@@ -57,9 +82,33 @@ struct SettingsTool {
 }
 
 impl ToolExecutorTrait for SettingsTool {
-    fn execute(&self, _args: Value) -> ToolExecutionFuture {
+    fn execute(&self, args: Value) -> ToolExecutionFuture {
         let keeper = self.keeper.clone();
         Box::pin(async move {
+            if let Some(asked) = proposal_in(&args) {
+                let (named, value, reason) = asked?;
+                // Held until the keeper answers. A stopped turn drops
+                // this future, and with it the question on the screen.
+                let (_held, leash) = watch::channel(());
+                let outcome = keeper
+                    .ask_with_timeout(
+                        Propose {
+                            named,
+                            value,
+                            reason,
+                            leash,
+                        },
+                        PERSON_REPLY,
+                    )
+                    .await
+                    .map_err(|error| {
+                        ToolError::execution_failed(
+                            SETTINGS_TOOL,
+                            format!("the proposal could not be made: {error}"),
+                        )
+                    })?;
+                return Ok(proposed(&outcome));
+            }
             let sheet = keeper
                 .ask_with_timeout(Look, KEEPER_REPLY)
                 .await
@@ -73,8 +122,53 @@ impl ToolExecutorTrait for SettingsTool {
         })
     }
 
-    fn validate_args(&self, _args: &Value) -> Result<(), ToolError> {
-        Ok(())
+    fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
+        proposal_in(args).map_or(Ok(()), |asked| asked.map(|_| ()))
+    }
+}
+
+/// The proposal a call carries, when it carries one: the setting, the
+/// value and the reason.
+fn proposal_in(args: &Value) -> Option<Result<(String, String, String), ToolError>> {
+    let propose = args.get("propose").filter(|propose| !propose.is_null())?;
+    let text = |field: &str| match propose.get(field) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        // A number is how a model writes a temperature.
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        _ => Err(ToolError::validation_failed(
+            SETTINGS_TOOL,
+            format!("`propose` needs `{field}` as text"),
+        )),
+    };
+    Some((|| Ok((text("setting")?, text("value")?, text("reason")?)))())
+}
+
+/// What became of a proposal, as the model reads it. A word a person
+/// would have to type is never part of it.
+fn proposed(outcome: &Outcome) -> Value {
+    match outcome {
+        Outcome::Changed(changed) => {
+            let kept = match &changed.saved_to {
+                Some(file) => format!("saved to {} as the default", super::tilde(file)),
+                None => "for this chat".to_string(),
+            };
+            json!({
+                "changed": true,
+                "answer": format!(
+                    "The person agreed. {} is now {} (it was {}), {kept}. It counts from \
+                     their next message.",
+                    changed.name, changed.to, changed.from
+                ),
+            })
+        }
+        Outcome::Refused(why) => json!({ "changed": false, "answer": why }),
+        // The keeper never answers a proposal this way. If it did, the
+        // word stays with the person.
+        Outcome::Pending(_) => json!({
+            "changed": false,
+            "answer": "Only the person can change this. Nothing changed. They change a \
+                       setting with `/settings NAME VALUE`.",
+        }),
     }
 }
 
@@ -95,7 +189,10 @@ fn told(sheet: &Sheet) -> Value {
         "to_change": "The person changes a setting by typing `/settings NAME VALUE` in the \
                       chat, which writes it to the config file, with `--session` to keep \
                       it to this session, or `/model NAME` for another model. A change \
-                      that loosens safety is kept to the chat unless they add `--save`. You cannot change one: tell them the command.",
+                      that loosens safety is kept to the chat unless they add `--save`. You \
+                      cannot change one. Call this tool with `propose` to ask them for \
+                      another reasoning effort, temperature or local provider. For anything \
+                      else, tell them the command.",
     })
 }
 
@@ -176,11 +273,49 @@ mod tests {
         assert!(!told.contains("someone:"), "{told}");
     }
 
+    /// A call with nothing in it reads, as it always did. A proposal
+    /// needs all three parts, and a temperature may come as a number.
+    #[test]
+    fn a_call_is_a_proposal_only_when_it_carries_one() {
+        assert!(proposal_in(&json!({})).is_none());
+        assert!(proposal_in(&json!({ "propose": null })).is_none());
+        let whole = json!({ "propose": {
+            "setting": " temperature ", "value": 0.2, "reason": "steadier"
+        }});
+        let asked = proposal_in(&whole).expect("a proposal").expect("whole");
+        assert_eq!(asked.0, "temperature");
+        assert_eq!(asked.1, "0.2");
+        let tool = SettingsTool {
+            keeper: ActorHandle::default(),
+        };
+        assert!(tool.validate_args(&whole).is_ok());
+        let short = json!({ "propose": { "setting": "temperature", "value": "0.2" } });
+        assert!(tool.validate_args(&short).is_err());
+    }
+
+    /// What the model reads of an outcome never holds a word a person
+    /// would have to type, and says plainly whether anything changed.
+    #[test]
+    fn the_model_is_told_what_became_of_its_proposal() {
+        use super::super::keeper::tests::a_pending_change;
+
+        let held = proposed(&a_pending_change());
+        assert_eq!(held["changed"], false);
+        let Outcome::Pending(pending) = a_pending_change() else {
+            panic!("a change that waits for its word");
+        };
+        assert!(!held.to_string().contains(&pending.word), "{held}");
+
+        let no = proposed(&Outcome::Refused("The person said no.".to_string()));
+        assert_eq!(no["changed"], false);
+        assert_eq!(no["answer"], "The person said no.");
+    }
+
     #[test]
     fn the_description_is_small_enough_to_send_with_every_request() {
         let definition = definition();
         assert!(
-            definition.description.len() < 500,
+            definition.description.len() < 560,
             "{}",
             definition.description.len()
         );

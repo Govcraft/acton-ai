@@ -14,6 +14,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::approval::Answer;
+use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
@@ -254,6 +255,9 @@ struct Asking {
     /// The answer a key gave, and how many ticks have passed since with no
     /// other key, until that is enough for it to count.
     chosen: Option<(Answer, u32)>,
+    /// Set when the question is a change the model proposes to a setting,
+    /// and not a call: whether the person may also save the change.
+    setting: Option<bool>,
 }
 
 impl Asking {
@@ -1099,6 +1103,47 @@ impl Screen {
             asked: now,
             typing,
             chosen: None,
+            setting: None,
+        });
+    }
+
+    /// The model proposes a change to one of its own settings.
+    pub(crate) fn asked_setting(&mut self, question: &SettingQuestion, now: Instant) {
+        // A question is not asked behind a cover.
+        self.viewer = None;
+        self.flush_partial();
+        let typing = self
+            .last_key
+            .is_some_and(|key| now.saturating_duration_since(key) < TYPING);
+        let room = self.width.saturating_sub(8).max(20);
+        let head = Line::plain("  ")
+            .with(Tone::Busy, "?")
+            .with(Tone::Plain, " The model asks to change ")
+            .with(Tone::Strong, question.name)
+            .with(Tone::Dim, "  needs your OK");
+        self.print(Block::Tool, head, 6);
+        let change = Line::plain("      ")
+            .with(Tone::Dim, "from ")
+            .with(Tone::Plain, truncate(&question.from, room / 2))
+            .with(Tone::Dim, " to ")
+            .with(Tone::Strong, truncate(&question.to, room / 2));
+        self.print(Block::Tool, change, 8);
+        if !question.reason.is_empty() {
+            // The model's own words, marked as such and kept to one row.
+            let reason = Line::plain("      ").with(Tone::Dim, "its reason: ").with(
+                Tone::Dim,
+                truncate(&question.reason, room.saturating_sub(12)),
+            );
+            self.print(Block::Tool, reason, 8);
+        }
+        self.asking.push_back(Asking {
+            ticket: question.ticket,
+            call: String::new(),
+            tool: question.name.to_string(),
+            asked: now,
+            typing,
+            chosen: None,
+            setting: Some(question.can_save),
         });
     }
 
@@ -1140,10 +1185,13 @@ impl Screen {
         let Some(asking) = self.asking.pop_front() else {
             return;
         };
-        let (mark, tone, said) = match answer {
-            Answer::Yes => ("✓", Tone::Good, "allowed"),
-            Answer::Always => ("✓", Tone::Good, "allowed for the rest of this session"),
-            Answer::No => ("✗", Tone::Bad, "not allowed"),
+        let (mark, tone, said) = match (answer, asking.setting) {
+            (Answer::Yes, None) => ("✓", Tone::Good, "allowed"),
+            (Answer::Always, None) => ("✓", Tone::Good, "allowed for the rest of this session"),
+            (Answer::No, None) => ("✗", Tone::Bad, "not allowed"),
+            (Answer::Yes, Some(_)) => ("✓", Tone::Good, "yes, for this chat"),
+            (Answer::Always, Some(_)) => ("✓", Tone::Good, "yes, saved as the default"),
+            (Answer::No, Some(_)) => ("✗", Tone::Bad, "no, nothing changes"),
         };
         let line = Line::plain("      ")
             .with(tone, mark)
@@ -1153,7 +1201,10 @@ impl Screen {
             ticket: asking.ticket,
             answer,
         });
-        self.answered.push((asking.call.clone(), answer));
+        // A proposal is not a call, and is not counted as one approved.
+        if asking.setting.is_none() {
+            self.answered.push((asking.call.clone(), answer));
+        }
         // The call's own time starts now, not when it began to wait. One
         // that was refused stays as it is until its result says so.
         if answer != Answer::No {
@@ -1275,7 +1326,9 @@ impl Screen {
                 KeyCode::Char('c' | 'd') if control => Some(Answer::No),
                 KeyCode::Char(_) if control || alt => None,
                 KeyCode::Char('y' | 'Y') => Some(Answer::Yes),
-                KeyCode::Char('a' | 'A') => Some(Answer::Always),
+                // A proposal that cannot be saved has no third answer.
+                KeyCode::Char('a' | 'A') if asking.setting != Some(false) => Some(Answer::Always),
+                KeyCode::Char('a' | 'A') => None,
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
                 _ => None,
             };
@@ -1738,7 +1791,43 @@ impl Screen {
             rows.push(Line::new());
         }
 
-        if let Some(asking) = self.asking.front() {
+        if let Some((asking, can_save)) = self
+            .asking
+            .front()
+            .and_then(|asking| Some((asking, asking.setting?)))
+        {
+            let mut row = Line::plain("  ")
+                .with(Tone::Busy, "?")
+                .with(Tone::Plain, " Change ")
+                .with(Tone::Strong, truncate(&asking.tool, 20))
+                .with(Tone::Plain, "?   ");
+            match asking.chosen {
+                Some((answer, _)) => {
+                    let said = match answer {
+                        Answer::Yes => "for this chat",
+                        Answer::Always => "save as the default",
+                        Answer::No => "no",
+                    };
+                    row.push(Tone::Accent, said);
+                }
+                None => {
+                    row.push(Tone::Accent, "y");
+                    row.push(Tone::Plain, " this chat   ");
+                    if can_save {
+                        let save = if room >= 64 {
+                            " save as the default   "
+                        } else {
+                            " save   "
+                        };
+                        row.push(Tone::Accent, "a");
+                        row.push(Tone::Plain, save);
+                    }
+                    row.push(Tone::Accent, "n");
+                    row.push(Tone::Plain, " no");
+                }
+            }
+            rows.push(row);
+        } else if let Some(asking) = self.asking.front() {
             // The keys matter more than the name, which is also in the
             // lines above: a narrow terminal shortens the name first.
             let keys_wide = "?   y yes   a always this session   n no".len();
@@ -3850,6 +3939,97 @@ mod tests {
             answer: Answer::Yes
         }));
         assert_eq!(printed(&effects), ["      ✓ allowed"]);
+    }
+
+    fn proposal(can_save: bool) -> (SettingQuestion, tokio::sync::watch::Sender<()>) {
+        let (held, leash) = tokio::sync::watch::channel(());
+        let question = SettingQuestion {
+            ticket: u64::MAX - 1,
+            name: "temperature",
+            from: "0.7".to_string(),
+            to: "0.2".to_string(),
+            reason: "steadier answers for this task".to_string(),
+            can_save,
+            leash,
+        };
+        (question, held)
+    }
+
+    /// A model's proposal is asked like a call and reads as what it is:
+    /// whose idea, what changes, and three answers of its own.
+    #[test]
+    fn a_proposed_setting_is_asked_with_answers_of_its_own() {
+        let start = Instant::now();
+        let mut screen = wide(100);
+        screen.turn_began(start);
+        let (question, _held) = proposal(true);
+        screen.asked_setting(&question, start);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(
+            lines,
+            [
+                "  ? The model asks to change temperature  needs your OK",
+                "      from 0.7 to 0.2",
+                "      its reason: steadier answers for this task",
+            ]
+        );
+        let row = shown(&screen, start)
+            .into_iter()
+            .find(|row| row.contains("Change temperature?"))
+            .expect("the question's row");
+        assert!(
+            row.ends_with("y this chat   a save as the default   n no"),
+            "{row}"
+        );
+
+        screen.key(press(KeyCode::Char('a')), start + Duration::from_secs(1));
+        assert!(screen.take_effects().is_empty(), "not before the silence");
+        settle(&mut screen, start + Duration::from_secs(3));
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::Answer {
+            ticket: u64::MAX - 1,
+            answer: Answer::Always
+        }));
+        assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
+        // A proposal is not a call the person approved.
+        assert!(screen.take_answered().is_empty());
+    }
+
+    /// Where the change cannot be saved there is no third answer, on the
+    /// row or on the keyboard.
+    #[test]
+    fn a_proposal_that_cannot_be_saved_has_two_answers() {
+        let start = Instant::now();
+        let mut screen = screen();
+        let (question, _held) = proposal(false);
+        screen.asked_setting(&question, start);
+        screen.take_effects();
+        let row = shown(&screen, start)
+            .into_iter()
+            .find(|row| row.contains("Change temperature?"))
+            .expect("the question's row");
+        assert!(row.ends_with("y this chat   n no"), "{row}");
+        // A narrow terminal keeps every key and shortens the words.
+        let mut narrow = wide(60);
+        narrow.asked_setting(&proposal(true).0, start);
+        let row = shown(&narrow, start)
+            .into_iter()
+            .find(|row| row.contains("Change temperature?"))
+            .expect("the question's row");
+        assert!(row.ends_with("y this chat   a save   n no"), "{row}");
+
+        screen.key(press(KeyCode::Char('a')), start + Duration::from_secs(1));
+        settle(&mut screen, start + Duration::from_secs(3));
+        assert!(screen.take_effects().is_empty(), "`a` answers nothing here");
+
+        screen.key(press(KeyCode::Char('n')), start + Duration::from_secs(4));
+        settle(&mut screen, start + Duration::from_secs(5));
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::Answer {
+            ticket: u64::MAX - 1,
+            answer: Answer::No
+        }));
+        assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
     }
 
     #[test]

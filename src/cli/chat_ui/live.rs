@@ -54,7 +54,9 @@ use super::text::{Line, Tone};
 use super::{
     flush_new_messages, question, slash, PersistCtx, RunOptions, Sent, SettingsDesk, Turn,
 };
-use crate::cli::settings::keeper::{Confirm, Look, Outcome, SettingChanged, Withdraw};
+use crate::cli::settings::keeper::{
+    Confirm, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed, Withdraw,
+};
 use crate::cli::settings::Sheet;
 
 /// How many signals from the screen the loop may have unread. One message
@@ -504,6 +506,15 @@ pub(super) async fn run(
     if let Some(approvals) = &approvals {
         approvals.staff(&screen).await;
     }
+    // A change the model proposes to its own settings is asked about
+    // here too, by the settings keeper and whatever the approval mode.
+    if let Some(keeper) = &keeper {
+        keeper
+            .send(Staffed {
+                person: screen.clone(),
+            })
+            .await;
+    }
     read_terminal(&screen, closed);
     let ticking =
         Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
@@ -787,6 +798,28 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.settle();
         watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
     });
+    // The model proposes a change to one of its own settings. Asked and
+    // answered like a call, by the same keys, with the settings keeper
+    // waiting for the answer.
+    screen.mutate_on_sync::<SettingQuestion>(|actor, ctx| {
+        let question = ctx.message().clone();
+        question::discard_terminal_input();
+        actor
+            .model
+            .asked
+            .insert(question.ticket, ctx.reply_envelope());
+        actor
+            .model
+            .screen
+            .asked_setting(&question, actor.model.clock.now());
+        actor.model.settle();
+        watch_leash(
+            actor.handle(),
+            question.ticket,
+            question.leash,
+            actor.model.closed.clone(),
+        );
+    });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
         let own = actor.handle().clone();
         let now = actor.model.clock.now();
@@ -969,6 +1002,11 @@ impl Chat<'_> {
                     Some(Signal::Quit) | None => return Ok(()),
                 }
             };
+            // What the person said no to may be proposed again once they
+            // have spoken: "all right, do it" has to work.
+            if let Some(keeper) = self.keeper {
+                keeper.send(PersonSpoke).await;
+            }
             // What reaches this point was entered in the input box, by keys
             // or by a paste. Nothing the model or a tool wrote, and nothing
             // read back from a stored session, is ever looked at for a
@@ -2428,6 +2466,55 @@ mod tests {
         assert_eq!(answer.answer, Answer::Yes);
         // The call is over, which ends the task watching for it to be
         // abandoned.
+        drop(hold);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The whole way round with the real keeper and the real screen: the
+    /// model's proposal goes on the screen, and the key the person
+    /// presses there is what changes the setting.
+    #[tokio::test]
+    async fn a_key_on_the_screen_is_what_makes_a_proposed_change() {
+        use crate::cli::settings::keeper::{self, tests::a_sheet, Propose, Reach};
+        use crate::cli::settings::Id;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
+        let keeper = keeper::start(&mut runtime, a_sheet(), Reach::default()).await;
+        keeper
+            .send(Staffed {
+                person: screen.clone(),
+            })
+            .await;
+        let temperature =
+            |sheet: Sheet| sheet.entry(Id::Temperature).expect("listed").shown.clone();
+
+        let (hold, leash) = watch::channel(());
+        let asked = keeper.ask(Propose {
+            named: "temperature".to_string(),
+            value: "0.2".to_string(),
+            reason: "steadier answers".to_string(),
+            leash,
+        });
+        tokio::pin!(asked);
+        // The first poll sends the proposal. Its answer waits for a key.
+        assert!(futures::poll!(&mut asked).is_pending());
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(temperature(sheet), "0.7", "asked, and nothing changed");
+        screen
+            .ask(over(Ended::Completed))
+            .await
+            .expect("the screen answers");
+        assert!(futures::poll!(&mut asked).is_pending());
+
+        clock.advance(Duration::from_secs(2));
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+
+        let outcome = asked.await.expect("answered");
+        assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(temperature(sheet), "0.2");
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }

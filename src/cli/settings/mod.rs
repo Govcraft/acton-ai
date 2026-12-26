@@ -40,7 +40,7 @@ use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
 
 /// One of the settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Id {
     Provider,
     Model,

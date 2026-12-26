@@ -48,8 +48,10 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // Looking a saved fact up changes nothing. Saving, correcting and
     // forgetting one change what every later chat is told, so they wait.
     MEMORY_SEARCH_TOOL,
-    // What the chat runs with and where each value came from. It reads,
-    // shows no key, and changes nothing.
+    // What the chat runs with and where each value came from. It reads
+    // and shows no key. A proposal it carries changes nothing either:
+    // the settings keeper puts it to the person on the screen, in every
+    // approval mode, and acts only on their answer.
     SETTINGS_TOOL,
 ];
 
