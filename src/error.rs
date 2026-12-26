@@ -748,6 +748,42 @@ impl ActonAIError {
         )
     }
 
+    /// The setting that holds the cap a refused request ran into, as the
+    /// steps of its key in the configuration, or `None` for any other
+    /// error. A program finds the setting in its list of settings with it
+    /// and offers to change it. The amounts are in `kind`.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::{ActonAIError, BudgetScope};
+    ///
+    /// let err = ActonAIError::budget_exceeded(BudgetScope::Total, 5_000_000, 5_200_000);
+    /// assert_eq!(err.cap_setting().unwrap(), ["budget", "total_usd"]);
+    /// assert!(ActonAIError::tool_rounds_exceeded(10).cap_setting().is_none());
+    /// ```
+    #[must_use]
+    pub fn cap_setting(&self) -> Option<Vec<String>> {
+        use ActonAIErrorKind as Kind;
+        let (section, name) = match &self.kind {
+            Kind::BudgetExceeded { scope, .. } | Kind::BudgetWouldBeExceeded { scope, .. } => {
+                match scope {
+                    BudgetScope::Total => ("total_usd", None),
+                    BudgetScope::Provider(name) => ("providers", Some(name)),
+                }
+            }
+            Kind::TokenCapReached { provider, .. }
+            | Kind::TokenCapWouldBeExceeded { provider, .. } => ("provider_tokens", Some(provider)),
+            _ => return None,
+        };
+        let key = ["budget", section].map(String::from).into_iter();
+        Some(key.chain(name.cloned()).collect())
+    }
+
+    /// What a person can do about a cap, in words that hold in any program.
+    fn raise_the_cap(&self) -> String {
+        let key = self.cap_setting().unwrap_or_default().join(".");
+        format!("Raise the cap, which is `{key}` in the configuration file")
+    }
+
     /// Returns true if the turn ran out of tool rounds before the model
     /// finished.
     #[must_use]
@@ -842,11 +878,10 @@ impl fmt::Display for ActonAIError {
                 write!(
                     f,
                     "budget exceeded for {scope}: {} spent against a {} cap; the request \
-                     was refused before it was sent. Raise or remove the cap with \
-                     ActonAIBuilder::budget(...) / .budget_usd(...), or the [budget] section of \
-                     your config file",
+                     was refused before it was sent. {}",
                     Usd::from_microusd(*spent_microusd),
                     Usd::from_microusd(*limit_microusd),
+                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::BudgetWouldBeExceeded {
@@ -859,11 +894,12 @@ impl fmt::Display for ActonAIError {
                     f,
                     "budget would be exceeded for {scope}: {} is spent or set aside for \
                      requests in flight, and this request could cost up to {}, against a \
-                     {} cap; the request was refused before it was sent. Raise the cap, or \
-                     lower the provider's max_tokens so a request's worst case is smaller",
+                     {} cap; the request was refused before it was sent. {}, or lower the \
+                     provider's `max_tokens` so that a request can cost less",
                     Usd::from_microusd(*committed_microusd),
                     Usd::from_microusd(*request_microusd),
                     Usd::from_microusd(*limit_microusd),
+                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::TokenCapReached {
@@ -875,8 +911,8 @@ impl fmt::Display for ActonAIError {
                     f,
                     "token cap reached for provider `{provider}`: {spent_tokens} tokens used \
                      against a cap of {limit_tokens}; the request was refused before it was \
-                     sent. Raise the cap with Budget::provider_tokens(...) or under \
-                     [budget.provider_tokens] in your config file"
+                     sent. {}",
+                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::TokenCapWouldBeExceeded {
@@ -890,8 +926,9 @@ impl fmt::Display for ActonAIError {
                     "token cap would be exceeded for provider `{provider}`: {committed_tokens} \
                      tokens are used or set aside for requests in flight, and this request \
                      could use up to {request_tokens}, against a cap of {limit_tokens}; the \
-                     request was refused before it was sent. Raise the cap, or lower the \
-                     provider's max_tokens so a request's worst case is smaller"
+                     request was refused before it was sent. {}, or lower the provider's \
+                     `max_tokens` so that a request can use fewer",
+                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {

@@ -3,6 +3,7 @@
 use super::catalog::{approval_shown, dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
+use crate::config::list::{price_shown, INPUT_PRICE, OUTPUT_PRICE};
 use crate::config::redact::Unprinted;
 use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
@@ -91,7 +92,7 @@ pub(crate) struct Proposal {
     pub(crate) back_to_file: bool,
     /// Why the saved value is not, or will not be, the one in use, when
     /// something else comes first: a value the chat was started with, a
-    /// flag, or the environment. For a first cap, what it counts.
+    /// flag, or the environment. For a first cap or a price, what it counts.
     pub(crate) comes_first: Option<String>,
 }
 
@@ -156,6 +157,8 @@ enum Wanted {
     Word(String),
     Whole(u64),
     Decimal(f64),
+    /// What a million tokens of input cost, and of output.
+    Price(f64, f64),
 }
 
 impl Entry {
@@ -184,6 +187,9 @@ impl Entry {
                 )
             }
             Kind::Dollars => "an amount in dollars above zero, such as 5 or 2.50, or `none`".into(),
+            Kind::Price => "two amounts in dollars for a million tokens, input and then output, \
+                            such as 3/15, or `none`"
+                .into(),
             Kind::Text => "a name without spaces".to_string(),
             Kind::Fixed(_) => "nothing".to_string(),
         }
@@ -198,7 +204,7 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
     let text = raw.trim();
     let lowered = text.to_ascii_lowercase();
     let reset = lowered == "default"
-        || (matches!(entry.id, Id::SpendCap | Id::TokenCap) && lowered == "none");
+        || (matches!(entry.id, Id::SpendCap | Id::TokenCap | Id::Price) && lowered == "none");
     if reset && entry.resets {
         return Ok(Wanted::Default);
     }
@@ -253,6 +259,22 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
             .filter(|amount| amount.is_finite() && *amount > 0.0 && *amount <= 1_000_000.0)
             .map(Wanted::Decimal)
             .ok_or_else(not_a_value),
+        Kind::Price => {
+            let amounts: Option<Vec<f64>> = text
+                .split(|c: char| c == '/' || c.is_whitespace())
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    part.trim_start_matches('$')
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|amount| (0.0..=1_000_000.0).contains(amount))
+                })
+                .collect();
+            match amounts.as_deref() {
+                Some([input, output]) => Ok(Wanted::Price(*input, *output)),
+                _ => Err(not_a_value()),
+            }
+        }
         Kind::Text => {
             let fits = !text.is_empty()
                 && text.len() <= 200
@@ -316,7 +338,7 @@ impl Sheet {
         // A chat cannot take a value that is read when it starts. Outside a
         // chat every change is a saved one.
         // Nor one the runtime takes from the saved configuration only.
-        let cap = matches!(entry.id, Id::SpendCap | Id::TokenCap);
+        let cap = matches!(entry.id, Id::SpendCap | Id::TokenCap | Id::Price);
         // What the runtime follows from the saved configuration by itself.
         let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
         if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap || limit)
@@ -400,7 +422,16 @@ impl Sheet {
                 | Id::Releases,
                 Some(word),
             ) => vec![Edit::set(key, word == "on")],
-            (_, Some(_)) => vec![Edit::set(key, toml_value(&wanted))],
+            (_, Some(_)) => match wanted {
+                Wanted::Price(input, output) => {
+                    let to = |name: &str, amount: f64| {
+                        let key = key.iter().cloned().chain([name.to_string()]);
+                        Edit::set(key, amount)
+                    };
+                    vec![to(INPUT_PRICE, input), to(OUTPUT_PRICE, output)]
+                }
+                _ => vec![Edit::set(key, toml_value(&wanted))],
+            },
         };
         Ok(Proposal {
             id: entry.id,
@@ -427,8 +458,14 @@ impl Sheet {
         })
     }
 
-    /// What a first cap counts in a chat that is running, in a sentence.
+    /// What a first cap, or a new price, counts in a chat that is running,
+    /// in a sentence.
     fn first_cap(&self, entry: &Entry) -> Option<String> {
+        if entry.id == Id::Price {
+            return (self.in_chat && entry.when == When::AtOnce).then(|| {
+                "It also counts for what this chat used since you last opened it.".to_string()
+            });
+        }
         let first = match entry.id {
             Id::SpendCap => !self.context.capped,
             Id::TokenCap => !self.context.capped && self.context.saved_token_cap.is_none(),
@@ -535,6 +572,7 @@ impl Sheet {
             Wanted::Word(word) => Some(word.clone()),
             Wanted::Whole(count) => Some(count.to_string()),
             Wanted::Decimal(amount) => Some(number(*amount)),
+            Wanted::Price(input, output) => Some(super::catalog::price(*input, *output)),
         };
         let shown = match (entry.id, wanted) {
             (Id::Approval, Wanted::Word(word)) => word.parse::<ApprovalMode>().map_or_else(
@@ -546,7 +584,8 @@ impl Sheet {
             }
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
             (Id::SpendCap, Wanted::Decimal(amount)) => dollars(*amount),
-            (Id::SpendCap | Id::TokenCap, Wanted::Default) => "none".to_string(),
+            (_, Wanted::Price(input, output)) => price_shown(*input, *output),
+            (Id::SpendCap | Id::TokenCap | Id::Price, Wanted::Default) => "none".to_string(),
             (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
                 format!("{} tokens", grouped(*count))
             }
@@ -580,24 +619,49 @@ impl Sheet {
             && !context.allow_unpriced
             && !context.unpriced.is_empty()
         {
-            let tables: Vec<String> = context
-                .unpriced
-                .iter()
-                .map(|name| format!("[providers.{name}.pricing]"))
-                .collect();
+            let theirs = context.unpriced.join(" and ");
+            // The list has a row for the price of the provider in use.
+            let how = if context.unpriced == [context.provider.as_str()] {
+                "Set its `price` first, such as 3/15 for $3 a million tokens in and $15 out."
+                    .to_string()
+            } else {
+                let tables: Vec<String> = context
+                    .unpriced
+                    .iter()
+                    .map(|name| format!("[providers.{name}.pricing]"))
+                    .collect();
+                format!(
+                    "Add input_per_mtok and output_per_mtok under {} first.",
+                    tables.join(" and ")
+                )
+            };
             return Err(Refusal::WouldBreak {
                 name: entry.name,
                 why: format!(
-                    "A cap is counted with the prices in the configuration, and {} {} none, \
-                     so the next chat would refuse to start. Add input_per_mtok and \
-                     output_per_mtok under {} first.",
-                    context.unpriced.join(" and "),
+                    "A cap is counted with the prices in the configuration, and {theirs} {} \
+                     none, so the next chat would refuse to start. {how}",
                     if context.unpriced.len() == 1 {
                         "has"
                     } else {
                         "have"
                     },
-                    tables.join(" and "),
+                ),
+            });
+        }
+        // Taken away from under a cap in dollars, it leaves nothing to
+        // count the cap with.
+        if entry.id == Id::Price
+            && value.is_none()
+            && context.capped
+            && context.saved_token_cap.is_none()
+            && !context.allow_unpriced
+        {
+            return Err(Refusal::WouldBreak {
+                name: entry.name,
+                why: format!(
+                    "The configuration has a cap in dollars, which is counted with prices, and \
+                     {} has no cap in tokens. Take the cap away first, or give another price.",
+                    context.provider,
                 ),
             });
         }
@@ -745,6 +809,7 @@ fn toml_value(wanted: &Wanted) -> toml::Value {
         Wanted::Word(word) => toml::Value::String(word.clone()),
         Wanted::Whole(count) => toml::Value::Integer(i64::try_from(*count).unwrap_or(i64::MAX)),
         Wanted::Decimal(amount) => toml::Value::Float(*amount),
+        Wanted::Price(input, output) => crate::config::SettingKind::price(*input, *output),
     }
 }
 
@@ -1411,6 +1476,70 @@ total_usd = 5.0
         }
         let outside = sheet_of(&uncapped, None).propose("cap", "5", Keep::Saved);
         assert_eq!(outside.expect("allowed").comes_first, None);
+    }
+
+    /// A price is typed as two amounts. One alone is not taken, and
+    /// neither is one below zero.
+    #[test]
+    fn a_price_is_two_amounts() {
+        let running = crate::cli::settings::Running {
+            caps_live: true,
+            ..crate::cli::settings::catalog::tests::running()
+        };
+        let uncapped = PRICED.replace("[budget]\ntotal_usd = 5.0\n", "");
+        let sheet = sheet_of(&uncapped, Some(&running));
+        for typed in ["3/15", "$3/$15", "3 15", "3 / 15.0"] {
+            let priced = sheet
+                .propose("price", typed, Keep::Saved)
+                .unwrap_or_else(|refusal| panic!("{typed}: {}", refusal.said()));
+            assert_eq!(priced.to, "$3.00 in, $15.00 out per million tokens");
+            assert_eq!(priced.live, Some(Live::Caps));
+            assert_eq!(priced.loosens, None);
+            let said = priced.comes_first.expect("it says what it counts");
+            assert!(said.contains("since you last opened it"), "{said}");
+        }
+        for typed in ["3", "3/", "-1/2", "1/2/3", "nan/1", "cheap"] {
+            let refusal = sheet
+                .propose("price", typed, Keep::Saved)
+                .expect_err("not a price")
+                .said();
+            assert!(refusal.contains("input and then output"), "{refusal}");
+        }
+
+        // Under a cap in dollars the price has to stay.
+        let refusal = sheet_of(PRICED, Some(&running))
+            .propose("price", "none", Keep::Saved)
+            .expect_err("the cap needs it")
+            .said();
+        assert!(refusal.contains("Take the cap away first"), "{refusal}");
+    }
+
+    /// A first cap over a model with no price names the row that sets one,
+    /// and is taken once it is set, in the same chat.
+    #[test]
+    fn a_first_cap_follows_the_price_it_asked_for() {
+        let start = PRICED.find("[providers.local.pricing]").expect("priced");
+        let mut sheet = sheet_of(&PRICED[..start], None);
+        let refusal = sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect_err("no price")
+            .said();
+        assert!(refusal.contains("Set its `price` first"), "{refusal}");
+
+        let price = sheet
+            .propose("price", "3/15", Keep::Saved)
+            .expect("a price");
+        sheet.accept(&price, Keep::Saved);
+        sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect("counted with the new price");
+        let none = sheet
+            .propose("price", "none", Keep::Saved)
+            .expect("no cap is set");
+        sheet.accept(&none, Keep::Saved);
+        sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect_err("the price is gone");
     }
 
     /// In a chat whose runtime follows the configuration's caps, a saved

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
-use super::project_config::{looser_of, Looser};
+use super::project_config::{is_section, looser_of, Looser};
 use super::{ActonAIConfig, NamedProviderConfig};
 use crate::safe_defaults::SANDBOX_BY_DEFAULT;
 
@@ -200,6 +200,12 @@ pub enum SettingKind {
     Dollars,
     /// A count of tokens, above zero.
     Tokens,
+    /// What a provider's tokens cost: two amounts in dollars for a million
+    /// tokens, one for input and one for output, each zero or more. They
+    /// are given together, as the table that
+    /// [`price`](SettingKind::price) makes. A price for cached input that
+    /// the configuration has stays as it is.
+    Price,
     /// A word or a name.
     Text,
     /// Not changed through a settings screen.
@@ -316,6 +322,8 @@ pub(crate) struct Facts<'a> {
     /// Whether the runtime's caps follow the configuration while it
     /// runs.
     pub(crate) caps_live: bool,
+    /// The providers whose price the program set on the builder.
+    pub(crate) priced_by_program: &'a BTreeSet<String>,
     /// Which of the runtime's limits follow the configuration while it
     /// runs.
     pub(crate) limits_live: LimitsLive,
@@ -407,7 +415,47 @@ pub(crate) fn approval_shown(mode: &str) -> &'static str {
     }
 }
 
+/// The two amounts a price has, by their names in the configuration.
+pub(crate) const INPUT_PRICE: &str = "input_per_mtok";
+pub(crate) const OUTPUT_PRICE: &str = "output_per_mtok";
+
+/// An amount in dollars that is not rounded where it is finer than a
+/// cent, so that two different amounts never read the same: `$0.075`.
+pub(crate) fn exact_dollars(amount: f64) -> String {
+    if ((amount * 100.0).round() - amount * 100.0).abs() > 1e-6 {
+        format!("${amount}")
+    } else {
+        dollars(amount)
+    }
+}
+
+/// The price of input and of output in a pricing table.
+pub(crate) fn price_in(value: &toml::Value) -> Option<(f64, f64)> {
+    let of = |name| value.get(name).and_then(amount);
+    Some((of(INPUT_PRICE)?, of(OUTPUT_PRICE)?))
+}
+
+/// A price as a list shows it.
+pub(crate) fn price_shown(input: f64, output: f64) -> String {
+    format!(
+        "{} in, {} out per million tokens",
+        exact_dollars(input),
+        exact_dollars(output)
+    )
+}
+
 impl SettingKind {
+    /// The value of a setting of the kind [`Price`](Self::Price): what a
+    /// million tokens of input and a million tokens of output cost, in
+    /// dollars.
+    #[must_use]
+    pub fn price(input: f64, output: f64) -> toml::Value {
+        let mut price = toml::Table::new();
+        price.insert(INPUT_PRICE.to_string(), input.into());
+        price.insert(OUTPUT_PRICE.to_string(), output.into());
+        price.into()
+    }
+
     /// Whether a setting of this kind takes `value`. The error says what
     /// it takes instead, as the end of a sentence, or for a setting that
     /// is not changed here, why not.
@@ -457,6 +505,23 @@ impl SettingKind {
                     return Ok(());
                 }
                 takes("a whole number of tokens above zero".to_string())
+            }
+            Self::Price => {
+                let rate = |value: &toml::Value| {
+                    amount(value).is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+                };
+                let fits = price_in(value).is_some()
+                    && value
+                        .as_table()
+                        .is_some_and(|table| table.values().all(rate));
+                if fits {
+                    return Ok(());
+                }
+                takes(
+                    "two amounts in dollars, zero or more, for a million tokens of input and a \
+                     million tokens of output"
+                        .to_string(),
+                )
             }
             Self::Text => {
                 if value.is_str() {
@@ -519,6 +584,7 @@ enum What {
     Effort { used: bool },
     Temperature,
     AnswerLimit,
+    Price,
     Approval { by_list: bool },
     Sandbox { own_profile: bool },
     SpendCap,
@@ -589,6 +655,10 @@ impl What {
                 |value| amount(value).map_or_else(|| text(value), number),
             ),
             Self::AnswerLimit => value.map_or_else(|| "the provider's own".to_string(), tokens),
+            Self::Price => value.and_then(price_in).map_or_else(
+                || "none".to_string(),
+                |(input, output)| price_shown(input, output),
+            ),
             // "deny" comes before the list, and the other two do not.
             Self::Approval { by_list: true }
                 if value.and_then(toml::Value::as_str) != Some("deny") =>
@@ -644,9 +714,12 @@ struct Described {
 impl Facts<'_> {
     fn source(&self, key: &[String]) -> SettingSource {
         let held = lookup(self.held, key).is_some();
-        if self.this_run.contains(key) {
+        // A setting that is a section, such as a price, is changed by the
+        // keys in it.
+        let among = |keys: &BTreeSet<Vec<String>>| keys.iter().any(|one| one.starts_with(key));
+        if among(self.this_run) {
             SettingSource::ThisRun
-        } else if held && self.by_program.contains(key) {
+        } else if held && among(self.by_program) {
             SettingSource::Host
         } else if held && self.file.is_some_and(|file| lookup(file, key).is_some()) {
             SettingSource::File
@@ -700,7 +773,7 @@ impl Facts<'_> {
             kind: described.kind,
             when: described.when,
             resets: described.resets,
-            loosens: looser_of(&key) != Looser::Never,
+            loosens: !is_section(&key) && looser_of(&key) != Looser::Never,
             provider: provider.cloned(),
             key,
         }
@@ -844,8 +917,42 @@ impl Facts<'_> {
             self.entry(of("reasoning_effort"), effort, Some(mark)),
             self.entry(of("temperature"), temperature, Some(mark)),
             self.entry(of("max_tokens"), answer_limit, Some(mark)),
+            self.price(mark),
             self.api_key(held, mark),
         ]
+    }
+
+    /// What the provider's tokens cost. A price the program set on the
+    /// builder is not in the configuration and is not changed here.
+    fn price(&self, mark: &SettingProvider) -> SettingEntry {
+        let own = self.priced_by_program.contains(&mark.name);
+        let mut entry = self.entry(
+            key(["providers", &mark.name, "pricing"]),
+            Described {
+                what: What::Price,
+                name: "price",
+                group: SettingGroup::Model,
+                about: "What this provider's tokens cost, in dollars per million: input, then \
+                        output. A new price also counts for what a run used before it.",
+                kind: if own {
+                    SettingKind::Fixed {
+                        why: "The program that started this run set the price.".to_string(),
+                    }
+                } else {
+                    SettingKind::Price
+                },
+                when: self.caps_when(),
+                resets: true,
+            },
+            Some(mark),
+        );
+        if own {
+            entry.value = None;
+            entry.shown = "set by the program".to_string();
+            entry.source = SettingSource::Host;
+            entry.next = None;
+        }
+        entry
     }
 
     /// Whether a key is set and where it is read from. Never the key.

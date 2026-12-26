@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::cli::error::CliError;
 
@@ -314,7 +314,7 @@ pub(crate) fn edited(text: &str, edits: &[Edit]) -> Result<String, String> {
     Ok(after)
 }
 
-fn change(root: &mut Table, edit: &Edit) -> Result<(), String> {
+fn change(root: &mut dyn TableLike, edit: &Edit) -> Result<(), String> {
     let name = edit.key.join(".");
     let Some((field, parents)) = edit.key.split_last() else {
         return Err("a setting needs a key".to_string());
@@ -322,12 +322,19 @@ fn change(root: &mut Table, edit: &Edit) -> Result<(), String> {
     match &edit.change {
         Change::Set(value) => {
             let mut table = root;
+            // What is under a table written on one line is written there too.
+            let mut inline = false;
             for parent in parents {
-                let item = table
-                    .entry(parent)
-                    .or_insert_with(|| Item::Table(Table::new()));
+                let item = table.entry(parent).or_insert_with(|| {
+                    if inline {
+                        Item::Value(InlineTable::new().into())
+                    } else {
+                        Item::Table(Table::new())
+                    }
+                });
+                inline |= item.is_inline_table();
                 table = item
-                    .as_table_mut()
+                    .as_table_like_mut()
                     .ok_or_else(|| format!("`{parent}` in `{name}` is not a table"))?;
             }
             let mut new = edit_value(value)?;
@@ -351,12 +358,12 @@ fn change(root: &mut Table, edit: &Edit) -> Result<(), String> {
 
 /// Takes `field` out of the table at `parents`, and then each table on the
 /// way back up that this left with nothing in it.
-fn remove(table: &mut Table, parents: &[String], field: &str) {
+fn remove(table: &mut dyn TableLike, parents: &[String], field: &str) {
     let Some((next, rest)) = parents.split_first() else {
         table.remove(field);
         return;
     };
-    let Some(child) = table.get_mut(next).and_then(Item::as_table_mut) else {
+    let Some(child) = table.get_mut(next).and_then(Item::as_table_like_mut) else {
         return;
     };
     remove(child, rest, field);
