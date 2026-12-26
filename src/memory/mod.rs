@@ -132,9 +132,9 @@ pub use store::{
     ClaimSession, ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions,
     LoadConversationHistory, LoadSessionSettings, OpenProjectSession, ProjectSessionOpened,
     ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn, SessionClaimed,
-    SessionCreated, SessionList, SessionReleased, SessionResolved, SessionSettingsLoaded,
-    SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle, TouchSession,
-    UpdateSessionMetadata,
+    SessionCreated, SessionDeleted, SessionList, SessionReleased, SessionResolved,
+    SessionSettingsLoaded, SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle,
+    TouchSession, UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages

@@ -324,4 +324,26 @@ async fn a_chat_open_in_another_terminal_is_left_to_that_terminal() {
         .await;
     assert!(named.status.success(), "{named:?}");
     assert_eq!(fixture.chat_in(&api, &[]).await, "api");
+
+    // Deleted, it takes the records of its turns with it, and no others.
+    let turns = |session: &serde_json::Value| {
+        let conversation = session["conversation_id"].as_str().expect("an ID");
+        fixture.root.path().join("turns").join(conversation)
+    };
+    let sessions = fixture.sessions().await;
+    let (gone, stays) = (
+        turns(session(&sessions, "api")),
+        turns(session(&sessions, "api-2")),
+    );
+    assert!(gone.exists() && stays.exists());
+    let deleted = fixture
+        .invoke(&api, &["session", "delete", "api", "--force"])
+        .await;
+    assert!(deleted.status.success(), "{deleted:?}");
+    let said = String::from_utf8_lossy(&deleted.stderr);
+    assert!(
+        said.contains("Deleted session 'api'. The records of its"),
+        "{said}"
+    );
+    assert!(!gone.exists() && stays.exists());
 }

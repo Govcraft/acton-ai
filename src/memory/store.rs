@@ -603,6 +603,18 @@ impl Request for DeleteSession {
     type Response = OperationCompleted;
 }
 
+/// A session and its conversation were deleted. Broadcast by the store, so
+/// that whoever keeps something of the conversation elsewhere can remove
+/// that too.
+#[acton_message]
+#[non_exhaustive]
+pub struct SessionDeleted {
+    /// The name the session had.
+    pub name: String,
+    /// Its conversation.
+    pub conversation: ConversationId,
+}
+
 // -----------------------------------------------------------------------------
 // Memory Messages
 // -----------------------------------------------------------------------------
@@ -1788,6 +1800,7 @@ fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore
         let was_ours = ours.is_some();
         // A deletion that fails leaves the session claimed as it was.
         let place = actor.model.session_claims.place_for(&name);
+        let broker = actor.broker().clone();
 
         Reply::pending(async move {
             // Held until the session is gone, so nobody opens it meanwhile.
@@ -1802,7 +1815,19 @@ fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             };
             let result = match hold {
                 Ok(hold) => {
-                    let deleted = persistence::delete_session(&conn, &name).await;
+                    // Read first: afterwards nothing names the conversation.
+                    let found = persistence::resolve_session(&conn, &name).await;
+                    let deleted = match &found {
+                        Ok(_) => persistence::delete_session(&conn, &name).await,
+                        Err(error) => Err(error.clone()),
+                    };
+                    if let (Ok(Some(session)), Ok(())) = (found, &deleted) {
+                        let conversation = session.conversation_id;
+                        let name = name.clone();
+                        broker
+                            .broadcast(SessionDeleted { name, conversation })
+                            .await;
+                    }
                     log_failure(operation, &deleted);
                     match hold {
                         Some(hold) if deleted.is_ok() => hold.retire().await,

@@ -226,8 +226,8 @@ pub mod prelude {
         ListSessions, LoadCheckpoint, LoadMemories, MemoriesLoaded, Memory, MemorySearchResults,
         MemoryStore, MemoryStoreMetrics, MemoryStoreMetricsSnapshot, MemoryStored,
         OperationCompleted, PersistenceConfig, PersistenceError, ResolveSession, SaveCheckpoint,
-        ScoredMemory, SearchMemories, SessionCreated, SessionInfo, SessionList, SessionResolved,
-        StoreMemory, StubEmbeddingProvider, TouchSession, TruncationStrategy,
+        ScoredMemory, SearchMemories, SessionCreated, SessionDeleted, SessionInfo, SessionList,
+        SessionResolved, StoreMemory, StubEmbeddingProvider, TouchSession, TruncationStrategy,
         UpdateSessionMetadata,
     };
     pub use crate::messages::*;
