@@ -438,10 +438,13 @@ pub async fn execute<'a>(
     let window_tokens = window.as_ref().map(|window| window.config().max_tokens);
     let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
     let memory = if memory_wanted && window_holds_memory(window_tokens) {
-        Some(ProjectMemory::load(&store, &project, window.as_ref()).await?)
+        let facts = rt.open_facts().await?;
+        let memory = ProjectMemory::load(&facts, &project, window.as_ref()).await?;
+        Some((facts, memory))
     } else {
         None
     };
+    let (facts, memory) = memory.unzip();
     let memory_note = match (&memory, window_tokens) {
         (Some(memory), _) => memory.note(&crate::cli::program_name()),
         // Left out for want of room, not because anyone turned it off:
@@ -569,16 +572,18 @@ pub async fn execute<'a>(
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);
     }
-    if let Some(memory) = &memory {
+    if let (Some(facts), Some(memory)) = (&facts, &memory) {
         // The tools act for this project and this session and nothing
         // else. Each call is a request to the store actor, and is checked,
         // asked about and audited like any other tool call.
-        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
+        conv = MemoryTools::new(facts.clone(), memory.project.clone(), session_name.clone())
+            .in_app(crate::cli::APP_NAME)
+            .counting_turns_in(store.clone())
             .install(conv)?;
         // A question about forgetting or correcting a fact shows what
         // the fact says, which the id the model gives does not.
         if let Some(approvals) = rt.approvals() {
-            approvals.show_facts_of(&store, &memory.project);
+            approvals.show_facts_of(facts, &memory.project);
         }
     }
     if let Some(keeper) = &keeper {

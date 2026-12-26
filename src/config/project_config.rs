@@ -222,6 +222,9 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("mcp_servers.*.tool_timeout_secs", Judged, Never),
     ("mcp_servers.*.url", Judged, Given),
     ("persistence.db_path", Inside("keeps its database"), Never),
+    // Held wherever it points: a file that comes with the project could
+    // hold facts nobody here saved, and each is told to the model.
+    ("persistence.memory_path", Judged, Never),
     // A project's own key, written in its file, is its to give.
     ("providers.*.api_key", Free, Never),
     // The three that decide where a key and the conversation go.
@@ -491,6 +494,10 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
         // Bits for anyone but the owner.
         "introspection.socket_mode" => (value.as_integer().is_none_or(|mode| mode & !0o700 != 0))
             .then(|| "lets other accounts on this machine use the control socket".to_string()),
+        "persistence.memory_path" => Some(format!(
+            "reads and keeps what is remembered about your projects in {}",
+            listed(value)
+        )),
         _ => None,
     }
 }

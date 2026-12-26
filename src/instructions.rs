@@ -743,7 +743,9 @@ mod tests {
                 AgentInstructions::discover_with_root(&package, &root, None).unwrap();
 
             assert_eq!(instructions.layers().len(), 1);
-            assert!(!instructions.context_fragment().contains("private"));
+            // The whole text, not a word of it: the headings hold paths, and
+            // a Mac's temporary directory is under `/private`.
+            assert!(!instructions.context_fragment().contains("the private text"));
             assert_eq!(
                 instructions.left_out()[0].reason,
                 LeftOutReason::OutsideWorkspace { target: private }

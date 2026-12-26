@@ -22,7 +22,6 @@ pub mod render;
 mod screen;
 pub(crate) mod settings_view;
 pub mod setup;
-mod shell;
 pub mod slash;
 mod sources;
 pub mod spinner;
@@ -612,7 +611,7 @@ pub async fn run(
 
         // Running a command of the person's own needs the screen that
         // shows it as it runs. Sent on as a message, it would only confuse.
-        if shell::command_in(trimmed).is_some() {
+        if crate::shell::command_in(trimmed).is_some() {
             println!(
                 "{}(running a command with ! needs the chat's input box, which this terminal \
                  does not get: the line prompt is used when TERM is dumb or \

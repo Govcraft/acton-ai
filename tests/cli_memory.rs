@@ -2,8 +2,8 @@
 //!
 //! A chat saves facts about the project it is started in, and the next chat
 //! there is told them. These run the real binary against a scripted model
-//! and one session database, and look at what the model was sent, what the
-//! database holds afterwards, and what the `memory` command says about it.
+//! and one file of facts, and look at what the model was sent, what the
+//! file holds afterwards, and what the `memory` command says about it.
 pub mod mock_llm;
 
 use mock_llm::{provider_toml, tool_named, tool_results, MockServer, Round};
@@ -178,7 +178,7 @@ async fn a_fact_saved_in_one_chat_is_told_to_the_next_chat_in_that_project_and_n
     // turn.
     assert_eq!(
         facts[0]["source"],
-        json!({ "origin": "model", "session": "api", "turn": 1 })
+        json!({ "origin": "model", "app": "acton-ai", "session": "api", "turn": 1 })
     );
     assert_eq!(saved["id"], handle(&facts[0]));
 
@@ -307,7 +307,10 @@ async fn the_person_lists_corrects_forgets_and_erases_what_is_saved() {
             ],
         )
         .await;
-    assert_eq!(added["source"], json!({ "origin": "person" }));
+    assert_eq!(
+        added["source"],
+        json!({ "origin": "person", "app": "acton-ai" })
+    );
     assert_eq!(added["tags"], json!(["auth"]));
     fixture
         .run(&api, &["memory", "add", "Tests need cargo test"])
@@ -379,9 +382,9 @@ async fn the_person_lists_corrects_forgets_and_erases_what_is_saved() {
     assert_eq!(actions, ["saved", "forgotten", "erased"]);
     // Not in a table, and not in the space a deleted row leaves behind in
     // the database file or its log either.
-    let database = fixture.root.path().join("acton-ai.db");
+    let database = fixture.root.path().join("project-memory.db");
     assert!(database.exists(), "the test looks at the right file");
-    for file in [database.clone(), database.with_extension("db-wal")] {
+    for file in [database.clone(), database.with_extension("db-journal")] {
         let bytes = std::fs::read(&file).unwrap_or_default();
         assert!(
             !String::from_utf8_lossy(&bytes).contains("hunter2"),

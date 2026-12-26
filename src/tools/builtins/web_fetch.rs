@@ -2,6 +2,7 @@
 //!
 //! Fetches content from URLs.
 
+use super::public_only::{NotPublic, PublicOnly};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -17,6 +18,8 @@ use url::Url;
 pub struct WebFetchTool {
     /// HTTP client
     client: reqwest::Client,
+    /// Keeps the client off this machine and the private network
+    public_only: PublicOnly,
     /// Maximum response size read off the socket, in bytes
     max_response_size: usize,
     /// Maximum extracted text handed back to the model, in characters
@@ -25,17 +28,7 @@ pub struct WebFetchTool {
 
 impl Default for WebFetchTool {
     fn default() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent("acton-ai/0.1")
-            .build()
-            .expect("failed to create HTTP client");
-
-        Self {
-            client,
-            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
-            max_body_chars: DEFAULT_MAX_BODY_CHARS,
-        }
+        Self::with_config(Duration::from_secs(30), DEFAULT_MAX_RESPONSE_SIZE)
     }
 }
 
@@ -571,14 +564,19 @@ impl WebFetchTool {
     /// Creates a web fetch tool with custom settings.
     #[must_use]
     pub fn with_config(timeout: Duration, max_response_size: usize) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .user_agent("acton-ai/0.1")
+        let public_only = PublicOnly::new();
+        let client = public_only
+            .applied_to(
+                reqwest::Client::builder()
+                    .timeout(timeout)
+                    .user_agent("acton-ai/0.1"),
+            )
             .build()
             .expect("failed to create HTTP client");
 
         Self {
             client,
+            public_only,
             max_response_size,
             max_body_chars: DEFAULT_MAX_BODY_CHARS,
         }
@@ -653,7 +651,10 @@ impl WebFetchTool {
     }
 
     /// Validates and normalizes the URL.
-    fn validate_url(url: &str) -> Result<String, ToolError> {
+    ///
+    /// A host written as a name passes here. Where it leads is judged when
+    /// the client connects; see [`PublicOnly`].
+    fn validate_url(&self, url: &str) -> Result<String, ToolError> {
         // Parse the URL
         let parsed = Url::parse(url)
             .map_err(|e| ToolError::validation_failed("web_fetch", format!("invalid URL: {e}")))?;
@@ -669,28 +670,9 @@ impl WebFetchTool {
             }
         }
 
-        // Block localhost and private IPs for security
-        if let Some(host) = parsed.host_str() {
-            let is_local = host == "localhost"
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host.starts_with("192.168.")
-                || host.starts_with("10.")
-                || host.starts_with("172.16.")
-                || host.starts_with("172.17.")
-                || host.starts_with("172.18.")
-                || host.starts_with("172.19.")
-                || host.starts_with("172.2")
-                || host.starts_with("172.30.")
-                || host.starts_with("172.31.");
-
-            if is_local {
-                return Err(ToolError::validation_failed(
-                    "web_fetch",
-                    "cannot fetch from localhost or private IP addresses",
-                ));
-            }
-        }
+        self.public_only
+            .check(&parsed)
+            .map_err(|refused| ToolError::validation_failed("web_fetch", refused.to_string()))?;
 
         Ok(parsed.to_string())
     }
@@ -698,6 +680,7 @@ impl WebFetchTool {
 
 impl ToolExecutorTrait for WebFetchTool {
     fn execute(&self, args: Value) -> ToolExecutionFuture {
+        let tool = self.clone();
         let client = self.client.clone();
         let max_size = self.max_response_size;
         let max_body_chars = self.max_body_chars;
@@ -716,7 +699,7 @@ impl ToolExecutorTrait for WebFetchTool {
             }
 
             // Validate URL
-            let url = Self::validate_url(&args.url)?;
+            let url = tool.validate_url(&args.url)?;
             let start = args.start.unwrap_or(0);
 
             // Build request
@@ -768,7 +751,9 @@ impl ToolExecutorTrait for WebFetchTool {
 
             // Execute request
             let response = request.send().await.map_err(|e| {
-                if e.is_timeout() {
+                if let Some(refused) = NotPublic::behind(&e) {
+                    ToolError::execution_failed("web_fetch", refused.to_string())
+                } else if e.is_timeout() {
                     ToolError::timeout("web_fetch", Duration::from_secs(args.timeout.unwrap_or(30)))
                 } else if e.is_connect() {
                     ToolError::execution_failed("web_fetch", format!("connection failed: {e}"))
@@ -824,7 +809,7 @@ impl ToolExecutorTrait for WebFetchTool {
         }
 
         // Validate URL format
-        Self::validate_url(&args.url)?;
+        self.validate_url(&args.url)?;
 
         Ok(())
     }
@@ -836,7 +821,7 @@ mod tests {
 
     #[test]
     fn validate_url_accepts_https() {
-        let result = WebFetchTool::validate_url("https://example.com/path");
+        let result = WebFetchTool::new().validate_url("https://example.com/path");
         assert!(result.is_ok());
     }
 
@@ -1221,39 +1206,68 @@ mod tests {
 
     #[test]
     fn validate_url_accepts_http() {
-        let result = WebFetchTool::validate_url("http://example.com/path");
+        let result = WebFetchTool::new().validate_url("http://example.com/path");
         assert!(result.is_ok());
     }
 
     #[test]
     fn validate_url_rejects_ftp() {
-        let result = WebFetchTool::validate_url("ftp://example.com/file");
+        let result = WebFetchTool::new().validate_url("ftp://example.com/file");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unsupported"));
     }
 
     #[test]
     fn validate_url_rejects_localhost() {
-        let result = WebFetchTool::validate_url("http://localhost/api");
+        let result = WebFetchTool::new().validate_url("http://localhost/api");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("localhost"));
     }
 
     #[test]
     fn validate_url_rejects_private_ip() {
-        let result = WebFetchTool::validate_url("http://192.168.1.1/api");
+        let result = WebFetchTool::new().validate_url("http://192.168.1.1/api");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("private"));
 
-        let result = WebFetchTool::validate_url("http://10.0.0.1/api");
+        let result = WebFetchTool::new().validate_url("http://10.0.0.1/api");
         assert!(result.is_err());
     }
 
     #[test]
     fn validate_url_rejects_invalid() {
-        let result = WebFetchTool::validate_url("not a url");
+        let result = WebFetchTool::new().validate_url("not a url");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("invalid"));
+    }
+
+    /// The model is told why, and not that a connection failed: it would
+    /// try that again.
+    #[tokio::test]
+    async fn a_name_that_leads_to_a_private_address_is_refused_in_plain_words() {
+        let public_only = super::super::public_only::tests::rule(vec![(
+            "innocent.example",
+            vec!["10.0.0.1".parse().expect("an address")],
+        )]);
+        let mut tool = WebFetchTool::new();
+        tool.client = public_only
+            .applied_to(reqwest::Client::builder().no_proxy())
+            .build()
+            .expect("a client");
+        tool.public_only = public_only;
+
+        let said = tool
+            .execute(serde_json::json!({"url": "http://innocent.example/"}))
+            .await
+            .expect_err("a refusal")
+            .to_string();
+
+        assert!(
+            said.contains("localhost or private IP addresses, and innocent.example leads to one"),
+            "{said}"
+        );
+        assert!(!said.contains("connection failed"), "{said}");
+        assert!(!said.contains("10.0.0.1"), "{said}");
     }
 
     #[tokio::test]

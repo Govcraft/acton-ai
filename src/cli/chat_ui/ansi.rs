@@ -1,37 +1,24 @@
-//! The colours a command printed, and nothing else it asked the terminal for.
+//! What a program or a model wrote, as lines the chat's screen can draw.
 //!
-//! A command's output is bytes meant for a terminal, and some of them are
-//! instructions: move the cursor, clear the screen, set the window's title,
-//! make this text red. The chat owns its terminal, so it carries out none of
-//! them. It reads the output itself, keeps the instructions that only colour
-//! or stress text, and turns those into spans the painter writes in its own
-//! words. Every other instruction is left out whole, so nothing of it shows
-//! as stray characters either.
-//!
-//! What reaches the terminal is therefore never a byte the command wrote as
-//! an instruction. The worst a command can do is choose a colour.
+//! [`shell::output`](crate::shell) reads the text and leaves out every
+//! instruction to a terminal but the ones that colour or stress text. Here
+//! those become the tones the painter writes in its own words.
 //!
 //! A model's answer is read the same way. Asked for colour, a model writes
 //! the same instructions into its answer, and what it writes is trusted no
 //! further than a command's output is.
 
-use super::text::{Color, Line, Paint, Tone};
+pub(crate) use crate::shell::output::begins_an_instruction;
+use crate::shell::output::Look;
+use crate::shell::{OutputLine, Paint};
+
+use super::text::{Line, Tone};
 
 /// Reads a command's output a line at a time. The look a command turned on
 /// in one line holds in the next until the command turns it off.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Shown {
-    paint: Paint,
-}
-
-/// The characters an instruction to the terminal begins with: the escape
-/// character, and the single characters some terminals take for an escape
-/// and the character after it.
-pub(crate) fn begins_an_instruction(c: char) -> bool {
-    matches!(
-        c,
-        '\u{1b}' | '\u{9b}' | '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}'
-    )
+    look: Look,
 }
 
 /// Whether `raw` holds an instruction to the terminal.
@@ -118,12 +105,12 @@ pub(crate) fn plain(raw: &str) -> String {
 impl Shown {
     /// Whether text read now has a look of its own.
     pub(crate) fn painted(&self) -> bool {
-        self.paint != Paint::default()
+        self.look.paint() != Paint::default()
     }
 
     /// The look in force, when there is one.
     pub(crate) fn paint(&self) -> Option<Paint> {
-        self.painted().then_some(self.paint)
+        self.painted().then_some(self.look.paint())
     }
 
     /// One line of output as spans. Text the command gave no look of its own
@@ -141,216 +128,34 @@ impl Shown {
     }
 
     fn read(&mut self, raw: &str, base: Tone, returns: bool) -> Line {
-        let mut line = Line::new();
-        let mut run = String::new();
-        // Whether the command has gone back to the start of the line. What
-        // it writes next goes over what is there, as a progress bar does,
-        // and what it wrote last is what a terminal would be showing. A
-        // return with no text after it changes nothing a person can see.
-        let mut returned = false;
-        let mut chars = raw.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                c if begins_an_instruction(c) => {
-                    let tone = self.tone(base);
-                    line.push(tone, std::mem::take(&mut run));
-                    self.sequence(c, &mut chars);
-                }
-                '\r' => returned = returns,
-                c if c.is_control() && c != '\t' => {}
-                c => {
-                    if std::mem::take(&mut returned) {
-                        run.clear();
-                        line = Line::new();
-                    }
-                    run.push(c);
-                }
-            }
-        }
-        line.push(self.tone(base), run);
-        line
+        line_of(self.look.read(raw, returns), base)
     }
 
-    fn tone(&self, base: Tone) -> Tone {
-        if self.paint == Paint::default() {
+    /// Takes one instruction off `chars`, whose first character was `first`:
+    /// see [`Look::sequence`].
+    pub(crate) fn sequence(&mut self, first: char, chars: &mut impl Iterator<Item = char>) -> bool {
+        self.look.sequence(first, chars)
+    }
+}
+
+/// `read` as a line of the chat's own. Text with no look of its own takes
+/// `base`.
+pub(crate) fn line_of(read: OutputLine, base: Tone) -> Line {
+    let mut line = Line::new();
+    for span in read.spans {
+        let tone = if span.paint == Paint::default() {
             base
         } else {
-            Tone::Shown(self.paint)
-        }
-    }
-
-    /// Takes one instruction off `chars`, whose first character was `first`,
-    /// and carries it out if all it does is change how text looks. Returns
-    /// whether the instruction ended, and `false` when the text did first.
-    pub(crate) fn sequence(&mut self, first: char, chars: &mut impl Iterator<Item = char>) -> bool {
-        // The two-character forms and the single characters some terminals
-        // take for the same thing.
-        let kind = match first {
-            '\u{1b}' => chars.next(),
-            '\u{9b}' => Some('['),
-            '\u{9d}' => Some(']'),
-            _ => Some('P'),
+            Tone::Shown(span.paint)
         };
-        match kind {
-            Some('[') => match control(chars) {
-                Control::Look(codes) => {
-                    self.look(&codes);
-                    true
-                }
-                Control::Other => true,
-                Control::Cut => false,
-            },
-            // Titles, links, clipboard writes and other strings addressed
-            // to the terminal: they end at a bell or a string terminator.
-            Some(']' | 'P' | 'X' | '^' | '_') => {
-                let mut escaped = false;
-                for c in chars.by_ref() {
-                    if matches!(c, '\u{7}' | '\u{9c}') || (escaped && c == '\\') {
-                        return true;
-                    }
-                    escaped = c == '\u{1b}';
-                }
-                false
-            }
-            // A sequence with intermediates, such as choosing a character
-            // set: it ends at the first character that is not one.
-            Some(' '..='/') => {
-                for c in chars.by_ref() {
-                    if !(' '..='/').contains(&c) {
-                        return true;
-                    }
-                }
-                false
-            }
-            // Any other is two characters long, and both are taken.
-            Some(_) => true,
-            None => false,
-        }
+        line.push(tone, span.text);
     }
-
-    /// Carries out "select graphic rendition", the one instruction that
-    /// only changes how text looks.
-    fn look(&mut self, codes: &str) {
-        let items: Vec<Vec<u16>> = codes
-            .split(';')
-            .map(|item| item.split(':').map(number).collect())
-            .collect();
-        let mut at = 0;
-        while let Some(item) = items.get(at) {
-            at += 1;
-            let code = item.first().copied().unwrap_or(0);
-            match code {
-                0 => self.paint = Paint::default(),
-                1 => self.paint.bold = true,
-                2 => self.paint.faint = true,
-                3 => self.paint.italic = true,
-                4 => self.paint.underline = item.get(1) != Some(&0),
-                7 => self.paint.inverse = true,
-                9 => self.paint.struck = true,
-                21 => self.paint.underline = true,
-                22 => (self.paint.bold, self.paint.faint) = (false, false),
-                23 => self.paint.italic = false,
-                24 => self.paint.underline = false,
-                27 => self.paint.inverse = false,
-                29 => self.paint.struck = false,
-                30..=37 => self.paint.ink = Some(Color::Indexed(low(code - 30))),
-                39 => self.paint.ink = None,
-                40..=47 => self.paint.ground = Some(Color::Indexed(low(code - 40))),
-                49 => self.paint.ground = None,
-                90..=97 => self.paint.ink = Some(Color::Indexed(low(code - 90 + 8))),
-                100..=107 => self.paint.ground = Some(Color::Indexed(low(code - 100 + 8))),
-                38 | 48 => {
-                    // `38:2::r:g:b` keeps its numbers to itself; `38;2;r;g;b`
-                    // spends the items that follow.
-                    let own = item.len() > 1;
-                    let numbers: Vec<u16> = if own {
-                        item[1..].to_vec()
-                    } else {
-                        let wanted = match items.get(at).and_then(|next| next.first()) {
-                            Some(5) => 2,
-                            Some(2) => 4,
-                            // Not a colour this reads. What follows cannot
-                            // be told apart from its numbers, so it is left.
-                            _ => return,
-                        };
-                        let taken: Vec<u16> = items
-                            .iter()
-                            .skip(at)
-                            .take(wanted)
-                            .map(|next| next.first().copied().unwrap_or(0))
-                            .collect();
-                        at += wanted;
-                        taken
-                    };
-                    let colour = match numbers.as_slice() {
-                        [5, n, ..] => Some(Color::Indexed(low(*n))),
-                        [2, rest @ ..] if rest.len() >= 3 => {
-                            // The colon form may name a colour space first.
-                            let rgb = &rest[rest.len() - 3..];
-                            Some(Color::Rgb(low(rgb[0]), low(rgb[1]), low(rgb[2])))
-                        }
-                        _ => None,
-                    };
-                    let Some(colour) = colour else { return };
-                    if code == 38 {
-                        self.paint.ink = Some(colour);
-                    } else {
-                        self.paint.ground = Some(colour);
-                    }
-                }
-                // Blinking, hidden text, fonts and the rest change nothing
-                // here. Hidden text in particular stays readable.
-                _ => {}
-            }
-        }
-    }
-}
-
-/// One number of an instruction. A missing one counts as zero, and one too
-/// long to hold is as large as a number gets.
-fn number(digits: &str) -> u16 {
-    match digits.parse() {
-        Ok(n) => n,
-        Err(_) if digits.is_empty() => 0,
-        Err(_) => u16::MAX,
-    }
-}
-
-/// A number of a colour, which a command may have written larger than any
-/// colour is.
-fn low(n: u16) -> u8 {
-    u8::try_from(n).unwrap_or(u8::MAX)
-}
-
-/// A control sequence, as far as this reader tells them apart.
-enum Control {
-    /// The one that changes how text looks, with its numbers.
-    Look(String),
-    /// Every other: cursor moves, clears, scrolling, modes, reports.
-    Other,
-    /// The text ended before the sequence did.
-    Cut,
-}
-
-/// Takes a control sequence off `chars`, after its introducer.
-fn control(chars: &mut impl Iterator<Item = char>) -> Control {
-    let mut codes = String::new();
-    let mut plain = true;
-    for c in chars.by_ref() {
-        match c {
-            '0'..='9' | ';' | ':' => codes.push(c),
-            // A private marker or an intermediate makes it another
-            // instruction, whatever its last character.
-            ' '..='?' => plain = false,
-            'm' if plain => return Control::Look(codes),
-            _ => return Control::Other,
-        }
-    }
-    Control::Cut
+    line
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::text::Color;
     use super::*;
 
     fn spans(line: &Line) -> Vec<(Tone, &str)> {

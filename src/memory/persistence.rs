@@ -3203,6 +3203,40 @@ fn parse_checkpoint_row(row: &libsql::Row) -> Result<CheckpointRecord, Persisten
     decode_row(&columns).map_err(|e| PersistenceError::deserialization_failed(e.to_string()))
 }
 
+/// The turn a session is in: one more than the user messages it has kept.
+///
+/// `None` when there is no such session.
+///
+/// A chat keeps a turn's messages when the turn ends, so while a turn is
+/// running the session holds the turns before it. A row that stands for a
+/// summary of earlier messages is not a turn.
+///
+/// # Errors
+///
+/// When the query fails.
+pub async fn session_turn(
+    conn: &Connection,
+    session: &str,
+) -> Result<Option<u32>, PersistenceError> {
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(m.id) FROM sessions s
+             LEFT JOIN messages m ON m.conversation_id = s.conversation_id
+                  AND m.role = 'user' AND m.elided_prefix IS NULL
+             WHERE s.name = ?1 GROUP BY s.name",
+            [session.to_string()],
+        )
+        .await
+        .map_err(failed("session_turn"))?;
+    let Some(row) = rows.next().await.map_err(failed("session_turn"))? else {
+        return Ok(None);
+    };
+    let kept: i64 = row
+        .get(0)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    Ok(u32::try_from(kept.saturating_add(1)).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

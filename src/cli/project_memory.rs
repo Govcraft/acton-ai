@@ -1,6 +1,6 @@
 //! What a run knows about its project from earlier chats.
 //!
-//! The facts are in the session database, kept by the store actor. This
+//! The facts are in a file every application shares, kept by the store actor. This
 //! module is the command's side: it asks the store for the project's facts
 //! when a run starts, lays them out within the part of the window set
 //! aside for them, and says what was loaded, for the screen and for the run
@@ -71,7 +71,7 @@ impl ProjectMemory {
             .await
             .map_err(|error| {
                 CliError::request(format!(
-                    "the session store did not answer when asked for the project's memory: \
+                    "the fact store did not answer when asked for the project's memory: \
                      {error}"
                 ))
             })?
@@ -178,6 +178,7 @@ mod tests {
             tags: Vec::new(),
             source: FactSource {
                 origin: FactOrigin::Model,
+                app: None,
                 session: Some("api".to_string()),
                 turn: Some(1),
             },
