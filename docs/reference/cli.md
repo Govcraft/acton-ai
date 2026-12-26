@@ -282,6 +282,35 @@ acton-ai memory export -o memory.json
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
 
+## Today's date
+
+A model takes the end of its training data for the present. Asked the date it
+gives a year that has passed, and it doubts news that is newer than it is. So
+a chat ends its system prompt with one line, after your `AGENTS.md` files and
+the project's facts:
+
+```text
+Today's date is Saturday, 2026-12-26. Your training data ends before this date, so what you remember of recent events may be out of date.
+```
+
+The day is the one in this machine's time zone. Only the day is named, so
+every turn of a day sends the same system prompt and a provider's prompt
+cache keeps working. A chat that runs past midnight is told the new day on
+its next turn. `heartbeat` and `serve` are told the same way.
+
+Turn it off under `[defaults]`:
+
+```toml
+[defaults]
+date_in_prompt = false
+```
+
+**Jobs and evals.** `run-job` and `eval` are not told the date, whatever
+`date_in_prompt` says, so a job is sent the same prompt on any day and an
+eval's scores don't move with the calendar. Pass `--date` to tell a job. The
+line is then in the messages of its [run record](#record-a-run), and
+`meta.config` shows `date_in_prompt = true`.
+
 ## Jobs
 
 In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.
