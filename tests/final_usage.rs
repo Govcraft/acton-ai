@@ -25,10 +25,8 @@ async fn a_request_still_streaming_is_waited_for_and_counted() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let last = ai
-        .shutdown_with_usage(Duration::from_secs(20))
-        .await
-        .expect("clean shutdown");
+    let last = ai.shutdown_with_usage(Duration::from_secs(20)).await;
+    last.stopped.clone().expect("clean shutdown");
 
     assert!(last.settled, "the request ended inside the limit");
     let usage = last.usage.expect("usage is tracked");
@@ -55,10 +53,8 @@ async fn a_request_whose_caller_left_is_waited_for_too() {
     turn.abort();
     let _ = turn.await;
 
-    let last = ai
-        .shutdown_with_usage(Duration::from_secs(20))
-        .await
-        .expect("clean shutdown");
+    let last = ai.shutdown_with_usage(Duration::from_secs(20)).await;
+    last.stopped.clone().expect("clean shutdown");
 
     assert!(last.settled, "the provider let go of it inside the limit");
     let usage = last.usage.expect("usage is tracked");
@@ -76,10 +72,8 @@ async fn when_the_limit_passes_the_usage_is_read_as_it_stands_and_says_so() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let last = ai
-        .shutdown_with_usage(Duration::from_millis(100))
-        .await
-        .expect("clean shutdown");
+    let last = ai.shutdown_with_usage(Duration::from_millis(100)).await;
+    last.stopped.clone().expect("clean shutdown");
 
     assert!(
         !last.settled,
@@ -97,10 +91,8 @@ async fn with_nothing_running_it_answers_at_once_and_refuses_new_work() {
     let other = ai.clone();
 
     let started = std::time::Instant::now();
-    let last = ai
-        .shutdown_with_usage(Duration::from_secs(20))
-        .await
-        .expect("clean shutdown");
+    let last = ai.shutdown_with_usage(Duration::from_secs(20)).await;
+    last.stopped.clone().expect("clean shutdown");
 
     assert!(last.settled);
     assert!(started.elapsed() < Duration::from_secs(5));
