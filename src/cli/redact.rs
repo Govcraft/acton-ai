@@ -68,7 +68,7 @@ const TOKEN_PREFIXES: [&str; 13] = [
 /// The name is split into words at punctuation and at a change to upper
 /// case, so `api_key`, `x-api-key` and `apiKey` all match on `key`, while
 /// `max_tokens` and `top_k` do not match anything.
-pub(super) fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     let mut word = String::new();
     let mut words: Vec<String> = Vec::new();
     let mut previous_lower = false;
