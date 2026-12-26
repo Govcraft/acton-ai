@@ -553,7 +553,7 @@ pub(crate) fn resolve_db_path(
     if let Some(data_dir) = dirs::data_dir() {
         let acton_dir = data_dir.join("acton-ai");
         // Ensure directory exists
-        let _ = std::fs::create_dir_all(&acton_dir);
+        let _ = crate::owner_only::create_dir_all(&acton_dir);
         return acton_dir.join("acton-ai.db").to_string_lossy().to_string();
     }
 
@@ -588,8 +588,11 @@ pub fn diverted_log_path() -> Option<PathBuf> {
 pub fn divert_logs() {
     DIVERTED.get_or_init(|| {
         let path = diverted_log_path()?;
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::OpenOptions::new()
+        // A log can quote a chat, so it is the owner's alone, like the
+        // database.
+        crate::owner_only::create_dir_all(path.parent()?).ok()?;
+        let _ = crate::owner_only::keep(&path);
+        crate::owner_only::options()
             .create(true)
             .append(true)
             .open(path)

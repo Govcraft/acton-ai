@@ -11,10 +11,11 @@ use crate::clock::EventTime;
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
 use crate::messages::{Content, Message, MessageRole};
+use crate::owner_only;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use libsql::{Connection, Database};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Database schema version for migrations.
@@ -326,6 +327,10 @@ pub async fn open_database(config: &PersistenceConfig) -> Result<Database, Persi
     let builder = if config.is_in_memory() {
         libsql::Builder::new_local(":memory:")
     } else {
+        // A `file:` name is a URI with options, not a path to make.
+        if !config.db_path.starts_with("file:") {
+            keep_from_others(Path::new(&config.db_path));
+        }
         libsql::Builder::new_local(&config.db_path)
     };
 
@@ -335,6 +340,37 @@ pub async fn open_database(config: &PersistenceConfig) -> Result<Database, Persi
         .map_err(|e| PersistenceError::database_open(&config.db_path, e.to_string()))?;
 
     Ok(db)
+}
+
+/// Makes the database file the owner's alone before SQLite opens it.
+///
+/// It holds whole chats and the facts saved from them. SQLite would create
+/// it with the mode the umask leaves, readable by every account on most
+/// machines, and gives its `-wal` and `-shm` files the mode of the database.
+/// So a missing database is created empty and private first, which SQLite
+/// takes for a new one, and one an earlier version left readable is taken
+/// back, with its two companions.
+///
+/// A failure here is not a reason to refuse the chat: a database that
+/// cannot be created fails in `build` a moment later with the path in the
+/// message, and one whose mode cannot be changed is still the person's to
+/// use. It is logged.
+fn keep_from_others(path: &Path) {
+    let companion = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let kept = owner_only::file(path)
+        .and_then(|()| owner_only::keep(&companion("-wal")))
+        .and_then(|()| owner_only::keep(&companion("-shm")));
+    if let Err(error) = kept {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "could not make the database readable by its owner only",
+        );
+    }
 }
 
 /// How long a connection waits for another process to finish with the
@@ -3535,5 +3571,133 @@ CREATE TABLE IF NOT EXISTS sessions (
             .expect("everything loads");
         assert_eq!(all.len(), 3);
         assert_eq!(all[2], pictured);
+    }
+
+    /// The modes of the database's files that exist, by suffix.
+    #[cfg(unix)]
+    fn modes(db: &Path) -> Vec<(&'static str, u32)> {
+        use std::os::unix::fs::PermissionsExt as _;
+        ["", "-wal", "-shm"]
+            .into_iter()
+            .filter_map(|suffix| {
+                let mut name = db.as_os_str().to_os_string();
+                name.push(suffix);
+                let metadata = std::fs::metadata(PathBuf::from(name)).ok()?;
+                Some((suffix, metadata.permissions().mode() & 0o777))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_database_and_its_companions_are_the_owners_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+
+        let (_db, conn) = connect(&config).await.unwrap();
+        let seen = modes(&path);
+        assert!(seen.iter().any(|(suffix, _)| suffix.is_empty()), "{seen:?}");
+        assert!(seen.iter().all(|(_, mode)| *mode == 0o600), "{seen:?}");
+        drop(conn);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_database_an_earlier_version_left_readable_is_taken_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+        {
+            let (_db, _conn) = connect(&config).await.unwrap();
+        }
+        let readable = std::fs::Permissions::from_mode(0o644);
+        for (suffix, _) in modes(&path) {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::fs::set_permissions(PathBuf::from(name), readable.clone()).unwrap();
+        }
+        // A companion left behind by a process that was killed.
+        let wal = dir.path().join("chats.db-wal");
+        if !wal.exists() {
+            std::fs::write(&wal, "").unwrap();
+            std::fs::set_permissions(&wal, readable).unwrap();
+        }
+
+        let (_db, _conn) = connect(&config).await.unwrap();
+        let seen = modes(&path);
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.iter().all(|(_, mode)| *mode == 0o600), "{seen:?}");
+    }
+
+    /// Set for the copy of this test binary that looks at a database's
+    /// locks from outside the process that holds them.
+    #[cfg(unix)]
+    const LOCK_PROBE: &str = "ACTON_AI_TEST_LOCK_PROBE";
+
+    /// Whether another process holds any lock on the file. A process never
+    /// conflicts with its own locks, so this has to be asked from outside.
+    #[cfg(unix)]
+    fn another_process_holds_a_lock(path: &Path) -> bool {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use nix::libc;
+
+        let file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
+        let mut probe = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        fcntl(&file, FcntlArg::F_GETLK(&mut probe)).unwrap();
+        probe.l_type != libc::F_UNLCK as libc::c_short
+    }
+
+    /// The other half of the test below: run by it, in a second process.
+    #[cfg(unix)]
+    #[test]
+    fn lock_probe_run_by_the_test_of_a_second_open() {
+        let Some(path) = std::env::var_os(LOCK_PROBE) else {
+            return;
+        };
+        assert!(
+            another_process_holds_a_lock(Path::new(&path)),
+            "the database's locks are gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opening_a_database_again_leaves_the_first_connections_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let config = PersistenceConfig::new(path.to_string_lossy());
+
+        // A connection in the middle of a write holds locks on the file.
+        let (_db, conn) = connect(&config).await.unwrap();
+        conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+
+        let held = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "memory::persistence::tests::lock_probe_run_by_the_test_of_a_second_open",
+                ])
+                .env(LOCK_PROBE, &path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(held(), "the write should hold a lock to begin with");
+
+        // What a second chat in this process does.
+        let _second = open_database(&config).await.unwrap();
+        assert!(held(), "opening the database again dropped the locks");
+
+        conn.execute("ROLLBACK", ()).await.unwrap();
     }
 }

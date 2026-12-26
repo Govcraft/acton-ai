@@ -57,8 +57,12 @@ use self::style::Theme;
 pub fn history_path_for_session(session: &str) -> Option<PathBuf> {
     let data_dir = dirs::data_dir()?;
     let dir = data_dir.join("acton-ai").join("history");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{}.txt", sanitize_session_for_path(session))))
+    crate::owner_only::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}.txt", sanitize_session_for_path(session)));
+    // It holds what the person typed. The line editor would create it with
+    // the umask's mode, so it is made here first, for the owner only.
+    let _ = crate::owner_only::file(&path);
+    Some(path)
 }
 
 /// Replace any character that is not alphanumeric, dash, or underscore with

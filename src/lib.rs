@@ -88,6 +88,7 @@ pub mod logging;
 pub mod mcp;
 pub mod memory;
 pub mod messages;
+mod owner_only;
 pub mod policy;
 pub mod prompt;
 pub mod record;
