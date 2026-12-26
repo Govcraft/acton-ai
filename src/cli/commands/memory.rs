@@ -688,7 +688,10 @@ mod tests {
             "{table:?}"
         );
         assert!(table[2].contains("rm -rf ~\u{fffd}[2K"), "{table:?}");
-        assert!(table[3].contains("first\u{fffd}ID  SAVED"), "{table:?}");
+        assert!(
+            table[3].contains("first\u{fffd}ID\u{fffd}  SAVED"),
+            "{table:?}"
+        );
 
         let events: Vec<FactEvent> = facts
             .iter()
