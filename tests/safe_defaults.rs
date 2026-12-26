@@ -94,8 +94,9 @@ async fn with_nobody_to_ask_a_change_is_refused_and_the_model_is_told_why() {
     );
     assert_eq!(
         refusal::not_approved("write_file"),
-        "`write_file` is not approved for this run, so it did not run. Do not retry it. \
-         Continue without it, or say what you could not do."
+        "`write_file` is not approved for this run and there is nobody to ask, so it did \
+         not run and will not later in this run. Do not retry it. Continue without it, or \
+         say what you could not do."
     );
 }
 
@@ -176,9 +177,22 @@ async fn the_application_is_asked_and_its_no_reaches_the_model() {
 
     let told = told_the_model(&server);
     assert!(
-        told.contains("The user declined this `edit_file` call"),
+        told.contains("The user declined this one `edit_file` call"),
         "{told}"
     );
+    // A no is for one call. Nothing the model is told may read as the tool
+    // being off: a result stays in the chat's history and would keep the
+    // model from a different call later.
+    assert!(told.contains("Their no was for this call only"), "{told}");
+    assert!(told.contains("make any other call as usual"), "{told}");
+    assert!(!told.contains("Do not retry"), "{told}");
+    assert!(!told.contains("what you could not do"), "{told}");
+    assert_ne!(
+        refusal::declined("bash"),
+        refusal::not_approved("bash"),
+        "a no to one call and a run with nobody to ask are told apart"
+    );
+    assert!(refusal::not_approved("bash").contains("will not later in this run"));
 }
 
 #[tokio::test]
@@ -266,7 +280,7 @@ async fn an_allowlist_that_a_builder_policy_replaced_approves_nothing() {
             );
             let told = told_the_model(&server);
             let expected = if asks {
-                "The user declined this `write_file` call"
+                "The user declined this one `write_file` call"
             } else {
                 "`write_file` is not approved for this run"
             };

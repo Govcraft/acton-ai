@@ -73,13 +73,20 @@ pub mod refusal {
     /// A model often announces a change before the question about it comes
     /// up ("I've saved that"). After a no that sentence is on the screen and
     /// false, so the refusal says nothing changed and asks for a correction.
+    ///
+    /// The no is for one call. A tool result stays in a chat's history, so
+    /// words that read as "this tool is off" keep a model from making a
+    /// different call many turns later, and it then says the person declined
+    /// something they were never asked about. Unlike [`not_approved`], which
+    /// does hold for the run, this says that other calls go ahead.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!(
-            "The user declined this `{tool}` call, so it did not run and changed \
-             nothing. When you speak of it, say that they declined it, not that you could \
-             not do it. If you said it was done, tell them it was not. Do not retry it \
-             unless they ask. Continue another way, or ask them what to do instead."
+            "The user declined this one `{tool}` call, so it did not run and changed \
+             nothing. Say that they declined it, not that you could not do it, and if you \
+             said it was done, say it was not. Their no was for this call only: make any \
+             other call as usual, and this one again if they ask for it. They are asked \
+             each time."
         )
     }
 
@@ -87,8 +94,9 @@ pub mod refusal {
     #[must_use]
     pub fn not_approved(tool: &str) -> String {
         format!(
-            "`{tool}` is not approved for this run, so it did not run. Do not retry it. \
-             Continue without it, or say what you could not do."
+            "`{tool}` is not approved for this run and there is nobody to ask, so it did \
+             not run and will not later in this run. Do not retry it. Continue without \
+             it, or say what you could not do."
         )
     }
 

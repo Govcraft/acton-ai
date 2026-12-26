@@ -376,6 +376,13 @@ pub(crate) fn denial_feedback(reason: &DenialReason) -> String {
              rest of this session. Read-only tools remain available. Tell the user \
              what you could not do."
         ),
+        // Whoever answers for approvals says in its reason what the model
+        // is to do next, and may mean one call or the whole run. Advice
+        // added here would speak over it: "do not retry" after a person
+        // declined one call reads as the tool being off for good.
+        DenialReason::Callback { reason } => {
+            format!("This tool call was not executed. {reason}")
+        }
         _ => format!(
             "This tool call was not executed: {reason}. Do not retry it. \
              Continue using the tools that remain available to you, or tell the \
@@ -632,6 +639,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A hook's reason is what the model is told to do, whole: nothing is
+    /// added that could contradict it.
+    #[test]
+    fn a_hooks_refusal_reaches_the_model_in_its_own_words() {
+        let declined = crate::approval::refusal::declined("bash");
+        let feedback = denial_feedback(&DenialReason::Callback {
+            reason: declined.clone(),
+        });
+        assert_eq!(
+            feedback,
+            format!("This tool call was not executed. {declined}")
+        );
+        assert!(!feedback.contains("Do not retry"), "{feedback}");
+        assert!(!feedback.contains("could not do."), "{feedback}");
     }
 
     #[test]

@@ -992,7 +992,9 @@ mod tests {
             reason.contains("did not run and changed nothing"),
             "{reason}"
         );
-        assert!(reason.contains("tell them it was not"), "{reason}");
+        assert!(reason.contains("say it was not"), "{reason}");
+        // The no is for this call, and does not put the model off others.
+        assert!(reason.contains("for this call only"), "{reason}");
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
