@@ -36,6 +36,57 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     /// ID of the tool call this message responds to
     pub tool_call_id: Option<String>,
+    /// Reasoning a provider wants handed back with this assistant message,
+    /// in a form only that provider can read. See [`ReasoningState`].
+    ///
+    /// `None` on every message today: no client fills it in or sends it
+    /// yet. The field is here so that carrying reasoning between the rounds
+    /// of a turn can be added without changing this type again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_state: Option<ReasoningState>,
+}
+
+/// Reasoning a provider returned for an assistant message, to be handed
+/// back to the same provider on the next request of the turn.
+///
+/// A model that reasons before it calls a tool works better when it gets
+/// that reasoning back with the tool's result. A provider that keeps no
+/// conversation on its side returns the reasoning as items only it can
+/// read, and expects them again in the history.
+///
+/// The items are not for people and not for another provider: show them
+/// nowhere, cut them from a history like any other provider-only content,
+/// and leave them out of a request that goes to a provider other than
+/// [`provider`](Self::provider), as one does after a failover.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReasoningState {
+    /// The [`provider_name`](crate::LLMClient::provider_name) of the client
+    /// that received the items, and the only one they may be sent back to.
+    pub provider: String,
+    /// The items, exactly as the provider sent them.
+    pub items: Vec<serde_json::Value>,
+}
+
+impl ReasoningState {
+    /// Reasoning items received from `provider`.
+    #[must_use]
+    pub fn new(provider: impl Into<String>, items: Vec<serde_json::Value>) -> Self {
+        Self {
+            provider: provider.into(),
+            items,
+        }
+    }
+}
+
+// The items may hold what the model reasoned about, in whatever form.
+impl std::fmt::Debug for ReasoningState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReasoningState")
+            .field("provider", &self.provider)
+            .field("items", &self.items.len())
+            .finish()
+    }
 }
 
 impl Message {
@@ -47,6 +98,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_state: None,
         }
     }
 
@@ -58,6 +110,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_state: None,
         }
     }
 
@@ -69,6 +122,7 @@ impl Message {
             content: content.into(),
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            reasoning_state: None,
         }
     }
 
@@ -80,6 +134,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            reasoning_state: None,
         }
     }
 
@@ -91,6 +146,7 @@ impl Message {
             content: content.into(),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_state: None,
         }
     }
 

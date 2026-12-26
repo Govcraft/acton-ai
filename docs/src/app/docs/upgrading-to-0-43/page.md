@@ -155,7 +155,7 @@ Two endings that used to pass for a finished or a long turn are now reported for
 
 A plain `acton-ai chat` used to open one session named `main` wherever it ran. It now opens the chat of the project it is started in: the Git checkout the workspace is part of, or the workspace itself outside a checkout. The first run in a project creates the session and names it after the directory.
 
-Nothing is moved or deleted. Your earlier conversation is still the session `main`:
+Nothing is moved or deleted. Your earlier conversation is still the session `main`, or the one `default_session` named. The first project chat prints its name:
 
 ```bash
 acton-ai chat --session main     # the shared session from before

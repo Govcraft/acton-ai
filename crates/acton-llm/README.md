@@ -115,6 +115,54 @@ impl LLMClient for Echo {
 # }
 ```
 
+## Use a person's ChatGPT plan
+
+A person who signs in with ChatGPT can let an open-source app that runs on
+their own machine use their plan, so that no API key is needed. OpenAI
+documents the route under
+[ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source).
+It is a preview and names ChatGPT Plus and Pro as the plans that qualify.
+
+**This route is for open-source apps that run locally.** A paid product, or
+one that runs on a server for its users, is not covered by it and needs its
+own agreement with OpenAI. That holds for a product built on this crate too.
+
+`ResponsesClient` sends the requests. Signing in, storing the tokens and
+renewing them is your application's work: the client asks an `AccessTokens`
+source for the token before each request, and for a replacement when the API
+refuses one.
+
+```no_run
+# #[cfg(feature = "transport")]
+# async fn example(tokens: std::sync::Arc<dyn acton_llm::AccessTokens>) -> Result<(), acton_llm::LLMError> {
+use acton_llm::{ClientRequest, LLMClient, Message, ProviderConfig, ResponsesClient};
+
+let client = ResponsesClient::new(&ProviderConfig::chatgpt_plan("gpt-5.2"), tokens)?;
+for model in client.list_models().await? {
+    println!("{} ({})", model.display_name, model.slug);
+}
+let reply = client.send_request(ClientRequest::new(&[Message::user("Hello!")])).await?;
+println!("{}", reply.content);
+# Ok(())
+# }
+```
+
+The route accepts less than the API does with a key:
+
+* A request cannot set `temperature`, `top_p`, a seed, stop sequences or a
+  reply length. Setting one is an error that names it, before anything is
+  sent. `ProviderConfig::max_tokens` is never sent.
+* Reasoning effort and a JSON schema for the reply are sent.
+* Tools are sent as one namespace named `tools`. Hosted tools are not used.
+* A reply counts only once the service says it is complete. A stream that
+  stops short is a `StreamError`.
+
+Three error kinds belong to it. `PlanLimitReached` means the plan, or the
+app's share of it, has no usage left: show `CHATGPT_USAGE_URL`, and do not
+guess when the limit resets. `PlanNotEligible` means the account may not use
+its plan in other apps. `SignInRequired` means the person has to sign in
+again.
+
 ## Upgrading to 0.5
 
 `Message::content` is a `Content`, not a `String`. Constructors still take
@@ -129,6 +177,9 @@ the same JSON as before.
 with `LLMClientResponse::new` in place of a struct literal. Add a wildcard
 arm to a `match` on `LLMStreamEvent` or `ProviderType`. Use
 `acton-inference-accounting` 0.5 with this version to share `Usage`.
+
+`Message` has a new field, `reasoning_state`. A struct literal needs
+`reasoning_state: None`; the constructors set it.
 
 ## Upgrading to 0.4
 

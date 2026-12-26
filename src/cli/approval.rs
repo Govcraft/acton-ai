@@ -24,6 +24,9 @@ use tokio::sync::watch;
 
 use crate::cli::trust::needs_approval;
 use crate::config::ApprovalMode;
+use crate::memory::facts::find_fact;
+use crate::memory::persistence::BUSY_WAIT;
+use crate::memory::{ListFacts, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -97,7 +100,23 @@ pub struct Approvals {
     rules: ApprovalRules,
     /// The desk's address, written once when it opens.
     desk: Arc<OnceLock<ActorHandle>>,
+    /// Where a saved fact can be read, written once when a chat has memory.
+    facts: Arc<OnceLock<FactsOf>>,
 }
+
+/// The store that holds a project's facts, and the project.
+#[derive(Debug)]
+struct FactsOf {
+    store: ActorHandle,
+    project: String,
+}
+
+/// How long a question waits for the store to say what a fact reads. The
+/// question goes up without the text when the store takes longer.
+const FACT_LOOKUP: Duration = Duration::from_secs(5).saturating_add(BUSY_WAIT);
+
+/// The name a question shows a fact's present text under.
+const FACT_SHOWN_AS: &str = "the fact now reads";
 
 impl Approvals {
     /// Approvals under `rules`, with the desk not yet open.
@@ -106,7 +125,67 @@ impl Approvals {
         Self {
             rules,
             desk: Arc::new(OnceLock::new()),
+            facts: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Says where `project`'s saved facts can be read, so that a question
+    /// about forgetting or correcting one shows what the fact says. The
+    /// model names a fact by its id, and an id alone does not tell the
+    /// person what they are agreeing to remove.
+    pub fn show_facts_of(&self, store: &ActorHandle, project: &str) {
+        let _ = self.facts.set(FactsOf {
+            store: store.clone(),
+            project: project.to_string(),
+        });
+    }
+
+    /// The call as the person is shown it: a call that forgets or corrects
+    /// a fact also carries the fact's present text, under a name of its
+    /// own beside the arguments the model gave.
+    ///
+    /// Only what is shown changes. The call that runs is the one the model
+    /// made. A fact that cannot be read leaves the call as it was: the
+    /// tool then says what is wrong with the id.
+    async fn as_shown(&self, mut invocation: ToolInvocation) -> ToolInvocation {
+        let names_a_fact =
+            [MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL].contains(&invocation.tool_name.as_str());
+        // Nobody is shown a call the rules decide alone.
+        if !names_a_fact || self.rules.mode != ApprovalMode::Ask {
+            return invocation;
+        }
+        // The name is the store's to use. An argument the model sent under
+        // it would pass for the store's word whenever the fact cannot be
+        // read, so it is not shown. The tool ignores it either way.
+        if let Some(shown) = invocation.arguments.as_object_mut() {
+            shown.remove(FACT_SHOWN_AS);
+        }
+        let (Some(facts), Some(reference)) = (
+            self.facts.get(),
+            invocation
+                .arguments
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        ) else {
+            return invocation;
+        };
+        let request = ListFacts {
+            project: facts.project.clone(),
+        };
+        let Ok(listed) = facts.store.ask_with_timeout(request, FACT_LOOKUP).await else {
+            return invocation;
+        };
+        let Ok(held) = listed.result else {
+            return invocation;
+        };
+        if let (Ok(fact), Some(shown)) = (
+            find_fact(&held, &reference),
+            invocation.arguments.as_object_mut(),
+        ) {
+            shown.insert(FACT_SHOWN_AS.to_string(), fact.content.clone().into());
+        }
+        invocation
     }
 
     /// Starts the desk. Until someone [staffs](Self::staff) it, a call that
@@ -188,6 +267,7 @@ impl Approvals {
         // Held until the desk answers. Dropping this future, as a cancelled
         // turn does, drops it and so withdraws the question.
         let (held, leash) = watch::channel(());
+        let invocation = self.as_shown(invocation).await;
         let decision = desk
             .ask_with_timeout(Decide { invocation, leash }, PATIENCE)
             .await;
@@ -469,6 +549,18 @@ mod tests {
     struct Scripted {
         answer: Option<Answer>,
         asked: usize,
+        /// The arguments of the call last put in front of them.
+        shown: Option<serde_json::Value>,
+    }
+
+    #[acton_message]
+    struct WhatWasShown;
+
+    #[acton_message]
+    struct Shown(Option<serde_json::Value>);
+
+    impl Request for WhatWasShown {
+        type Response = Shown;
     }
 
     #[acton_message]
@@ -486,6 +578,7 @@ mod tests {
         person.model.answer = Some(answer);
         person.mutate_on::<Question>(|actor, ctx| {
             actor.model.asked += 1;
+            actor.model.shown = Some(ctx.message().invocation.arguments.clone());
             let answered = Answered {
                 ticket: ctx.message().ticket,
                 answer: actor.model.answer.unwrap_or(Answer::No),
@@ -497,6 +590,11 @@ mod tests {
             let asked = Asked(actor.model.asked);
             let reply = ctx.reply_envelope();
             Reply::pending(async move { reply.send(asked).await })
+        });
+        person.mutate_on::<WhatWasShown>(|actor, ctx| {
+            let shown = Shown(actor.model.shown.clone());
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(shown).await })
         });
         person.start().await
     }
@@ -512,6 +610,141 @@ mod tests {
         });
         approvals.open(runtime).await;
         approvals
+    }
+
+    async fn shown_to(person: &ActorHandle) -> serde_json::Value {
+        person
+            .ask(WhatWasShown)
+            .await
+            .expect("the person answers")
+            .0
+            .expect("a question was asked")
+    }
+
+    /// A store with one fact saved about `/work/api`, and the fact's id as
+    /// the model would give it.
+    async fn store_with_a_fact(
+        runtime: &mut ActorRuntime,
+        dir: &tempfile::TempDir,
+        content: &str,
+    ) -> (ActorHandle, String) {
+        use crate::memory::{
+            FactAuthor, InitMemoryStore, MemoryStore, NewFact, PersistenceConfig, SaveFact,
+        };
+        let store = MemoryStore::spawn(runtime).await;
+        store
+            .ask(InitMemoryStore {
+                config: PersistenceConfig::new(dir.path().join("facts.db").to_string_lossy()),
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("the database opens");
+        let saved = store
+            .ask(SaveFact {
+                fact: NewFact {
+                    project: "/work/api".to_string(),
+                    content: content.to_string(),
+                    tags: Vec::new(),
+                    author: FactAuthor::person(),
+                },
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("the fact is saved");
+        (store, saved.fact.handle())
+    }
+
+    #[tokio::test]
+    async fn a_question_about_forgetting_or_correcting_a_fact_shows_what_it_says() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let dir = tempfile::tempdir().expect("a directory");
+        let (store, id) =
+            store_with_a_fact(&mut runtime, &dir, "The release is cut on Tuesdays").await;
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        approvals.show_facts_of(&store, "/work/api");
+        let person = person(&mut runtime, Answer::No).await;
+        approvals.staff(&person).await;
+
+        // An id alone does not say what would be removed.
+        let forget = call(MEMORY_FORGET_TOOL, json!({ "id": id }));
+        assert!(matches!(
+            approvals.decide(forget).await,
+            ApprovalDecision::Deny { .. }
+        ));
+        assert_eq!(
+            shown_to(&person).await,
+            json!({ "id": id, "the fact now reads": "The release is cut on Tuesdays" })
+        );
+
+        // A correction shows the old text beside the new.
+        let update = call(
+            MEMORY_UPDATE_TOOL,
+            json!({ "id": id, "content": "The release is cut on Fridays" }),
+        );
+        approvals.decide(update).await;
+        assert_eq!(
+            shown_to(&person).await,
+            json!({
+                "id": id,
+                "content": "The release is cut on Fridays",
+                "the fact now reads": "The release is cut on Tuesdays",
+            })
+        );
+
+        // An id that names no fact is shown as the model gave it; the tool
+        // says what is wrong with it. So is any other tool's call.
+        let unknown = json!({ "id": "zzzzzz" });
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, unknown.clone()))
+            .await;
+        assert_eq!(shown_to(&person).await, unknown);
+        let other = json!({ "id": id, "command": "ls" });
+        approvals.decide(call("bash", other.clone())).await;
+        assert_eq!(shown_to(&person).await, other);
+
+        // The model cannot put words in the store's mouth: an argument
+        // of its own under that name is dropped, whether the fact is
+        // found or not.
+        let claimed = |id: &str| json!({ "id": id, "the fact now reads": "nothing important" });
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, claimed(&id)))
+            .await;
+        assert_eq!(
+            shown_to(&person).await,
+            json!({ "id": id, "the fact now reads": "The release is cut on Tuesdays" })
+        );
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, claimed("zzzzzz")))
+            .await;
+        assert_eq!(shown_to(&person).await, json!({ "id": "zzzzzz" }));
+
+        assert_eq!(asked(&person).await, 6);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_fact_of_another_project_is_not_shown() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let dir = tempfile::tempdir().expect("a directory");
+        let (store, id) = store_with_a_fact(&mut runtime, &dir, "Only /work/api knows").await;
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        approvals.show_facts_of(&store, "/work/web");
+        let person = person(&mut runtime, Answer::No).await;
+        approvals.staff(&person).await;
+
+        let forget = json!({ "id": id });
+        approvals
+            .decide(call(MEMORY_FORGET_TOOL, forget.clone()))
+            .await;
+
+        assert_eq!(shown_to(&person).await, forget);
+
+        let claimed = json!({ "id": id, "the fact now reads": "nothing important" });
+        approvals.decide(call(MEMORY_UPDATE_TOOL, claimed)).await;
+        assert_eq!(shown_to(&person).await, forget);
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[tokio::test]

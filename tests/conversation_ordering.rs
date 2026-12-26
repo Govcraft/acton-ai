@@ -149,8 +149,23 @@ async fn a_note_joins_the_history_in_order_and_asks_nothing() {
     assert!(history
         .iter()
         .all(|message| message.role == MessageRole::User));
-    assert_eq!(history[0].text(), "I ran the tests myself: 3 failed.");
-    assert_eq!(history[1].text(), "Then I ran them again: all passed.");
+    // Each stands between its two marked lines, which share an identifier
+    // no other note has.
+    let first = history[0].text();
+    let mut lines = first.lines();
+    let opening = lines.next().expect("an opening line");
+    assert!(opening.starts_with("[note note_"), "{first}");
+    assert!(
+        opening.ends_with(acton_ai::memory::note::NOTE_SAYS),
+        "{first}"
+    );
+    assert_eq!(lines.next(), Some("I ran the tests myself: 3 failed."));
+    let closing = lines.next().expect("a closing line");
+    assert!(closing.starts_with("[end of note note_"), "{first}");
+    assert!(history[1]
+        .text()
+        .contains("\nThen I ran them again: all passed.\n"));
+    assert!(!history[1].text().contains(closing));
 
     conv.clear().await;
     conv.note("Starting over.").await;

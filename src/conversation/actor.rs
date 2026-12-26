@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 pub(super) enum Operation {
     Send(SendTurn),
     /// Something the user says that asks for no answer.
-    Note(Content),
+    Note(String),
     Clear,
     SetSystemPrompt(Option<String>),
     /// The sampling settings of every turn sent from here on.
@@ -161,8 +161,16 @@ impl Dialogue {
         while self.running.is_none() {
             match self.waiting.pop_front() {
                 Some(Operation::Send(send)) => self.start_turn(send, actor),
-                Some(Operation::Note(content)) => {
-                    self.change_history(|history| history.push(Message::user(content)));
+                Some(Operation::Note(text)) => {
+                    // Nothing cuts a user message later, so the note is
+                    // sized here to the window it will be sent in.
+                    let room = self
+                        .context_window
+                        .as_ref()
+                        .map(ContextWindow::available_tokens);
+                    let cap = crate::memory::note::cap_for(room);
+                    let note = crate::memory::note::wrap_within(&text, cap);
+                    self.change_history(|history| history.push(Message::user(note)));
                 }
                 Some(Operation::Clear) => self.change_history(Vec::clear),
                 Some(Operation::SetSystemPrompt(prompt)) => {

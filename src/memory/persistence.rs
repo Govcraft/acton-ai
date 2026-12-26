@@ -932,6 +932,7 @@ async fn load_message_rows(
                 content,
                 tool_calls,
                 tool_call_id,
+                reasoning_state: None,
             },
             elided.map(|count| usize::try_from(count).unwrap_or(0)),
         ));
