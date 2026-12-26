@@ -468,14 +468,9 @@ impl CliRuntime {
         secrets
     }
 
-    /// Where the records of chat turns are kept: a folder per conversation,
-    /// beside the database.
+    /// Where the records of chat turns are kept.
     pub(crate) fn records_directory(&self) -> PathBuf {
-        let beside = std::path::Path::new(&self.db_path)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        beside.join("turns")
+        super::chat_records::directory(&self.db_path)
     }
 
     /// Opens a database connection and ensures the schema is initialized.
