@@ -34,6 +34,8 @@ Use `.with_builtin_tools(&["read_file", "glob"])` on the builder to select indiv
 
 `web_fetch` returns a page's main content without its menus, 20,000 characters at a time: `read` says `whole` or `part`, and `next_start` is the `start` for the next piece. It does not run JavaScript. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters comes back with `success: false`, `nearly_empty: true` and a `note` that says fetching it again will not help and not to answer as if the page had been read. So does one with fewer than 1,000 readable characters when they ask for JavaScript or are under a hundredth of the download. The result gives the address the request ended at as `url`, and of the response's headers only `content-type`, `last-modified`, `location` and `retry-after`.
 
+`web_fetch` reaches only public addresses. A host that is, or whose name leads to, this machine, a private network or a cloud machine's metadata address is refused, and so is a redirect to one. Behind a proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the proxy looks names up, so there only addresses and `localhost` names are refused, and the proxy has to refuse the rest.
+
 `update_plan` records a complete plan as `{steps: [{title, status}], note?}`. Provide at least two steps and mark at most one as `in_progress`. The runtime broadcasts `PlanUpdated` for each valid change. Chat displays a checklist, and `CollectedResponse::plan` holds the final plan.
 
 ## Tool approval policy
