@@ -405,6 +405,25 @@ fn classify_error(status: reqwest::StatusCode, body: &str) -> LLMError {
     }
 }
 
+/// What a 429 means. Most ask the caller to slow down and are waited out.
+/// One that says the account is out of quota is not: OpenAI sends it with
+/// the type and code `insufficient_quota`, and no wait refills an account,
+/// so retrying only keeps the person waiting for the same refusal.
+fn too_many_requests(body: &str, retry_after: Duration) -> LLMError {
+    const OUT_OF_QUOTA: &str = "insufficient_quota";
+
+    let Ok(said) = serde_json::from_str::<OpenAIErrorResponse>(body) else {
+        return LLMError::rate_limited(retry_after);
+    };
+    let detail = said.error;
+    let code = detail.code.as_ref().and_then(serde_json::Value::as_str);
+    if detail.error_type.as_deref() == Some(OUT_OF_QUOTA) || code == Some(OUT_OF_QUOTA) {
+        LLMError::quota_exhausted(detail.message)
+    } else {
+        LLMError::rate_limited(retry_after)
+    }
+}
+
 /// Sends the images a round's tools returned as one user message.
 fn flush_tool_images(messages: &mut Vec<OpenAIMessage>, images: &mut Vec<OpenAIPart>) {
     if images.is_empty() {
@@ -859,7 +878,9 @@ impl OpenAIClient {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(60);
 
-            return LLMError::rate_limited(Duration::from_secs(retry_after));
+            let body = response.text().await.unwrap_or_default();
+            let body = without_key(&body, self.api_key.as_deref());
+            return too_many_requests(&body, Duration::from_secs(retry_after));
         }
 
         let error_body = response.text().await.unwrap_or_default();
@@ -1229,6 +1250,44 @@ impl LLMClient for OpenAIClient {
 mod tests {
     use super::*;
     use crate::error::LLMErrorKind;
+
+    #[test]
+    fn a_429_for_an_empty_account_is_not_waited_out() {
+        // What api.openai.com answers when the account has no credit.
+        let empty = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#;
+        let error = too_many_requests(empty, Duration::from_secs(20));
+        assert!(
+            matches!(error.kind, LLMErrorKind::QuotaExhausted { ref message } if message.starts_with("You exceeded")),
+            "{error}"
+        );
+        assert!(!error.is_retriable());
+        assert_eq!(error.retry_after(), None);
+        assert!(error.is_account_state());
+
+        // Either field is enough: servers that copy the API send one.
+        for body in [
+            r#"{"error":{"message":"no credit","type":"insufficient_quota"}}"#,
+            r#"{"error":{"message":"no credit","type":"error","code":"insufficient_quota"}}"#,
+        ] {
+            let error = too_many_requests(body, Duration::from_secs(20));
+            assert!(
+                matches!(error.kind, LLMErrorKind::QuotaExhausted { .. }),
+                "{body}"
+            );
+        }
+
+        // A request to slow down, and a 429 that says nothing readable,
+        // are still waited out for as long as the server asked.
+        for body in [
+            r#"{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}"#,
+            r#"{"error":{"message":"slow down","type":"error","code":429}}"#,
+            "Too Many Requests",
+            "",
+        ] {
+            let error = too_many_requests(body, Duration::from_secs(20));
+            assert_eq!(error.retry_after(), Some(Duration::from_secs(20)), "{body}");
+        }
+    }
 
     #[test]
     fn a_wrong_openai_key_is_a_credentials_problem_not_an_invalid_request() {
