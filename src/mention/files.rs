@@ -31,7 +31,8 @@ const REST: u32 = 10;
 /// Send one after each keystroke. Only the newest counts: one that a newer
 /// one overtakes gets no answer. The first after a [`StopFinding`] also has
 /// the folder walked again, and a second answer follows if that changed
-/// something.
+/// something. A walk that is still running then is not begun again, so a file
+/// made in that moment is listed the next time.
 #[acton_message]
 pub struct FindFiles {
     /// What was typed after the `@`: [`Mention::typed`](super::Mention::typed).
@@ -529,6 +530,7 @@ mod tests {
                 "project/.gitignore",
                 "project/.env",
                 "project/.config/a.toml",
+                "project/.github/a.yml",
                 "project/src/a.rs",
                 "project/built/a.js",
                 "project/private/a.key",
@@ -540,7 +542,10 @@ mod tests {
         write(place.dir.path(), "project/.gitignore", b"/built\n");
         let tag = b"Signature: 8a477f597d28d172789f06886806bc55";
         write(place.dir.path(), "project/shut/CACHEDIR.TAG", tag);
-        assert_eq!(place.all("a").await, [".config/a.toml", "src/a.rs"]);
+        assert_eq!(
+            place.all("a").await,
+            [".config/a.toml", ".github/a.yml", "src/a.rs"]
+        );
     }
 
     #[cfg(unix)]
