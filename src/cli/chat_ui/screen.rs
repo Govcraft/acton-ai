@@ -83,6 +83,13 @@ const NOTE_COLUMN: usize = 96;
 /// nothing has arrived yet.
 const SLOW_START: Duration = Duration::from_secs(15);
 
+/// How long a request may go unanswered before the status row says in so
+/// many words that the model has sent nothing, and that Esc stops it. Long
+/// enough that a local model reading a large prompt is not blamed: past
+/// this the wait is no longer the ordinary one, and a chat that only kept
+/// counting would look stuck.
+const SILENT_MODEL: Duration = Duration::from_secs(45);
+
 /// How long a second Ctrl+C has to follow the first to leave the chat.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 
@@ -2065,11 +2072,21 @@ impl Screen {
             row.push(Tone::Busy, format!("{spin} Stopping"));
             return row;
         }
+        // Whether the row is saying that the model has gone silent. The way
+        // out is then part of what it says, and not a dim hint at its end.
+        let mut silent = false;
         if !self.asking.is_empty() {
             row.push(Tone::Busy, "? Waiting for your answer");
             row.push(Tone::Dim, format!(" {step_took}"));
         } else {
             match turn.step {
+                Step::Waiting if step_for >= SILENT_MODEL => {
+                    silent = true;
+                    row.push(
+                        Tone::Busy,
+                        format!("{spin} The model has sent nothing for {step_took}"),
+                    );
+                }
                 Step::Waiting if step_for >= SLOW_START => {
                     row.push(Tone::Busy, format!("{spin} Waiting for the model"));
                     row.push(Tone::Dim, format!(" {step_took}"));
@@ -2120,7 +2137,11 @@ impl Screen {
         } else {
             " · esc says no"
         };
-        row.push(Tone::Dim, esc);
+        if silent {
+            row.push(Tone::Busy, " · esc stops it");
+        } else {
+            row.push(Tone::Dim, esc);
+        }
         row
     }
 }
@@ -3074,11 +3095,26 @@ mod tests {
         let mut screen = screen();
         screen.turn_began(start);
         screen.round_began(start);
-        let row = status(&screen, start + Duration::from_secs(200));
+        // The ordinary wait, then a slow start, then a model that has sent
+        // nothing for so long that the row says so and how to stop it.
+        let row = status(&screen, start + Duration::from_secs(20));
         assert!(
-            row.contains("Waiting for the model 3m20s · nothing received yet"),
+            row.contains("Waiting for the model 20s · nothing received yet"),
             "{row}"
         );
+        let row = status(&screen, start + Duration::from_secs(44));
+        assert!(row.contains("Waiting for the model 44s"), "{row}");
+        let row = status(&screen, start + Duration::from_secs(45));
+        assert!(
+            row.contains("The model has sent nothing for 45s · esc stops it"),
+            "{row}"
+        );
+        let row = status(&screen, start + Duration::from_secs(169));
+        assert!(
+            row.contains("The model has sent nothing for 2m49s · esc stops it"),
+            "{row}"
+        );
+        assert!(!row.contains("esc to stop"), "{row}");
 
         screen.token("Half an ans", start + Duration::from_secs(201));
         let row = status(&screen, start + Duration::from_secs(246));
