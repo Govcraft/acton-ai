@@ -101,6 +101,42 @@ pub(crate) async fn apply(
     path: &Path,
     edits: &[Edit],
 ) -> Result<Option<String>, CliError> {
+    match apply_to(turns, path, edits, None).await? {
+        Saved::Done(note) => Ok(note),
+        // Nothing was expected of the file, so nothing can have moved.
+        Saved::Moved => Ok(None),
+    }
+}
+
+/// What became of a change that was to be made to the file as someone
+/// read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Saved {
+    /// Written, with a note about how when there is one.
+    Done(Option<String>),
+    /// Not written: under the lock, the file was no longer what was
+    /// read.
+    Moved,
+}
+
+/// What a caller read of the file before it asked for a change: its
+/// text, or `None` for a file that was not there.
+pub(crate) type Read<'a> = Option<&'a str>;
+
+/// As [`apply`], and when `read` is given the change is made only if the
+/// file, read again while its turn is held, is still that text. A check
+/// made on what was read then still holds for what is written.
+///
+/// # Errors
+///
+/// As [`apply`].
+pub(crate) async fn apply_to(
+    turns: &Turns,
+    path: &Path,
+    edits: &[Edit],
+    read: Option<Read<'_>>,
+) -> Result<Saved, CliError> {
+    let change_file = |path: &Path, edits: &[Edit]| change_file(path, edits, read);
     let turns = &turns.0;
     // A file reached through a link is changed where it lives. Replacing
     // the link with a file would quietly detach it from whatever keeps the
@@ -109,8 +145,8 @@ pub(crate) async fn apply(
     let turn = match turns.clone().and_then(|turns| turn_file(&turns, &path)) {
         Ok(file) => Some(file),
         Err(why) => {
-            return change_file(&path, edits).map(|()| {
-                Some(format!(
+            return change_file(&path, edits).map(|saved| {
+                saved.noted(format!(
                     "Saved without a lock against another save at the same moment: {why}."
                 ))
             })
@@ -134,8 +170,8 @@ pub(crate) async fn apply(
                     tokio::time::sleep(TURN_LOOK).await;
                 }
                 Err(std::fs::TryLockError::Error(error)) => {
-                    return change_file(&path, edits).map(|()| {
-                        Some(format!(
+                    return change_file(&path, edits).map(|saved| {
+                        saved.noted(format!(
                             "Saved without a lock against another save at the same moment: \
                              this machine could not lock a file ({error})."
                         ))
@@ -144,11 +180,22 @@ pub(crate) async fn apply(
             }
         }
     }
-    change_file(&path, edits).map(|()| None)
+    change_file(&path, edits)
 }
 
-/// Reads the file, makes `edits` and writes it back.
-fn change_file(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
+impl Saved {
+    /// With `note`, when the change was written.
+    fn noted(self, note: String) -> Self {
+        match self {
+            Self::Done(_) => Self::Done(Some(note)),
+            Self::Moved => Self::Moved,
+        }
+    }
+}
+
+/// Reads the file, makes `edits` and writes it back, unless `read` is
+/// given and the file is not that text.
+fn change_file(path: &Path, edits: &[Edit], read: Option<Read<'_>>) -> Result<Saved, CliError> {
     let before = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -159,12 +206,15 @@ fn change_file(path: &Path, edits: &[Edit]) -> Result<(), CliError> {
             )))
         }
     };
+    if read.is_some_and(|read| read != before.as_deref()) {
+        return Ok(Saved::Moved);
+    }
     let after = edited(before.as_deref().unwrap_or_default(), edits)
         .map_err(|reason| CliError::configuration(format!("{}: {reason}", path.display())))?;
     if before.as_deref() == Some(after.as_str()) {
-        return Ok(());
+        return Ok(Saved::Done(None));
     }
-    replace(path, &after, before.is_some())
+    replace(path, &after, before.is_some()).map(|()| Saved::Done(None))
 }
 
 /// The directory that holds a lock file for each configuration file that
@@ -624,6 +674,37 @@ approval = "ask"   # changed my mind twice
         );
         assert!(said.contains("Nothing was changed"), "{said}");
         assert_eq!(std::fs::read_to_string(&path).expect("there"), FILE);
+    }
+
+    /// A change asked for on what was read of the file is made only
+    /// while the file is still that.
+    #[tokio::test]
+    async fn a_change_is_not_made_to_a_file_that_moved_since_it_was_read() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let turns = turns(&folder);
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE).expect("written");
+        let edits = [Edit::set(["cli", "approval"], "auto")];
+
+        let stale = format!("{FILE}# as it was before someone edited it\n");
+        let moved = apply_to(&turns, &path, &edits, Some(Some(&stale)))
+            .await
+            .expect("no error");
+        assert_eq!(moved, Saved::Moved);
+        assert_eq!(std::fs::read_to_string(&path).expect("there"), FILE);
+        // Read as missing, and it is there.
+        let appeared = apply_to(&turns, &path, &edits, Some(None))
+            .await
+            .expect("no error");
+        assert_eq!(appeared, Saved::Moved);
+
+        let made = apply_to(&turns, &path, &edits, Some(Some(FILE)))
+            .await
+            .expect("no error");
+        assert_eq!(made, Saved::Done(None));
+        assert!(std::fs::read_to_string(&path)
+            .expect("there")
+            .contains("approval = \"auto\""));
     }
 
     /// Let go in time, the file is changed.
