@@ -205,6 +205,8 @@ Each `SettingEntry` has:
 
 Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
 
+`AtOnce` says a running program can take the value, not that the library has applied it. Four entries say it today: the provider, a provider's reasoning effort and temperature, and approval. The `acton-ai` chat applies them itself. A program that only uses the library applies them when it hears `ConfigChanged`, for example with `Conversation::set_provider`, until the actor that owns each value listens by itself. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
+
 The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
 
 `settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.

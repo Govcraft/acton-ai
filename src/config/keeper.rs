@@ -96,7 +96,7 @@ use acton_reactive::prelude::*;
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
 use super::ActonAIConfig;
-use crate::config::config_file::{self, Edit, Turns};
+use crate::config::config_file::{self, Edit, Saved, Turns};
 use crate::config::redact::is_secret_name;
 use crate::types::SettingsTicket;
 
@@ -394,6 +394,9 @@ pub(crate) struct ConfigKeeper {
     writing: Option<Writing>,
     /// The keys changed for this run and not saved.
     this_run: BTreeSet<Vec<String>>,
+    /// The keys the program started the runtime with at another value
+    /// than the file's: a flag, an override, a section it took out.
+    by_program: BTreeSet<Vec<String>>,
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -463,6 +466,13 @@ impl ConfigKeeper {
         keeper.model.save_to = kept.save_to.or_else(|| kept.file.clone());
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
+        // What the program gave that the file does not say is the
+        // program's, and is listed so. Compared once, here: a file that
+        // is edited later differs for another reason.
+        if let Some(Ok(file)) = read_file(keeper.model.save_to.as_deref()).await {
+            let held: toml::Table = keeper.model.text.parse().unwrap_or_default();
+            keeper.model.by_program = list::differences(&held, &file).into_iter().collect();
+        }
 
         // Read through a mutating handler, so the answer includes every
         // change that was applied before it.
@@ -694,6 +704,7 @@ impl ConfigKeeper {
             text: self.text.clone(),
             save_to: self.save_to.clone(),
             this_run: self.this_run.clone(),
+            by_program: self.by_program.clone(),
         }
     }
 
@@ -713,7 +724,10 @@ impl ConfigKeeper {
         for key in &touched {
             match change.keep {
                 KeepSetting::ThisRun => self.this_run.insert(key.clone()),
-                KeepSetting::Saved => self.this_run.remove(key),
+                KeepSetting::Saved => {
+                    self.by_program.remove(key);
+                    self.this_run.remove(key)
+                }
             };
         }
         let mut keys: Vec<String> = touched.iter().map(|key| key.join(".")).collect();
@@ -746,6 +760,30 @@ struct View {
     text: String,
     save_to: Option<PathBuf>,
     this_run: BTreeSet<Vec<String>>,
+    by_program: BTreeSet<Vec<String>>,
+}
+
+/// What the file at `path` says, with its credentials taken out. `None`
+/// when there is no file; an error when it cannot be read as a
+/// configuration.
+async fn read_file(path: Option<&std::path::Path>) -> Option<Result<toml::Table, String>> {
+    let path = path?;
+    let text = match tokio::fs::read_to_string(path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(Err(format!(
+                "{} could not be read: {error}.",
+                path.display()
+            )))
+        }
+    };
+    let read = || {
+        let config = crate::config::from_str(&text).map_err(|why| why.to_string())?;
+        let scrubbed = crate::config::scrub::scrub_secrets(config);
+        toml::Table::try_from(&scrubbed).map_err(|why| why.to_string())
+    };
+    Some(read().map_err(|why| format!("{} is not a configuration: {why}", path.display())))
 }
 
 impl View {
@@ -753,27 +791,8 @@ impl View {
         self.text.parse().unwrap_or_default()
     }
 
-    /// What the file says, with its credentials taken out. `None` when
-    /// there is no file; an error when it cannot be read as a
-    /// configuration.
     async fn file(&self) -> Option<Result<toml::Table, String>> {
-        let path = self.save_to.as_ref()?;
-        let text = match tokio::fs::read_to_string(path).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                return Some(Err(format!(
-                    "{} could not be read: {error}.",
-                    path.display()
-                )))
-            }
-        };
-        let read = || {
-            let config = crate::config::from_str(&text).map_err(|why| why.to_string())?;
-            let scrubbed = crate::config::scrub::scrub_secrets(config);
-            toml::Table::try_from(&scrubbed).map_err(|why| why.to_string())
-        };
-        Some(read().map_err(|why| format!("{} is not a configuration: {why}", path.display())))
+        read_file(self.save_to.as_deref()).await
     }
 
     fn list(&self, file: Option<&toml::Table>) -> SettingsList {
@@ -789,6 +808,7 @@ impl View {
                 held: &held,
                 file,
                 this_run: &self.this_run,
+                by_program: &self.by_program,
                 is_set: &is_set,
             }),
         }
@@ -908,6 +928,10 @@ fn is_the_persons(key: &[String]) -> bool {
     }
 }
 
+/// How often a save starts over because the file changed between being
+/// judged and being locked.
+const MOVED_TRIES: u8 = 3;
+
 type Doing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
 /// Takes the oldest waiting change, unless one is being written. A change
@@ -975,29 +999,44 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 // keeper goes on answering reads meanwhile.
                 let keeper = actor.handle().clone();
                 actor.handle().tracker().spawn(async move {
-                    // What the file holds is what every later run starts
-                    // with, whatever this one is on: a saved change is
-                    // judged against it as well.
-                    let text = tokio::fs::read_to_string(&file).await.ok();
-                    let in_file = text.as_deref().filter(|_| person).and_then(|text| {
-                        let after = config_file::edited(text, &edits).ok()?;
-                        let held: toml::Table = text.parse().ok()?;
-                        let keys: Vec<Vec<String>> =
-                            changes.iter().flat_map(|one| touched(one, &held)).collect();
-                        loosening::of(text, &after, &keys)
-                    });
-                    let judged = Judged {
-                        revision,
-                        file: text,
-                    };
-                    let result = match Loosens::both(in_force, in_file) {
-                        Some(loosens) if confirmed.as_ref() != Some(&judged) => {
-                            WriteResult::Hold { loosens, judged }
+                    let mut tries = 0;
+                    let result = loop {
+                        // What the file holds is what every later run
+                        // starts with, whatever this one is on: a saved
+                        // change is judged against it as well.
+                        let text = tokio::fs::read_to_string(&file).await.ok();
+                        let in_file = text.as_deref().filter(|_| person).and_then(|text| {
+                            let after = config_file::edited(text, &edits).ok()?;
+                            let held: toml::Table = text.parse().ok()?;
+                            let keys: Vec<Vec<String>> =
+                                changes.iter().flat_map(|one| touched(one, &held)).collect();
+                            loosening::of(text, &after, &keys)
+                        });
+                        let judged = Judged {
+                            revision,
+                            file: text,
+                        };
+                        if let Some(loosens) = Loosens::both(in_force.clone(), in_file)
+                            .filter(|_| confirmed.as_ref() != Some(&judged))
+                        {
+                            break WriteResult::Hold { loosens, judged };
                         }
-                        _ => match config_file::apply(&turns, &file, &edits).await {
-                            Ok(note) => WriteResult::Done(note),
-                            Err(error) => WriteResult::Failed(error.to_string()),
-                        },
+                        // Written only if the file, read again under its
+                        // lock, is the text that was judged. Otherwise
+                        // someone changed it in between, and it is judged
+                        // again as it is now.
+                        let read = Some(judged.file.as_deref());
+                        match config_file::apply_to(&turns, &file, &edits, read).await {
+                            Ok(Saved::Done(note)) => break WriteResult::Done(note),
+                            Ok(Saved::Moved) if tries < MOVED_TRIES => tries += 1,
+                            Ok(Saved::Moved) => {
+                                break WriteResult::Failed(format!(
+                                    "{} kept changing while this was being saved.",
+                                    file.display()
+                                ))
+                            }
+                            Err(error) => break WriteResult::Failed(error.to_string()),
+                        }
                     };
                     keeper.send(Written { result }).await;
                 });
@@ -1721,6 +1760,9 @@ temperature = 1.0
         )
         .expect("a configuration");
         config.providers.extend(added.providers);
+        if let Some(local) = config.providers.get_mut("local") {
+            local.temperature = Some(1.5);
+        }
         let kept = Kept {
             turns: Some(Turns::kept_in(&folder.path().join("locks"))),
             ..Kept::of(&config, Some(file.clone()))
@@ -1731,6 +1773,12 @@ temperature = 1.0
         let model = entry(&list, "providers.plan.model");
         assert_eq!(model.source, SettingSource::Host);
         assert_eq!(model.next, None, "the program adds it again");
+        // A value the program started with over the file's is its own,
+        // and it gives it again at the next start.
+        let warm = entry(&list, "providers.local.temperature");
+        assert_eq!(warm.value, Some(1.5.into()));
+        assert_eq!(warm.source, SettingSource::Host);
+        assert_eq!(warm.next, None);
         // What the program took out is still coming from the file.
         let approval = entry(&list, "cli.approval");
         assert_eq!(approval.source, SettingSource::Default);
@@ -1747,6 +1795,13 @@ temperature = 1.0
         assert_eq!(
             written,
             LISTED.replace("temperature = 0.7", "temperature = 0.2")
+        );
+
+        // Saved, the value is the file's.
+        let list = listed(&keeper).await;
+        assert_eq!(
+            entry(&list, "providers.local.temperature").source,
+            SettingSource::File
         );
 
         // A setting of the provider the file does not hold cannot be
@@ -2068,6 +2123,46 @@ temperature = 1.0
             written.contains(&format!("temperature = {held}")),
             "{held} in {written}"
         );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A file that someone else makes stricter while they hold its turn
+    /// is judged as it is when the save's own turn comes: a change that
+    /// loosened nothing when it was asked for now does, and waits for
+    /// its word. The save may read the file before or after the other
+    /// process writes it. Both orders must end the same way; that a file
+    /// which moved after the read is not written is tested on the write
+    /// itself, in `config_file`.
+    #[tokio::test]
+    async fn a_file_changed_before_its_turn_is_judged_again() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let asks = format!("{COMMENTED}\n[cli]\napproval = \"ask\"\n");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &asks).await;
+        let turns = Turns::kept_in(&folder.path().join("locks"));
+        let elsewhere = turns.held_elsewhere(&file);
+
+        // The same mode the file has: nothing is loosened.
+        let same = ChangeSettings::saved(
+            [SettingChange::set(["cli", "approval"], "ask")],
+            Caller::Person,
+        );
+        let denies = asks.replace("approval = \"ask\"", "approval = \"deny\"");
+        let other_process = async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            std::fs::write(&file, &denies).expect("written");
+            drop(elsewhere);
+        };
+        let (outcome, ()) = tokio::join!(keeper.ask(same), other_process);
+
+        let outcome = outcome.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Held { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), denies);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

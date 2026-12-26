@@ -59,6 +59,10 @@ pub(crate) enum Id {
     Session,
     AgentsMd,
     ToolRounds,
+    RecordsLimit,
+    Suggestions,
+    DateLine,
+    Releases,
 }
 
 /// The heading a setting is listed under.

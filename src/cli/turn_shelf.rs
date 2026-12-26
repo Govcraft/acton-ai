@@ -26,7 +26,7 @@ use acton_reactive::prelude::*;
 
 /// What the records of every chat's turns may take together, in MiB, when
 /// the config does not say.
-pub(crate) const DEFAULT_LIMIT_MB: u64 = 1024;
+pub(crate) const DEFAULT_LIMIT_MB: u64 = crate::config::list::DEFAULT_RECORDS_LIMIT_MB;
 
 const MIB: u64 = 1024 * 1024;
 

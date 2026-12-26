@@ -289,6 +289,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) file: Option<&'a toml::Table>,
     /// The keys changed for this run and not saved.
     pub(crate) this_run: &'a BTreeSet<Vec<String>>,
+    /// The keys the program that started the runtime gave another value
+    /// than the file's.
+    pub(crate) by_program: &'a BTreeSet<Vec<String>>,
     /// Whether an environment variable holds something.
     pub(crate) is_set: &'a dyn Fn(&str) -> bool,
 }
@@ -415,6 +418,22 @@ enum What {
     Summaries,
     AgentsMd,
     ToolRounds,
+    RecordsLimit,
+    Suggestions,
+    DateLine,
+    Releases,
+}
+
+/// The most a chat's turn records take together when nothing sets it, in
+/// mebibytes.
+pub(crate) const DEFAULT_RECORDS_LIMIT_MB: u64 = 1024;
+
+/// A size limit in mebibytes as a list shows it. 0 is no limit.
+pub(crate) fn mebibytes(limit: u64) -> String {
+    match limit {
+        0 => "no limit".to_string(),
+        limit => format!("{} MB", grouped(limit)),
+    }
 }
 
 impl What {
@@ -422,7 +441,14 @@ impl What {
     fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
         match (self, set) {
             (_, Some(value)) => Some(value.clone()),
-            (Self::AgentsMd, None) => Some(true.into()),
+            (Self::AgentsMd | Self::Suggestions | Self::Releases, None) => Some(true.into()),
+            // Off for a program that embeds the library. The `acton-ai`
+            // command turns it on in a chat, and says so in its own list.
+            (Self::DateLine, None) => Some(false.into()),
+            (Self::RecordsLimit, None) => Some(
+                i64::try_from(DEFAULT_RECORDS_LIMIT_MB)
+                    .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
+            ),
             (Self::ToolRounds, None) => Some(
                 i64::try_from(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
@@ -476,6 +502,13 @@ impl What {
                 || value.map(text).unwrap_or_default(),
                 |rounds| format!("{} a turn", grouped(rounds)),
             ),
+            Self::RecordsLimit => value
+                .and_then(count)
+                .map_or_else(|| value.map(text).unwrap_or_default(), mebibytes),
+            Self::Suggestions | Self::Releases => {
+                if on == Some(false) { "off" } else { "on" }.to_string()
+            }
+            Self::DateLine => if on == Some(true) { "on" } else { "off" }.to_string(),
         }
     }
 }
@@ -496,6 +529,8 @@ impl Facts<'_> {
         let held = lookup(self.held, key).is_some();
         if self.this_run.contains(key) {
             SettingSource::ThisRun
+        } else if held && self.by_program.contains(key) {
+            SettingSource::Host
         } else if held && self.file.is_some_and(|file| lookup(file, key).is_some()) {
             SettingSource::File
         } else if held {
@@ -897,6 +932,23 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
         None,
     ));
     entries.push(facts.entry(
+        key(["defaults", "date_in_prompt"]),
+        Described {
+            what: What::DateLine,
+            name: "today's date",
+            group: SettingGroup::Context,
+            about: "Whether the instructions the model is sent end with a line naming \
+                    today's date.",
+            kind: switch(
+                "the model knows what day it is",
+                "the model is sent the same instructions on any day",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
         key(["cli", "agents_md"]),
         Described {
             what: What::AgentsMd,
@@ -921,6 +973,58 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
                 least: 1,
                 most: 100_000,
             },
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "record_chat_max_mb"]),
+        Described {
+            what: What::RecordsLimit,
+            name: "turn records",
+            group: SettingGroup::Chat,
+            about: "The most the records of every chat's turns may take together, in \
+                    mebibytes. Past it the oldest are removed, never those of a chat that is \
+                    open. 0 means no limit.",
+            kind: SettingKind::Whole {
+                least: 0,
+                most: 1_048_576,
+            },
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "suggestions"]),
+        Described {
+            what: What::Suggestions,
+            name: "suggestions",
+            group: SettingGroup::Chat,
+            about: "Whether a chat asks the model for suggestions, such as the check /case \
+                    proposes for a turn.",
+            kind: switch(
+                "each suggestion is a request of its own and counts toward spend",
+                "/case takes the check you write",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["web_search", "latest_release"]),
+        Described {
+            what: What::Releases,
+            name: "latest releases",
+            group: SettingGroup::Chat,
+            about: "Whether the model is offered latest_release, which reads a project's \
+                    latest release from GitHub's public API.",
+            kind: switch(
+                "the model can look up a project's current version",
+                "the tool is not offered",
+            ),
             when: SettingWhen::NextStart,
             resets: true,
         },

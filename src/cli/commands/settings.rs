@@ -231,11 +231,16 @@ fn wrapped(text: &str, indent: &str, room: usize) -> Vec<String> {
     rows
 }
 
+/// The width of the longest key a narrow terminal is shown in full, as
+/// `budget.provider_tokens.…` is shown.
+const LONGEST_SHORT_KEY: usize = 24;
+
 /// The list as rows of text: where it is saved, then a row a setting.
 ///
 /// On a terminal too narrow for the keys in full, the keys of the
 /// provider's table, and of its token cap, lose its name, which the
-/// `provider` row gives.
+/// `provider` row gives, and a key longer than those keeps only its last
+/// part.
 fn table(sheet: &Sheet, room: Option<usize>) -> Vec<String> {
     let cells = |short: bool| -> Vec<[String; 4]> {
         sheet
@@ -250,6 +255,14 @@ fn table(sheet: &Sheet, room: Option<usize>) -> Vec<String> {
                     // same way.
                     Some(key) if short && key.len() == 3 && key[1] == "provider_tokens" => {
                         format!("{}.{}.…", key[0], key[1])
+                    }
+                    // No longer than the keys above are when shortened.
+                    Some(key)
+                        if short
+                            && key.len() == 2
+                            && key[0].len() + key[1].len() >= LONGEST_SHORT_KEY =>
+                    {
+                        format!("….{}", key[1])
                     }
                     _ => entry.key_shown().unwrap_or_default(),
                 };
@@ -569,6 +582,10 @@ approval = "ask"
                 .iter()
                 .filter(|row| !row.contains("acton-ai.toml"))
                 .all(|row| row.chars().count() <= 80),
+            "{narrow:#?}"
+        );
+        assert!(
+            narrow.iter().any(|row| row.ends_with("….latest_release")),
             "{narrow:#?}"
         );
         assert!(
