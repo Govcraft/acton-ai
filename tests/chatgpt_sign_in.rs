@@ -11,8 +11,6 @@
 
 #![cfg(any(feature = "tls-ring", feature = "fips"))]
 
-mod chatgpt_stand_in;
-
 use acton_ai::chatgpt::{
     AccessToken, ChatGpt, ChatGptApp, ChatGptErrorKind, Endpoints, SessionStatus, SignIn,
 };
@@ -20,8 +18,8 @@ use acton_ai::clock::{EventTime, TimeSource};
 use acton_ai::llm::{ClientRequest, LLMClient, LLMErrorKind, LLMStreamEvent, ProviderConfig};
 use acton_ai::messages::Message;
 use acton_ai::prelude::ActorHost;
+use acton_ai_testkit::chatgpt::{browse, Person, Refresh, Service, StandIn, ISSUED_CLIENT};
 use acton_reactive::prelude::*;
-use chatgpt_stand_in::{browse, Person, Refresh, Service, StandIn, ISSUED_CLIENT};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use std::path::Path;
@@ -610,6 +608,25 @@ async fn signing_in_again_as_someone_else_is_refused() {
 }
 
 #[tokio::test]
+async fn a_sign_in_can_be_cancelled_while_something_waits_for_it() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+    let cancel = sign_in.canceller();
+
+    // As a Cancel button does, beside a screen that waits.
+    let (outcome, ()) = tokio::join!(sign_in.finished(), cancel.cancel());
+
+    assert_eq!(outcome.unwrap_err().kind, ChatGptErrorKind::Cancelled);
+    assert!(reqwest::get(&url).await.is_err(), "the address is closed");
+    assert_eq!(chatgpt.status().await.unwrap().account, None);
+    // Pressing it again, after the attempt is over, does nothing.
+    cancel.cancel().await;
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn a_cancelled_sign_in_closes_its_address() {
     let mut rig = Rig::start().await;
     let chatgpt = rig.app().await;
@@ -690,5 +707,65 @@ async fn a_token_is_never_sent_to_an_address_that_is_not_openais() {
         refused.map(|error| error.kind),
         Some(ChatGptErrorKind::Endpoint { .. })
     ));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn one_sign_in_outlives_the_runtimes_that_use_it() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+    let (outcome, _) = tokio::join!(sign_in.finished(), browse(&url));
+    outcome.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+
+    // Two engines, one after the other, as an app restarts one.
+    for _ in 0..2 {
+        let ai = acton_ai::prelude::ActonAI::builder()
+            .app_name("acton-ai-tests")
+            .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
+            .chatgpt_service(chatgpt.clone())
+            .workspace(workspace.path())
+            .launch()
+            .await
+            .expect("an engine starts on the running sign-in");
+        let reply = ai.prompt("Hello").collect().await.expect("a reply");
+        assert!(!reply.text.is_empty());
+        ai.shutdown().await.unwrap();
+    }
+
+    // The sign-in is still there, and was never asked for again.
+    assert!(chatgpt.status().await.unwrap().account.is_some());
+    assert_eq!(rig.stand_in.with(|service| service.refreshes), 0);
+    assert_eq!(
+        rig.stand_in.with(|service| service.authorize_queries.len()),
+        1
+    );
+    assert_eq!(rig.stand_in.with(|service| service.bearers.len()), 2);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_engine_does_not_start_with_the_sign_in_inside_its_workspace() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let inside = chatgpt.credential_dir().parent().unwrap().to_path_buf();
+
+    let refused = acton_ai::prelude::ActonAI::builder()
+        .app_name("acton-ai-tests")
+        .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
+        .chatgpt_service(chatgpt.clone())
+        .workspace(&inside)
+        .launch()
+        .await;
+
+    let Err(error) = refused else {
+        panic!("an engine whose tools can read the sign-in started")
+    };
+    assert!(
+        error.to_string().contains("ChatGPT sign-in is kept in"),
+        "{error}"
+    );
     rig.stop().await;
 }

@@ -28,6 +28,8 @@ pub enum ChatGptErrorKind {
     StateMismatch,
     /// Nobody finished the sign-in in the browser in time.
     TimedOut,
+    /// The app gave the sign-in up before the person finished.
+    Cancelled,
     /// OpenAI's sign-in page reported an error.
     Authorization {
         /// The OAuth error code
@@ -147,6 +149,7 @@ impl fmt::Display for ChatGptError {
                  discarded"
             ),
             Kind::TimedOut => write!(f, "the sign-in was not finished in the browser in time"),
+            Kind::Cancelled => write!(f, "the sign-in was cancelled"),
             Kind::Authorization { error, description } => match description {
                 Some(description) => write!(f, "sign-in failed: {description} ({error})"),
                 None => write!(f, "sign-in failed: {error}"),

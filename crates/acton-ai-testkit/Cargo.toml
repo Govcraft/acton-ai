@@ -13,8 +13,19 @@ categories = ["development-tools::testing"]
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+# A stand-in for OpenAI's "Sign in with ChatGPT" service and its API, for
+# testing an app that signs in. Off by default: it brings in a signing
+# library the scripted model server does not need.
+chatgpt = ["dep:base64", "dep:chrono", "dep:reqwest", "dep:ring", "dep:url", "axum/form", "axum/query"]
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = { version = "0.22", optional = true }
+chrono = { version = "0.4.43", default-features = false, features = ["clock"], optional = true }
+reqwest = { version = "0.12", default-features = false, optional = true }
+ring = { version = "0.17", optional = true }
+url = { version = "2", optional = true }
 futures-util = { version = "0.3", default-features = false }
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["net", "rt", "time"] }

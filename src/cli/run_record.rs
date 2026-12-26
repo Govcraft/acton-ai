@@ -93,7 +93,8 @@ impl Recording {
         let files = Files {
             record,
             trajectory: trajectory.map(Path::to_path_buf),
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Some(Self {
             recorder: rt.ai.record_run().await,
@@ -108,7 +109,8 @@ impl Recording {
         let files = Files {
             record,
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Self {
             recorder: rt.ai.record_run().await,
@@ -126,7 +128,8 @@ impl Recording {
         let files = Files {
             record: Some(chat_turn_file(directory, &id)),
             trajectory: None,
-            secrets: rt.secrets().to_vec(),
+            secrets: rt.record_secrets().await,
+            live: rt.live_secrets(),
         };
         Self {
             recorder: rt.ai.record_run().await,
@@ -279,6 +282,10 @@ struct Files {
     /// The API keys the run's providers are called with. A shell command
     /// can print one, and its output is part of the record.
     secrets: Vec<String>,
+    /// Asked again before each write, for a token renewed since. What it
+    /// answers is added to `secrets`, so a token that was replaced stays
+    /// on the list.
+    live: crate::cli::runtime::LiveSecrets,
 }
 
 /// The owner of a run's files. Nothing else writes them.
@@ -371,6 +378,8 @@ struct Kept {
 struct Wrote {
     written: Result<Written, String>,
     last: bool,
+    /// The sign-in's tokens as they were at this write.
+    seen: Vec<String>,
 }
 
 /// Starts the actor that owns a run's files.
@@ -391,8 +400,17 @@ async fn keeper(runtime: &mut ActorRuntime, files: Files) -> ActorHandle {
         write_next(actor);
     });
     keeper.mutate_on::<Wrote>(|actor, ctx| {
-        let Wrote { written, last } = ctx.message().clone();
+        let Wrote {
+            written,
+            last,
+            seen,
+        } = ctx.message().clone();
         actor.model.writing = false;
+        for token in seen {
+            if !actor.model.files.secrets.contains(&token) {
+                actor.model.files.secrets.push(token);
+            }
+        }
         let asked = if last { actor.model.asked.take() } else { None };
         if let (false, Err(error)) = (last, &written) {
             // The final write reports its own failure. One on the way is
@@ -418,13 +436,23 @@ fn write_next(actor: &mut ManagedActor<Started, Keeper>) {
     let Some(Write { record, last }) = actor.model.next() else {
         return;
     };
-    let files = actor.model.files.clone();
+    let mut files = actor.model.files.clone();
     let keeper = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
+        // Read here and not when the record was started: the run may have
+        // renewed its token since, and the new one can be in the record.
+        let seen = files.live.now().await;
+        files.secrets.extend(seen.iter().cloned());
         let written = tokio::task::spawn_blocking(move || write_files(&files, record))
             .await
             .unwrap_or_else(|error| Err(format!("the write did not finish: {error}")));
-        keeper.send(Wrote { written, last }).await;
+        keeper
+            .send(Wrote {
+                written,
+                last,
+                seen,
+            })
+            .await;
     });
 }
 

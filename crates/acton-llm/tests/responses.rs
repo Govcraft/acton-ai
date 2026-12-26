@@ -475,6 +475,26 @@ async fn refusals_before_the_stream_keep_their_meaning() {
         "the request ID is kept: {limit}"
     );
 
+    // A rate limit is waited out, with a code or without one.
+    for body in [
+        coded("rate_limit_exceeded"),
+        json!({"error": {"message": "Slow down."}}),
+    ] {
+        let limited = refusal(429, body).await;
+        assert!(
+            matches!(limited.kind, LLMErrorKind::RateLimited { .. }),
+            "{limited}"
+        );
+        assert!(limited.is_retriable());
+    }
+    // An empty account is not: waiting does not fill it.
+    let empty = refusal(429, coded("insufficient_quota")).await;
+    assert!(!empty.is_retriable(), "{empty}");
+    assert!(
+        matches!(empty.kind, LLMErrorKind::QuotaExhausted { .. }),
+        "{empty}"
+    );
+
     let not_eligible = refusal(403, coded("subscription_sharing_user_not_eligible")).await;
     assert!(matches!(
         not_eligible.kind,

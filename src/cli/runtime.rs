@@ -404,13 +404,28 @@ impl CliRuntime {
             .unwrap_or_default()
     }
 
-    /// The API keys this run's providers are called with.
-    ///
-    /// For keeping them out of what the run writes down. Tool output is
-    /// recorded as the model received it, and a command can print a key.
-    #[must_use]
-    pub(crate) fn secrets(&self) -> &[String] {
-        &self.secrets
+    /// Everything that must not be written into a record that is started
+    /// now: the API keys, and the tokens of a ChatGPT sign-in as they are
+    /// at this moment. Those are replaced about once an hour, so this is
+    /// asked for each record and not once for the run.
+    pub(crate) async fn record_secrets(&self) -> Vec<String> {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(chatgpt) = self.ai.chatgpt() {
+            let mut secrets = self.secrets.clone();
+            secrets.extend(chatgpt.tokens_to_scrub().await);
+            return secrets;
+        }
+        self.secrets.clone()
+    }
+
+    /// A way to ask again, later, for the tokens that must not be written
+    /// down. A token renewed while a run goes on is not in the list read
+    /// when its record was started.
+    pub(crate) fn live_secrets(&self) -> LiveSecrets {
+        LiveSecrets {
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            chatgpt: self.ai.chatgpt().cloned(),
+        }
     }
 
     /// Where the records of a conversation's chat turns are kept: a
@@ -696,5 +711,24 @@ pub fn init_tracing(verbosity: u8, quiet: bool) {
 
     if result.is_ok() {
         crate::logging::mark_subscriber_installed();
+    }
+}
+
+/// Asks the ChatGPT sign-in, when a run has one, for its tokens as they
+/// are now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveSecrets {
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    chatgpt: Option<crate::chatgpt::ChatGpt>,
+}
+
+impl LiveSecrets {
+    /// The tokens on disk at this moment. Empty without a sign-in.
+    pub(crate) async fn now(&self) -> Vec<String> {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let Some(chatgpt) = &self.chatgpt {
+            return chatgpt.tokens_to_scrub().await;
+        }
+        Vec::new()
     }
 }
