@@ -7,11 +7,14 @@ name: CI
 # (Actions > Full matrix > Run workflow). They used to run here, and with
 # several pull requests open their jobs filled the account's runners, so a
 # quick check waited half an hour for one.
+#
+# A release/** branch is where a release is finished while main moves on, so
+# it gets the same two jobs.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   # release.yml runs these jobs too, so a release is checked in full.
   workflow_call:
 
