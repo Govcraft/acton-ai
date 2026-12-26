@@ -107,6 +107,7 @@ pub(crate) const CLASSES: &[(&str, Class)] = &[
     ("cli.record", Inside("writes a record of each run")),
     ("cli.record_chat", Free),
     ("cli.record_chat_max_mb", Free),
+    ("cli.suggestions", Free),
     ("context.auto_compact", Free),
     ("context.compact_threshold", Free),
     ("context.keep_recent_turns", Free),
