@@ -12,6 +12,11 @@
 //! can send [`LookAround`], [`ListModels`] and [`CreateStarter`] and have
 //! the replies come to its own mailbox.
 //!
+//! The choosing itself, with no screen in it, is a [`Choosing`]: what was
+//! found, which server was asked last, one choice at a time, and what came
+//! of writing it down. [`FirstModel::chooser`] starts an actor that holds
+//! one.
+//!
 //! No key passes through here. A [`Machine`] says whether a variable is
 //! set in this process and not what it holds, a server is asked without a
 //! key, a [`ServerAddress`] with a password in it is refused, and a
@@ -49,6 +54,7 @@
 //! ```
 
 mod address;
+mod choosing;
 mod machine;
 mod starter;
 
@@ -60,6 +66,7 @@ use tokio::sync::watch;
 use crate::error::ActonAIError;
 
 pub use address::{AddressProblem, ServerAddress};
+pub use choosing::{Asked, Choice, Chooser, Choosing, ChoosingView, Todo, Writing};
 pub(crate) use machine::key_is_set;
 pub use machine::{ListedModel, Machine, Provider, Server, ServerAnswer};
 pub use starter::{CreateError, Notes, Starter};
@@ -208,6 +215,12 @@ impl FirstModel {
     #[must_use]
     pub const fn handle(&self) -> &ActorHandle {
         &self.desk
+    }
+
+    /// Starts an actor that holds a [`Choosing`] and does its work through
+    /// this one. `notes` go around the settings in the file it writes.
+    pub async fn chooser(&self, runtime: &mut ActorRuntime, notes: Notes) -> Chooser {
+        Chooser::start(runtime, self, notes).await
     }
 
     /// What this machine has. It takes under a second, however long the

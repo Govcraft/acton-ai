@@ -18,6 +18,44 @@ use serde_json::Value;
 /// What a removed value is replaced with.
 pub(crate) const REDACTED: &str = "[redacted]";
 
+/// The keys a runtime calls its services with, for whoever writes down what
+/// it did: a shell command can print one, and its output is recorded.
+#[derive(Clone, Default)]
+pub(crate) struct Keys(Vec<String>);
+
+impl Keys {
+    /// The providers' keys, and the search service's when one is set. A
+    /// search section that cannot be resolved is the launch's to report.
+    pub(crate) fn of(
+        providers: impl IntoIterator<Item = String>,
+        search: Option<&crate::config::WebSearchFileConfig>,
+    ) -> Self {
+        let mut keys: Vec<String> = providers.into_iter().collect();
+        let search = search.cloned().unwrap_or_default();
+        if let Ok(provider) = crate::tools::builtins::SearchProvider::from_config(&search, |name| {
+            std::env::var(name).ok()
+        }) {
+            keys.extend(provider.api_key().map(str::to_string));
+        }
+        keys.retain(|key| !key.is_empty());
+        keys.sort();
+        keys.dedup();
+        Self(keys)
+    }
+
+    /// The keys themselves.
+    pub(crate) fn to_vec(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+/// Says how many there are and nothing about them.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Keys({} {REDACTED})", self.0.len())
+    }
+}
+
 /// Words that mark a name as holding a credential.
 const SECRET_WORDS: [&str; 24] = [
     "key",
@@ -474,29 +512,31 @@ pub(crate) fn json(value: &mut Value) {
 /// Replacing every `x` would say more about a key than the key does.
 const SHORTEST_KNOWN_SECRET: usize = 8;
 
-/// A turn's tool work as a session stores it: every occurrence of a secret
+/// Those of the secrets a run knows that are long enough to look for.
+fn long_enough(known: &[String]) -> Vec<&str> {
+    known
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| secret.len() >= SHORTEST_KNOWN_SECRET)
+        .collect()
+}
+
+/// A turn's messages as a session stores them: every occurrence of a secret
 /// the run knows, such as a provider's key or a saved sign-in token, is
 /// replaced with [`REDACTED`].
 ///
 /// A command such as `env` can print the very key the run is using, and a
-/// kept tool result would put it in the session database. This is the same
-/// replacement a run record gets when it is written. It covers a tool
-/// result's text, the arguments of a call, and what the model said beside
-/// its calls. Messages with nothing of the kind are returned as they are.
+/// kept tool result, or the note of a command the person ran, would put it
+/// in the session database. This is the same replacement a run record gets
+/// when it is written. It covers the text of every message, a tool result's
+/// included, and the arguments of a call. Messages with nothing of the kind
+/// are returned as they are.
 pub(crate) fn stored(messages: &[Message], known: &[String]) -> Vec<Message> {
-    let known: Vec<&str> = known
-        .iter()
-        .map(String::as_str)
-        .filter(|secret| secret.len() >= SHORTEST_KNOWN_SECRET)
-        .collect();
+    let known = long_enough(known);
     if known.is_empty() {
         return messages.to_vec();
     }
-    let clean = |text: &str| {
-        known.iter().fold(text.to_string(), |text, secret| {
-            text.replace(secret, REDACTED)
-        })
-    };
+    let clean = |text: &str| without(text, &known);
     messages
         .iter()
         .map(|message| {
@@ -518,6 +558,18 @@ pub(crate) fn stored(messages: &[Message], known: &[String]) -> Vec<Message> {
             stored
         })
         .collect()
+}
+
+/// One text as a session stores it. See [`stored`].
+pub(crate) fn stored_text(text: &str, known: &[String]) -> String {
+    without(text, &long_enough(known))
+}
+
+/// `text` with each of the `known` secrets in it replaced.
+fn without(text: &str, known: &[&str]) -> String {
+    known.iter().fold(text.to_string(), |text, secret| {
+        text.replace(secret, REDACTED)
+    })
 }
 
 /// Cleans every string in `value`, keys included.

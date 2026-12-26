@@ -292,6 +292,9 @@ pub(crate) struct ActonAIInner {
     /// The configuration keeper: what the configuration said and the file
     /// it came from.
     pub(crate) config_keeper: ActorHandle,
+    /// The keys this runtime calls its services with. They are kept here to
+    /// be taken out of whatever is written down, and never sent anywhere.
+    pub(crate) keys: crate::config::redact::Keys,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -731,6 +734,11 @@ impl ActonAI {
     #[must_use]
     pub fn config_keeper(&self) -> &ActorHandle {
         &self.inner.config_keeper
+    }
+
+    /// The keys that must not be in anything this runtime writes down.
+    pub(crate) fn keys(&self) -> &crate::config::redact::Keys {
+        &self.inner.keys
     }
 
     /// Every configured provider, as someone choosing between them sees it:
@@ -4858,6 +4866,13 @@ impl ActonAIBuilder {
             }
             service
         };
+        // Before the providers are handed on, keys and all.
+        let keys = crate::config::redact::Keys::of(
+            self.providers
+                .values()
+                .map(|provider| provider.api_key.clone()),
+            self.web_search.as_ref().or(self.web_search_file.as_ref()),
+        );
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
@@ -5486,6 +5501,7 @@ impl ActonAIBuilder {
                 time,
                 clock,
                 config_keeper,
+                keys,
                 introspection,
                 tool_policy,
                 approval_in_force,

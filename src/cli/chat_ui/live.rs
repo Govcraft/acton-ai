@@ -24,11 +24,11 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
-use crate::approval::desk::{Answer, Answered, Question};
+use crate::approval::desk::{Answered, Question};
+use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
-use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
 use crate::cli::setup;
 use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
@@ -41,7 +41,7 @@ use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
 };
-use crate::record::{ContextFigures, Setup};
+use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
@@ -71,11 +71,6 @@ const SIGNALS: usize = 32;
 /// How long a stopped turn is given to wind down before its record is
 /// taken. Stopping is nearly always immediate; this bounds the rest.
 const STOPPED_TURN_WAIT: Duration = Duration::from_secs(2);
-
-/// How long the last write of a turn's record may take before the chat
-/// goes on without it. The turn is already drawn by then; what waits is
-/// the next message.
-const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
 
 /// What the screen asks of the loop.
 #[derive(Debug)]
@@ -312,11 +307,7 @@ struct TurnOver {
 
 /// The screen has drawn the turn.
 #[acton_message]
-struct Settled {
-    /// What the person answered when the turn's calls were put to them, by
-    /// the call's id.
-    answers: Vec<(String, Answer)>,
-}
+struct Settled;
 
 /// What has been spent so far.
 #[acton_message]
@@ -653,10 +644,9 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         screen.noted(notes);
         screen.sourced(sources);
         screen.turn_over(ended, now);
-        let answers = screen.take_answered();
         actor.model.settle();
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Settled { answers }).await })
+        Reply::pending(async move { reply.send(Settled).await })
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
         let Spent { spend, plans } = ctx.message().clone();
@@ -971,7 +961,7 @@ struct Chat<'a> {
     /// reach.
     keeper: Option<&'a ActorHandle>,
     /// What keeps a record of each turn, when turns are recorded.
-    records: Option<ChatRecords<'a>>,
+    records: Option<ChatRecords>,
     /// The instruction files in the chat's system prompt.
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where `/case` keeps cases, and how.
@@ -1007,10 +997,6 @@ struct Carried {
     saved: usize,
     /// What the last turn took, for `/receipt`.
     receipt: Option<Receipt>,
-    /// The setup of the last turn that asked a model, which the next
-    /// turn's is held against. A chat that is taken up again starts with
-    /// its last recorded turn's.
-    setup: Option<Setup>,
 }
 
 impl Chat<'_> {
@@ -1022,10 +1008,6 @@ impl Chat<'_> {
             again: None,
             saved: self.conv.len(),
             receipt: None,
-            setup: match &self.records {
-                Some(records) => records.last_setup().await,
-                None => None,
-            },
         };
         // A cap that outlives the process can be partly spent already.
         self.screen
@@ -1114,10 +1096,12 @@ impl Chat<'_> {
                     // message's.
                     if carried.receipt.is_none() {
                         if let Some(records) = &self.records {
-                            carried.receipt = records
-                                .last_record()
-                                .await
-                                .map(|(turn, record, file)| Receipt::of(&turn, &record, Ok(file)));
+                            carried.receipt = records.last().await.map(|last| {
+                                Receipt::of(
+                                    TurnReceipt::of(&last.turn, &last.record),
+                                    Ok(last.file),
+                                )
+                            });
                         }
                     }
                     let lines = match &carried.receipt {
@@ -1299,18 +1283,17 @@ impl Chat<'_> {
             self.say(vec![Line::dim(format!("  {said}"))]).await;
         }
 
-        let recording = match &self.records {
-            Some(records) => Some(records.begin(content).await),
+        let turn = TurnId::new();
+        let recorder = match &self.records {
+            Some(records) => Some(records.begin(&turn, content, &self.context_sources).await),
             None => None,
         };
         let mut options = sent
             .options()
             .stream_to(self.screen)
             .context_sources(self.context_sources.iter().cloned());
-        if let Some(recording) = &recording {
-            options = options
-                .record(&recording.recorder)
-                .turn_id(recording.id.clone());
+        if let Some(Ok(recorder)) = &recorder {
+            options = options.record(recorder).turn_id(turn.clone());
         }
 
         let mut leaving = false;
@@ -1333,14 +1316,21 @@ impl Chat<'_> {
             }
         };
 
-        let (ended, end) = match &outcome {
-            Some(Ok(response)) => (Ended::Completed, ChatTurnEnd::Answered(response)),
-            Some(Err(failure)) => (Ended::Failed, ChatTurnEnd::Failed(failure)),
-            None => (Ended::Stopped, ChatTurnEnd::Stopped),
+        let (ended, ending) = match &outcome {
+            Some(Ok(response)) => (Ended::Completed, TurnEnding::answered(response)),
+            Some(Err(failure)) => (
+                Ended::Failed,
+                TurnEnding::Failed {
+                    why: failure.to_string(),
+                },
+            ),
+            None => (Ended::Stopped, TurnEnding::Stopped),
         };
-        let (receipt, taken) = match (&self.records, recording) {
-            (Some(records), Some(recording)) => {
-                if matches!(end, ChatTurnEnd::Stopped) {
+        // What the turn's record says, or why there is none. `None` when
+        // turns are not recorded.
+        let recorded = match (&self.records, recorder) {
+            (Some(records), Some(Ok(_))) => {
+                if ending == TurnEnding::Stopped {
                     // A stopped turn is still winding down. Its record is
                     // taken once the conversation says it is over, so that
                     // nothing it did is missing from it. A tool that takes
@@ -1348,30 +1338,28 @@ impl Chat<'_> {
                     // is then taken as it stands.
                     let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
                 }
-                let turn = recording.id.clone();
-                // The mode the turn ended under: a change made while it ran
-                // took effect from its next call.
-                let approval = records.approval().await;
-                let meta = records.meta(&turn, content, Some(&end), approval);
-                // The record is read here and written below, once the turn
-                // has been drawn: the screen does not wait on the disk.
-                match recording.take(&meta).await {
-                    Ok(taken) => (
-                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
-                        Some(taken),
-                    ),
-                    Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
-                }
+                Some(records.over(&turn, ending).await)
             }
-            _ => (None, None),
+            (_, Some(Err(why))) => Some(Err(why)),
+            _ => None,
         };
+        let receipt = recorded.as_ref().map(|recorded| match recorded {
+            Ok(recorded) => Receipt::of(recorded.receipt.clone(), Ok(recorded.file.clone())),
+            Err(why) => Receipt::unrecorded(&turn, why.clone()),
+        });
         let failure = match &outcome {
             Some(Err(failure)) => failure_lines(failure),
             _ => Vec::new(),
         };
         // What the turn was made with, held against the turn before it.
-        let setups = taken.as_ref().map_or(&[][..], |taken| &taken.setups);
-        let mut notes: Vec<Line> = setup::said_of_turn(carried.setup.as_ref(), setups)
+        let (earlier, setups) = match &recorded {
+            Some(Ok(recorded)) => (
+                recorded.earlier_setup.as_ref(),
+                &recorded.receipt.setups[..],
+            ),
+            _ => (None, &[][..]),
+        };
+        let mut notes: Vec<Line> = setup::said_of_turn(earlier, setups)
             .into_iter()
             .map(|said| Line::dim(format!("  {said}")))
             .collect();
@@ -1381,9 +1369,6 @@ impl Chat<'_> {
             if claims_a_change_it_did_not_make(response) {
                 notes.push(Line::dim(format!("  {MEMORY_UNCHANGED_NOTE}")));
             }
-        }
-        if let Some(first) = setups.first() {
-            carried.setup = Some(first.clone());
         }
         // The pages the turn drew on, from its calls: the record's when
         // there is one, since a turn that failed or was stopped has no
@@ -1395,7 +1380,7 @@ impl Chat<'_> {
         });
         // Wait for the screen before saving: what the turn sent it is
         // drawn, in order, ahead of anything said about the turn below.
-        let settled = self
+        let _drawn = self
             .screen
             .ask(TurnOver {
                 ended,
@@ -1409,24 +1394,16 @@ impl Chat<'_> {
             })
             .await;
         if let Some(mut receipt) = receipt {
-            // The file has been written as the turn went. This is its last
-            // write, with how the turn ended.
-            let mut went = None;
-            if let Some(taken) = taken {
-                match taken.keep(LAST_WRITE_WAIT).await {
-                    // The record is on disk. If the records now take more
-                    // room than they may, the oldest go.
-                    Ok(_) => {
-                        went = match &self.records {
-                            Some(records) => records.make_room().await,
-                            None => None,
-                        };
+            // The file has been written as the turn went. This waits for
+            // its last write, with how the turn ended.
+            if let (Some(records), None) = (&self.records, receipt.not_recorded()) {
+                match records.kept(&turn).await {
+                    Ok(None) => {}
+                    Ok(Some(went)) => {
+                        self.say(vec![Line::dim(format!("  {went}"))]).await;
                     }
-                    Err(error) => receipt = receipt.not_kept(error.to_string()),
+                    Err(why) => receipt = receipt.not_kept(why),
                 }
-            }
-            if let Some(went) = went {
-                self.say(vec![Line::dim(format!("  {went}"))]).await;
             }
             if let Some(why) = receipt.not_recorded() {
                 self.say(vec![Line::dim(format!(
@@ -1434,8 +1411,7 @@ impl Chat<'_> {
                 ))])
                 .await;
             }
-            let answers = settled.map(|settled| settled.answers).unwrap_or_default();
-            carried.receipt = Some(receipt.answered(answers));
+            carried.receipt = Some(receipt);
         }
         let saved = &mut carried.saved;
 
@@ -1478,11 +1454,12 @@ impl Chat<'_> {
                  record_chat is off under [cli] in your config.",
             )];
         };
-        let Some((id, record, file)) = records.last_record().await else {
+        let Some(last) = records.last().await else {
             return vec![Line::dim(
                 "  No turn of this conversation is on record yet.",
             )];
         };
+        let (id, record, file) = (last.turn, last.record, last.file);
         let turn = match on_a_blocking_thread(move || RecordedTurn::read(&file)).await {
             Ok(turn) => turn,
             Err(why) => {
@@ -1531,7 +1508,7 @@ impl Chat<'_> {
             .as_deref()
             .unwrap_or(self.ai.default_provider_name());
         let priced = self.ai.is_priced(asked);
-        let workspace = records.trust.workspace.clone();
+        let workspace = records.workspace().to_path_buf();
         let copies = crate::cli::files_copy::can_copy(&workspace).await;
         let launch = again::Launch {
             config: desk.config.clone(),
@@ -1607,14 +1584,8 @@ impl Chat<'_> {
             self.say(brief.lines()).await;
         }
 
-        // Beside the folder of turn records, not inside it: what is in
-        // there is one folder per conversation, kept under a size limit.
         let out = records
-            .directory
-            .parent()
-            .and_then(std::path::Path::parent)
-            .unwrap_or(&records.directory)
-            .join("again")
+            .again()
             .join(turn.id())
             // Each `/again` keeps its own records, in the order they
             // were made.
@@ -1687,12 +1658,12 @@ impl Chat<'_> {
                  recorded: record_chat is off under [cli] in your config.",
             )];
         };
-        let Some((turn, record, _)) = records.last_record().await else {
+        let Some(last) = records.last().await else {
             return vec![Line::dim(
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let Some(context) = ContextFigures::of(&turn, &record) else {
+        let Some(context) = ContextFigures::of(&last.turn, &last.record) else {
             return vec![Line::dim(
                 "  The last turn asked no model, so nothing was sent.",
             )];
@@ -1724,7 +1695,7 @@ impl Chat<'_> {
                  record_chat is off under [cli] in your config.",
             )];
         };
-        let Some((_, _, file)) = records.last_record().await else {
+        let Some(StoredRecord { file, .. }) = records.last().await else {
             return vec![Line::dim(
                 "  No turn of this conversation is on record yet.",
             )];
@@ -2609,59 +2580,6 @@ mod tests {
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         assert_eq!(temperature(sheet), "0.2");
         drop(hold);
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    #[tokio::test]
-    async fn the_end_of_a_turn_hands_back_what_the_person_answered_in_it() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
-        let (desk, mut answered) = desk(&mut runtime, &screen).await;
-
-        let (question, hold) = question(7);
-        desk.send(Ask { question }).await;
-        shown(&desk, &screen).await;
-        clock.advance(Duration::from_secs(2));
-        screen.send(key(KeyCode::Char('y'), clock.now())).await;
-        pass_time(&screen).await;
-        assert_eq!(
-            answered.recv().await.expect("an answer").answer,
-            Answer::Yes
-        );
-        drop(hold);
-
-        // The receipt is told which calls the person allowed: the record
-        // of the turn cannot tell them from a call that needed no answer.
-        let settled = screen
-            .ask(TurnOver {
-                ended: Ended::Completed,
-                failure: Vec::new(),
-                brief: Some(Brief {
-                    cost_microusd: Some(41_300),
-                    recorded: Some("9edd1r".to_string()),
-                }),
-                spend: Some(Spend {
-                    spent_microusd: 310_000,
-                    cap_microusd: Some(5_000_000),
-                    estimated: false,
-                    unpriced: false,
-                }),
-                plans: Plans::new(),
-                setup: Some("rtbpvd".to_string()),
-                notes: Vec::new(),
-                sources: Vec::new(),
-            })
-            .await
-            .expect("the screen answers");
-        assert_eq!(settled.answers, [("call_1".to_string(), Answer::Yes)]);
-
-        // The next turn starts with none.
-        screen.send(TurnBegan).await;
-        let settled = screen
-            .ask(over(Ended::Completed))
-            .await
-            .expect("the screen answers");
-        assert!(settled.answers.is_empty());
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
