@@ -113,18 +113,19 @@ impl OutputWriter {
     ///   * Otherwise, colours are on iff stderr is a terminal.
     #[must_use]
     pub fn use_colors() -> bool {
-        if let Ok(v) = std::env::var("CLICOLOR_FORCE") {
-            if v != "0" && !v.is_empty() {
-                return true;
-            }
-        }
-        if std::env::var("NO_COLOR").is_ok() {
-            return false;
-        }
-        if matches!(std::env::var("CLICOLOR").as_deref(), Ok("0")) {
-            return false;
-        }
-        io::stderr().is_terminal()
+        colors_for(io::stderr().is_terminal(), |name| std::env::var(name).ok())
+    }
+
+    /// Returns true if the pinned chat should use colours.
+    ///
+    /// The pinned chat draws on stdout, so it is stdout that has to be a
+    /// terminal: `acton-ai chat 2>log` is still a chat on a terminal, and
+    /// its answers keep their formatting. `NO_COLOR`, `CLICOLOR` and
+    /// `CLICOLOR_FORCE` decide first, as for [`use_colors`](Self::use_colors),
+    /// which goes on judging what is written to stderr.
+    #[must_use]
+    pub fn use_colors_on_stdout() -> bool {
+        colors_for(io::stdout().is_terminal(), |name| std::env::var(name).ok())
     }
 
     /// Write a response to stdout.
@@ -191,5 +192,50 @@ impl OutputWriter {
             }
         }
         stderr.flush()
+    }
+}
+
+/// The colour rule, for a stream that is or is not a terminal. `env` reads
+/// an environment variable, so a test can answer for the environment.
+fn colors_for(terminal: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    if env("CLICOLOR_FORCE").is_some_and(|v| v != "0" && !v.is_empty()) {
+        return true;
+    }
+    if env("NO_COLOR").is_some() {
+        return false;
+    }
+    if env("CLICOLOR").as_deref() == Some("0") {
+        return false;
+    }
+    terminal
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::colors_for;
+
+    fn with(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    /// The stream that is drawn on decides, and what the person set in the
+    /// environment decides before it.
+    #[test]
+    fn the_stream_decides_unless_the_environment_does() {
+        assert!(colors_for(true, with(&[])));
+        assert!(!colors_for(false, with(&[])));
+        assert!(!colors_for(true, with(&[("NO_COLOR", "1")])));
+        assert!(!colors_for(true, with(&[("NO_COLOR", "")])));
+        assert!(!colors_for(true, with(&[("CLICOLOR", "0")])));
+        assert!(colors_for(false, with(&[("CLICOLOR_FORCE", "1")])));
+        assert!(colors_for(
+            false,
+            with(&[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")])
+        ));
+        assert!(!colors_for(false, with(&[("CLICOLOR_FORCE", "0")])));
     }
 }
