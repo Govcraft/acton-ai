@@ -152,6 +152,16 @@ pub fn provider_info(&self, name: &str) -> Option<ProviderInfo>
 Every configured provider as someone choosing between them sees it, the default first and then by name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the client sends none, so show no effort control. That is what the client sends, not what the model honours.
 
 `location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
+#### `settings()`
+
+```rust
+pub async fn settings(&self) -> Result<Settings, ActonAIError>
+pub fn config_keeper(&self) -> &ActorHandle
+```
+
+What this runtime's configuration said and the file it was read from, asked of the runtime's configuration keeper. `Settings` (in `acton_ai::config`) has a `revision`, the `file`, and `entries`: every key the configuration set, as a path such as `providers.local.temperature`, with its value written as in a TOML file. `settings.get(key)` looks one up. Every credential is listed as `"[redacted]"`.
+
+An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A value set on the builder after the configuration was applied is the program's and is not listed.
 
 #### `provider_count()`
 

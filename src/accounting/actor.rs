@@ -1030,6 +1030,49 @@ impl BudgetEventListener {
     }
 }
 
+/// Passes a runtime's spend on to another runtime's accountant.
+///
+/// A runtime launched with
+/// [`ActonAIBuilder::spend_on`](crate::facade::ActonAIBuilder::spend_on)
+/// keeps no books of its own. Its requests are announced on its own
+/// broker, which the other runtime's accountant does not hear, so this
+/// actor listens there and sends each announcement on. One accountant then
+/// counts every request of both runtimes against one budget.
+#[acton_actor]
+pub(crate) struct SpendRelay {
+    to: Option<ActorHandle>,
+}
+
+impl SpendRelay {
+    /// Starts the relay in `runtime`, sending on to `accountant`.
+    pub(crate) async fn spawn(runtime: &mut ActorRuntime, accountant: ActorHandle) -> ActorHandle {
+        let mut builder = runtime.new_actor_with_name::<Self>("spend_relay".to_string());
+        builder.model.to = Some(accountant);
+
+        builder.act_on::<UsageReport>(|actor, envelope| {
+            let (to, report) = (actor.model.to.clone(), envelope.message().clone());
+            Reply::pending(async move {
+                if let Some(to) = to {
+                    to.send(report).await;
+                }
+            })
+        });
+        builder.act_on::<RoundSettled>(|actor, envelope| {
+            let (to, settled) = (actor.model.to.clone(), envelope.message().clone());
+            Reply::pending(async move {
+                if let Some(to) = to {
+                    to.send(settled).await;
+                }
+            })
+        });
+
+        builder.handle().subscribe::<UsageReport>().await;
+        builder.handle().subscribe::<RoundSettled>().await;
+
+        builder.start().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

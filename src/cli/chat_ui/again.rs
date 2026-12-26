@@ -1,0 +1,406 @@
+//! What `/again` says: what it is about to do, each run as it comes in,
+//! and what the runs add up to.
+//!
+//! Everything here is plain data in and lines out. The runs themselves are
+//! made in [`crate::cli::commands::eval::again`].
+
+use std::path::Path;
+
+use crate::cli::commands::eval::again::{pass_rate, Ending, Run, ToolsRun};
+
+use super::receipt::{tokens_in_short, usd};
+use super::text::{elapsed, truncate, width, Line, Tone};
+
+/// How wide a run's row is, so that its figures end in one column.
+const ROW: usize = 78;
+
+/// What `/again` is about to do, said before it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Brief {
+    /// The end of the turn's id.
+    pub(crate) turn: String,
+    pub(crate) times: usize,
+    /// How many runs are out at once.
+    pub(crate) at_once: usize,
+    /// Whether each run has its own copy of the files.
+    pub(crate) copies: bool,
+    /// How the runs' tools are ruled on.
+    pub(crate) tools: ToolsRun,
+    /// Whether the runs wait for `/again go`: they cost money, or their
+    /// commands run with nobody asked.
+    pub(crate) asks_first: bool,
+    /// The check each answer is held to, as written.
+    pub(crate) check: Option<String>,
+    /// Whether the turn searched the web, which the runs do not.
+    pub(crate) searched: bool,
+    /// Tools the turn called that the runs are not given.
+    pub(crate) left_out: Vec<String>,
+    /// What the turn cost, when it could be priced.
+    pub(crate) turn_cost: Option<u64>,
+    /// What is left of the cap on spending, when there is one.
+    pub(crate) left_of_cap: Option<u64>,
+    /// Whether the model is paid for by the request, so that the person
+    /// is asked before the runs start.
+    pub(crate) priced: bool,
+}
+
+impl Brief {
+    pub(crate) fn lines(&self) -> Vec<Line> {
+        let times = if self.times == 1 {
+            "once more".to_string()
+        } else {
+            format!("{} more times", self.times)
+        };
+        let mut lines = vec![Line::plain(format!(
+            "  Turn …{} runs {times}, {}",
+            self.turn,
+            if self.copies {
+                "each run on its own copy of the files"
+            } else {
+                "in place"
+            }
+        ))];
+        let mut note = |text: String| lines.push(Line::dim(format!("    {text}")));
+        if self.copies {
+            note("files as they are now · a copy is removed when its run ends".to_string());
+            note(
+                "files git ignores (dependencies, build output, .env) are not in a copy"
+                    .to_string(),
+            );
+            match self.tools {
+                ToolsRun::Unasked => {
+                    note(
+                        "tools run without asking: the sandbox refused a test write to your own files"
+                            .to_string(),
+                    );
+                    note(
+                        "a command can still reach the network · web_fetch needs [tool_policy]"
+                            .to_string(),
+                    );
+                }
+                ToolsRun::Allowlist => {
+                    note("[tool_policy] decides which tools run, as in this chat".to_string());
+                }
+                ToolsRun::Unproven => note(
+                    "no proof the sandbox protects your files here, so changes need [tool_policy]"
+                        .to_string(),
+                ),
+                ToolsRun::NoSandbox => note(
+                    "the sandbox is off, so a tool that can change something needs [tool_policy]"
+                        .to_string(),
+                ),
+            }
+        } else {
+            note("this folder is not in a git repository, so there is no copy to make".to_string());
+            note("a tool call that could change something is refused".to_string());
+        }
+        note("no MCP server, skill, session or project memory".to_string());
+        if !self.left_out.is_empty() {
+            note(format!(
+                "the turn called {}, which the runs do not have",
+                self.left_out.join(", ")
+            ));
+        }
+        if self.searched {
+            note("the turn searched the web, and the runs do not".to_string());
+        }
+        note(match &self.check {
+            Some(check) => format!("check: {check}"),
+            None => "no check: each answer's first line is shown to compare. /case proposes one"
+                .to_string(),
+        });
+        if self.priced {
+            let about = match self.turn_cost {
+                Some(cost) => format!(
+                    "the turn cost {}, so {} like it is about {}",
+                    usd(cost),
+                    self.times,
+                    usd(cost.saturating_mul(self.times as u64))
+                ),
+                None => "what the turn cost is not known".to_string(),
+            };
+            note(match self.left_of_cap {
+                Some(left) => format!("{about} · at most {}, what is left of your cap", usd(left)),
+                None => format!("{about} · no cap is set, so nothing bounds it"),
+            });
+        }
+        if self.asks_first {
+            lines.push(
+                Line::dim("  Start with ")
+                    .with(Tone::Accent, "/again go")
+                    .with(Tone::Dim, " · Ctrl+C stops the runs"),
+            );
+        } else if self.at_once == 1 && self.times > 1 {
+            note("one run at a time · Ctrl+C stops the runs".to_string());
+        } else {
+            note("Ctrl+C stops the runs".to_string());
+        }
+        lines
+    }
+}
+
+/// One run's row: its number, how it ended, and what it took.
+pub(crate) fn row(run: &Run, checked: bool) -> Line {
+    let mut took = vec![match run.tool_calls {
+        1 => "1 tool call".to_string(),
+        calls => format!("{calls} tool calls"),
+    }];
+    took.push(elapsed(run.duration_ms / 1000));
+    match run.cost_microusd {
+        Some(cost) => took.push(usd(cost)),
+        // A run that asked no model took no tokens worth a column.
+        None if run.tokens == (0, 0) => {}
+        None => took.push(tokens_in_short(run.tokens.0, run.tokens.1)),
+    }
+    let took = took.join(" · ");
+
+    let (mark, tone, said) = match &run.ending {
+        Ending::Passed if checked => ("✓", Tone::Good, "passed".to_string()),
+        Ending::Passed => (
+            "·",
+            Tone::Dim,
+            run.answer
+                .clone()
+                .unwrap_or_else(|| "(no text)".to_string()),
+        ),
+        Ending::Failed(why) => ("✗", Tone::Bad, why.clone()),
+        Ending::Errored(why) => ("✗", Tone::Bad, format!("did not finish: {why}")),
+        Ending::Stopped => ("·", Tone::Dim, "stopped".to_string()),
+    };
+    let head = format!("    {:>2}  ", run.number);
+    // What it took keeps its place at the right; what it said gives way.
+    let room = ROW.saturating_sub(width(&head) + 2 + 2 + width(&took));
+    let said = truncate(&said, room.max(8));
+    let gap = ROW.saturating_sub(width(&head) + 2 + width(&said) + width(&took));
+    Line::dim(head)
+        .with(tone, format!("{mark} "))
+        .with(Tone::Plain, said)
+        .with(Tone::Dim, format!("{}{took}", " ".repeat(gap.max(2))))
+}
+
+/// What the runs add up to.
+pub(crate) fn summary(
+    runs: &[Run],
+    checked: bool,
+    records: &Path,
+    home: Option<&Path>,
+) -> Vec<Line> {
+    // A run that did not finish says nothing about the answer. It is
+    // counted apart, as a stopped one is.
+    let finished: Vec<&Run> = runs
+        .iter()
+        .filter(|run| matches!(run.ending, Ending::Passed | Ending::Failed(_)))
+        .collect();
+    let stopped = runs
+        .iter()
+        .filter(|run| run.ending == Ending::Stopped)
+        .count();
+    let errored = runs.len() - finished.len() - stopped;
+    let mut lines = Vec::new();
+    if finished.is_empty() {
+        lines.push(Line::dim(match (errored, stopped) {
+            (0, _) => "  Stopped before a run finished.".to_string(),
+            (errored, 0) => format!("  None of the {errored} runs finished."),
+            (errored, stopped) => {
+                format!("  No run finished: {errored} failed to and {stopped} stopped.")
+            }
+        }));
+        return lines;
+    }
+    let mut said = if checked {
+        let passed = finished
+            .iter()
+            .filter(|run| run.ending == Ending::Passed)
+            .count();
+        match pass_rate(passed, finished.len()) {
+            Some((rate, error)) if finished.len() > 1 => format!(
+                "  {passed} of {} passed, pass rate {rate:.1}% (standard error {error:.1} points)",
+                finished.len()
+            ),
+            _ => format!("  {passed} of {} passed", finished.len()),
+        }
+    } else {
+        // Without a check, how alike the answers began is what can be said.
+        let mut firsts: Vec<&str> = finished
+            .iter()
+            .filter_map(|run| run.answer.as_deref())
+            .collect();
+        firsts.sort_unstable();
+        let most = firsts
+            .chunk_by(|a, b| a == b)
+            .map(<[&str]>::len)
+            .max()
+            .unwrap_or(0);
+        format!("  {most} of {} answers began the same way", finished.len())
+    };
+    if errored > 0 {
+        said.push_str(&format!(" · {errored} did not finish"));
+    }
+    if stopped > 0 {
+        said.push_str(&format!(" · {stopped} stopped"));
+    }
+    lines.push(Line::plain(said));
+
+    let cost: Option<u64> = finished
+        .iter()
+        .map(|run| run.cost_microusd)
+        .try_fold(0_u64, |sum, cost| cost.map(|cost| sum.saturating_add(cost)));
+    let spent = match cost {
+        Some(cost) => format!("{} · counted in what you have spent", usd(cost)),
+        None => {
+            let (tokens_in, tokens_out) = finished.iter().fold((0_u64, 0_u64), |sum, run| {
+                (sum.0 + run.tokens.0, sum.1 + run.tokens.1)
+            });
+            tokens_in_short(tokens_in, tokens_out)
+        }
+    };
+    lines.push(Line::dim(format!("  {spent}")));
+    lines.push(Line::dim(format!(
+        "  records in {}",
+        super::receipt::from_home(records, home)
+    )));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(number: usize, ending: Ending, answer: &str) -> Run {
+        Run {
+            number,
+            ending,
+            answer: Some(answer.to_string()),
+            tool_calls: 2,
+            duration_ms: 48_000,
+            cost_microusd: Some(90_000),
+            tokens: (1_000, 12),
+            record: None,
+        }
+    }
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn a_hosted_model_is_asked_about_first_with_what_it_can_cost() {
+        let brief = Brief {
+            turn: "98pbsk".to_string(),
+            times: 5,
+            at_once: 3,
+            copies: true,
+            tools: ToolsRun::Unasked,
+            asks_first: true,
+            check: Some(r#"{"contains":"16"}"#.to_string()),
+            turn_cost: Some(140_000),
+            left_of_cap: Some(4_500_000),
+            priced: true,
+            left_out: vec!["github_search".to_string()],
+            searched: true,
+        };
+        let shown = text(&brief.lines());
+
+        assert!(shown[0].contains("Turn …98pbsk runs 5 more times, each run on its own copy"));
+        assert!(shown.iter().any(|l| l.contains(".env) are not in a copy")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("the sandbox refused a test write to your own files")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("can still reach the network · web_fetch needs [tool_policy]")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("called github_search, which the runs do not")));
+        assert!(shown.iter().any(|l| l.contains("searched the web")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains(r#"check: {"contains":"16"}"#)));
+        assert!(
+            shown.iter().any(
+                |l| l.contains("the turn cost $0.14, so 5 like it is about $0.70")
+                    && l.contains("at most $4.50, what is left of your cap")
+            ),
+            "{shown:#?}"
+        );
+        assert!(shown
+            .last()
+            .expect("a line")
+            .contains("Start with /again go"));
+        assert!(shown.iter().all(|l| width(l) <= 100), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_model_on_this_machine_starts_at_once_and_a_plain_folder_is_left_alone() {
+        let brief = Brief {
+            turn: "98pbsk".to_string(),
+            times: 3,
+            at_once: 1,
+            ..Brief::default()
+        };
+        let shown = text(&brief.lines());
+
+        assert!(shown[0].ends_with("in place"), "{shown:#?}");
+        assert!(shown.iter().any(|l| l.contains("not in a git repository")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("could change something is refused")));
+        assert!(shown.iter().any(|l| l.contains("no check")));
+        assert!(shown.iter().any(|l| l.contains("one run at a time")));
+        assert!(!shown.iter().any(|l| l.contains("/again go")));
+    }
+
+    #[test]
+    fn a_row_keeps_what_the_run_took_at_the_right() {
+        let passed = row(&run(1, Ending::Passed, "It has 16 lines."), true).text();
+        assert!(passed.contains("✓ passed"), "{passed}");
+        assert!(passed.ends_with("2 tool calls · 48s · $0.09"), "{passed}");
+
+        let long = "the answer does not contain \"16\" ".repeat(6);
+        let failed = row(&run(12, Ending::Failed(long), "x"), true).text();
+        assert!(failed.contains("12  ✗ the answer does not contain"));
+        assert!(failed.ends_with("$0.09"), "{failed}");
+        assert!(width(&failed) <= ROW, "{failed}");
+
+        // Without a check the answer's first line stands where the verdict would.
+        let shown = row(&run(2, Ending::Passed, "It has 16 lines."), false).text();
+        assert!(shown.contains("· It has 16 lines."), "{shown}");
+    }
+
+    #[test]
+    fn the_summary_is_a_pass_rate_with_a_check_and_a_likeness_without() {
+        let runs = vec![
+            run(1, Ending::Passed, "16"),
+            run(2, Ending::Failed("no".to_string()), "15"),
+            run(3, Ending::Passed, "16"),
+            run(4, Ending::Stopped, ""),
+        ];
+        let home = Some(Path::new("/data"));
+        let checked = text(&summary(&runs, true, Path::new("/data/again/t"), home));
+        assert!(
+            checked[0].contains("2 of 3 passed, pass rate 66.7% (standard error 27.2 points)"),
+            "{checked:#?}"
+        );
+        assert!(checked[0].ends_with("1 stopped"));
+        assert!(checked[1].contains("$0.27 · counted in what you have spent"));
+        assert!(checked[2].contains("records in ~/again/t"), "{checked:#?}");
+
+        let unchecked = text(&summary(&runs, false, Path::new("/data/again/t"), None));
+        assert!(unchecked[0].contains("2 of 3 answers began the same way"));
+
+        let none = text(&summary(&runs[3..], true, Path::new("/x"), None));
+        assert_eq!(none, vec!["  Stopped before a run finished.".to_string()]);
+
+        let broken = vec![
+            run(1, Ending::Errored("no answer".to_string()), ""),
+            run(2, Ending::Passed, "16"),
+        ];
+        let said = text(&summary(&broken, true, Path::new("/x"), None));
+        assert!(
+            said[0].contains("1 of 1 passed · 1 did not finish"),
+            "{said:#?}"
+        );
+        let said = text(&summary(&broken[..1], true, Path::new("/x"), None));
+        assert_eq!(said, vec!["  None of the 1 runs finished.".to_string()]);
+    }
+}

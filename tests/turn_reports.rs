@@ -37,6 +37,8 @@ enum Seen {
         history: Vec<Message>,
     },
     Finished(TurnId, TurnOutcome),
+    ToolStarted(ToolStarted),
+    ToolEnded(ToolEnded),
 }
 
 /// Stands in for an application's actor: it is sent tokens and endings.
@@ -92,6 +94,12 @@ async fn session(
             history,
         });
     });
+    actor.mutate_on_sync::<ToolStarted>(|actor, ctx| {
+        actor.model.saw(Seen::ToolStarted(ctx.message().clone()));
+    });
+    actor.mutate_on_sync::<ToolEnded>(|actor, ctx| {
+        actor.model.saw(Seen::ToolEnded(ctx.message().clone()));
+    });
     actor.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
         if let TurnLifecycle::TurnFinished {
             turn_id, outcome, ..
@@ -142,6 +150,8 @@ async fn stragglers(log: &mut mpsc::UnboundedReceiver<Seen>, turn: &TurnId) -> V
     while let Ok(Some(seen)) = timeout(QUIET, log.recv()).await {
         let about = match &seen {
             Seen::Token(turn_id, _) | Seen::Ended { turn_id, .. } => Some(turn_id),
+            Seen::ToolStarted(started) => Some(&started.turn_id),
+            Seen::ToolEnded(ended) => Some(&ended.turn_id),
             Seen::Finished(..) => None,
         };
         if about == Some(turn) {
@@ -565,6 +575,208 @@ async fn a_turn_that_answers_and_one_stopped_before_a_token_have_no_partial() {
     assert_eq!(tokens_and_partial(&mut log, &waiting).await.1, None);
     ai.cancel_turn(&running).await;
     let _ = tokens_and_partial(&mut log, &running).await;
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// A front end draws a turn from what its actor is sent. The words the
+/// model said before it called a tool must be there before the call is
+/// announced, and the call must be closed before the words after it: one
+/// order, on one line, for tokens, tool events and the end.
+#[tokio::test]
+async fn a_tool_call_is_reported_between_the_words_around_it() {
+    let server = MockServer::start(vec![
+        Round::text_chunks(["Let me ", "work it out."]).with_tool_call(
+            "call_1",
+            "calculate",
+            serde_json::json!({ "expression": "2 + 2" }),
+        ),
+        Round::text_chunks(["It is ", "4."]),
+    ])
+    .await;
+    let ai = ActonAI::builder()
+        .app_name("turn-reports-tools")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_builtin_tools(&["calculate"])
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let (session, mut log) = session(&ai, None).await;
+
+    let turn = ai
+        .prompt("What is two and two?")
+        .use_builtins()
+        .report_to(&session)
+        .start()
+        .await
+        .expect("started");
+
+    // What the actor was sent about the turn, in the order it came, with
+    // runs of tokens joined.
+    let mut order: Vec<String> = Vec::new();
+    loop {
+        let entry = match next(&mut log).await {
+            Seen::Token(turn_id, text) => {
+                assert_eq!(turn_id, turn);
+                if let Some(words) = order
+                    .last_mut()
+                    .and_then(|last| last.strip_prefix("said ").map(str::to_string))
+                {
+                    let last = order.last_mut().expect("there is one");
+                    *last = format!("said {words}{text}");
+                    continue;
+                }
+                format!("said {text}")
+            }
+            Seen::ToolStarted(started) => {
+                assert_eq!(started.turn_id, turn);
+                assert_eq!(started.arguments["expression"], "2 + 2");
+                format!("started {} {}", started.tool_name, started.tool_call_id)
+            }
+            Seen::ToolEnded(ended) => {
+                assert_eq!(ended.turn_id, turn);
+                assert!(ended.success, "{ended:?}");
+                assert!(ended.summary.contains('4'), "{ended:?}");
+                format!("ended {} {}", ended.tool_name, ended.tool_call_id)
+            }
+            Seen::Ended {
+                turn_id, result, ..
+            } => {
+                assert_eq!(turn_id, turn);
+                assert_eq!(result.expect("answered").text, "It is 4.");
+                order.push("the end".to_string());
+                break;
+            }
+            Seen::Finished(..) => continue,
+        };
+        order.push(entry);
+    }
+    assert_eq!(
+        order,
+        [
+            "said Let me work it out.",
+            "started calculate call_1",
+            "ended calculate call_1",
+            "said It is 4.",
+            "the end",
+        ]
+    );
+    assert!(stragglers(&mut log, &turn).await.is_empty());
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// A call the gate refuses is announced and closed like any other, as a
+/// failure, so a row drawn for it does not stay open.
+#[tokio::test]
+async fn a_refused_tool_call_is_reported_as_started_and_ended_without_success() {
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "calculate",
+            serde_json::json!({ "expression": "2 + 2" }),
+        ),
+        Round::text("Not allowed."),
+    ])
+    .await;
+    let ai = ActonAI::builder()
+        .app_name("turn-reports-refused-tool")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_builtin_tools(&["calculate"])
+        .tool_policy(ToolPolicy::new().deny(["calculate"]))
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let (session, mut log) = session(&ai, None).await;
+
+    let turn = ai
+        .prompt("What is two and two?")
+        .use_builtins()
+        .report_to(&session)
+        .start()
+        .await
+        .expect("started");
+
+    let mut tools = Vec::new();
+    loop {
+        match next(&mut log).await {
+            Seen::ToolStarted(started) => tools.push(format!("started {}", started.tool_call_id)),
+            Seen::ToolEnded(ended) => {
+                assert!(!ended.success, "{ended:?}");
+                tools.push(format!("ended {}", ended.tool_call_id));
+            }
+            Seen::Ended { turn_id, .. } if turn_id == turn => break,
+            _ => {}
+        }
+    }
+    assert_eq!(tools, ["started call_1", "ended call_1"]);
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// A turn of a conversation keeps the same order: it reports on the same
+/// line a single prompt does.
+#[tokio::test]
+async fn a_conversations_turn_reports_its_tool_call_in_place_too() {
+    let server = MockServer::start(vec![
+        Round::text_chunks(["One ", "moment."]).with_tool_call(
+            "call_1",
+            "calculate",
+            serde_json::json!({ "expression": "3 * 3" }),
+        ),
+        Round::text_chunks(["It is ", "9."]),
+    ])
+    .await;
+    let ai = ActonAI::builder()
+        .app_name("turn-reports-conversation-tools")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_builtin_tools(&["calculate"])
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+
+    let turn = conv
+        .start(
+            "What is three times three?",
+            TurnOptions::new().report_to(&session),
+        )
+        .await
+        .expect("started");
+
+    let mut order = Vec::new();
+    loop {
+        let kind = match next(&mut log).await {
+            Seen::Token(turn_id, _) if turn_id == turn => "words",
+            Seen::ToolStarted(started) if started.turn_id == turn => "tool started",
+            Seen::ToolEnded(ended) if ended.turn_id == turn => "tool ended",
+            Seen::Ended {
+                turn_id, result, ..
+            } if turn_id == turn => {
+                assert_eq!(result.expect("answered").text, "It is 9.");
+                order.push("the end");
+                break;
+            }
+            _ => continue,
+        };
+        if order.last() != Some(&kind) {
+            order.push(kind);
+        }
+    }
+    assert_eq!(
+        order,
+        ["words", "tool started", "tool ended", "words", "the end"]
+    );
 
     ai.shutdown().await.expect("shutdown");
 }

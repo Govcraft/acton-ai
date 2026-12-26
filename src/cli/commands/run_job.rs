@@ -307,6 +307,17 @@ pub(crate) struct JobPlan {
     memory: Option<ProjectMemory>,
 }
 
+/// What a run made beside a chat takes from it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Beside<'a> {
+    /// The chat's runtime, whose books the run's spend goes on.
+    pub(crate) chat: &'a crate::facade::ActonAI,
+    /// The tools the run may call with nobody asked. Every other call
+    /// that could change something is refused, unless the config's own
+    /// allowlist names it.
+    pub(crate) unasked: &'a [&'a str],
+}
+
 impl JobPlan {
     /// Reads the config, finds the job and launches the runtime it needs.
     pub(crate) async fn prepare(
@@ -315,7 +326,48 @@ impl JobPlan {
         provider_override: Option<&str>,
         trust: &crate::cli::trust::TrustArgs,
     ) -> Result<Self, CliError> {
-        let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
+        let loaded = CliRuntime::load_config(source)?;
+        Self::prepare_loaded(
+            setup,
+            loaded,
+            source.explicit,
+            provider_override,
+            trust,
+            None,
+        )
+        .await
+    }
+
+    /// As [`prepare`](Self::prepare), from a config that is already read.
+    ///
+    /// `beside` is set for a run made beside a chat, on a copy of its
+    /// files: the run's spend goes on that runtime's books, no MCP server
+    /// and no skill is started, and the sandbox is given no folder to
+    /// write in beyond the run's own workspace.
+    pub(crate) async fn prepare_loaded(
+        setup: &JobSetup<'_>,
+        loaded: (crate::config::ActonAIConfig, PathBuf, Option<PathBuf>),
+        explicit: Option<&PathBuf>,
+        provider_override: Option<&str>,
+        trust: &crate::cli::trust::TrustArgs,
+        beside: Option<Beside<'_>>,
+    ) -> Result<Self, CliError> {
+        let (mut loaded_config, config_dir, config_file) = loaded;
+        if beside.is_some() {
+            loaded_config.mcp_servers.clear();
+            loaded_config.skills = None;
+            // A run beside a chat is never taken up again.
+            loaded_config.checkpoint = None;
+            // A folder the person lets the chat's commands write in is one
+            // of their own. Several unattended runs are not let into it.
+            if let Some(paths) = loaded_config
+                .sandbox
+                .as_mut()
+                .and_then(|sandbox| sandbox.paths.as_mut())
+            {
+                paths.read_write.clear();
+            }
+        }
 
         let available = available_job_names(&loaded_config.jobs);
         let job = match loaded_config
@@ -376,6 +428,10 @@ impl JobPlan {
             Some(names) => trust.with_only(names.iter().copied()),
             None => trust,
         };
+        let trust = match &beside {
+            Some(beside) => trust.with_preapproved(beside.unasked.iter().copied()),
+            None => trust,
+        };
         // A job does not search the web unless its `tools` name the search
         // tool: what a search returns changes from day to day, and a job is
         // meant to run the same on any of them. `"*"` and a job with no
@@ -401,13 +457,17 @@ impl JobPlan {
             .defaults
             .get_or_insert_with(Default::default)
             .date_in_prompt = Some(setup.date);
-        let rt = CliRuntime::from_config(
+        let rt = CliRuntime::from_config_with(
             loaded_config,
-            source.explicit,
+            explicit,
             provider.as_deref(),
             &[],
             tools.as_deref(),
             &trust,
+            |builder| match &beside {
+                Some(beside) => builder.spend_on(beside.chat),
+                None => builder,
+            },
         )
         .await?;
 

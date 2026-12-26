@@ -994,6 +994,16 @@ impl ToolStep {
             Some((_, config)) => config.redactor().redact(&self.call.arguments),
             None => self.call.arguments.clone(),
         };
+        // First to the caller's own line, where it keeps its place among
+        // the tokens, and redacted as the broadcast is.
+        if self.line.reports_tools() {
+            self.line.tool_started(crate::conversation::ToolStarted {
+                turn_id: self.turn_id.clone(),
+                tool_call_id: self.call.id.clone(),
+                tool_name: self.call.name.clone(),
+                arguments: arguments.clone(),
+            });
+        }
         self.broadcaster
             .broadcast(TurnLifecycle::ToolStarted {
                 turn_id: self.turn_id.clone(),
@@ -1011,6 +1021,15 @@ impl ToolStep {
     /// `success` and `summary` before calling this, which is what makes that
     /// possible.
     async fn finish_tool(&self, success: bool, summary: String, output: Option<serde_json::Value>) {
+        if self.line.reports_tools() {
+            self.line.tool_ended(crate::conversation::ToolEnded {
+                turn_id: self.turn_id.clone(),
+                tool_call_id: self.call.id.clone(),
+                tool_name: self.call.name.clone(),
+                success,
+                summary: summary.clone(),
+            });
+        }
         self.broadcaster
             .broadcast(TurnLifecycle::ToolFinished {
                 turn_id: self.turn_id.clone(),

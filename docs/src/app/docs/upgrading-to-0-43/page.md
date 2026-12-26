@@ -290,6 +290,7 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
+- `ActonAIBuilder::spend_on(&other)` launches a runtime that keeps no books of its own: its requests are counted by `other`'s accountant against `other`'s budget. For a runtime that does part of another's work in the same process.
 - `RoundRecord` has a new public field, `context`: the estimated size of the turn's history and its room before the request, and what a summary replaced or what was left out. Add `context: None` to any literal that lists every field. Records written by earlier versions read as before.
 - `CliFileConfig` has three new public fields, `record_chat`, `record_chat_max_mb` and `suggestions`. Add them to any literal that lists every field.
 

@@ -97,7 +97,7 @@ impl Work {
     }
 
     /// Runs one trial and checks its answer.
-    async fn score(&self, trial: Trial) -> Scored {
+    pub(super) async fn score(&self, trial: Trial) -> Scored {
         let case = &self.cases[trial.case];
         let started = Instant::now();
         let record_name = self.record_name(trial);
@@ -257,7 +257,7 @@ impl Work {
 }
 
 /// The score of a trial whose run could not start.
-fn unfinished(trial: Trial, error: &CliError, started: Instant) -> Scored {
+pub(super) fn unfinished(trial: Trial, error: &CliError, started: Instant) -> Scored {
     Scored {
         case: trial.case,
         result: TrialResult {

@@ -84,10 +84,13 @@
 //! ```
 
 mod file;
+pub(crate) mod keeper;
 mod types;
 
 // Re-export file loading functions
 pub use file::{from_path, from_str, load, search_paths, xdg_config_dir};
+
+pub use keeper::{ReadSettings, Setting, Settings};
 
 // Re-export types
 pub use types::{

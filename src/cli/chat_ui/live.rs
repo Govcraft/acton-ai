@@ -25,6 +25,7 @@ use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::approval::{Answer, Answered, Question};
+use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
@@ -258,6 +259,10 @@ struct Tick;
 /// The loop is ready for the next message.
 #[acton_message]
 struct Ready;
+
+/// A command of the chat's own has started work that can be stopped.
+#[acton_message]
+struct Working;
 
 /// A turn is starting.
 #[acton_message]
@@ -516,6 +521,7 @@ pub(super) async fn run(
         has_settings,
         records,
         memory,
+        approvals: approvals.as_ref(),
     };
     let result = chat.run(&mut heard).await;
 
@@ -570,6 +576,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
 
     screen.mutate_on_sync::<Ready>(|actor, _ctx| {
         actor.model.screen.ready();
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<Working>(|actor, _ctx| {
+        actor.model.screen.work_began();
         actor.model.settle();
     });
     screen.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
@@ -876,6 +886,8 @@ struct Chat<'a> {
     memory: bool,
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
+    /// Who rules on this chat's tool calls, when anyone has to.
+    approvals: Option<&'a crate::cli::approval::Approvals>,
 }
 
 /// A check the model proposed for a turn, waiting for `/case keep`.
@@ -889,6 +901,13 @@ struct Proposed {
 struct Carried {
     /// What `/case` last proposed.
     proposed: Option<Proposed>,
+    /// The last check proposed or written for a turn, by the turn's id.
+    /// `/again` holds its runs to it.
+    check: Option<(String, serde_json::Value)>,
+    /// Runs `/again` has described and not started: the turn's id, how
+    /// many, and how their tools were found to be ruled on. `/again go`
+    /// starts them.
+    again: Option<(String, usize, again::ToolsRun)>,
     /// Index of the next history message to save. Back to 0 on /clear.
     saved: usize,
     /// What the last turn took, for `/receipt`.
@@ -904,6 +923,8 @@ impl Chat<'_> {
         let mut last_message: Option<String> = None;
         let mut carried = Carried {
             proposed: None,
+            check: None,
+            again: None,
             saved: self.conv.len(),
             receipt: None,
             setup: match &self.records {
@@ -1014,6 +1035,16 @@ impl Chat<'_> {
                 slash::SlashAction::Case(rest) => {
                     let mut leaving = false;
                     let lines = self.case(rest, heard, &mut carried, &mut leaving).await;
+                    self.say(lines).await;
+                    if leaving {
+                        Next::Leave
+                    } else {
+                        Next::Go
+                    }
+                }
+                slash::SlashAction::Again(rest) => {
+                    let mut leaving = false;
+                    let lines = self.again(rest, heard, &mut carried, &mut leaving).await;
                     self.say(lines).await;
                     if leaving {
                         Next::Leave
@@ -1284,6 +1315,209 @@ impl Chat<'_> {
         Ok(if leaving { Next::Leave } else { Next::Go })
     }
 
+    /// `/again`: runs the conversation's last recorded turn several more
+    /// times beside the chat, each on its own copy of the files, and says
+    /// how the runs went. A model that is paid for by the request is
+    /// described first and started with `/again go`.
+    async fn again(
+        &self,
+        rest: &str,
+        heard: &mut mpsc::Receiver<Signal>,
+        carried: &mut Carried,
+        leaving: &mut bool,
+    ) -> Vec<Line> {
+        let (Some(records), Some(desk)) = (&self.records, &self.cases.again) else {
+            return vec![Line::dim(
+                "  A turn is run again from its record, and turns are not recorded: \
+                 record_chat is off under [cli] in your config.",
+            )];
+        };
+        let Some((id, record, file)) = records.last_record().await else {
+            return vec![Line::dim(
+                "  No turn of this conversation is on record yet.",
+            )];
+        };
+        let turn = match on_a_blocking_thread(move || RecordedTurn::read(&file)).await {
+            Ok(turn) => turn,
+            Err(why) => {
+                return vec![refused(format!(
+                    "The turn's record could not be read: {why}"
+                ))]
+            }
+        };
+        let pending = carried.again.take();
+        let (times, go) = match rest {
+            "" => (3, None),
+            "go" => match pending {
+                Some((described, times, tools)) if described == turn.id() => (times, Some(tools)),
+                _ => {
+                    return vec![Line::dim(
+                        "  No runs are waiting to start. /again 5 describes five.",
+                    )]
+                }
+            },
+            number => match number.parse::<usize>() {
+                Ok(times) if (1..=again::MOST).contains(&times) => (times, None),
+                _ => {
+                    return vec![refused(format!(
+                        "After /again comes how many runs, from 1 to {}, or go.",
+                        again::MOST
+                    ))]
+                }
+            },
+        };
+
+        let expect = carried
+            .check
+            .as_ref()
+            .filter(|(checked, _)| checked == turn.id())
+            .map(|(_, expect)| expect.clone());
+        let rerun = match again::Rerun::of(&turn, expect.as_ref()) {
+            Ok(rerun) => rerun,
+            Err(why) => return vec![refused(format!("This turn cannot be run again: {why}"))],
+        };
+        // The runs ask the provider the turn was answered by, while this
+        // chat still has it.
+        let provider = turn
+            .provider()
+            .filter(|name| self.ai.provider_names().any(|known| known == name));
+        let asked = provider
+            .as_deref()
+            .unwrap_or(self.ai.default_provider_name());
+        let priced = self.ai.is_priced(asked);
+        let workspace = records.trust.workspace.clone();
+        let copies = crate::cli::files_copy::can_copy(&workspace).await;
+        let launch = again::Launch {
+            config: desk.config.clone(),
+            config_dir: desk.config_dir.clone(),
+            config_file: desk.config_file.clone(),
+            provider: provider.clone(),
+            workspace,
+            copies,
+            chat: self.ai.clone(),
+        };
+        // Found out once, by a test write, and kept for `/again go`.
+        let (tools, go) = match go {
+            Some(tools) => (tools, true),
+            None => (launch.tools().await, false),
+        };
+        // Commands that run with nobody asked are said first, whatever
+        // the model costs, unless this chat already runs them so.
+        let chat_asks = match &self.approvals {
+            Some(approvals) => approvals.mode().await != Some(crate::config::ApprovalMode::Auto),
+            None => false,
+        };
+        let asks_first = priced || (tools == again::ToolsRun::Unasked && chat_asks);
+        // A model on this machine answers one request at a time.
+        let at_once = if priced { times.min(3) } else { 1 };
+        let builtin = crate::tools::builtins::BuiltinTools::available();
+        let mut left_out: Vec<String> = turn
+            .about()
+            .map(|about| about.tools)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|tool| !builtin.contains(&tool.as_str()))
+            .collect();
+        left_out.sort();
+        left_out.dedup();
+        let short = id.to_string();
+        let brief = super::again::Brief {
+            turn: short[short.len().saturating_sub(6)..].to_string(),
+            times,
+            at_once,
+            copies,
+            tools,
+            asks_first,
+            check: expect.as_ref().map(ToString::to_string),
+            searched: rerun.searched,
+            left_out,
+            turn_cost: record.cost.as_ref().map(|cost| cost.total_microusd),
+            left_of_cap: self.spend().await.and_then(|spend| {
+                spend
+                    .cap_microusd
+                    .map(|cap| cap.saturating_sub(spend.spent_microusd))
+            }),
+            priced,
+        };
+        if asks_first && !go {
+            carried.again = Some((turn.id().to_string(), times, tools));
+            return brief.lines();
+        }
+        if go {
+            self.say(vec![Line::dim(format!(
+                "  Running, {at_once} at a time. Ctrl+C stops the runs."
+            ))])
+            .await;
+        } else {
+            self.say(brief.lines()).await;
+        }
+
+        // Beside the folder of turn records, not inside it: what is in
+        // there is one folder per conversation, kept under a size limit.
+        let out = records
+            .directory
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(&records.directory)
+            .join("again")
+            .join(turn.id());
+        // From here Ctrl+C stops the runs, and does not leave the chat.
+        self.screen.send(Working).await;
+        let (stop, stopped) = watch::channel(false);
+        let (came_in, mut comes_in) = mpsc::unbounded_channel();
+        let checked = rerun.checked;
+        let running = again::run(
+            again::Runs {
+                rerun,
+                launch,
+                tools,
+                out: out.clone(),
+                stop: stopped,
+                came_in,
+            },
+            times,
+            at_once,
+        );
+        tokio::pin!(running);
+        let mut stopping = false;
+        let finished = loop {
+            tokio::select! {
+                finished = &mut running => break finished,
+                Some(run) = comes_in.recv() => {
+                    self.say(vec![super::again::row(&run, checked)]).await;
+                }
+                signal = heard.recv(), if !stopping => match signal {
+                    Some(Signal::Interrupt) => {
+                        stopping = true;
+                        let _ = stop.send(true);
+                    }
+                    Some(Signal::Quit) | None => {
+                        stopping = true;
+                        *leaving = true;
+                        let _ = stop.send(true);
+                    }
+                    // The screen holds messages back until the loop is
+                    // ready, so none is lost here.
+                    Some(Signal::Submit(_)) => {}
+                },
+            }
+        };
+        // Rows that came in as the last run did.
+        while let Ok(run) = comes_in.try_recv() {
+            self.say(vec![super::again::row(&run, checked)]).await;
+        }
+        // The runs' spend is on this chat's books.
+        self.screen
+            .send(Spent {
+                spend: self.spend().await,
+            })
+            .await;
+        match finished {
+            Ok(runs) => super::again::summary(&runs, checked, &out, dirs::home_dir().as_deref()),
+            Err(error) => vec![refused(format!("The runs did not finish: {error}"))],
+        }
+    }
+
     /// `/context`: what the last recorded turn's last request carried, led
     /// by what the model no longer has. Read from the turn's record, so a
     /// chat that was taken up again shows it too.
@@ -1364,6 +1598,7 @@ impl Chat<'_> {
                         .take()
                         .filter(|proposed| proposed.turn == turn.id())
                         .map(|proposed| proposed.check.id);
+                    carried.check = Some((turn.id().to_string(), expect.clone()));
                     self.keep(turn, id, expect).await
                 }
                 _ => vec![refused(
@@ -1400,6 +1635,8 @@ impl Chat<'_> {
         )])
         .await;
 
+        // From here Ctrl+C stops the asking, and does not leave the chat.
+        self.screen.send(Working).await;
         let id = TurnId::new();
         let asking = suggestions.ask(Suggest {
             turn: id.clone(),
@@ -1501,6 +1738,7 @@ impl Chat<'_> {
                     ", or write your own: /case {\"contains\": \"…\"}",
                 ),
         );
+        carried.check = Some((turn.id().to_string(), expect));
         carried.proposed = Some(Proposed {
             turn: turn.id().to_string(),
             check,

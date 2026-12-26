@@ -147,6 +147,21 @@ session.mutate_on_sync::<TurnEnded>(|actor, ctx| {
 });
 ```
 
+When the model calls a tool, the actor is also sent a `ToolStarted` and, when the call is over, a `ToolEnded` with the same `tool_call_id`:
+
+```rust
+session.mutate_on_sync::<ToolStarted>(|actor, ctx| {
+    let call = ctx.message();
+    actor.model.open_tool_row(&call.turn_id, &call.tool_call_id, &call.tool_name, &call.arguments);
+});
+session.mutate_on_sync::<ToolEnded>(|actor, ctx| {
+    let call = ctx.message();
+    actor.model.close_tool_row(&call.tool_call_id, call.success, &call.summary);
+});
+```
+
+A call the approval gate refuses gets both too, with `success` false. A call that is still running when its turn is cancelled may get no `ToolEnded`, so close whatever is still open for a turn when its `TurnEnded` arrives. The arguments are the ones the model proposed, with the audit trail's redaction applied when a trail is configured.
+
 To stop a turn, broadcast `CancelTurn::new(turn_id)` from any actor, or call `runtime.cancel_turn(&turn_id).await`.
 
 What you can rely on:
@@ -157,7 +172,8 @@ What you can rely on:
 - **Order.** `TurnEnded` follows the turn's last `StreamToken`, and no token of that turn follows it, also after a cancel. Tokens of the next turn in line can arrive before the `TurnEnded` of the one before, so tell them apart by `turn_id`.
 - **After a cancel.** The history keeps your message without an answer, as it does when a caller of `send` stops waiting, and the next message is sent as if it had not been asked. The turn's spend is settled and it is recorded as interrupted.
 - **What a stopped turn had said.** When a turn ends in an error after text was streamed, `TurnEnded::partial` holds that text, the same as the `StreamToken`s put together. The history does not get it. It is `None` for a turn that answered and for one that ended before its first token.
-- **An actor that stops.** If the actor has stopped when a token is due, the turn is cancelled. A turn in the middle of a tool call notices at its next token.
+- **Tool calls in their place.** Tokens, `ToolStarted`, `ToolEnded` and `TurnEnded` reach the actor on one line, in the order they happened. The words the model said before a call arrive before its `ToolStarted`, and its `ToolEnded` arrives before the words after it. The `TurnLifecycle` broadcasts still go out, but they travel another way and keep no order with the tokens, so draw a turn from the messages sent to the actor.
+- **An actor that stops.** If the actor has stopped when a token or a tool event is due, the turn is cancelled. A tool that is already running finishes first.
 
 Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.
 

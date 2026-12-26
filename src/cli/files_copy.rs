@@ -1,0 +1,305 @@
+//! A copy of a workspace's files that a run can change freely.
+//!
+//! `/again` runs a turn several more times, and a turn can edit files. Each
+//! run therefore works in a copy of its own: a separate local clone of the
+//! workspace's git repository in a temporary folder, with the changes that
+//! are not committed laid over it.
+//!
+//! A clone and not a `git worktree`: a worktree shares the real
+//! repository's branches, stash and config, so a run that commits or
+//! switches a branch would change the person's repository. The clone has
+//! no remote either, so a push from inside it has nowhere to go.
+//!
+//! What git ignores is not copied: dependencies, build output, `.env`. A
+//! check can fail in the copy for that reason alone, and whoever shows the
+//! runs says so.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use tokio::process::Command;
+
+/// A copy of a workspace. The folder is removed when this is dropped.
+#[derive(Debug)]
+pub(crate) struct FilesCopy {
+    /// Holds the temporary folder for as long as the copy is in use.
+    _kept: tempfile::TempDir,
+    /// The copy of the workspace itself, which is a folder inside the
+    /// clone when the workspace is one inside its repository.
+    workspace: PathBuf,
+}
+
+/// Why no copy could be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoCopy {
+    /// The workspace is not inside a git repository, so there is nothing
+    /// to clone.
+    NotARepository,
+    /// A step failed. Holds what to tell the person.
+    Failed(String),
+}
+
+impl std::fmt::Display for NoCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotARepository => f.write_str("the workspace is not in a git repository"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Whether `workspace` is inside a git repository, so that a copy of it
+/// can be made.
+pub(crate) async fn can_copy(workspace: &Path) -> bool {
+    git(workspace, &["rev-parse", "--show-toplevel"])
+        .await
+        .is_ok()
+}
+
+impl FilesCopy {
+    /// Copies `workspace` as it is now: its repository's last commit, the
+    /// changes not yet committed, and the files git neither tracks nor
+    /// ignores.
+    pub(crate) async fn of(workspace: &Path) -> Result<Self, NoCopy> {
+        let top = match git(workspace, &["rev-parse", "--show-toplevel"]).await {
+            Ok(top) => PathBuf::from(top.trim_end_matches(['\n', '\r'])),
+            Err(_) => return Err(NoCopy::NotARepository),
+        };
+        let inside = tokio::fs::canonicalize(workspace)
+            .await
+            .ok()
+            .zip(tokio::fs::canonicalize(&top).await.ok())
+            .and_then(|(workspace, top)| workspace.strip_prefix(&top).map(Path::to_path_buf).ok())
+            .unwrap_or_default();
+
+        let kept = tempfile::Builder::new()
+            .prefix("acton-ai-again-")
+            .tempdir()
+            .map_err(|error| NoCopy::Failed(format!("no temporary folder: {error}")))?;
+        let clone = kept.path().join("files");
+        let (from, to) = (top.display().to_string(), clone.display().to_string());
+        // `--no-hardlinks`: the copy shares no file with the repository,
+        // so nothing done to it can reach the original's objects.
+        git(
+            kept.path(),
+            &["clone", "--quiet", "--local", "--no-hardlinks", &from, &to],
+        )
+        .await
+        .map_err(NoCopy::Failed)?;
+        // A repository without a commit clones without a remote to remove.
+        let _ = git(&clone, &["remote", "remove", "origin"]).await;
+
+        // What differs from the last commit: changed and new files are
+        // copied over, and files deleted without a commit are deleted.
+        let listed = git(
+            &top,
+            &[
+                "ls-files",
+                "-z",
+                "--modified",
+                "--others",
+                "--deleted",
+                "--exclude-standard",
+            ],
+        )
+        .await
+        .map_err(NoCopy::Failed)?;
+        for name in listed.split('\0').filter(|name| !name.is_empty()) {
+            let (theirs, ours) = (top.join(name), clone.join(name));
+            lay_over(&theirs, &ours)
+                .await
+                .map_err(|error| NoCopy::Failed(format!("{name} was not copied: {error}")))?;
+        }
+
+        Ok(Self {
+            workspace: clone.join(inside),
+            _kept: kept,
+        })
+    }
+
+    /// The copy of the workspace: where a run's tools work.
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+}
+
+/// Makes `ours` what `theirs` is: the same file, the same link, or absent.
+async fn lay_over(theirs: &Path, ours: &Path) -> std::io::Result<()> {
+    let Ok(found) = tokio::fs::symlink_metadata(theirs).await else {
+        // Deleted in the workspace and not yet committed.
+        return match tokio::fs::remove_file(ours).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    if let Some(parent) = ours.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if found.is_symlink() {
+        let target = tokio::fs::read_link(theirs).await?;
+        let _ = tokio::fs::remove_file(ours).await;
+        #[cfg(unix)]
+        tokio::fs::symlink(&target, ours).await?;
+        #[cfg(not(unix))]
+        drop(target);
+        return Ok(());
+    }
+    if found.is_file() {
+        tokio::fs::copy(theirs, ours).await?;
+    }
+    // A folder git lists is a repository of its own inside this one, and
+    // is left as the clone has it.
+    Ok(())
+}
+
+/// Runs git in `directory` and returns what it printed, or what it said
+/// went wrong.
+async fn git(directory: &Path, arguments: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .stdin(Stdio::null())
+        // The person's own git settings decide nothing here: no prompt for
+        // a password, and no pager.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("git could not be run: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            arguments.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A repository with one committed file, one ignored file, and a
+    /// remote it could push to.
+    async fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a folder");
+        let at = dir.path();
+        for arguments in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        ] {
+            git(at, arguments).await.expect("git runs");
+        }
+        std::fs::write(at.join(".gitignore"), "ignored/\n.env\n").expect("written");
+        std::fs::write(at.join("kept.txt"), "committed\n").expect("written");
+        std::fs::write(at.join("gone.txt"), "to be deleted\n").expect("written");
+        git(at, &["add", "."]).await.expect("git runs");
+        git(
+            at,
+            &[
+                "-c",
+                "user.name=A Person",
+                "-c",
+                "user.email=person@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "first",
+            ],
+        )
+        .await
+        .expect("git commits");
+        dir
+    }
+
+    #[tokio::test]
+    async fn the_copy_holds_the_files_as_they_are_now_without_what_git_ignores() {
+        let repository = repository().await;
+        let at = repository.path();
+        std::fs::write(at.join("kept.txt"), "changed, not committed\n").expect("written");
+        std::fs::remove_file(at.join("gone.txt")).expect("removed");
+        std::fs::create_dir(at.join("new")).expect("made");
+        std::fs::write(at.join("new/untracked.txt"), "new\n").expect("written");
+        std::fs::create_dir(at.join("ignored")).expect("made");
+        std::fs::write(at.join("ignored/dependency"), "big\n").expect("written");
+        std::fs::write(at.join(".env"), "KEY=secret\n").expect("written");
+
+        let copy = FilesCopy::of(at).await.expect("a copy is made");
+        let read = |name: &str| std::fs::read_to_string(copy.workspace().join(name));
+
+        assert_eq!(
+            read("kept.txt").expect("copied"),
+            "changed, not committed\n"
+        );
+        assert_eq!(read("new/untracked.txt").expect("copied"), "new\n");
+        assert!(
+            read("gone.txt").is_err(),
+            "a deleted file is not in the copy"
+        );
+        assert!(read("ignored/dependency").is_err());
+        assert!(read(".env").is_err(), "an ignored secret is not copied");
+    }
+
+    #[tokio::test]
+    async fn nothing_done_in_the_copy_reaches_the_repository_or_a_remote() {
+        let repository = repository().await;
+        let at = repository.path();
+        let copy = FilesCopy::of(at).await.expect("a copy is made");
+        let inside = copy.workspace().to_path_buf();
+
+        assert_eq!(
+            git(&inside, &["remote"]).await.expect("git runs").trim(),
+            ""
+        );
+        std::fs::write(inside.join("kept.txt"), "a run wrote this\n").expect("written");
+        git(&inside, &["checkout", "--quiet", "-b", "a-runs-branch"])
+            .await
+            .expect("git runs");
+
+        assert_eq!(
+            std::fs::read_to_string(at.join("kept.txt")).expect("read"),
+            "committed\n"
+        );
+        let branches = git(at, &["branch", "--list", "a-runs-branch"])
+            .await
+            .expect("git runs");
+        assert_eq!(branches.trim(), "");
+
+        // The copy goes when it is let go of.
+        drop(copy);
+        assert!(!inside.exists());
+    }
+
+    #[tokio::test]
+    async fn a_workspace_inside_its_repository_is_copied_as_that_folder() {
+        let repository = repository().await;
+        let at = repository.path();
+        std::fs::create_dir(at.join("crate")).expect("made");
+        std::fs::write(at.join("crate/lib.rs"), "// new\n").expect("written");
+
+        let copy = FilesCopy::of(&at.join("crate"))
+            .await
+            .expect("a copy is made");
+
+        assert!(copy.workspace().ends_with("files/crate"));
+        assert!(copy.workspace().join("lib.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_folder_outside_a_repository_has_no_copy() {
+        let plain = tempfile::tempdir().expect("a folder");
+        // A folder under a repository would be found; the system's
+        // temporary folder is not in one.
+        let made = FilesCopy::of(plain.path()).await;
+        assert_eq!(made.err(), Some(NoCopy::NotARepository));
+    }
+}
