@@ -510,3 +510,32 @@ async fn a_window_settled_in_time_is_the_one_named() {
     ai.shutdown().await.unwrap();
     assert_eq!(*client.named.lock().unwrap(), [Some(16_384)]);
 }
+
+#[tokio::test]
+async fn a_size_the_model_cannot_have_leaves_a_running_provider_its_window() {
+    // An application may ask a running provider for another size. One the
+    // model cannot be loaded with is refused, and the size in use stays.
+    let (root, machine) = ollama(4_096, 16_384, vec![says("one"), says("two")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+
+    let provider = ai.provider_handle_named("local").expect("the provider");
+    let described = provider
+        .ask(DescribeModel::wanting(Some(65_536)))
+        .await
+        .expect("answered");
+    let refusal = described.refusal.expect("it does not fit");
+    assert!(refusal.contains("insufficient memory"), "{refusal}");
+
+    // The next request names the window the history is still trimmed to.
+    // Naming none would leave the server to load its own default and cut
+    // what does not fit without a word.
+    assert_eq!(ai.prompt("second").collect().await.unwrap().text, "two");
+    assert_eq!(windows_named(&machine), [json!(16_384), json!(16_384)]);
+    ai.shutdown().await.unwrap();
+}
