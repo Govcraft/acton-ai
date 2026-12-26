@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Store {
     dir: PathBuf,
+    issuer: String,
 }
 
 /// What `host.json` holds.
@@ -124,8 +125,37 @@ impl Drop for RenewLock {
 }
 
 impl Store {
-    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+    /// The credentials in `dir` that were issued by `issuer`.
+    ///
+    /// A record from another issuer is left alone and never read out: a
+    /// sign-in pointed at a stand-in must not get hold of tokens OpenAI
+    /// issued, and the other way round.
+    pub(crate) fn new(dir: impl Into<PathBuf>, issuer: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            issuer: issuer.into(),
+        }
+    }
+
+    fn ours(&self, record: Option<AccountRecord>) -> Option<AccountRecord> {
+        record.filter(|record| record.issuer == self.issuer)
+    }
+
+    /// Removes temporary files a crashed run left behind. They can hold
+    /// tokens.
+    pub(crate) fn remove_leftovers(&self) {
+        for dir in [self.dir.clone(), self.accounts_dir()] {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let temporary = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.starts_with("tmp-"));
+                if temporary {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 
     fn host_path(&self) -> PathBuf {
@@ -174,7 +204,7 @@ impl Store {
         if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Ok(None);
         }
-        read_json(&self.account_path(id))
+        Ok(self.ours(read_json(&self.account_path(id))?))
     }
 
     /// Every saved registration, in the order of their IDs, which is the
@@ -194,7 +224,7 @@ impl Store {
         paths.sort();
         let mut accounts = Vec::new();
         for path in paths {
-            accounts.extend(read_json(&path)?);
+            accounts.extend(self.ours(read_json(&path)?));
         }
         Ok(accounts)
     }
@@ -290,6 +320,36 @@ fn new_host_id() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_record_from_another_issuer_is_never_read_out() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let openai = Store::new(dir.path(), "https://auth.openai.com");
+        let saved = record("chatgpt_real");
+        openai.save(&saved).unwrap();
+        openai.set_active(Some(&saved.id)).unwrap();
+
+        let stand_in = Store::new(dir.path(), "http://127.0.0.1:4000");
+        assert_eq!(stand_in.active().unwrap(), None);
+        assert_eq!(stand_in.account(&saved.id).unwrap(), None);
+        assert!(stand_in.accounts().unwrap().is_empty());
+        assert_eq!(openai.accounts().unwrap().len(), 1, "and it is left alone");
+    }
+
+    #[test]
+    fn files_a_crashed_run_left_behind_are_removed() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let store = Store::new(dir.path(), "https://auth.openai.com");
+        let saved = record("chatgpt_one");
+        store.save(&saved).unwrap();
+        let leftover = dir.path().join("accounts").join("chatgpt_one.tmp-4242");
+        fs::write(&leftover, "a token").unwrap();
+
+        store.remove_leftovers();
+
+        assert!(!leftover.exists());
+        assert!(store.account(&saved.id).unwrap().is_some());
+    }
+
     pub(crate) fn record(id: &str) -> AccountRecord {
         AccountRecord {
             id: id.to_string(),
@@ -312,7 +372,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().expect("a temporary folder");
-        let store = Store::new(dir.path().join("chatgpt"));
+        let store = Store::new(dir.path().join("chatgpt"), "https://auth.openai.com");
         (dir, store)
     }
 

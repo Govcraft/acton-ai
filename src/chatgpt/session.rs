@@ -40,6 +40,8 @@ pub(crate) struct Context {
     pub(crate) store: Store,
     pub(crate) http: Http,
     pub(crate) time: TimeSource,
+    /// How long a sign-in waits for the person.
+    pub(crate) patience: Duration,
 }
 
 impl Context {
@@ -135,19 +137,26 @@ pub(crate) struct Welcomed;
 pub(crate) struct SignOut;
 
 impl Request for SignOut {
-    type Response = SignedOut;
+    type Response = SignOutAnswer;
 }
+
+/// How a sign-out went, or why the sign-in could not be cleared from this
+/// machine.
+#[acton_message]
+pub(crate) struct SignOutAnswer(pub(crate) Result<SignedOut, ChatGptError>);
 
 /// How a sign-out went.
 #[acton_message]
 #[derive(PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SignedOut {
-    /// Whether anyone was signed in.
+    /// Whether any account of this app was signed in. Signing out covers
+    /// every account the app has signed in with, not only the active one.
     pub was_signed_in: bool,
-    /// Whether OpenAI confirmed that the session is over there too. When
-    /// it did not, the tokens are still gone from this machine, and the
-    /// person can disconnect the app in their ChatGPT settings.
+    /// Whether OpenAI confirmed, for every one of them, that the session
+    /// is over there too. When it did not, the tokens are still gone from
+    /// this machine, and the person can disconnect the app in their
+    /// ChatGPT settings.
     pub revoked: bool,
 }
 
@@ -391,11 +400,6 @@ impl ChatGptSession {
                 };
                 actor.model.generation += 1;
                 cancel_timer(actor);
-                let leaving = actor
-                    .model
-                    .account
-                    .clone()
-                    .filter(AccountRecord::is_signed_in);
                 actor.model.account = actor.model.account.take().map(AccountRecord::signed_out);
                 // Whoever was waiting for a token is not getting one.
                 let parked = std::mem::take(&mut actor.model.waiting);
@@ -404,14 +408,7 @@ impl ChatGptSession {
                         let gone = Err(ChatGptErrorKind::NotSignedIn.into());
                         waiter.send(AccessTokenAnswer(gone)).await;
                     }
-                    let outcome = match leaving {
-                        Some(record) => sign_out(&context, record).await,
-                        None => SignedOut {
-                            was_signed_in: false,
-                            revoked: false,
-                        },
-                    };
-                    reply.send(outcome).await;
+                    reply.send(SignOutAnswer(sign_out(&context).await)).await;
                 });
                 Reply::ready()
             });
@@ -542,29 +539,52 @@ async fn renew(context: &Arc<Context>, ours: AccountRecord) -> Result<AccountRec
     Ok(record)
 }
 
-/// Clears the tokens on disk, then tells OpenAI the session is over.
-async fn sign_out(context: &Arc<Context>, record: AccountRecord) -> SignedOut {
+/// Signs every account of this app out: clears their tokens on disk, then
+/// tells OpenAI each session is over.
+///
+/// What is revoked is what is on disk under the folder's lock, not what
+/// this process last held. A renewal that was under way has finished by
+/// the time the lock is had, so the token it was given is the one that is
+/// cleared and revoked, and a renewal that starts later finds nobody
+/// signed in.
+async fn sign_out(context: &Arc<Context>) -> Result<SignedOut, ChatGptError> {
     let store = context.store.clone();
-    let cleared = record.clone().signed_out();
-    let saved = blocking(move || {
+    let (leaving, cleared) = blocking(move || {
         let _lock = store.lock()?;
-        store.save(&cleared)
+        let leaving: Vec<AccountRecord> = store
+            .accounts()?
+            .into_iter()
+            .filter(AccountRecord::is_signed_in)
+            .collect();
+        let mut cleared = Ok(());
+        for record in &leaving {
+            if let Err(error) = store.save(&record.clone().signed_out()) {
+                cleared = Err(error);
+            }
+        }
+        store.remove_leftovers();
+        Ok((leaving, cleared))
     })
-    .await;
-    if let Err(error) = saved {
-        tracing::error!(%error, "could not clear the ChatGPT sign-in from disk");
+    .await?;
+
+    // Also when a file could not be cleared: a token that is still on disk
+    // is at least of no more use.
+    let mut revoked = !leaving.is_empty();
+    for record in &leaving {
+        let confirmed = match record.refresh_token.as_ref() {
+            Some(refresh_token) => context
+                .http
+                .revoke(&record.client_id, refresh_token)
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "OpenAI did not confirm the sign-out"))
+                .is_ok(),
+            None => false,
+        };
+        revoked &= confirmed;
     }
-    let revoked = match record.refresh_token.as_ref() {
-        Some(refresh_token) => context
-            .http
-            .revoke(&record.client_id, refresh_token)
-            .await
-            .inspect_err(|error| tracing::warn!(%error, "OpenAI did not confirm the sign-out"))
-            .is_ok(),
-        None => false,
-    };
-    SignedOut {
-        was_signed_in: true,
+    cleared?;
+    Ok(SignedOut {
+        was_signed_in: !leaving.is_empty(),
         revoked,
-    }
+    })
 }

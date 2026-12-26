@@ -218,6 +218,10 @@ pub(crate) enum Registration {
         /// chooser. Sent only to the authorization endpoint.
         id_token_hint: Option<Secret>,
         login_hint: Option<String>,
+        /// Ask for consent again: the last sign-in did not include
+        /// permission to use the plan, and the person is signing in to
+        /// allow it.
+        ask_consent: bool,
     },
 }
 
@@ -260,8 +264,12 @@ pub(crate) fn authorize_url(
                 client_id,
                 id_token_hint,
                 login_hint,
+                ask_consent,
             } => {
                 query.append_pair("client_id", client_id);
+                if *ask_consent {
+                    query.append_pair("prompt", "consent");
+                }
                 if let Some(hint) = id_token_hint {
                     query.append_pair("id_token_hint", hint.expose());
                 }
@@ -365,13 +373,51 @@ pub(crate) struct TokenResponse {
     pub(crate) refresh_token: Option<Secret>,
     #[serde(default)]
     pub(crate) id_token: Option<Secret>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_seconds")]
     pub(crate) expires_in: Option<u64>,
     #[serde(default)]
     pub(crate) scope: Option<String>,
     /// Seconds since the epoch before which a refresh is refused.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_seconds")]
     pub(crate) earliest_refresh_at: Option<u64>,
+}
+
+/// Reads a count of seconds however it is written: a number, a number in
+/// a string, or a date and time.
+///
+/// OpenAI's documentation names `earliest_refresh_at` without saying what
+/// type it has. By the time this is read the code has been spent, or the
+/// refresh token has been replaced, so a value that cannot be read is
+/// left out and never fails the response it came in.
+fn lenient_seconds<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(from).unwrap_or(serde_json::Value::Null);
+    Ok(seconds_in(&value))
+}
+
+fn seconds_in(value: &serde_json::Value) -> Option<u64> {
+    // Refuses a negative number and one that is not a number at all.
+    let whole = |seconds: f64| {
+        std::time::Duration::try_from_secs_f64(seconds)
+            .ok()
+            .map(|time| time.as_secs())
+    };
+    match value {
+        serde_json::Value::Number(number) => {
+            number.as_u64().or_else(|| number.as_f64().and_then(whole))
+        }
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            text.parse::<u64>()
+                .ok()
+                .or_else(|| text.parse::<f64>().ok().and_then(whole))
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(text)
+                        .ok()
+                        .and_then(|at| u64::try_from(at.timestamp()).ok())
+                })
+        }
+        _ => None,
+    }
 }
 
 impl TokenResponse {
@@ -538,6 +584,50 @@ pub(crate) fn validate_id_token(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_time_is_read_however_the_service_writes_it() {
+        let read = |json: &str| {
+            let body = format!(r#"{{"access_token":"a","earliest_refresh_at":{json}}}"#);
+            serde_json::from_str::<TokenResponse>(&body)
+                .map(|tokens| tokens.earliest_refresh_at)
+                .map_err(|_| "the whole response was refused")
+        };
+        assert_eq!(read("1790000000"), Ok(Some(1_790_000_000)));
+        assert_eq!(read("1790000000.75"), Ok(Some(1_790_000_000)));
+        assert_eq!(read(r#""1790000000""#), Ok(Some(1_790_000_000)));
+        assert_eq!(read(r#""2026-09-21T14:13:20Z""#), Ok(Some(1_790_000_000)));
+        // What cannot be read is left out. The tokens beside it are kept.
+        for unreadable in ["null", "-5", "true", r#""soon""#, r#"{"at":1}"#, "[1]"] {
+            assert_eq!(read(unreadable), Ok(None), "{unreadable}");
+        }
+        let absent: TokenResponse = serde_json::from_str(r#"{"access_token":"a"}"#).unwrap();
+        assert_eq!(
+            (absent.earliest_refresh_at, absent.expires_in),
+            (None, None)
+        );
+        let text: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","expires_in":"3600"}"#).unwrap();
+        assert_eq!(text.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn consent_is_asked_for_again_only_when_the_plan_was_not_allowed() {
+        let attempt = Attempt::new(1455).expect("random values");
+        let url = |ask_consent| {
+            let registration = Registration::Returning {
+                client_id: "oaiapp_test".into(),
+                id_token_hint: None,
+                login_hint: None,
+                ask_consent,
+            };
+            authorize_url(&Endpoints::openai(), &registration, "urn:uuid:1", &attempt)
+                .unwrap()
+                .to_string()
+        };
+        assert!(url(true).contains("prompt=consent"));
+        assert!(!url(false).contains("prompt="));
+    }
+
     /// The public half of a key made for these tests. The private half
     /// signs for the stand-in server, in `tests/fixtures`.
     const KEYS: &str = include_str!("../../tests/fixtures/chatgpt_stand_in_jwks.json");
@@ -652,6 +742,7 @@ mod tests {
             client_id: "oaiapp_saved".into(),
             id_token_hint: Some(Secret::new("old.id.token")),
             login_hint: Some("person@example.com".into()),
+            ask_consent: false,
         };
         let url = authorize_url(
             &Endpoints::openai(),
@@ -688,6 +779,7 @@ mod tests {
             client_id: "oaiapp_saved".into(),
             id_token_hint: None,
             login_hint: None,
+            ask_consent: false,
         }
     }
 

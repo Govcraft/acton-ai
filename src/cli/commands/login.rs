@@ -99,7 +99,9 @@ mod imp {
                 "you declined in the browser, so nobody is signed in".into()
             }
             ChatGptErrorKind::TimedOut => {
-                "nobody finished the sign-in in the browser in time, so nobody is signed in".into()
+                "nobody finished the sign-in in the browser within five minutes, so nobody is \
+                 signed in; run the command again"
+                    .into()
             }
             _ => format!("the sign-in did not finish: {error}"),
         };

@@ -25,6 +25,7 @@ use chatgpt_stand_in::{browse, Person, Refresh, Service, StandIn, ISSUED_CLIENT}
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use std::path::Path;
+use std::time::Duration;
 use tempfile::TempDir;
 
 const APP_NAME: &str = "Stand-in Test App";
@@ -60,8 +61,14 @@ impl Rig {
 
     /// The app as a fresh process would start it, on the same folder.
     async fn app(&mut self) -> ChatGpt {
+        self.app_waiting(Duration::from_secs(300)).await
+    }
+
+    /// The app, giving the person `patience` to finish a sign-in.
+    async fn app_waiting(&mut self, patience: Duration) -> ChatGpt {
         let app = ChatGptApp::new(APP_NAME, self.dir.path())
             .with_endpoints(Endpoints::stand_in(&self.base))
+            .with_sign_in_patience(patience)
             .with_time_source(self.time.clone());
         ChatGpt::start(&mut self.runtime, app)
             .await
@@ -351,6 +358,141 @@ async fn signing_out_ends_the_session_at_the_service_and_clears_this_machine() {
     ));
     assert!(!rig.app().await.status().await.unwrap().can_use_plan());
     assert!(!chatgpt.sign_out().await.unwrap().was_signed_in);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_nobody_finishes_ends_as_timed_out_and_closes_its_address() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app_waiting(Duration::from_millis(200)).await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+
+    let error = sign_in.finished().await.unwrap_err();
+
+    assert_eq!(error.kind, ChatGptErrorKind::TimedOut);
+    assert!(reqwest::get(&url).await.is_err(), "the address is closed");
+    assert_eq!(chatgpt.status().await.unwrap().account, None);
+    rig.stop().await;
+}
+
+/// Half a minute is how long a question to an actor waits unless told
+/// otherwise, and a person reading a consent page takes longer than that.
+/// This one test really waits, because that default is what it is about.
+#[tokio::test]
+async fn a_person_may_take_longer_than_half_a_minute() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+
+    let (outcome, page) = tokio::join!(sign_in.finished(), async {
+        tokio::time::sleep(Duration::from_secs(32)).await;
+        browse(&url).await
+    });
+
+    assert!(outcome.expect("the sign-in succeeds").signed_in);
+    assert!(page.contains("Signed in with ChatGPT"), "{page}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_browser_page_says_how_the_sign_in_really_ended() {
+    let mut rig = Rig::start().await;
+    rig.with(|service| service.wrong_nonce = true);
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+
+    // The code came back, and the ID token then failed its check.
+    let (outcome, page) = tokio::join!(sign_in.finished(), browse(&url));
+
+    assert!(outcome.is_err());
+    assert!(page.contains("Not signed in"), "{page}");
+    assert!(!page.contains("Signed in with ChatGPT"), "{page}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn signing_out_covers_every_account_that_signed_in() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    rig.with(|service| service.subject = "user-2".into());
+    complete(chatgpt.begin_sign_in_as_another_account().await.unwrap())
+        .await
+        .expect("the other account signs in");
+    assert_eq!(
+        rig.saved().matches("\"refresh_token\": \"refresh-").count(),
+        2
+    );
+
+    let out = chatgpt.sign_out().await.unwrap();
+
+    assert!(out.was_signed_in && out.revoked);
+    let mut revoked = rig.with(|service| service.revoked.clone());
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        ["refresh-2", "refresh-4"],
+        "both sessions are ended"
+    );
+    let saved = rig.saved();
+    assert!(
+        !saved.contains("access-") && !saved.contains("refresh-"),
+        "{saved}"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn signing_out_during_a_renewal_ends_the_session_the_renewal_made() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let refused = AccessToken::new(current(&chatgpt).await.unwrap());
+    rig.with(|service| service.refresh_delay = Duration::from_millis(300));
+    let tokens = chatgpt.access_tokens();
+
+    // The renewal is asked for first and is still waiting on the service
+    // when the sign-out arrives.
+    let (renewal, out) = tokio::join!(tokens.replace(&refused), chatgpt.sign_out());
+
+    assert!(
+        renewal.is_err(),
+        "nobody gets a token from a session that is over"
+    );
+    let out = out.unwrap();
+    assert!(out.was_signed_in && out.revoked);
+    // The token the renewal was given is the one that was revoked, so the
+    // service holds no live session.
+    assert_eq!(rig.with(|service| service.revoked.clone()), ["refresh-3"]);
+    assert_eq!(rig.with(|service| service.refresh_token.clone()), None);
+    let saved = rig.saved();
+    assert!(
+        !saved.contains("access-") && !saved.contains("refresh-"),
+        "{saved}"
+    );
+    assert!(current(&chatgpt).await.is_err());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn signing_in_again_to_allow_the_plan_asks_for_consent() {
+    let mut rig = Rig::start().await;
+    rig.with(|service| service.person = Person::ApprovesWithoutPlan);
+    let chatgpt = rig.app().await;
+    complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap();
+    rig.with(|service| service.person = Person::Approves);
+
+    let account = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap();
+
+    assert!(account.plan_enabled);
+    let queries = rig.with(|service| service.authorize_queries.clone());
+    assert!(!queries[0].contains_key("prompt"));
+    assert_eq!(queries[1]["prompt"], "consent");
     rig.stop().await;
 }
 

@@ -31,6 +31,10 @@ const PREFERRED_PORT: u16 = 1455;
 /// How long a person has to finish in the browser.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(300);
 
+/// How much longer than that a caller waits for the outcome: the time the
+/// code exchange and the key download may take once the person is back.
+pub(crate) const EXCHANGE_ROOM: Duration = Duration::from_secs(90);
+
 /// How long the browser has to send its request once it has connected.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -188,7 +192,12 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, plan: Plan) -> Result<Star
             }
         })
         .mutate_on::<Arm>(|actor, _| {
-            actor.model.deadline = Some(actor.handle().send_after(OutOfTime, PATIENCE));
+            let patience = actor
+                .model
+                .plan
+                .as_ref()
+                .map_or(PATIENCE, |plan| plan.context.patience);
+            actor.model.deadline = Some(actor.handle().send_after(OutOfTime, patience));
             // The listener is I/O that runs beside the actor's messages. It
             // is tracked by the actor, decides nothing itself, and ends when
             // the actor says so or stops. It is started here, on the actor's
@@ -395,8 +404,10 @@ async fn listen(
         };
         // One connection at a time, each with a deadline, so that a
         // connection that says nothing cannot hold the port.
-        let served = tokio::time::timeout(REQUEST_TIMEOUT, serve(stream, &attempt, &app_name));
-        if matches!(served.await, Ok(Page::Continue | Page::NotSignedIn)) {
+        if matches!(
+            serve(stream, &attempt, &app_name).await,
+            Page::Continue | Page::NotSignedIn
+        ) {
             return;
         }
     }
@@ -404,7 +415,10 @@ async fn listen(
 
 /// Answers one request, and says what it turned out to be.
 async fn serve(mut stream: TcpStream, attempt: &ActorHandle, app_name: &str) -> Page {
-    let Some(target) = read_target(&mut stream).await else {
+    // The deadline is on reading the request, so that a connection that
+    // says nothing cannot hold the port. The exchange has its own.
+    let target = tokio::time::timeout(REQUEST_TIMEOUT, read_target(&mut stream)).await;
+    let Some(target) = target.ok().flatten() else {
         respond(
             &mut stream,
             400,
@@ -434,8 +448,23 @@ async fn serve(mut stream: TcpStream, attempt: &ActorHandle, app_name: &str) -> 
     let app = escape(app_name);
     match page {
         Page::Continue => {
-            let body = format!("You can close this tab and return to {app}.");
-            respond(&mut stream, 200, "Signed in with ChatGPT", &body).await;
+            // The page says how it ended, so it waits for the exchange.
+            let outcome = attempt.ask_with_timeout(AwaitOutcome, EXCHANGE_ROOM).await;
+            match outcome.map(|outcome| outcome.0) {
+                Ok(Ok(_)) => {
+                    let body = format!("You can close this tab and return to {app}.");
+                    respond(&mut stream, 200, "Signed in with ChatGPT", &body).await;
+                }
+                Ok(Err(_)) => {
+                    let body = format!("The sign-in did not finish. Return to {app} to see why.");
+                    respond(&mut stream, 200, "Not signed in", &body).await;
+                }
+                // The attempt has ended and nobody is left to ask.
+                Err(_) => {
+                    let body = format!("Return to {app} to see whether you are signed in.");
+                    respond(&mut stream, 200, "Return to the app", &body).await;
+                }
+            }
         }
         Page::NotSignedIn => {
             let body = format!("Nothing was changed. Return to {app} to try again.");

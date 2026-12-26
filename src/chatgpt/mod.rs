@@ -85,9 +85,26 @@ use secret::Secret;
 use session::{ChatGptSession, Context, GetAccessToken, GetStatus, SignOut};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use store::Store;
 
 pub use acton_llm::{AccessToken, AccessTokens, PlanModel, ResponsesClient, CHATGPT_USAGE_URL};
+
+/// How long a caller waits for a token. A renewal waits for another
+/// process's renewal, then makes a request of its own.
+const TOKEN_WAIT: Duration = Duration::from_secs(90);
+
+/// How long a caller waits for a sign-out, which asks OpenAI a few times
+/// for every account before it gives up on a confirmation.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(300);
+
+/// What a question to an actor that got no answer means to the caller.
+fn asked(error: AskError) -> ChatGptError {
+    match error {
+        AskError::TimedOut { .. } => ChatGptErrorKind::TimedOut.into(),
+        _ => ChatGptErrorKind::ShuttingDown.into(),
+    }
+}
 
 /// The app that signs in: its name, and where its credentials live.
 ///
@@ -99,6 +116,7 @@ pub struct ChatGptApp {
     credential_dir: PathBuf,
     endpoints: Endpoints,
     time: TimeSource,
+    patience: Duration,
 }
 
 impl ChatGptApp {
@@ -115,6 +133,7 @@ impl ChatGptApp {
             credential_dir: credential_dir.into(),
             endpoints: Endpoints::openai(),
             time: TimeSource::system(),
+            patience: sign_in::PATIENCE,
         }
     }
 
@@ -124,6 +143,14 @@ impl ChatGptApp {
     #[must_use]
     pub fn with_endpoints(mut self, endpoints: Endpoints) -> Self {
         self.endpoints = endpoints;
+        self
+    }
+
+    /// How long a sign-in waits for the person to finish in the browser
+    /// before it gives up. Five minutes unless set.
+    #[must_use]
+    pub const fn with_sign_in_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
         self
     }
 
@@ -162,8 +189,8 @@ impl ChatGpt {
     /// When an endpoint is not OpenAI's or local, or the credential folder
     /// cannot be read or created.
     pub async fn start(runtime: &mut ActorRuntime, app: ChatGptApp) -> Result<Self, ChatGptError> {
-        let http = http::Http::new(app.endpoints)?;
-        let store = Store::new(app.credential_dir);
+        let http = http::Http::new(app.endpoints.clone())?;
+        let store = Store::new(app.credential_dir, app.endpoints.issuer.clone());
         let loading = store.clone();
         let (host, account) =
             session::blocking(move || Ok((loading.host()?, loading.active()?))).await?;
@@ -171,6 +198,7 @@ impl ChatGpt {
             store,
             http,
             time: app.time,
+            patience: app.patience,
         });
         let session = ChatGptSession::spawn(runtime, Arc::clone(&context), account).await;
         Ok(Self {
@@ -244,6 +272,9 @@ impl ChatGpt {
                 client_id: saved.client_id.clone(),
                 id_token_hint: saved.id_token.clone(),
                 login_hint: saved.email.clone(),
+                // Signing in again without plan permission is the person
+                // choosing to allow it, so they are asked.
+                ask_consent: !saved.plan_enabled(),
             },
             None => Registration::New {
                 app_name: self.app_name.clone(),
@@ -262,20 +293,26 @@ impl ChatGpt {
         Ok(SignIn {
             url: started.url,
             attempt: started.attempt,
+            patience: self.context.patience,
         })
     }
 
-    /// Signs out: clears the tokens from this machine and tells OpenAI the
-    /// session is over. The registration is kept for the next sign-in.
+    /// Signs out: clears the tokens of every account this app has signed
+    /// in with from this machine, and tells OpenAI each session is over.
+    /// The registrations are kept for the next sign-in.
     ///
     /// # Errors
     ///
-    /// [`ChatGptErrorKind::ShuttingDown`] when the runtime has stopped.
+    /// [`ChatGptErrorKind::Store`] when the sign-in could not be cleared
+    /// from this machine, [`ChatGptErrorKind::TimedOut`] when it took too
+    /// long, and [`ChatGptErrorKind::ShuttingDown`] when the runtime has
+    /// stopped.
     pub async fn sign_out(&self) -> Result<SignedOut, ChatGptError> {
         self.session
-            .ask(SignOut)
+            .ask_with_timeout(SignOut, SIGN_OUT_WAIT)
             .await
-            .map_err(|_| ChatGptErrorKind::ShuttingDown.into())
+            .map_err(asked)?
+            .0
     }
 
     /// The source a model client takes its access tokens from.
@@ -323,6 +360,7 @@ impl ChatGpt {
 pub struct SignIn {
     url: String,
     attempt: ActorHandle,
+    patience: Duration,
 }
 
 impl SignIn {
@@ -344,12 +382,16 @@ impl SignIn {
     ///
     /// Why nobody was signed in.
     pub async fn finished(self) -> Result<AccountStatus, ChatGptError> {
-        let outcome = self.attempt.ask(sign_in::AwaitOutcome).await;
+        // The attempt gives up by itself when the person's time is over.
+        // This waits a little longer than that, for an exchange that began
+        // at the last moment.
+        let wait = self.patience + sign_in::EXCHANGE_ROOM;
+        let outcome = self
+            .attempt
+            .ask_with_timeout(sign_in::AwaitOutcome, wait)
+            .await;
         let _ = self.attempt.stop().await;
-        outcome.map_or_else(
-            |_| Err(ChatGptErrorKind::ShuttingDown.into()),
-            |outcome| outcome.0,
-        )
+        outcome.map_err(asked)?.0
     }
 
     /// Gives the attempt up and closes the local address.
@@ -373,9 +415,14 @@ impl SessionTokens {
         let refused = refused.map(|token| Secret::new(token.expose()));
         let answer = self
             .session
-            .ask(GetAccessToken { refused })
+            .ask_with_timeout(GetAccessToken { refused }, TOKEN_WAIT)
             .await
-            .map_err(|_| LLMError::shutting_down())?;
+            .map_err(|error| match error {
+                AskError::TimedOut { .. } => {
+                    LLMError::network("the ChatGPT sign-in did not answer in time")
+                }
+                _ => LLMError::shutting_down(),
+            })?;
         answer
             .0
             .map(|token| AccessToken::new(token.expose()))

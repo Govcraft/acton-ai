@@ -212,7 +212,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `type = "chatgpt"` sends its requests on your ChatGPT plan and needs no API
   key. It opens your browser at OpenAI's sign-in page, waits for you to finish
   there, and lists the models on your plan. `logout chatgpt` ends the session
-  at OpenAI and removes it from the machine. The sign-in is kept in the user
+  at OpenAI for every account that signed in and removes them from the
+  machine. The sign-in is kept in the user
   configuration folder (`~/.config/acton-ai/chatgpt` on Linux) in files only
   you can read, and never in a config file, a log, a record or a receipt.
   This is OpenAI's Sign in with ChatGPT for open-source apps that run on your

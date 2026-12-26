@@ -26,6 +26,11 @@ const JWKS: &str = include_str!("../fixtures/chatgpt_stand_in_jwks.json");
 const ALL_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 
+/// The scopes as OpenAI's service lists them once granted: the same ones,
+/// in an order of its own.
+const GRANTED: &str =
+    "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke";
+
 /// What the person does on the sign-in page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Person {
@@ -50,6 +55,8 @@ struct Pending {
 }
 
 pub struct Service {
+    /// How long a refresh takes to answer.
+    pub refresh_delay: std::time::Duration,
     /// The name a first sign-in must register under.
     pub app_name: String,
     pub base: String,
@@ -147,7 +154,7 @@ async fn authorize(
         let scope = if service.person == Person::ApprovesWithoutPlan {
             "openid profile email offline_access"
         } else {
-            ALL_SCOPES
+            GRANTED
         };
         let nonce = if service.wrong_nonce {
             "someone-elses-nonce".to_owned()
@@ -166,7 +173,10 @@ async fn authorize(
         back.query_pairs_mut()
             .append_pair("code", &code)
             .append_pair("state", &state)
-            .append_pair("client_id", ISSUED_CLIENT);
+            .append_pair("client_id", ISSUED_CLIENT)
+            // As OpenAI's own redirect does.
+            .append_pair("iss", &service.base)
+            .append_pair("scope", GRANTED);
     }
     (StatusCode::FOUND, [(header::LOCATION, back.to_string())]).into_response()
 }
@@ -175,6 +185,10 @@ async fn token(
     State(service): State<Shared>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    let delay = service.lock().unwrap().refresh_delay;
+    if form.get("grant_type").map(String::as_str) == Some("refresh_token") && !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let mut service = service.lock().unwrap();
     let get = |name: &str| form.get(name).cloned().unwrap_or_default();
     if get("client_id") != ISSUED_CLIENT || form.contains_key("client_secret") {
@@ -214,7 +228,7 @@ async fn token(
             if service.refresh_token.as_deref() != Some(get("refresh_token").as_str()) {
                 return oauth_refusal(StatusCode::BAD_REQUEST, "refresh_token_reused");
             }
-            (ALL_SCOPES, None)
+            (GRANTED, None)
         }
         _ => return oauth_refusal(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     };
@@ -322,6 +336,7 @@ impl StandIn {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let service = Arc::new(Mutex::new(Service {
+            refresh_delay: std::time::Duration::ZERO,
             app_name: app_name.to_owned(),
             base: base.clone(),
             person: Person::Approves,
