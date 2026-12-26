@@ -69,6 +69,9 @@ pub(crate) struct Suggest {
     pub(crate) turn: TurnId,
     /// The turn the case is made from.
     pub(crate) about: About,
+    /// The provider to ask: the one that turn ran on, which a chat can
+    /// change as it goes. `None` asks the runtime's default.
+    pub(crate) provider: Option<String>,
 }
 
 impl Request for Suggest {
@@ -109,20 +112,13 @@ pub(crate) struct Suggested {
 struct Suggestions {
     /// The runtime suggestions are asked of. Set before the actor starts.
     ai: Option<ActonAI>,
-    /// The provider to ask, when it is not the default.
-    provider: Option<String>,
     waiting: HashMap<TurnId, OutboundEnvelope>,
 }
 
-/// Starts the suggestions actor for a chat that asks `provider`.
-pub(crate) async fn suggestions(
-    runtime: &mut ActorRuntime,
-    ai: ActonAI,
-    provider: Option<String>,
-) -> ActorHandle {
+/// Starts the suggestions actor for a chat on `ai`.
+pub(crate) async fn suggestions(runtime: &mut ActorRuntime, ai: ActonAI) -> ActorHandle {
     let mut actor = runtime.new_actor::<Suggestions>();
     actor.model.ai = Some(ai);
-    actor.model.provider = provider;
     handlers(&mut actor);
     actor.start().await
 }
@@ -142,7 +138,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Suggestions>) {
         actor.model.waiting.insert(asked.turn.clone(), who);
 
         let me = actor.handle().clone();
-        let provider = actor.model.provider.clone();
+        let provider = asked.provider.clone();
         Reply::pending(async move {
             let mut prompt = ai
                 .prompt(question(&asked.about))

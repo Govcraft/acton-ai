@@ -95,6 +95,24 @@ struct Origin {
     /// How that run ended: `completed`, `failed` or `running`.
     #[serde(skip_serializing_if = "Option::is_none")]
     run_status: Option<String>,
+    /// The provider that run's first request went to: what it really ran
+    /// on, which a chat can change as it goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    /// The model that request was answered by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// The id of the setup the run was made with, when its record has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<String>,
+}
+
+/// A value of a record as text, unless it is missing or empty.
+fn named(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 /// A case made from a record, and what making it found.
@@ -199,6 +217,9 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
                 from_run: run.to_string(),
                 job: job.to_string(),
                 run_status: meta["status"].as_str().map(str::to_string),
+                provider: named(&record["rounds"][0]["provider"]),
+                model: named(&record["rounds"][0]["model"]),
+                setup: named(&meta["setup"]["id"]),
             },
         },
         removed,
@@ -355,6 +376,11 @@ impl RecordedTurn {
     /// The turn's own id.
     pub(crate) fn id(&self) -> &str {
         self.record["meta"]["id"].as_str().unwrap_or_default()
+    }
+
+    /// The provider the turn's first request went to, when it made one.
+    pub(crate) fn provider(&self) -> Option<String> {
+        named(&self.record["rounds"][0]["provider"])
     }
 
     /// What the turn answered, when it did.
@@ -706,11 +732,19 @@ mod tests {
             ]
         }]);
 
+        // The turn ran on a provider the chat had moved to.
+        record["rounds"][0]["provider"] = json!("second");
+        record["rounds"][0]["model"] = json!("another-model");
+        record["meta"]["setup"] = json!({ "id": "setup_01abc" });
+
         let made = made(&record, &CLEANED);
         let line = serde_json::to_value(&made.case).expect("a case is JSON");
 
         assert_eq!(line["input"], "And the comments?");
         assert_eq!(line["meta"]["job"], "chat");
+        assert_eq!(line["meta"]["provider"], "second");
+        assert_eq!(line["meta"]["model"], "another-model");
+        assert_eq!(line["meta"]["setup"], "setup_01abc");
         // The system prompt belongs to the setup under test, not the case.
         let history = line["history"].as_array().expect("history");
         assert_eq!(history.len(), 2, "{line}");

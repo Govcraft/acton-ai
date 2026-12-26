@@ -498,7 +498,7 @@ pub(super) async fn run(
     // Suggestions are asked of an actor of their own, in a request of
     // their own. With them off there is nobody to ask.
     let suggestions = if cases.suggest {
-        Some(suggestions::suggestions(&mut runtime, ai.clone(), None).await)
+        Some(suggestions::suggestions(&mut runtime, ai.clone()).await)
     } else {
         None
     };
@@ -1345,6 +1345,11 @@ impl Chat<'_> {
         let asking = suggestions.ask(Suggest {
             turn: id.clone(),
             about,
+            // The model that answered the turn is the one asked about it,
+            // while this chat still has that provider.
+            provider: turn
+                .provider()
+                .filter(|name| self.ai.provider_names().any(|known| known == name)),
         });
         tokio::pin!(asking);
         let mut skipped = false;

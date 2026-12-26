@@ -752,6 +752,11 @@ $ acton-ai case ~/.local/share/acton-ai/turns/conv_01maq…/turn_01maq….json \
 $ acton-ai eval chat --dataset cases.jsonl
 ```
 
+`meta` also names the provider, the model and the [setup](#the-setup-a-turn-was-made-with)
+the turn really ran on, which is not always what the chat started with.
+`eval` does not read `meta`: a case runs on the provider you run `eval`
+with.
+
 `history` is the messages of the person and the model, oldest first, as the
 turn's first request carried them. Each is `{"role": "user" | "assistant",
 "content": "text"}`, and you can write one by hand for any job. Credentials
