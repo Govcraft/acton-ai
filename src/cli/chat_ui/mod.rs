@@ -669,6 +669,7 @@ pub async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
+            slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
