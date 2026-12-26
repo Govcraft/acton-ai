@@ -51,6 +51,7 @@ let stored = vec![SpendRecord {
     cost_microusd: Some(1_000_000),
     posted_at_ms: 1_798_156_800_000,
     unsettled_hold: false,
+    charged_tokens: None,
 }];
 
 let ledger = SpendLedger::replay(&stored)?;

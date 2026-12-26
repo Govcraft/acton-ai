@@ -703,6 +703,11 @@ pub struct BudgetFileConfig {
     /// Per-provider caps in dollars, keyed by configured provider name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, f64>,
+
+    /// Per-provider caps counted in tokens, from `[budget.provider_tokens]`.
+    /// For a provider whose usage has no price, such as a ChatGPT plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_tokens: BTreeMap<String, u64>,
 }
 
 impl BudgetFileConfig {
@@ -727,22 +732,30 @@ impl BudgetFileConfig {
     pub fn to_budget(&self) -> Result<crate::accounting::BudgetConfig, ActonAIError> {
         // Routed through the same builder the programmatic API uses, so both
         // paths share one set of validation rules and one dollar boundary.
-        let mut budget = match self.total_usd {
-            Some(total) => crate::accounting::Budget::usd(total),
-            None => {
-                let (name, dollars) = self.providers.iter().next().ok_or_else(|| {
-                    ActonAIError::configuration(
-                        "budget",
-                        "the [budget] section sets no cap; add total_usd, or at least one entry \
-                         under [budget.providers]",
-                    )
-                })?;
+        let first_dollars = self.providers.iter().next();
+        let first_tokens = self.provider_tokens.iter().next();
+        let mut budget = match (self.total_usd, first_dollars, first_tokens) {
+            (Some(total), _, _) => crate::accounting::Budget::usd(total),
+            (None, Some((name, dollars)), _) => {
                 crate::accounting::Budget::for_provider(name.clone(), *dollars)
+            }
+            (None, None, Some((name, tokens))) => {
+                crate::accounting::Budget::for_provider_tokens(name.clone(), *tokens)
+            }
+            (None, None, None) => {
+                return Err(ActonAIError::configuration(
+                    "budget",
+                    "the [budget] section sets no cap; add total_usd, or at least one entry \
+                     under [budget.providers] or [budget.provider_tokens]",
+                ));
             }
         };
 
         for (name, dollars) in &self.providers {
             budget = budget.provider(name.clone(), *dollars);
+        }
+        for (name, tokens) in &self.provider_tokens {
+            budget = budget.provider_tokens(name.clone(), *tokens);
         }
         if let Some(percent) = self.warn_at_percent {
             budget = budget.warn_at_percent(percent);
@@ -3364,6 +3377,7 @@ local = 0.25
             warn_at_percent: Some(90),
             allow_unpriced: None,
             providers: [("claude".to_string(), 2.0)].into_iter().collect(),
+            provider_tokens: BTreeMap::new(),
         });
 
         let rendered = toml::to_string(&config).unwrap();

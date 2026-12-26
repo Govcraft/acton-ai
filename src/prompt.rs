@@ -2592,7 +2592,10 @@ impl CompactionGate {
 fn outcome_for(error: &ActonAIError) -> &'static str {
     use crate::error::ActonAIErrorKind as Kind;
     match &error.kind {
-        Kind::BudgetExceeded { .. } | Kind::BudgetWouldBeExceeded { .. } => "budget_exceeded",
+        Kind::BudgetExceeded { .. }
+        | Kind::BudgetWouldBeExceeded { .. }
+        | Kind::TokenCapReached { .. }
+        | Kind::TokenCapWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
         // one says the work was long, these say the model was lost.
@@ -2751,12 +2754,36 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
             limit_microusd,
             spent_microusd,
         )),
+        BudgetDecision::TokensSpent {
+            provider,
+            limit_tokens,
+            spent_tokens,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::TokenCapReached {
+                provider,
+                limit_tokens,
+                spent_tokens,
+            },
+        )),
+        BudgetDecision::TokensWouldExceed {
+            provider,
+            limit_tokens,
+            committed_tokens,
+            request_tokens,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::TokenCapWouldBeExceeded {
+                provider,
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            },
+        )),
         BudgetDecision::Unpriced { providers } => Err(ActonAIError::configuration(
             "budget",
             format!(
                 "a budget is set but provider(s) {} reported usage with no configured pricing, \
-                 so the cap cannot be trusted; add [providers.<name>.pricing] for them, or \
-                 accept the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` \
+                 so the cap cannot be trusted; add [providers.<name>.pricing] for them, cap \
+                 them in tokens under [budget.provider_tokens], or accept the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` \
                  under [budget]",
                 providers
                     .iter()

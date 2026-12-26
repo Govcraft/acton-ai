@@ -66,6 +66,7 @@ pub mod output;
 pub mod plan;
 pub mod sandbox;
 pub mod security;
+pub mod sources;
 pub mod tool_trait;
 
 // Re-exports
@@ -83,6 +84,7 @@ pub use sandbox::{
     Sandbox, SandboxExecutionFuture, SandboxFactory, SandboxFactoryFuture, SandboxedExecution,
 };
 pub use security::{PathValidationError, PathValidator};
+pub use sources::{sources, sources_recorded, HowRead, Source};
 pub use tool_trait::{Tool, ToolFuture};
 
 // Stub implementation is only available in tests (security concern in production)

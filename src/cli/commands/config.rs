@@ -360,6 +360,9 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         for (name, cap) in &budget.providers {
             output.write_line(&format!("  provider {name}: {cap:.2}"))?;
         }
+        for (name, cap) in &budget.provider_tokens {
+            output.write_line(&format!("  provider {name}: {cap} tokens"))?;
+        }
     }
 
     if let Some(telemetry) = &report.config.telemetry {

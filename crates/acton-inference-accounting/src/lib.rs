@@ -7,8 +7,9 @@ pub mod pricing;
 
 pub use acton_llm::Usage;
 pub use budget::{
-    crossings, decide, status, Budget, BudgetConfig, BudgetDecision, BudgetError, BudgetEvent,
-    BudgetScope, BudgetStatus, ScopeStatus, Spend, DEFAULT_WARN_AT_PERCENT,
+    counted_tokens, crossings, decide, status, Budget, BudgetConfig, BudgetDecision, BudgetError,
+    BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus, Spend, TokenStatus,
+    DEFAULT_WARN_AT_PERCENT,
 };
 pub use ledger::{LedgerError, SpendHold, SpendLedger, SpendRecord};
 pub use pricing::{

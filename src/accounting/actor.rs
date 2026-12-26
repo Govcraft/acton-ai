@@ -460,6 +460,7 @@ impl CostAccountant {
             cost_microusd: cost_after.map(|after| after.saturating_sub(cost_before.unwrap_or(0))),
             posted_at_ms: now_ms,
             unsettled_hold: false,
+            charged_tokens: None,
         };
         // A request with a hold is not posted yet. What it reported is kept
         // until the provider says how it ended.
@@ -515,6 +516,10 @@ impl CostAccountant {
                     charge.usage = record.usage;
                     charge.cost_microusd =
                         Some(hold.bound_microusd.max(record.cost_microusd.unwrap_or(0)));
+                    // The same rule in tokens: the hold, or what was
+                    // reported if that is more.
+                    charge.charged_tokens = (hold.bound_tokens > 0)
+                        .then(|| hold.bound_tokens.max(budget::counted_tokens(&record.usage)));
                 }
                 ledger.post(charge).map(JournalWrite::Append)
             }
@@ -655,11 +660,40 @@ impl CostAccountant {
             return (refused, None);
         }
 
+        // The same for a token cap: what is counted, what is set aside for
+        // requests in flight, and the most this request can use.
+        let token_limit = budget.provider_token_limit(&request.provider);
+        let bound_tokens = token_limit.map_or(0, |_| {
+            let output = ledger
+                .output_limits
+                .get(&request.provider)
+                .copied()
+                .unwrap_or(0);
+            request.input_tokens.saturating_add(output)
+        });
+        if let Some(limit) = token_limit {
+            let committed = spend
+                .tokens_for(&request.provider)
+                .saturating_add(ledger.book.provider_held_tokens(&request.provider));
+            if committed.saturating_add(bound_tokens) > limit {
+                return (
+                    BudgetDecision::TokensWouldExceed {
+                        provider: request.provider.clone(),
+                        limit_tokens: limit,
+                        committed_tokens: committed,
+                        request_tokens: bound_tokens,
+                    },
+                    None,
+                );
+            }
+        }
+
         let hold = SpendHold {
             key: request.key.clone(),
             provider: request.provider.clone(),
             model: request.model.clone(),
             bound_microusd: bound,
+            bound_tokens,
             placed_at_ms: now_ms,
         };
         match ledger.book.reserve(&hold) {
@@ -1485,6 +1519,7 @@ mod tests {
             cost_microusd: cost,
             posted_at_ms: 1_798_156_800_000,
             unsettled_hold: false,
+            charged_tokens: None,
         }
     }
 
@@ -1783,6 +1818,85 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// An accountant with a ledger, no prices, and a token cap on `claude`,
+    /// which may answer with up to 10,000 tokens.
+    async fn token_capped(runtime: &mut ActorRuntime, path: &Path, cap: u64) -> CostAccountant {
+        let pricing = PricingTable::new();
+        let ledger = ledger_at(runtime, path, &pricing, false)
+            .await
+            .with_output_limits(limits());
+        CostAccountant {
+            ledger: Some(ledger),
+            ..budgeted(
+                pricing,
+                crate::accounting::Budget::for_provider_tokens("claude", cap),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn token_holds_keep_requests_in_flight_from_crossing_a_token_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = token_capped(&mut app, &dir.path().join("spend.db"), 250_000).await;
+
+        // Each request can use 100,000 of input and 10,000 of output.
+        let (first, hold) = accountant.reserve(&request("a"), 0);
+        assert_eq!(first, BudgetDecision::Allowed);
+        let hold = hold.unwrap();
+        assert_eq!((hold.bound_tokens, hold.bound_microusd), (110_000, 0));
+        assert_eq!(
+            accountant.reserve(&request("b"), 0).0,
+            BudgetDecision::Allowed
+        );
+
+        assert_eq!(
+            accountant.reserve(&request("c"), 0),
+            (
+                BudgetDecision::TokensWouldExceed {
+                    provider: "claude".to_owned(),
+                    limit_tokens: 250_000,
+                    committed_tokens: 220_000,
+                    request_tokens: 110_000,
+                },
+                None
+            )
+        );
+        // A provider with no token cap is not held in tokens.
+        let other = ReserveBudget {
+            provider: "other".to_owned(),
+            ..request("d")
+        };
+        assert_eq!(accountant.reserve(&other, 0).1.unwrap().bound_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn a_served_request_counts_what_it_used_and_a_cut_one_its_whole_token_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = token_capped(&mut app, &dir.path().join("spend.db"), 1_000_000).await;
+
+        // Served in full: 3,000 reported, and the hold is given back.
+        let served = held_and_reported(&mut accountant, 3_000);
+        accountant.settle(&served, 0);
+        assert_eq!(book(&accountant).provider_tokens("claude"), 3_000);
+        assert_eq!(book(&accountant).provider_held_tokens("claude"), 0);
+
+        // Cut short after reporting 3,000: what it really used is not
+        // known, so the whole hold of 110,000 counts.
+        let cut = RoundSettled {
+            outcome: RoundOutcome::Unknown,
+            ..held_and_reported(&mut accountant, 3_000)
+        };
+        let (_, write) = accountant.settle(&cut, 0);
+        assert_eq!(book(&accountant).provider_tokens("claude"), 113_000);
+        assert_eq!(accountant.spend().tokens_for("claude"), 113_000);
+        let Some(JournalWrite::Append(stored)) = write else {
+            panic!("the charge is stored: {write:?}");
+        };
+        assert_eq!(stored.charged_tokens, Some(110_000));
     }
 
     /// Places a hold for a request and reports `input` tokens for it,
