@@ -599,6 +599,65 @@ const DUCKDUCKGO_REFUSAL: &str =
      user how to fix it: set BRAVE_API_KEY or TAVILY_API_KEY in the environment (both services \
      have a free allowance), or name a service under [web_search] in the config file.";
 
+/// What a person can do about a search that was not made, when only they
+/// can do something about it.
+///
+/// The refusals are worded for the model, which is asked to pass them on.
+/// A chat does not leave that to the model: it shows the person these words
+/// itself, under the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupHint {
+    /// What happened, in a sentence.
+    pub what: String,
+    /// What fixes it.
+    pub fix: String,
+}
+
+/// The hint for a search that failed with `error`, the tool's error as the
+/// model was given it. `None` for a failure that setup does not fix, such
+/// as a service that is down or a limit that passes by itself.
+#[must_use]
+pub fn setup_hint(error: &str) -> Option<SetupHint> {
+    if error.contains(DUCKDUCKGO_REFUSED) {
+        return Some(SetupHint {
+            what: "DuckDuckGo took the search for a robot's and refused it. Nothing was \
+                   searched."
+                .to_string(),
+            fix: "To search reliably, set TAVILY_API_KEY or BRAVE_API_KEY in the environment \
+                  (both services have a free allowance) and start the chat again, or name a \
+                  service under [web_search] in the config file."
+                .to_string(),
+        });
+    }
+    if error.contains(SEARXNG_REFUSED) {
+        return Some(SetupHint {
+            what: "The SearXNG server refused the search.".to_string(),
+            fix: "It answers programs only when `json` is listed under `search: formats:` in \
+                  its settings.yml."
+                .to_string(),
+        });
+    }
+    let (before, _) = error.split_once(KEY_REFUSED)?;
+    let (name, variable) = match before.rsplit(' ').next()? {
+        "brave" => ("Brave", "BRAVE_API_KEY"),
+        "tavily" => ("Tavily", "TAVILY_API_KEY"),
+        _ => return None,
+    };
+    Some(SetupHint {
+        what: format!("The {name} search service refused the API key."),
+        fix: format!(
+            "Check the key in {variable}, or in the variable that `api_key_env` under \
+             [web_search] names, and start the chat again."
+        ),
+    })
+}
+
+/// The words each refusal is known by, shared by what the model is told and
+/// by [`setup_hint`], so that the two cannot drift apart.
+const DUCKDUCKGO_REFUSED: &str = "DuckDuckGo refused this search";
+const SEARXNG_REFUSED: &str = "the SearXNG server refused the search";
+const KEY_REFUSED: &str = " search service refused the API key";
+
 /// Why the service did not search, when it did not.
 ///
 /// Worded for the model and, through it, for the person: each says whether
@@ -936,6 +995,47 @@ mod tests {
             assert!(refusal.contains("[web_search]"), "{refusal}");
         }
         assert_eq!(refusal(&duckduckgo(), 200, DUCKDUCKGO_PAGE), None);
+    }
+
+    /// The chat tells the person itself what the model is asked to pass
+    /// on. Each refusal that setup fixes has its hint, read from the error
+    /// as the tool gives it, and the others have none.
+    #[test]
+    fn a_refusal_that_setup_fixes_has_a_hint_for_the_person() {
+        let as_given = |provider: &SearchProvider, status: u16, body: &str| {
+            failed(refusal(provider, status, body).expect("a refusal")).to_string()
+        };
+        let brave = SearchProvider::Brave {
+            url: BRAVE_URL.to_string(),
+            api_key: "k".to_string(),
+        };
+        let tavily = SearchProvider::Tavily {
+            url: TAVILY_URL.to_string(),
+            api_key: "k".to_string(),
+        };
+        let searxng = SearchProvider::SearXng {
+            url: "http://127.0.0.1:8080".to_string(),
+        };
+
+        let robot = setup_hint(&as_given(&duckduckgo(), 202, "")).expect("a hint");
+        assert!(robot.what.contains("DuckDuckGo"), "{robot:?}");
+        assert!(robot.fix.contains("TAVILY_API_KEY"), "{robot:?}");
+        assert!(robot.fix.contains("BRAVE_API_KEY"), "{robot:?}");
+        assert!(robot.fix.contains("[web_search]"), "{robot:?}");
+
+        let key = setup_hint(&as_given(&tavily, 401, "{}")).expect("a hint");
+        assert_eq!(key.what, "The Tavily search service refused the API key.");
+        assert!(key.fix.contains("TAVILY_API_KEY"), "{key:?}");
+        let key = setup_hint(&as_given(&brave, 403, "{}")).expect("a hint");
+        assert!(key.fix.contains("BRAVE_API_KEY"), "{key:?}");
+
+        let server = setup_hint(&as_given(&searxng, 403, "")).expect("a hint");
+        assert!(server.fix.contains("settings.yml"), "{server:?}");
+
+        // Nothing for the person to set up: it passes, or it is not theirs.
+        assert_eq!(setup_hint(&as_given(&brave, 429, "{}")), None);
+        assert_eq!(setup_hint(&as_given(&tavily, 500, "down")), None);
+        assert_eq!(setup_hint("the query is empty"), None);
     }
 
     #[test]
