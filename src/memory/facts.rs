@@ -489,9 +489,9 @@ const NEGATIONS: [&str; 5] = ["not", "never", "no", "without", "cannot"];
 /// nearly the same as another. Two short facts share words by chance.
 const NEAR_MIN_WORDS: usize = 3;
 
-/// What a fact says, as the set of its words of substance: lowercase,
-/// without [`FILLER`], and without a plural or third-person `s`.
-fn substance(text: &str) -> std::collections::BTreeSet<String> {
+/// What a fact says, as its words of substance in the order they come:
+/// lowercase, without [`FILLER`], and without a plural or third-person `s`.
+fn substance(text: &str) -> Vec<String> {
     text.to_lowercase()
         .replace("n't", " not")
         .split(|c: char| !c.is_alphanumeric())
@@ -503,30 +503,42 @@ fn substance(text: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Whether two facts say nearly the same in other words: at least four in
-/// five of their words of substance are shared.
+/// Whether two facts say nearly the same in other words: the words of
+/// substance of the shorter one all come in the longer one, in the same
+/// order, and the longer one adds at most one word to every four.
 ///
 /// A model asked to remember something it was already told tends to save
 /// it again in a slightly different sentence, and a project's facts fill
 /// with copies. This is what tells a save tool to point at the fact that
-/// is there. It errs toward "different": facts that differ in a number or
-/// in a "not" are different, and so are facts too short to judge. Facts
-/// with the same text are not "nearly" the same; see [`save_fact`].
+/// is there. It errs toward "different", because calling a correction a
+/// copy would lose the correction. So order counts ("tabs over spaces" is
+/// not "spaces over tabs"), a word replaced by another makes a different
+/// fact ("on Friday", "on Monday"), a number or a "not" that only one of
+/// them has makes a different fact, and facts too short to judge are
+/// different. Facts with the same text are not "nearly" the same; see
+/// [`save_fact`].
 #[must_use]
 pub fn says_nearly_the_same(one: &str, other: &str) -> bool {
     let (one, other) = (substance(one), substance(other));
-    if one.len().min(other.len()) < NEAR_MIN_WORDS {
+    let (shorter, longer) = if one.len() <= other.len() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    if shorter.len() < NEAR_MIN_WORDS || shorter.len() * 5 < longer.len() * 4 {
         return false;
     }
-    let apart = one
-        .symmetric_difference(&other)
-        .any(|word| NEGATIONS.contains(&word.as_str()) || word.chars().any(|c| c.is_ascii_digit()));
-    if apart {
-        return false;
+    // Walks the longer one once, taking the shorter one's words as they
+    // come. Whatever is passed over is what the longer one adds.
+    let mut wanted = shorter.iter().peekable();
+    for word in &longer {
+        if wanted.peek() == Some(&word) {
+            wanted.next();
+        } else if NEGATIONS.contains(&word.as_str()) || word.chars().any(|c| c.is_ascii_digit()) {
+            return false;
+        }
     }
-    let shared = one.intersection(&other).count();
-    let all = one.union(&other).count();
-    shared * 5 >= all * 4
+    wanted.peek().is_none()
 }
 
 /// A reference as typed, without the decoration it tends to arrive in: the
@@ -1805,6 +1817,20 @@ mod tests {
             (
                 "We always test with cargo nextest",
                 "We always lint with cargo clippy",
+            ),
+            // The other way round: the person changed their mind.
+            (
+                "I prefer tabs over spaces in Makefiles",
+                "I prefer spaces over tabs in Makefiles",
+            ),
+            (
+                "We deploy from staging to production",
+                "We deploy from production to staging",
+            ),
+            // One word replaced in a long sentence.
+            (
+                "The nightly release build runs every week on Friday after the integration tests pass",
+                "The nightly release build runs every week on Monday after the integration tests pass",
             ),
             // Too short to judge.
             ("Use tabs", "We use tabs"),
