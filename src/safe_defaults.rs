@@ -11,8 +11,9 @@
 //! - **Approval.** A tool that can change something waits for a yes. With
 //!   nobody to ask, the call is refused and the model is told why. A
 //!   `[tool_policy] allow` list in the configuration is the operator's
-//!   approval in writing, and takes the place of asking. An application
-//!   that wants to refuse listed tools as well uses
+//!   approval in writing, and takes the place of asking. An approval mode
+//!   of `deny` that somebody wrote comes before the list. An application
+//!   that wants to refuse listed tools in other cases uses
 //!   [`on_tool_approval`](ActonAIBuilder::on_tool_approval), which wins
 //!   over the list: see [`SafeDefaults::ask`].
 //!
@@ -91,7 +92,8 @@ pub enum ApprovalInForce {
     /// A hook is asked about every call: the one given to
     /// [`SafeDefaults::ask`] or to `on_tool_approval`.
     Asked,
-    /// Nobody can be asked. Calls that could change something are refused.
+    /// Calls that could change something are refused: nobody can be asked,
+    /// or the approval mode is `deny`.
     ChangesRefused,
     /// The tool policy in force has an `allow` list, which is the
     /// operator's approval in writing. Only listed tools run, and nobody
@@ -156,10 +158,16 @@ impl SafeDefaults {
     /// from `[tool_policy]` or from
     /// [`tool_policy`](ActonAIBuilder::tool_policy). Listed tools have been
     /// approved in writing, so they run without a question, and the others
-    /// do not run. That holds for a stricter hook too: one that refuses
-    /// everything, as `[cli] approval = "deny"` asks for, does not get to
+    /// do not run. That holds for a stricter hook too: it does not get to
     /// refuse a listed tool. [`ApprovalInForce::Allowlist`] says when this
-    /// is so. A front end that wants the last word gives its hook to
+    /// is so.
+    ///
+    /// `[cli] approval = "deny"` in the configuration comes before the
+    /// list: every call that could change something is refused. A change of
+    /// the mode while the runtime runs is followed only with
+    /// [`ask_through`](Self::ask_through).
+    ///
+    /// A front end that wants the last word gives its hook to
     /// [`on_tool_approval`](ActonAIBuilder::on_tool_approval) instead. That
     /// one is always installed, and is asked about every call the list
     /// lets through.
@@ -176,8 +184,8 @@ impl SafeDefaults {
     ///
     /// Launch opens the desk, and
     /// [`ActonAI::approvals`](crate::facade::ActonAI::approvals) returns
-    /// it. Like a hook, it is not used when the configuration has a
-    /// `[tool_policy] allow` list, and then `approvals` returns `None`.
+    /// it. With a `[tool_policy] allow` list in force the listed tools run
+    /// without a question, unless the approval mode is `deny`.
     pub fn ask_through(mut self, approvals: &Approvals) -> Self {
         self.approval = Approval::Desk(approvals.clone());
         self
@@ -285,6 +293,16 @@ pub(crate) async fn refuse_changes(invocation: ToolInvocation) -> ApprovalDecisi
         ApprovalDecision::deny(refusal::not_approved(&invocation.tool_name))
     } else {
         ApprovalDecision::Approve
+    }
+}
+
+/// The ruling where the configuration has a list of tools that may run and
+/// an approval mode that refuses changes. The mode comes first.
+pub(crate) async fn refused_by_mode(invocation: ToolInvocation) -> ApprovalDecision {
+    if needs_approval(&invocation.tool_name) {
+        ApprovalDecision::deny(refusal::by_mode(&invocation.tool_name))
+    } else {
+        ApprovalDecision::AsListed
     }
 }
 

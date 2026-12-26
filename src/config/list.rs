@@ -314,6 +314,8 @@ pub(crate) struct Facts<'a> {
     /// Which of the runtime's limits follow the configuration while it
     /// runs.
     pub(crate) limits_live: LimitsLive,
+    /// Whether changes are refused where nobody named an approval mode.
+    pub(crate) refuses_by_default: bool,
     /// Whether an environment variable holds something.
     pub(crate) is_set: &'a dyn Fn(&str) -> bool,
 }
@@ -579,7 +581,12 @@ impl What {
                 |value| amount(value).map_or_else(|| text(value), number),
             ),
             Self::AnswerLimit => value.map_or_else(|| "the provider's own".to_string(), tokens),
-            Self::Approval { by_list: true } => "by the allow list".to_string(),
+            // "deny" comes before the list, and the other two do not.
+            Self::Approval { by_list: true }
+                if value.and_then(toml::Value::as_str) != Some("deny") =>
+            {
+                "by the allow list".to_string()
+            }
             Self::Approval { .. } => {
                 approval_shown(value.and_then(toml::Value::as_str).unwrap_or_default()).to_string()
             }
@@ -871,12 +878,16 @@ impl Facts<'_> {
                 group: SettingGroup::Safety,
                 about: "What happens when the model asks for a tool that can change something.",
                 kind: if by_list {
-                    SettingKind::Fixed {
-                        why: "The configuration lists the tools that may run under \
-                              [tool_policy] allow. Those run, and nothing else is offered to \
-                              the model, so there is nothing left to approve."
-                            .to_string(),
-                    }
+                    // The configuration lists the tools that may run under
+                    // [tool_policy] allow, and offers the model no others.
+                    SettingKind::Choice(vec![
+                        SettingChoice::word("ask", "runs the tools on your allow list"),
+                        SettingChoice::word("auto", "the same: no other tool is offered"),
+                        SettingChoice::word(
+                            "deny",
+                            "refuses every tool that can change something, listed or not",
+                        ),
+                    ])
                 } else {
                     SettingKind::Choice(vec![
                         SettingChoice::word("ask", "shows you each change and waits for a yes"),
@@ -889,8 +900,12 @@ impl Facts<'_> {
             },
             None,
         );
-        if by_list {
+        let named = entry.value.as_ref().and_then(toml::Value::as_str);
+        if by_list && named != Some("deny") {
             entry.source = SettingSource::File;
+        } else if named.is_none() && self.refuses_by_default {
+            entry.value = Some("deny".into());
+            entry.shown = approval_shown("deny").to_string();
         }
         entry
     }
