@@ -220,6 +220,12 @@ pub async fn execute<'a>(
         config_dir,
         config_file: config_file.clone(),
     });
+    // The file this chat read, whether it was named or found, is the one
+    // its runtime's configuration keeper answers for and the one a saved
+    // setting is written to. With no file, the first save creates the
+    // person's own.
+    let read_from = source.resolve();
+    let saved_to = crate::cli::config_file::target(read_from.as_deref()).ok();
     let rt = CliRuntime::from_config_with(
         config,
         source.explicit,
@@ -227,7 +233,13 @@ pub async fn execute<'a>(
         &args.skill_dirs,
         None,
         &trust,
-        |builder| {
+        |mut builder| {
+            if let Some(file) = read_from {
+                builder = builder.config_file(file);
+            }
+            if let Some(file) = saved_to {
+                builder = builder.save_settings_to(file);
+            }
             if interactive {
                 // What the launch has to say while a local model loads, or
                 // about the window it was loaded with, goes above the
@@ -495,7 +507,7 @@ pub async fn execute<'a>(
                 // this keeper, and is handed over once it exists.
                 conversation: None,
                 sampling: sampling.clone(),
-                turns: crate::cli::config_file::Turns::own(),
+                config: Some(rt.ai.config_keeper().clone()),
                 session: Some(keeper::Session {
                     store: store.clone(),
                     name: session_name.clone(),

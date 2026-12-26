@@ -209,7 +209,7 @@ impl<'a> ConfigSource<'a> {
         Ok(self)
     }
 
-    fn resolve(self) -> Option<PathBuf> {
+    pub(in crate::cli) fn resolve(self) -> Option<PathBuf> {
         self.explicit.cloned().or_else(|| {
             config::search_paths()
                 .into_iter()

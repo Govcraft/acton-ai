@@ -617,6 +617,31 @@ impl ActonAI {
             })
     }
 
+    /// Asks the runtime's configuration keeper to change settings.
+    ///
+    /// The change is checked, written to the configuration file when it
+    /// is to be saved, applied, and announced to the runtime as
+    /// [`ConfigChanged`](crate::config::ConfigChanged). A refusal is an
+    /// `Ok` answer that says why, and leaves everything as it was. See
+    /// [`ChangeSettings`](crate::config::ChangeSettings) for who may
+    /// change what.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn change_settings(
+        &self,
+        change: crate::config::ChangeSettings,
+    ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
+        self.inner.config_keeper.ask(change).await.map_err(|error| {
+            ActonAIError::configuration(
+                "settings",
+                format!("the configuration keeper did not answer: {error}"),
+            )
+        })
+    }
+
     /// The runtime's configuration keeper, for an actor that sends it
     /// [`ReadSettings`](crate::config::ReadSettings) and handles the
     /// [`Settings`](crate::config::Settings) it answers with as a message.
@@ -3414,6 +3439,19 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Names the file a saved change to a setting is written to, when that
+    /// is not the file the configuration was read from.
+    ///
+    /// For a program that starts with no file and wants the first saved
+    /// setting to create one. Without this, a saved change goes to the
+    /// file named with [`config_file`](Self::config_file), and a runtime
+    /// with neither can change settings for the run only.
+    #[must_use]
+    pub fn save_settings_to(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_kept.save_to = Some(path.into());
+        self
+    }
+
     /// Attempts to load from config file, ignoring errors if no config exists.
     ///
     /// This is useful when config files are optional. Parse errors are still
@@ -3441,7 +3479,12 @@ impl ActonAIBuilder {
         // Kept for the runtime's configuration keeper before the sections
         // below take the configuration apart. The file's name, if one was
         // given, stays.
-        self.config_kept = crate::config::keeper::Kept::of(&config, self.config_kept.file.take());
+        let kept = std::mem::take(&mut self.config_kept);
+        self.config_kept = crate::config::keeper::Kept {
+            save_to: kept.save_to,
+            turns: kept.turns,
+            ..crate::config::keeper::Kept::of(&config, kept.file)
+        };
         // Convert and add each provider
         for (name, provider_config) in config.providers {
             if let Some(tokens) = provider_config.context_window_tokens {
