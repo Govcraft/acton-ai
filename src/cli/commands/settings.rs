@@ -17,12 +17,12 @@ use std::io::{BufRead as _, IsTerminal as _, Write as _};
 
 use serde::Serialize;
 
-use crate::cli::config_file::{self, Turns};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::settings::{self, tilde, Flags, Keep, Kind, Launch, Proposal, Sheet, When};
 use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
+use crate::config::config_file::{self, Turns};
 
 /// Options for the settings command.
 #[derive(Debug, clap::Args)]
@@ -86,7 +86,7 @@ struct Report {
     settings: Vec<Listed>,
     /// Settings of the folder's own file that are held back until the
     /// person agrees to it. They are not among `settings`.
-    held_back: Vec<crate::cli::project_config::Held>,
+    held_back: Vec<crate::config::project_config::Held>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,7 +156,7 @@ pub async fn execute<'a>(
 fn list(
     output: &OutputWriter,
     sheet: &Sheet,
-    held_back: Vec<crate::cli::project_config::Held>,
+    held_back: Vec<crate::config::project_config::Held>,
 ) -> Result<(), CliError> {
     match output.mode() {
         OutputMode::Json => output.write_json(&Report {
@@ -169,7 +169,9 @@ fn list(
             }
             if !held_back.is_empty() {
                 output.write_line("")?;
-                output.write_line(&crate::cli::project_config::note_for_a_listing(&held_back))?;
+                output.write_line(&crate::config::project_config::note_for_a_listing(
+                    &held_back,
+                ))?;
             }
         }
     }

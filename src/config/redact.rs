@@ -16,7 +16,7 @@ use crate::messages::{Content, ContentPart, Message};
 use serde_json::Value;
 
 /// What a removed value is replaced with.
-pub(super) const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = "[redacted]";
 
 /// Words that mark a name as holding a credential.
 const SECRET_WORDS: [&str; 24] = [
@@ -144,7 +144,7 @@ fn looks_generated(value: &str) -> bool {
 ///
 /// Text that is not a URL is returned unchanged, so this is safe to call on
 /// a field that only sometimes holds one.
-pub(super) fn url(text: &str) -> String {
+pub(crate) fn url(text: &str) -> String {
     url_without(text, Generated::Removed)
 }
 
@@ -234,7 +234,7 @@ fn url_without(text: &str, generated: Generated) -> String {
 /// credential, at any depth as in `--env=API_KEY=VALUE`, a header such as
 /// `Authorization: Bearer VALUE`, a URL with credentials in it, and a value
 /// that looks like a credential on its own.
-pub(super) fn arguments(arguments: &[String]) -> Vec<String> {
+pub(crate) fn arguments(arguments: &[String]) -> Vec<String> {
     let mut cleaned = Vec::with_capacity(arguments.len());
     let mut value_of_secret_flag = false;
     for argument in arguments {
@@ -301,14 +301,14 @@ fn header(argument: &str) -> Option<(&str, &str)> {
 
 /// Text with the credentials taken out of it, and what was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Prose {
+pub(crate) struct Prose {
     /// The text, with each credential replaced by [`REDACTED`].
-    pub(super) text: String,
+    pub(crate) text: String,
     /// How many values were replaced.
-    pub(super) removed: usize,
+    pub(crate) removed: usize,
     /// How many values were left that only look generated: an id, a hash,
     /// or a key with nothing else to mark it.
-    pub(super) generated: usize,
+    pub(crate) generated: usize,
 }
 
 /// Names that hold a credential when written `name: value`, even as a
@@ -348,7 +348,7 @@ fn reads_as_a_word(value: &str) -> bool {
 ///
 /// This finds what is marked as a credential. A password with nothing to
 /// mark it, and private data of any kind, pass through.
-pub(super) fn prose(text: &str, known: &[String]) -> Prose {
+pub(crate) fn prose(text: &str, known: &[String]) -> Prose {
     use regex::{Captures, Regex};
     use std::sync::LazyLock;
 
@@ -447,7 +447,7 @@ pub(super) fn prose(text: &str, known: &[String]) -> Prose {
 /// Removes credentials from a JSON value, at any depth: the value of every
 /// field named like a credential, and every string that begins the way a
 /// well-known credential does or is a URL carrying one.
-pub(super) fn json(value: &mut Value) {
+pub(crate) fn json(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (name, field) in fields.iter_mut() {

@@ -169,8 +169,8 @@ mod setup {
         model: &str,
         make_default: bool,
         token_cap: Option<u64>,
-    ) -> Vec<crate::cli::config_file::Edit> {
-        use crate::cli::config_file::Edit;
+    ) -> Vec<crate::config::config_file::Edit> {
+        use crate::config::config_file::Edit;
         let mut edits = vec![
             Edit::set(["providers", name, "type"], "chatgpt"),
             Edit::set(["providers", name, "model"], model),
@@ -339,7 +339,7 @@ mod imp {
         source: ConfigSource<'_>,
         models: &[String],
     ) -> Result<Option<ProviderWritten>, CliError> {
-        use crate::cli::config_file::{self, Turns};
+        use crate::config::config_file::{self, Turns};
 
         let program = crate::cli::program_name();
         let asked_by_name = args.model.is_some() || args.make_default || args.token_cap.is_some();
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn the_edits_hold_a_type_and_a_model_and_never_a_secret() {
         let edits = provider_edits("chatgpt", "gpt-a", true, None);
-        let text = crate::cli::config_file::edited("", &edits).expect("the edits apply");
+        let text = crate::config::config_file::edited("", &edits).expect("the edits apply");
 
         let written: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(written["default_provider"].as_str(), Some("chatgpt"));
@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn the_cap_is_written_under_the_providers_own_name() {
         let edits = provider_edits("chatgpt", "gpt-a", false, Some(2_000_000));
-        let text = crate::cli::config_file::edited("[budget]\ntotal_usd = 5.0\n", &edits)
+        let text = crate::config::config_file::edited("[budget]\ntotal_usd = 5.0\n", &edits)
             .expect("the edits apply");
 
         let written = config(&text);

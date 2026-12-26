@@ -7,12 +7,12 @@
 //! it, and for nobody else.
 //!
 //! What loosens is decided key by key: every row of
-//! [`CLASSES`](crate::cli::project_config::CLASSES) names the kind of
+//! [`CLASSES`](crate::config::project_config::CLASSES) names the kind of
 //! change that does, so a setting cannot be added without deciding. This
 //! module compares a configuration before and after a change and reads
 //! that table for each key the change touched.
 
-use crate::cli::project_config::{is_section, looser_of, Looser};
+use crate::config::project_config::{is_section, looser_of, Looser};
 use crate::config::ActonAIConfig;
 use crate::providers::ProviderLocation;
 
@@ -294,7 +294,7 @@ fn hosted(config: &ActonAIConfig, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::config_file::{edited, Edit};
+    use crate::config::config_file::{edited, Edit};
 
     const FILE: &str = r#"
 default_provider = "local"

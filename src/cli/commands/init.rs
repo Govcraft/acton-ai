@@ -174,7 +174,7 @@ fn write(path: &Path, contents: &str, force: bool) -> Result<(), CliError> {
     // Written here because the person asked for it, so it is theirs. A
     // folder's file that was not agreed to would otherwise hold back the
     // provider it was just given.
-    let _ = crate::cli::project_config::remember(path, contents);
+    let _ = crate::config::project_config::remember(path, contents);
     Ok(())
 }
 

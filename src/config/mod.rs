@@ -83,9 +83,15 @@
 //! let config = config::from_str(toml_content)?;
 //! ```
 
+pub(crate) mod config_file;
 mod file;
 pub(crate) mod keeper;
 mod loosening;
+pub(crate) mod project_config;
+#[cfg(test)]
+mod project_config_probe;
+pub(crate) mod redact;
+pub(crate) mod scrub;
 mod types;
 
 // Re-export file loading functions

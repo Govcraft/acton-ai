@@ -1061,10 +1061,10 @@ async fn flush_new_messages(
     let turn = SessionTurn {
         session: ctx.session_name.to_string(),
         conversation_id: ctx.conversation_id.clone(),
-        asked: crate::cli::redact::stored(asked, &known),
+        asked: crate::config::redact::stored(asked, &known),
         compactions: records.to_vec(),
         // What tools returned is stored as a run record stores it.
-        answered: crate::cli::redact::stored(answered, &known),
+        answered: crate::config::redact::stored(answered, &known),
         note: None,
     };
     crate::cli::chat_session::save_turn(ctx.store, turn)
@@ -1323,7 +1323,7 @@ mod tests {
                 .expect("loads");
             assert_eq!(
                 resumed,
-                crate::cli::redact::stored(&history, &secrets),
+                crate::config::redact::stored(&history, &secrets),
                 "turn {turn}"
             );
         }
@@ -1500,7 +1500,7 @@ mod tests {
                 .expect("loads");
             assert_eq!(
                 resumed,
-                crate::cli::redact::stored(&history, &secrets),
+                crate::config::redact::stored(&history, &secrets),
                 "turn {turn}"
             );
         }
