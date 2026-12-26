@@ -333,3 +333,32 @@ async fn an_approval_hook_that_panics_approves_nothing() {
         .expect("the refusal must be in the trail");
     assert!(!entry.decision.expect("a decision").approved);
 }
+
+/// Two built-in tools are told how often the turn has made the same call. A
+/// tool an application registers under one of their names is its own tool:
+/// it is run with the arguments the model sent, every time.
+#[tokio::test]
+async fn an_applications_own_edit_file_gets_the_models_arguments_unchanged() {
+    let sent = json!({"path": "a.txt", "old_string": "x", "new_string": "x"});
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "edit_file", sent.clone()),
+        Round::tool_call("call_2", "edit_file", sent.clone()),
+        Round::text("carried on"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "call-own-edit-file").await;
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+
+    let seen = got.clone();
+    ai.prompt("go")
+        .tool("edit_file", "Ours", no_arguments(), move |args| {
+            seen.lock().expect("unpoisoned").push(args);
+            async { Ok(json!("ours")) }
+        })
+        .collect()
+        .await
+        .expect("the turn");
+
+    assert_eq!(*got.lock().expect("unpoisoned"), [sent.clone(), sent]);
+    ai.shutdown().await.expect("shutdown");
+}

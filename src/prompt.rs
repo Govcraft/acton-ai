@@ -252,6 +252,18 @@ pub trait ToolExecutorFn: Send + Sync {
     fn delegate(&self) -> Option<&crate::agent::Delegate> {
         None
     }
+
+    /// Runs a call the turn has already made `sent_before` times with the
+    /// same arguments.
+    ///
+    /// Two built-in tools answer such a repeat differently. Every other
+    /// tool, and any tool an application registers itself under whatever
+    /// name, runs [`call`](Self::call) with the arguments as they are.
+    #[doc(hidden)]
+    fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
+        let _ = sent_before;
+        self.call(args)
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -301,6 +313,10 @@ where
 impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
     fn call(&self, args: serde_json::Value) -> ToolFuture {
         crate::tools::builtins::BuiltinExecutor::call(self, args)
+    }
+
+    fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
+        crate::tools::builtins::BuiltinExecutor::call_again(self, args, sent_before)
     }
 }
 

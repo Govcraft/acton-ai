@@ -21,8 +21,14 @@ pub enum SlashAction<'a> {
     /// `/settings`, `/config` or `/options` — show or change settings.
     /// Carries what follows the command.
     Settings(&'a str),
+    /// `/model` — list the configured providers with their models, or
+    /// move the chat to one. Carries what follows the command.
+    Model(&'a str),
     /// `/receipt` — what the last turn took.
     Receipt,
+    /// `/case` — keep the last turn as a test case. Carries what follows
+    /// the command: nothing, `keep`, or the checks as JSON.
+    Case(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -46,9 +52,22 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/history" => SlashAction::History,
         "/retry" => SlashAction::Retry,
         "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
+        "/model" | "/provider" => SlashAction::Model(rest),
         "/receipt" => SlashAction::Receipt,
+        "/case" => SlashAction::Case(rest),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
+    }
+}
+
+/// What `/settings` is asked for by a command that shows or changes
+/// settings. `/model NAME` is `/settings provider NAME`: the provider is
+/// the setting that says which model answers.
+pub fn settings_arguments(action: &SlashAction<'_>) -> String {
+    match action {
+        SlashAction::Settings(rest) => (*rest).to_string(),
+        SlashAction::Model(rest) => format!("provider {rest}").trim_end().to_string(),
+        _ => String::new(),
     }
 }
 
@@ -60,9 +79,15 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /retry            resend the previous user message\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--save]\n  \
-     \x20                 change one for this chat, or for every chat\n  \
+     \x20                 change one for this session, or for every chat\n  \
+     /model            choose another of your configured models\n  \
+     /model NAME       move this session to it, from your next message\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
+     /case             keep the last turn as a test case: the model proposes\n  \
+     \x20                 the check, and /case keep adds it to cases.jsonl\n  \
+     /case {\"contains\": \"…\"}\n  \
+     \x20                 keep it with a check you write\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -74,13 +99,15 @@ pub const HELP_TEXT: &str = "Commands:\n  \
 /// The commands Tab offers, with what each does. One name per command: the
 /// aliases still work when typed, and offering them too would only make the
 /// list longer.
-pub const COMMANDS: [(&str, &str); 7] = [
+pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the commands and keys"),
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
     ("/settings", "show the settings and change one"),
+    ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
+    ("/case", "keep the last turn as a test case"),
     ("/exit", "end the session"),
 ];
 
@@ -138,6 +165,11 @@ mod tests {
 
     #[test]
     fn settings_carries_what_follows_it() {
+        assert_eq!(parse("/model"), SlashAction::Model(""));
+        assert_eq!(
+            parse("/model large --save"),
+            SlashAction::Model("large --save")
+        );
         assert_eq!(parse("/settings"), SlashAction::Settings(""));
         assert_eq!(parse("/options"), SlashAction::Settings(""));
         assert_eq!(parse("/config  effort"), SlashAction::Settings("effort"));

@@ -243,6 +243,27 @@ impl McpConnector for DuplexConnector {
     }
 }
 
+/// A working connector that has something to say about how it starts its
+/// server, as one that keeps an environment variable from it does.
+#[derive(Debug, Clone)]
+struct HintedConnector(DuplexConnector);
+
+const HINT: &str = "MCP server 'testfs' is started without the environment variable A_KEY.";
+
+impl McpConnector for HintedConnector {
+    fn server_name(&self) -> &str {
+        self.0.server_name()
+    }
+
+    fn connect(&self) -> ConnectFuture {
+        self.0.connect()
+    }
+
+    fn start_hint(&self) -> Option<String> {
+        Some(HINT.to_string())
+    }
+}
+
 /// A connector that always fails, for the launch-failure path.
 #[derive(Debug, Clone)]
 struct BrokenConnector;
@@ -425,6 +446,93 @@ async fn a_server_that_cannot_connect_fails_the_launch_by_name() -> anyhow::Resu
 
     assert_eq!(err.server(), "broken");
     assert!(err.to_string().contains("does not exist"));
+
+    runtime.shutdown_all().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_start_says_what_it_was_started_without() -> anyhow::Result<()> {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let failing = HintedConnector(DuplexConnector::failing_on("testfs", vec![1]));
+    let spec = McpServerSpec::with_connector("testfs", Arc::new(failing));
+
+    let err = launch_mcp_servers(&mut runtime, &[spec])
+        .await
+        .expect_err("the first attempt fails");
+
+    let text = err.to_string();
+    assert!(text.contains("injected failure on attempt 1"), "{text}");
+    assert!(text.ends_with(HINT), "{text}");
+
+    runtime.shutdown_all().await?;
+    Ok(())
+}
+
+/// A server started without something it needs often connects and then
+/// fails at its first use. That failure carries the hint; later ones are
+/// the server's own business. A restarted server is started the same way,
+/// so its first failure carries the hint again.
+#[tokio::test]
+async fn only_a_first_failed_call_says_what_the_server_was_started_without() -> anyhow::Result<()> {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let connector = DuplexConnector::new("testfs");
+    let spec =
+        McpServerSpec::with_connector("testfs", Arc::new(HintedConnector(connector.clone())))
+            .with_tool_timeout(Duration::from_secs(5));
+    let tools = launch_mcp_servers(&mut runtime, &[spec]).await?;
+
+    let first = call(&tools, "mcp__testfs__boom", json!({}))
+        .await
+        .expect_err("boom must fail")
+        .to_string();
+    assert!(first.contains("the tool exploded"), "{first}");
+    assert!(first.ends_with(HINT), "{first}");
+
+    let second = call(&tools, "mcp__testfs__boom", json!({}))
+        .await
+        .expect_err("boom must fail")
+        .to_string();
+    assert!(second.contains("the tool exploded"), "{second}");
+    assert!(!second.contains(HINT), "{second}");
+
+    // Restart the server.
+    let mut child = tools.server("testfs").expect("server actor").clone();
+    connector.sever().await;
+    let during = call(&tools, "mcp__testfs__echo", json!({"message": "x"})).await;
+    assert!(during.is_err(), "{during:?}");
+    let restarted = tokio::time::timeout(
+        Duration::from_secs(10),
+        child.wait_generation(RestartGeneration::FIRST.next()),
+    )
+    .await
+    .expect("the supervisor restarts the child")?;
+    assert_eq!(restarted.ask(acton_ai::mcp::AwaitReady).await?.error, None);
+
+    let again = call(&tools, "mcp__testfs__boom", json!({}))
+        .await
+        .expect_err("boom must fail")
+        .to_string();
+    assert!(again.ends_with(HINT), "{again}");
+
+    runtime.shutdown_all().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_call_that_works_spends_the_hint() -> anyhow::Result<()> {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let connector = DuplexConnector::new("testfs");
+    let spec = McpServerSpec::with_connector("testfs", Arc::new(HintedConnector(connector)))
+        .with_tool_timeout(Duration::from_secs(5));
+    let tools = launch_mcp_servers(&mut runtime, &[spec]).await?;
+
+    call(&tools, "mcp__testfs__echo", json!({"message": "first"})).await?;
+    let failed = call(&tools, "mcp__testfs__boom", json!({}))
+        .await
+        .expect_err("boom must fail")
+        .to_string();
+    assert!(!failed.contains(HINT), "{failed}");
 
     runtime.shutdown_all().await?;
     Ok(())

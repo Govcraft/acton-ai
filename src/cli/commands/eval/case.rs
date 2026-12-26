@@ -95,6 +95,24 @@ struct Origin {
     /// How that run ended: `completed`, `failed` or `running`.
     #[serde(skip_serializing_if = "Option::is_none")]
     run_status: Option<String>,
+    /// The provider that run's first request went to: what it really ran
+    /// on, which a chat can change as it goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    /// The model that request was answered by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// The id of the setup the run was made with, when its record has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<String>,
+}
+
+/// A value of a record as text, unless it is missing or empty.
+fn named(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 /// A case made from a record, and what making it found.
@@ -107,6 +125,9 @@ struct Made {
     generated: usize,
     /// How many images the run was sent, which a case cannot hold.
     images: usize,
+    /// Whether a chat turn searched the web, which `eval chat` does not
+    /// offer.
+    searched: bool,
 }
 
 /// What shapes a case besides the record.
@@ -196,11 +217,20 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
                 from_run: run.to_string(),
                 job: job.to_string(),
                 run_status: meta["status"].as_str().map(str::to_string),
+                provider: named(&record["rounds"][0]["provider"]),
+                model: named(&record["rounds"][0]["model"]),
+                setup: named(&meta["setup"]["id"]),
             },
         },
         removed,
         generated,
         images: images_in(&record["rounds"][0]),
+        searched: meta["command"].as_str() == Some("chat")
+            && record["tool_calls"].as_array().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    call["name"].as_str() == Some(crate::tools::builtins::WEB_SEARCH_TOOL)
+                })
+            }),
     })
 }
 
@@ -321,10 +351,130 @@ pub fn execute<'a>(
     };
 
     output.write_line(&line)?;
-    for note in notes(args, &made, cases) {
+    for note in notes(args.dataset.as_deref(), &made, cases) {
         let _ = output.status(&note);
     }
     Ok(())
+}
+
+/// The record of one turn, read for the chat's `/case`: what a suggestion
+/// is asked about, whether a check holds for what the turn answered, and
+/// the case itself.
+pub(crate) struct RecordedTurn {
+    record: Value,
+}
+
+impl RecordedTurn {
+    /// Reads the record in `file`.
+    pub(crate) fn read(file: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
+        let record = serde_json::from_str(&text)
+            .map_err(|error| format!("the record is not JSON: {error}"))?;
+        Ok(Self { record })
+    }
+
+    /// The turn's own id.
+    pub(crate) fn id(&self) -> &str {
+        self.record["meta"]["id"].as_str().unwrap_or_default()
+    }
+
+    /// The provider the turn's first request went to, when it made one.
+    pub(crate) fn provider(&self) -> Option<String> {
+        named(&self.record["rounds"][0]["provider"])
+    }
+
+    /// What the turn answered, when it did.
+    fn answer(&self) -> Option<&str> {
+        self.record["meta"]["answer"]["text"].as_str()
+    }
+
+    /// The turn as a suggestion is asked about it.
+    pub(crate) fn about(&self) -> Result<crate::cli::suggestions::About, String> {
+        let meta = &self.record["meta"];
+        Ok(crate::cli::suggestions::About {
+            earlier: said_before(&self.record)?
+                .into_iter()
+                .map(|(role, said)| (role.to_string(), said))
+                .collect(),
+            input: meta["input"]["stdin"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            answer: self.answer().map(str::to_string),
+            tools: self.record["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["name"].as_str())
+                .map(str::to_string)
+                .collect(),
+            failure: meta["error"].as_str().map(str::to_string),
+        })
+    }
+
+    /// What `expect` finds wrong with what the turn answered, as `eval`
+    /// would: empty when the recorded answer passes. `Err` when `expect`
+    /// is not a set of checks `eval` knows.
+    pub(crate) fn held_against(&self, expect: &Value) -> Result<Vec<String>, String> {
+        let expect: dataset::Expect =
+            serde_json::from_value(expect.clone()).map_err(|error| error.to_string())?;
+        if expect.is_empty() {
+            return Err("it names no check".to_string());
+        }
+        let tool_calls: Vec<crate::record::ToolCallRecord> =
+            serde_json::from_value(self.record["tool_calls"].clone()).unwrap_or_default();
+        Ok(super::checks::failures(
+            &expect,
+            &super::checks::Observed {
+                answer: self.answer().unwrap_or_default(),
+                value: None,
+                tool_calls: &tool_calls,
+            },
+        ))
+    }
+
+    /// Adds the turn to the dataset at `path` as a case that makes the
+    /// checks in `expect`, with the credentials in `known` removed. Returns
+    /// what to tell the person.
+    pub(crate) fn keep(
+        &self,
+        id: Option<&str>,
+        expect: &Value,
+        path: &Path,
+        known: &[String],
+    ) -> Result<Vec<String>, String> {
+        let made = from_record(
+            &self.record,
+            &Shape {
+                id,
+                expect: Some(expect),
+                credentials: Some(known),
+            },
+        )?;
+        let line = serde_json::to_string(&made.case).map_err(|error| error.to_string())?;
+        dataset::parse(&line).map_err(|problem| {
+            format!(
+                "the case is not one `eval` can run: {}",
+                problem.trim_start_matches("line 1: ")
+            )
+        })?;
+        let cases = add(path, &line).map_err(|error| error.to_string())?;
+        let mut notes = notes(Some(path), &made, Some(cases));
+        let called_tools = self.record["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty());
+        if called_tools {
+            // In the chat somebody could say yes. In `eval` nobody can.
+            notes.insert(
+                1,
+                "this turn called tools. `eval` has nobody to ask, so a tool that can change \
+                 something is refused there unless you pass --approval auto or your \
+                 [tool_policy] allows it"
+                    .to_string(),
+            );
+        }
+        Ok(notes)
+    }
 }
 
 /// The API keys of the configured providers, when a config can be read.
@@ -371,10 +521,10 @@ fn add(path: &Path, line: &str) -> Result<usize, CliError> {
 }
 
 /// What the person is told beside the case itself.
-fn notes(args: &CaseArgs, made: &Made, cases: Option<usize>) -> Vec<String> {
+fn notes(dataset: Option<&Path>, made: &Made, cases: Option<usize>) -> Vec<String> {
     let mut notes = Vec::new();
     let job = &made.case.meta.job;
-    match (&args.dataset, cases) {
+    match (dataset, cases) {
         (Some(path), Some(cases)) => notes.push(format!(
             "added case '{}' to {} ({cases} in all). Run it with: {} eval {job} \
              --dataset {}",
@@ -405,6 +555,14 @@ fn notes(args: &CaseArgs, made: &Made, cases: Option<usize>) -> Vec<String> {
             "the run was also sent {} image(s), which a case cannot hold",
             made.images
         ));
+    }
+    if made.searched {
+        notes.push(
+            "this turn searched the web. `eval chat` does not offer web_search, because what \
+             a search returns changes from day to day, so the case runs without it. To run \
+             it with search, define a job named chat whose tools name web_search"
+                .to_string(),
+        );
     }
     notes.push(
         "the case holds what the run was given, private data included. Read it before you \
@@ -574,11 +732,19 @@ mod tests {
             ]
         }]);
 
+        // The turn ran on a provider the chat had moved to.
+        record["rounds"][0]["provider"] = json!("second");
+        record["rounds"][0]["model"] = json!("another-model");
+        record["meta"]["setup"] = json!({ "id": "setup_01abc" });
+
         let made = made(&record, &CLEANED);
         let line = serde_json::to_value(&made.case).expect("a case is JSON");
 
         assert_eq!(line["input"], "And the comments?");
         assert_eq!(line["meta"]["job"], "chat");
+        assert_eq!(line["meta"]["provider"], "second");
+        assert_eq!(line["meta"]["model"], "another-model");
+        assert_eq!(line["meta"]["setup"], "setup_01abc");
         // The system prompt belongs to the setup under test, not the case.
         let history = line["history"].as_array().expect("history");
         assert_eq!(history.len(), 2, "{line}");
@@ -597,6 +763,29 @@ mod tests {
 
         let read = dataset::parse(&line.to_string()).expect("eval reads the case");
         assert_eq!(read[0].history.len(), 2);
+    }
+
+    #[test]
+    fn a_chat_turn_that_searched_the_web_says_eval_will_not() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [{ "role": "user", "content": "Where is my refund?" }]
+        }]);
+        assert!(!made(&record, &CLEANED).searched);
+
+        record["tool_calls"] = json!([{ "name": "web_search", "result": { "ok": "…" } }]);
+        let made = made(&record, &CLEANED);
+        assert!(made.searched);
+        let notes = notes(None, &made, None);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("does not offer web_search")),
+            "{notes:?}"
+        );
     }
 
     #[test]

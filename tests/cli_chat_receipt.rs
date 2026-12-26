@@ -550,3 +550,148 @@ async fn a_one_shot_message_that_fails_leaves_its_record_and_one_told_not_to_rec
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(records(quiet.path()).is_empty());
 }
+
+/// Plays a person who sends a message, asks for a case of the turn, keeps
+/// what the model proposes, and leaves.
+fn person_who_keeps_a_case(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut kept, mut left) = (false, false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"how many lines?\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") {
+            send(b"/case\r");
+            asked_for_it = true;
+        }
+        if !kept && contains(&drawn, b"Keep it with") {
+            send(b"/case keep\r");
+            kept = true;
+        }
+        if !left && (contains(&drawn, b"added case") || contains(&drawn, b"not kept")) {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn a_turn_is_kept_as_a_case_with_the_check_the_model_proposes() {
+    let server = MockServer::start(vec![
+        Round::text("It has 15 lines.").with_usage(900, 12),
+        // The suggestion is a request of its own.
+        Round::text(r#"Here you go: {"id": "Line count", "expect": {"contains": "15"}}"#)
+            .with_usage(300, 20),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    let shown = on_a_terminal(dir.path(), person_who_keeps_a_case).await;
+
+    assert!(shown.ever.contains("line-count"), "{}", shown.ever);
+    assert!(
+        shown.ever.contains("this turn's answer passes it"),
+        "{}",
+        shown.ever
+    );
+    assert!(shown.ever.contains("300 in"), "{}", shown.ever);
+    let dataset = std::fs::read_to_string(dir.path().join("cases.jsonl"))
+        .unwrap_or_else(|error| panic!("no dataset was written ({error}): {}", shown.ever));
+    let case: Value = serde_json::from_str(dataset.trim()).expect("one case, as JSON");
+    assert_eq!(case["id"], "line-count");
+    assert_eq!(case["input"], "how many lines?");
+    assert_eq!(case["expect"], json!({ "contains": "15" }));
+    assert_eq!(case["meta"]["job"], "chat");
+
+    // The suggestion asked the model apart from the conversation: it was
+    // sent the turn as text, with no tools, and joined no history.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let asked = requests[1]["messages"].to_string();
+    assert!(asked.contains("It has 15 lines."), "{asked}");
+    assert!(asked.contains("how many lines?"), "{asked}");
+    assert!(
+        requests[1]["tools"].as_array().is_none_or(Vec::is_empty),
+        "{}",
+        requests[1]["tools"]
+    );
+    // One record: the suggestion is no turn of the conversation.
+    assert_eq!(records(dir.path()).len(), 1);
+}
+
+/// Plays a person who asks for a case of a turn and quits while the model
+/// is still being asked.
+fn person_who_quits_while_a_check_is_proposed(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut left) = (false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"how many lines?\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") {
+            send(b"/case\r");
+            asked_for_it = true;
+        }
+        if !left && contains(&drawn, b"Asking the model") {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn quitting_while_a_check_is_proposed_skips_it_and_leaves_the_chat() {
+    let server = MockServer::start(vec![
+        Round::text("It has 15 lines.").with_usage(900, 12),
+        // A proposal that takes far longer than the test waits for the
+        // chat to end.
+        Round::text_by_word(&"word ".repeat(120)).paced(Duration::from_secs(1)),
+    ])
+    .await;
+    let dir = project(&server, "");
+
+    let began = std::time::Instant::now();
+    let shown = on_a_terminal(dir.path(), person_who_quits_while_a_check_is_proposed).await;
+
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "the chat stayed open: {}",
+        shown.ever
+    );
+    assert!(shown.ever.contains("Asking the model"), "{}", shown.ever);
+    assert!(!dir.path().join("cases.jsonl").exists());
+}

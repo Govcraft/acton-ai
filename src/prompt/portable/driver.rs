@@ -148,6 +148,7 @@ impl RoundHost {
             position: usize::from(call.position()),
             correlation_id,
             call: proposal.clone(),
+            sent_before: None,
         };
         let Done::Call(_, mut step) = driver.perform(command).await else {
             return Err(failed_step());

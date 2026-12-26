@@ -60,7 +60,7 @@ use crate::mcp::error::McpError;
 use crate::mcp::tools::{call_result_to_value, prefixed_tool_name, tool_definition};
 use crate::mcp::{EventError, EventPlan, EventUpdate, McpEvent, RunningEvents};
 use crate::messages::ToolDefinition;
-use crate::tools::ToolError;
+use crate::tools::{ToolError, ToolErrorKind};
 
 /// A live connection, wrapped so the actor state stays `Debug` without
 /// printing the whole rmcp service graph on every trace line.
@@ -206,6 +206,10 @@ pub struct ConnectionFailed {
     pub reason: String,
 }
 
+/// Records that this incarnation has answered its first tool call.
+#[acton_message]
+struct FirstCallSettled;
+
 /// Waits until the connection attempt has resolved, one way or the other.
 #[acton_message]
 pub struct AwaitReady;
@@ -299,6 +303,11 @@ pub struct McpServerState {
     /// must not, because `launch_mcp_servers` is holding an `ask` against this
     /// mailbox and needs the reason.
     pub is_reconnect: bool,
+    /// Whether this incarnation has answered a tool call yet. Until it
+    /// has, a call that fails carries the connector's
+    /// [`start_hint`](McpConnector::start_hint): a server started without
+    /// something it needs often connects and then fails at its first use.
+    first_call_settled: bool,
 }
 
 /// Classifies an rmcp error as "the connection is gone".
@@ -455,13 +464,11 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
                     handle.send(ConnectionReady { connection }).await;
                 }
                 Err(err) => {
-                    tracing::warn!(server = %server, error = %err, "MCP connection failed");
+                    // Where a person looks when a server will not start.
+                    let reason = with_hint(err.to_string(), connector.start_hint());
+                    tracing::warn!(server = %server, error = %reason, "MCP connection failed");
                     attempt.send_replace(Attempt::Failed);
-                    handle
-                        .send(ConnectionFailed {
-                            reason: err.to_string(),
-                        })
-                        .await;
+                    handle.send(ConnectionFailed { reason }).await;
                 }
             }
         })
@@ -524,6 +531,11 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         })
     });
 
+    actor.mutate_on::<FirstCallSettled>(|actor, _ctx| {
+        actor.model.first_call_settled = true;
+        Reply::ready()
+    });
+
     actor.mutate_on::<AwaitReady>(|actor, ctx| match actor.model.status.clone() {
         ConnectionStatus::Ready => {
             let reply = ctx.reply_envelope();
@@ -570,6 +582,12 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let remote_name = ctx.message().remote_name.clone();
         let arguments = ctx.message().arguments.clone();
 
+        // Read here, in mailbox order; `FirstCallSettled` turns it off.
+        let hint = (!actor.model.first_call_settled)
+            .then(|| actor.model.connector.as_ref()?.start_hint())
+            .flatten();
+        let first = !actor.model.first_call_settled;
+
         let early = (actor.model.status == ConnectionStatus::Pending)
             .then(|| actor.model.attempt.subscribe());
         let is_early = early.is_some();
@@ -581,7 +599,13 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
             };
             let (outcome, fatal) =
                 call_tool(&server, connection, &remote_name, arguments, timeout).await;
+            let outcome = outcome.map_err(|error| hinted(error, hint));
 
+            // Before the reply, so that it is in the mailbox ahead of any
+            // call the caller makes on hearing how this one went.
+            if first {
+                handle.send(FirstCallSettled).await;
+            }
             reply.send(McpCallOutcome { outcome }).await;
 
             if fatal {
@@ -611,6 +635,27 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         }
         Reply::pending(serve)
     });
+}
+
+/// `reason` followed by `hint`, when there is one.
+fn with_hint(reason: String, hint: Option<String>) -> String {
+    match hint {
+        Some(hint) => format!("{reason}. {hint}"),
+        None => reason,
+    }
+}
+
+/// A failed call's error with the connector's hint after it.
+///
+/// A timeout stays a timeout, which says how long the call was given and
+/// has no room for more words.
+fn hinted(error: ToolError, hint: Option<String>) -> ToolError {
+    match (hint, error.kind()) {
+        (Some(hint), ToolErrorKind::ExecutionFailed { tool_name, reason }) => {
+            ToolError::execution_failed(tool_name.clone(), with_hint(reason.clone(), Some(hint)))
+        }
+        _ => error,
+    }
 }
 
 /// Lists every tool the server offers and converts them for the LLM.

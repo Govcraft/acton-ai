@@ -234,12 +234,28 @@ A `[providers.NAME.pricing]` table that leaves out `cache_read_per_mtok` or `cac
 - A provider with no pricing table is unpriced, as before.
 - In code, `ModelPricing::from_dollars_per_mtok` sets both cache rates to the input rate. Call `with_cache_read_per_mtok(0.0)` and `with_cache_creation_per_mtok(0.0)` to price them as free.
 
+## MCP servers start without the runtime's keys
+
+A local MCP server (`command = ...`) used to start with the whole environment of the process that launched it, your provider's API key included. It is now started without any variable that holds a provider's key or the web search key. A server that reads one of them, for instance a server that calls the same provider with `OPENAI_API_KEY`, will fail until its entry asks for the variable:
+
+```toml
+[mcp_servers.docs]
+command = "docs-server"
+inherit_env = ["OPENAI_API_KEY"]
+```
+
+When such a server does not start, or its first call fails, the error names the server and the variable, with the line to add. The launch logs the same sentence at info level. A variable set in the entry's `env` table is unaffected. In Rust, use `McpServerConfig::with_inherit_env`.
+
+If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new field, `env_remove`, and `McpConnector` has a new method with a default, `start_hint`. `McpServerConfig` has two new fields, `inherit_env` and `withheld_env`; nothing is withheld unless you call `with_withheld_env`.
+
 ## Smaller changes
+
+- `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.
 
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
-- `CliFileConfig` has two new public fields, `record_chat` and `record_chat_max_mb`. Add them to any literal that lists every field.
+- `CliFileConfig` has three new public fields, `record_chat`, `record_chat_max_mb` and `suggestions`. Add them to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
 - `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.

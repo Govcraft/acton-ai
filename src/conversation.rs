@@ -830,6 +830,41 @@ impl Conversation {
         self.handle.send(Operation::SetSampling(params)).await;
     }
 
+    /// Sends the turns from here on to another of the runtime's providers.
+    ///
+    /// A person who wants another model halfway through a conversation
+    /// gets it from their next message, with the history as it stands. A
+    /// turn already running finishes where it started. The window the
+    /// history is cut to becomes the new provider's, unless
+    /// [`ConversationBuilder::context_window`] gave this conversation one
+    /// of its own. Ordering behaves as described on
+    /// [`set_system_prompt`](Self::set_system_prompt).
+    ///
+    /// The whole history goes to the new provider with the next turn. A
+    /// caller moving from a local model to a hosted one decides whether
+    /// that is wanted before calling this.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error, and changes nothing, when the
+    /// runtime has no provider of that name.
+    pub async fn set_provider(&self, name: impl Into<String>) -> Result<(), ActonAIError> {
+        let name = name.into();
+        if !self.runtime.has_provider(&name) {
+            let mut known: Vec<&str> = self.runtime.provider_names().collect();
+            known.sort_unstable();
+            return Err(ActonAIError::configuration(
+                "provider",
+                format!(
+                    "no provider is named '{name}'. The runtime has: {}",
+                    known.join(", ")
+                ),
+            ));
+        }
+        self.handle.send(Operation::SetProvider(name)).await;
+        Ok(())
+    }
+
     /// Waits until every operation issued before this call has been applied.
     ///
     /// [`clear`](Self::clear) and [`set_system_prompt`](Self::set_system_prompt)
@@ -1437,6 +1472,7 @@ impl ConversationBuilder {
 
         // Resolve the context window: explicit builder override wins, else
         // inherit whatever the runtime was launched with.
+        let window_is_own = self.context_window_override.is_some();
         let context_window = match self.context_window_override {
             Some(override_value) => override_value,
             None => self.runtime.context_window().cloned(),
@@ -1460,6 +1496,8 @@ impl ConversationBuilder {
             sampling: self.sampling,
             conversation_id: conversation_id.clone(),
             context_window,
+            window_is_own,
+            provider: None,
             tools: self.tools,
             history: history_tx,
             history_len: history_len.clone(),

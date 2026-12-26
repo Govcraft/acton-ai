@@ -25,9 +25,11 @@ use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::approval::{Answer, Answered, Question};
+use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
 use crate::cli::setup::{self, Setup};
+use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -36,6 +38,7 @@ use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
 };
+use crate::types::TurnId;
 
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
@@ -435,6 +438,7 @@ pub(super) async fn run(
         facts,
         settings,
         records,
+        cases,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -491,9 +495,19 @@ pub(super) async fn run(
     let ticking =
         Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
 
+    // Suggestions are asked of an actor of their own, in a request of
+    // their own. With them off there is nobody to ask.
+    let suggestions = if cases.suggest {
+        Some(suggestions::suggestions(&mut runtime, ai.clone()).await)
+    } else {
+        None
+    };
+
     let chat = Chat {
         conv,
         ai,
+        cases,
+        suggestions: suggestions.as_ref(),
         screen: &screen,
         shell: &shell,
         note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
@@ -509,6 +523,9 @@ pub(super) async fn run(
     drop(open);
     // A command of the person's that is still running stops with its shell.
     let _ = shell.stop().await;
+    if let Some(suggestions) = &suggestions {
+        let _ = suggestions.stop().await;
+    }
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
@@ -620,6 +637,17 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let Some(desk) = &actor.model.settings else {
             return;
         };
+        if changed.in_effect && changed.key == "default_provider" {
+            let model = changed.value.as_deref().and_then(|provider| {
+                let named = desk.models.iter().find(|(name, _)| name == provider);
+                named.map(|(_, model)| model.clone())
+            });
+            if let Some(model) = model {
+                actor.model.screen.model_changed(model);
+                actor.model.settle();
+            }
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
@@ -840,10 +868,23 @@ struct Chat<'a> {
     has_settings: bool,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords<'a>>,
+    /// Where `/case` keeps cases, and how.
+    cases: super::CaseDesk,
+    /// The actor that asks the model for suggestions, unless they are off.
+    suggestions: Option<&'a ActorHandle>,
+}
+
+/// A check the model proposed for a turn, waiting for `/case keep`.
+struct Proposed {
+    /// The turn it was proposed for. A later turn makes it stale.
+    turn: String,
+    check: Check,
 }
 
 /// What the loop carries from one message to the next.
 struct Carried {
+    /// What `/case` last proposed.
+    proposed: Option<Proposed>,
     /// Index of the next history message to save. Back to 0 on /clear.
     saved: usize,
     /// What the last turn took, for `/receipt`.
@@ -858,6 +899,7 @@ impl Chat<'_> {
     async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Result<(), ActonAIError> {
         let mut last_message: Option<String> = None;
         let mut carried = Carried {
+            proposed: None,
             saved: self.conv.len(),
             receipt: None,
             setup: match &self.records {
@@ -930,9 +972,9 @@ impl Chat<'_> {
                     self.say(history_lines(&self.conv.history())).await;
                     Next::Go
                 }
-                slash::SlashAction::Settings(arguments) => {
+                action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                     if self.has_settings {
-                        let arguments = arguments.to_string();
+                        let arguments = slash::settings_arguments(&action);
                         self.screen.send(Settings { arguments }).await;
                     } else {
                         self.say(vec![Line::dim("  This chat has no settings to show.")])
@@ -964,6 +1006,16 @@ impl Chat<'_> {
                     };
                     self.say(lines).await;
                     Next::Go
+                }
+                slash::SlashAction::Case(rest) => {
+                    let mut leaving = false;
+                    let lines = self.case(rest, heard, &mut carried, &mut leaving).await;
+                    self.say(lines).await;
+                    if leaving {
+                        Next::Leave
+                    } else {
+                        Next::Go
+                    }
                 }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
@@ -1216,6 +1268,222 @@ impl Chat<'_> {
         Ok(if leaving { Next::Leave } else { Next::Go })
     }
 
+    /// `/case`: keeps the conversation's last recorded turn as a test
+    /// case. With nothing after it the model is asked to propose the
+    /// check, `keep` keeps what it proposed, and anything else is the
+    /// checks as the person writes them. Returns what to say, and sets
+    /// `leaving` when the person quit while the model was being asked.
+    async fn case(
+        &self,
+        rest: &str,
+        heard: &mut mpsc::Receiver<Signal>,
+        carried: &mut Carried,
+        leaving: &mut bool,
+    ) -> Vec<Line> {
+        let Some(records) = &self.records else {
+            return vec![Line::dim(
+                "  A case is made from a turn's record, and turns are not recorded: \
+                 record_chat is off under [cli] in your config.",
+            )];
+        };
+        let Some((_, _, file)) = records.last_record().await else {
+            return vec![Line::dim(
+                "  No turn of this conversation is on record yet.",
+            )];
+        };
+        let turn = match on_a_blocking_thread(move || RecordedTurn::read(&file)).await {
+            Ok(turn) => turn,
+            Err(why) => {
+                return vec![refused(format!(
+                    "The turn's record could not be read: {why}"
+                ))]
+            }
+        };
+
+        match rest {
+            "" => self.propose(turn, heard, carried, leaving).await,
+            "keep" => match carried.proposed.take() {
+                Some(proposed) if proposed.turn == turn.id() => {
+                    self.keep(turn, Some(proposed.check.id), proposed.check.expect)
+                        .await
+                }
+                _ => vec![Line::dim(
+                    "  Nothing is proposed for the last turn. /case asks the model for a check.",
+                )],
+            },
+            written => match serde_json::from_str::<serde_json::Value>(written) {
+                Ok(expect) if expect.is_object() => {
+                    // A name the model proposed for this turn is kept.
+                    let id = carried
+                        .proposed
+                        .take()
+                        .filter(|proposed| proposed.turn == turn.id())
+                        .map(|proposed| proposed.check.id);
+                    self.keep(turn, id, expect).await
+                }
+                _ => vec![refused(
+                    "After /case comes nothing, keep, or the checks as JSON, such as \
+                     /case {\"contains\": \"5 days\"}"
+                        .to_string(),
+                )],
+            },
+        }
+    }
+
+    /// Asks the model what a case made from `turn` should check, and shows
+    /// what it proposed. Esc or Ctrl+C skips the wait.
+    async fn propose(
+        &self,
+        turn: RecordedTurn,
+        heard: &mut mpsc::Receiver<Signal>,
+        carried: &mut Carried,
+        leaving: &mut bool,
+    ) -> Vec<Line> {
+        let own_check = "  Write the check yourself: /case {\"contains\": \"…\"}";
+        let Some(suggestions) = self.suggestions else {
+            return vec![
+                Line::dim("  Suggestions are off (suggestions under [cli] in your config)."),
+                Line::dim(own_check),
+            ];
+        };
+        let about = match turn.about() {
+            Ok(about) => about,
+            Err(why) => return vec![refused(format!("This turn cannot be a case: {why}"))],
+        };
+        self.say(vec![Line::dim(
+            "  Asking the model what a right answer must pass. Ctrl+C skips.",
+        )])
+        .await;
+
+        let id = TurnId::new();
+        let asking = suggestions.ask(Suggest {
+            turn: id.clone(),
+            about,
+            // The model that answered the turn is the one asked about it,
+            // while this chat still has that provider.
+            provider: turn
+                .provider()
+                .filter(|name| self.ai.provider_names().any(|known| known == name)),
+        });
+        tokio::pin!(asking);
+        let mut skipped = false;
+        let suggested = loop {
+            tokio::select! {
+                suggested = &mut asking => break suggested,
+                // The actor answers once the request has stopped.
+                signal = heard.recv(), if !skipped => match signal {
+                    Some(Signal::Interrupt) => {
+                        suggestions.send(Skip { turn: id.clone() }).await;
+                        skipped = true;
+                    }
+                    Some(Signal::Quit) | None => {
+                        *leaving = true;
+                        suggestions.send(Skip { turn: id.clone() }).await;
+                        skipped = true;
+                    }
+                    // The screen holds messages back until the loop is
+                    // ready, so none is lost here.
+                    Some(Signal::Submit(_)) => {}
+                },
+            }
+        };
+
+        let (check, usage) = match suggested {
+            Ok(Suggested {
+                outcome: suggestions::Outcome::Check(check),
+                usage,
+            }) => (check, usage),
+            Ok(Suggested {
+                outcome: suggestions::Outcome::Skipped,
+                ..
+            }) => {
+                return vec![Line::dim("  Skipped."), Line::dim(own_check)];
+            }
+            Ok(Suggested {
+                outcome: suggestions::Outcome::Failed(why),
+                ..
+            }) => {
+                return vec![
+                    refused(format!("The model proposed no check: {why}")),
+                    Line::dim(own_check),
+                ];
+            }
+            Err(error) => {
+                return vec![
+                    refused(format!("The suggestion was lost: {error}")),
+                    Line::dim(own_check),
+                ];
+            }
+        };
+
+        let expect = check.expect.clone();
+        let held = turn.held_against(&expect);
+        let mut lines = vec![
+            Line::dim("    case     ").with(Tone::Plain, name_of(&check, &turn)),
+            Line::dim("    check    ").with(Tone::Plain, expect.to_string()),
+        ];
+        match held {
+            Ok(failures) if failures.is_empty() => {
+                lines.push(Line::dim("             this turn's answer passes it"));
+            }
+            Ok(failures) => {
+                lines.push(Line::dim("             this turn's answer fails it:"));
+                lines.extend(
+                    failures
+                        .into_iter()
+                        .map(|failure| Line::dim(format!("             {failure}"))),
+                );
+            }
+            Err(why) => {
+                // A check `eval` cannot read is not offered for keeping.
+                return vec![
+                    refused(format!(
+                        "The model proposed a check eval does not know: {why}"
+                    )),
+                    Line::dim(own_check),
+                ];
+            }
+        }
+        lines.push(Line::dim(format!(
+            "    asked    {} · counted in what you have spent",
+            super::receipt::tokens(&usage)
+        )));
+        lines.push(
+            Line::dim("  Keep it with ")
+                .with(Tone::Accent, "/case keep")
+                .with(
+                    Tone::Dim,
+                    ", or write your own: /case {\"contains\": \"…\"}",
+                ),
+        );
+        carried.proposed = Some(Proposed {
+            turn: turn.id().to_string(),
+            check,
+        });
+        lines
+    }
+
+    /// Adds `turn` to the dataset as a case that makes the checks in
+    /// `expect`.
+    async fn keep(
+        &self,
+        turn: RecordedTurn,
+        id: Option<String>,
+        expect: serde_json::Value,
+    ) -> Vec<Line> {
+        let (dataset, keys) = (self.cases.dataset.clone(), self.cases.keys.clone());
+        let id = id.filter(|id| !id.is_empty());
+        let kept =
+            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, &keys)).await;
+        match kept {
+            Ok(notes) => notes
+                .into_iter()
+                .map(|note| Line::dim(format!("  {note}")))
+                .collect(),
+            Err(why) => vec![refused(format!("The case was not kept: {why}"))],
+        }
+    }
+
     /// What has been spent, for the status row.
     ///
     /// Against a cap, it is what the cap counts. Without one, it is what
@@ -1224,6 +1492,33 @@ impl Chat<'_> {
     async fn spend(&self) -> Option<Spend> {
         self.ai.usage().await.ok()?.spend()
     }
+}
+
+/// A line that says something was not done.
+fn refused(why: String) -> Line {
+    Line::plain("  ")
+        .with(Tone::Bad, "✗ ")
+        .with(Tone::Plain, why)
+}
+
+/// The name a proposed case would be kept under: the model's, or the
+/// turn's id when it gave none.
+fn name_of(check: &Check, turn: &RecordedTurn) -> String {
+    if check.id.is_empty() {
+        turn.id().to_string()
+    } else {
+        check.id.clone()
+    }
+}
+
+/// Runs work that reads or writes files off the chat's task. A task that
+/// is lost reports as a failure of the work.
+async fn on_a_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
 }
 
 /// The room a command's output has on the screen, in columns and rows: the
@@ -1257,7 +1552,7 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
 
 fn help() -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
-    for (name, what) in slash::COMMANDS {
+    for &(name, what) in slash::COMMANDS {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{name:<20}"))
