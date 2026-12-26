@@ -167,6 +167,41 @@ Use [`ProviderConfig::with_extra_body` or `SamplingParams::with_extra_body`](../
 in Rust. `PromptBuilder::extra_body` and `ConversationBuilder::extra_body`
 accept a validated `ExtraBody`.
 
+## Prompt caching on Anthropic
+
+Each request in a conversation repeats the ones before it. Anthropic charges
+a fraction of the input price for a prompt it still holds, but only where the
+request marks it. Acton AI marks every request to an `anthropic` provider: the
+tools, the system prompt, the history up to the last question, and the
+history up to the end. A request with no tools that opens a conversation marks
+the system prompt alone, since nothing is likely to follow it.
+
+There is nothing to set. What to know:
+
+- A write costs a quarter more than plain input, and the held prompt lasts
+  five minutes from its last use. A turn that calls tools gains from the
+  second request. A single request that offers tools and is never followed up
+  costs up to a quarter more for its input.
+- Prompts under a minimum length are not held. The minimum depends on the
+  model, and Anthropic says nothing when a prompt is under it.
+- The part before a change is still read. A new tool changes everything after
+  it. An edited AGENTS.md, a new project memory or a new day changes the
+  system prompt and the history, not the tools.
+- `cache_read_tokens` and `cache_creation_tokens` in the
+  [run record](cli.md) show what was read and written.
+
+To turn it off for a provider:
+
+```toml
+[providers.claude]
+type = "anthropic"
+prompt_caching = false
+```
+
+In Rust, use `ProviderConfig::without_prompt_caching()`. To place marks
+yourself, put `cache_control` in `extra_body`; Acton AI then adds none. Other
+providers ignore the setting. OpenAI caches without being asked.
+
 ## Reasoning and rate limits
 
 The runtime keeps provider reasoning out of answer text and conversation
@@ -195,7 +230,7 @@ Acton AI checks a budget before sending each request. Configure prices per milli
 
 Add the following tables to the two-provider configuration above. Replace the illustrative prices with your actual rates.
 
-Input that a provider reads from its cache or writes to it has rates of its own, `cache_read_per_mtok` and `cache_creation_per_mtok`. A rate you leave out is the input rate, so cached input is never counted as free by accident and a cap stops early, not late. Write `0` for a provider that does not charge for it. Where a provider charges more than the input rate to write to its cache, set `cache_creation_per_mtok`, or the figure for those requests is too low.
+Input that a provider reads from its cache or writes to it has rates of its own, `cache_read_per_mtok` and `cache_creation_per_mtok`. For an `anthropic` provider, a rate you leave out is Anthropic's usual share of the input rate: 1.25 times for a write and a tenth for a read. Some newer models read for less, so set `cache_read_per_mtok` from [Anthropic's price list](https://platform.claude.com/docs/en/about-claude/pricing) for an exact figure. For every other provider, a rate you leave out is the input rate, so cached input is never counted as free by accident and a cap stops early, not late. Write `0` for a provider that does not charge for it.
 
 ```toml
 [providers.ollama.pricing]
@@ -205,8 +240,8 @@ output_per_mtok = 0.0
 [providers.claude.pricing]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
-cache_read_per_mtok = 0.30       # the input rate when left out
-cache_creation_per_mtok = 3.75   # the input rate when left out
+cache_read_per_mtok = 0.30       # a tenth of input when left out
+cache_creation_per_mtok = 3.75   # 1.25 times input when left out
 
 [budget]
 total_usd = 5.00

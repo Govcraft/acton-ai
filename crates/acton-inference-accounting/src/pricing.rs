@@ -207,6 +207,28 @@ impl ModelPricing {
         self
     }
 
+    /// Fills in Anthropic's cache rates where none were set.
+    ///
+    /// A cache rate that is still the input rate is taken as not set, since
+    /// no Claude model charges the input rate for either. A write becomes
+    /// 1.25 times the input rate, which is what every model charges for a
+    /// cache that lives five minutes. A read becomes a tenth of it, the most
+    /// any model charges: some charge less, so a cost is never shown too
+    /// low. Both are rounded up. Rates that were set stay.
+    ///
+    /// Source: <https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing>
+    #[must_use]
+    pub const fn or_anthropic_cache_rates(mut self) -> Self {
+        let input = self.input_per_mtok_microusd;
+        if self.cache_creation_per_mtok_microusd == input {
+            self.cache_creation_per_mtok_microusd = input.saturating_add(input.div_ceil(4));
+        }
+        if self.cache_read_per_mtok_microusd == input {
+            self.cache_read_per_mtok_microusd = input.div_ceil(10);
+        }
+        self
+    }
+
     /// Prices one bucket of tokens at one rate.
     ///
     /// **Rounding is floor.** `tokens × rate ÷ 1_000_000` is computed in
@@ -468,6 +490,40 @@ mod tests {
         assert_eq!(cost.cache_read_microusd, 15_000_000);
         assert_eq!(cost.cache_creation_microusd, 15_000_000);
         assert_eq!(cost.total_microusd, 30_000_000);
+    }
+
+    #[test]
+    fn anthropic_cache_rates_fill_in_only_what_was_not_set() {
+        let plain = ModelPricing::from_dollars_per_mtok(4.0, 20.0).or_anthropic_cache_rates();
+        assert_eq!(plain.cache_creation_per_mtok_microusd, 5_000_000);
+        assert_eq!(plain.cache_read_per_mtok_microusd, 400_000);
+        assert_eq!(plain.input_per_mtok_microusd, 4_000_000);
+        assert_eq!(plain.output_per_mtok_microusd, 20_000_000);
+
+        let set = ModelPricing::from_dollars_per_mtok(4.0, 20.0)
+            .with_cache_read_per_mtok(0.2)
+            .with_cache_creation_per_mtok(0.0);
+        assert_eq!(set.or_anthropic_cache_rates(), set);
+
+        // Free input stays free, and a rate that does not divide is
+        // rounded up.
+        let free = ModelPricing::default();
+        assert_eq!(free.or_anthropic_cache_rates(), free);
+        let odd = ModelPricing {
+            input_per_mtok_microusd: 1,
+            cache_read_per_mtok_microusd: 1,
+            cache_creation_per_mtok_microusd: 1,
+            ..ModelPricing::default()
+        };
+        assert_eq!(
+            odd.or_anthropic_cache_rates()
+                .cache_creation_per_mtok_microusd,
+            2
+        );
+        assert_eq!(
+            odd.or_anthropic_cache_rates().cache_read_per_mtok_microusd,
+            1
+        );
     }
 
     #[test]

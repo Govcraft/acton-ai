@@ -516,6 +516,9 @@ fn write_provider_plain(
     if let Some(model) = &p.fallback_model {
         output.write_line(&format!("      fallback_model: {model}  (on rate limit)"))?;
     }
+    if p.prompt_caching == Some(false) {
+        output.write_line("      prompt_caching: off")?;
+    }
     let mut sampling = Vec::new();
     if let Some(t) = p.temperature {
         sampling.push(format!("temperature={t}"));
