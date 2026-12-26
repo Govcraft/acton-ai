@@ -282,6 +282,10 @@ pub(crate) struct Screen {
     turn: Option<Turn>,
     /// The command of the person's own that is running.
     command: Option<Shelling>,
+    /// A command of the chat's own is at work on something that can be
+    /// stopped, as `/case` is while the model is asked. Holds whether the
+    /// person has asked for it to stop.
+    working: Option<bool>,
     /// Whether the person has run a command of their own in this chat.
     ran_own: bool,
     /// After a turn is stopped, what its stream still sends stays hidden
@@ -365,6 +369,7 @@ impl Screen {
             busy: false,
             turn: None,
             command: None,
+            working: None,
             ran_own: false,
             muted: false,
             running: Vec::new(),
@@ -442,6 +447,7 @@ impl Screen {
     /// unless the last turn failed: then the queue waits for the person.
     pub(crate) fn ready(&mut self) {
         self.busy = false;
+        self.working = None;
         // A message typed before `/settings` was answered waits until the
         // person is done there: it is not sent under a panel.
         if self.held || self.settings.holds_the_box() {
@@ -450,6 +456,12 @@ impl Screen {
         if let Some(next) = self.queued.pop_front() {
             self.submit(next);
         }
+    }
+
+    /// A command of the chat's own has started work that Ctrl+C or Esc
+    /// stops. It is over when the loop is ready again.
+    pub(crate) fn work_began(&mut self) {
+        self.working = Some(false);
     }
 
     /// The loop has something to say: the outcome of a command, or why a
@@ -1370,7 +1382,7 @@ impl Screen {
     }
 
     fn control_c(&mut self, at: Instant) {
-        if self.turn.is_some() || self.command.is_some() {
+        if self.turn.is_some() || self.command.is_some() || self.working.is_some() {
             self.interrupt();
         } else if !self.composer.is_empty() {
             self.composer.clear();
@@ -1398,6 +1410,11 @@ impl Screen {
         } else if let Some(command) = self.command.as_mut() {
             if !command.stopping {
                 command.stopping = true;
+                self.effects.push(Effect::Interrupt);
+            }
+        } else if let Some(stopping) = self.working.as_mut() {
+            if !*stopping {
+                *stopping = true;
                 self.effects.push(Effect::Interrupt);
             }
         } else if self.writing_command() {
@@ -2392,6 +2409,21 @@ mod tests {
         // A command that never ran has nothing for the model to see.
         let missing = ended(Ending::Failed("no such shell".to_string()), all);
         assert_eq!(missing, "  ✗ did not run: no such shell · 3s");
+    }
+
+    #[test]
+    fn control_c_stops_a_command_of_the_chats_own_at_work_and_does_not_leave() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.work_began();
+        screen.key(control('c'), now);
+        screen.key(control('c'), now);
+        assert_eq!(screen.take_effects(), [Effect::Interrupt]);
+        // Once the loop is ready there is nothing to stop, and Ctrl+C is
+        // the first of the two that leave.
+        screen.ready();
+        screen.key(control('c'), now);
+        assert!(screen.take_effects().is_empty());
     }
 
     #[test]

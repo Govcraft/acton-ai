@@ -32,6 +32,9 @@ pub enum SlashAction<'a> {
     /// `/context` — what the model was sent last, and what it no longer
     /// has. Carries what follows the command: nothing, or `summary`.
     Context(&'a str),
+    /// `/again` — run the last turn several more times. Carries what
+    /// follows the command: nothing, a number, or `go`.
+    Again(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -59,6 +62,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/receipt" => SlashAction::Receipt,
         "/case" => SlashAction::Case(rest),
         "/context" => SlashAction::Context(rest),
+        "/again" => SlashAction::Again(rest),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -95,6 +99,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /context          show what the model no longer has, and what the last\n  \
      \x20                 request carried. /context summary shows the summary\n  \
      \x20                 that stands in for older messages\n  \
+     /again [N]        run the last turn N more times, 3 unless you say, each\n  \
+     \x20                 on its own copy of the files, and say how often it\n  \
+     \x20                 passed its check\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -116,6 +123,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/receipt", "show what the last turn took"),
     ("/case", "keep the last turn as a test case"),
     ("/context", "show what the model no longer has"),
+    ("/again", "run the last turn several more times"),
     ("/exit", "end the session"),
 ];
 

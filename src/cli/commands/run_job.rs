@@ -315,7 +315,39 @@ impl JobPlan {
         provider_override: Option<&str>,
         trust: &crate::cli::trust::TrustArgs,
     ) -> Result<Self, CliError> {
-        let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
+        let loaded = CliRuntime::load_config(source)?;
+        Self::prepare_loaded(
+            setup,
+            loaded,
+            source.explicit,
+            provider_override,
+            trust,
+            None,
+        )
+        .await
+    }
+
+    /// As [`prepare`](Self::prepare), from a config that is already read.
+    ///
+    /// `beside` is set for a run made beside a chat, on a copy of its
+    /// files: the run's spend goes on that runtime's books, and nothing
+    /// that acts outside the copy is started, so no MCP server and no
+    /// skill.
+    pub(crate) async fn prepare_loaded(
+        setup: &JobSetup<'_>,
+        loaded: (crate::config::ActonAIConfig, PathBuf, Option<PathBuf>),
+        explicit: Option<&PathBuf>,
+        provider_override: Option<&str>,
+        trust: &crate::cli::trust::TrustArgs,
+        beside: Option<&crate::facade::ActonAI>,
+    ) -> Result<Self, CliError> {
+        let (mut loaded_config, config_dir, config_file) = loaded;
+        if beside.is_some() {
+            loaded_config.mcp_servers.clear();
+            loaded_config.skills = None;
+            // A run beside a chat is never taken up again.
+            loaded_config.checkpoint = None;
+        }
 
         let available = available_job_names(&loaded_config.jobs);
         let job = match loaded_config
@@ -401,13 +433,17 @@ impl JobPlan {
             .defaults
             .get_or_insert_with(Default::default)
             .date_in_prompt = Some(setup.date);
-        let rt = CliRuntime::from_config(
+        let rt = CliRuntime::from_config_with(
             loaded_config,
-            source.explicit,
+            explicit,
             provider.as_deref(),
             &[],
             tools.as_deref(),
             &trust,
+            |builder| match beside {
+                Some(chat) => builder.spend_on(chat),
+                None => builder,
+            },
         )
         .await?;
 

@@ -433,6 +433,30 @@ impl RecordedTurn {
         ))
     }
 
+    /// The turn as a case to run again beside the chat, with what it was
+    /// sent as recorded: the case is run and not written anywhere. Also
+    /// says whether the turn searched the web, which a run again does not.
+    pub(super) fn as_a_case(
+        &self,
+        expect: Option<&Value>,
+    ) -> Result<(dataset::Case, bool), String> {
+        let made = from_record(
+            &self.record,
+            &Shape {
+                id: None,
+                expect,
+                credentials: None,
+            },
+        )?;
+        let line = serde_json::to_string(&made.case).map_err(|error| error.to_string())?;
+        let case = dataset::parse(&line)
+            .map_err(|problem| problem.trim_start_matches("line 1: ").to_string())?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "the turn made no case".to_string())?;
+        Ok((case, made.searched))
+    }
+
     /// Adds the turn to the dataset at `path` as a case that makes the
     /// checks in `expect`, with the credentials in `known` removed. Returns
     /// what to tell the person.

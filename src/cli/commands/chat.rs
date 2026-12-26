@@ -127,7 +127,7 @@ pub async fn execute<'a>(
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
 
     let source = config_path.into();
-    let (mut config, _, mut config_file) = CliRuntime::load_config(source)?;
+    let (mut config, mut config_dir, mut config_file) = CliRuntime::load_config(source)?;
     // A first run has no provider to chat with. Somebody at a terminal is
     // asked which to use, and the chat goes on with the file that answer
     // is written to. Everyone else is told what to run, further down.
@@ -141,7 +141,7 @@ pub async fn execute<'a>(
             // Nothing failed.
             return Ok(());
         }
-        (config, _, config_file) = CliRuntime::load_config(source)?;
+        (config, config_dir, config_file) = CliRuntime::load_config(source)?;
     }
     // A case made from a turn must not hold a provider's key, wherever the
     // conversation repeated it.
@@ -211,6 +211,12 @@ pub async fn execute<'a>(
         .iter()
         .map(|(name, provider)| (name.clone(), settings::hosted_at(provider)))
         .collect();
+    // What a run beside the chat is launched from: the same configuration.
+    let again = std::sync::Arc::new(crate::cli::chat_ui::AgainDesk {
+        config: config.clone(),
+        config_dir,
+        config_file: config_file.clone(),
+    });
     let rt = CliRuntime::from_config_with(
         config,
         source.explicit,
@@ -767,6 +773,7 @@ pub async fn execute<'a>(
                     },
                     keys: provider_keys.clone(),
                     suggest: defaults.suggestions.unwrap_or(true),
+                    again: Some(again.clone()),
                 },
                 records: record_chat.then(|| crate::cli::run_record::ChatRecords {
                     rt: &rt,

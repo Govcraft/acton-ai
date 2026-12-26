@@ -234,10 +234,7 @@ impl Context {
             );
         }
         if carried.tools.0 > 0 {
-            part(
-                format!("{} tool definitions", carried.tools.0),
-                carried.tools.1,
-            );
+            part(many(carried.tools.0, "tool definition"), carried.tools.1);
         }
         if let Some(tokens) = carried.summary {
             part("summary of older messages".to_string(), tokens);
@@ -484,7 +481,7 @@ mod tests {
             shown.iter().any(|l| l.contains("of 1 earlier turn")),
             "{shown:#?}"
         );
-        assert!(shown.iter().any(|l| l.contains("1 tool definitions")));
+        assert!(shown.iter().any(|l| l.contains("1 tool definition ")));
         assert!(shown.iter().any(|l| l.contains("3 messages")));
         // What the provider counted is the whole prompt, the cached part too.
         assert!(shown

@@ -48,6 +48,14 @@ impl std::fmt::Display for NoCopy {
     }
 }
 
+/// Whether `workspace` is inside a git repository, so that a copy of it
+/// can be made.
+pub(crate) async fn can_copy(workspace: &Path) -> bool {
+    git(workspace, &["rev-parse", "--show-toplevel"])
+        .await
+        .is_ok()
+}
+
 impl FilesCopy {
     /// Copies `workspace` as it is now: its repository's last commit, the
     /// changes not yet committed, and the files git neither tracks nor

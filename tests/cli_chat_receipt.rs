@@ -764,3 +764,141 @@ async fn the_chat_shows_what_the_last_request_carried_from_the_turns_record() {
     assert!(context.get("left_out").is_none(), "{context}");
     assert!(shown.ever.contains("left out"), "{}", shown.ever);
 }
+
+/// Plays a person who sends a message, writes a check for the turn, runs
+/// the turn twice more, and leaves.
+fn person_who_runs_a_turn_again(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut checked, mut asked_for_it, mut started, mut left) =
+        (false, false, false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"how many lines?\r");
+            sent = true;
+        }
+        if !checked && contains(&drawn, b"recorded ") {
+            send(b"/case {\"contains\": \"15\"}\r");
+            checked = true;
+        }
+        if !asked_for_it && contains(&drawn, b"added case") {
+            send(b"/again 2\r");
+            asked_for_it = true;
+        }
+        // The model is paid for by the request, so the runs wait for a go.
+        if !started && contains(&drawn, b"Start with") {
+            send(b"/again go\r");
+            started = true;
+        }
+        if !left
+            && (contains(&drawn, b"pass rate")
+                || contains(&drawn, b"runs finished")
+                || contains(&drawn, b"cannot be run again"))
+        {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn a_turn_is_run_again_on_copies_of_the_files_and_counted_on_the_chats_cap() {
+    let server = MockServer::start(vec![
+        Round::text("It has 15 lines.").with_usage(900, 12),
+        // Each run again is a request of its own.
+        Round::text("It has 15 lines.").with_usage(100_000, 12),
+        Round::text("I count 14.").with_usage(100_000, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    // A repository, so that each run can have a copy. The chat's own data
+    // is under the same folder in this test, and stays out of the copies.
+    std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=A Person",
+            "-c",
+            "user.email=person@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "first",
+        ],
+    ] {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(arguments)
+            .output()
+            .expect("git runs");
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    let shown = on_a_terminal(dir.path(), person_who_runs_a_turn_again).await;
+
+    assert!(
+        shown.ever.contains("each run on its own copy of the files"),
+        "{}",
+        shown.ever
+    );
+    assert!(
+        shown.ever.contains("1 of 2 passed, pass rate 50.0%"),
+        "{}",
+        shown.ever
+    );
+    // Each run asked the model what the turn was asked, apart from the chat.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for run in &requests[1..] {
+        let asked = run["messages"].to_string();
+        assert!(asked.contains("how many lines?"), "{asked}");
+        assert!(!asked.contains("It has 15 lines."), "{asked}");
+    }
+    // The runs' spend is on the chat's books: two requests of 100,000
+    // tokens in at $3 a million, beside the turn's own.
+    assert!(shown.ever.contains("$0.60"), "{}", shown.ever);
+    // Their records are kept beside the turns', and the conversation has
+    // the one turn it had.
+    let again = dir.path().join(".data").join("acton-ai").join("again");
+    let kept: Vec<_> = std::fs::read_dir(&again)
+        .unwrap_or_else(|error| panic!("no records of the runs ({error}): {}", shown.ever))
+        .flatten()
+        .flat_map(|turn| {
+            std::fs::read_dir(turn.path().join("records"))
+                .into_iter()
+                .flatten()
+        })
+        .flatten()
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(records(dir.path()).len(), 1);
+    // Nothing of the runs is left in the workspace.
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("git runs");
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "?? cases.jsonl"
+    );
+}
