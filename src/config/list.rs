@@ -291,6 +291,8 @@ pub(crate) struct LimitsLive {
     pub(crate) tool_rounds: bool,
     /// How many rounds in a row a turn may repeat itself.
     pub(crate) repeated_rounds: bool,
+    /// Each provider's reasoning effort and temperature.
+    pub(crate) sampling: bool,
 }
 
 /// What the list is read from.
@@ -478,6 +480,15 @@ fn switch(on: &str, off: &str) -> SettingKind {
         SettingChoice::new(true, "on", on),
         SettingChoice::new(false, "off", off),
     ])
+}
+
+/// Whether two values are the same setting. A whole number and a decimal
+/// of the same amount are.
+pub(crate) fn same(one: &toml::Value, other: &toml::Value) -> bool {
+    match (amount(one), amount(other)) {
+        (Some(one), Some(other)) => (one - other).abs() < f64::EPSILON,
+        _ => one == other,
+    }
 }
 
 fn amount(value: &toml::Value) -> Option<f64> {

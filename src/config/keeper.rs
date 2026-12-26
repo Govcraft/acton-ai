@@ -64,11 +64,15 @@
 //! whoever asks: see [`ListSettings`].
 //!
 //! The keeper holds the new value and announces it. Whether it is in
-//! force depends on the actor that uses it. In a chat, the approval mode,
-//! temperature, reasoning effort and provider change at once, through
-//! `/settings` and `/model`. The cost accountant takes the `[budget]`
+//! force depends on the actor that uses it. In a chat, the approval mode
+//! and the provider change at once, through `/settings` and `/model`. The
+//! chat also applies a changed effort or temperature itself, as values of
+//! its conversation. The cost accountant takes the `[budget]`
 //! section when the runtime started with caps from the configuration:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
+//! The limits keeper takes the context windows, the summaries policy, the
+//! round limits, and each provider's reasoning effort and temperature:
+//! see [`LimitsChanged`](crate::facade::LimitsChanged).
 //! No other actor replaces its value yet, so every other setting is held
 //! and announced only: a saved one is in force from the next start, and
 //! one changed for the run alone is in force nowhere until its actor
@@ -170,6 +174,11 @@ pub struct ChangeSettings {
     /// Whether the change is written to the configuration file.
     pub keep: KeepSetting,
     /// Who asks for it.
+    ///
+    /// A change from [`Caller::Model`] is held to the few settings a
+    /// model may touch, and within those it is carried out without a
+    /// question. Whoever sends one has asked the person first. The
+    /// [settings tool](super::tool) does that for any front end.
     pub by: Caller,
 }
 
@@ -417,7 +426,7 @@ pub(crate) struct ConfigKeeper {
     entries: Vec<Setting>,
     /// Changes that arrived while one was being written, oldest first.
     /// A change a person confirmed carries what it was judged against.
-    waiting: VecDeque<(ChangeSettings, OutboundEnvelope, Option<Judged>)>,
+    waiting: VecDeque<Waiting>,
     /// A person's change that loosens something, until its word arrives.
     /// One at a time: a later one takes its place.
     held: Option<HeldChange>,
@@ -460,6 +469,37 @@ impl fmt::Debug for SettingsOutcome {
                 .finish_non_exhaustive(),
         }
     }
+}
+
+/// A change waiting for its turn.
+#[derive(Debug)]
+struct Waiting {
+    change: ChangeSettings,
+    asker: OutboundEnvelope,
+    /// What it was judged against when a person gave its word.
+    confirmed: Option<Judged>,
+    /// The value the setting must still have when its turn comes.
+    still: Option<Option<toml::Value>>,
+}
+
+/// Changes one setting, but only from the value a person was shown.
+///
+/// They agreed to go from `was` to the new value. From any other value it
+/// is another change, and it is refused. Compared when the change's turn
+/// comes, after every change ahead of it, so nothing fits in between.
+/// Answered like [`ChangeSettings`].
+#[acton_message]
+pub(crate) struct ChangeIfStill {
+    /// The one setting to change.
+    pub(crate) change: SettingChange,
+    /// The value the list gave for it. `None` when nothing set it.
+    pub(crate) was: Option<toml::Value>,
+    pub(crate) keep: KeepSetting,
+    pub(crate) by: Caller,
+}
+
+impl Request for ChangeIfStill {
+    type Response = SettingsOutcome;
 }
 
 /// A change waiting for a person's word.
@@ -574,10 +614,26 @@ impl ConfigKeeper {
             })
         });
         keeper.mutate_on::<ChangeSettings>(|actor, ctx| {
-            actor
-                .model
-                .waiting
-                .push_back((ctx.message().clone(), ctx.reply_envelope(), None));
+            actor.model.waiting.push_back(Waiting {
+                change: ctx.message().clone(),
+                asker: ctx.reply_envelope(),
+                confirmed: None,
+                still: None,
+            });
+            take_next(actor)
+        });
+        keeper.mutate_on::<ChangeIfStill>(|actor, ctx| {
+            let asked = ctx.message().clone();
+            actor.model.waiting.push_back(Waiting {
+                change: ChangeSettings {
+                    changes: vec![asked.change],
+                    keep: asked.keep,
+                    by: asked.by,
+                },
+                asker: ctx.reply_envelope(),
+                confirmed: None,
+                still: Some(asked.was),
+            });
             take_next(actor)
         });
         keeper.mutate_on::<ConfirmChange>(|actor, ctx| {
@@ -592,10 +648,12 @@ impl ConfigKeeper {
                         let outcome = refused("That is not the word. Nothing was changed.");
                         return answer(actor, reply, outcome, None);
                     }
-                    actor
-                        .model
-                        .waiting
-                        .push_back((held.change, reply, Some(held.judged)));
+                    actor.model.waiting.push_back(Waiting {
+                        change: held.change,
+                        asker: reply,
+                        confirmed: Some(held.judged),
+                        still: None,
+                    });
                     take_next(actor)
                 }
                 other => {
@@ -727,6 +785,24 @@ impl ConfigKeeper {
                 ),
             },
         }
+    }
+
+    /// Whether the setting `change` names has the value `was`, as the
+    /// list gives it.
+    fn is_still(&self, change: &ChangeSettings, was: Option<&toml::Value>) -> bool {
+        let list = self.view().list(None);
+        change.changes.iter().all(|one| {
+            let now = list
+                .entries
+                .iter()
+                .find(|entry| entry.key == one.key)
+                .and_then(|entry| entry.value.as_ref());
+            match (now, was) {
+                (Some(now), Some(was)) => list::same(now, was),
+                (None, None) => true,
+                _ => false,
+            }
+        })
     }
 
     /// Refuses a value the list of settings says its setting does not
@@ -1165,6 +1241,11 @@ fn is_the_persons(key: &[String]) -> bool {
     }
 }
 
+/// The refusal of a change agreed to from a value the setting has left.
+pub(crate) const OUT_OF_DATE: &str = "The setting changed while the person was being asked, \
+                                      so what they agreed to is out of date. Nothing changed. \
+                                      Look the settings up again before you propose anything.";
+
 /// How often a save starts over because the file changed between being
 /// judged and being locked.
 const MOVED_TRIES: u8 = 3;
@@ -1177,9 +1258,20 @@ type Doing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'st
 fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
     let mut done: Vec<Doing> = Vec::new();
     while actor.model.writing.is_none() {
-        let Some((change, asker, confirmed)) = actor.model.waiting.pop_front() else {
+        let Some(Waiting {
+            change,
+            asker,
+            confirmed,
+            still,
+        }) = actor.model.waiting.pop_front()
+        else {
             break;
         };
+        if still.is_some_and(|was| !actor.model.is_still(&change, was.as_ref())) {
+            let why = OUT_OF_DATE.to_string();
+            done.push(answer(actor, asker, SettingsOutcome::Refused { why }, None));
+            continue;
+        }
         // A person's change is judged for what it loosens, against what
         // the keeper holds. One that is saved is judged against the file
         // too, off the mailbox, with the write.

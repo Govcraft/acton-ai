@@ -161,12 +161,6 @@ pub(crate) struct ActonAIInner {
     /// Where each provider sends a conversation and which reasoning efforts
     /// its requests carry, keyed by provider name.
     pub(crate) provider_facts: HashMap<String, crate::providers::ProviderFacts>,
-    /// Sampling defaults configured on each provider, keyed by provider name.
-    ///
-    /// The provider actor merges these under whatever a request asks for.
-    /// The run record reads them here so it shows the settings that were
-    /// really sent, not only the ones a prompt set itself.
-    pub(crate) provider_sampling: HashMap<String, crate::llm::SamplingParams>,
     /// Failover chain configured for each provider, keyed by provider name.
     ///
     /// Only providers with a non-empty `failover` list appear. Absence is
@@ -795,7 +789,7 @@ impl ActonAI {
         name: &str,
         request: Option<&crate::llm::SamplingParams>,
     ) -> Option<crate::llm::SamplingParams> {
-        match (self.inner.provider_sampling.get(name), request) {
+        match (self.inner.limits.borrow().sampling.get(name), request) {
             (Some(base), Some(request)) => Some(base.merge_with(request)),
             (Some(base), None) => Some(base.clone()),
             (None, request) => request.cloned(),
@@ -870,6 +864,16 @@ impl ActonAI {
     #[must_use]
     pub fn summaries_follow_configuration(&self) -> bool {
         self.inner.limits_follow.summaries
+    }
+
+    /// Whether each provider's reasoning effort and temperature follow the
+    /// configuration while this runtime runs. A changed one counts from the
+    /// provider's next request that names none of its own, and
+    /// [`LimitsChanged`] names the provider. They follow in every runtime a
+    /// program launches; the `acton-ai` command's own chat keeps them itself.
+    #[must_use]
+    pub fn sampling_follows_configuration(&self) -> bool {
+        self.inner.limits_follow.sampling
     }
 
     /// Whether the round limits follow `[defaults]` while this runtime
@@ -2419,6 +2423,9 @@ pub struct ActonAIBuilder {
     /// running runtime then follows, and not ones set in code.
     tool_rounds_from_file: bool,
     repeated_rounds_from_file: bool,
+    /// Whether the program lays its own effort and temperature over what
+    /// each provider was started with, so that a provider keeps that.
+    sampling_stays: bool,
     /// Whether prompts are told today's date. Builder beats TOML.
     default_date_in_prompt: Option<bool>,
     /// How long one tool call may run. Builder beats TOML.
@@ -3770,6 +3777,15 @@ impl ActonAIBuilder {
         Ok(self.apply_config(config)?.config_file(path.as_ref()))
     }
 
+    /// Leaves each provider on the effort and temperature it was started
+    /// with, whatever the configuration says later. For a program that
+    /// lays its own over them.
+    #[must_use]
+    pub(crate) fn sampling_stays(mut self) -> Self {
+        self.sampling_stays = true;
+        self
+    }
+
     /// Names the file the applied configuration was read from.
     ///
     /// For a program that loads the file itself and hands the result to
@@ -4584,6 +4600,7 @@ impl ActonAIBuilder {
         let limits_follow = limits::Follows {
             windows: self.context_window_override.is_none() && !self.context_window_disabled,
             summaries: self.compaction_override.is_none() && !self.compaction_disabled,
+            sampling: !self.sampling_stays,
             tool_rounds: self.default_max_tool_rounds.is_none() || self.tool_rounds_from_file,
             repeated_rounds: self.default_max_repeated_rounds.is_none()
                 || self.repeated_rounds_from_file,
@@ -5284,6 +5301,7 @@ impl ActonAIBuilder {
                     compaction,
                     max_tool_rounds: default_max_tool_rounds,
                     max_repeated_rounds: default_max_repeated_rounds,
+                    sampling: provider_sampling,
                 },
                 follows: limits_follow,
                 seeds: window_seeds,
@@ -5320,7 +5338,6 @@ impl ActonAIBuilder {
                 default_provider: default_provider_name,
                 provider_models,
                 provider_facts,
-                provider_sampling,
                 provider_failover,
                 builtins,
                 auto_builtins: self.auto_builtins,
