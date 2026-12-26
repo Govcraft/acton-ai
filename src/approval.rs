@@ -44,7 +44,14 @@ const READ_ONLY_TOOLS: &[&str] = &[
     // Looking a saved fact up changes nothing. Saving, correcting and
     // forgetting one change what every later chat is told, so they wait.
     MEMORY_SEARCH_TOOL,
+    // What the chat runs with and where each value came from. It reads,
+    // shows no key, and changes nothing.
+    SETTINGS_TOOL,
 ];
+
+/// The tool a chat gives its model to look up the chat's own settings and
+/// the configuration file they come from.
+pub const SETTINGS_TOOL: &str = "acton_settings";
 
 /// Whether a call to this tool has to be approved before it runs.
 #[must_use]

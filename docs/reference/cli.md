@@ -258,6 +258,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model is given no tool that changes a setting.
 
+**What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads what `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. It asks you nothing, because it changes nothing, and it is never told a key, only whether one is set. Asked to change a setting, the model tells you the `/settings` or `/model` command to type.
+
 From the shell, the same list and the same checks, always saved:
 
 ```bash
