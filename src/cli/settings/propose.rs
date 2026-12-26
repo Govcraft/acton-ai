@@ -563,14 +563,15 @@ impl Sheet {
         // cap in tokens of its own.
         if entry.id == Id::TokenCap
             && value.is_none()
-            && context.saved_cap.is_some()
+            // A cap on the whole run or on any one provider.
+            && context.capped
             && !context.priced
             && !context.allow_unpriced
         {
             return Err(Refusal::WouldBreak {
                 name: entry.name,
                 why: format!(
-                    "The configuration has a spend cap in dollars, and {provider} has no \
+                    "The configuration has a cap in dollars, and {provider} has no \
                      prices to count it with. Its token cap is what lets a chat on it \
                      start. Lower or raise the cap, or add input_per_mtok and \
                      output_per_mtok under [providers.{provider}.pricing] first.",
@@ -1384,5 +1385,13 @@ total_usd = 5.0
         let said = refusal.said();
         assert!(said.contains("local has no prices"), "{said}");
         assert!(sheet.propose("token-cap", "2000", Keep::Saved).is_ok());
+
+        // A dollar cap on one provider alone asks the same of the others.
+        let one = both.replace(
+            "[budget]\ntotal_usd = 5.0",
+            "[budget.providers]\nclaude = 5.0",
+        );
+        let sheet = sheet_of(&one, None);
+        assert!(sheet.propose("token-cap", "none", Keep::Saved).is_err());
     }
 }
