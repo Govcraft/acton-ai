@@ -67,6 +67,7 @@
 pub mod accounting;
 pub mod actor_host;
 pub mod agent;
+pub mod agreements;
 pub mod approval;
 pub mod audit;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]

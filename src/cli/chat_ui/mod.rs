@@ -174,6 +174,9 @@ pub struct RunOptions<'a> {
     pub facts: Facts,
     /// The chat's settings, for `/settings`.
     pub settings: Option<SettingsDesk>,
+    /// The instruction files whose text is in the chat's system prompt, for
+    /// each turn's entry in the audit trail.
+    pub context_sources: Vec<crate::audit::ContextSource>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
     /// What `/case` needs to keep a turn as a test case.
@@ -374,6 +377,7 @@ pub async fn run(
         approvals,
         facts: _,
         settings,
+        context_sources,
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
@@ -603,6 +607,7 @@ pub async fn run(
             token_handle: &token_handle,
             theme: &theme,
             render_markdown,
+            context_sources: &context_sources,
         };
 
         // Running a command of the person's own needs the screen that
@@ -926,6 +931,7 @@ struct TurnContext<'a> {
     token_handle: &'a ActorHandle,
     theme: &'a Theme,
     render_markdown: bool,
+    context_sources: &'a [crate::audit::ContextSource],
 }
 
 async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome, ActonAIError> {
@@ -940,14 +946,17 @@ async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome,
     // In render mode we use the non-streaming `send` path so tokens never
     // reach the actor (nothing to display live). Tool-call events still
     // broadcast and render inline via the existing subscriber.
+    let options = sent
+        .options()
+        .context_sources(ctx.context_sources.iter().cloned());
     let outcome = if ctx.render_markdown {
         tokio::select! {
-            res = ctx.conv.send_with(sent.text, sent.options()) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.text, options) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     } else {
         tokio::select! {
-            res = ctx.conv.send_with(sent.text, sent.options().stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.text, options.stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     };
