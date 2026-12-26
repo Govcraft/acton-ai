@@ -29,18 +29,19 @@ use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
-use crate::cli::setup::{self, Setup};
+use crate::cli::setup;
 use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
-    changes_noted, claims_a_change_it_did_not_make, note, ContextWindow, MEMORY_UNCHANGED_NOTE,
+    claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
 };
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
 };
+use crate::record::{ContextFigures, Setup};
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
@@ -50,7 +51,7 @@ use crate::types::TurnId;
 use super::ansi::line_of;
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
-use super::receipt::{Brief, PlanUse, Plans, Receipt, Spend};
+use super::receipt::{Brief, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
@@ -1113,11 +1114,10 @@ impl Chat<'_> {
                     // message's.
                     if carried.receipt.is_none() {
                         if let Some(records) = &self.records {
-                            carried.receipt =
-                                records.last_record().await.map(|(turn, record, file)| {
-                                    Receipt::of(&turn, &record, Ok(file))
-                                        .set_up(&Setup::of_record(&record))
-                                });
+                            carried.receipt = records
+                                .last_record()
+                                .await
+                                .map(|(turn, record, file)| Receipt::of(&turn, &record, Ok(file)));
                         }
                     }
                     let lines = match &carried.receipt {
@@ -1357,10 +1357,7 @@ impl Chat<'_> {
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {
                     Ok(taken) => (
-                        Some(
-                            Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))
-                                .set_up(&taken.setups),
-                        ),
+                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
                         Some(taken),
                     ),
                     Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
@@ -1406,7 +1403,7 @@ impl Chat<'_> {
                 brief: receipt.as_ref().map(Receipt::brief),
                 spend: self.spend().await,
                 plans: self.plans().await,
-                setup: setups.first().map(Setup::short),
+                setup: setups.first().map(|setup| setup.id().short()),
                 notes,
                 sources,
             })
@@ -1695,14 +1692,14 @@ impl Chat<'_> {
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let Some(context) = super::context::Context::of(&turn, &record) else {
+        let Some(context) = ContextFigures::of(&turn, &record) else {
             return vec![Line::dim(
                 "  The last turn asked no model, so nothing was sent.",
             )];
         };
         match rest {
-            "" => context.lines(),
-            "summary" => context.summary_lines(),
+            "" => super::context::lines(&context),
+            "summary" => super::context::summary_lines(&context),
             other => vec![refused(format!(
                 "/context takes nothing or `summary`, not `{other}`."
             ))],
@@ -2126,7 +2123,7 @@ impl Chat<'_> {
             return Plans::new();
         }
         match self.ai.usage().await {
-            Ok(usage) => PlanUse::of(&usage, plans),
+            Ok(usage) => usage.plan_use(plans),
             Err(_) => Plans::new(),
         }
     }
@@ -2269,21 +2266,16 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
         .enumerate()
         .map(|(index, message)| {
             let text = message.content.to_transcript();
-            // A command the person ran is listed as that, without the
-            // lines and words its note has for the model.
-            let notes = if note::only_notes(message) {
-                note::inside(&text)
-            } else {
-                Vec::new()
-            };
-            let ran = notes
-                .first()
-                .and_then(|noted| noted.strip_prefix(shell::NOTE_OPENING));
-            let changed = notes.first().and_then(|noted| changes_noted(noted));
-            let (who, text) = match (ran, changed) {
-                (Some(ran), _) => ("command".to_string(), ran),
-                (None, Some(changed)) => ("memory".to_string(), changed),
-                (None, None) => (message.role.to_string(), &text[..]),
+            // A note is listed as what it is, without the lines and words
+            // it has for the model.
+            let noted = note::read(message)
+                .filter(|said| !said.asks)
+                .and_then(|said| said.notes.into_iter().next());
+            let (who, text) = match noted {
+                Some(Noted::Command(ran)) => ("command".to_string(), ran.to_string()),
+                Some(Noted::MemoryChanged(changes)) => ("memory".to_string(), changes),
+                Some(Noted::Other(other)) => ("note".to_string(), other),
+                None => (message.role.to_string(), text.into_owned()),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))
@@ -2295,6 +2287,27 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_is_listed_as_what_it_is_and_a_question_as_the_users() {
+        let ran = format!("{}\n$ ls\n(no output)\n[exit code 0]", shell::NOTE_OPENING);
+        let listed = history_lines(&[
+            Message::user(note::wrap(&ran)),
+            Message::user(note::wrap("It rains outside.")),
+            Message::user("Shall I go out?"),
+            Message::assistant("Take an umbrella."),
+        ]);
+        let listed: Vec<String> = listed.iter().map(Line::text).collect();
+        assert_eq!(
+            listed,
+            [
+                "    0 command   $ ls (no output) [exit code 0]",
+                "    1 note      It rains outside.",
+                "    2 user      Shall I go out?",
+                "    3 assistant Take an umbrella.",
+            ]
+        );
+    }
 
     #[test]
     fn the_chat_starts_on_an_empty_window_and_what_was_there_is_a_scroll_away() {

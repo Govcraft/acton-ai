@@ -198,7 +198,7 @@ impl Work {
             (Err(error), _) => result.error = Some(describe(&error)),
             // Without its record a run cannot be checked for the tools it
             // called, and a trial nobody can read back is not a pass.
-            (Ok(_), Err(error)) => result.error = Some(describe(&error)),
+            (Ok(_), Err(error)) => result.error = Some(describe(&error.into())),
             (Ok((response, structured)), Ok(record)) => {
                 result.failures = self
                     .judge(

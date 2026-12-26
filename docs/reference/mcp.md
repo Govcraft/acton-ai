@@ -58,6 +58,14 @@ let response = runtime.prompt("Search the docs for refunds.").collect().await?;
 runtime.shutdown().await?;
 ```
 
+To show which server a tool belongs to, ask `McpTools::origin` instead of taking the name apart. Characters that a provider does not allow are replaced in the name, and a server's name can itself hold `__`.
+
+```rust
+if let Some(origin) = runtime.mcp().and_then(|mcp| mcp.origin("mcp__docs__search")) {
+    println!("{} on {}", origin.tool, origin.server); // search on docs
+}
+```
+
 A supervised actor owns each connection. If the server process exits or the transport drops, a call in progress can fail. The supervisor restarts the actor and the actor reconnects. Later calls resolve the current actor. Call `shutdown()` to close the sessions and stop child processes.
 
 ## Receive MCP events
