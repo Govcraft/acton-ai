@@ -946,13 +946,23 @@ async fn a_chat_signs_in_and_out_without_being_left() {
             ("signs you in, here", String::new()),
             // The box is idle again: a command typed sooner would be queued
             // behind the failed turn and held there.
+            // A question about the command is not a sign-in: no address
+            // is shown, only what the command does.
+            ("Message the model", "/login --help\r".to_string()),
+            ("/login signs you in with ChatGPT", String::new()),
             ("Message the model", "/login\r".to_string()),
             ("http", OPEN.to_string()),
-            // The same chat can answer now, with nothing restarted.
-            ("Signed in as", "hello\r".to_string()),
+            // The same chat can answer now, with nothing restarted. The
+            // box is waited for once more: until a turn has worked, what
+            // is typed while it is busy is held behind the failed one.
+            ("Signed in as", String::new()),
+            ("Message the model", "hello\r".to_string()),
             ("recorded", String::new()),
             ("Message the model", "/login\r".to_string()),
-            ("Already signed in as", "/logout\r".to_string()),
+            // Nor is a question about signing out a sign-out: the one
+            // after it still finds someone signed in.
+            ("Already signed in as", "/logout help\r".to_string()),
+            ("/logout signs you out of ChatGPT", "/logout\r".to_string()),
             ("Signed out of ChatGPT", "/logout\r".to_string()),
             ("Nobody was signed in", "/quit\r".to_string()),
         ],
