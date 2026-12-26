@@ -142,6 +142,17 @@ pub fn provider_names(&self) -> impl Iterator<Item = &str>
 
 Returns an iterator over the names of all registered providers.
 
+#### `providers()`
+
+```rust
+pub fn providers(&self) -> Vec<ProviderInfo>
+pub fn provider_info(&self, name: &str) -> Option<ProviderInfo>
+```
+
+Every configured provider as someone choosing between them sees it, the default first and then by name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the client sends none, so show no effort control. That is what the client sends, not what the model honours.
+
+`location` is `ProviderLocation::Near` for this machine or a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
+
 #### `provider_count()`
 
 ```rust

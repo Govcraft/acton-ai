@@ -7,6 +7,7 @@
 mod mock_llm;
 
 use acton_ai::prelude::*;
+use acton_ai::providers::ProviderLocation;
 use mock_llm::{runtime_pointed_at, MockServer, Round};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -316,4 +317,62 @@ async fn a_conversation_moved_to_another_provider_sends_its_next_message_there()
         ["One", "from the first", "Two"],
         "the history went along"
     );
+}
+
+/// What a model picker lists: every provider with its model, whether a
+/// conversation sent to it leaves this machine, its window and the efforts
+/// a request to it carries. The default comes first, then the rest by name,
+/// and the names are the ones `set_provider` takes.
+#[tokio::test]
+async fn a_runtime_lists_its_providers_for_someone_choosing_one() {
+    let server = MockServer::start(vec![Round::text("from the large one")]).await;
+    let runtime = ActonAI::builder()
+        .app_name("provider-list")
+        .provider_named(
+            "small",
+            ProviderConfig::openai_compatible(server.base_url(), "small-model"),
+        )
+        .provider_named(
+            "large",
+            ProviderConfig::openai_compatible(server.base_url(), "large-model"),
+        )
+        .provider_named(
+            "claude",
+            ProviderConfig::anthropic("sk-ant-not-a-real-key").with_model("claude-opus-5-6"),
+        )
+        .default_provider("small")
+        .launch()
+        .await
+        .expect("the runtime starts");
+
+    let listed = runtime.providers();
+    let names: Vec<&str> = listed.iter().map(|one| one.name.as_str()).collect();
+    assert_eq!(names, ["small", "claude", "large"]);
+
+    let small = &listed[0];
+    assert!(small.is_default);
+    assert_eq!(small.model, "small-model");
+    assert_eq!(small.location, ProviderLocation::Near);
+    assert_eq!(small.reasoning_efforts.len(), 5);
+    assert!(small.context_window.is_some());
+
+    let claude = &listed[1];
+    assert!(!claude.is_default);
+    assert_eq!(claude.location.host(), Some("api.anthropic.com"));
+    assert!(claude.reasoning_efforts.is_empty());
+    assert!(
+        !format!("{listed:?}").contains("sk-ant-not-a-real-key"),
+        "no key is in the list"
+    );
+    assert_eq!(runtime.provider_info("nobody"), None);
+
+    // A listed name is one a conversation can be moved to.
+    let chat = runtime.conversation().build().await;
+    chat.set_provider(&listed[2].name)
+        .await
+        .expect("a provider");
+    let answer = chat.send("Hello").await.expect("answered");
+    assert_eq!(answer.text, "from the large one");
+    runtime.shutdown().await.expect("a clean shutdown");
+    assert_eq!(server.requests()[0]["model"], "large-model");
 }
