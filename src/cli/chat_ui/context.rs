@@ -1,35 +1,14 @@
 //! `/context`: what the model was sent in the last request, led by what it
 //! no longer has.
 //!
-//! A list of what fills the window is common. What a person debugging a
-//! strange answer needs first is narrower: what did the model *not* see.
-//! Three things take something from it without the person doing anything.
-//! Older messages are replaced by a summary, messages are left out when
-//! the history does not fit, and tool work goes: a result is replaced by a
-//! line saying it was dropped, a round of calls is dropped whole, or, in
-//! a chat that keeps no tool history, none of a turn's tool work is
-//! carried into the turns after it. Each is said here, from the turn's [`RunRecord`]:
-//! the loop's own notes of what it took away, and the messages it sent.
-//!
-//! Only the request's total is counted by the provider. The parts are
-//! estimates, and the screen says so.
+//! The figures are the library's, read from the turn's record: see
+//! [`ContextFigures`]. The rows and the words are here. Only the request's
+//! total is counted by the provider. The parts are estimates, and the
+//! screen says so.
 
-use crate::memory::{
-    ContextWindow, COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE, OVERSIZED_TOOL_RESULT_PLACEHOLDER,
-};
-use crate::messages::{Message, MessageRole};
-use crate::record::{LeftOut, RoundRecord, RunRecord, Summarized};
-use crate::types::TurnId;
+use crate::record::{ContextFigures, ContextLost, HistoryRoom};
 
 use super::text::{count, Line, Tone};
-
-/// What the shell tool writes where it cut its output.
-const CUT_OUTPUT: &str = "... (output truncated, ";
-
-/// What a tool result holds where its middle was left out so that it fit.
-/// Part of [`crate::memory::shortened_result_notice`], which a test here
-/// holds it to.
-const SHORTENED_RESULT: &str = "characters left out here: this tool output was too large";
 
 /// How wide the table of parts is, so its figures line up at the right.
 const TABLE: usize = 56;
@@ -37,403 +16,230 @@ const TABLE: usize = 56;
 /// How many characters of the turn's id are shown, as on its receipt.
 const SHORT_ID: usize = 6;
 
-/// The last request of a turn, taken apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Context {
-    /// The end of the turn's id.
-    turn: String,
-    /// The request's number within its turn.
-    request: usize,
-    lost: Lost,
-    carried: Carried,
-    /// The history's estimated size and its room, when the model's window
-    /// is known.
-    room: Option<(u64, u64)>,
-    /// The summary the model reads in place of older messages.
-    summary: Option<String>,
-}
-
-/// What the model no longer has.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct Lost {
-    /// Whether the loop's notes are in the record. Without them only what
-    /// the messages themselves show is known.
-    noted: bool,
-    /// Summaries made during this turn.
-    summarized: Vec<Summarized>,
-    /// The size of a summary made in an earlier turn, which this one
-    /// still reads.
-    earlier_summary: Option<u64>,
-    /// The last time messages were left out during this turn.
-    left_out: Option<LeftOut>,
-    /// Earlier turns whose answers the request holds without their tool
-    /// calls, in a chat that keeps no tool history.
-    earlier_turns: usize,
-    /// Tool results in the request that read only that their output was
-    /// dropped, whenever that was done.
-    replaced_results: usize,
-    /// Rounds of tool work dropped whole during this turn.
-    dropped_rounds: u64,
-    /// Tool results in the request that keep only their start and end.
-    shortened_results: usize,
-    /// Command outputs in the request that were cut at the size limit.
-    cut_outputs: usize,
-}
-
-/// What the request carried, in estimated tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct Carried {
-    instructions: (usize, u64),
-    tools: (usize, u64),
-    summary: Option<u64>,
-    /// The user's own earlier messages, kept from what was left out.
-    kept_requests: Option<u64>,
-    messages: (usize, u64),
-    tool_results: (usize, u64),
-    /// Tokens in, as the provider counted them. `None` when it reported
-    /// nothing, as for a request that failed.
-    counted: Option<u64>,
-}
-
-impl Context {
-    /// Reads the last request the chat's own turn made. `None` when the
-    /// turn sent none: it was refused before it asked a model.
-    pub(crate) fn of(turn: &TurnId, record: &RunRecord) -> Option<Self> {
-        // A turn the model delegated to another agent has a history of
-        // its own, which is not this conversation's.
-        let own: Vec<&RoundRecord> = record
-            .rounds
-            .iter()
-            .filter(|round| round.delegated_by.is_none())
-            .collect();
-        let last = own.last()?;
-        let messages = record.request_messages(last.index)?;
-        let window = ContextWindow::default();
-        let size = |message: &Message| window.estimate_tokens(message) as u64;
-
-        let mut carried = Carried::default();
-        let mut summary = None;
-        let mut cut_outputs = 0;
-        let mut replaced_results = 0;
-        let mut shortened_results = 0;
-        for message in &messages {
-            let tokens = size(message);
-            let text = message.text();
-            match message.role {
-                MessageRole::System => add(&mut carried.instructions, tokens),
-                MessageRole::Tool => {
-                    add(&mut carried.tool_results, tokens);
-                    if text.contains(CUT_OUTPUT) {
-                        cut_outputs += 1;
-                    }
-                    if text == OVERSIZED_TOOL_RESULT_PLACEHOLDER {
-                        replaced_results += 1;
-                    } else if text.contains(SHORTENED_RESULT) {
-                        shortened_results += 1;
-                    }
-                }
-                _ if text.contains(COMPACTION_NOTICE) => {
-                    carried.summary = Some(carried.summary.unwrap_or(0) + tokens);
-                    summary = Some(text.into_owned());
-                }
-                _ if text.starts_with(EARLIER_REQUESTS_NOTICE) => {
-                    carried.kept_requests = Some(carried.kept_requests.unwrap_or(0) + tokens);
-                }
-                _ => add(&mut carried.messages, tokens),
-            }
-        }
-        let offered: Vec<_> = record
-            .tools
-            .iter()
-            .filter(|tool| last.tools.contains(&tool.name))
-            .collect();
-        carried.tools = (
-            offered.len(),
-            offered
-                .iter()
-                .filter_map(|tool| serde_json::to_string(tool).ok())
-                .map(|definition| window.estimate_string_tokens(&definition) as u64)
-                .sum(),
-        );
-        let usage = &last.usage;
-        let counted = usage
-            .input_tokens
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_creation_tokens);
-        carried.counted = (counted > 0).then_some(counted);
-
-        let notes: Vec<_> = own.iter().filter_map(|round| round.context).collect();
-        let summarized: Vec<Summarized> = notes.iter().filter_map(|note| note.summarized).collect();
-        // Whether the chat keeps each turn's tool work for the turns after
-        // it, as the turn's record says. A record from before that was
-        // kept does not say, and then the request itself has to show it.
-        let keeps_tool_work = record.meta["settings"]["tool_history"].as_bool();
-        // The turn's first request shows what it began with: in a chat
-        // that keeps no tool work, the answers of earlier turns and none
-        // of what their tools returned.
-        let earlier_turns = own
-            .first()
-            .and_then(|first| record.request_messages(first.index))
-            .map_or(0, |began| {
-                let carries_tools = began.iter().any(|m| m.role == MessageRole::Tool);
-                let answers = began
-                    .iter()
-                    .filter(|m| m.role == MessageRole::Assistant)
-                    .count();
-                match keeps_tool_work {
-                    Some(true) => 0,
-                    Some(false) => answers,
-                    None if carries_tools => 0,
-                    None => answers,
-                }
-            });
-        let lost = Lost {
-            noted: !notes.is_empty(),
-            earlier_summary: if summarized.is_empty() {
-                carried.summary
-            } else {
-                None
-            },
-            summarized,
-            left_out: notes.iter().rev().find_map(|note| note.left_out),
-            earlier_turns,
-            cut_outputs,
-            replaced_results,
-            // Each fit counts what it dropped, so a turn's fits add up.
-            dropped_rounds: notes
-                .iter()
-                .filter_map(|note| note.left_out)
-                .map(|left_out| left_out.rounds_dropped)
-                .sum(),
-            shortened_results,
-        };
-
-        let id = turn.to_string();
-        Some(Self {
-            turn: id[id.len().saturating_sub(SHORT_ID)..].to_string(),
-            request: own.len(),
-            lost,
-            room: last
-                .context
-                .and_then(|note| note.history_tokens.zip(note.history_room)),
-            carried,
-            summary,
-        })
+/// The summary the model reads, for `/context summary`.
+pub(crate) fn summary_lines(context: &ContextFigures) -> Vec<Line> {
+    match &context.summary {
+        Some(summary) => std::iter::once(Line::plain(
+            "  The model reads this in place of the older messages:",
+        ))
+        .chain(std::iter::once(Line::new()))
+        .chain(
+            summary
+                .lines()
+                .map(|line| Line::dim(format!("    {}", super::text::printable(line)))),
+        )
+        .collect(),
+        None => vec![Line::dim(
+            "  The last request held no summary: no older messages were replaced by one.",
+        )],
     }
+}
 
-    /// The summary the model reads, for `/context summary`.
-    pub(crate) fn summary_lines(&self) -> Vec<Line> {
-        match &self.summary {
-            Some(summary) => std::iter::once(Line::plain(
-                "  The model reads this in place of the older messages:",
-            ))
-            .chain(std::iter::once(Line::new()))
-            .chain(
-                summary
-                    .lines()
-                    .map(|line| Line::dim(format!("    {}", super::text::printable(line)))),
-            )
-            .collect(),
-            None => vec![Line::dim(
-                "  The last request held no summary: no older messages were replaced by one.",
-            )],
-        }
-    }
-
-    /// The screen `/context` prints.
-    pub(crate) fn lines(&self) -> Vec<Line> {
-        let mut lines = vec![Line::plain("  What the model no longer has")];
-        lines.extend(self.lost.lines());
-        if self.summary.is_some() {
-            lines.push(
-                Line::dim("    ")
-                    .with(Tone::Accent, "/context summary")
-                    .with(
-                        Tone::Dim,
-                        " shows the summary the model reads in their place",
-                    ),
-            );
-        }
-        lines.push(Line::new());
-
-        let heading = "  What the last request carried";
+/// The screen `/context` prints.
+pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
+    let mut lines = vec![Line::plain("  What the model no longer has")];
+    lines.extend(lost(&context.lost));
+    if context.summary.is_some() {
         lines.push(
-            Line::plain(heading).with(Tone::Dim, format!("{:>1$}", "about", TABLE - heading.len())),
+            Line::dim("    ")
+                .with(Tone::Accent, "/context summary")
+                .with(
+                    Tone::Dim,
+                    " shows the summary the model reads in their place",
+                ),
         );
-        let carried = &self.carried;
-        let mut part = |label: String, tokens: u64| {
-            lines.push(table_row(&label, &count(tokens), Tone::Dim));
-        };
-        if carried.instructions.0 > 0 {
-            part(
-                "instructions (system prompt, AGENTS.md, memory)".to_string(),
-                carried.instructions.1,
-            );
-        }
-        if carried.tools.0 > 0 {
-            part(many(carried.tools.0, "tool definition"), carried.tools.1);
-        }
-        if let Some(tokens) = carried.summary {
-            part("summary of older messages".to_string(), tokens);
-        }
-        if let Some(tokens) = carried.kept_requests {
-            part(
-                "your earlier messages, kept from what was left out".to_string(),
-                tokens,
-            );
-        }
-        part(many(carried.messages.0, "message"), carried.messages.1);
-        if carried.tool_results.0 > 0 {
-            part(
-                many(carried.tool_results.0, "tool result"),
-                carried.tool_results.1,
-            );
-        }
-        lines.push(match carried.counted {
-            Some(counted) => table_row(
-                "total, counted by the provider",
-                &count(counted),
-                Tone::Plain,
-            ),
-            None => table_row("total", "not reported by the provider", Tone::Dim),
-        });
-        lines.push(Line::new());
-
-        let which = format!("request {} of turn …{}", self.request, self.turn);
-        lines.push(Line::dim(match self.room {
-            Some((used, room)) if used >= room => format!(
-                "  the history filled the {} tokens there is room for · {which}",
-                count(room)
-            ),
-            Some((used, room)) => format!(
-                "  {}% of the {} tokens there is room for · {which}",
-                used.saturating_mul(100) / room,
-                count(room)
-            ),
-            None => format!("  the model's window is not known · {which}"),
-        }));
-        lines.push(Line::dim(
-            "  only the total is counted by the provider; the parts are estimates",
-        ));
-        lines
     }
+    lines.push(Line::new());
+
+    let heading = "  What the last request carried";
+    lines.push(
+        Line::plain(heading).with(Tone::Dim, format!("{:>1$}", "about", TABLE - heading.len())),
+    );
+    let carried = &context.carried;
+    let mut part = |label: String, tokens: u64| {
+        lines.push(table_row(&label, &count(tokens), Tone::Dim));
+    };
+    if carried.instructions.count > 0 {
+        part(
+            "instructions (system prompt, AGENTS.md, memory)".to_string(),
+            carried.instructions.tokens,
+        );
+    }
+    if carried.tools.count > 0 {
+        part(
+            many(carried.tools.count, "tool definition"),
+            carried.tools.tokens,
+        );
+    }
+    if let Some(tokens) = carried.summary {
+        part("summary of older messages".to_string(), tokens);
+    }
+    if let Some(tokens) = carried.kept_requests {
+        part(
+            "your earlier messages, kept from what was left out".to_string(),
+            tokens,
+        );
+    }
+    part(
+        many(carried.messages.count, "message"),
+        carried.messages.tokens,
+    );
+    if carried.tool_results.count > 0 {
+        part(
+            many(carried.tool_results.count, "tool result"),
+            carried.tool_results.tokens,
+        );
+    }
+    lines.push(match carried.counted {
+        Some(counted) => table_row(
+            "total, counted by the provider",
+            &count(counted),
+            Tone::Plain,
+        ),
+        None => table_row("total", "not reported by the provider", Tone::Dim),
+    });
+    lines.push(Line::new());
+
+    let which = {
+        let turn = context.turn.to_string();
+        let end = &turn[turn.len().saturating_sub(SHORT_ID)..];
+        format!("request {} of turn …{end}", context.request)
+    };
+    lines.push(Line::dim(match context.room {
+        Some(HistoryRoom {
+            used,
+            available: room,
+            ..
+        }) if used >= room => format!(
+            "  the history filled the {} tokens there is room for · {which}",
+            count(room)
+        ),
+        Some(HistoryRoom {
+            used,
+            available: room,
+            ..
+        }) => format!(
+            "  {}% of the {} tokens there is room for · {which}",
+            used.saturating_mul(100) / room,
+            count(room)
+        ),
+        None => format!("  the model's window is not known · {which}"),
+    }));
+    lines.push(Line::dim(
+        "  only the total is counted by the provider; the parts are estimates",
+    ));
+    lines
 }
 
-impl Lost {
-    fn lines(&self) -> Vec<Line> {
-        let mut lines = Vec::new();
-        let mut lost = |what: String, said: String, tone| {
-            let mut line = Line::of(tone, format!("    {what:<15} "));
-            line.push(Tone::Dim, said);
-            lines.push(line);
-        };
-        if self.summarized.is_empty() {
-            match self.earlier_summary {
-                Some(tokens) => lost(
-                    "older messages".to_string(),
-                    format!(
-                        "replaced by a summary in an earlier turn, {} tokens",
-                        count(tokens)
-                    ),
-                    Tone::Strong,
-                ),
-                None if self.noted => lost(
-                    "nothing".to_string(),
-                    "replaced by a summary".to_string(),
-                    Tone::Dim,
-                ),
-                None => {}
-            }
-        }
-        for summarized in &self.summarized {
-            lost(
-                many(summarized.messages as usize, "message"),
+/// What the model no longer has, a row for each thing.
+fn lost(from: &ContextLost) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut lost = |what: String, said: String, tone| {
+        let mut line = Line::of(tone, format!("    {what:<15} "));
+        line.push(Tone::Dim, said);
+        lines.push(line);
+    };
+    if from.summarized.is_empty() {
+        match from.earlier_summary {
+            Some(tokens) => lost(
+                "older messages".to_string(),
                 format!(
-                    "replaced by a summary in this turn, {} → {} tokens",
-                    count(summarized.tokens_before),
-                    count(summarized.tokens_after)
-                ),
-                Tone::Strong,
-            );
-        }
-        match self.left_out {
-            // The counts can be equal: a note of what was left out takes
-            // the place of a message.
-            Some(left_out) => lost(
-                match left_out
-                    .messages_before
-                    .saturating_sub(left_out.messages_after)
-                {
-                    0 => "older parts".to_string(),
-                    fewer => many(fewer as usize, "message"),
-                },
-                format!(
-                    "left out: {} tokens of history, room for {}",
-                    count(left_out.tokens_before),
-                    count(left_out.tokens_available)
+                    "replaced by a summary in an earlier turn, {} tokens",
+                    count(tokens)
                 ),
                 Tone::Strong,
             ),
-            None if self.noted => lost(
+            None if from.known => lost(
                 "nothing".to_string(),
-                "left out for lack of room".to_string(),
+                "replaced by a summary".to_string(),
                 Tone::Dim,
             ),
             None => {}
         }
-        if self.cut_outputs > 0 {
-            lost(
-                many(self.cut_outputs, "command"),
-                "output cut at 1 MB before the model saw it".to_string(),
-                Tone::Strong,
-            );
-        }
-        if self.dropped_rounds > 0 {
-            lost(
-                many(self.dropped_rounds as usize, "tool round"),
-                "dropped whole in this turn: calls and results".to_string(),
-                Tone::Strong,
-            );
-        }
-        if self.replaced_results > 0 {
-            lost(
-                many(self.replaced_results, "tool result"),
-                "replaced by a note that the output was dropped; calls kept".to_string(),
-                Tone::Strong,
-            );
-        }
-        if self.shortened_results > 0 {
-            lost(
-                many(self.shortened_results, "tool result"),
-                "cut to fit: only the start and the end are kept".to_string(),
-                Tone::Strong,
-            );
-        }
-        if self.earlier_turns > 0 {
-            lost(
-                "tool results".to_string(),
-                format!(
-                    "of {}: answers only, tool history is off",
-                    many(self.earlier_turns, "earlier turn")
-                ),
-                Tone::Plain,
-            );
-        }
-        if !self.noted {
-            lines.push(Line::dim(
-                "    Whether messages were summarized or left out is not known for this turn:",
-            ));
-            lines.push(Line::dim(
-                "    the model's window is not known, or the record is from an older version.",
-            ));
-        }
-        lines
     }
-}
-
-fn add(part: &mut (usize, u64), tokens: u64) {
-    part.0 += 1;
-    part.1 += tokens;
+    for summarized in &from.summarized {
+        lost(
+            many(summarized.messages as usize, "message"),
+            format!(
+                "replaced by a summary in this turn, {} → {} tokens",
+                count(summarized.tokens_before),
+                count(summarized.tokens_after)
+            ),
+            Tone::Strong,
+        );
+    }
+    match from.left_out {
+        // The counts can be equal: a note of what was left out takes
+        // the place of a message.
+        Some(left_out) => lost(
+            match left_out
+                .messages_before
+                .saturating_sub(left_out.messages_after)
+            {
+                0 => "older parts".to_string(),
+                fewer => many(fewer as usize, "message"),
+            },
+            format!(
+                "left out: {} tokens of history, room for {}",
+                count(left_out.tokens_before),
+                count(left_out.tokens_available)
+            ),
+            Tone::Strong,
+        ),
+        None if from.known => lost(
+            "nothing".to_string(),
+            "left out for lack of room".to_string(),
+            Tone::Dim,
+        ),
+        None => {}
+    }
+    if from.cut_outputs > 0 {
+        lost(
+            many(from.cut_outputs, "command"),
+            "output cut at 1 MB before the model saw it".to_string(),
+            Tone::Strong,
+        );
+    }
+    if from.dropped_rounds > 0 {
+        lost(
+            many(from.dropped_rounds as usize, "tool round"),
+            "dropped whole in this turn: calls and results".to_string(),
+            Tone::Strong,
+        );
+    }
+    if from.replaced_results > 0 {
+        lost(
+            many(from.replaced_results, "tool result"),
+            "replaced by a note that the output was dropped; calls kept".to_string(),
+            Tone::Strong,
+        );
+    }
+    if from.shortened_results > 0 {
+        lost(
+            many(from.shortened_results, "tool result"),
+            "cut to fit: only the start and the end are kept".to_string(),
+            Tone::Strong,
+        );
+    }
+    if from.turns_without_tool_work > 0 {
+        lost(
+            "tool results".to_string(),
+            format!(
+                "of {}: answers only, tool history is off",
+                many(from.turns_without_tool_work, "earlier turn")
+            ),
+            Tone::Plain,
+        );
+    }
+    if !from.known {
+        lines.push(Line::dim(
+            "    Whether messages were summarized or left out is not known for this turn:",
+        ));
+        lines.push(Line::dim(
+            "    the model's window is not known, or the record is from an older version.",
+        ));
+    }
+    lines
 }
 
 /// `1 message`, `14 messages`.
@@ -451,8 +257,12 @@ fn table_row(label: &str, figure: &str, tone: Tone) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{StopReason, Usage};
-    use crate::record::RoundContext;
+    use crate::memory::{
+        COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE, OVERSIZED_TOOL_RESULT_PLACEHOLDER,
+    };
+    use crate::messages::{Message, StopReason, Usage};
+    use crate::record::{RoundContext, RoundRecord, RunRecord};
+    use crate::types::TurnId;
 
     fn round(index: usize, carried: usize, added: Vec<Message>) -> RoundRecord {
         serde_json::from_value(serde_json::json!({
@@ -526,8 +336,9 @@ mod tests {
         first.usage.input_tokens = 300;
         first.usage.cache_read_tokens = 200;
 
-        let context = Context::of(&turn(), &record(vec![first])).expect("a request was made");
-        let shown = text(&context.lines());
+        let context =
+            ContextFigures::of(&turn(), &record(vec![first])).expect("a request was made");
+        let shown = text(&lines(&context));
 
         assert!(shown
             .iter()
@@ -559,7 +370,6 @@ mod tests {
             "line 1{}line 900",
             crate::memory::shortened_result_notice(40_000)
         );
-        assert!(shortened.contains(SHORTENED_RESULT));
 
         let mut first = round(
             0,
@@ -595,7 +405,9 @@ mod tests {
         let mut record = record(vec![first, second]);
         record.meta = serde_json::json!({"settings": {"tool_history": true}});
 
-        let shown = text(&Context::of(&turn(), &record).expect("a request").lines());
+        let shown = text(&lines(
+            &ContextFigures::of(&turn(), &record).expect("a request"),
+        ));
         assert!(
             shown
                 .iter()
@@ -638,7 +450,9 @@ mod tests {
         let shown = |tool_history: bool| {
             let mut record = began();
             record.meta = serde_json::json!({"settings": {"tool_history": tool_history}});
-            text(&Context::of(&turn(), &record).expect("a request").lines())
+            text(&lines(
+                &ContextFigures::of(&turn(), &record).expect("a request"),
+            ))
         };
         assert!(shown(false)
             .iter()
@@ -681,8 +495,8 @@ mod tests {
         }));
 
         let context =
-            Context::of(&turn(), &record(vec![first, second])).expect("a request was made");
-        let shown = text(&context.lines());
+            ContextFigures::of(&turn(), &record(vec![first, second])).expect("a request was made");
+        let shown = text(&lines(&context));
 
         assert_eq!(shown[0].trim(), "What the model no longer has");
         assert!(shown[1].contains("14 messages"), "{shown:#?}");
@@ -702,26 +516,26 @@ mod tests {
             .iter()
             .any(|l| l.contains("not reported by the provider")));
 
-        let read = text(&context.summary_lines());
+        let read = text(&summary_lines(&context));
         assert!(read.iter().any(|l| l.contains("a CSV of 45 logs")));
     }
 
     #[test]
     fn a_record_without_the_loops_notes_says_what_is_not_known() {
         let only = round(0, 0, vec![Message::user("hello")]);
-        let context = Context::of(&turn(), &record(vec![only])).expect("a request was made");
-        let shown = text(&context.lines());
+        let context = ContextFigures::of(&turn(), &record(vec![only])).expect("a request was made");
+        let shown = text(&lines(&context));
 
         assert!(shown
             .iter()
             .any(|l| l.contains("is not known for this turn")));
         assert!(!shown.iter().any(|l| l.contains("nothing")));
         assert!(shown.iter().any(|l| l.contains("window is not known")));
-        assert!(text(&context.summary_lines())[0].contains("held no summary"));
+        assert!(text(&summary_lines(&context))[0].contains("held no summary"));
     }
 
     #[test]
     fn a_turn_that_asked_no_model_has_no_context_to_show() {
-        assert_eq!(Context::of(&turn(), &record(Vec::new())), None);
+        assert_eq!(ContextFigures::of(&turn(), &record(Vec::new())), None);
     }
 }

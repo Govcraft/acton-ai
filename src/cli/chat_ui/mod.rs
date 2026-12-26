@@ -154,7 +154,7 @@ pub struct PersistCtx<'a> {
     pub secrets: &'a [String],
     /// The secrets the run gets while it runs, such as a sign-in token it
     /// has renewed. Read when a turn's tool work is stored.
-    pub(in crate::cli) live: Option<crate::cli::runtime::LiveSecrets>,
+    pub(in crate::cli) live: Option<crate::record::writer::LiveSecrets>,
 }
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as

@@ -153,3 +153,13 @@ New: `acton_ai::first_model` says what a machine has that can serve a model, ask
 ## Turns that report to an actor
 
 New, and nothing to change: the actor named with `report_to` is also sent a `RoundStarted` for each request to the model and one `TurnSettled` when nothing of the turn runs any more, and `ToolEnded::output` holds what the tool returned, not redacted. See [Report a turn to an actor](/docs/conversation-management#report-a-turn-to-an-actor).
+
+## What a turn took
+
+New in `acton_ai::record`, each read from a turn's `RunRecord` as plain data, so an application shows it in its own words:
+
+- `TurnReceipt`: the models that answered, the tool calls with who decided them, the tokens, the cost and the web pages the turn drew on.
+- `ContextFigures`: how full the model's window was, what the last request carried and what the model no longer has.
+- `Setup`: the system prompt, tools, model, sampling and answer format a turn was made with, named by one code. `Setup::changed_since` says which of them differ from an earlier turn.
+
+`UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.

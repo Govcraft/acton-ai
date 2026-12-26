@@ -29,7 +29,7 @@ use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::run_record::{ChatRecords, ChatTurnEnd};
-use crate::cli::setup::{self, Setup};
+use crate::cli::setup;
 use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
@@ -41,6 +41,7 @@ use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
 };
+use crate::record::{ContextFigures, Setup};
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
@@ -50,7 +51,7 @@ use crate::types::TurnId;
 use super::ansi::line_of;
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
-use super::receipt::{Brief, PlanUse, Plans, Receipt, Spend};
+use super::receipt::{Brief, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, TICK};
 use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
@@ -1113,11 +1114,10 @@ impl Chat<'_> {
                     // message's.
                     if carried.receipt.is_none() {
                         if let Some(records) = &self.records {
-                            carried.receipt =
-                                records.last_record().await.map(|(turn, record, file)| {
-                                    Receipt::of(&turn, &record, Ok(file))
-                                        .set_up(&Setup::of_record(&record))
-                                });
+                            carried.receipt = records
+                                .last_record()
+                                .await
+                                .map(|(turn, record, file)| Receipt::of(&turn, &record, Ok(file)));
                         }
                     }
                     let lines = match &carried.receipt {
@@ -1357,10 +1357,7 @@ impl Chat<'_> {
                 // has been drawn: the screen does not wait on the disk.
                 match recording.take(&meta).await {
                     Ok(taken) => (
-                        Some(
-                            Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))
-                                .set_up(&taken.setups),
-                        ),
+                        Some(Receipt::of(&turn, &taken.record, Ok(records.file(&turn)))),
                         Some(taken),
                     ),
                     Err(error) => (Some(Receipt::unrecorded(&turn, error.to_string())), None),
@@ -1406,7 +1403,7 @@ impl Chat<'_> {
                 brief: receipt.as_ref().map(Receipt::brief),
                 spend: self.spend().await,
                 plans: self.plans().await,
-                setup: setups.first().map(Setup::short),
+                setup: setups.first().map(|setup| setup.id().short()),
                 notes,
                 sources,
             })
@@ -1695,14 +1692,14 @@ impl Chat<'_> {
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let Some(context) = super::context::Context::of(&turn, &record) else {
+        let Some(context) = ContextFigures::of(&turn, &record) else {
             return vec![Line::dim(
                 "  The last turn asked no model, so nothing was sent.",
             )];
         };
         match rest {
-            "" => context.lines(),
-            "summary" => context.summary_lines(),
+            "" => super::context::lines(&context),
+            "summary" => super::context::summary_lines(&context),
             other => vec![refused(format!(
                 "/context takes nothing or `summary`, not `{other}`."
             ))],
@@ -2126,7 +2123,7 @@ impl Chat<'_> {
             return Plans::new();
         }
         match self.ai.usage().await {
-            Ok(usage) => PlanUse::of(&usage, plans),
+            Ok(usage) => usage.plan_use(plans),
             Err(_) => Plans::new(),
         }
     }
