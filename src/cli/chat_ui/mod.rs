@@ -91,6 +91,9 @@ struct ChatUiActor {
     /// Whether this turn's "Assistant:" label is on screen. It is printed
     /// with the first token, so a turn without text leaves no orphan label.
     label_printed: bool,
+    /// The answer as it arrives, read for what a model must not send a
+    /// terminal.
+    answer: ansi::Unstyled,
 }
 
 impl ChatUiActor {
@@ -215,7 +218,7 @@ pub fn safety_in_short(sandboxed: bool, approval: crate::config::ApprovalMode) -
 /// code fences, and says it cannot show colour. One that takes its reader
 /// to have seen all of a command's output says "as shown above" about
 /// lines the screen left out. It is told only when it is true: see
-/// [`formats_answers`].
+/// [`screen_note`].
 pub const SCREEN_NOTE: &str = "\
 DISPLAY: Your answers appear in a terminal that formats Markdown: headings, lists, tables, and \
 code blocks, colored by language when the fence names one. A shell command's output is shown in \
@@ -223,11 +226,31 @@ its own colors, but when it has more than 5 lines the person sees only its first
 lines until they press Ctrl+O: put what they must see in your answer. If asked for colored text, write ANSI color codes \
 in a code block; never put them in ordinary code.";
 
-/// Whether an interactive chat in this terminal formats what the model
-/// writes: the pinned screen, with colours on.
+/// What a model is told about the pinned screen when colours are off.
+/// Its answers are shown as written there, and a command's output is cut
+/// short all the same.
+pub const PLAIN_SCREEN_NOTE: &str = "\
+DISPLAY: Your answers appear in a terminal as plain text, exactly as you write them, without \
+colors. When a shell command's output has more than 5 lines the person sees only its first and \
+last lines until they press Ctrl+O: put what they must see in your answer.";
+
+/// What to tell the model about the screen an interactive chat is on, when
+/// there is something to tell: nothing for the line prompt, which shows a
+/// command's output in its own way.
 #[must_use]
-pub fn formats_answers() -> bool {
-    live::usable() && crate::cli::output::OutputWriter::use_colors()
+pub fn screen_note() -> Option<&'static str> {
+    note_for(
+        live::usable(),
+        crate::cli::output::OutputWriter::use_colors(),
+    )
+}
+
+fn note_for(pinned: bool, colors: bool) -> Option<&'static str> {
+    match (pinned, colors) {
+        (true, true) => Some(SCREEN_NOTE),
+        (true, false) => Some(PLAIN_SCREEN_NOTE),
+        (false, _) => None,
+    }
 }
 
 /// Empties the window for an interactive chat to draw on. What was on the
@@ -295,6 +318,7 @@ pub async fn run(
     token_actor.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
         actor.model.muted = false;
         actor.model.label_printed = false;
+        actor.model.answer.end();
         // In streaming mode the first token dismisses it; in render mode it
         // stays up until the turn is over.
         actor.model.spinner = Some(spinner::build("thinking…"));
@@ -325,7 +349,10 @@ pub async fn run(
             actor.model.label_printed = true;
             print!("{label_for_actor}");
         }
-        print!("{}", ctx.message().text);
+        // A model's bytes do not reach the terminal as they are: an
+        // instruction among them could clear the window or rename it.
+        let text = actor.model.answer.take(&ctx.message().text);
+        print!("{text}");
         std::io::stdout().flush().ok();
     });
 
@@ -771,7 +798,7 @@ async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, 
                 print!("{}", ctx.theme.assistant_label);
                 std::io::stdout().flush().ok();
                 println!();
-                render::render_to_stdout(&response.text);
+                render::render_to_stdout(&ansi::plain(&response.text));
             } else {
                 println!();
             }
@@ -1031,5 +1058,17 @@ mod tests {
         let got = preview(&long, 10);
         assert_eq!(got.chars().count(), 11); // 10 chars + ellipsis
         assert!(got.ends_with('…'));
+    }
+    #[test]
+    fn the_model_is_told_about_the_screen_it_is_shown_on() {
+        assert_eq!(note_for(true, true), Some(SCREEN_NOTE));
+        // With colours off the answers are shown as written, and a
+        // command's output is still cut short.
+        let plain = note_for(true, false).expect("a note");
+        assert!(plain.contains("plain text"));
+        assert!(!plain.contains("Markdown"));
+        // The line prompt shows a command's output in its own way.
+        assert_eq!(note_for(false, true), None);
+        assert_eq!(note_for(false, false), None);
     }
 }
