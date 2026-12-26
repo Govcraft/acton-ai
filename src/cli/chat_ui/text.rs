@@ -159,6 +159,13 @@ impl Line {
         self.0.iter().map(|span| width(&span.text)).sum()
     }
 
+    /// Whether the line is an address and nothing else. Such a line is
+    /// left for the terminal to wrap: cut into rows by us, with their
+    /// indent, it could be neither copied nor clicked.
+    pub(crate) fn is_address(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|span| span.tone == Tone::Link)
+    }
+
     /// The line's text with no styling.
     pub(crate) fn text(&self) -> String {
         self.0.iter().map(|span| span.text.as_str()).collect()

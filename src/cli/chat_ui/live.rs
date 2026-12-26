@@ -1077,6 +1077,21 @@ impl Chat<'_> {
                     self.say(lines).await;
                     Next::Go
                 }
+                slash::SlashAction::Login => {
+                    let mut leaving = false;
+                    let lines = self.login(heard, &mut leaving).await;
+                    self.say(lines).await;
+                    if leaving {
+                        Next::Leave
+                    } else {
+                        Next::Go
+                    }
+                }
+                slash::SlashAction::Logout => {
+                    let lines = self.logout().await;
+                    self.say(lines).await;
+                    Next::Go
+                }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
                     self.say(vec![Line::plain("  ")
@@ -1814,6 +1829,153 @@ impl Chat<'_> {
         }
     }
 
+    /// `/login`: signs the person in with ChatGPT without leaving the
+    /// chat. The browser is theirs, so this waits for them, and Esc gives
+    /// the attempt up.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    async fn login(&self, heard: &mut mpsc::Receiver<Signal>, leaving: &mut bool) -> Vec<Line> {
+        use crate::chatgpt::ChatGptErrorKind as Kind;
+
+        let Some(chatgpt) = self.ai.chatgpt() else {
+            return vec![no_plan_here()];
+        };
+        if let Ok(status) = chatgpt.status().await {
+            if status.can_use_plan() {
+                let who = status
+                    .account
+                    .and_then(|account| account.email)
+                    .unwrap_or_else(|| "your ChatGPT account".to_string());
+                return vec![Line::dim(format!("  Already signed in as {who}. "))
+                    .with(Tone::Accent, "/logout")
+                    .with(Tone::Dim, " signs out.")];
+            }
+        }
+        let sign_in = match chatgpt.begin_sign_in().await {
+            Ok(sign_in) => sign_in,
+            Err(error) => return vec![refused(format!("The sign-in could not start: {error}"))],
+        };
+        // The address goes to the screen and nowhere else: it is not
+        // logged, because it names the account by its email.
+        // `ACTON_AI_NO_BROWSER` is `login --no-browser` for the chat: for
+        // a machine reached over SSH, whose browser is elsewhere.
+        let opened = std::env::var_os("ACTON_AI_NO_BROWSER").is_none()
+            && crate::cli::commands::login::open_browser(sign_in.url());
+        self.say(vec![
+            Line::of(Tone::Strong, "  Continue with ChatGPT"),
+            Line::dim(if opened {
+                "  Your browser is opening OpenAI's sign-in page. If it does not, open this \
+                 address:"
+            } else {
+                "  Open this address in a browser on this machine to sign in:"
+            }),
+            // On a row of its own and as an address, so that it reaches
+            // the terminal in one piece and can be copied or clicked.
+            Line::of(Tone::Link, sign_in.url()),
+            Line::dim("  Waiting for you to finish in the browser. Esc cancels."),
+        ])
+        .await;
+
+        // From here Esc gives the sign-in up, and does not leave the chat.
+        self.screen.send(Working).await;
+        let cancel = sign_in.canceller();
+        let finished = sign_in.finished();
+        tokio::pin!(finished);
+        let mut stopping = false;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut finished => break outcome,
+                signal = heard.recv(), if !stopping => match signal {
+                    Some(Signal::Interrupt) => {
+                        stopping = true;
+                        cancel.cancel().await;
+                    }
+                    Some(Signal::Quit) | None => {
+                        stopping = true;
+                        *leaving = true;
+                        cancel.cancel().await;
+                    }
+                    // The screen holds messages back until the loop is
+                    // ready, so none is lost here.
+                    Some(Signal::Submit(_)) => {}
+                },
+            }
+        };
+        match outcome {
+            Ok(account) if !account.plan_enabled => vec![refused(
+                "You are signed in, but the sign-in does not include permission to use your \
+                 ChatGPT plan. /login again and allow it."
+                    .to_string(),
+            )],
+            Ok(account) => {
+                chatgpt.mark_welcomed().await;
+                let who = account.email.as_deref().unwrap_or("your ChatGPT account");
+                vec![
+                    Line::plain("  ")
+                        .with(Tone::Good, "✓ ")
+                        .with(Tone::Plain, format!("Signed in as {who}.")),
+                    Line::dim(format!(
+                        "    Requests on your plan count against its limits: {}",
+                        crate::chatgpt::CHATGPT_USAGE_URL
+                    )),
+                ]
+            }
+            Err(error) => vec![match &error.kind {
+                Kind::Cancelled => Line::dim("  The sign-in was cancelled. Nobody is signed in."),
+                Kind::Declined => {
+                    refused("You declined in the browser, so nobody is signed in.".to_string())
+                }
+                Kind::TimedOut => refused(
+                    "Nobody finished the sign-in in the browser within five minutes, so nobody \
+                     is signed in. /login starts again."
+                        .to_string(),
+                ),
+                _ => refused(format!("The sign-in did not finish: {error}")),
+            }],
+        }
+    }
+
+    /// `/logout`: ends the sign-in on this machine and at OpenAI.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    async fn logout(&self) -> Vec<Line> {
+        let Some(chatgpt) = self.ai.chatgpt() else {
+            return vec![no_plan_here()];
+        };
+        let out = match chatgpt.sign_out().await {
+            Ok(out) => out,
+            Err(error) => return vec![refused(format!("Signing out failed: {error}"))],
+        };
+        if !out.was_signed_in {
+            return vec![Line::dim("  Nobody was signed in with ChatGPT.")];
+        }
+        let mut lines = vec![if out.revoked {
+            Line::plain("  ").with(Tone::Good, "✓ ").with(
+                Tone::Plain,
+                "Signed out of ChatGPT. The sign-in is removed from this machine.",
+            )
+        } else {
+            Line::plain(
+                "  Signed out on this machine. OpenAI did not confirm that the session is over \
+                 on its side: you can disconnect acton-ai in your ChatGPT settings.",
+            )
+        }];
+        lines.push(
+            Line::dim("    A provider on your plan cannot answer until you ")
+                .with(Tone::Accent, "/login")
+                .with(Tone::Dim, " again."),
+        );
+        lines
+    }
+
+    #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+    async fn login(&self, _: &mut mpsc::Receiver<Signal>, _: &mut bool) -> Vec<Line> {
+        vec![no_plan_here()]
+    }
+
+    #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+    async fn logout(&self) -> Vec<Line> {
+        vec![no_plan_here()]
+    }
+
     /// What has been spent, for the status row.
     ///
     /// Against a cap, it is what the cap counts. Without one, it is what
@@ -1840,6 +2002,17 @@ impl Chat<'_> {
             Err(_) => Plans::new(),
         }
     }
+}
+
+/// What `/login` and `/logout` say in a chat none of whose providers is a
+/// ChatGPT plan: the sign-in is for those, and the command that adds one is
+/// outside the chat.
+fn no_plan_here() -> Line {
+    Line::dim(format!(
+        "  No provider of this chat uses a ChatGPT plan. Leave the chat and run `{} login \
+         chatgpt`: it signs you in and adds one to your config.",
+        crate::cli::program_name()
+    ))
 }
 
 /// A line that says something was not done.
@@ -1887,7 +2060,14 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
         .with(Tone::Strong, failure.to_string())];
-    if let Some(hint) = failure.hint() {
+    if failure.class() == crate::cli::error::FailureClass::SignInRequired {
+        // The chat can do what the hint for a script names a command for.
+        lines.push(
+            Line::plain("    ")
+                .with(Tone::Accent, "/login")
+                .with(Tone::Plain, " signs you in, here."),
+        );
+    } else if let Some(hint) = failure.hint() {
         lines.push(Line::plain("    ").with(Tone::Plain, hint));
     }
     lines.push(

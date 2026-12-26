@@ -315,11 +315,13 @@ impl CliRuntime {
         // A run that would use a ChatGPT plan with nobody signed in stops
         // here, before any work, and says how to sign in. Nothing but
         // `login` opens a browser: a job or an eval has nobody to finish
-        // a sign-in.
+        // a sign-in. A chat with a person at the keyboard starts, says so
+        // and takes `/login`.
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        if chatgpt_providers
-            .iter()
-            .any(|name| name == ai.default_provider_name())
+        if !trust.adjustable
+            && chatgpt_providers
+                .iter()
+                .any(|name| name == ai.default_provider_name())
         {
             if let Some(reason) = chatgpt_not_ready(&ai).await {
                 let provider = ai.default_provider_name().to_string();
@@ -557,7 +559,7 @@ fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInst
 
 /// Why the ChatGPT plan cannot be used right now, or `None` when it can.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
-async fn chatgpt_not_ready(ai: &ActonAI) -> Option<String> {
+pub(crate) async fn chatgpt_not_ready(ai: &ActonAI) -> Option<String> {
     let status = ai.chatgpt()?.status().await.ok()?;
     if status.can_use_plan() {
         return None;

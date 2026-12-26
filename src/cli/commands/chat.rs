@@ -720,10 +720,24 @@ pub async fn execute<'a>(
             }
             // A plan is used up by the request and not by the dollar, which
             // a person watching a spend figure would otherwise not learn.
-            let plan_note = rt.ai.uses_chatgpt_plan(&provider_name).then(|| {
-                "Using your ChatGPT plan: requests count against its limits, which \
-                 https://chatgpt.com/settings/usage shows. They cost no dollars here."
-                    .to_string()
+            let on_plan = rt.ai.uses_chatgpt_plan(&provider_name);
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            let not_ready = if on_plan {
+                crate::cli::runtime::chatgpt_not_ready(&rt.ai).await
+            } else {
+                None
+            };
+            #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+            let not_ready: Option<String> = None;
+            let plan_note = on_plan.then(|| match not_ready {
+                // The chat starts all the same: the person is here, and
+                // signing in is one command away.
+                Some(reason) => format!(
+                    "This chat uses your ChatGPT plan, and {reason}. Type /login to sign in."
+                ),
+                None => "Using your ChatGPT plan: requests count against its limits, which \
+                         https://chatgpt.com/settings/usage shows. They cost no dollars here."
+                    .to_string(),
             });
             for note in [&which_chat_note, &unprotected_note, &moved_note, &plan_note]
                 .into_iter()

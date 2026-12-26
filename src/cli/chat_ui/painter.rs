@@ -145,6 +145,15 @@ impl<W: Write> Painter<W> {
     /// after the first are indented by `hang` columns.
     pub(crate) fn print(&mut self, line: &Line, hang: usize) {
         self.erase();
+        if line.is_address() {
+            // Written in one piece. The terminal breaks it at its edge and
+            // knows that the rows are one line.
+            self.styled(line);
+            self.pending.push_str("\r\n");
+            let rows = line.width().div_ceil(self.width.max(1)).max(1);
+            self.below = self.below.saturating_sub(rows).max(1);
+            return;
+        }
         for row in line.wrap_with_indent(self.width.saturating_sub(1).max(1), hang) {
             self.styled(&row);
             self.pending.push_str("\r\n");
@@ -476,6 +485,42 @@ mod tests {
         );
         assert_eq!(terminal.cursor(), (7, 7));
         assert!(!terminal.parser.screen().hide_cursor());
+    }
+
+    #[test]
+    fn an_address_is_written_in_one_piece_for_the_terminal_to_wrap() {
+        let mut terminal = Terminal::new(10, 20);
+        let rows = ["----", "> ", "----"];
+        terminal.painter.paint(&frame(&rows, Some((1, 2))));
+        terminal.show();
+        // 45 columns in a window of 20: three rows of one line.
+        let address = format!("https://example.com/{}", "a".repeat(25));
+        terminal.painter.print(&Line::plain("  Open this:"), 2);
+        terminal.painter.print(&Line::of(Tone::Link, &address), 2);
+        terminal.painter.paint(&frame(&rows, Some((1, 2))));
+        terminal.show();
+
+        assert_eq!(
+            terminal.rows(),
+            under(
+                3,
+                &[
+                    "  Open this:",
+                    &address[..20],
+                    &address[20..40],
+                    &address[40..],
+                    "----",
+                    "> ",
+                    "----"
+                ]
+            )
+        );
+        // The terminal knows the three rows are one line, which is what
+        // lets it be copied whole.
+        let screen = terminal.parser.screen();
+        assert!(screen.row_wrapped(4) && screen.row_wrapped(5));
+        assert!(!screen.row_wrapped(6));
+        assert_eq!(terminal.cursor(), (8, 2));
     }
 
     #[test]
