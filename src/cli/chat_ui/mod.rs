@@ -44,7 +44,7 @@ use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::SessionTurn;
+use crate::memory::{ConversationCleared, NewsForTurn, SessionTurn, MEMORY_REPLY};
 use crate::messages::{
     LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
 };
@@ -180,9 +180,11 @@ pub struct RunOptions<'a> {
     pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
-    /// Whether the chat has the tools that change project memory. An
-    /// answer that speaks of a change none of them made is then said so.
-    pub memory: bool,
+    /// The chat's [`ProjectMemory`](crate::memory::ProjectMemory), when it
+    /// has the tools that change project memory. The model hears from it of
+    /// changes made elsewhere, and an answer that speaks of a change none
+    /// of the tools made is said so.
+    pub memory: Option<ActorHandle>,
 }
 
 /// Where `/case` keeps cases, and how.
@@ -381,8 +383,7 @@ pub async fn run(
         // nothing it could not show.
         records: _,
         cases: _,
-        // The line prompt adds nothing under an answer.
-        memory: _,
+        memory,
     } = options;
 
     let theme = Theme::resolve();
@@ -607,6 +608,7 @@ pub async fn run(
             theme: &theme,
             render_markdown,
             context_sources: &context_sources,
+            memory: memory.as_ref(),
         };
 
         // Running a command of the person's own needs the screen that
@@ -633,7 +635,7 @@ pub async fn run(
             }
             slash::SlashAction::Help => println!("{}", slash::HELP_TEXT),
             slash::SlashAction::Clear => {
-                conv.clear().await;
+                clear(conv, memory.as_ref()).await;
                 last_user_message = None;
                 // The DB still has historical rows; truncating would be a
                 // destructive surprise. New messages simply start fresh.
@@ -850,6 +852,54 @@ impl Turn<'_> {
     }
 }
 
+/// Empties the conversation. The model then knows its system prompt and
+/// nothing else, so what it heard of memory since is news to it again.
+pub(crate) async fn clear(conv: &Conversation, memory: Option<&ActorHandle>) {
+    conv.clear().await;
+    if let Some(memory) = memory {
+        memory.send(ConversationCleared).await;
+    }
+}
+
+/// Tells the model what changed in the project's memory since it last
+/// heard, ahead of a message about to be sent, and gives the line that says
+/// so to the person.
+///
+/// The model gets it as a note of its own, saved with the session like any
+/// message and marked as something the person did not say. A message sent
+/// again where it stands is the last thing in the conversation, so nothing
+/// is put after it; the news waits for the next one.
+async fn tell_memory_news(
+    conv: &Conversation,
+    memory: Option<&ActorHandle>,
+    sent: Sent<'_>,
+    persist: &Option<PersistCtx<'_>>,
+    cursor: &mut usize,
+) -> Result<Option<String>, ActonAIError> {
+    let Some(memory) = memory.filter(|_| !sent.kept) else {
+        return Ok(None);
+    };
+    let found = match memory.ask_with_timeout(NewsForTurn, MEMORY_REPLY).await {
+        Ok(found) => found.result.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    match found {
+        Ok(None) => Ok(None),
+        Ok(Some(news)) => {
+            let said = crate::cli::project_memory::news(&news);
+            conv.note(news.text).await;
+            conv.sync().await?;
+            flush_new_messages(conv, persist, cursor, Turn::added()).await?;
+            Ok(Some(said))
+        }
+        // The message goes out without the news, which is asked for again
+        // with the next one.
+        Err(error) => Ok(Some(format!(
+            "Memory could not be checked for changes: {error}"
+        ))),
+    }
+}
+
 /// Where the loop goes after a turn.
 enum Next {
     /// Back to the prompt for the next message.
@@ -870,6 +920,9 @@ async fn take_turn(
     persist: &Option<PersistCtx<'_>>,
     cursor: &mut usize,
 ) -> Result<Next, ActonAIError> {
+    if let Some(said) = tell_memory_news(ctx.conv, ctx.memory, sent, persist, cursor).await? {
+        println!("{}{said}{}", ctx.theme.dim_open, ctx.theme.dim_close);
+    }
     let outcome = match send_turn(ctx, sent).await {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -931,6 +984,8 @@ struct TurnContext<'a> {
     theme: &'a Theme,
     render_markdown: bool,
     context_sources: &'a [crate::audit::ContextSource],
+    /// Whom to ask what changed in the project's memory.
+    memory: Option<&'a ActorHandle>,
 }
 
 async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome, ActonAIError> {

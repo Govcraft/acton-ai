@@ -1,4 +1,4 @@
-//! A command's whole output, over the whole window.
+//! A command's whole output, or a whole call, over the whole window.
 //!
 //! Under a command's line the chat shows the start and the end of what it
 //! printed, so that a build or a test run does not push the conversation
@@ -6,6 +6,9 @@
 //! window is given over to the output, which scrolls under the keys a
 //! pager has, and the same key or Esc gives the window back to the chat as
 //! it was.
+//!
+//! A call too long for its approval question is opened the same way, so
+//! that nobody has to allow what they could not read.
 //!
 //! The chat's lines are ordinary lines of the terminal. Once written they
 //! are the terminal's, to scroll, select and search, and the chat cannot
@@ -27,6 +30,9 @@ pub(crate) struct Kept {
     pub title: Line,
     /// All of it, a line to a row.
     pub rows: Vec<Line>,
+    /// The ticket of the question this is the whole call of. `None` for an
+    /// output.
+    pub asked: Option<u64>,
 }
 
 impl Kept {
@@ -65,10 +71,10 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    /// A view of the newest of `kept`.
-    pub(crate) fn newest(kept: &[Kept]) -> Self {
+    /// A view of the one at `at`.
+    pub(crate) fn of(at: usize) -> Self {
         Self {
-            at: kept.len().saturating_sub(1),
+            at,
             ..Self::default()
         }
     }
@@ -78,18 +84,15 @@ impl Viewer {
         self.at
     }
 
-    /// The oldest kept output was let go, and every other is one place
-    /// nearer the start. A view of the one let go shows the next.
-    pub(crate) fn moved_up(&mut self) {
-        match self.at.checked_sub(1) {
-            Some(at) => {
-                self.at = at;
-                self.laid_for = self.laid_for.map(|(_, width)| (at, width));
-            }
-            None => {
-                self.top = 0;
-                self.laid_for = None;
-            }
+    /// The one at `gone` was let go, and every later one is a place nearer
+    /// the start. A view of the one let go shows the next.
+    pub(crate) fn let_go(&mut self, gone: usize) {
+        if gone < self.at {
+            self.at -= 1;
+            self.laid_for = self.laid_for.map(|(_, width)| (self.at, width));
+        } else if gone == self.at {
+            self.top = 0;
+            self.laid_for = None;
         }
     }
 
@@ -163,7 +166,10 @@ impl Viewer {
 
         let mut rows = Vec::with_capacity(height);
         if height >= 3 {
-            let which = if kept.len() > 1 {
+            let asked = kept.get(self.at).is_some_and(|kept| kept.asked.is_some());
+            let which = if asked {
+                "the whole call".to_string()
+            } else if kept.len() > 1 {
                 format!("output {} of {}", self.at + 1, kept.len())
             } else {
                 String::new()
@@ -259,6 +265,7 @@ mod tests {
             rows: (1..=lines)
                 .map(|n| Line::plain(format!("row {n}")))
                 .collect(),
+            asked: None,
         }
     }
 
@@ -273,7 +280,7 @@ mod tests {
     #[test]
     fn the_window_shows_the_title_the_output_and_the_keys() {
         let kept = [kept("bash  ghosts.sh", 30)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         let rows = shown(&mut viewer, &kept, 100, 8);
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0], "bash  ghosts.sh");
@@ -292,7 +299,7 @@ mod tests {
     #[test]
     fn the_keys_of_a_pager_move_through_the_output() {
         let kept = [kept("bash", 30)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         let first = |viewer: &mut Viewer| shown(viewer, &kept, 80, 8)[1].trim().to_string();
         for (code, row) in [
             (KeyCode::Down, "row 2"),
@@ -315,7 +322,7 @@ mod tests {
     #[test]
     fn the_same_key_esc_and_q_close_it_and_p_prints_it() {
         let kept = [kept("bash", 3)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         for closing in [
             key(KeyCode::Esc),
             key(KeyCode::Char('q')),
@@ -333,7 +340,7 @@ mod tests {
     #[test]
     fn the_arrows_turn_to_the_outputs_before_and_after() {
         let kept = [kept("first", 3), kept("second", 3), kept("third", 3)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         let rows = shown(&mut viewer, &kept, 100, 8);
         assert!(rows[0].starts_with("third"), "{rows:?}");
         assert!(rows[0].ends_with("output 3 of 3"), "{rows:?}");
@@ -356,8 +363,9 @@ mod tests {
                 Line::new(),
                 Line::plain("end"),
             ],
+            asked: None,
         }];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         let rows = shown(&mut viewer, &kept, 23, 8);
         assert_eq!(
             rows[1..5],
@@ -372,7 +380,7 @@ mod tests {
     fn every_row_fits_the_window_whatever_its_size() {
         let kept = [kept("bash  a-very-long-command --with --many --flags", 40)];
         for (width, height) in [(100, 30), (40, 10), (12, 4), (5, 3), (3, 2), (1, 1)] {
-            let mut viewer = Viewer::newest(&kept);
+            let mut viewer = Viewer::of(kept.len() - 1);
             let rows = viewer.rows(&kept, width, height);
             assert_eq!(rows.len(), height, "{width}x{height}");
             for row in rows {
@@ -384,7 +392,7 @@ mod tests {
     #[test]
     fn a_window_made_taller_does_not_leave_the_end_of_the_output_behind() {
         let kept = [kept("bash", 30)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         viewer.key(key(KeyCode::End), &kept, 80, 8);
         let rows = shown(&mut viewer, &kept, 80, 20);
         assert_eq!(rows[1], "  row 13");
@@ -393,7 +401,7 @@ mod tests {
     #[test]
     fn a_narrow_window_names_the_keys_it_has_room_for() {
         let kept = [kept("bash", 30)];
-        let mut viewer = Viewer::newest(&kept);
+        let mut viewer = Viewer::of(kept.len() - 1);
         let rows = shown(&mut viewer, &kept, 46, 8);
         assert_eq!(rows[7], "  esc close · ↑↓ scroll       lines 1–6 of 30");
         assert_eq!(super::super::text::width(&rows[7]), 45);
