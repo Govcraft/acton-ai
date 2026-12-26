@@ -90,7 +90,9 @@ use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
 use turn::Prepared;
-pub(crate) use turn::{no_turns_open, nothing_left_open, quiesce, start_turns};
+pub(crate) use turn::{
+    no_turns_open, nothing_left_open, quiesce, start_turns, tell_when_settled, Stopped,
+};
 
 /// Where a turn's tokens collect when it was asked to keep them.
 pub(crate) type Heard = tokio::sync::mpsc::UnboundedReceiver<String>;
@@ -1763,7 +1765,9 @@ impl PromptBuilder {
     ///
     /// For an actor, which cannot wait for an answer inside a handler. The
     /// turn sends that actor a [`StreamToken`] for each token and one
-    /// [`TurnEnded`] when it is over, after the last token. To stop it,
+    /// [`TurnEnded`] when it is over, after the last token, and
+    /// [`TurnSettled`](crate::conversation::TurnSettled) once nothing of it
+    /// runs any more. To stop it,
     /// broadcast [`CancelTurn`](crate::messages::CancelTurn) with the id, or
     /// call [`ActonAI::cancel_turn`]. A cancel sent any time after this
     /// returns reaches the turn, however little of it has started.
@@ -1801,10 +1805,12 @@ impl PromptBuilder {
         }
         let turn_id = self.turn_id.get_or_insert_with(TurnId::new).clone();
         let turns = self.runtime.inner.turns.clone();
+        let stopped = self.runtime.inner.turns_stopped.clone();
         let (turn, mut heard) = self.hearing();
         let listener = turn.hand_over().await?;
 
         let ended = turn_id.clone();
+        let supervisor = turns.clone();
         let report = async move {
             let result = AssertUnwindSafe(listener.listen())
                 .catch_unwind()
@@ -1816,8 +1822,10 @@ impl PromptBuilder {
                     )))
                 })
                 .map(|(response, _)| response);
+            let settling = ended.clone();
             let ended = TurnEnded::new(ended, result).with_partial(streamed(&mut heard));
             receiver.send(ended).await;
+            tell_when_settled(&supervisor, &stopped, settling, &receiver).await;
         };
         // Tracked by the supervisor, which ends every turn before it stops,
         // so this never outlives the runtime.

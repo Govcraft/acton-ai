@@ -218,13 +218,22 @@ fn step(
     advance(dialogue);
     let due = dialogue.apply_waiting(&handle);
     let reports = std::mem::take(&mut dialogue.reports);
+    let inner = dialogue.runtime.inner.clone();
     if due.is_empty() && reports.is_empty() {
         return Reply::ready();
     }
     Reply::pending(async move {
         // In the order the turns ended. The history already holds them.
         for (receiver, ended) in reports {
+            let turn_id = ended.turn_id.clone();
             receiver.send(ended).await;
+            crate::prompt::tell_when_settled(
+                &inner.turns,
+                &inner.turns_stopped,
+                turn_id,
+                &receiver,
+            )
+            .await;
         }
         join_all(due.iter().map(|asker| asker.send(Settled))).await;
     })
