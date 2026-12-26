@@ -213,6 +213,82 @@ The list holds the settings that have a control. Any other key the configuration
 
 `settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
 
+#### A settings tool for your application's model
+
+`acton_ai::config::tool::SettingsTool` gives a model one tool, `acton_settings`. Called with no arguments it answers with the file in use and every setting, with no credential. With an asker it also takes a proposal: one setting, one value, one reason. The proposal changes nothing. Your own actor, the asker, shows a person the question, and only their answer carries a change out, whatever the approval mode is.
+
+```rust
+use acton_ai::config::tool::{
+    PersonSpoke, ProposalAnswer, ProposalAnswered, ProposalWithdrawn, ProposeSetting,
+    SettingsTool,
+};
+use acton_ai::config::KeepSetting;
+use acton_ai::prelude::*;
+use acton_ai::types::ProposalId;
+
+/// The card on the screen: one open question, and whom to answer.
+#[acton_actor]
+struct Card {
+    open: Option<(ProposalId, OutboundEnvelope)>,
+}
+
+/// The person pressed a button on the card. `None` is no.
+#[acton_message]
+struct Pressed(Option<KeepSetting>);
+
+let mut runtime = ai.runtime().clone();
+let mut card = runtime.new_actor::<Card>();
+card.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
+    let asked = ctx.message();
+    println!(
+        "The model asks to change the {} from {} to {}. It says: \"{}\"",
+        asked.name, asked.shown_now, asked.shown, asked.reason
+    );
+    actor.model.open = Some((asked.id.clone(), ctx.reply_envelope()));
+});
+card.mutate_on::<Pressed>(|actor, ctx| {
+    let answer = match ctx.message().0 {
+        Some(keep) => ProposalAnswer::Keep(keep),
+        None => ProposalAnswer::Declined,
+    };
+    let open = actor.model.open.take();
+    Reply::pending(async move {
+        if let Some((id, tool)) = open {
+            tool.send(ProposalAnswered::new(id, answer)).await;
+        }
+    })
+});
+card.mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
+    // The turn was cancelled: take the card down.
+    actor.model.open.take_if(|(id, _)| *id == ctx.message().id);
+});
+let card = card.start().await;
+
+let tool = SettingsTool::for_runtime(&ai).asker(card).start().await;
+let conversation = tool.install(ai.conversation())?.build().await;
+
+// With every message the person sends, so that what they said no to
+// may be proposed again. Without it a no lasts for the whole chat.
+tool.proposals().send(PersonSpoke).await;
+conversation.send("Be more consistent, please.").await?;
+```
+
+| The asker answers | What happens |
+|---|---|
+| `Declined` | Nothing changes, and the model is told that the person said no |
+| `Keep(ThisRun)` or `Keep(Saved)` | The library makes the change, if the setting is still at the value the person was shown. Otherwise the model is told that the answer is out of date |
+| `Done { saved }` | The front end made the change itself. The only yes for a move to another provider, since only the front end can move its conversation |
+| `Withdrawn` | The question was taken away. Not a no |
+
+- `may_propose` names what a model may ask for: `Effort` and `Temperature` unless you say otherwise, and `Provider` for a move to another configured provider on this machine or the person's own network. For anything else nobody is asked, and the model gets the sentence `for_the_person` returns.
+- After a no the same value is refused without a question, and after two noes to one setting every value for it is, until your front end sends `PersonSpoke` to `tool.proposals()`. A front end that never sends it keeps those refusals for the whole chat.
+- A turn that is cancelled while its question is open sends the asker a `ProposalWithdrawn`. An answer sent afterwards changes nothing.
+- An asker that has stopped is not waited for: the model is told that nobody could be asked and nothing changed.
+- Send `ConversationOn::provider(name)` when your front end moves the conversation to another provider. Effort and temperature are kept per provider.
+- Without an asker the tool only reads.
+
+A `ChangeSettings` you send yourself with `Caller::Model` is carried out without a question, within the few keys a model may touch. Whoever sends one has asked the person first.
+
 An actor inside the system sends the keeper `ListSettings` or `CompareWithFile` and handles the `SettingsList` or `FileDifferences` reply as a message.
 
 #### `provider_count()`

@@ -1,0 +1,432 @@
+//! The settings tool for front ends, through its public interface.
+//!
+//! A model's proposal changes nothing until the front end's own actor, the
+//! asker, sends back what a person decided. Under test here: what each
+//! answer does, and what happens when no answer can come: the turn was
+//! cancelled, the asker has stopped, or the setting moved meanwhile.
+//!
+//! Nothing sleeps and nothing touches the network. The asker hands each
+//! question to the test, which decides when it is answered.
+
+mod mock_llm;
+
+use acton_ai::config::tool::{
+    ConversationOn, PersonSpoke, Proposable, ProposalAnswer, ProposalAnswered, ProposalWithdrawn,
+    ProposeSetting, SettingsTool, StartedSettingsTool,
+};
+use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, SettingsOutcome};
+use acton_ai::prelude::*;
+use acton_ai::tools::ToolExecutorTrait;
+use mock_llm::{MockServer, Round};
+use serde_json::{json, Value};
+use std::path::Path;
+use tokio::sync::mpsc;
+
+/// A front end's asker: hands what it receives to the test.
+#[acton_actor]
+struct Card {
+    asked: Option<mpsc::UnboundedSender<ProposeSetting>>,
+    withdrawn: Option<mpsc::UnboundedSender<ProposalWithdrawn>>,
+}
+
+struct Desk {
+    ai: ActonAI,
+    tool: StartedSettingsTool,
+    card: ActorHandle,
+    asked: mpsc::UnboundedReceiver<ProposeSetting>,
+    withdrawn: mpsc::UnboundedReceiver<ProposalWithdrawn>,
+    file: tempfile::TempDir,
+}
+
+const CONFIG: &str = r#"
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:9/v1"
+model = "small"
+context_window_tokens = 8192
+temperature = 0.7
+
+[providers.other]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:9/v1"
+model = "large"
+context_window_tokens = 8192
+
+[providers.cloud]
+type = "openai-compatible"
+base_url = "https://models.example.com/v1"
+model = "far"
+api_key = "sk-not-to-be-told"
+context_window_tokens = 8192
+"#;
+
+async fn desk() -> Desk {
+    desk_that(|tool| tool).await
+}
+
+async fn desk_that(with: impl FnOnce(SettingsTool) -> SettingsTool) -> Desk {
+    desk_on(CONFIG, with).await
+}
+
+async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) -> Desk {
+    let file = tempfile::tempdir().expect("a folder");
+    let path = file.path().join("config.toml");
+    std::fs::write(&path, config).expect("written");
+    let ai = ActonAI::builder()
+        .app_name("settings-tool")
+        .from_config_file(&path)
+        .expect("the settings apply")
+        .launch()
+        .await
+        .expect("launch");
+    let (asked, hears_asked) = mpsc::unbounded_channel();
+    let (withdrawn, hears_withdrawn) = mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut card = runtime.new_actor::<Card>();
+    card.model.asked = Some(asked);
+    card.model.withdrawn = Some(withdrawn);
+    card.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
+        if let Some(asked) = &actor.model.asked {
+            let _ = asked.send(ctx.message().clone());
+        }
+    });
+    card.mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
+        if let Some(withdrawn) = &actor.model.withdrawn {
+            let _ = withdrawn.send(ctx.message().clone());
+        }
+    });
+    let card = card.start().await;
+    let tool = with(SettingsTool::for_runtime(&ai).asker(card.clone()))
+        .start()
+        .await;
+    Desk {
+        ai,
+        tool,
+        card,
+        asked: hears_asked,
+        withdrawn: hears_withdrawn,
+        file,
+    }
+}
+
+impl Desk {
+    /// The model calls the tool. The task ends with the call's answer, and
+    /// aborting it is what a cancelled turn does.
+    fn propose(&self, setting: &str, value: &str) -> tokio::task::JoinHandle<Value> {
+        let call = self.tool.executor().execute(json!({"propose": {
+            "setting": setting, "value": value, "reason": "steadier\nwords"
+        }}));
+        tokio::spawn(async move { call.await.expect("the tool answers") })
+    }
+
+    async fn question(&mut self) -> ProposeSetting {
+        self.asked.recv().await.expect("a question")
+    }
+
+    async fn answer(&self, question: &ProposeSetting, answer: ProposalAnswer) {
+        self.tool
+            .proposals()
+            .send(ProposalAnswered::new(question.id.clone(), answer))
+            .await;
+    }
+
+    async fn shown(&self, key: &str) -> String {
+        let list = self.ai.list_settings().await.expect("listed");
+        list.get(key).expect("in the list").shown.clone()
+    }
+
+    fn written(&self) -> String {
+        std::fs::read_to_string(self.file.path().join("config.toml")).expect("read")
+    }
+
+    async fn close(self) {
+        self.tool.stop().await;
+        self.card.stop().await.expect("stopped");
+        self.ai.shutdown().await.expect("shut down");
+    }
+}
+
+const TEMPERATURE: &str = "providers.local.temperature";
+
+fn said(answer: &Value) -> (bool, &str) {
+    (
+        answer["changed"].as_bool().expect("a yes or no"),
+        answer["answer"].as_str().expect("text"),
+    )
+}
+
+#[tokio::test]
+async fn a_yes_changes_the_setting_and_only_a_yes_to_save_writes_it() {
+    let mut desk = desk().await;
+
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    assert_eq!(question.setting, Proposable::Temperature);
+    assert_eq!(question.provider.as_deref(), Some("local"));
+    assert_eq!(question.key, ["providers", "local", "temperature"]);
+    assert_eq!(question.value_now, Some(0.7.into()));
+    assert_eq!(question.value, 0.2.into());
+    assert_eq!((&*question.shown_now, &*question.shown), ("0.7", "0.2"));
+    assert_eq!(question.reason, "steadier words", "one line");
+    assert!(question.can_save);
+    // Nothing changes for having been asked.
+    assert_eq!(desk.shown(TEMPERATURE).await, "0.7");
+
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    let answer = call.await.unwrap();
+    let (changed, text) = said(&answer);
+    assert!(changed, "{text}");
+    assert!(text.contains("is now 0.2 (it was 0.7), for now"), "{text}");
+    assert_eq!(desk.shown(TEMPERATURE).await, "0.2");
+    assert_eq!(desk.written(), CONFIG, "the file is as it was");
+
+    let call = desk.propose("temperature", "0.3");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::Saved))
+        .await;
+    let answer = call.await.unwrap();
+    assert!(said(&answer).1.contains("saved as the default"), "{answer}");
+    assert!(desk.written().contains("temperature = 0.3"));
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn a_no_holds_until_the_person_speaks_and_two_noes_close_the_setting() {
+    let mut desk = desk().await;
+    for value in ["0.2", "0.3"] {
+        let call = desk.propose("temperature", value);
+        let question = desk.question().await;
+        desk.answer(&question, ProposalAnswer::Declined).await;
+        let answer = call.await.unwrap();
+        assert!(!said(&answer).0);
+        assert!(said(&answer).1.starts_with("The person said no."));
+        let again = desk.propose("temperature", value).await.unwrap();
+        assert!(said(&again).1.contains("a moment ago") || said(&again).1.contains("two values"));
+    }
+    let third = desk.propose("temperature", "0.4").await.unwrap();
+    assert!(said(&third).1.contains("no to two values"), "{third}");
+    assert!(desk.asked.try_recv().is_err(), "nobody was asked again");
+    assert_eq!(desk.shown(TEMPERATURE).await, "0.7");
+
+    desk.tool.proposals().send(PersonSpoke).await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Withdrawn).await;
+    assert!(said(&call.await.unwrap()).1.contains("withdrawn"));
+    // A question taken away is not a no.
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Declined).await;
+    call.await.unwrap();
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_call_withdraws_its_question_and_a_late_yes_changes_nothing() {
+    let mut desk = desk().await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    call.abort();
+    let withdrawn = desk.withdrawn.recv().await.expect("withdrawn");
+    assert_eq!(withdrawn.id, question.id);
+
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::Saved))
+        .await;
+    // The next question is asked after the late answer was handled.
+    let call = desk.propose("temperature", "0.3");
+    let next = desk.question().await;
+    assert_eq!(next.shown_now, "0.7");
+    assert_eq!(desk.written(), CONFIG);
+    desk.answer(&next, ProposalAnswer::Declined).await;
+    call.await.unwrap();
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn an_asker_that_has_stopped_is_not_waited_for() {
+    let desk = desk().await;
+    desk.card.stop().await.expect("stopped");
+    let answer = desk.propose("temperature", "0.2").await.unwrap();
+    let (changed, text) = said(&answer);
+    assert!(!changed);
+    assert!(
+        text.contains("Nobody could be asked, so nothing changed"),
+        "{text}"
+    );
+    assert_eq!(desk.shown(TEMPERATURE).await, "0.7");
+    desk.tool.stop().await;
+    desk.ai.shutdown().await.expect("shut down");
+}
+
+#[tokio::test]
+async fn a_yes_to_a_value_the_setting_has_left_is_out_of_date() {
+    let mut desk = desk().await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    let outcome = desk
+        .ai
+        .change_settings(ChangeSettings::for_this_run(
+            [SettingChange::set(
+                ["providers", "local", "temperature"],
+                1.1,
+            )],
+            Caller::Person,
+        ))
+        .await
+        .expect("answered");
+    assert!(matches!(outcome, SettingsOutcome::Changed { .. }));
+
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::Saved))
+        .await;
+    let answer = call.await.unwrap();
+    let (changed, text) = said(&answer);
+    assert!(!changed);
+    assert!(text.contains("out of date"), "{text}");
+    assert_eq!(desk.shown(TEMPERATURE).await, "1.1");
+    assert_eq!(desk.written(), CONFIG);
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn what_is_the_persons_own_is_never_asked_about() {
+    let mut desk = desk_that(|tool| {
+        tool.may_propose([
+            Proposable::Effort,
+            Proposable::Temperature,
+            Proposable::Provider,
+        ])
+        .for_the_person(|unasked| format!("Tell them to open Settings for {}.", unasked.setting))
+    })
+    .await;
+    for (setting, value) in [("approval", "auto"), ("provider", "cloud")] {
+        let answer = desk.propose(setting, value).await.unwrap();
+        let (changed, text) = said(&answer);
+        assert!(!changed);
+        assert!(
+            text.contains(&format!("open Settings for {setting}")),
+            "{text}"
+        );
+    }
+    for (setting, value, why) in [
+        ("temperature", "9", "takes a number from 0 to 2"),
+        ("temperature", "0.70", "already 0.7"),
+        ("volume", "11", "No setting is called"),
+    ] {
+        let answer = desk.propose(setting, value).await.unwrap();
+        assert!(said(&answer).1.contains(why), "{answer}");
+    }
+    assert!(desk.asked.try_recv().is_err(), "nobody was asked");
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn the_front_end_moves_its_own_conversation() {
+    let mut desk = desk_that(|tool| tool.may_propose([Proposable::Provider])).await;
+    let call = desk.propose("provider", "other");
+    let question = desk.question().await;
+    assert_eq!((&*question.shown_now, &*question.shown), ("local", "other"));
+    assert!(!question.can_save);
+    desk.answer(&question, ProposalAnswer::Done { saved: false })
+        .await;
+    assert!(said(&call.await.unwrap()).0);
+    // The conversation is there now.
+    let again = desk.propose("provider", "other").await.unwrap();
+    assert!(said(&again).1.contains("already other"), "{again}");
+    // A front end that moved it by itself says so.
+    desk.tool
+        .proposals()
+        .send(ConversationOn::provider("local"))
+        .await;
+    let call = desk.propose("provider", "other");
+    let question = desk.question().await;
+    assert_eq!(question.shown_now, "local");
+    desk.answer(&question, ProposalAnswer::Declined).await;
+    call.await.unwrap();
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn a_read_names_the_file_and_tells_no_key() {
+    let desk = desk_that(|tool| tool.also_tell("chat", "Tuesday")).await;
+    let told = desk.tool.executor().execute(json!({})).await.expect("read");
+    let path = desk.file.path().join("config.toml");
+    let named = told["config_file"]["path"].as_str().expect("a path");
+    assert_eq!(Path::new(named), path);
+    let text = told.to_string();
+    assert!(!text.contains("sk-not-to-be-told"), "{text}");
+    let rows = told["settings"].as_array().expect("rows");
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name);
+    assert_eq!(row("temperature").expect("listed")["value"], "0.7");
+    assert_eq!(row("chat").expect("listed")["value"], "Tuesday");
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn the_description_names_what_may_be_proposed_and_reads_only_without_an_asker() {
+    let desk = desk().await;
+    let definition = desk.tool.definition();
+    for named in ["reasoning effort", "temperature"] {
+        assert!(definition.description.contains(named), "{named}");
+    }
+    let read_only = SettingsTool::for_runtime(&desk.ai).start().await;
+    let definition = read_only.definition();
+    assert!(!definition.description.contains("propose"));
+    assert!(definition.input_schema["properties"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty));
+    read_only.stop().await;
+    desk.close().await;
+}
+
+/// The whole way: a model on a server proposes, the person cancels the
+/// turn while the question is open, and in the next turn says yes.
+#[tokio::test]
+async fn a_conversations_model_proposes_and_a_cancelled_turn_takes_its_question_down() {
+    let proposal = |id: &str| {
+        Round::tool_call(
+            id,
+            "acton_settings",
+            json!({"propose": {"setting": "temperature", "value": 0.2, "reason": "asked to"}}),
+        )
+    };
+    let server = MockServer::start(vec![
+        proposal("call_1"),
+        proposal("call_2"),
+        Round::text("It is 0.2 now."),
+    ])
+    .await;
+    let config = CONFIG.replacen("http://127.0.0.1:9/v1", server.base_url(), 1);
+    let mut desk = desk_on(&config, |tool| tool).await;
+    let conversation = desk
+        .tool
+        .install(desk.ai.conversation())
+        .expect("installed")
+        .build()
+        .await;
+
+    let turn = conversation
+        .start(
+            "Lower your temperature.",
+            TurnOptions::new().report_to(&desk.card),
+        )
+        .await
+        .expect("started");
+    let question = desk.question().await;
+    desk.ai.cancel_turn(&turn).await;
+    let withdrawn = desk.withdrawn.recv().await.expect("withdrawn");
+    assert_eq!(withdrawn.id, question.id);
+
+    let asking = conversation.clone();
+    let turn = tokio::spawn(async move { asking.send("Do it after all.").await });
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    let answer = turn.await.unwrap().expect("answered");
+    assert_eq!(answer.text, "It is 0.2 now.");
+    assert_eq!(desk.shown(TEMPERATURE).await, "0.2");
+    drop(conversation);
+    desk.close().await;
+}

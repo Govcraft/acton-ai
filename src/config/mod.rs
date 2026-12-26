@@ -93,6 +93,7 @@ pub(crate) mod project_config;
 mod project_config_probe;
 pub(crate) mod redact;
 pub(crate) mod scrub;
+pub mod tool;
 mod types;
 
 // Re-export file loading functions

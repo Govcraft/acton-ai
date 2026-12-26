@@ -480,6 +480,15 @@ fn switch(on: &str, off: &str) -> SettingKind {
     ])
 }
 
+/// Whether two values are the same setting. A whole number and a decimal
+/// of the same amount are.
+pub(crate) fn same(one: &toml::Value, other: &toml::Value) -> bool {
+    match (amount(one), amount(other)) {
+        (Some(one), Some(other)) => (one - other).abs() < f64::EPSILON,
+        _ => one == other,
+    }
+}
+
 fn amount(value: &toml::Value) -> Option<f64> {
     value
         .as_float()
