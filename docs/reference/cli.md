@@ -210,6 +210,7 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
 - `/case keep` adds the proposed case to `cases.jsonl` in the workspace. A turn that went wrong should fail its check: read the line that says whether this turn's answer passes before you keep it.
 - `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
+- A proposal names a tool under `tools_called` only when the answer cannot be trusted without it. Tools a turn merely looked around with (`list_directory`, `glob`, `update_plan`, the skill tools) are never kept in one, whatever the model proposed: a run that opens the right file directly is as right as one that listed the folder first. A check you write yourself is kept as written.
 - `suggestions = false` under `[cli]` turns the proposals off. `/case` then takes only the checks you write.
 - The case holds what `acton-ai case` would put in it, with the same replacing of credentials and the same warnings about private data.
 
