@@ -19,7 +19,7 @@ use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{CancelTurn, Content, Message, MessageRole};
-use crate::prompt::{BackgroundTurn, PromptBuilder, SharedToolSpec};
+use crate::prompt::{streamed, BackgroundTurn, PromptBuilder, SharedToolSpec};
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -53,6 +53,9 @@ pub(super) struct SendTurn {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// The id the caller chose for the turn, when it chose one.
     pub(super) turn_id: Option<TurnId>,
+    /// Whether this is a message sent again, which takes the place of the
+    /// same message left unanswered at the end of the history.
+    pub(super) again: bool,
     pub(super) asker: Asker,
 }
 
@@ -101,6 +104,8 @@ struct TurnOver {
     turn_id: TurnId,
     /// `None` when the caller stopped waiting, which cancelled the turn.
     result: Option<Result<CollectedResponse, ActonAIError>>,
+    /// What the turn streamed, when it reports to an actor.
+    streamed: String,
 }
 
 /// Everything a conversation is made of.
@@ -238,13 +243,19 @@ impl Dialogue {
             token_target,
             recorder,
             turn_id,
+            again,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
         if asker.has_left() {
             return;
         }
-        self.change_history(|history| history.push(Message::user(content)));
+        let asked = Message::user(content);
+        self.change_history(|history| {
+            if !(again && awaits_answer(history, &asked)) {
+                history.push(asked);
+            }
+        });
 
         let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
@@ -255,6 +266,14 @@ impl Dialogue {
         if let Some(recorder) = &recorder {
             turn = turn.record(recorder);
         }
+        // Only an actor is told what a stopped turn had streamed.
+        let (turn, mut heard) = match &asker {
+            Asker::Actor(_) => {
+                let (turn, heard) = turn.hearing();
+                (turn, Some(heard))
+            }
+            Asker::Waiting(_) => (turn, None),
+        };
         let (hung_up, reported_as) = (asker.clone(), turn_id.clone());
         let (cancel, mut cancelled) = oneshot::channel();
         let turn = BackgroundTurn::start(actor, async move {
@@ -268,6 +287,7 @@ impl Dialogue {
             TurnOver {
                 turn_id: reported_as,
                 result,
+                streamed: heard.as_mut().map(streamed).unwrap_or_default(),
             }
         });
         self.running = Some(Running {
@@ -308,7 +328,7 @@ impl Dialogue {
                 history.push(answer);
             });
         }
-        self.answer(running.asker, running.turn_id, result);
+        self.answer(running.asker, running.turn_id, result, ended.streamed);
     }
 
     /// Hands a turn's result to whoever asked for it.
@@ -317,13 +337,15 @@ impl Dialogue {
         asker: Asker,
         turn_id: TurnId,
         result: Result<CollectedResponse, ActonAIError>,
+        streamed: String,
     ) {
         match asker {
             // Fails only when the caller has just left, or has its answer.
             Asker::Waiting(caller) => drop(caller.try_send(result)),
-            Asker::Actor(receiver) => self
-                .reports
-                .push((receiver, TurnEnded::new(turn_id, result))),
+            Asker::Actor(receiver) => {
+                let ended = TurnEnded::new(turn_id, result).with_partial(streamed);
+                self.reports.push((receiver, ended));
+            }
         }
     }
 
@@ -353,6 +375,7 @@ impl Dialogue {
                 send.asker,
                 turn_id.clone(),
                 Err(ActonAIError::turn_cancelled()),
+                String::new(),
             );
         }
     }
@@ -399,6 +422,12 @@ impl Dialogue {
         }
         (prompt, sent)
     }
+}
+
+/// Whether `history` ends with `asked` and no answer to it: what a turn
+/// that failed or was stopped leaves behind.
+pub(super) fn awaits_answer(history: &[Message], asked: &Message) -> bool {
+    history.last() == Some(asked)
 }
 
 /// Puts each of a turn's summaries in place of the messages it covers in

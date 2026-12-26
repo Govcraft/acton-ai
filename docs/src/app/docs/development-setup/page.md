@@ -224,6 +224,10 @@ cargo outdated
 
 ---
 
+### Changelog entries
+
+A pull request does not edit `CHANGELOG.md`. Add `changelog.d/<PR number>.md` with the entry under its section heading, such as `### Fixed`. The entries are folded into the changelog when a release is prepared. See [changelog.d/README.md](https://github.com/Govcraft/acton-ai/blob/main/changelog.d/README.md).
+
 ## Project structure
 
 ```text

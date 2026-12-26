@@ -38,7 +38,7 @@ use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::cli::approval::{Answered, Approvals, Question};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
-use crate::conversation::{Conversation, StreamToken};
+use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::SessionTurn;
@@ -57,8 +57,12 @@ use self::style::Theme;
 pub fn history_path_for_session(session: &str) -> Option<PathBuf> {
     let data_dir = dirs::data_dir()?;
     let dir = data_dir.join("acton-ai").join("history");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{}.txt", sanitize_session_for_path(session))))
+    crate::owner_only::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}.txt", sanitize_session_for_path(session)));
+    // It holds what the person typed. The line editor would create it with
+    // the umask's mode, so it is made here first, for the owner only.
+    let _ = crate::owner_only::file(&path);
+    Some(path)
 }
 
 /// Replace any character that is not alphanumeric, dash, or underscore with
@@ -535,7 +539,8 @@ pub async fn run(
         match slash::parse(trimmed) {
             slash::SlashAction::NotSlash => {
                 last_user_message = Some(trimmed.to_string());
-                match take_turn(&turn_ctx, trimmed, &persist, &mut persist_cursor).await {
+                match take_turn(&turn_ctx, Sent::new(trimmed), &persist, &mut persist_cursor).await
+                {
                     Ok(Next::Prompt) => {}
                     Ok(Next::Exit) => break Ok(()),
                     Err(error) => break Err(error),
@@ -567,7 +572,8 @@ pub async fn run(
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
-                    match take_turn(&turn_ctx, &prev, &persist, &mut persist_cursor).await {
+                    let sent = Sent::again(conv, &prev, persist_cursor);
+                    match take_turn(&turn_ctx, sent, &persist, &mut persist_cursor).await {
                         Ok(Next::Prompt) => {}
                         Ok(Next::Exit) => break Ok(()),
                         Err(error) => break Err(error),
@@ -667,6 +673,70 @@ async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &s
     }
 }
 
+/// A message on its way to the model: new, or sent again with `/retry`
+/// after its turn failed or was stopped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sent<'a> {
+    pub(crate) text: &'a str,
+    /// Whether the message is already at the end of the conversation,
+    /// saved and unanswered. It is then answered where it stands, and
+    /// neither the conversation nor the database gets it a second time.
+    kept: bool,
+}
+
+impl<'a> Sent<'a> {
+    /// A message the person has just entered.
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self { text, kept: false }
+    }
+
+    /// `text` sent again. `saved` is how much of the conversation has been
+    /// saved: a message that is its last, and saved, is not added again.
+    pub(crate) fn again(conv: &Conversation, text: &'a str, saved: usize) -> Self {
+        let history = conv.history();
+        let kept = saved == history.len() && history.last() == Some(&Message::user(text));
+        Self { text, kept }
+    }
+
+    /// How the conversation is asked to take the message.
+    pub(crate) fn options(self) -> TurnOptions {
+        if self.kept {
+            TurnOptions::new().again()
+        } else {
+            TurnOptions::new()
+        }
+    }
+
+    /// What the turn leaves to save, with the summaries it made.
+    pub(crate) fn turn(self, records: &[crate::memory::CompactionRecord]) -> Turn<'_> {
+        Turn {
+            records,
+            asked: usize::from(!self.kept),
+        }
+    }
+}
+
+/// What a turn leaves to save.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Turn<'a> {
+    /// The summaries the turn made.
+    records: &'a [crate::memory::CompactionRecord],
+    /// How many of its messages are the person's: one, or none when the
+    /// message was sent again and is saved already.
+    asked: usize,
+}
+
+impl Turn<'_> {
+    /// What was added to the conversation outside a turn of the model's,
+    /// such as the note about a command the person ran.
+    pub(crate) fn added() -> Self {
+        Self {
+            records: &[],
+            asked: 1,
+        }
+    }
+}
+
 /// Where the loop goes after a turn.
 enum Next {
     /// Back to the prompt for the next message.
@@ -683,16 +753,16 @@ enum Next {
 /// carrying on would lose what is said from here.
 async fn take_turn(
     ctx: &TurnContext<'_>,
-    content: &str,
+    sent: Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
     cursor: &mut usize,
 ) -> Result<Next, ActonAIError> {
-    let outcome = match send_turn(ctx, content).await {
+    let outcome = match send_turn(ctx, sent).await {
         Ok(outcome) => outcome,
         Err(failure) => {
             // The message, and any tool calls that finished before the
             // failure, are part of the session.
-            flush_new_messages(ctx.conv, persist, cursor, &[]).await?;
+            flush_new_messages(ctx.conv, persist, cursor, sent.turn(&[])).await?;
             report_failed_turn(failure, ctx.theme);
             return Ok(Next::Prompt);
         }
@@ -701,7 +771,7 @@ async fn take_turn(
         TurnOutcome::Completed(records) => records,
         _ => &[],
     };
-    flush_new_messages(ctx.conv, persist, cursor, records).await?;
+    flush_new_messages(ctx.conv, persist, cursor, sent.turn(records)).await?;
     if matches!(outcome, TurnOutcome::Completed(_)) && ctx.conv.should_exit() {
         return Ok(Next::Exit);
     }
@@ -749,7 +819,7 @@ struct TurnContext<'a> {
     render_markdown: bool,
 }
 
-async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, ActonAIError> {
+async fn send_turn(ctx: &TurnContext<'_>, sent: Sent<'_>) -> Result<TurnOutcome, ActonAIError> {
     // Reset the screen for this turn: the label is due again, a previous
     // cancel no longer silences output, and the spinner goes up.
     ctx.token_handle.send(TurnBegan).await;
@@ -763,12 +833,12 @@ async fn send_turn(ctx: &TurnContext<'_>, content: &str) -> Result<TurnOutcome, 
     // broadcast and render inline via the existing subscriber.
     let outcome = if ctx.render_markdown {
         tokio::select! {
-            res = ctx.conv.send(content) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.text, sent.options()) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     } else {
         tokio::select! {
-            res = ctx.conv.send_streaming(content, ctx.token_handle) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.text, sent.options().stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     };
@@ -847,21 +917,24 @@ async fn flush_new_messages(
     conv: &Conversation,
     persist: &Option<PersistCtx<'_>>,
     cursor: &mut usize,
-    records: &[crate::memory::CompactionRecord],
+    turn: Turn<'_>,
 ) -> Result<(), ActonAIError> {
     let Some(ctx) = persist.as_ref() else {
         return Ok(());
     };
+    let Turn { records, asked } = turn;
     let history = conv.history();
+    // A turn that made a summary leaves the history shorter than it was,
+    // ending with the message and its answer.
     let from = if records.is_empty() {
         *cursor
     } else {
-        history.len().saturating_sub(2)
+        history.len().saturating_sub(1 + asked)
     };
     if history.len() <= from {
         return Ok(());
     }
-    let (asked, answered) = history[from..].split_at(1);
+    let (asked, answered) = history[from..].split_at(asked);
     let turn = SessionTurn {
         session: ctx.session_name.to_string(),
         conversation_id: ctx.conversation_id.clone(),
@@ -939,32 +1012,9 @@ mod tests {
         }
     }
 
-    /// The chat saves a turn by its place in the history, and a turn that is
-    /// summarized leaves the history shorter than it found it. Every message
-    /// must still be saved once, and the session must read back as the
-    /// conversation holds it, whichever turn it is left on.
-    #[tokio::test]
-    async fn every_turn_is_saved_once_through_summaries_and_reads_back_as_it_was_left() {
-        let ai = ActonAI::builder()
-            .app_name("chat-saves-through-summaries")
-            .provider_client(
-                "mine",
-                ProviderConfig::custom("scripted-model"),
-                std::sync::Arc::new(Scripted),
-            )
-            .context_window(ContextWindow::new(ContextWindowConfig {
-                max_tokens: 4_000,
-                reserved_for_response: 0,
-                ..ContextWindowConfig::default()
-            }))
-            .compaction(CompactionConfig::default())
-            .launch()
-            .await
-            .expect("a runtime with a supplied client must launch");
-        let conv = ai.conversation().build().await;
-
-        // The store actor owns the database, as it does under `chat`:
-        // everything below is asked of it.
+    /// A store with one session in it, as `chat` has: the store actor owns
+    /// the database, and everything is asked of it.
+    async fn a_session(ai: &ActonAI) -> (ActorHandle, ConversationId) {
         let store = MemoryStore::spawn_with_time_source(
             &mut ai.runtime().clone(),
             ai.time_source().clone(),
@@ -989,6 +1039,158 @@ mod tests {
             .expect("the store answers")
             .result
             .expect("a session");
+        (store, conversation_id)
+    }
+
+    /// Refuses as many requests as it is told to, then answers like
+    /// [`Scripted`].
+    #[derive(Debug, Default)]
+    struct Flaky {
+        refusals: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMClient for Flaky {
+        async fn send_request(
+            &self,
+            request: ClientRequest<'_>,
+        ) -> Result<LLMClientResponse, LLMError> {
+            use std::sync::atomic::Ordering;
+            // A summary is not what is being refused here: the turn is.
+            let summarizing = request
+                .messages
+                .iter()
+                .any(|message| message.text().contains(COMPACTION_PROMPT));
+            let refused = !summarizing
+                && self
+                    .refusals
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+            if refused {
+                return Err(LLMError::invalid_request("the provider is not having it"));
+            }
+            Scripted.send_request(request).await
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "flaky"
+        }
+    }
+
+    /// A turn that fails leaves its message saved and unanswered. Sent
+    /// again, the message is answered where it stands: the conversation
+    /// and the database hold it once, however often it had to be sent and
+    /// whether or not the turn that answers it makes a summary.
+    #[tokio::test]
+    async fn a_message_sent_again_is_kept_once_in_the_chat_and_in_the_database() {
+        use std::sync::atomic::Ordering;
+
+        let client = std::sync::Arc::new(Flaky::default());
+        let ai = ActonAI::builder()
+            .app_name("chat-retries-in-place")
+            .provider_client(
+                "mine",
+                ProviderConfig::custom("scripted-model"),
+                client.clone(),
+            )
+            .context_window(ContextWindow::new(ContextWindowConfig {
+                max_tokens: 4_000,
+                reserved_for_response: 0,
+                ..ContextWindowConfig::default()
+            }))
+            .compaction(CompactionConfig::default())
+            .launch()
+            .await
+            .expect("a runtime with a supplied client must launch");
+        let conv = ai.conversation().build().await;
+        let (store, conversation_id) = a_session(&ai).await;
+        let persist = Some(PersistCtx {
+            store: &store,
+            conversation_id: &conversation_id,
+            session_name: "main",
+        });
+
+        let mut cursor = conv.len();
+        let mut summaries = 0;
+        for turn in 1..=24 {
+            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
+            // Every third message is refused twice before it is answered.
+            let refusals = if turn % 3 == 0 { 2 } else { 0 };
+            client.refusals.store(refusals, Ordering::SeqCst);
+
+            for attempt in 0..=refusals {
+                let sent = if attempt == 0 {
+                    Sent::new(&asked)
+                } else {
+                    Sent::again(&conv, &asked, cursor)
+                };
+                assert_eq!(sent.kept, attempt > 0, "turn {turn}, attempt {attempt}");
+                let outcome = conv.send_with(sent.text, sent.options()).await;
+                assert_eq!(outcome.is_err(), attempt < refusals, "turn {turn}");
+                let records = outcome.map(|answer| answer.compactions).unwrap_or_default();
+                summaries += records.len();
+                flush_new_messages(&conv, &persist, &mut cursor, sent.turn(&records))
+                    .await
+                    .expect("the turn is saved");
+
+                let history = conv.history();
+                let times_asked = history
+                    .iter()
+                    .filter(|message| message.text() == asked)
+                    .count();
+                assert_eq!(times_asked, 1, "turn {turn}, attempt {attempt}");
+                let resumed = crate::cli::chat_session::history(&store, &conversation_id)
+                    .await
+                    .expect("loads");
+                assert_eq!(resumed, history, "turn {turn}, attempt {attempt}");
+            }
+        }
+        assert!(summaries >= 2, "{summaries} summaries");
+
+        // Every question and every answer is in the database once.
+        let saved = store
+            .ask(LoadConversation {
+                conversation_id: conversation_id.clone(),
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("loads");
+        assert_eq!(saved.len(), 48 + summaries);
+
+        // A message that was answered is a new message when sent again.
+        let last = format!("ask 24 {}", "question ".repeat(110));
+        assert!(!Sent::again(&conv, &last, cursor).kept);
+        // So is one the database does not have yet.
+        assert!(!Sent::again(&conv, "never sent", cursor).kept);
+    }
+
+    /// The chat saves a turn by its place in the history, and a turn that is
+    /// summarized leaves the history shorter than it found it. Every message
+    /// must still be saved once, and the session must read back as the
+    /// conversation holds it, whichever turn it is left on.
+    #[tokio::test]
+    async fn every_turn_is_saved_once_through_summaries_and_reads_back_as_it_was_left() {
+        let ai = ActonAI::builder()
+            .app_name("chat-saves-through-summaries")
+            .provider_client(
+                "mine",
+                ProviderConfig::custom("scripted-model"),
+                std::sync::Arc::new(Scripted),
+            )
+            .context_window(ContextWindow::new(ContextWindowConfig {
+                max_tokens: 4_000,
+                reserved_for_response: 0,
+                ..ContextWindowConfig::default()
+            }))
+            .compaction(CompactionConfig::default())
+            .launch()
+            .await
+            .expect("a runtime with a supplied client must launch");
+        let conv = ai.conversation().build().await;
+        let (store, conversation_id) = a_session(&ai).await;
         let persist = Some(PersistCtx {
             store: &store,
             conversation_id: &conversation_id,
@@ -1001,7 +1203,8 @@ mod tests {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
             let response = conv.send(asked).await.expect("the turn answers");
             summaries += response.compactions.len();
-            flush_new_messages(&conv, &persist, &mut cursor, &response.compactions)
+            let saving = Sent::new("").turn(&response.compactions);
+            flush_new_messages(&conv, &persist, &mut cursor, saving)
                 .await
                 .expect("the turn is saved");
 

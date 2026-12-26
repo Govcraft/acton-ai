@@ -249,6 +249,7 @@ pub struct TurnOptions {
     report_to: Option<ActorHandle>,
     recorder: Option<RunRecorder>,
     turn_id: Option<TurnId>,
+    again: bool,
 }
 
 impl TurnOptions {
@@ -296,6 +297,27 @@ impl TurnOptions {
     #[must_use]
     pub fn turn_id(mut self, id: TurnId) -> Self {
         self.turn_id = Some(id);
+        self
+    }
+
+    /// Sends a message again after its turn failed or was stopped.
+    ///
+    /// Such a turn leaves the message at the end of the history without an
+    /// answer. Sent again in the ordinary way it would be added a second
+    /// time, and the history would show it asked twice. With this, a
+    /// message that is the same as the unanswered one at the end of the
+    /// history takes its place: the history holds it once, and the answer
+    /// follows it. Any other message is sent as usual.
+    ///
+    /// ```rust,ignore
+    /// let asked = "Summarise the report.";
+    /// if conv.send(asked).await.is_err() {
+    ///     let answer = conv.send_with(asked, TurnOptions::new().again()).await?;
+    /// }
+    /// ```
+    #[must_use]
+    pub fn again(mut self) -> Self {
+        self.again = true;
         self
     }
 }
@@ -361,7 +383,8 @@ impl StreamToken {
 /// joined the history by the time this arrives.
 ///
 /// A cancelled turn's `result` is an error whose
-/// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true.
+/// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true, and
+/// `partial` holds what it had streamed.
 ///
 /// ```rust,ignore
 /// session.mutate_on_sync::<TurnEnded>(|actor, ctx| {
@@ -382,6 +405,14 @@ pub struct TurnEnded {
     pub turn_id: TurnId,
     /// Its answer, or why there is none.
     pub result: Result<CollectedResponse, ActonAIError>,
+    /// What a turn that did not answer had streamed before it stopped: the
+    /// text of every token, in order, and at least every token the actor
+    /// was sent. `None` for a turn that answered, and for one that stopped
+    /// before its first token.
+    ///
+    /// It is for showing or keeping what the user already read. It is not
+    /// in the conversation's history, which holds only whole answers.
+    pub partial: Option<String>,
 }
 
 impl TurnEnded {
@@ -389,7 +420,20 @@ impl TurnEnded {
     /// makes the ones it sends.
     #[must_use]
     pub fn new(turn_id: TurnId, result: Result<CollectedResponse, ActonAIError>) -> Self {
-        Self { turn_id, result }
+        Self {
+            turn_id,
+            result,
+            partial: None,
+        }
+    }
+
+    /// Says what the turn had streamed. Kept only for a turn that did not
+    /// answer and had streamed something.
+    #[must_use]
+    pub fn with_partial(mut self, streamed: impl Into<String>) -> Self {
+        let streamed = streamed.into();
+        self.partial = (self.result.is_err() && !streamed.is_empty()).then_some(streamed);
+        self
     }
 }
 
@@ -654,6 +698,7 @@ impl Conversation {
                 token_target: options.token_target,
                 recorder: options.recorder,
                 turn_id: Some(turn_id.clone()),
+                again: options.again,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -674,6 +719,7 @@ impl Conversation {
                 token_target: options.token_target,
                 recorder: options.recorder,
                 turn_id: options.turn_id,
+                again: options.again,
                 asker: Asker::Waiting(caller),
             }))
             .await;
