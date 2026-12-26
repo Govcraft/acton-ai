@@ -84,6 +84,7 @@
 //! ```
 
 pub(crate) mod config_file;
+pub mod conversation;
 mod file;
 pub(crate) mod keeper;
 pub(crate) mod list;

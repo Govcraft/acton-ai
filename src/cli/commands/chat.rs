@@ -16,6 +16,7 @@ use crate::cli::settings::keeper::{self, Reach};
 use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Source};
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
+use crate::config::conversation::OpensOn;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTools, SessionTurn};
@@ -214,13 +215,6 @@ pub async fn execute<'a>(
             crate::cli::chat_ui::start_on_an_empty_window();
         }
     }
-    // Where each provider's requests go, read while the configuration is
-    // still here: a session whose provider is gone needs it below.
-    let hosts: Vec<(String, Option<String>)> = config
-        .providers
-        .iter()
-        .map(|(name, provider)| (name.clone(), settings::hosted_at(provider)))
-        .collect();
     // What a run beside the chat is launched from: the same configuration.
     let again = std::sync::Arc::new(crate::cli::chat_ui::AgainDesk {
         config: config.clone(),
@@ -301,30 +295,24 @@ pub async fn execute<'a>(
     // What the session remembers of the settings changed in it comes under
     // this command's flags and over the configuration.
     let remembered = chat_session::remembered(&store, &opened.name).await?;
-    let sampling = remembered.under(args.sampling.params(args.extra_body.as_ref()));
+    let own = remembered.clone().asked_for(
+        provider_override.map(str::to_string),
+        args.sampling.params(args.extra_body.as_ref()),
+    );
+    let sampling = own.sampling();
     // A session that was moved to another provider reopens on it, unless
     // this command names one. A provider the configuration no longer has
     // cannot answer, and the chat says so.
-    let own_provider = remembered
-        .provider
-        .clone()
-        .filter(|_| provider_override.is_none());
-    let gone = own_provider
-        .as_deref()
-        .filter(|name| !rt.ai.has_provider(name));
-    if let Some(name) = gone {
+    let opens_on = own.opens_on(&rt.ai.providers());
+    let default = rt.ai.default_provider_name();
+    let moved_note = match &opens_on {
         // The conversation stayed on this machine or the person's own
         // network, and the provider that would answer now is elsewhere.
         // Nothing is sent there on the strength of a default.
-        let default = rt.ai.default_provider_name();
-        let elsewhere = hosts.iter().find(|(of, _)| of == default).map_or_else(
-            || Some("a hosted service".to_string()),
-            |(_, at)| at.clone(),
-        );
-        if let (None, Some(host)) = (&remembered.provider_hosted_at, elsewhere) {
+        OpensOn::AskFirst { gone, host } => {
             let program = crate::cli::program_name();
             return Err(CliError::configuration(format!(
-                "session '{}' was on the provider '{name}', which the configuration no longer \
+                "session '{}' was on the provider '{gone}', which the configuration no longer \
                  has. The default provider, '{default}', would send this conversation to \
                  {host}, and until now it stayed on this machine or your own network. Nothing \
                  was sent. Name the provider to use: `{program} chat --session {} --provider \
@@ -332,15 +320,16 @@ pub async fn execute<'a>(
                 opened.name, opened.name
             )));
         }
-    }
-    let moved_note = gone.map(|name| {
-        format!(
-            "This session was on the provider '{name}', which the configuration no longer \
-             has. It is on '{}' now.",
-            rt.ai.default_provider_name()
-        )
-    });
-    let own_provider = own_provider.filter(|name| rt.ai.has_provider(name));
+        OpensOn::DefaultInstead { gone } => Some(format!(
+            "This session was on the provider '{gone}', which the configuration no longer \
+             has. It is on '{default}' now."
+        )),
+        _ => None,
+    };
+    let own_provider = match opens_on {
+        OpensOn::Chosen(name) if provider_override.is_none() => Some(name),
+        _ => None,
+    };
     // A chat that reopens on a provider other than the configuration's
     // says which, so that nobody takes one model's answers for another's.
     let moved_note = moved_note.or_else(|| {
@@ -534,12 +523,11 @@ pub async fn execute<'a>(
                 // The conversation is built below, with a tool that asks
                 // this keeper, and is handed over once it exists.
                 conversation: None,
-                sampling: sampling.clone(),
+                own,
                 config: Some(rt.ai.config_keeper().clone()),
                 session: Some(keeper::Session {
                     store: store.clone(),
                     name: session_name.clone(),
-                    remembered,
                 }),
                 relist: Some(relist),
                 runtime: Some(rt.ai.clone()),
