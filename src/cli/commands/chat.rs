@@ -139,7 +139,7 @@ pub async fn execute<'a>(
     // What the folder's own file may decide is settled with the person
     // before anything is launched from it.
     let source = if interactive { source.asked()? } else { source };
-    let (mut config, mut config_dir, mut config_file) = CliRuntime::load_config(source)?;
+    let (mut config, _, mut config_file) = CliRuntime::load_config(source)?;
     // A first run has no provider to chat with. Somebody at a terminal is
     // asked which to use, and the chat goes on with the file that answer
     // is written to. Everyone else is told what to run, further down.
@@ -153,7 +153,7 @@ pub async fn execute<'a>(
             // Nothing failed.
             return Ok(());
         }
-        (config, config_dir, config_file) = CliRuntime::load_config(source)?;
+        (config, _, config_file) = CliRuntime::load_config(source)?;
     }
     // A case made from a turn must not hold a provider's key, wherever the
     // conversation repeated it.
@@ -219,6 +219,18 @@ pub async fn execute<'a>(
             crate::cli::chat_ui::start_on_an_empty_window();
         }
     }
+    // Settled here and not by the launch, so that a run beside the chat
+    // asks the same provider.
+    if config.providers.is_empty() {
+        crate::cli::first_run::provider_from_environment(&mut config)?;
+    }
+    // The chat tells the model the date unless its config says not to, and
+    // so does a run beside it.
+    config
+        .defaults
+        .get_or_insert_with(Default::default)
+        .date_in_prompt
+        .get_or_insert(true);
     // What a run beside the chat is launched from: the same configuration,
     // with the chat's own section that was taken out of it above.
     let again = std::sync::Arc::new(crate::cli::chat_ui::AgainDesk {
@@ -226,7 +238,6 @@ pub async fn execute<'a>(
             cli: Some(defaults.clone()),
             ..config.clone()
         },
-        config_dir,
         config_file: config_file.clone(),
     });
     // The file this chat read, whether it was named or found, is the one

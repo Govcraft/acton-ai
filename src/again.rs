@@ -1,9 +1,655 @@
-//! Running the same work several times, side by side.
+//! Running a turn of a conversation again, several times, beside it.
 //!
-//! - [`bench`] sends runs out, no more than so many at once, and collects
-//!   what each came to.
-//! - [`files`] makes a copy of a workspace's files that a run can change
-//!   freely.
+//! One answer is an anecdote. [`RunsAgain`] runs a recorded turn as often
+//! as asked and says how often it went the same way. It decides what may
+//! run and what needs a yes; a front end shows a [`RunPlan`], asks its
+//! person, and starts it.
+//!
+//! 1. [`PlanRuns`] is answered with a [`RunPlan`]: what the runs are given,
+//!    what they are not, how their tools are ruled on, and
+//!    [`needs_yes`](RunPlan::needs_yes), what the person has to agree to.
+//! 2. [`StartRuns`] starts that plan. It is refused until every reason in
+//!    `needs_yes` is agreed to. A plan starts once.
+//! 3. Each run is reported as a [`RunFinished`], and all of them with one
+//!    [`RunsFinished`]. [`StopRuns`] ends them early.
+//!
+//! A run must not disturb the conversation it is made beside, so each has
+//! a runtime of its own:
+//!
+//! - It works on its own copy of the files: a separate clone of the
+//!   workspace's git repository with no remote, removed when the run ends.
+//!   A workspace that is not in a git repository has no copy; its runs work
+//!   in place, and every call that could change something is refused.
+//! - It starts no MCP server and no skill. Those act outside the copy, so
+//!   five runs would do a real thing five times.
+//! - It has no session, no project memory and nobody to ask. Commands and
+//!   file tools run unasked only in a copy, and only where a test write
+//!   showed that the run's own sandbox refuses a write in the person's real
+//!   folder. A sandbox that is only configured proves nothing: on some
+//!   systems it confines no process. Anywhere else a call that could change
+//!   something is refused unless the tool policy's allowlist names it.
+//! - The sandbox does not confine the network. `web_fetch` can post to any
+//!   address, so it is never run unasked, and a command that runs unasked
+//!   can still reach the network. That is why such runs
+//!   [need a yes](NeedsYes::UnaskedCommands).
+//! - It is sent what the turn was sent: the system prompt, the sampling
+//!   settings and the limit on tool rounds come from the turn's record.
+//!   What the record lacks is [named](RunPlan::not_on_record).
+//! - Its spend goes on the books of the runtime it is made beside
+//!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
+//!   holds for the conversation and every run together.
+//!
+//! ```rust,ignore
+//! use acton_ai::again::{PlanRuns, RunsAgain, RunsConfig, StartRuns};
+//!
+//! let again = RunsAgain::start(&ai, RunsConfig::new(data.join("again"), config)).await;
+//! let plan = again
+//!     .ask(PlanRuns::new(conversation, turn, record, workspace, 5))
+//!     .await?
+//!     .result?;
+//! // Show the plan, and ask the person about each of `plan.needs_yes`.
+//! let start = StartRuns::new(plan.batch.clone(), &screen).agreeing_to(agreed);
+//! again.ask(start).await?.result?;
+//! // `screen` now hears each `RunFinished`, then one `RunsFinished`.
+//! ```
 
 pub(crate) mod bench;
+mod error;
 pub(crate) mod files;
+mod launch;
+mod plan;
+pub(crate) mod rate;
+mod runs;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_reactive::prelude::runtime::sync::CancellationToken;
+use acton_reactive::prelude::*;
+
+use crate::case::{CheckFailure, Expect};
+use crate::config::ActonAIConfig;
+use crate::facade::{ActonAI, ActonAIBuilder};
+use crate::messages::Usage;
+use crate::record::RunRecord;
+use crate::types::{BatchId, ConversationId, TurnId};
+
+pub use error::{AgainError, AgainErrorKind};
+pub use rate::{Doubt, PassRate};
+
+/// The most runs one plan can hold.
+pub const MOST_RUNS: usize = 20;
+
+/// What an application adds to the builder of each run's runtime.
+type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
+
+/// What the runs are launched from, and where their records go.
+#[derive(Clone)]
+#[must_use]
+pub struct RunsConfig {
+    folder: PathBuf,
+    config: ActonAIConfig,
+    file: Option<PathBuf>,
+    adds: Option<Arc<Adds>>,
+}
+
+impl RunsConfig {
+    /// Runs launched from `config`, the configuration the conversation's
+    /// runtime was launched from. Their records go under `folder`, in
+    /// `<conversation>/<turn>/<batch>/records`.
+    pub fn new(folder: impl Into<PathBuf>, config: ActonAIConfig) -> Self {
+        Self {
+            folder: folder.into(),
+            config,
+            file: None,
+            adds: None,
+        }
+    }
+
+    /// Names the file the configuration was read from. The runs' records
+    /// say so.
+    pub fn config_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.file = Some(file.into());
+        self
+    }
+
+    /// Adds to the builder of each run's runtime what the configuration
+    /// cannot hold, such as a model client of the application's own.
+    ///
+    /// It is called first, so what keeps a run apart is set after it. A
+    /// tool added here runs in every run: the test write says nothing about
+    /// what it reaches.
+    pub fn building<F>(mut self, adds: F) -> Self
+    where
+        F: Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync + 'static,
+    {
+        self.adds = Some(Arc::new(adds));
+        self
+    }
+}
+
+// Not derived: the configuration holds the providers' keys.
+impl fmt::Debug for RunsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunsConfig")
+            .field("folder", &self.folder)
+            .field("file", &self.file)
+            .field("adds", &self.adds.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Asks what running a turn again would do. Answered with [`RunsPlanned`].
+///
+/// Nothing is sent to a model. Where commands could run unasked, one copy
+/// of the files is made and a test write tried in it. A newer plan for the
+/// same conversation takes the place of one that was not started.
+#[acton_message]
+#[non_exhaustive]
+pub struct PlanRuns {
+    /// The conversation the turn is of.
+    pub conversation: ConversationId,
+    /// The turn.
+    pub turn: TurnId,
+    /// Its record.
+    pub record: Arc<RunRecord>,
+    /// The folder the conversation's tools work in.
+    pub workspace: PathBuf,
+    /// How many runs to make, from 1 to [`MOST_RUNS`].
+    pub times: usize,
+    /// What each answer is held to. Without a check there is no pass or
+    /// fail, only the answers to compare.
+    pub expect: Option<Expect>,
+    /// The system prompt to send when the turn's record holds none.
+    pub system: Option<String>,
+}
+
+impl PlanRuns {
+    /// Plans `times` runs of the turn that `record` is of, without a check.
+    #[must_use]
+    pub fn new(
+        conversation: ConversationId,
+        turn: TurnId,
+        record: Arc<RunRecord>,
+        workspace: impl Into<PathBuf>,
+        times: usize,
+    ) -> Self {
+        Self {
+            conversation,
+            turn,
+            record,
+            workspace: workspace.into(),
+            times,
+            expect: None,
+            system: None,
+        }
+    }
+
+    /// Holds each answer to `expect`.
+    #[must_use]
+    pub fn checking(mut self, expect: Option<Expect>) -> Self {
+        self.expect = expect;
+        self
+    }
+
+    /// Sends `system` when the turn's record holds no system prompt.
+    #[must_use]
+    pub fn system_if_missing(mut self, system: impl Into<String>) -> Self {
+        self.system = Some(system.into());
+        self
+    }
+}
+
+impl Request for PlanRuns {
+    type Response = RunsPlanned;
+}
+
+/// The answer to [`PlanRuns`].
+#[acton_message]
+#[non_exhaustive]
+pub struct RunsPlanned {
+    /// The conversation the turn is of.
+    pub conversation: ConversationId,
+    /// What the runs would do, or why there can be none.
+    pub result: Result<RunPlan, AgainError>,
+}
+
+/// What running a turn again would do, for a front end to show before it
+/// starts the runs.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RunPlan {
+    /// The runs' own ID, which starts and stops them.
+    pub batch: BatchId,
+    /// The turn.
+    pub turn: TurnId,
+    /// How many runs there will be.
+    pub times: usize,
+    /// How many are out at once. A model that is not priced may be on this
+    /// machine, where it answers one request at a time.
+    pub at_once: usize,
+    /// Whether each run has its own copy of the files.
+    pub copies: bool,
+    /// How the runs' tools are ruled on.
+    pub tools: ToolsRun,
+    /// What the person has to agree to before the runs start. Empty when
+    /// they can start at once.
+    pub needs_yes: Vec<NeedsYes>,
+    /// What each answer is held to.
+    pub expect: Option<Expect>,
+    /// The provider the runs ask.
+    pub provider: String,
+    /// The tools the turn called whose answers change from day to day,
+    /// which the runs do not have.
+    pub live_tools: Vec<String>,
+    /// The other tools the turn called that the runs do not have, each once.
+    pub left_out: Vec<String>,
+    /// How many images the turn was sent, which the runs are not.
+    pub images: usize,
+    /// What the turn was sent that its record does not hold, so that the
+    /// runs may differ from it.
+    pub not_on_record: Vec<NotOnRecord>,
+    /// Whether a credential in the turn's system prompt was replaced in its
+    /// record, so that the runs are sent the replacement.
+    pub credential_replaced: bool,
+    /// Whether the provider has a price for its tokens.
+    pub priced: bool,
+    /// What the turn cost, in millionths of a dollar, when it could be
+    /// priced.
+    pub turn_cost_microusd: Option<u64>,
+    /// What is left of the cap on spending, in millionths of a dollar, when
+    /// there is one.
+    pub left_of_cap_microusd: Option<u64>,
+    /// The folder the runs write to: their records are in `records`.
+    pub folder: PathBuf,
+}
+
+/// How a run's tools are ruled on, with nobody there to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ToolsRun {
+    /// Commands and file tools run without asking: the run is on a copy and
+    /// its sandbox was shown to refuse a write outside it.
+    Unasked,
+    /// The tool policy's allowlist decides, as it does for the conversation.
+    Allowlist,
+    /// The conversation refuses changes, which comes before any list.
+    Refused,
+    /// A sandbox is configured and was not shown to keep a command's writes
+    /// to the copy, so a call that could change something is refused.
+    Unproven,
+    /// No sandbox, so a call that could change something is refused.
+    #[default]
+    NoSandbox,
+}
+
+/// Something the person has to agree to before runs start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NeedsYes {
+    /// The provider is paid for what the runs send and receive.
+    Cost,
+    /// Commands run with nobody asked, and the conversation asks. They
+    /// cannot write to the person's files and can reach the network.
+    UnaskedCommands,
+}
+
+impl fmt::Display for NeedsYes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cost => "the model is paid for by use",
+            Self::UnaskedCommands => {
+                "commands run without asking, and can reach the network from the copies"
+            }
+        })
+    }
+}
+
+/// A part of a turn's request that its record does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NotOnRecord {
+    /// The system prompt. The runs are sent [`PlanRuns::system`].
+    SystemPrompt,
+    /// The sampling settings. The runs use the provider's.
+    ModelSettings,
+    /// The limit on tool rounds. The runs use the configuration's.
+    ToolRounds,
+}
+
+/// Starts the runs of a plan. Answered with [`RunsStarted`].
+#[acton_message]
+#[non_exhaustive]
+pub struct StartRuns {
+    /// The plan, by [`RunPlan::batch`].
+    pub batch: BatchId,
+    /// What the person agreed to. It has to hold every one of the plan's
+    /// [`needs_yes`](RunPlan::needs_yes).
+    pub agreed: Vec<NeedsYes>,
+    /// Who hears each [`RunFinished`], then one [`RunsFinished`].
+    pub report_to: ActorHandle,
+}
+
+impl StartRuns {
+    /// Starts the plan `batch` and reports to `report_to`, with nothing
+    /// agreed to.
+    #[must_use]
+    pub fn new(batch: BatchId, report_to: &ActorHandle) -> Self {
+        Self {
+            batch,
+            agreed: Vec::new(),
+            report_to: report_to.clone(),
+        }
+    }
+
+    /// Says what the person agreed to.
+    #[must_use]
+    pub fn agreeing_to(mut self, agreed: impl IntoIterator<Item = NeedsYes>) -> Self {
+        self.agreed.extend(agreed);
+        self
+    }
+}
+
+impl Request for StartRuns {
+    type Response = RunsStarted;
+}
+
+/// The answer to [`StartRuns`]. It comes before the first [`RunFinished`].
+#[acton_message]
+#[non_exhaustive]
+pub struct RunsStarted {
+    /// The plan.
+    pub batch: BatchId,
+    /// Whether the runs started, or why not. A plan refused for want of a
+    /// yes can still be started.
+    pub result: Result<(), AgainError>,
+}
+
+/// Stops the runs of a batch. Runs that are out end as
+/// [`RunEnding::Stopped`], and so do those that had not begun. The batch
+/// still ends with a [`RunsFinished`].
+#[acton_message]
+#[non_exhaustive]
+pub struct StopRuns {
+    /// The batch.
+    pub batch: BatchId,
+}
+
+impl StopRuns {
+    /// Stops the batch `batch`.
+    #[must_use]
+    pub const fn new(batch: BatchId) -> Self {
+        Self { batch }
+    }
+}
+
+/// One run ended.
+#[acton_message]
+#[non_exhaustive]
+pub struct RunFinished {
+    /// The batch it was of.
+    pub batch: BatchId,
+    /// How it went.
+    pub run: Run,
+}
+
+/// Every run of a batch ended.
+#[acton_message]
+#[non_exhaustive]
+pub struct RunsFinished {
+    /// The batch.
+    pub batch: BatchId,
+    /// Every run, in the order of its number. Empty when the runtime went
+    /// down under them.
+    pub runs: Vec<Run>,
+    /// How many of the runs that answered passed the check. `None` without
+    /// a check, and when no run answered.
+    pub rate: Option<PassRate>,
+    /// The folder the runs wrote to.
+    pub folder: PathBuf,
+}
+
+/// How one run went.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Run {
+    /// Which run it was, counted from 1.
+    pub number: usize,
+    /// How it ended.
+    pub ending: RunEnding,
+    /// What it answered, when it did.
+    pub answer: Option<String>,
+    /// The tools it called, in order.
+    pub tool_calls: Vec<String>,
+    /// How long it took, with making its copy of the files.
+    pub took: Duration,
+    /// The tokens it used.
+    pub usage: Usage,
+    /// What it cost, in millionths of a dollar, when every request in it
+    /// could be priced.
+    pub cost_microusd: Option<u64>,
+    /// Its record, when one was written.
+    pub record: Option<PathBuf>,
+}
+
+impl Run {
+    /// Run `number`, which ended in `ending` and did nothing.
+    #[must_use]
+    pub fn new(number: usize, ending: RunEnding) -> Self {
+        Self {
+            number,
+            ending,
+            answer: None,
+            tool_calls: Vec::new(),
+            took: Duration::ZERO,
+            usage: Usage::default(),
+            cost_microusd: None,
+            record: None,
+        }
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RunEnding {
+    /// It answered, and there was no check.
+    Answered,
+    /// It answered, and the answer met the check.
+    Passed,
+    /// It answered, and the check found this wrong.
+    Failed(Vec<CheckFailure>),
+    /// It did not finish.
+    Broke {
+        /// Why.
+        why: String,
+    },
+    /// It was stopped.
+    Stopped,
+}
+
+/// Runs turns again. See [`RunsAgain::start`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RunsAgain;
+
+/// The actor's state: the plans that wait for a start, and the batches
+/// that run.
+#[acton_actor]
+struct Batches {
+    /// The runtime the runs are made beside. Set before the actor starts.
+    ai: Option<ActonAI>,
+    how: Option<Arc<RunsConfig>>,
+    planned: HashMap<BatchId, Arc<plan::Ready>>,
+    /// What stops each batch that runs.
+    running: HashMap<BatchId, CancellationToken>,
+    /// Told when the actor stops, for a plan that is being made.
+    stopping: CancellationToken,
+}
+
+impl RunsAgain {
+    /// Starts the actor that runs turns of `ai`'s conversations again. Send
+    /// the returned handle [`PlanRuns`], [`StartRuns`] and [`StopRuns`].
+    ///
+    /// One serves every conversation of the runtime, and it stops with the
+    /// runtime. Stopped sooner, it stops every run that is out.
+    ///
+    /// The runs use a process sandbox where the runtime does, so `main` has
+    /// to begin as [`safe_defaults`](crate::safe_defaults) says.
+    pub async fn start(ai: &ActonAI, how: RunsConfig) -> ActorHandle {
+        let mut runtime = ai.runtime().clone();
+        let mut actor = runtime.new_actor::<Batches>();
+        actor.model.ai = Some(ai.clone());
+        actor.model.how = Some(Arc::new(how));
+        handlers(&mut actor);
+        actor.start().await
+    }
+}
+
+/// A plan was made, or could not be.
+#[acton_message]
+struct Planned {
+    conversation: ConversationId,
+    result: Result<Arc<plan::Ready>, AgainError>,
+    asker: OutboundEnvelope,
+}
+
+/// The last run of a batch ended.
+#[acton_message]
+struct Over {
+    batch: BatchId,
+}
+
+/// Gives the actor its handlers.
+fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
+    actor.act_on::<PlanRuns>(|actor, ctx| {
+        let (Some(ai), Some(how)) = (actor.model.ai.clone(), actor.model.how.clone()) else {
+            return Reply::ready();
+        };
+        let asked = ctx.message().clone();
+        let asker = ctx.reply_envelope();
+        let stopping = actor.model.stopping.clone();
+        let me = actor.handle().clone();
+        // Copying the files and trying a write in the copy take seconds.
+        // The mailbox stays open for a stop meanwhile.
+        actor.handle().tracker().spawn(async move {
+            let conversation = asked.conversation.clone();
+            let result = tokio::select! {
+                made = plan::make(&ai, &how, asked) => made.map(Arc::new),
+                () = stopping.cancelled() => {
+                    let result = Err(AgainErrorKind::Stopped.into());
+                    asker.send(RunsPlanned { conversation, result }).await;
+                    return;
+                }
+            };
+            me.send(Planned {
+                conversation,
+                result,
+                asker,
+            })
+            .await;
+        });
+        Reply::ready()
+    });
+
+    actor.mutate_on::<Planned>(|actor, ctx| {
+        let Planned {
+            conversation,
+            result,
+            asker,
+        } = ctx.message().clone();
+        let result = result.map(|ready| {
+            let plan = ready.plan.clone();
+            // The person sees one plan for a conversation: the latest.
+            actor
+                .model
+                .planned
+                .retain(|_, other| other.conversation != conversation);
+            actor.model.planned.insert(plan.batch.clone(), ready);
+            plan
+        });
+        Reply::pending(async move {
+            asker
+                .send(RunsPlanned {
+                    conversation,
+                    result,
+                })
+                .await;
+        })
+    });
+
+    actor.mutate_on::<StartRuns>(|actor, ctx| {
+        let StartRuns {
+            batch,
+            agreed,
+            report_to,
+        } = ctx.message().clone();
+        let asker = ctx.reply_envelope();
+        let ready = match to_start(&mut actor.model.planned, &batch, &agreed) {
+            Ok(ready) => ready,
+            Err(kind) => {
+                let result = Err(kind.into());
+                return Reply::pending(async move {
+                    asker.send(RunsStarted { batch, result }).await;
+                });
+            }
+        };
+        let stop = CancellationToken::new();
+        actor.model.running.insert(batch.clone(), stop.clone());
+        let me = actor.handle().clone();
+        actor.handle().tracker().spawn(async move {
+            // Before the first run can be reported.
+            let started = RunsStarted {
+                batch: batch.clone(),
+                result: Ok(()),
+            };
+            asker.send(started).await;
+            let finished = runs::all(&ready, stop, &report_to).await;
+            me.send(Over { batch }).await;
+            report_to.send(finished).await;
+        });
+        Reply::ready()
+    });
+
+    actor.act_on_sync::<StopRuns>(|actor, ctx| {
+        if let Some(stop) = actor.model.running.get(&ctx.message().batch) {
+            stop.cancel();
+        }
+    });
+
+    actor.mutate_on_sync::<Over>(|actor, ctx| {
+        actor.model.running.remove(&ctx.message().batch);
+    });
+
+    actor.before_stop(|actor| {
+        actor.model.stopping.cancel();
+        for stop in actor.model.running.values() {
+            stop.cancel();
+        }
+        Reply::ready()
+    });
+}
+
+/// Takes the plan `batch` out of `planned` to start it, or says why it
+/// cannot start. One that waits for a yes stays.
+fn to_start(
+    planned: &mut HashMap<BatchId, Arc<plan::Ready>>,
+    batch: &BatchId,
+    agreed: &[NeedsYes],
+) -> Result<Arc<plan::Ready>, AgainErrorKind> {
+    let ready = planned.get(batch).ok_or(AgainErrorKind::NoPlan)?;
+    let missing: Vec<NeedsYes> = ready
+        .plan
+        .needs_yes
+        .iter()
+        .filter(|reason| !agreed.contains(reason))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(AgainErrorKind::NotAgreed { missing });
+    }
+    planned.remove(batch).ok_or(AgainErrorKind::NoPlan)
+}

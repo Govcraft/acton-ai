@@ -12,11 +12,12 @@
 //! - [`results`] adds the trials up and compares them with a baseline.
 //! - [`report`] prints what was found.
 
-pub(crate) mod again;
 pub mod case;
 mod report;
 mod results;
 mod trial;
+
+pub(crate) use results::trust;
 
 use super::run_job::{JobPlan, JobSetup};
 use super::sampling::SamplingArgs;

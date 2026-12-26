@@ -300,7 +300,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
          the answer does not contain "16 lines"
   3 of 4 passed, pass rate 75.0% (standard error 21.7 points)
   $0.57 · counted in what you have spent
-  records in ~/.local/share/acton-ai/again/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
+  records in ~/.local/share/acton-ai/again/conv_01k…/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
 ```
 
 - **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
@@ -314,7 +314,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate. The request a stopped run was in the middle of counts on your budget at the most it could have cost, since the provider may still bill it.
 - **How far to trust the rate**: beside a rate that is neither 0% nor 100% stands its standard error. When every run went the same way that figure would be zero, which reads as certainty, so the line says instead how far off the true rate can still be after that many runs: `5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)`. That is the 95% Wilson bound, and [`eval`](#evaluate-a-job) prints the same thing, counting cases when there are several.
 - **A failed run** says why in the row when it fits and on the lines under it when it does not. The reason is never cut short.
-- Each `/again` keeps its runs' records in a folder of its own, `again/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records.
+- Each `/again` keeps its runs' records in a folder of its own, `again/<conversation id>/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records. With `[audit]` on, each run has an audit trail of its own in `audit`, beside `records`.
 
 ### What the model no longer has
 

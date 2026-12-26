@@ -3,6 +3,7 @@
 //!
 //! Everything here is arithmetic on finished trials. Nothing runs a model.
 
+use crate::again::rate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -519,16 +520,13 @@ pub(crate) fn trust(
     if of == 0 || units == 0 {
         return None;
     }
-    // z for 95%, squared.
-    let z2 = 1.96_f64.powi(2);
-    let n = count(units);
     if passed == of {
-        let low = 100.0 * n / (n + z2);
+        let low = 100.0 * rate::as_low_as(units);
         Some(format!(
             "{units} {unit}: the true rate may be as low as {low:.0}%"
         ))
     } else if passed == 0 {
-        let high = 100.0 * z2 / (n + z2);
+        let high = 100.0 * rate::as_high_as(units);
         Some(format!(
             "{units} {unit}: the true rate may be as high as {high:.0}%"
         ))
