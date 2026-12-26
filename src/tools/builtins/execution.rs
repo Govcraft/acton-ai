@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::{with_sent_before, EDIT_FILE_TOOL, WRITE_FILE_TOOL};
 use crate::tools::definition::BoxedToolExecutor;
 use crate::tools::sandbox::SandboxedExecution;
 use crate::tools::tool_trait::ToolFuture;
@@ -107,6 +108,19 @@ impl BuiltinExecutor {
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    /// Runs a call the turn has already made `sent_before` times.
+    ///
+    /// `edit_file` and `write_file` answer a repeat differently from the
+    /// first time, and are told the count beside the call's arguments. No
+    /// other tool hears of it.
+    pub(crate) fn call_again(&self, args: Value, sent_before: usize) -> ToolFuture {
+        if matches!(self.tool_name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL) {
+            self.call(with_sent_before(args, Some(sent_before)))
+        } else {
+            self.call(args)
+        }
     }
 
     /// The tool's registered name.
