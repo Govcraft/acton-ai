@@ -46,7 +46,7 @@ use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{ConversationCleared, NewsForTurn, MEMORY_REPLY};
+use crate::memory::{ConversationCleared, NewsForTurn, NewsTold, MEMORY_REPLY};
 use crate::messages::{
     LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
 };
@@ -892,8 +892,9 @@ async fn tell_memory_news(
         Ok(None) => Ok(None),
         Ok(Some(news)) => {
             let said = crate::cli::project_memory::news(&news);
-            conv.note(news.text).await;
+            conv.note(news.text.clone()).await;
             conv.sync().await?;
+            memory.send(NewsTold { news }).await;
             flush_new_messages(conv, persist, saved, Turn::added()).await?;
             Ok(Some(said))
         }
