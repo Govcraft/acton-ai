@@ -72,6 +72,10 @@ pub mod audit;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub mod chatgpt;
 pub mod checkpoint;
+// The command's own code. Public because the binary is built on this
+// library, hidden because nothing in it is promised from one release to
+// the next.
+#[doc(hidden)]
 pub mod cli;
 pub mod clock;
 pub mod config;

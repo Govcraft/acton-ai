@@ -2,6 +2,11 @@
 //!
 //! Provides a scriptable CLI with session management, autonomous heartbeat,
 //! chat, and job execution capabilities.
+//!
+//! This module is the `acton-ai` command's own code. It is public only
+//! because the binary is built on the library, and it carries no promise
+//! between releases: anything in it can change or go in any version. Build
+//! an application on the rest of the crate.
 
 pub mod approval;
 mod chat_session;

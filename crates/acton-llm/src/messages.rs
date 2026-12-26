@@ -27,6 +27,7 @@ use std::borrow::Cow;
 /// assert!(with_image.content.has_images());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Message {
     /// The role of the message sender
     pub role: MessageRole,
@@ -148,6 +149,45 @@ impl Message {
             tool_call_id: None,
             reasoning_state: None,
         }
+    }
+
+    /// Creates a message of any role.
+    ///
+    /// The other constructors are shorthands for this one. Add what the
+    /// message carries besides its content with
+    /// [`with_tool_calls`](Self::with_tool_calls),
+    /// [`with_tool_call_id`](Self::with_tool_call_id) and
+    /// [`with_reasoning_state`](Self::with_reasoning_state).
+    #[must_use]
+    pub fn new(role: MessageRole, content: impl Into<Content>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_state: None,
+        }
+    }
+
+    /// Sets the tool calls this message makes.
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = Some(tool_calls);
+        self
+    }
+
+    /// Names the tool call this message answers.
+    #[must_use]
+    pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
+        self.tool_call_id = Some(tool_call_id.into());
+        self
+    }
+
+    /// Sets the reasoning to hand back to the provider with this message.
+    #[must_use]
+    pub fn with_reasoning_state(mut self, reasoning_state: ReasoningState) -> Self {
+        self.reasoning_state = Some(reasoning_state);
+        self
     }
 
     /// The text of the message, without any images.

@@ -2315,8 +2315,9 @@ enum TelemetrySetup {
 }
 
 /// Starts one actor during launch.
-type EarlyActor =
-    Box<dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send>;
+type EarlyActor = Box<
+    dyn for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()> + Send + Sync,
+>;
 
 impl ActonAIBuilder {
     /// Sets the application name for logging and identification.
@@ -3254,6 +3255,7 @@ impl ActonAIBuilder {
         mut self,
         spawn: impl for<'a> FnOnce(&'a mut ActorRuntime) -> futures::future::BoxFuture<'a, ()>
             + Send
+            + Sync
             + 'static,
     ) -> Self {
         self.early_actors.push(Box::new(spawn));

@@ -63,17 +63,10 @@ async fn spawn_ready_store(runtime: &mut ActorRuntime) -> ActorHandle {
 }
 
 async fn create(store: &ActorHandle, name: &str, metadata: Option<&str>) -> ConversationId {
+    let mut create = CreateSession::named(name, AgentId::new()).with_system_prompt("Be brief.");
+    create.metadata = metadata.map(str::to_string);
     let created: SessionCreated = store
-        .ask_with_timeout(
-            CreateSession {
-                name: name.to_string(),
-                agent_id: AgentId::new(),
-                system_prompt: Some("Be brief.".to_string()),
-                metadata: metadata.map(str::to_string),
-                project: None,
-            },
-            REPLY_DEADLINE,
-        )
+        .ask_with_timeout(create, REPLY_DEADLINE)
         .await
         .expect("the store must answer a create");
     created
@@ -277,13 +270,7 @@ async fn a_session_name_is_taken_once() {
 
     let again: SessionCreated = store
         .ask_with_timeout(
-            CreateSession {
-                name: "taken".to_string(),
-                agent_id: AgentId::new(),
-                system_prompt: None,
-                metadata: None,
-                project: None,
-            },
+            CreateSession::named("taken", AgentId::new()),
             REPLY_DEADLINE,
         )
         .await
@@ -421,14 +408,12 @@ async fn touching_and_deleting_a_session_through_the_store() {
 // =============================================================================
 
 fn turn(conversation_id: &ConversationId, number: usize) -> SessionTurn {
-    SessionTurn {
-        session: "api".to_string(),
-        conversation_id: conversation_id.clone(),
-        asked: vec![Message::user(format!("ask {number:02}"))],
-        compactions: Vec::new(),
-        answered: vec![Message::assistant(format!("answer {number:02}"))],
-        note: None,
-    }
+    SessionTurn::new(
+        "api",
+        conversation_id.clone(),
+        vec![Message::user(format!("ask {number:02}"))],
+        vec![Message::assistant(format!("answer {number:02}"))],
+    )
 }
 
 async fn history(store: &ActorHandle, conversation_id: &ConversationId) -> Vec<String> {

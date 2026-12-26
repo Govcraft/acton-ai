@@ -255,6 +255,7 @@ pub enum AuditEntryKind {
 /// Serialized as a single JSON object per line (JSONL), which is what makes
 /// the file both append-only and directly ingestible by a SIEM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AuditEntry {
     /// Position in the chain, starting at 1.
     pub sequence: u64,

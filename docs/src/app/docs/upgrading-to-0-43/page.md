@@ -38,9 +38,59 @@ Run the command for each crate your project uses directly, and update them toget
 cargo add acton-ai@0.43.0
 cargo add acton-llm@0.5.0
 cargo add acton-inference-accounting@0.5.0
+cargo add acton-mcp@0.2.0
+cargo add acton-sandbox@0.2.0
 ```
 
+Two requirements moved with this release:
+
+- **Rust 1.91** is the oldest compiler that builds `acton-ai`. It was 1.89.
+- **acton-reactive 12.** A program with actors of its own depends on `acton-reactive` itself, and has to move from 11.1 to 12.0 in the same step: handles and messages of the two versions are different types and do not mix.
+
 If you open databases yourself and pass them to the functions in `acton_ai::memory`, move your own `libsql` dependency to 0.10 as well. Database files need no change.
+
+## Types that can grow
+
+Several types are now `#[non_exhaustive]`, so that a later release can add a field or a variant without breaking your build. Reading a field is unchanged everywhere. What changes is building a value with a struct literal, taking one apart with a pattern, and matching an enum without a wildcard arm.
+
+Types you build get a constructor. Every field stays public, so anything a constructor does not take is set on the value afterwards.
+
+| Type | Before | After |
+|---|---|---|
+| `Message` | `Message { role, content, tool_calls, tool_call_id }` | `Message::user(..)`, `assistant(..)`, `system(..)`, `tool(id, ..)`, `assistant_with_tools(.., calls)`, or `Message::new(role, content)` with `.with_tool_calls(calls)`, `.with_tool_call_id(id)` and `.with_reasoning_state(state)` |
+| `LLMRequest` | `LLMRequest { correlation_id, agent_id, messages, .. }` | `LLMRequest::builder()`, which now also has `.max_tokens(n)` and `.own_call_ids(true)` |
+| `InitLLMProvider` | `InitLLMProvider { name, config }` | `InitLLMProvider::new(name, config)`, with `.with_client(client)` for a client of your own |
+| `CreateSession` | `CreateSession { name, agent_id, system_prompt, metadata }` | `CreateSession::named(name, agent_id)` with `.with_system_prompt(..)`, `.with_metadata(..)` and `.in_project(..)` |
+| `SessionTurn` | `SessionTurn { session, conversation_id, asked, compactions, answered }` | `SessionTurn::new(session, conversation_id, asked, answered)` with `.with_compactions(..)` and `.with_note(..)` |
+
+When you hold an `Option` and not a value, assign the field:
+
+```rust
+let mut create = CreateSession::named(name, agent_id);
+create.metadata = metadata;   // an Option<String>
+```
+
+A pattern that names the fields of one of these types needs `..` at its end.
+
+These types the library builds and you read. A test of your own hook or handler that built one with a literal calls the constructor:
+
+- `ToolInvocation::new(tool_name, arguments, tool_call_id, correlation_id, turn_id)`. It has two new fields, `agent` and `delegated_by`, both `None` from the constructor.
+- `LLMStreamEnd::new(correlation_id, stop_reason)`. It has a new field, `failure_reason`.
+- `LLMStreamToolResult::new(correlation_id, turn_id, tool_call_id, tool_name, success, summary)`. It has a new field, `output`.
+- `AuditEntry` (new fields `agent` and `delegated_by`), `SessionInfo` (new fields `project` and `title`), `SessionSummary`, `UsageSummary` (new fields `cache_read_tokens` and `cache_creation_tokens`), `RunRecord` and `RoundRecord` have no constructor: they come from the library, or from `serde` when you read a stored one.
+- In `acton-inference-accounting`, `BudgetStatus` has a new field, `provider_tokens`, and `BudgetDecision` has four new variants: `WouldExceed`, `TokensSpent`, `TokensWouldExceed` and `LedgerUnavailable`. A `match` on `BudgetDecision` needs a wildcard arm. Treat a decision you do not know as a refusal: only `Allowed` is permission.
+- In `acton-mcp`, a pattern on `TransportPlan::Stdio` or `TransportPlan::Http` needs `..`.
+
+Configuration structs are not marked: `ActonAIConfig`, `ActonAIDefaults`, `CliFileConfig`, `BudgetFileConfig`, `SandboxFileConfig`, `ContextFileConfig`, `AgentConfig` and `ProcessSandboxConfig`. Each has a `Default`, and several have new fields in this release. Write a literal of one with `..Default::default()` at its end and a new field never breaks it:
+
+```rust
+let cli = CliFileConfig {
+    default_session: Some("main".to_string()),
+    ..Default::default()
+};
+```
+
+A literal that lists every field needs the new ones: `ActonAIConfig.web_search`; `ActonAIDefaults.max_repeated_rounds` and `date_in_prompt`; `AgentConfig.delegates`; `BudgetFileConfig.ledger` and `provider_tokens`; `CliFileConfig.agents_md`, `approval`, `record`, `memory`, `record_chat`, `record_chat_max_mb` and `suggestions`; `SandboxFileConfig.enabled`; `ProcessSandboxConfig.kept_out_paths`.
 
 ## Read message text through `text()`
 
@@ -57,7 +107,7 @@ Reading has changed. Use these in place of string methods on the field.
 | `message.content == "x"` | unchanged |
 | `println!("{}", message.content)` | unchanged, and prints the text |
 | `let s: String = message.content` | `message.text().into_owned()` |
-| `Message { content: "x".to_string(), .. }` | `Message { content: "x".into(), .. }` |
+| `Message { content: "x".to_string(), .. }` | `Message::user("x")` or another constructor: see [Types that can grow](#types-that-can-grow) |
 
 `text()` joins pieces of text that an image separates with a newline. `as_text()` returns `None` when the message has an image. For a short description that mentions the images, such as a log line, use `message.content.to_transcript()`.
 
@@ -232,13 +282,13 @@ The sessions database moves to schema version 7: seven more columns on `memories
 
 The sessions database moves to schema version 10 the first time this version opens it: one new table, `turn_notes`, and no change to any existing row.
 
-- **A note per turn.** `SessionTurn` has a new field, `note: Option<TurnNote>`. Code that builds a `SessionTurn` adds `note: None` to keep what it did. An application that draws its own chat gives a `TurnNote { turn_id, text }` with the turn; it is saved in the same transaction as the turn's messages and read back, oldest first, with the `LoadTurnNotes` message. The text is the application's own and at most 1 MiB (`MAX_TURN_NOTE_BYTES`); a longer one is refused with `PersistenceErrorKind::TooLarge` and none of its turn is saved. The library never reads a note and never sends one to a model. A turn that added no message can still carry one. Deleting a session or its conversation removes its notes.
+- **A note per turn.** `SessionTurn` has a new field, `note: Option<TurnNote>`. Build a `SessionTurn` with `SessionTurn::new(session, conversation_id, asked, answered)`, which leaves the note out, and add one with `.with_note(note)`. An application that draws its own chat gives a `TurnNote { turn_id, text }` with the turn; it is saved in the same transaction as the turn's messages and read back, oldest first, with the `LoadTurnNotes` message. The text is the application's own and at most 1 MiB (`MAX_TURN_NOTE_BYTES`); a longer one is refused with `PersistenceErrorKind::TooLarge` and none of its turn is saved. The library never reads a note and never sends one to a model. A turn that added no message can still carry one. Deleting a session or its conversation removes its notes.
 - **A list for a sidebar.** `ListSessionSummaries` answers with each session's name, project, times, message count and the first 200 characters of its first message, and with none of the metadata, settings or system prompt that `ListSessions` returns.
 - **A newer database is refused.** From this version on, opening a database whose schema version is above the build's own fails with `PersistenceErrorKind::NewerSchema` and changes nothing in it. Versions up to schema 9 do not do this: 0.42 and earlier 0.43 builds run their own setup on a newer database and carry on. They do not know `turn_notes` and leave it alone, so turns they save have no note.
 - **Knowing an upgrade is coming.** `memory::schema_state(&config)` looks at a database without changing or creating it and answers `Absent`, `Current`, `Behind { found }` or `Ahead { found }`. An application that wants a copy of the database before it is upgraded calls it before launching the store and copies on `Behind`. A database that is busy or cannot be read is an error, never `Absent`. Copying the file alone can miss what is still in the `-wal` file beside it, so take the copy with `memory::backup_database(&config, &to)`. It reads the database without upgrading it, includes what is still in the journal, makes the copy readable by its owner only, and refuses to write over a file that is there.
 - **Which project a folder belongs to.** `project::Project::containing(&folder)` finds the checkout a folder is part of, the way `acton-ai chat` does. Its `key()` and `session_name()` are what `NewProjectSession` takes, so an application and the command line open the same chat for a folder.
-- **A title on a session.** `SessionInfo.title` and `SessionSummary.title` hold what the person calls a session; its `name` stays its identity. `SetSessionTitle { name, title }` sets it, and `None` or an empty title clears it. It is trimmed, limited to `MAX_SESSION_TITLE_BYTES` (512), and leaves the session's last-active time alone, so a rename does not move a chat in a list sorted by it. Sessions from before have no title. Code that builds a `SessionInfo` itself adds `title: None`.
-- **A new chat in a project.** `CreateSession` has a new field, `project: Option<String>`. Code that builds the message adds `project: None` to keep what it did. With a value, the session is created as another chat of that project under the name you give; pass the same value `OpenProjectSession` gets for the folder.
+- **A title on a session.** `SessionInfo.title` and `SessionSummary.title` hold what the person calls a session; its `name` stays its identity. `SetSessionTitle { name, title }` sets it, and `None` or an empty title clears it. It is trimmed, limited to `MAX_SESSION_TITLE_BYTES` (512), and leaves the session's last-active time alone, so a rename does not move a chat in a list sorted by it. Sessions from before have no title. `SessionInfo` comes from the store; it can no longer be built with a literal.
+- **A new chat in a project.** `CreateSession` has a new field, `project: Option<String>`. `CreateSession::named(name, agent_id)` leaves it out; `.in_project(project)` sets it. With a value, the session is created as another chat of that project under the name you give; pass the same value `OpenProjectSession` gets for the folder.
 
 ## A run names its setup
 
@@ -284,7 +334,24 @@ When such a server does not start, or its first call fails, the error names the 
 
 If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new field, `env_remove`, and `McpConnector` has a new method with a default, `start_hint`. `McpServerConfig` has two new fields, `inherit_env` and `withheld_env`; nothing is withheld unless you call `with_withheld_env`.
 
+## Storage functions take the time
+
+Seven functions in `acton_ai::memory` used to stamp rows with the database's own clock. They now take the time as their last argument, an `EventTime`, so that a test or a replay can say what time it is: `touch_session`, `list_due_entries`, `list_entries_for_session`, `create_heartbeat_entry`, `update_entry_after_run`, `save_checkpoint` and `save_agent_state`.
+
+```rust
+// Before
+touch_session(&conn, "main").await?;
+
+// After
+let time = TimeSource::system();
+touch_session(&conn, "main", time.now()).await?;
+```
+
+`TimeSource` and `EventTime` are in the prelude. Code that reaches the store through its actor messages is unchanged.
+
 ## Smaller changes
+
+- `acton_ai::cli` is the `acton-ai` command's own code. It is public only because the binary is built on the library, it changed throughout in this release, and it carries no promise from one release to the next. It no longer appears in the API documentation. An application should not call into it; what it needs from there, such as the parts of an approval question, is in `acton_ai::approval` and `acton_ai::project`.
 
 - `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.
 
@@ -296,7 +363,7 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 - `CliFileConfig` has three new public fields, `record_chat`, `record_chat_max_mb` and `suggestions`. Add them to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.
-- `InitLLMProvider` has a new `client` field. Add `client: None` if you build the message yourself, or call `LLMProvider::spawn`.
+- `InitLLMProvider` has a new `client` field. Build the message with `InitLLMProvider::new(name, config)`, or call `LLMProvider::spawn`.
 - `TokenEstimator` has a new method, `estimate_image`, with a default. Custom estimators compile unchanged and count each image as 1,600 tokens.
 - When history is trimmed to fit the context window, the newest exchange is now always kept, even when its own estimate is over budget. It was previously dropped, which sent the model an empty conversation.
 - Trimming also always keeps the newest user message, and the default strategy is now `keep-system-and-recent`. Set `strategy = "keep-recent"` under `[context]` to let the system prompt be dropped as before.
@@ -309,8 +376,8 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 - `CompactionRecord.elided_prefix_len` on a response from a `Conversation` now counts messages of the conversation's history. On a response from `prompt` it counts messages of the list you passed, as before.
 - A summary message can hold more than one summary. A second compaction keeps the first summary word for word and adds its own after it, under a line that begins `[later in the conversation]` (`memory::BRIEFING_CONTINUES`). `CompactionRecord.summary` is then the whole of that, not only what the model wrote on that pass. Code that shows a summary to a person can split it on `BRIEFING_CONTINUES`.
 - The summarization request is different on a second and later pass. Its system message is `COMPACTION_PROMPT` followed by `COMPACTION_CONTINUES_PROMPT` or `COMPACTION_REPLACES_PROMPT`, and its user message opens with the earlier summary between two marker lines, ahead of the transcript. A test double that recognizes a summarization request by a system message equal to `COMPACTION_PROMPT` should test that it starts with it. `memory::transcript` gives a summary message's entry as the user's words it carries, and no entry when it carries none.
-- `LLMRequest` has a new public field, `max_tokens`. Add `max_tokens: None` if you build the message with a struct literal, or use `LLMRequest::builder()`.
-- `LLMRequest` has another new public field, `own_call_ids`. Add `own_call_ids: false` to a struct literal to keep what it did. With `true`, the provider actor names each tool call in the reply with a `ToolCallId` of ours in place of the provider's id.
+- `LLMRequest` has a new public field, `max_tokens`. Build the message with `LLMRequest::builder()`, which leaves it unset; `.max_tokens(n)` sets it.
+- `LLMRequest` has another new public field, `own_call_ids`. The builder leaves it `false`, which keeps what a request did; `.own_call_ids(true)` sets it. With `true`, the provider actor names each tool call in the reply with a `ToolCallId` of ours in place of the provider's id.
 - `ConversationBuilder::keep_tool_rounds(true)` keeps each turn's tool calls and their results in the conversation's history. It is off unless you ask for it. See [the conversation API](/docs/api-conversation).
 - A request can now ask for a shorter reply than the provider's `max_tokens`: the prompt loop sets `max_tokens` on each request to what the prompt leaves of the context window. The built-in clients send the smaller of the two. A custom `LLMClient` that sends a reply limit should send `request.reply_limit(configured)`. One that ignores it works as before, and on a small window can ask its model for more than fits.
 - A context window under 16,384 tokens now holds back a quarter for the reply where it held back half, and no less than 2048 tokens or half of itself. More history is sent to a small model than before. Set `reserved_for_response` under `[context]` to choose the figure yourself.

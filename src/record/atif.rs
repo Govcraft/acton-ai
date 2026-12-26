@@ -574,13 +574,7 @@ mod tests {
     }
 
     fn tool_message(id: &str, content: &str) -> Message {
-        Message {
-            role: MessageRole::Tool,
-            content: content.into(),
-            tool_calls: None,
-            tool_call_id: Some(id.to_string()),
-            reasoning_state: None,
-        }
+        Message::tool(id, content)
     }
 
     fn ran(round: usize, id: &str, result: ToolResult) -> ToolCallRecord {
