@@ -23,6 +23,7 @@
 //! bounds how long it may work. [`Progress`] stops it sooner when the rounds
 //! have stopped changing anything: see [`TurnMachine::close_round`].
 
+use super::kept::Kept;
 use super::progress::{repeat_note, Progress, Verdict};
 use super::{
     tool_call_correction, RoundResult, ToolOutcome, EMPTY_ANSWER_NUDGE, MAX_CORRECTION_ROUNDS,
@@ -81,6 +82,9 @@ pub(super) struct TurnConfig {
     pub(super) compacts: bool,
     /// Whether to store progress as the turn advances.
     pub(super) checkpointed: bool,
+    /// Whether to say what the turn's tool work leaves for a history, as
+    /// [`Notice::Kept`].
+    pub(super) keeps_rounds: bool,
 }
 
 /// Where the turn starts: a fresh prompt, or an earlier attempt's progress.
@@ -277,6 +281,9 @@ pub(super) enum Notice {
         call: ToolCall,
         feedback: String,
     },
+    /// Something the turn's tool work leaves for a history. Only from a
+    /// turn that was asked to keep its rounds.
+    Kept(Kept),
     /// The turn is repeating itself, and the model was told so.
     Repeating {
         /// Rounds in a row that repeated an earlier one.
@@ -505,7 +512,12 @@ impl TurnMachine {
     pub(super) fn step(&mut self, event: Event) -> Step {
         match (std::mem::replace(&mut self.phase, Phase::Finished), event) {
             (Phase::Ready(None), Event::Started) => self.begin_round(),
-            (Phase::Ready(Some(round)), Event::Started) => self.next_call(round),
+            (Phase::Ready(Some(round)), Event::Started) => {
+                // The attempt that asked for this round is gone, and with
+                // it what it had said of the round.
+                let asked = self.kept_asking(&round);
+                self.next_call(round).after(asked)
+            }
             (Phase::Compacting, Event::Compacted(pass)) => self.compacted(pass),
             (Phase::Admitting(walk), Event::Admitted) => self.dispatch(walk),
             (Phase::Admitting(walk) | Phase::AwaitingModel(walk), Event::Unserved(why)) => {
@@ -566,6 +578,7 @@ impl TurnMachine {
         if let Some((messages, record)) = pass.compacted {
             self.messages = messages;
             notices.push(Notice::Compacted(record.outcome));
+            notices.extend(self.kept(|| Kept::Summarized));
             self.compactions.push(record);
         }
         self.walk_providers().after(notices)
@@ -858,7 +871,8 @@ impl TurnMachine {
 
         if stop_reason == StopReason::ToolUse && !tool_calls.is_empty() {
             let round = ToolRound::requested(correlation_id, text, tool_calls);
-            return self.save_then(AfterSave::NextCall(round));
+            let asked = self.kept_asking(&round);
+            return self.save_then(AfterSave::NextCall(round)).after(asked);
         }
         if self.config.structured.is_none() {
             if text.trim().is_empty() {
@@ -938,6 +952,10 @@ impl TurnMachine {
                     );
                     // Settled: another resume reads this answer back instead
                     // of reporting the call again.
+                    notices.extend(self.kept(|| Kept::Answered {
+                        position: round.next,
+                        result: crate::tools::output::tool_message(&call.id, &feedback),
+                    }));
                     round.settle(round.next, feedback.clone(), executed);
                     round.next += 1;
                     notices.push(Notice::LeftUncertain {
@@ -953,6 +971,7 @@ impl TurnMachine {
                     // Stored as started before it runs, so a crash during the
                     // call can be told apart from one before it.
                     let position = round.start_next();
+                    notices.extend(self.kept(|| Kept::Started { position }));
                     return self
                         .save_then(AfterSave::RunCall(round, position))
                         .after(notices);
@@ -1026,7 +1045,12 @@ impl TurnMachine {
                 self.plan = Some(plan);
             }
         }
-        round.settle(position, outcome.as_tool_result(), executed);
+        let result = outcome.as_tool_result();
+        notices.extend(self.kept(|| Kept::Answered {
+            position,
+            result: crate::tools::output::tool_message(&executed.id, &result),
+        }));
+        round.settle(position, result, executed);
         self.save_then(AfterSave::NextCall(round)).after(notices)
     }
 
@@ -1092,12 +1116,37 @@ impl TurnMachine {
             }
         }
 
-        self.messages.push(Message::assistant_with_tools(
-            round.ledger.assistant_text,
-            calls,
-        ));
+        let asked = Message::assistant_with_tools(round.ledger.assistant_text, calls);
+        notices.extend(self.kept(|| {
+            Kept::Closed {
+                messages: std::iter::once(asked.clone())
+                    .chain(answers.iter().cloned())
+                    .collect(),
+            }
+        }));
+        self.messages.push(asked);
         self.messages.extend(answers);
         self.save_then(AfterSave::BeginRound).after(notices)
+    }
+
+    /// What to say of the turn's tool work, when it is being kept.
+    fn kept(&self, what: impl FnOnce() -> Kept) -> Option<Notice> {
+        self.config.keeps_rounds.then(|| Notice::Kept(what()))
+    }
+
+    /// That the model asked for `round`.
+    fn kept_asking(&self, round: &ToolRound) -> Vec<Notice> {
+        self.kept(|| Kept::Asked {
+            text: round.ledger.assistant_text.clone(),
+            calls: round
+                .ledger
+                .calls
+                .iter()
+                .map(|entry| entry.call.clone())
+                .collect(),
+        })
+        .into_iter()
+        .collect()
     }
 
     fn finish(
@@ -1198,6 +1247,7 @@ mod tests {
             failover_windows: Vec::new(),
             compacts: false,
             checkpointed: false,
+            keeps_rounds: false,
         }
     }
 
@@ -1414,6 +1464,94 @@ mod tests {
         assert_eq!(completion.response.token_count, 2);
         assert_eq!(completion.response.usage.input_tokens, 10);
         assert_eq!(machine.dispatches(), 1);
+    }
+
+    /// What a step says of the turn's tool work.
+    fn kept(step: &Step) -> Vec<&Kept> {
+        step.notices
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::Kept(kept) => Some(kept),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_turn_asked_to_says_what_its_tool_work_leaves_as_it_happens() {
+        let (first, second) = (call("1", "read"), call("2", "read"));
+        let mut machine = start(TurnConfig {
+            keeps_rounds: true,
+            ..config()
+        });
+        admit(&mut machine);
+
+        // The round is asked for, and its first call is started.
+        let step = machine.step(round(
+            "looking",
+            StopReason::ToolUse,
+            vec![first.clone(), second.clone()],
+        ));
+        assert_eq!(
+            kept(&step),
+            [
+                &Kept::Asked {
+                    text: "looking".to_string(),
+                    calls: vec![first.clone(), second.clone()],
+                },
+                &Kept::Started { position: 0 },
+            ]
+        );
+
+        // Its result is said before the next call starts.
+        let step = machine.step(ran(0, &first, json!("a")));
+        assert_eq!(
+            kept(&step),
+            [
+                &Kept::Answered {
+                    position: 0,
+                    result: Message::tool("1", "\"a\""),
+                },
+                &Kept::Started { position: 1 },
+            ]
+        );
+
+        // The last result closes the round, with the messages the next
+        // request carries.
+        let step = machine.step(ran(1, &second, json!("b")));
+        let closed = vec![
+            Message::assistant_with_tools("looking", vec![first, second]),
+            Message::tool("1", "\"a\""),
+            Message::tool("2", "\"b\""),
+        ];
+        assert_eq!(
+            kept(&step),
+            [
+                &Kept::Answered {
+                    position: 1,
+                    result: Message::tool("2", "\"b\""),
+                },
+                &Kept::Closed {
+                    messages: closed.clone(),
+                },
+            ]
+        );
+        assert_eq!(admit(&mut machine)[1..], closed);
+
+        // The answer is no tool work.
+        assert!(kept(&machine.step(answer("done"))).is_empty());
+    }
+
+    #[test]
+    fn a_turn_not_asked_to_says_nothing_of_its_tool_work() {
+        let read = call("1", "read");
+        let mut machine = start(config());
+        admit(&mut machine);
+
+        let step = machine.step(round("", StopReason::ToolUse, vec![read.clone()]));
+        assert!(kept(&step).is_empty());
+        let step = machine.step(ran(0, &read, json!("a")));
+        assert!(kept(&step).is_empty());
     }
 
     #[test]

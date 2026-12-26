@@ -12,6 +12,7 @@
 //! argument. The documentation says to keep secrets in environment
 //! variables for that reason.
 
+use crate::messages::{Content, ContentPart, Message};
 use serde_json::Value;
 
 /// What a removed value is replaced with.
@@ -469,6 +470,79 @@ pub(super) fn json(value: &mut Value) {
     }
 }
 
+/// The shortest secret that is looked for in what a tool returned.
+/// Replacing every `x` would say more about a key than the key does.
+const SHORTEST_KNOWN_SECRET: usize = 8;
+
+/// A turn's tool work as a session stores it: every occurrence of a secret
+/// the run knows, such as a provider's key or a saved sign-in token, is
+/// replaced with [`REDACTED`].
+///
+/// A command such as `env` can print the very key the run is using, and a
+/// kept tool result would put it in the session database. This is the same
+/// replacement a run record gets when it is written. It covers a tool
+/// result's text, the arguments of a call, and what the model said beside
+/// its calls. Messages with nothing of the kind are returned as they are.
+pub(crate) fn stored(messages: &[Message], known: &[String]) -> Vec<Message> {
+    let known: Vec<&str> = known
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| secret.len() >= SHORTEST_KNOWN_SECRET)
+        .collect();
+    if known.is_empty() {
+        return messages.to_vec();
+    }
+    let clean = |text: &str| {
+        known.iter().fold(text.to_string(), |text, secret| {
+            text.replace(secret, REDACTED)
+        })
+    };
+    messages
+        .iter()
+        .map(|message| {
+            let holds = |text: &str| known.iter().any(|secret| text.contains(secret));
+            let mut stored = message.clone();
+            if holds(&message.text()) {
+                let mut content = Content::default();
+                for part in message.content.parts() {
+                    match part {
+                        ContentPart::Text(text) => content.push_text(clean(text)),
+                        other => content.push(other.clone()),
+                    }
+                }
+                stored.content = content;
+            }
+            for call in stored.tool_calls.iter_mut().flatten() {
+                clean_value(&mut call.arguments, &holds, &clean);
+            }
+            stored
+        })
+        .collect()
+}
+
+/// Cleans every string in `value`, keys included.
+fn clean_value(value: &mut Value, holds: &impl Fn(&str) -> bool, clean: &impl Fn(&str) -> String) {
+    match value {
+        Value::String(text) if holds(text) => *text = clean(text),
+        Value::Array(items) => {
+            for item in items {
+                clean_value(item, holds, clean);
+            }
+        }
+        Value::Object(fields) => {
+            let cleaned = std::mem::take(fields)
+                .into_iter()
+                .map(|(name, mut field)| {
+                    clean_value(&mut field, holds, clean);
+                    (if holds(&name) { clean(&name) } else { name }, field)
+                })
+                .collect();
+            *fields = cleaned;
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +862,50 @@ mod tests {
                 "endpoint": "https://redacted@example.com/x",
             })
         );
+    }
+
+    #[test]
+    fn stored_tool_work_loses_every_secret_the_run_knows() {
+        use crate::messages::ToolCall;
+
+        let key = "sk-live-0123456789abcdef".to_string();
+        let token = "tok_ABCDEFGH12345678".to_string();
+        let round = vec![
+            Message::user("print the environment"),
+            Message::assistant_with_tools(
+                format!("Running it with {key}."),
+                vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({
+                        "command": format!("curl -H 'Authorization: Bearer {token}' host"),
+                        "env": { "KEY": [key.clone()] },
+                    }),
+                }],
+            ),
+            Message::tool("call_1", format!("API_KEY={key}\nHOME=/home/me\nT={token}")),
+            Message::assistant("Done."),
+        ];
+
+        let stored = stored(&round, &[key.clone(), token.clone(), "short".to_string()]);
+
+        let written = serde_json::to_string(&stored).expect("serializes");
+        assert!(
+            !written.contains(&key) && !written.contains(&token),
+            "{written}"
+        );
+        assert_eq!(
+            stored[2].text(),
+            format!("API_KEY={REDACTED}\nHOME=/home/me\nT={REDACTED}")
+        );
+        let call = &stored[1].tool_calls.as_ref().expect("the call stays")[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.arguments["env"]["KEY"][0], REDACTED);
+        assert_eq!(stored[2].tool_call_id.as_deref(), Some("call_1"));
+        // What holds no secret is stored as it was, and a secret too short
+        // to be one is not looked for.
+        assert_eq!(stored[0], round[0]);
+        assert_eq!(stored[3], round[3]);
+        assert_eq!(super::stored(&round, &[]), round);
     }
 }

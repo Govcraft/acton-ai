@@ -147,6 +147,12 @@ pub struct PersistCtx<'a> {
     pub store: &'a ActorHandle,
     pub conversation_id: &'a ConversationId,
     pub session_name: &'a str,
+    /// The secrets this run knows, such as its providers' keys. Each is
+    /// taken out of what a turn's tools returned before that is stored.
+    pub secrets: &'a [String],
+    /// The secrets the run gets while it runs, such as a sign-in token it
+    /// has renewed. Read when a turn's tool work is stored.
+    pub(in crate::cli) live: Option<crate::cli::runtime::LiveSecrets>,
 }
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -981,22 +987,42 @@ async fn flush_new_messages(
     let Turn { records, asked } = turn;
     let history = conv.history();
     // A turn that made a summary leaves the history shorter than it was,
-    // ending with the message and its answer.
+    // ending with the message, the tool work the conversation kept of the
+    // turn, and the answer. None of that tool work is a user message, so
+    // the newest one is the message that was sent.
     let from = if records.is_empty() {
         *cursor
     } else {
-        history.len().saturating_sub(1 + asked)
+        let sent = history
+            .iter()
+            .rposition(|message| message.role == crate::messages::MessageRole::User)
+            .unwrap_or(history.len());
+        // Already saved when the message was sent again.
+        (sent + 1 - asked.min(1)).min(history.len())
     };
     if history.len() <= from {
         return Ok(());
     }
-    let (asked, answered) = history[from..].split_at(asked);
+    let (asked, answered) = history[from..].split_at(asked.min(history.len() - from));
+    // Only tool work can hold what a tool printed, and only a chat that
+    // keeps it has any.
+    let mut known = Vec::new();
+    if answered
+        .iter()
+        .any(|message| message.role == crate::messages::MessageRole::Tool)
+    {
+        known.extend_from_slice(ctx.secrets);
+        if let Some(live) = &ctx.live {
+            known.extend(live.now().await);
+        }
+    }
     let turn = SessionTurn {
         session: ctx.session_name.to_string(),
         conversation_id: ctx.conversation_id.clone(),
         asked: asked.to_vec(),
         compactions: records.to_vec(),
-        answered: answered.to_vec(),
+        // What tools returned is stored as a run record stores it.
+        answered: crate::cli::redact::stored(answered, &known),
         note: None,
     };
     crate::cli::chat_session::save_turn(ctx.store, turn)
@@ -1121,6 +1147,167 @@ mod tests {
         (store, conversation_id)
     }
 
+    /// A key the run knows, which the tool below prints.
+    const PRINTED_KEY: &str = "sk-live-0123456789abcdef";
+
+    /// Asks for `peek` once for every message, answers once it has the
+    /// result, and summarizes when asked to.
+    #[derive(Debug)]
+    struct Reader;
+
+    #[async_trait::async_trait]
+    impl LLMClient for Reader {
+        async fn send_request(
+            &self,
+            request: ClientRequest<'_>,
+        ) -> Result<LLMClientResponse, LLMError> {
+            use crate::messages::{MessageRole, ToolCall};
+
+            let summarizing = request
+                .messages
+                .iter()
+                .any(|message| message.text().contains(COMPACTION_PROMPT));
+            if summarizing {
+                return Ok(LLMClientResponse::new(
+                    "The user asked several things and each file was read.",
+                    StopReason::EndTurn,
+                ));
+            }
+            let read = request
+                .messages
+                .last()
+                .is_some_and(|message| message.role == MessageRole::Tool);
+            if read {
+                return Ok(LLMClientResponse::new("I read it.", StopReason::EndTurn));
+            }
+            let mut asks = LLMClientResponse::new("Reading.", StopReason::ToolUse);
+            asks.tool_calls = vec![ToolCall {
+                id: "a provider's own id!".to_string(),
+                name: "peek".to_string(),
+                arguments: serde_json::json!({}),
+            }];
+            Ok(asks)
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_tool_work_is_saved_without_secrets_and_reads_back_as_the_chat_held_it() {
+        use crate::messages::{MessageRole, ToolDefinition};
+
+        let ai = ActonAI::builder()
+            .app_name("chat-keeps-tool-work")
+            .provider_client(
+                "mine",
+                ProviderConfig::custom("scripted-model"),
+                std::sync::Arc::new(Reader),
+            )
+            .context_window(ContextWindow::new(ContextWindowConfig {
+                max_tokens: 4_000,
+                reserved_for_response: 0,
+                ..ContextWindowConfig::default()
+            }))
+            .compaction(CompactionConfig::default())
+            .launch()
+            .await
+            .expect("a runtime with a supplied client must launch");
+        let peek = ToolDefinition::new(
+            "peek",
+            "For this test",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        let conv = ai
+            .conversation()
+            .keep_tool_rounds(true)
+            .with_tool(peek, |_args| async {
+                Ok(serde_json::json!({ "printed": format!("API_KEY={PRINTED_KEY}") }))
+            })
+            .expect("the name is free")
+            .build()
+            .await;
+        let (store, conversation_id) = a_session(&ai).await;
+        let secrets = [PRINTED_KEY.to_string()];
+        let persist = Some(PersistCtx {
+            store: &store,
+            conversation_id: &conversation_id,
+            session_name: "main",
+            secrets: &secrets,
+            live: None,
+        });
+
+        let mut cursor = conv.len();
+        let mut summaries = 0;
+        for turn in 1..=12 {
+            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
+            let sent = Sent::new(&asked);
+            let answer = conv
+                .send_with(sent.text, sent.options())
+                .await
+                .expect("an answer");
+            summaries += answer.compactions.len();
+            flush_new_messages(&conv, &persist, &mut cursor, sent.turn(&answer.compactions))
+                .await
+                .expect("the turn is saved");
+
+            // The chat holds the turn's tool work between the message and
+            // its answer, under an id of ours.
+            let history = conv.history();
+            let tail: Vec<MessageRole> = history[history.len() - 4..]
+                .iter()
+                .map(|message| message.role)
+                .collect();
+            assert_eq!(
+                tail,
+                [
+                    MessageRole::User,
+                    MessageRole::Assistant,
+                    MessageRole::Tool,
+                    MessageRole::Assistant
+                ],
+                "turn {turn}"
+            );
+            let call = &history[history.len() - 3];
+            let id = &call.tool_calls.as_ref().expect("a call")[0].id;
+            crate::types::ToolCallId::parse(id).expect("an id of ours");
+            assert_eq!(history[history.len() - 2].tool_call_id.as_ref(), Some(id));
+
+            // What a later start loads is that history, with the key the
+            // tool printed taken out.
+            let resumed = crate::cli::chat_session::history(&store, &conversation_id)
+                .await
+                .expect("loads");
+            assert_eq!(
+                resumed,
+                crate::cli::redact::stored(&history, &secrets),
+                "turn {turn}"
+            );
+        }
+        // Some of those turns summarized, which is the harder case to save.
+        assert!(summaries >= 1, "{summaries} summaries");
+
+        // The key is in the chat's own history and nowhere in the database.
+        assert!(conv
+            .history()
+            .iter()
+            .any(|message| message.text().contains(PRINTED_KEY)));
+        let saved = store
+            .ask(LoadConversation {
+                conversation_id: conversation_id.clone(),
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("the conversation loads");
+        let written = serde_json::to_string(&saved).expect("serializes");
+        assert!(!written.contains(PRINTED_KEY), "the key was stored");
+        assert!(written.contains("[redacted]"));
+
+        ai.shutdown().await.expect("shutdown");
+    }
+
     /// Refuses as many requests as it is told to, then answers like
     /// [`Scripted`].
     #[derive(Debug, Default)]
@@ -1189,6 +1376,8 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            secrets: &[],
+            live: None,
         });
 
         let mut cursor = conv.len();
@@ -1274,6 +1463,8 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            secrets: &[],
+            live: None,
         });
 
         let mut cursor = conv.len();
