@@ -218,6 +218,12 @@ pub async fn execute<'a>(
         return Err(problem);
     }
 
+    if !output.is_quiet() {
+        if let Some(said) = runs_without(&cases, &args.name, |tool| plan.names_live(tool)) {
+            let _ = output.status(&said);
+        }
+    }
+
     let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.provider.as_deref()))
         .unwrap_or_default();
     let sampling = sampling_asked_for(&plan);
@@ -336,6 +342,54 @@ pub async fn execute<'a>(
 }
 
 /// Reads the dataset and says which file it was.
+/// What to say before the trials when cases come from turns that called
+/// a tool whose answers change from day to day, and the job does not
+/// have it: such a case is not run as its turn was. `None` when there is
+/// nothing to say.
+fn runs_without(
+    cases: &[dataset::Case],
+    job: &str,
+    names: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut tools: Vec<&str> = Vec::new();
+    let mut from = 0usize;
+    for case in cases {
+        let missing: Vec<&str> = case.written["meta"]["live_tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            // Only the tools a job must name to have: anything else in a
+            // dataset someone wrote by hand is not this rule's business.
+            .filter(|tool| crate::tools::builtins::CHANGES_BY_THE_DAY.contains(tool))
+            .filter(|tool| !names(tool))
+            .collect();
+        if !missing.is_empty() {
+            from += 1;
+        }
+        for tool in missing {
+            if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+        }
+    }
+    if tools.is_empty() {
+        return None;
+    }
+    let cases = if from == 1 {
+        "1 case comes from a turn".to_string()
+    } else {
+        format!("{from} cases come from turns")
+    };
+    let named = tools.join(" and ");
+    Some(format!(
+        "{cases} that called {named}. The job '{job}' does not name {}, so {} without. \
+         What {named} returned that day is not in the case",
+        if tools.len() == 1 { "it" } else { "them" },
+        if from == 1 { "it runs" } else { "they run" },
+    ))
+}
+
 fn read_dataset(path: &Path) -> Result<(Vec<dataset::Case>, DatasetInfo), CliError> {
     let bytes = std::fs::read(path).map_err(|error| {
         CliError::request(format!(
@@ -396,4 +450,50 @@ fn sampling_asked_for(plan: &JobPlan) -> serde_json::Value {
     }
     sampling.extra_body = super::config::scrub_extra_body(&sampling.extra_body);
     serde_json::to_value(sampling).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod live_tools {
+    use super::{dataset, runs_without};
+
+    fn cases(lines: &[&str]) -> Vec<dataset::Case> {
+        dataset::parse(&lines.join("\n")).expect("the dataset reads")
+    }
+
+    #[test]
+    fn cases_from_turns_that_searched_are_named_before_they_run_without() {
+        let cases = cases(&[
+            r#"{"id":"a","input":"x","meta":{"live_tools":["web_search"]}}"#,
+            r#"{"id":"b","input":"x","meta":{"live_tools":["web_search","latest_release"]}}"#,
+            r#"{"id":"c","input":"x","meta":{"job":"chat"}}"#,
+            r#"{"id":"d","input":"x"}"#,
+        ]);
+        assert_eq!(
+            runs_without(&cases, "chat", |_| false).as_deref(),
+            Some(
+                "2 cases come from turns that called web_search and latest_release. The job \
+                 'chat' does not name them, so they run without. What web_search and \
+                 latest_release returned that day is not in the case"
+            )
+        );
+        // A job that names one of them is short of the other only.
+        assert_eq!(
+            runs_without(&cases, "chat", |tool| tool == "web_search").as_deref(),
+            Some(
+                "1 case comes from a turn that called latest_release. The job 'chat' does not \
+                 name it, so it runs without. What latest_release returned that day is not in \
+                 the case"
+            )
+        );
+        assert_eq!(runs_without(&cases, "chat", |_| true), None);
+    }
+
+    #[test]
+    fn a_case_written_by_hand_says_nothing() {
+        let cases = cases(&[
+            r#"{"id":"a","input":"x","meta":{"live_tools":["bash", 3]}}"#,
+            r#"{"id":"b","input":"x","meta":"a note"}"#,
+        ]);
+        assert_eq!(runs_without(&cases, "chat", |_| false), None);
+    }
 }

@@ -66,19 +66,20 @@ pub(crate) struct Rerun {
     /// Whether the case checks anything. Without a check there is no
     /// pass or fail, only the answers to compare.
     pub(crate) checked: bool,
-    /// Whether the turn searched the web, which a run again does not.
-    pub(crate) searched: bool,
+    /// The tools the turn called whose answers change from day to day,
+    /// which a run again does not have.
+    pub(crate) live: Vec<String>,
 }
 
 impl Rerun {
     /// Makes the case from the turn's record, with `expect` as its check
     /// when there is one.
     pub(crate) fn of(turn: &RecordedTurn, expect: Option<&Value>) -> Result<Self, String> {
-        let (case, searched) = turn.as_a_case(expect)?;
+        let (case, live) = turn.as_a_case(expect)?;
         Ok(Self {
             checked: !case.expect.is_empty(),
             case,
-            searched,
+            live,
         })
     }
 }

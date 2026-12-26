@@ -1474,7 +1474,7 @@ impl Chat<'_> {
             tools,
             asks_first,
             check: expect.as_ref().map(ToString::to_string),
-            searched: rerun.searched,
+            live: rerun.live.clone(),
             left_out,
             turn_cost: record.cost.as_ref().map(|cost| cost.total_microusd),
             left_of_cap: self.spend().await.and_then(|spend| {

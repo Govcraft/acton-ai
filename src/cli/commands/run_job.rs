@@ -305,6 +305,10 @@ pub(crate) struct JobPlan {
     max_rounds: Option<usize>,
     /// The project's facts as this job is told them, when it asked to be.
     memory: Option<ProjectMemory>,
+    /// Which of the [tools whose answers change from day to
+    /// day](crate::tools::builtins::CHANGES_BY_THE_DAY) the job named, and
+    /// so has.
+    names_live: Vec<&'static str>,
 }
 
 /// What a run made beside a chat takes from it.
@@ -319,6 +323,13 @@ pub(crate) struct Beside<'a> {
 }
 
 impl JobPlan {
+    /// Whether the job named `tool`, one of the [tools whose answers
+    /// change from day to day](crate::tools::builtins::CHANGES_BY_THE_DAY),
+    /// and so has it.
+    pub(crate) fn names_live(&self, tool: &str) -> bool {
+        self.names_live.contains(&tool)
+    }
+
     /// Reads the config, finds the job and launches the runtime it needs.
     pub(crate) async fn prepare(
         setup: &JobSetup<'_>,
@@ -463,6 +474,16 @@ impl JobPlan {
                 .deny
                 .push(crate::tools::builtins::LATEST_RELEASE_TOOL.to_string());
         }
+        let names_live = [
+            (asks_to_search, crate::tools::builtins::WEB_SEARCH_TOOL),
+            (
+                asks_for_releases,
+                crate::tools::builtins::LATEST_RELEASE_TOOL,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(asks, tool)| asks.then_some(tool))
+        .collect();
 
         // A job is sent the same prompt on any day unless the run asks for
         // the date. Settled on the config so that it holds for the agents
@@ -525,6 +546,7 @@ impl JobPlan {
             answer,
             max_rounds: setup.max_rounds.or(job.max_tool_rounds),
             memory,
+            names_live,
         })
     }
 
