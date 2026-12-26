@@ -314,7 +314,7 @@ mod in_a_chat {
             },
             Step {
                 after: "\u{b7} this chat",
-                typed: &[b"/settings temperature 0.2\r"],
+                typed: &[b"/settings temperature 0.2 --session\r"],
             },
             Step {
                 after: "From your next message.",
@@ -453,11 +453,12 @@ mod in_a_chat {
         static STEPS: &[Step] = &[
             Step {
                 after: "Message the model",
-                typed: &[b"/settings temperature default\r"],
+                typed: &[b"/settings temperature default --session\r"],
             },
+            // With no word on where to keep it, a change is saved.
             Step {
                 after: "Nothing was changed.",
-                typed: &[b"/settings temperature default --save\r"],
+                typed: &[b"/settings temperature default\r"],
             },
             Step {
                 after: "Starts with your next chat.",
@@ -502,7 +503,7 @@ mod in_a_chat {
         static FIRST: &[Step] = &[
             Step {
                 after: "Message the model",
-                typed: &[b"/settings temperature 0.2\r"],
+                typed: &[b"/settings temperature 0.2 --session\r"],
             },
             Step {
                 after: "this session",

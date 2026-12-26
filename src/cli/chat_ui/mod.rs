@@ -704,8 +704,8 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                 None => {
                     print(settings_view::sheet_lines(&sheet, 100));
                     println!(
-                        "\n  Change one with /settings NAME VALUE. Add --save to keep it for \
-                         every chat."
+                        "\n  Change one with /settings NAME VALUE, which saves it for every \
+                         chat. Add --session to keep it to this one."
                     );
                 }
                 Some((_, Some(entry))) => print(settings_view::about_lines(entry)),

@@ -78,6 +78,10 @@ pub(crate) struct Proposal {
     /// it was started with from the configuration, which `value` and `to`
     /// then are.
     pub(crate) back_to_file: bool,
+    /// Why the saved value is not, or will not be, the one in use, when
+    /// something else comes first: a value the chat was started with, a
+    /// flag, or the environment.
+    pub(crate) comes_first: Option<String>,
 }
 
 /// Why a change was not made.
@@ -91,8 +95,11 @@ pub(crate) enum Refusal {
     NotAValue { name: &'static str, takes: String },
     /// The value is what the setting already is.
     Unchanged { name: &'static str, shown: String },
-    /// A chat cannot take the change, and it was not asked to be saved.
+    /// A chat cannot take the change, and it was asked to stay with the chat.
     NeedsSaving { name: &'static str },
+    /// A chat cannot take the change, and it loosens something, so it is
+    /// not saved without being asked to.
+    AskedToSave { name: &'static str },
     /// The change would stop the next chat from starting, or make no sense.
     WouldBreak { name: &'static str, why: String },
     /// A running chat cannot drop a value its provider was started with.
@@ -113,14 +120,19 @@ impl Refusal {
             Self::NotAValue { name, takes } => format!("{name} takes {takes}."),
             Self::Unchanged { name, shown } => format!("{name} is unchanged ({shown})."),
             Self::NeedsSaving { name } => format!(
-                "{name} is read when a chat starts, so it cannot change in this one. Add \
-                 --save to save it for your next chat."
+                "{name} is read when a chat starts, so it cannot change in this one. Leave \
+                 out --session to save it for your next chat."
+            ),
+            Self::AskedToSave { name } => format!(
+                "{name} is read when a chat starts, and this change takes away something \
+                 that holds the model back, so it is saved only when you ask. Add --save to \
+                 save it for your next chat."
             ),
             Self::WouldBreak { why, .. } => why.clone(),
             Self::StartedWith { name, held } => format!(
                 "This chat was started with {name} {held} from the configuration, and a \
                  running chat cannot go back to sending none. Give a value to change it \
-                 here, or add --save to take it out of the file for your next chat."
+                 here, or leave out --session to take it out of the file for your next chat."
             ),
         }
     }
@@ -240,6 +252,37 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
 }
 
 impl Sheet {
+    /// Where a change is kept when the person did not say.
+    ///
+    /// It is saved to the configuration file, so that it is there in
+    /// every chat. Three kinds of change stay with the chat they are made
+    /// in: one that takes away something that holds the model back, a
+    /// move to another provider, and `default` for a value the session
+    /// set itself, which undoes that. Each of them is saved only when
+    /// the person asks for it.
+    pub(crate) fn keeps(&self, named: &str, raw: &str) -> Keep {
+        if !self.in_chat {
+            return Keep::Saved;
+        }
+        let Some(entry) = self.find(named) else {
+            return Keep::Saved;
+        };
+        if entry.id == Id::Provider {
+            return Keep::ThisChat;
+        }
+        let own = matches!(
+            entry.source,
+            super::Source::ThisChat | super::Source::ThisSession
+        );
+        if own && matches!(parse(entry, raw), Ok(Wanted::Default)) {
+            return Keep::ThisChat;
+        }
+        match self.propose(named, raw, Keep::Saved) {
+            Ok(proposal) if proposal.loosens.is_some() => Keep::ThisChat,
+            _ => Keep::Saved,
+        }
+    }
+
     /// Checks a change a person asked for.
     ///
     /// # Errors
@@ -321,6 +364,7 @@ impl Sheet {
                 when: entry.when,
                 loosens: None,
                 back_to_file: true,
+                comes_first: None,
             });
         }
 
@@ -344,7 +388,43 @@ impl Sheet {
             edits,
             when: entry.when,
             back_to_file: false,
+            comes_first: (keep == Keep::Saved)
+                .then(|| self.comes_first(entry, held.map(|(_, held)| held.as_str())))
+                .flatten(),
         })
+    }
+
+    /// What stands between a saved value and its use, in a sentence.
+    fn comes_first(&self, entry: &Entry, held: Option<&str>) -> Option<String> {
+        if let Some(held) = held {
+            return Some(format!(
+                "This chat was started with {} {held}, and its provider sends that until \
+                 the chat ends.",
+                entry.name
+            ));
+        }
+        match &entry.source {
+            super::Source::Environment(variable) => Some(format!(
+                "${variable} is set and comes before the file, so a chat started with it \
+                 set does not use the saved value."
+            )),
+            // A running chat takes a value it can take over its flag.
+            super::Source::Flag(_) | super::Source::Override
+                if self.in_chat && entry.when == When::AtOnce =>
+            {
+                None
+            }
+            super::Source::Flag(flag) => Some(format!(
+                "This run was started with {flag}, which comes before the file whenever \
+                 it is given."
+            )),
+            super::Source::Override => Some(
+                "This run was started with --set for it, which comes before the file \
+                 whenever it is given."
+                    .to_string(),
+            ),
+            _ => None,
+        }
     }
 
     /// What a person is told before a running chat moves to another
@@ -589,6 +669,48 @@ mod tests {
 
     fn in_chat() -> Sheet {
         sheet_of(FILE, Some(&running()))
+    }
+
+    /// A change is saved when the person does not say where to keep it.
+    /// What loosens, a move to another provider, and `default` for a
+    /// value the session set itself stay with the chat.
+    #[test]
+    fn a_change_is_saved_unless_it_belongs_to_the_chat() {
+        let mut sheet = in_chat();
+        assert_eq!(sheet.keeps("temperature", "0.2"), Keep::Saved);
+        assert_eq!(sheet.keeps("context", "65536"), Keep::Saved);
+        assert_eq!(sheet.keeps("approval", "deny"), Keep::Saved);
+        assert_eq!(sheet.keeps("approval", "auto"), Keep::ThisChat);
+        assert_eq!(sheet.keeps("sandbox", "off"), Keep::ThisChat);
+        assert_eq!(sheet.keeps("provider", "claude"), Keep::ThisChat);
+
+        // The file's own value is taken out of the file.
+        assert_eq!(sheet.keeps("temperature", "default"), Keep::Saved);
+        let own = sheet
+            .propose("temperature", "0.2", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&own, Keep::ThisChat);
+        assert_eq!(sheet.keeps("temperature", "default"), Keep::ThisChat);
+    }
+
+    /// The chat was started with a temperature from the file. Saving the
+    /// default takes it out of the file, and says why this chat goes on
+    /// sending it.
+    #[test]
+    fn a_saved_value_that_is_not_in_use_says_what_comes_first() {
+        let sheet = in_chat();
+        let saved = sheet
+            .propose("temperature", "default", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(saved.live, None);
+        let why = saved.comes_first.expect("said");
+        assert!(why.contains("started with temperature 0.7"), "{why}");
+
+        // A value the chat takes at once has nothing in its way.
+        let taken = sheet
+            .propose("temperature", "0.2", Keep::Saved)
+            .expect("a valid change");
+        assert_eq!(taken.comes_first, None);
     }
 
     /// Moving a running chat to another provider is said before it is

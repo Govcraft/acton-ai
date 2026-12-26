@@ -86,8 +86,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /history          list messages in the current session\n  \
      /retry            resend the previous user message\n  \
      /settings         show the settings and change one\n  \
-     /settings NAME VALUE [--save]\n  \
-     \x20                 change one for this session, or for every chat\n  \
+     /settings NAME VALUE [--session]\n  \
+     \x20                 change one and save it, or keep it to this session.\n  \
+     \x20                 What loosens safety is saved only with --save\n  \
      /model            choose another of your configured models\n  \
      /model NAME       move this session to it, from your next message\n  \
      /receipt          show what the last turn took and where its record is.\n  \

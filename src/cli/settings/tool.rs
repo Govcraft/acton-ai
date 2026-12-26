@@ -93,8 +93,9 @@ fn told(sheet: &Sheet) -> Value {
         },
         "settings": sheet.entries.iter().map(setting).collect::<Vec<_>>(),
         "to_change": "The person changes a setting by typing `/settings NAME VALUE` in the \
-                      chat, with `--save` to write it to the config file, or `/model NAME` \
-                      for another model. You cannot change one: tell them the command.",
+                      chat, which writes it to the config file, with `--session` to keep \
+                      it to this session, or `/model NAME` for another model. A change \
+                      that loosens safety is kept to the chat unless they add `--save`. You cannot change one: tell them the command.",
     })
 }
 

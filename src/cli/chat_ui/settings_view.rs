@@ -33,14 +33,16 @@ pub(crate) enum Ask {
 /// What `/settings ...` asked for.
 ///
 /// `/settings` alone opens the panel, `/settings NAME` opens it at one
-/// setting, and `/settings NAME VALUE` changes one for this chat, or with
-/// `--save` for every chat.
+/// setting, and `/settings NAME VALUE` changes one. `--session` keeps the
+/// change to this session and `--save` writes it to the configuration
+/// file. With neither, the keeper decides: see `Sheet::keeps`.
 pub(crate) fn parse(arguments: &str) -> Ask {
-    let mut keep = Keep::ThisChat;
+    let mut keep = None;
     let mut words = Vec::new();
     for word in arguments.split_whitespace() {
         match word {
-            "--save" | "-s" => keep = Keep::Saved,
+            "--save" | "-s" => keep = Some(Keep::Saved),
+            "--session" => keep = Some(Keep::ThisChat),
             other => words.push(other),
         }
     }
@@ -71,8 +73,11 @@ pub(crate) fn typed(entry: &Entry) -> Option<String> {
 /// What a setting is and what it takes, for someone about to type a value.
 pub(crate) fn about_lines(entry: &Entry) -> Vec<Line> {
     let saving = match entry.when {
-        When::AtOnce => "Works from your next message. Add --save to keep it for every chat.",
-        When::NextChat => "Read when a chat starts: add --save, and it starts with your next chat.",
+        When::AtOnce => {
+            "Works from your next message and is saved for every chat. Add --session to keep \
+             it to this one."
+        }
+        When::NextChat => "Saved, and read when a chat starts: it starts with your next chat.",
     };
     vec![
         Line::plain("  ")
@@ -104,7 +109,9 @@ struct Choosing {
     /// What can be chosen, and a note beside each.
     options: Vec<(String, String)>,
     at: usize,
-    keep: Keep,
+    /// Where the person said to keep the change, with Tab. Until they
+    /// do, it is where the highlighted value is kept by default.
+    keep: Option<Keep>,
 }
 
 /// The list of settings, while it is open.
@@ -177,11 +184,7 @@ impl Panel {
                     options,
                     at,
                     // A value read when a chat starts can only be saved.
-                    keep: if entry.when == When::AtOnce {
-                        Keep::ThisChat
-                    } else {
-                        Keep::Saved
-                    },
+                    keep: (entry.when == When::NextChat).then_some(Keep::Saved),
                 });
                 None
             }
@@ -191,9 +194,24 @@ impl Panel {
         }
     }
 
+    /// Where the highlighted value would be kept: where the person said
+    /// with Tab, or else where a change to that value is kept by default.
+    fn keeping(&self) -> Keep {
+        let (Some(choosing), Some(entry)) = (self.choosing.as_ref(), self.entry()) else {
+            return Keep::Saved;
+        };
+        choosing.keep.unwrap_or_else(|| {
+            let value = choosing.options.get(choosing.at);
+            value.map_or(Keep::Saved, |(value, _)| {
+                self.sheet.keeps(entry.word, value)
+            })
+        })
+    }
+
     /// A key was pressed while the panel is open.
     pub(crate) fn key(&mut self, key: KeyEvent) -> Did {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let kept = self.keeping();
         if let Some(choosing) = self.choosing.as_mut() {
             let last = choosing.options.len().saturating_sub(1);
             match key.code {
@@ -208,24 +226,24 @@ impl Panel {
                         .get(self.at)
                         .is_some_and(|entry| entry.when == When::AtOnce);
                     if at_once {
-                        choosing.keep = match choosing.keep {
+                        choosing.keep = Some(match kept {
                             Keep::ThisChat => Keep::Saved,
                             Keep::Saved => Keep::ThisChat,
-                        };
+                        });
                     }
                 }
                 KeyCode::Enter => {
                     let Some((value, _)) = choosing.options.get(choosing.at).cloned() else {
                         return Did::Stay;
                     };
-                    let keep = choosing.keep;
                     let Some(entry) = self.entry() else {
                         return Did::Close;
                     };
+                    // What the panel showed is what is asked for.
                     return Did::Ask(Ask::Change(Change {
                         named: entry.word.to_string(),
                         value,
-                        keep,
+                        keep: Some(kept),
                     }));
                 }
                 KeyCode::Esc => self.choosing = None,
@@ -380,6 +398,7 @@ impl Panel {
         rows.push((Line::new(), false));
 
         rows.push((Line::dim("  Keep it for"), false));
+        let keeping = self.keeping();
         let file = tilde(&self.sheet.file);
         let every = if self.sheet.file_exists {
             format!("saves to {file}")
@@ -407,14 +426,11 @@ impl Panel {
                 ("this chat ", "nothing is saved")
             };
             rows.push((
-                kept(label, note.to_string(), choosing.keep == Keep::ThisChat),
+                kept(label, note.to_string(), keeping == Keep::ThisChat),
                 false,
             ));
         }
-        rows.push((
-            kept("every chat", every, choosing.keep == Keep::Saved),
-            false,
-        ));
+        rows.push((kept("every chat", every, keeping == Keep::Saved), false));
         rows
     }
 }
@@ -707,17 +723,19 @@ approval = "ask"
                 keep,
             })
         };
+        // With no word on where to keep it, the keeper decides.
+        assert_eq!(parse("effort high"), change("effort", "high", None));
         assert_eq!(
-            parse("effort high"),
-            change("effort", "high", Keep::ThisChat)
+            parse("effort high --session"),
+            change("effort", "high", Some(Keep::ThisChat))
         );
         assert_eq!(
             parse("context 65536 --save"),
-            change("context", "65536", Keep::Saved)
+            change("context", "65536", Some(Keep::Saved))
         );
         assert_eq!(
             parse("--save reasoning effort high"),
-            change("reasoning effort", "high", Keep::Saved)
+            change("reasoning effort", "high", Some(Keep::Saved))
         );
     }
 
@@ -789,14 +807,30 @@ approval = "ask"
             .find(|row| row.contains("› ask"))
             .expect("marked");
         assert!(ask.contains("now ·"), "{ask}");
-        assert!(rows.iter().any(|row| row.contains("› this chat")));
         assert_eq!(
             panel.keys(),
             "↑↓ choose · Tab this chat or every chat · Enter apply · Esc back"
         );
 
-        // Down to `auto`, Tab to save it, Enter.
+        // Down twice to `deny`, which holds the model back more: it
+        // would be saved.
         assert_eq!(panel.key(press(KeyCode::Down)), Did::Stay);
+        assert_eq!(panel.key(press(KeyCode::Down)), Did::Stay);
+        assert!(
+            text(&panel.rows(79, 40))
+                .iter()
+                .any(|row| row.contains("› every chat")),
+            "a stricter mode is saved unless the person says otherwise"
+        );
+        // Up to `auto`, which loosens: it stays with the chat until Tab
+        // says to save it.
+        assert_eq!(panel.key(press(KeyCode::Up)), Did::Stay);
+        assert!(
+            text(&panel.rows(79, 40))
+                .iter()
+                .any(|row| row.contains("› this chat")),
+            "a looser mode stays with the chat unless the person says otherwise"
+        );
         assert_eq!(panel.key(press(KeyCode::Tab)), Did::Stay);
         assert!(text(&panel.rows(79, 40))
             .iter()
@@ -806,7 +840,7 @@ approval = "ask"
             Did::Ask(Ask::Change(Change {
                 named: "approval".to_string(),
                 value: "auto".to_string(),
-                keep: Keep::Saved,
+                keep: Some(Keep::Saved),
             }))
         );
     }
@@ -838,7 +872,7 @@ approval = "ask"
             Did::Ask(Ask::Change(Change {
                 named: "summaries".to_string(),
                 value: "off".to_string(),
-                keep: Keep::Saved,
+                keep: Some(Keep::Saved),
             }))
         );
     }
