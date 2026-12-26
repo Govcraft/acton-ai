@@ -191,6 +191,28 @@ Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that 
 
 A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
+### Keep a turn as a test
+
+`/case` keeps the conversation's last recorded turn as a [case `eval` runs](#a-turn-of-a-chat-as-a-case), without leaving the chat. The model is asked what a right answer must pass, and the chat shows what it proposed and whether the turn's own answer passes it:
+
+```text
+› /case
+  Asking the model what a right answer must pass. Ctrl+C skips.
+    case     comment-count
+    check    {"contains":"3"}
+             this turn's answer passes it
+    asked    1,240 in · 31 out · counted in what you have spent
+  Keep it with /case keep, or write your own: /case {"contains": "…"}
+› /case keep
+  added case 'comment-count' to cases.jsonl (4 in all). Run it with: acton-ai eval chat --dataset cases.jsonl
+```
+
+- `/case keep` adds the proposed case to `cases.jsonl` in the workspace. A turn that went wrong should fail its check: read the line that says whether this turn's answer passes before you keep it.
+- `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
+- The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
+- `suggestions = false` under `[cli]` turns the proposals off. `/case` then takes only the checks you write.
+- The case holds what `acton-ai case` would put in it, with the same replacing of credentials and the same warnings about private data.
+
 ### The setup a turn was made with
 
 Two turns can only be compared when the same thing was asked the same way. Every run record names what its run was made with as one id, its *setup*, and the chat shows it: whole in `/receipt`, and its last six characters in the row at the bottom of the window once a turn has asked the model.
@@ -786,6 +808,11 @@ $ acton-ai case ~/.local/share/acton-ai/turns/conv_01maq…/turn_01maq….json \
 $ acton-ai eval chat --dataset cases.jsonl
 ```
 
+`meta` also names the provider, the model and the [setup](#the-setup-a-turn-was-made-with)
+the turn really ran on, which is not always what the chat started with.
+`eval` does not read `meta`: a case runs on the provider you run `eval`
+with.
+
 `history` is the messages of the person and the model, oldest first, as the
 turn's first request carried them. Each is `{"role": "user" | "assistant",
 "content": "text"}`, and you can write one by hand for any job. Credentials
@@ -808,6 +835,11 @@ things differ from the chat the turn came from:
   `--memory`.
 - The model is not told today's date, as a chat is, unless you pass
   `--date`.
+- `web_search` is not offered, as for any job that does not name it: what a
+  search returns changes from day to day. `case` says so when the turn
+  searched. To run such cases with search, define `[jobs.chat]` with a
+  `tools` list that names `web_search`; that job then runs in place of the
+  built-in one.
 
 ## Let the model propose an action
 

@@ -1990,6 +1990,15 @@ pub struct CliFileConfig {
     /// Default: 1024
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_chat_max_mb: Option<u64>,
+
+    /// Whether the chat asks the model for suggestions, such as the check
+    /// `/case` proposes for a turn. Each suggestion is a model request of
+    /// its own and counts toward spend. Turned off, `/case` takes the check
+    /// you write.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<bool>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

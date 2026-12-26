@@ -47,6 +47,15 @@ const MIN_TELLING_CHARS: usize = 12;
 /// closest thing to the other.
 const CLOSE_ENOUGH: f64 = 0.5;
 
+/// How alike a long line must be: see [`Wanted::close_enough`].
+const CLOSE_ENOUGH_LONG: f64 = 0.65;
+
+/// Up to this many characters a line is short, and [`CLOSE_ENOUGH`] holds.
+const SHORT_CHARS: usize = 60;
+
+/// From this many characters a line is long, and [`CLOSE_ENOUGH_LONG`] holds.
+const LONG_CHARS: usize = 160;
+
 /// How many lines of a file are searched for the closest text.
 const MAX_LINES_SEARCHED: usize = 50_000;
 
@@ -223,6 +232,79 @@ impl SpelledBreaks {
             as_what,
         })
     }
+}
+
+/// The answer when the old and the new text are the same, and this very
+/// edit has been refused `refusals` times before in the turn.
+///
+/// The first answer explains. A model that sends the same edit again did
+/// not take that in, so the answer after it is another one: it counts, it
+/// shows what the file says at that place now, and it names the one thing
+/// that would make the edit a change.
+pub(super) fn identical_again(content: &str, text: &str, refusals: u32) -> String {
+    let times = refusals.saturating_add(1);
+    let Some(at) = content.find(text) else {
+        return format!(
+            "The same edit again, refused {times} times now. old_string and new_string are \
+             the same text, and the file does not have it. Do not send this edit again. Read \
+             the file, then send the text it has as old_string and a different text as \
+             new_string."
+        );
+    };
+    let lines = file_lines(content);
+    let first = line_at(content, at) - 1;
+    let last = first + text.trim_end_matches('\n').matches('\n').count();
+    // One line either side, as far as the quote has room.
+    let from = first.saturating_sub(1);
+    let to = (last + 1)
+        .min(lines.len().saturating_sub(1))
+        .min(from + MAX_SHOWN_LINES - 1);
+    let quotes: Vec<Quote> = (from..=to).map(Quote::whole).collect();
+    let (quoted, cut) = excerpt(&lines, &quotes);
+    format!(
+        "The same edit again, refused {times} times now. old_string and new_string are \
+         the same text, so nothing can change. The file at {} says:\n{quoted}\nDo not send \
+         this edit again. If the text there is right, go on to the next step. To change \
+         it, new_string must be the new wording, different from old_string.{}",
+        span(first + 1, last + 1),
+        cut_note(cut),
+    )
+}
+
+/// Why a text must not be written to a file as it stands: it ends with
+/// one of the tool's own argument names, written as the start of the next
+/// argument. `None` for every other text.
+///
+/// A model that garbles a call can run two arguments together, so that
+/// the text for the file ends `...</td>,old_string:`. Applied, that puts
+/// the call's syntax in the file and loses whatever the next argument was
+/// to carry. Only the very end is looked at, and only for a comma, a
+/// name of `fields` and a colon or an equals sign, each with or without
+/// quotes: the same words anywhere else, or at the end in any other
+/// shape, are text like any other.
+pub(super) fn garbled_end(argument: &str, text: &str, fields: &[&str]) -> Option<String> {
+    let quote = |rest: &'_ str| -> usize {
+        rest.strip_suffix(['"', '\''])
+            .or_else(|| rest.strip_suffix("\\\""))
+            .map_or(rest.len(), str::len)
+    };
+    let end = text.trim_end();
+    // An opening quote of the next argument's value, then the separator.
+    let rest = &end[..quote(end)];
+    let rest = rest.trim_end().strip_suffix([':', '='])?.trim_end();
+    let rest = &rest[..quote(rest)];
+    let field = fields.iter().find(|field| rest.ends_with(**field))?;
+    let rest = &rest[..rest.len() - field.len()];
+    let rest = &rest[..quote(rest)];
+    let rest = rest.trim_end().strip_suffix(',')?;
+    let tail = &end[rest.len()..];
+    Some(format!(
+        "{argument} ends with `{tail}`, which is the start of this tool's next argument \
+         and not text for the file: the call ran two arguments together, so nothing was \
+         changed. Send the call again with {argument} holding only the text for the file \
+         and `{field}` as an argument of its own. If the file really must end the text \
+         with `{tail}`, send this same call again and it will be applied."
+    ))
 }
 
 /// The answer when the old and the new text are the same.
@@ -625,7 +707,7 @@ fn closest_within(lines: &[&str], old: &str, max_lines: usize, max_bytes: usize)
         };
         room -= line.len();
         let (score, start) = first.nearest(line);
-        if score >= CLOSE_ENOUGH {
+        if score >= first.close_enough() {
             candidates.push((score, index, start));
         }
     }
@@ -644,7 +726,9 @@ fn closest_within(lines: &[&str], old: &str, max_lines: usize, max_bytes: usize)
             })
             .sum();
         let score = (first_score + following) / (rest.len() + 1) as f64;
-        if best.is_none_or(|(top, ..)| score > top) {
+        // A first line the file has, followed by lines that are nothing
+        // like the rest, is not the place that was meant.
+        if score >= CLOSE_ENOUGH && best.is_none_or(|(top, ..)| score > top) {
             best = Some((score, index, start));
         }
     }
@@ -663,7 +747,7 @@ fn closest_within(lines: &[&str], old: &str, max_lines: usize, max_bytes: usize)
             break;
         };
         let (score, start) = wanted.nearest(line);
-        quotes.push(if score >= CLOSE_ENOUGH {
+        quotes.push(if score >= wanted.close_enough() {
             wanted.lined_up(line, at, start)
         } else {
             Quote::whole(at)
@@ -703,6 +787,20 @@ impl Wanted {
             pairs,
             counts,
         }
+    }
+
+    /// How alike a line of the file must be to this one to be called close.
+    ///
+    /// Long texts in the same language share many pairs of characters
+    /// whatever they say: two unrelated sentences of 180 characters score
+    /// about 0.4, and the best section of a long paragraph reaches 0.5. A
+    /// short line cannot do that by chance. So the bar rises with length,
+    /// from [`CLOSE_ENOUGH`] to [`CLOSE_ENOUGH_LONG`]. A long line that was
+    /// really meant, with a few words changed, scores near 0.9.
+    fn close_enough(&self) -> f64 {
+        let length = self.chars.len().clamp(SHORT_CHARS, LONG_CHARS);
+        let along = (length - SHORT_CHARS) as f64 / (LONG_CHARS - SHORT_CHARS) as f64;
+        CLOSE_ENOUGH + along * (CLOSE_ENOUGH_LONG - CLOSE_ENOUGH)
     }
 
     /// How alike the wanted line and the part of `line` most like it are,
@@ -1337,6 +1435,129 @@ if a {
              nothing. The file has that text at line 3. If that is what the file should \
              say, there is nothing to edit here: go on to the next step. To change it, \
              send a new_string that differs from old_string."
+        );
+    }
+
+    #[test]
+    fn the_same_edit_sent_again_is_counted_and_shown_the_lines_as_they_are() {
+        let first = identical(FILE, "    total");
+        let again = identical_again(FILE, "    total", 1);
+        tidy(&again);
+        assert_ne!(first, again, "a repeat is answered differently");
+        assert!(
+            again.starts_with("The same edit again, refused 2 times now."),
+            "{again}"
+        );
+        // The line, with the one before and the one after, as read_file
+        // would number them.
+        assert!(
+            again.contains("at line 3 says:\n   2\t    let total = width * height;\n   3\t    total\n   4\t}\n"),
+            "{again}"
+        );
+        assert!(
+            again.contains("new_string must be the new wording"),
+            "{again}"
+        );
+        assert!(identical_again(FILE, "    total", 4).contains("refused 5 times"));
+
+        // Text of several lines is shown from its first, in the room there is.
+        let lines = identical_again(FILE, "    let total = width * height;\n    total\n", 1);
+        assert!(lines.contains("at lines 2 to 3 says:\n   1\t"), "{lines}");
+
+        // Text the file does not have cannot be shown.
+        let gone = identical_again(FILE, "fn volume()", 2);
+        tidy(&gone);
+        assert!(
+            gone.contains("refused 3 times") && gone.contains("does not have it"),
+            "{gone}"
+        );
+
+        // A repeat stays short however much text it carries.
+        let long = format!("{}\n", "a line of the file\n".repeat(40));
+        let answer = identical_again(&long, &long, 1);
+        assert!(answer.lines().count() <= MAX_SHOWN_LINES + 2, "{answer}");
+    }
+
+    #[test]
+    fn a_text_that_ends_with_the_start_of_the_next_argument_is_refused() {
+        const FIELDS: [&str; 4] = ["old_string", "new_string", "replace_all", "path"];
+        // What a call that ran two arguments together leaves at the end.
+        for text in [
+            "<td>creative</td>,old_string:",
+            "<td>creative</td>, old_string: ",
+            "<td>creative</td>,\"old_string\":",
+            "<td>creative</td>\",\"old_string\":\"",
+            "<td>creative</td>, 'new_string' = '",
+            "done,replace_all:\n",
+            "done ,path=",
+        ] {
+            let why = garbled_end("new_string", text, &FIELDS);
+            assert!(why.is_some(), "{text:?}");
+            tidy(&why.unwrap());
+        }
+        let why = garbled_end("new_string", "<td>creative</td>,old_string:", &FIELDS).unwrap();
+        assert!(why.contains("ends with `,old_string:`"), "{why}");
+        assert!(
+            why.contains("`old_string` as an argument of its own"),
+            "{why}"
+        );
+
+        // The same words as text, which code about this tool is full of.
+        for text in [
+            "let args = json!({\"path\": path, \"old_string\": old});",
+            "struct Edit { path: String, old_string: String }",
+            "    old_string: String,",
+            "edit(path, old_string: \"a\")",
+            "The fields are path, old_string:\n  the text to replace",
+            "see old_string:",
+            "\"old_string\":",
+            "a, b, old_strings:",
+            "- path:",
+            "",
+            ",",
+        ] {
+            assert_eq!(garbled_end("new_string", text, &FIELDS), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_text_only_weakly_like_a_line_is_said_to_be_like_nothing() {
+        // Two sentences that share a language and nothing else. The best
+        // section of the paragraph is half like the text by its pairs of
+        // characters, which says nothing in a text this long.
+        let paragraph = "When the tide goes out the children walk along the shore collecting \
+            shells and smooth stones, and their grandmother watches from the bench near the \
+            lighthouse with a thermos of tea. The proposed method achieves a substantial \
+            improvement over the baseline in all three benchmark settings, as the table shows. \
+            Copyright 2024 Example Corporation. All rights reserved. Contact us at the address \
+            below for licensing.";
+        let wanted = "The quarterly report shows that revenue grew by twelve percent while \
+            operating costs remained flat, which the board attributed to the new procurement \
+            process introduced in the spring.";
+        let file = format!("# Notes\n\n{paragraph}\n");
+        let answer = not_found(&file, wanted, "something else entirely, never in the file");
+        assert!(
+            answer.contains("nothing in the file is close to it"),
+            "{answer}"
+        );
+
+        // The same long text with a few words changed is still found.
+        let file = format!(
+            "# Notes\n\n{paragraph} The quarterly report shows that revenue grew by eleven \
+             percent while operating costs stayed flat, which the board credited to the new \
+             procurement process introduced in spring.\n"
+        );
+        let answer = not_found(&file, wanted, "something else entirely, never in the file");
+        assert!(answer.contains("The closest text is at line 3"), "{answer}");
+
+        // A first line the file has, followed by lines that are nothing
+        // like the rest, is not the place either.
+        let wanted = "}\n\nfn volume(width: u32, height: u32, depth: u32) -> u32 {\n    width * height * depth\n}";
+        let file = "struct Unrelated;\n\nimpl Unrelated {\n}\n// The end of the file.\n";
+        let answer = not_found(file, wanted, "something else entirely, never in the file");
+        assert!(
+            answer.contains("nothing in the file is close to it"),
+            "{answer}"
         );
     }
 
