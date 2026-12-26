@@ -27,6 +27,7 @@ use mti::prelude::*;
 use super::{Id, Keep, Live, Proposal, Remembered, Sheet, Source, When};
 use crate::cli::approval::Approvals;
 use crate::cli::config_file;
+use crate::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use crate::conversation::Conversation;
 use crate::llm::SamplingParams;
 use crate::memory::{OperationCompleted, SaveSessionSettings};
@@ -154,8 +155,10 @@ pub(crate) struct Reach {
     pub(crate) conversation: Option<Conversation>,
     /// How the conversation was told to sample when it started.
     pub(crate) sampling: SamplingParams,
-    /// Where a save to the configuration file takes its turn.
-    pub(crate) turns: config_file::Turns,
+    /// The runtime's configuration keeper, which writes every saved
+    /// change to the file and announces it. `None` where nothing can be
+    /// saved.
+    pub(crate) config: Option<ActorHandle>,
     /// The chat's session, and what it remembers of the settings changed
     /// in it. `None` where nothing is kept with a session.
     pub(crate) session: Option<Session>,
@@ -180,9 +183,9 @@ struct Keeper {
     reach: Reach,
     /// The change waiting for its word.
     waiting: Option<(ChangeId, Proposal, Keep)>,
-    /// The change being written to the file, and who asked for it. The
-    /// write waits its turn off the mailbox, so the keeper goes on
-    /// answering, and comes back as a [`Wrote`].
+    /// The change the runtime's configuration keeper is writing to the
+    /// file, and who asked for it. Its answer comes back as a message, a
+    /// [`SettingsOutcome`], so this keeper goes on answering meanwhile.
     saving: Option<(Proposal, OutboundEnvelope)>,
     /// The change the store is asked to remember with the session: what
     /// to answer and announce once it has, and who asked.
@@ -208,14 +211,6 @@ const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[acton_message]
 pub(crate) struct Attach {
     pub(crate) conversation: Conversation,
-}
-
-/// The write of a change to the configuration file is over.
-#[acton_message]
-struct Wrote {
-    /// A note when the change was written without a lock against another
-    /// save, or why it was not written.
-    result: Result<Option<String>, String>,
 }
 
 /// What a step decided to do outside the keeper's own state.
@@ -320,11 +315,14 @@ impl Keeper {
         }
     }
 
-    /// The write of the change being saved is over.
-    fn wrote(&mut self, proposal: &Proposal, result: &Result<Option<String>, String>) -> Step {
-        match result {
-            Ok(note) => self.carry_out(proposal, Keep::Saved, note.clone()),
-            Err(why) => Step::refused(format!("{why} Nothing was changed.")),
+    /// The runtime's configuration keeper has answered for the change
+    /// being saved.
+    fn wrote(&mut self, proposal: &Proposal, outcome: &SettingsOutcome) -> Step {
+        match outcome {
+            SettingsOutcome::Changed { note, .. } => {
+                self.carry_out(proposal, Keep::Saved, note.clone())
+            }
+            SettingsOutcome::Refused { why } => Step::refused(why.clone()),
         }
     }
 
@@ -479,24 +477,44 @@ impl Keeper {
 /// What a request is told while an earlier change is still being written.
 const STILL_SAVING: &str = "An earlier change is still being saved. Try again in a moment.";
 
-/// Writes the change a step handed over, off the mailbox, and sends the
-/// keeper what became of it. The write waits its turn behind another
-/// process for a few seconds at most, and the keeper answers everything
-/// else meanwhile.
-fn save(actor: &mut ManagedActor<Started, Keeper>, proposal: Proposal, reply: OutboundEnvelope) {
-    let Some(file) = actor.model.sheet.as_ref().map(|sheet| sheet.file.clone()) else {
-        return;
+/// Hands the change a step decided to save to the runtime's configuration
+/// keeper, the one writer of the file. The request carries this keeper's
+/// own address, so the answer arrives as a message and nothing is waited
+/// for here. The person asked for exactly this change in the chat and
+/// gave its word where it loosens something, which is what
+/// [`Caller::Person`] says.
+fn save(
+    actor: &mut ManagedActor<Started, Keeper>,
+    proposal: Proposal,
+    reply: OutboundEnvelope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+    let Some(config) = actor.model.reach.config.clone() else {
+        return Reply::pending(async move {
+            reply
+                .send(Outcome::Refused(
+                    "Settings cannot be saved from here. Nothing was changed.".to_string(),
+                ))
+                .await;
+        });
     };
-    let turns = actor.model.reach.turns.clone();
-    let edits = proposal.edits.clone();
+    let changes: Vec<SettingChange> = proposal
+        .edits
+        .iter()
+        .map(|edit| SettingChange {
+            key: edit.key.clone(),
+            value: match &edit.change {
+                config_file::Change::Set(value) => Some(value.clone()),
+                config_file::Change::Remove => None,
+            },
+        })
+        .collect();
     actor.model.saving = Some((proposal, reply));
-    let keeper = actor.handle().clone();
-    actor.handle().tracker().spawn(async move {
-        let result = config_file::apply(&turns, &file, &edits)
-            .await
-            .map_err(|error| error.to_string());
-        keeper.send(Wrote { result }).await;
-    });
+    let request = actor.handle().create_envelope(Some(config.reply_address()));
+    Reply::pending(async move {
+        request
+            .send(ChangeSettings::saved(changes, Caller::Person))
+            .await;
+    })
 }
 
 /// Finishes a step in a handler: a change to be saved goes to be written,
@@ -507,8 +525,7 @@ fn settle(
     reply: OutboundEnvelope,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
     if let Some(proposal) = step.save.take() {
-        save(actor, proposal, reply);
-        return Reply::ready();
+        return save(actor, proposal, reply);
     }
     Reply::pending(finish(actor, step, reply))
 }
@@ -604,11 +621,11 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         let step = actor.model.confirm(&ctx.message().ticket);
         settle(actor, step, ctx.reply_envelope())
     });
-    keeper.mutate_on::<Wrote>(|actor, ctx| {
+    keeper.mutate_on::<SettingsOutcome>(|actor, ctx| {
         let Some((proposal, reply)) = actor.model.saving.take() else {
             return Reply::ready();
         };
-        let step = actor.model.wrote(&proposal, &ctx.message().result);
+        let step = actor.model.wrote(&proposal, ctx.message());
         Reply::pending(finish(actor, step, reply))
     });
     keeper.mutate_on::<OperationCompleted>(|actor, ctx| {
@@ -672,9 +689,25 @@ pub(crate) mod tests {
 
     use crate::actor_host::ActorHost;
     use crate::cli::approval::ApprovalRules;
+    use crate::config::keeper::{ConfigKeeper, Kept};
     use crate::config::ApprovalMode;
     use crate::policy::{ApprovalDecision, ToolInvocation};
     use crate::types::{CorrelationId, TurnId};
+
+    /// The runtime's configuration keeper for a chat on `file`, as the
+    /// launch starts it, with its locks kept in `locks`.
+    async fn config_keeper(
+        runtime: &mut ActorRuntime,
+        file: &std::path::Path,
+        locks: &std::path::Path,
+    ) -> ActorHandle {
+        let config = crate::config::from_str(FILE).expect("a configuration");
+        let kept = Kept {
+            turns: Some(config_file::Turns::kept_in(locks)),
+            ..Kept::of(&config, Some(file.to_path_buf()))
+        };
+        ConfigKeeper::spawn(runtime, kept).await
+    }
 
     fn bash() -> ToolInvocation {
         ToolInvocation {
@@ -710,7 +743,7 @@ pub(crate) mod tests {
             approvals: Some(approvals.clone()),
             conversation: None,
             sampling: SamplingParams::default(),
-            turns: config_file::Turns::kept_in(&folder.join("locks")),
+            config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: None,
             relist: None,
         };
@@ -772,7 +805,7 @@ pub(crate) mod tests {
             approvals: Some(approvals),
             conversation: None,
             sampling: SamplingParams::default(),
-            turns: config_file::Turns::kept_in(&folder.join("locks")),
+            config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: Some(Session {
                 store: store.clone(),
                 name: kept.to_string(),
@@ -982,7 +1015,7 @@ pub(crate) mod tests {
             approvals: None,
             conversation: None,
             sampling: SamplingParams::default(),
-            turns: config_file::Turns::kept_in(&folder.path().join("locks")),
+            config: Some(config_keeper(&mut runtime, &file, &folder.path().join("locks")).await),
             session: Some(Session {
                 store: silent,
                 name: "api".to_string(),

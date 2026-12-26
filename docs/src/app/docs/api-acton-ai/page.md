@@ -142,6 +142,20 @@ pub fn provider_names(&self) -> impl Iterator<Item = &str>
 
 Returns an iterator over the names of all registered providers.
 
+#### `change_settings()`
+
+```rust
+pub async fn change_settings(&self, change: ChangeSettings) -> Result<SettingsOutcome, ActonAIError>
+```
+
+Asks the configuration keeper to change settings while the runtime runs. `ChangeSettings::saved(changes, by)` writes the change to the configuration file; `ChangeSettings::for_this_run(changes, by)` holds it for this run only. A change is a `SettingChange::set(["providers", "local", "temperature"], 0.2)` or a `SettingChange::unset(key)`, which takes the key out so its default applies again. The changes of one message are made together or not at all.
+
+The keeper is the runtime's only writer of its file. It takes changes one at a time, keeps the file's comments and layout, and when a write fails it changes nothing and answers `SettingsOutcome::Refused { why }`. A change that is made is answered with `Changed { revision, note }` and broadcast as `ConfigChanged { revision, changes, keep, by }`; an actor that uses a value subscribes to that. Values in the event are written as in a TOML file and hold no credential.
+
+`by` says who asks. `Caller::Person` is sent by a front end that vouches for it: a person asked for exactly this, and confirmed it where it loosens something. `Caller::Model` and `Caller::Program` are held to the keys they change, whether they set one or take it out. Refused for them, with the reason: any key under `sandbox`, `tool_policy`, `budget` or `audit`, the approval mode, the limits on tool rounds, the default provider and a provider's failover list, a provider's address and key source, MCP servers, telemetry and search addresses, and a path that leaves the project's folder. A change that carries a table is checked key by key. No caller may send a credential: name the environment variable that holds it. A value a person writes that holds one, such as an address with a password, goes to the file as written and is scrubbed in what the keeper lists and announces. A program that starts without a file names the one to create with `ActonAIBuilder::save_settings_to(path)`.
+
+**What is in force after a change.** The keeper holds the new value and announces it; whether a running program acts on it depends on the actor that uses the value. In a chat, the approval mode, temperature, reasoning effort and provider change at once, through `/settings` and `/model`. No other actor replaces its value on `ConfigChanged` yet. So for every other setting, `Changed` means held and announced, not in force: a saved change is in force from the next start, and a change for this run alone is in force nowhere until its actor listens. The list of settings that change in a running program grows release by release.
+
 #### `providers()`
 
 ```rust
