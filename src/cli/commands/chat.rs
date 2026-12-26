@@ -714,6 +714,8 @@ pub async fn execute<'a>(
                 store: &store,
                 conversation_id: &conversation_id,
                 session_name: &session_name,
+                secrets: &provider_keys,
+                live: Some(rt.live_secrets()),
             };
 
             // Each turn is recorded as a run is, unless that is turned
