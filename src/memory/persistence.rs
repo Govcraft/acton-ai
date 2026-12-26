@@ -424,6 +424,23 @@ fn is_busy(error: &libsql::Error) -> bool {
     matches!(error, libsql::Error::SqliteFailure(code, _) if matches!(code & 0xff, BUSY | LOCKED))
 }
 
+/// Names the failure of `operation`, a function's name: a database that
+/// another process kept busy as busy, in words a person can act on, and
+/// anything else as the query that failed.
+///
+/// Every statement can meet a busy database, not only the writes: a read
+/// waits for a writer that is checkpointing, and several chats side by
+/// side share one file.
+pub(crate) fn failed(operation: &'static str) -> impl Fn(libsql::Error) -> PersistenceError {
+    move |error| {
+        if is_busy(&error) {
+            PersistenceError::busy(operation.replace('_', " "), BUSY_WAIT.as_secs())
+        } else {
+            PersistenceError::query_failed(operation, error.to_string())
+        }
+    }
+}
+
 /// Names a failure to set the schema up: a busy database as busy, and
 /// anything else as the schema failure it is.
 fn schema_error(error: &libsql::Error) -> PersistenceError {
@@ -736,7 +753,7 @@ pub async fn create_conversation(
         [conv_id.to_string(), agent_id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("create_conversation", e.to_string()))?;
+    .map_err(failed("create_conversation"))?;
 
     Ok(conv_id)
 }
@@ -922,7 +939,7 @@ async fn insert_message(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("save_message", e.to_string()))?;
+    .map_err(failed("save_message"))?;
 
     Ok(msg_id)
 }
@@ -1002,14 +1019,14 @@ async fn load_message_rows(
             [conversation_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("load_conversation_messages", e.to_string()))?;
+        .map_err(failed("load_conversation_messages"))?;
 
     let mut messages = Vec::new();
 
     while let Some(row) = rows
         .next()
         .await
-        .map_err(|e| PersistenceError::query_failed("load_conversation_messages", e.to_string()))?
+        .map_err(failed("load_conversation_messages"))?
     {
         let role_str: String = row
             .get(0)
@@ -1082,12 +1099,12 @@ pub async fn get_latest_conversation(
             [agent_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("get_latest_conversation", e.to_string()))?;
+        .map_err(failed("get_latest_conversation"))?;
 
     if let Some(row) = rows
         .next()
         .await
-        .map_err(|e| PersistenceError::query_failed("get_latest_conversation", e.to_string()))?
+        .map_err(failed("get_latest_conversation"))?
     {
         let id_str: String = row
             .get(0)
@@ -1125,7 +1142,7 @@ pub async fn save_agent_state(
         [snapshot.agent_id.to_string(), state_json, now.to_sql()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("save_agent_state", e.to_string()))?;
+    .map_err(failed("save_agent_state"))?;
 
     Ok(())
 }
@@ -1154,13 +1171,9 @@ pub async fn load_agent_state(
             [agent_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("load_agent_state", e.to_string()))?;
+        .map_err(failed("load_agent_state"))?;
 
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("load_agent_state", e.to_string()))?
-    {
+    if let Some(row) = rows.next().await.map_err(failed("load_agent_state"))? {
         let state_json: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -1192,7 +1205,7 @@ pub async fn delete_conversation(
         [conversation_id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("delete_conversation", e.to_string()))?;
+    .map_err(failed("delete_conversation"))?;
 
     Ok(())
 }
@@ -1216,7 +1229,7 @@ pub async fn delete_agent_state(
         [agent_id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("delete_agent_state", e.to_string()))?;
+    .map_err(failed("delete_agent_state"))?;
 
     Ok(())
 }
@@ -1245,15 +1258,11 @@ pub async fn list_conversations(
             [agent_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("list_conversations", e.to_string()))?;
+        .map_err(failed("list_conversations"))?;
 
     let mut conversations = Vec::new();
 
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("list_conversations", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("list_conversations"))? {
         let id_str: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -1312,7 +1321,7 @@ pub async fn save_memory(conn: &Connection, memory: &Memory) -> Result<MemoryId,
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("save_memory", e.to_string()))?;
+    .map_err(failed("save_memory"))?;
 
     Ok(memory.id.clone())
 }
@@ -1354,16 +1363,12 @@ pub async fn search_memories_by_embedding(
             [agent_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("search_memories", e.to_string()))?;
+        .map_err(failed("search_memories"))?;
 
     let mut scored: Vec<ScoredMemory> = Vec::new();
     let threshold = min_similarity.unwrap_or(-1.0); // Default to include all
 
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("search_memories", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("search_memories"))? {
         let id_str: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -1448,15 +1453,11 @@ pub async fn load_memories_for_agent(
     let mut rows = conn
         .query(&query, [agent_id.to_string()])
         .await
-        .map_err(|e| PersistenceError::query_failed("load_memories", e.to_string()))?;
+        .map_err(failed("load_memories"))?;
 
     let mut memories = Vec::new();
 
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("load_memories", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("load_memories"))? {
         let id_str: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -1512,7 +1513,7 @@ pub async fn delete_memory(
         [memory_id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("delete_memory", e.to_string()))?;
+    .map_err(failed("delete_memory"))?;
 
     Ok(())
 }
@@ -1536,7 +1537,7 @@ pub async fn delete_memories_for_agent(
         [agent_id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("delete_memories_for_agent", e.to_string()))?;
+    .map_err(failed("delete_memories_for_agent"))?;
 
     Ok(())
 }
@@ -1565,13 +1566,9 @@ pub async fn count_memories_for_agent(
             [agent_id.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("count_memories", e.to_string()))?;
+        .map_err(failed("count_memories"))?;
 
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("count_memories", e.to_string()))?
-    {
+    if let Some(row) = rows.next().await.map_err(failed("count_memories"))? {
         let count: i64 = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -1643,7 +1640,7 @@ pub async fn create_session(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("create_session", e.to_string()))?;
+    .map_err(failed("create_session"))?;
 
     Ok(conv_id)
 }
@@ -1670,7 +1667,7 @@ pub async fn update_session_metadata(
             libsql::params![metadata.map(|s| s.to_string()), name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("update_session_metadata", e.to_string()))?;
+        .map_err(failed("update_session_metadata"))?;
 
     if changed == 0 {
         return Err(PersistenceError::not_found("session", name));
@@ -1691,12 +1688,8 @@ pub async fn session_settings(
             [name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?;
-    match rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?
-    {
+        .map_err(failed(OPERATION))?;
+    match rows.next().await.map_err(failed(OPERATION))? {
         Some(row) => row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string())),
@@ -1720,7 +1713,7 @@ pub async fn update_session_settings(
             libsql::params![settings.map(str::to_string), name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("update_session_settings", e.to_string()))?;
+        .map_err(failed("update_session_settings"))?;
 
     if changed == 0 {
         return Err(PersistenceError::not_found("session", name));
@@ -1743,13 +1736,9 @@ pub async fn resolve_session(
             [name.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("resolve_session", e.to_string()))?;
+        .map_err(failed("resolve_session"))?;
 
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("resolve_session", e.to_string()))?
-    {
+    if let Some(row) = rows.next().await.map_err(failed("resolve_session"))? {
         Ok(Some(parse_session_row(&row)?))
     } else {
         Ok(None)
@@ -1823,14 +1812,10 @@ pub async fn project_sessions(
             [project.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?;
+        .map_err(failed(OPERATION))?;
 
     let mut sessions = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed(OPERATION, e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed(OPERATION))? {
         sessions.push(parse_session_row(&row)?);
     }
     Ok(sessions)
@@ -1970,14 +1955,10 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
             (),
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("list_sessions", e.to_string()))?;
+        .map_err(failed("list_sessions"))?;
 
     let mut sessions = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("list_sessions", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("list_sessions"))? {
         sessions.push(parse_session_row(&row)?);
     }
     Ok(sessions)
@@ -1991,7 +1972,7 @@ pub async fn delete_session(conn: &Connection, name: &str) -> Result<(), Persist
         // Delete session (heartbeat entries cascade)
         conn.execute("DELETE FROM sessions WHERE name = ?1", [name.to_string()])
             .await
-            .map_err(|e| PersistenceError::query_failed("delete_session", e.to_string()))?;
+            .map_err(failed("delete_session"))?;
 
         // Delete conversation and its messages
         delete_conversation(conn, &session.conversation_id).await?;
@@ -2010,7 +1991,7 @@ pub async fn touch_session(
         [name.to_string(), now.to_sql()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("touch_session", e.to_string()))?;
+    .map_err(failed("touch_session"))?;
     Ok(())
 }
 
@@ -2112,7 +2093,7 @@ pub async fn create_heartbeat_entry(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("create_heartbeat_entry", e.to_string()))?;
+    .map_err(failed("create_heartbeat_entry"))?;
 
     Ok(id)
 }
@@ -2136,14 +2117,10 @@ pub async fn list_due_entries(
             [now.to_sql()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("list_due_entries", e.to_string()))?;
+        .map_err(failed("list_due_entries"))?;
 
     let mut entries = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("list_due_entries", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("list_due_entries"))? {
         entries.push(parse_heartbeat_row(&row)?);
     }
     Ok(entries)
@@ -2167,13 +2144,13 @@ pub async fn list_entries_for_session(
             [session_name.to_string(), now.to_sql()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("list_entries_for_session", e.to_string()))?;
+        .map_err(failed("list_entries_for_session"))?;
 
     let mut entries = Vec::new();
     while let Some(row) = rows
         .next()
         .await
-        .map_err(|e| PersistenceError::query_failed("list_entries_for_session", e.to_string()))?
+        .map_err(failed("list_entries_for_session"))?
     {
         entries.push(parse_heartbeat_row(&row)?);
     }
@@ -2196,7 +2173,7 @@ pub async fn update_entry_after_run(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("update_entry_after_run", e.to_string()))?;
+    .map_err(failed("update_entry_after_run"))?;
     Ok(())
 }
 
@@ -2207,7 +2184,7 @@ pub async fn complete_entry(conn: &Connection, id: &str) -> Result<(), Persisten
         [id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("complete_entry", e.to_string()))?;
+    .map_err(failed("complete_entry"))?;
     Ok(())
 }
 
@@ -2287,7 +2264,7 @@ pub async fn create_memory_relation(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("create_memory_relation", e.to_string()))?;
+    .map_err(failed("create_memory_relation"))?;
 
     Ok(id)
 }
@@ -2319,14 +2296,10 @@ pub async fn get_related_memories(
     let mut rows = conn
         .query(&query, ())
         .await
-        .map_err(|e| PersistenceError::query_failed("get_related_memories", e.to_string()))?;
+        .map_err(failed("get_related_memories"))?;
 
     let mut memories = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("get_related_memories", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("get_related_memories"))? {
         let id: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -2372,7 +2345,7 @@ pub async fn tag_memory(
             libsql::params![memory_id.to_string(), tag.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("tag_memory", e.to_string()))?;
+        .map_err(failed("tag_memory"))?;
     }
     Ok(())
 }
@@ -2392,14 +2365,10 @@ pub async fn find_memories_by_tag(
             [tag.to_string()],
         )
         .await
-        .map_err(|e| PersistenceError::query_failed("find_memories_by_tag", e.to_string()))?;
+        .map_err(failed("find_memories_by_tag"))?;
 
     let mut memories = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("find_memories_by_tag", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("find_memories_by_tag"))? {
         let id: String = row
             .get(0)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
@@ -2505,7 +2474,7 @@ pub async fn save_checkpoint(
         ],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("save_checkpoint", e.to_string()))?;
+    .map_err(failed("save_checkpoint"))?;
 
     Ok(())
 }
@@ -2526,13 +2495,9 @@ pub async fn load_checkpoint(
     let mut rows = conn
         .query(&sql, [id.to_string()])
         .await
-        .map_err(|e| PersistenceError::query_failed("load_checkpoint", e.to_string()))?;
+        .map_err(failed("load_checkpoint"))?;
 
-    let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("load_checkpoint", e.to_string()))?
-    else {
+    let Some(row) = rows.next().await.map_err(failed("load_checkpoint"))? else {
         return Ok(None);
     };
 
@@ -2564,14 +2529,10 @@ pub async fn list_checkpoints(
             conn.query(&sql, ()).await
         }
     }
-    .map_err(|e| PersistenceError::query_failed("list_checkpoints", e.to_string()))?;
+    .map_err(failed("list_checkpoints"))?;
 
     let mut records = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| PersistenceError::query_failed("list_checkpoints", e.to_string()))?
-    {
+    while let Some(row) = rows.next().await.map_err(failed("list_checkpoints"))? {
         records.push(parse_checkpoint_row(&row)?);
     }
 
@@ -2592,7 +2553,7 @@ pub async fn delete_checkpoint(
         [id.to_string()],
     )
     .await
-    .map_err(|e| PersistenceError::query_failed("delete_checkpoint", e.to_string()))?;
+    .map_err(failed("delete_checkpoint"))?;
 
     Ok(())
 }
@@ -2691,6 +2652,28 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn any_query_that_meets_a_locked_database_says_so_in_plain_words() {
+        // 5 is SQLITE_BUSY, 517 is SQLITE_BUSY_SNAPSHOT, 6 is SQLITE_LOCKED.
+        for code in [5, 517, 6] {
+            let refused = libsql::Error::SqliteFailure(code, "database is locked".to_string());
+            let error = failed("load_conversation_messages")(refused);
+
+            assert!(error.is_busy(), "code {code}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("could not load conversation messages: another process"),
+                "{error}"
+            );
+        }
+
+        let broken = libsql::Error::SqliteFailure(11, "database disk image is malformed".into());
+        let error = failed("load_conversation_messages")(broken);
+        assert!(!error.is_busy());
+        assert!(error.to_string().contains("malformed"), "{error}");
     }
 
     #[test]
