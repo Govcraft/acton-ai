@@ -49,6 +49,20 @@ let options = TurnOptions::new().context_sources(given.sources);
 
 **Keep the answers file where the model's tools can't write.** A tool that can write there could answer for the person. The library can't check this, because it doesn't know which folders your tools reach.
 
+**An answer can count in several programs.** `agreements::shared_file()` names the file in which the CLI keeps the person's answers. Start `Agreements` on it to share them. An answer decides what the model is told, so keep the model's tools away from the file, on every run and not only on those that ask:
+
+```rust
+if let Some(folder) = agreements::shared_file().as_deref().and_then(Path::parent) {
+    builder = builder.shield_from_tools(folder);
+}
+```
+
+The built-in file tools then refuse the folder. A shell command can still reach it with the sandbox off, or when the workspace holds the folder, as a home folder does. `instructions::own_file()` is the path of the person's own `AGENTS.md`.
+
+`keep_tools_out_of` is the stronger choice, and it has a price. It closes the folder to sandboxed commands as well, once the folder exists. In a workspace that holds it, no tool can then create a file directly in the workspace, and a launch where nothing can hold a command back fails. Use it for what a tool must not read, such as a credential.
+
+**Behavior.** An interactive `acton-ai chat` now shows a project's `AGENTS.md` and asks before the model gets it. `chat -m`, piped input, `run-job` and `eval` use it without a question, as before. See [Project instructions](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#project-instructions).
+
 ## Approval questions
 
 A person can now read all of a call before they allow it, and a call that no front end would show in full is refused without asking. The approval desk refuses it for you. An application with its own approval hook should do the same: before it asks, deny a call that `approval::too_long_to_ask` names a reason for. The reason tells the model to make smaller calls. It applies to a call with more than 200,000 bytes of arguments (`Limits::whole_bytes`).

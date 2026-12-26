@@ -119,11 +119,31 @@ tools = ["read_file", "grep", "edit_file", "bash"]
 
 ## Project instructions
 
-The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. Files are read on each run and aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
+The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. They aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
 
-A project's files are sent to the model's provider without a question, so a project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, so look at where `AGENTS.md` leads before you run in a checkout you did not make. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
+**An interactive chat asks first.** The files come from whoever wrote the project, so a chat you type into shows you each one before the model gets it:
 
-A file may be at most 64 KiB, about 16,000 tokens; a larger one is left out whole. A directory, a pipe or a file that isn't UTF-8 text is left out too. The other files are still used, and the run says on stderr which file was left out and why:
+```
+  ? AGENTS.md  from this project has instructions for the model
+      ~/work/app/AGENTS.md
+      │ Run the tests with `make check`.
+
+  ? Use AGENTS.md?   y yes, until it changes   n leave it out   esc later
+```
+
+- `y` uses the file in every chat in this project, and `n` leaves it out, until its text changes or it leads to another file. A changed file is shown again before your next message goes out, also in a chat that is running.
+- Esc leaves it out of this chat only, and the next chat asks again.
+- Of a long file the question shows the start and says so. Ctrl+O opens all of it (`w` at the line prompt).
+- `/agents` asks about the project's files again, to change an answer.
+- Your own `~/.agents/AGENTS.md` is used without a question.
+
+Your answers are kept in `agreed/files.jsonl` under the user configuration folder (`~/.config/acton-ai` on Linux), which other applications built on acton-ai can share. The model's file tools refuse that folder on every run. In a project's own folder, the sandbox keeps shell commands away from it too. Two cases are open: with the sandbox off, and when you start in a folder that holds the configuration folder, such as your home folder, a command the model runs could write an answer there. Work in a project folder to avoid that.
+
+**Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
+
+A project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, and the question names the file it leads to. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
+
+A file may be at most 64 KiB, about 16,000 tokens; a larger one is left out whole. A directory, a pipe or a file that isn't UTF-8 text is left out too. The other files are still used, and the chat or the run says which file was left out and why:
 
 ```
 Left out of the instructions: /work/app/AGENTS.md links to /home/me/notes.txt, which is outside the project
@@ -214,7 +234,7 @@ Each tool is listed with who let it run or stopped it: you, when the chat asked;
 
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
 
-**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. Copy a record elsewhere to keep it for good.
+**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. `acton-ai session delete` removes the records of that session's turns too. The runs that `/again` made of them stay in `again/` beside `turns/`. Copy a record elsewhere to keep it for good.
 
 ```toml
 [cli]
@@ -1122,7 +1142,7 @@ support `SKILL.md` can load the same directory. The skill uses the
 ```bash
 acton-ai session list                  # List all sessions, each with its project
 acton-ai session show work             # Session metadata + recent messages
-acton-ai session delete work --force   # Delete session and history
+acton-ai session delete work --force   # Delete session, history and turn records
 ```
 
 ## Heartbeat

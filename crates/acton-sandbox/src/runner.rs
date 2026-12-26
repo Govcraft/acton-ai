@@ -54,6 +54,9 @@ pub mod env_vars {
     /// Directories the landlock ruleset grants nothing on, whatever else
     /// contains them, joined with the platform's `PATH` separator.
     pub const KEPT_OUT_PATHS: &str = "ACTON_AI_SANDBOX_KEPT_OUT_PATHS";
+    /// Directories the dispatched tools are asked to refuse by name, joined
+    /// with the platform's `PATH` separator. The ruleset ignores them.
+    pub const SHIELDED_PATHS: &str = "ACTON_AI_SANDBOX_SHIELDED_PATHS";
 }
 
 /// Handle a child invocation before starting the rest of the application.

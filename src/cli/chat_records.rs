@@ -10,6 +10,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 
 use crate::audit::ContextSource;
+use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::cli::turn_shelf;
@@ -23,6 +24,38 @@ use crate::types::{ConversationId, TurnId};
 /// goes on without it. The answer is already on screen by then; what waits
 /// is the next message, or the end of a one-shot command.
 const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
+
+/// Where the records of chat turns are kept: a folder per conversation,
+/// beside the session database.
+pub(super) fn directory(db_path: impl AsRef<Path>) -> PathBuf {
+    db_path
+        .as_ref()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("turns")
+}
+
+/// Removes the records of a conversation whose session was deleted, in a
+/// command that runs no [`TurnRecords`]. Returns how many there were.
+pub(super) async fn remove(
+    db_path: &str,
+    conversation: &ConversationId,
+) -> Result<usize, CliError> {
+    let folder = directory(db_path).join(conversation.to_string());
+    let at = folder.clone();
+    tokio::task::spawn_blocking(move || crate::record::shelf::remove(&at, None))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|removed| removed)
+        .map_err(|error| {
+            CliError::request(format!(
+                "the session is deleted, but the records of its turns are left in '{}': {error}. \
+                 They hold what was said, so delete that folder yourself",
+                folder.display()
+            ))
+        })
+}
 
 /// Keeps a record of each turn of a chat, or of a one-shot message.
 pub(super) struct ChatRecords {

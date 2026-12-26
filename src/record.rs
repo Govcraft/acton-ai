@@ -56,8 +56,8 @@ pub use setup::{Setup, SetupPart};
 pub use turns::{
     ConversationKept, KeepConversation, LetGo, LetGone, ListRecords, ReadRecord, RecordFile,
     RecordKept, RecordRead, Recorded, RecordsConfig, RecordsError, RecordsErrorKind, RecordsListed,
-    StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder, TurnRecords,
-    WhenKept,
+    RecordsRemoved, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder,
+    TurnRecords, WhenKept,
 };
 
 use crate::accounting::{CostBreakdown, PricingTable};

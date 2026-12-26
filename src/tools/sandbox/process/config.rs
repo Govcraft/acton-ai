@@ -80,6 +80,10 @@ pub struct ProcessSandboxConfig {
     /// directory it is otherwise given. See
     /// [`acton_sandbox::ProcessSandboxConfig::kept_out_paths`].
     pub kept_out_paths: Vec<PathBuf>,
+
+    /// Directories the file tools refuse by name and a shell command can
+    /// reach. See [`acton_sandbox::ProcessSandboxConfig::shielded_paths`].
+    pub shielded_paths: Vec<PathBuf>,
 }
 
 impl Default for ProcessSandboxConfig {
@@ -100,6 +104,7 @@ impl From<ProcessConfig> for ProcessSandboxConfig {
             read_exec_paths: config.read_exec_paths,
             read_write_paths: config.read_write_paths,
             kept_out_paths: config.kept_out_paths,
+            shielded_paths: config.shielded_paths,
         }
     }
 }
@@ -116,6 +121,7 @@ impl From<ProcessSandboxConfig> for ProcessConfig {
             read_exec_paths: config.read_exec_paths,
             read_write_paths: config.read_write_paths,
             kept_out_paths: config.kept_out_paths,
+            shielded_paths: config.shielded_paths,
         }
     }
 }

@@ -169,7 +169,7 @@ for layer in instructions.layers() {
 let instructions = instructions.keeping(|layer| agreed.contains(&layer.path));
 ```
 
-A state without an answer is `NeverAsked` or `ChangedSince`, which has the earlier answer and its date. Show the layer's text, and `leads_to` when it is a link, then send `RecordAnswer`. The library supplies no wording. The CLI uses `AGENTS.md` files without asking.
+A state without an answer is `NeverAsked` or `ChangedSince`, which has the earlier answer and its date. Show the layer's text, and `leads_to` when it is a link, then send `RecordAnswer`. The library supplies no wording. An interactive `acton-ai chat` asks this way; [its other commands use the files without asking](cli.md#project-instructions).
 
 To record a refusal before a prompt starts, call `record_refused_turn` with the size of the rejected prompt.
 
