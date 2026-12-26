@@ -4,7 +4,7 @@ title: Upgrading to 0.44
 
 Acton AI 0.44 is in development. This page grows with it. If you only use the CLI, read [A written `deny` comes first](#a-written-deny-comes-first).
 
-The [changelog entries](https://github.com/Govcraft/acton-ai/tree/main/changelog.d) list everything that has been merged for the release so far.
+The [changelog entries](https://github.com/Govcraft/acton-ai/tree/main/changelog.d) list everything that has been merged for the release so far. Sections for this page that are not in it yet are beside them, in the files that end in `.guide.md`.
 
 ## Instruction files
 
