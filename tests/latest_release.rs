@@ -419,7 +419,8 @@ async fn a_first_page_that_is_newest_first_ends_the_reading() {
                 .chain(
                     (0..98)
                         .rev()
-                        .map(|n| format!("v3.{}.{}", n / 10 + 6, n % 10)),
+                        // v3.15.10 comes before v3.15.9: by version, not by letter.
+                        .map(|n| format!("v3.{}.{}", n / 12 + 7, n % 12)),
                 );
             (StatusCode::OK, tag_page(names))
         } else if path.contains("/git/commits/") {
@@ -441,7 +442,7 @@ async fn a_first_page_that_is_newest_first_ends_the_reading() {
         .await
         .expect("a tag");
 
-    assert_eq!(found["tag"], "v3.15.7");
+    assert_eq!(found["tag"], "v3.15.1");
     let note = found["note"].as_str().expect("a note");
     assert!(note.contains("among its newest 100 tags"), "{note}");
     assert!(note.contains("older ones were not read"), "{note}");
@@ -453,4 +454,39 @@ async fn a_first_page_that_is_newest_first_ends_the_reading() {
             "/repos/python/cpython/git/commits/0123abcd",
         ]
     );
+}
+
+/// A list in reverse alphabetical order falls for a whole page too, with
+/// v10 and v11 after it. Nothing on the first page shows it is sorted by
+/// version, so every page is read and the right version is found.
+#[tokio::test]
+async fn a_first_page_in_reverse_alphabetical_order_does_not_end_the_reading() {
+    let (base, asked) = github(|path| {
+        if path.ends_with("/tags?per_page=100&page=1") {
+            let names = (0..100).rev().map(|n| format!("v{}.{}.0", n / 10, n % 10));
+            (StatusCode::OK, tag_page(names))
+        } else if path.ends_with("/tags?per_page=100&page=2") {
+            let names = ["v11.2.0", "v11.1.0", "v11.0.0", "v10.1.0", "v10.0.0"]
+                .into_iter()
+                .map(str::to_string);
+            (StatusCode::OK, tag_page(names))
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"message":"Not Found"}"#.to_string(),
+            )
+        }
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "acme/thing" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v11.2.0");
+    let note = found["note"].as_str().expect("a note");
+    assert!(note.contains("among its 105 tags"), "{note}");
+    assert!(!note.contains("not read"), "{note}");
+    assert!(paths(&asked).contains(&"/repos/acme/thing/tags?per_page=100&page=2".to_string()));
 }

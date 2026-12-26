@@ -507,8 +507,14 @@ fn newest_tag<'a>(tags: &'a [Tag], repository: &str) -> NewestTag<'a> {
 /// version first, and reading all of python/cpython's takes seven requests
 /// of the sixty an hour. The page is trusted only on its own evidence: the
 /// stable versions of the project's own line fall from first to last
-/// without exception, and there are enough of them that this is no
-/// accident. Anything else, and every page is read.
+/// without exception, there are enough of them that this is no accident,
+/// and the page shows that it is sorted by version and not by letter.
+///
+/// That last part matters. A list in reverse alphabetical order also falls
+/// for a whole page, `v9.9.0` down to `v0.0.0`, while `v10.0.0` sorts after
+/// all of it onto a later page. So at least one neighbouring pair has to
+/// tell the two orders apart, such as `v3.14.10` before `v3.14.9`. Where
+/// they agree throughout, and in any other case, every page is read.
 fn newest_first(page: &[Tag], repository: &str) -> bool {
     let NewestTag::One(newest) = newest_tag(page, repository) else {
         return false;
@@ -516,13 +522,15 @@ fn newest_first(page: &[Tag], repository: &str) -> bool {
     let Some(own) = stable_version(&newest.name).map(|(prefix, _)| line_of(prefix)) else {
         return false;
     };
-    let versions: Vec<Vec<u64>> = page
+    let versions: Vec<(&str, Vec<u64>)> = page
         .iter()
-        .filter_map(|tag| stable_version(&tag.name))
-        .filter(|(prefix, _)| line_of(prefix) == own)
-        .map(|(_, version)| version)
+        .filter_map(|tag| Some((tag.name.as_str(), stable_version(&tag.name)?)))
+        .filter(|(_, (prefix, _))| line_of(prefix) == own)
+        .map(|(name, (_, version))| (name, version))
         .collect();
-    versions.len() >= ENOUGH_IN_ORDER && versions.windows(2).all(|pair| pair[0] > pair[1])
+    let falls = versions.windows(2).all(|pair| pair[0].1 > pair[1].1);
+    let not_by_letter = versions.windows(2).any(|pair| pair[0].0 < pair[1].0);
+    versions.len() >= ENOUGH_IN_ORDER && falls && not_by_letter
 }
 
 /// How much of a repository's list of tags was read.
@@ -1140,12 +1148,21 @@ mod tests {
                 .collect()
         };
         // As python/cpython's came: pre-releases of the next version, then
-        // stable versions falling.
+        // stable versions falling, with v3.14.10 before v3.14.9.
         let mut falling = vec!["v3.16.0a2".to_string(), "v3.16.0a1".to_string()];
-        falling.extend((0..12).rev().map(|n| format!("v3.15.{n}")));
+        falling.extend((0..4).rev().map(|n| format!("v3.15.{n}")));
         falling.push("v3.15.0rc1".to_string());
-        falling.extend((0..5).rev().map(|n| format!("v3.14.{n}")));
+        falling.extend((0..12).rev().map(|n| format!("v3.14.{n}")));
         assert!(newest_first(&named(falling.clone()), "cpython"));
+
+        // Reverse alphabetical order falls too when every number has one
+        // digit, and v10.0.0 would sort onto a later page. Nothing on the
+        // page tells the two orders apart, so it is not trusted.
+        let by_letter_and_falling: Vec<String> = (0..100)
+            .rev()
+            .map(|n| format!("v{}.{}.0", n / 10, n % 10))
+            .collect();
+        assert!(!newest_first(&named(by_letter_and_falling), "thing"));
 
         // One version out of place: not trusted.
         let mut one_off = falling.clone();
@@ -1172,7 +1189,7 @@ mod tests {
         assert!(!newest_first(&named(unclear), "monorepo"));
 
         // The project's own line falls; another line's order does not matter.
-        let own: Vec<String> = (0..12)
+        let own: Vec<String> = (0..13)
             .rev()
             .map(|n| format!("tokio-1.{n}.0"))
             .chain((0..3).map(|n| format!("tokio-util-0.{n}.0")))

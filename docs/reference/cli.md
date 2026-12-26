@@ -596,8 +596,9 @@ not a release, with the date of the commit it names. Tags that look like
 pre-releases (`rc1`, `a2`, `-beta`, `.dev0`) are left out. GitHub promises
 no order for tags, so the tool reads up to 1,000 of them and sorts by
 version number itself, and says so when the list was longer. It stops
-after the first 100 when those plainly came highest version first, and says
-that too. When a
+after the first 100 when those plainly came highest version first, which
+takes a pair such as `v3.14.10` before `v3.14.9` to show that the list is
+sorted by version and not by letter, and says that too. When a
 repository tags several things and none of the lines is clearly its own,
 the tool lists the highest of each and picks none.
 
