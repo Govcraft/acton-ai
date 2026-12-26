@@ -234,7 +234,8 @@ fn wrapped(text: &str, indent: &str, room: usize) -> Vec<String> {
 /// The list as rows of text: where it is saved, then a row a setting.
 ///
 /// On a terminal too narrow for the keys in full, the keys of the
-/// provider's table lose its name, which the `provider` row gives.
+/// provider's table, and of its token cap, lose its name, which the
+/// `provider` row gives.
 fn table(sheet: &Sheet, room: Option<usize>) -> Vec<String> {
     let cells = |short: bool| -> Vec<[String; 4]> {
         sheet
@@ -244,6 +245,11 @@ fn table(sheet: &Sheet, room: Option<usize>) -> Vec<String> {
                 let key = match &entry.key {
                     Some(key) if short && key.len() == 3 && key[0] == "providers" => {
                         format!("….{}", key[2])
+                    }
+                    // A cap kept under the provider's name loses it the
+                    // same way.
+                    Some(key) if short && key.len() == 3 && key[1] == "provider_tokens" => {
+                        format!("{}.{}.…", key[0], key[1])
                     }
                     _ => entry.key_shown().unwrap_or_default(),
                 };

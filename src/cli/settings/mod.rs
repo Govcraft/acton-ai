@@ -51,6 +51,7 @@ pub(crate) enum Id {
     Approval,
     Sandbox,
     SpendCap,
+    TokenCap,
     Workspace,
     Window,
     Summaries,
@@ -308,6 +309,10 @@ impl Sheet {
             Id::SpendCap => {
                 self.context.capped = proposal.value.is_some();
                 self.context.saved_cap = proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
+            Id::TokenCap => {
+                self.context.saved_token_cap =
+                    proposal.value.as_deref().and_then(|cap| cap.parse().ok());
             }
             Id::Approval if keep == Keep::Saved => {
                 self.context.saved_approval.clone_from(&proposal.value);

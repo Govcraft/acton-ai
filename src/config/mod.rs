@@ -86,6 +86,7 @@
 pub(crate) mod config_file;
 mod file;
 pub(crate) mod keeper;
+pub(crate) mod list;
 mod loosening;
 pub(crate) mod project_config;
 #[cfg(test)]
@@ -96,6 +97,11 @@ mod types;
 
 // Re-export file loading functions
 pub use file::{from_path, from_str, load, search_paths, xdg_config_dir};
+
+pub use list::{
+    CompareWithFile, FileDifferences, ListSettings, NextValue, SettingChoice, SettingEntry,
+    SettingGroup, SettingKind, SettingProvider, SettingSource, SettingWhen, SettingsList,
+};
 
 pub use keeper::{
     Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,

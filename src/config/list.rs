@@ -1,0 +1,971 @@
+//! The settings a front end lists for a person: what each is, what it is
+//! now, where that came from, and what it may be changed to.
+//!
+//! [`Settings`](super::Settings) answers "what does the configuration
+//! say", key by key. This list answers what a settings screen asks: a name
+//! and a sentence for each setting, its value in a form a control can
+//! show, the values it takes, whether a change counts at once, and what
+//! the next start will have when that is something else. The command
+//! line's `/settings` and a desktop's settings screen read the same list.
+//!
+//! Every value in the list, and every value a [`SettingChoice`] offers, is
+//! a [`toml::Value`] that [`SettingChange`](super::SettingChange) takes as
+//! it is. No credential is in it: a provider's key is listed only as set
+//! or not, and where it is read from.
+//!
+//! The list holds the settings that have a control. A key the file sets
+//! that has no entry here is still in [`Settings`](super::Settings) as
+//! `key = value`: the two together are the whole configuration.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use acton_reactive::prelude::*;
+
+use super::project_config::{looser_of, Looser};
+use super::{ActonAIConfig, NamedProviderConfig};
+use crate::safe_defaults::SANDBOX_BY_DEFAULT;
+
+/// Asks the configuration keeper for the list of settings. It answers
+/// with a [`SettingsList`].
+#[acton_message]
+pub struct ListSettings;
+
+impl Request for ListSettings {
+    type Response = SettingsList;
+}
+
+/// Every setting that has a control, as it stands.
+#[acton_message]
+#[non_exhaustive]
+pub struct SettingsList {
+    /// How many changes the keeper has made. The same number as
+    /// [`Settings::revision`](super::Settings) and
+    /// [`ConfigChanged::revision`](super::ConfigChanged).
+    pub revision: u64,
+    /// The file a saved change is written to. `None` when the runtime has
+    /// none, and every change is for this run only.
+    pub file: Option<PathBuf>,
+    /// Whether that file exists yet.
+    pub file_exists: bool,
+    /// The settings, in the order a screen lists them.
+    pub entries: Vec<SettingEntry>,
+}
+
+impl SettingsList {
+    /// The entry with this key, given as the file spells it:
+    /// `providers.local.temperature`.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&SettingEntry> {
+        self.entries.iter().find(|entry| entry.key.join(".") == key)
+    }
+}
+
+/// One setting as it stands.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SettingEntry {
+    /// Its key in the configuration, in parts, as
+    /// [`SettingChange`](super::SettingChange) takes it.
+    pub key: Vec<String>,
+    /// What a list calls it.
+    pub name: &'static str,
+    /// The heading it is listed under.
+    pub group: SettingGroup,
+    /// One sentence on what it does.
+    pub about: &'static str,
+    /// The value in force. `None` when nothing sets it and the default has
+    /// no spelling of its own, and always for a credential.
+    pub value: Option<toml::Value>,
+    /// The value in force, as a list shows it.
+    pub shown: String,
+    /// Where the value in force came from.
+    pub source: SettingSource,
+    /// What values it takes.
+    pub kind: SettingKind,
+    /// When a change to it counts.
+    pub when: SettingWhen,
+    /// Whether the key can be taken out, which puts the default back.
+    pub resets: bool,
+    /// What the next start will have, when that is not the value in
+    /// force.
+    pub next: Option<NextValue>,
+    /// Whether some change to it loosens what holds the model back or
+    /// sends the conversation elsewhere. Such a change from a person is
+    /// answered with [`SettingsOutcome::Held`](super::SettingsOutcome)
+    /// until they type its word.
+    pub loosens: bool,
+    /// The provider it belongs to, for a setting kept under a provider.
+    pub provider: Option<SettingProvider>,
+}
+
+/// What the next start will have for a setting.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct NextValue {
+    /// The value. `None` when the next start falls back to a default
+    /// that has no spelling of its own.
+    pub value: Option<toml::Value>,
+    /// The value as a list shows it.
+    pub shown: String,
+    /// Where it will come from.
+    pub source: SettingSource,
+}
+
+/// The provider a setting belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SettingProvider {
+    /// Its name in the configuration.
+    pub name: String,
+    /// Whether it is the provider that answers when a prompt names none.
+    pub in_force: bool,
+}
+
+/// The heading a setting is listed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SettingGroup {
+    /// Which model answers, and how.
+    Model,
+    /// What holds the model back.
+    Safety,
+    /// What the model is sent of a conversation.
+    Context,
+    /// How a chat behaves.
+    Chat,
+}
+
+impl SettingGroup {
+    /// The heading, as a list shows it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Safety => "Safety",
+            Self::Context => "Context",
+            Self::Chat => "Chat",
+        }
+    }
+}
+
+/// One value a setting can take.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SettingChoice {
+    /// The value, as [`SettingChange`](super::SettingChange) takes it.
+    pub value: toml::Value,
+    /// What a control calls it: `on`, `ask`, a provider's name.
+    pub label: String,
+    /// What it means, where the label alone does not say. Empty when it
+    /// does.
+    pub note: String,
+}
+
+impl SettingChoice {
+    fn new(value: impl Into<toml::Value>, label: &str, note: &str) -> Self {
+        Self {
+            value: value.into(),
+            label: label.to_string(),
+            note: note.to_string(),
+        }
+    }
+
+    fn word(word: &str, note: &str) -> Self {
+        Self::new(word, word, note)
+    }
+}
+
+/// What values a setting takes.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SettingKind {
+    /// One of these.
+    Choice(Vec<SettingChoice>),
+    /// A whole number in this range.
+    Whole {
+        /// The least it may be.
+        least: u64,
+        /// The most it may be.
+        most: u64,
+    },
+    /// A number in this range.
+    Decimal {
+        /// The least it may be.
+        least: f64,
+        /// The most it may be.
+        most: f64,
+    },
+    /// An amount in dollars, above zero.
+    Dollars,
+    /// A count of tokens, above zero.
+    Tokens,
+    /// A word or a name.
+    Text,
+    /// Not changed through a settings screen.
+    Fixed {
+        /// Why not, and what to do instead.
+        why: String,
+    },
+}
+
+/// When a change to a setting counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SettingWhen {
+    /// A program that is running can take the new value: it is announced
+    /// as [`ConfigChanged`](super::ConfigChanged) and whatever owns the
+    /// setting applies it from there.
+    AtOnce,
+    /// The value is read when the program starts.
+    NextStart,
+}
+
+/// Where a value came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettingSource {
+    /// The configuration file.
+    File,
+    /// Nothing set it.
+    Default,
+    /// Nothing set it, and what applies has a better name than "default".
+    Because(String),
+    /// A change made for this run and not saved.
+    ThisRun,
+    /// An environment variable, by name.
+    Environment(String),
+    /// The program that started the runtime gave it: a flag, an override
+    /// or a value of its own that the file does not hold.
+    Host,
+}
+
+impl SettingSource {
+    /// The few words a list shows.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        match self {
+            Self::File => "config file".to_string(),
+            Self::Default => "default".to_string(),
+            Self::Because(why) => why.clone(),
+            Self::ThisRun => "this run".to_string(),
+            Self::Environment(variable) => format!("${variable}"),
+            Self::Host => "set by the program".to_string(),
+        }
+    }
+}
+
+/// Asks the configuration keeper which keys the file now sets to
+/// something other than what is in force. It answers with
+/// [`FileDifferences`]. The file is read when this is asked: nothing
+/// watches it.
+#[acton_message]
+pub struct CompareWithFile;
+
+impl Request for CompareWithFile {
+    type Response = FileDifferences;
+}
+
+/// Where the configuration file and the configuration in force differ.
+#[acton_message]
+#[non_exhaustive]
+pub struct FileDifferences {
+    /// Every key the two give different values, or only one of them
+    /// sets, sorted. A change made for this run only, and what the
+    /// program that started the runtime set itself, are among them.
+    pub keys: Vec<Vec<String>>,
+    /// Why the file could not be compared, when it could not be read or
+    /// is not a configuration. `keys` is empty then.
+    pub unreadable: Option<String>,
+}
+
+/// What the list is read from.
+pub(crate) struct Facts<'a> {
+    /// The configuration in force.
+    pub(crate) config: &'a ActonAIConfig,
+    /// The same, as the table of a TOML file.
+    pub(crate) held: &'a toml::Table,
+    /// What the file says, when there is one and it could be read.
+    pub(crate) file: Option<&'a toml::Table>,
+    /// The keys changed for this run and not saved.
+    pub(crate) this_run: &'a BTreeSet<Vec<String>>,
+    /// Whether an environment variable holds something.
+    pub(crate) is_set: &'a dyn Fn(&str) -> bool,
+}
+
+/// The value at `key` in `table`.
+pub(crate) fn lookup<'a>(table: &'a toml::Table, key: &[String]) -> Option<&'a toml::Value> {
+    let (last, sections) = key.split_last()?;
+    let mut at = table;
+    for section in sections {
+        at = at.get(section)?.as_table()?;
+    }
+    at.get(last)
+}
+
+/// Every key `table` sets, flattened to paths. An empty section counts
+/// as a key: `[sandbox]` with nothing under it says something.
+fn leaves(under: &mut Vec<String>, table: &toml::Table, found: &mut Vec<(Vec<String>, String)>) {
+    for (name, value) in table {
+        under.push(name.clone());
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => leaves(under, inner, found),
+            toml::Value::Table(_)
+                if under.len() == 1 && matches!(name.as_str(), "providers" | "mcp_servers") => {}
+            other => found.push((under.clone(), other.to_string())),
+        }
+        under.pop();
+    }
+}
+
+/// The keys `file` and `held` give different values, or only one sets.
+pub(crate) fn differences(held: &toml::Table, file: &toml::Table) -> Vec<Vec<String>> {
+    let flat = |table: &toml::Table| {
+        let mut found = Vec::new();
+        leaves(&mut Vec::new(), table, &mut found);
+        found.sort();
+        found
+    };
+    let (held, file) = (flat(held), flat(file));
+    let mut keys: Vec<Vec<String>> = held
+        .iter()
+        .filter(|pair| file.binary_search(pair).is_err())
+        .chain(file.iter().filter(|pair| held.binary_search(pair).is_err()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// A count with its thousands set apart: `131,072`.
+pub(crate) fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// An amount in dollars: `$1,250.00`.
+pub(crate) fn dollars(amount: f64) -> String {
+    let cents = format!("{amount:.2}");
+    let (whole, fraction) = cents.split_once('.').unwrap_or((&cents, "00"));
+    format!("${}.{fraction}", grouped(whole.parse().unwrap_or(0)))
+}
+
+/// A number as short as it can be written: `0.7`, `1`.
+pub(crate) fn number(value: f64) -> String {
+    let text = format!("{value:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    text.to_string()
+}
+
+/// What an approval mode does, in a few words.
+pub(crate) fn approval_shown(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "asks before changes",
+        "auto" => "changes without asking",
+        "deny" => "refuses changes",
+        _ => "asks in a chat, refuses elsewhere",
+    }
+}
+
+fn key<const N: usize>(parts: [&str; N]) -> Vec<String> {
+    parts.iter().map(ToString::to_string).collect()
+}
+
+fn switch(on: &str, off: &str) -> SettingKind {
+    SettingKind::Choice(vec![
+        SettingChoice::new(true, "on", on),
+        SettingChoice::new(false, "off", off),
+    ])
+}
+
+fn amount(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|whole| whole as f64))
+}
+
+fn count(value: &toml::Value) -> Option<u64> {
+    value
+        .as_integer()
+        .and_then(|whole| u64::try_from(whole).ok())
+}
+
+/// Which setting an entry is: what it shows for a value, and what stands
+/// in when nothing sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum What {
+    Provider,
+    Model,
+    Effort { used: bool },
+    Temperature,
+    AnswerLimit,
+    Approval { by_list: bool },
+    Sandbox { own_profile: bool },
+    SpendCap,
+    TokenCap,
+    Window,
+    Summaries,
+    AgentsMd,
+    ToolRounds,
+}
+
+impl What {
+    /// The value in effect when the configuration says `set`.
+    fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
+        match (self, set) {
+            (_, Some(value)) => Some(value.clone()),
+            (Self::AgentsMd, None) => Some(true.into()),
+            (Self::ToolRounds, None) => Some(
+                i64::try_from(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
+                    .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
+            ),
+            _ => None,
+        }
+    }
+
+    /// `value` as a list shows it.
+    fn shown(self, value: Option<&toml::Value>) -> String {
+        let text = |value: &toml::Value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string)
+        };
+        let tokens = |value: &toml::Value| {
+            count(value).map_or_else(|| text(value), |n| format!("{} tokens", grouped(n)))
+        };
+        let on = value.and_then(toml::Value::as_bool);
+        match self {
+            Self::Provider | Self::Model => value.map_or_else(|| "none".to_string(), text),
+            Self::Effort { used: false } if value.is_none() => "not used".to_string(),
+            Self::Effort { .. } => value.map_or_else(|| "the model's own".to_string(), text),
+            Self::Temperature => value.map_or_else(
+                || "the provider's own".to_string(),
+                |value| amount(value).map_or_else(|| text(value), number),
+            ),
+            Self::AnswerLimit => value.map_or_else(|| "the provider's own".to_string(), tokens),
+            Self::Approval { by_list: true } => "by the allow list".to_string(),
+            Self::Approval { .. } => {
+                approval_shown(value.and_then(toml::Value::as_str).unwrap_or_default()).to_string()
+            }
+            Self::Sandbox { own_profile } => match (on, own_profile) {
+                (Some(true), true) => "on, your own profile".to_string(),
+                (Some(true), false) => "on".to_string(),
+                _ => "off".to_string(),
+            },
+            Self::SpendCap => value.map_or_else(
+                || "none".to_string(),
+                |value| amount(value).map_or_else(|| text(value), dollars),
+            ),
+            Self::TokenCap => value.map_or_else(|| "none".to_string(), tokens),
+            Self::Window => value.map_or_else(|| "the model's own".to_string(), tokens),
+            Self::Summaries => match on {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => "on for a known window".to_string(),
+            },
+            Self::AgentsMd => if on == Some(false) { "ignored" } else { "read" }.to_string(),
+            Self::ToolRounds => value.and_then(count).map_or_else(
+                || value.map(text).unwrap_or_default(),
+                |rounds| format!("{} a turn", grouped(rounds)),
+            ),
+        }
+    }
+}
+
+/// What an entry says that does not depend on its value.
+struct Described {
+    what: What,
+    name: &'static str,
+    group: SettingGroup,
+    about: &'static str,
+    kind: SettingKind,
+    when: SettingWhen,
+    resets: bool,
+}
+
+impl Facts<'_> {
+    fn source(&self, key: &[String]) -> SettingSource {
+        let held = lookup(self.held, key).is_some();
+        if self.this_run.contains(key) {
+            SettingSource::ThisRun
+        } else if held && self.file.is_some_and(|file| lookup(file, key).is_some()) {
+            SettingSource::File
+        } else if held {
+            SettingSource::Host
+        } else {
+            SettingSource::Default
+        }
+    }
+
+    /// What the next start has for `key`, when the file says something
+    /// other than what is in force. A value the program itself gave is
+    /// left out: the program gives it again.
+    fn next(&self, key: &[String], what: What, source: &SettingSource) -> Option<NextValue> {
+        let file = self.file?;
+        if *source == SettingSource::Host {
+            return None;
+        }
+        let (now, then) = (lookup(self.held, key), lookup(file, key));
+        (now != then).then(|| {
+            let value = what.effective(then);
+            NextValue {
+                shown: what.shown(value.as_ref()),
+                value,
+                source: if then.is_some() {
+                    SettingSource::File
+                } else {
+                    SettingSource::Default
+                },
+            }
+        })
+    }
+
+    fn entry(
+        &self,
+        key: Vec<String>,
+        described: Described,
+        provider: Option<&SettingProvider>,
+    ) -> SettingEntry {
+        let what = described.what;
+        let source = self.source(&key);
+        let value = what.effective(lookup(self.held, &key));
+        SettingEntry {
+            name: described.name,
+            group: described.group,
+            about: described.about,
+            shown: what.shown(value.as_ref()),
+            value,
+            next: self.next(&key, what, &source),
+            source,
+            kind: described.kind,
+            when: described.when,
+            resets: described.resets,
+            loosens: looser_of(&key) != Looser::Never,
+            provider: provider.cloned(),
+            key,
+        }
+    }
+
+    fn default_provider(&self, names: &[String]) -> SettingEntry {
+        let key = key(["default_provider"]);
+        let choices = names
+            .iter()
+            .map(|name| {
+                let model = self
+                    .config
+                    .providers
+                    .get(name)
+                    .map_or("", |provider| provider.model.as_str());
+                SettingChoice::word(name, model)
+            })
+            .collect();
+        let mut entry = self.entry(
+            key,
+            Described {
+                what: What::Provider,
+                name: "provider",
+                group: SettingGroup::Model,
+                about: "Which of the configured providers answers.",
+                kind: if names.is_empty() {
+                    SettingKind::Fixed {
+                        why: "No provider is configured.".to_string(),
+                    }
+                } else {
+                    SettingKind::Choice(choices)
+                },
+                // Every configured provider is ready in a running
+                // program, so it can move to another from its next
+                // request.
+                when: SettingWhen::AtOnce,
+                resets: false,
+            },
+            None,
+        );
+        // With none named, the one that answers is still worth showing.
+        if entry.value.is_none() {
+            if let Some(name) = self.config.effective_default() {
+                entry.value = Some(name.into());
+                entry.shown = name.to_string();
+                if names.len() == 1 {
+                    entry.source = SettingSource::Because("the only one".to_string());
+                }
+            }
+        }
+        entry
+    }
+
+    fn of_provider(
+        &self,
+        held: Option<&NamedProviderConfig>,
+        mark: &SettingProvider,
+    ) -> Vec<SettingEntry> {
+        let of = |field: &str| key(["providers", &mark.name, field]);
+        let anthropic =
+            held.is_some_and(|held| held.provider_type.eq_ignore_ascii_case("anthropic"));
+        let model = Described {
+            what: What::Model,
+            name: "model",
+            group: SettingGroup::Model,
+            about: "The model the provider is asked for.",
+            kind: SettingKind::Text,
+            when: SettingWhen::NextStart,
+            resets: false,
+        };
+        let effort = Described {
+            what: What::Effort { used: !anthropic },
+            name: "reasoning effort",
+            group: SettingGroup::Model,
+            about: "How much the model reasons before it answers, on a model that takes the \
+                    setting.",
+            kind: if anthropic {
+                SettingKind::Fixed {
+                    why: "Requests to an Anthropic provider carry no reasoning effort, so \
+                          there is nothing for this to change."
+                        .to_string(),
+                }
+            } else {
+                SettingKind::Choice(
+                    ["none", "minimal", "low", "medium", "high"]
+                        .into_iter()
+                        .map(|level| SettingChoice::word(level, ""))
+                        .collect(),
+                )
+            },
+            when: SettingWhen::AtOnce,
+            resets: true,
+        };
+        let temperature = Described {
+            what: What::Temperature,
+            name: "temperature",
+            group: SettingGroup::Model,
+            about: "How varied the model's wording is. Lower is steadier.",
+            kind: SettingKind::Decimal {
+                least: 0.0,
+                most: 2.0,
+            },
+            when: SettingWhen::AtOnce,
+            resets: true,
+        };
+        let answer_limit = Described {
+            what: What::AnswerLimit,
+            name: "answer limit",
+            group: SettingGroup::Model,
+            about: "The most tokens the model may write in one reply.",
+            kind: SettingKind::Whole {
+                least: 1,
+                most: u64::from(u32::MAX),
+            },
+            when: SettingWhen::NextStart,
+            resets: true,
+        };
+        vec![
+            self.entry(of("model"), model, Some(mark)),
+            self.entry(of("reasoning_effort"), effort, Some(mark)),
+            self.entry(of("temperature"), temperature, Some(mark)),
+            self.entry(of("max_tokens"), answer_limit, Some(mark)),
+            self.api_key(held, mark),
+        ]
+    }
+
+    /// Whether a key is set and where it is read from. Never the key.
+    fn api_key(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
+        let found = held.and_then(|held| key_source(held, self.is_set));
+        SettingEntry {
+            key: key(["providers", &mark.name, "api_key"]),
+            name: "API key",
+            group: SettingGroup::Model,
+            about: "Whether the provider's key is set, and where it is read from.",
+            value: None,
+            shown: if found.is_some() { "set" } else { "not set" }.to_string(),
+            source: found.unwrap_or(SettingSource::Default),
+            kind: SettingKind::Fixed {
+                why: "A key is never typed here or shown. Put it in the environment variable \
+                      the configuration names with api_key_env."
+                    .to_string(),
+            },
+            when: SettingWhen::NextStart,
+            resets: false,
+            next: None,
+            loosens: false,
+            provider: Some(mark.clone()),
+        }
+    }
+
+    fn approval(&self) -> SettingEntry {
+        let by_list = self
+            .config
+            .tool_policy
+            .as_ref()
+            .is_some_and(|policy| policy.allow.is_some());
+        let mut entry = self.entry(
+            key(["cli", "approval"]),
+            Described {
+                what: What::Approval { by_list },
+                name: "approval",
+                group: SettingGroup::Safety,
+                about: "What happens when the model asks for a tool that can change something.",
+                kind: if by_list {
+                    SettingKind::Fixed {
+                        why: "The configuration lists the tools that may run under \
+                              [tool_policy] allow. Those run, and nothing else is offered to \
+                              the model, so there is nothing left to approve."
+                            .to_string(),
+                    }
+                } else {
+                    SettingKind::Choice(vec![
+                        SettingChoice::word("ask", "shows you each change and waits for a yes"),
+                        SettingChoice::word("auto", "runs every tool without asking"),
+                        SettingChoice::word("deny", "refuses every tool that can change something"),
+                    ])
+                },
+                when: SettingWhen::AtOnce,
+                resets: false,
+            },
+            None,
+        );
+        if by_list {
+            entry.source = SettingSource::File;
+        }
+        entry
+    }
+
+    fn sandbox(&self) -> SettingEntry {
+        let section = self.config.sandbox.as_ref();
+        let on = match section {
+            Some(section) => section.enabled != Some(false),
+            None => SANDBOX_BY_DEFAULT,
+        };
+        let own_profile = section.is_some_and(|section| {
+            section.hardening.is_some()
+                || section.limits.is_some()
+                || section.env_allowlist.is_some()
+                || section.paths.is_some()
+        });
+        let what = What::Sandbox { own_profile };
+        let key = key(["sandbox", "enabled"]);
+        let mut entry = self.entry(
+            key.clone(),
+            Described {
+                what,
+                name: "sandbox",
+                group: SettingGroup::Safety,
+                about: "Whether shell commands and file writes run in a sandbox.",
+                kind: if !SANDBOX_BY_DEFAULT && section.is_none() {
+                    SettingKind::Fixed {
+                        why: "On this system the sandbox is off unless the configuration has \
+                              a [sandbox] section that sets one up."
+                            .to_string(),
+                    }
+                } else {
+                    switch(
+                        "commands and file writes run in a child process held to the workspace",
+                        "commands run with everything you can reach",
+                    )
+                },
+                when: SettingWhen::NextStart,
+                resets: false,
+            },
+            None,
+        );
+        // A `[sandbox]` section turns the sandbox on without naming
+        // `enabled`, so the value is what the section comes to.
+        entry.value = Some(on.into());
+        entry.shown = what.shown(entry.value.as_ref());
+        if entry.source == SettingSource::Default && section.is_some() {
+            entry.source = match self.source(&[key[0].clone()]) {
+                SettingSource::Default => SettingSource::File,
+                other => other,
+            };
+        }
+        entry
+    }
+
+    fn token_cap(&self, mark: &SettingProvider) -> SettingEntry {
+        self.entry(
+            key(["budget", "provider_tokens", &mark.name]),
+            Described {
+                what: What::TokenCap,
+                name: "token cap",
+                group: SettingGroup::Safety,
+                about: "The most tokens a run may use on this provider, for one that is paid \
+                        for by plan and not by price.",
+                kind: SettingKind::Tokens,
+                when: SettingWhen::NextStart,
+                resets: true,
+            },
+            Some(mark),
+        )
+    }
+
+    fn window(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
+        let mut entry = self.entry(
+            key(["providers", &mark.name, "context_window_tokens"]),
+            Described {
+                what: What::Window,
+                name: "window",
+                group: SettingGroup::Context,
+                about: "How many tokens of conversation the model is sent at most.",
+                kind: SettingKind::Whole {
+                    least: 1024,
+                    most: 100_000_000,
+                },
+                when: SettingWhen::NextStart,
+                resets: true,
+            },
+            Some(mark),
+        );
+        let section = self
+            .config
+            .context
+            .as_ref()
+            .and_then(|context| context.max_tokens);
+        let own = held.and_then(|held| held.context_window_tokens);
+        if let (None, Some(size)) = (own, section) {
+            entry.value = i64::try_from(size).ok().map(toml::Value::Integer);
+            entry.shown = What::Window.shown(entry.value.as_ref());
+            entry.source = SettingSource::Because("[context] max_tokens".to_string());
+        }
+        entry
+    }
+}
+
+/// The list of settings for a configuration.
+pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
+    let config = facts.config;
+    let mut names: Vec<String> = config.providers.keys().cloned().collect();
+    names.sort_unstable();
+    let in_force = config.effective_default();
+    let marked: Vec<(SettingProvider, &NamedProviderConfig)> = names
+        .iter()
+        .filter_map(|name| {
+            let mark = SettingProvider {
+                name: name.clone(),
+                in_force: in_force == Some(name.as_str()),
+            };
+            Some((mark, config.providers.get(name)?))
+        })
+        .collect();
+
+    let mut entries = vec![facts.default_provider(&names)];
+    for (mark, held) in &marked {
+        entries.extend(facts.of_provider(Some(held), mark));
+    }
+    entries.push(facts.approval());
+    entries.push(facts.sandbox());
+    entries.push(facts.entry(
+        key(["budget", "total_usd"]),
+        Described {
+            what: What::SpendCap,
+            name: "spend cap",
+            group: SettingGroup::Safety,
+            about: "The most a run may spend, in dollars, at the prices in the configuration.",
+            kind: SettingKind::Dollars,
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.extend(marked.iter().map(|(mark, _)| facts.token_cap(mark)));
+    entries.extend(
+        marked
+            .iter()
+            .map(|(mark, held)| facts.window(Some(held), mark)),
+    );
+    entries.push(facts.entry(
+        key(["context", "auto_compact"]),
+        Described {
+            what: What::Summaries,
+            name: "summaries",
+            group: SettingGroup::Context,
+            about: "Whether a long conversation is summarized when the window fills, instead \
+                    of its oldest messages being left out.",
+            kind: switch(
+                "an extra request to the model writes the summary",
+                "the oldest messages are left out",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "agents_md"]),
+        Described {
+            what: What::AgentsMd,
+            name: "AGENTS.md",
+            group: SettingGroup::Chat,
+            about: "Whether the workspace's AGENTS.md files are given to the model as \
+                    instructions.",
+            kind: switch("read at the start of each chat", "ignored"),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["defaults", "max_tool_rounds"]),
+        Described {
+            what: What::ToolRounds,
+            name: "tool rounds",
+            group: SettingGroup::Chat,
+            about: "How many times in one turn the model may call tools and read the results.",
+            kind: SettingKind::Whole {
+                least: 1,
+                most: 100_000,
+            },
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries
+}
+
+/// The entries kept under the provider called `name`, whether or not the
+/// configuration has it: a list for one provider shows its rows either
+/// way.
+pub(crate) fn for_provider(facts: &Facts<'_>, name: &str) -> Vec<SettingEntry> {
+    let held = facts.config.providers.get(name);
+    let mark = SettingProvider {
+        name: name.to_string(),
+        in_force: true,
+    };
+    let mut entries = facts.of_provider(held, &mark);
+    entries.push(facts.token_cap(&mark));
+    entries.push(facts.window(held, &mark));
+    entries
+}
+
+/// Where a provider's key is read from, in the order a launch tries them.
+/// `is_set` says whether an environment variable holds something.
+pub(crate) fn key_source(
+    provider: &NamedProviderConfig,
+    is_set: impl Fn(&str) -> bool,
+) -> Option<SettingSource> {
+    if let Some(variable) = provider.api_key_env.as_deref().filter(|name| is_set(name)) {
+        return Some(SettingSource::Environment(variable.to_string()));
+    }
+    let standard = match provider.provider_type.to_lowercase().as_str() {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        _ => None,
+    };
+    if let Some(variable) = standard.filter(|name| is_set(name)) {
+        return Some(SettingSource::Environment(variable.to_string()));
+    }
+    if let Some(path) = &provider.api_key_file {
+        return Some(SettingSource::Because(format!(
+            "the file {}",
+            path.display()
+        )));
+    }
+    provider.api_key.as_ref().map(|_| SettingSource::File)
+}

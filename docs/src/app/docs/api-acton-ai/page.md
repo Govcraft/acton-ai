@@ -179,6 +179,38 @@ What this runtime's configuration said and the file it was read from, asked of t
 
 An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A value set on the builder after the configuration was applied is the program's and is not listed.
 
+#### `list_settings()`
+
+```rust
+pub async fn list_settings(&self) -> Result<SettingsList, ActonAIError>
+pub async fn settings_file_differences(&self) -> Result<FileDifferences, ActonAIError>
+```
+
+The settings that have a control, as a settings screen lists them. The command line's `/settings` reads the same list. A `SettingsList` (in `acton_ai::config`) has the `revision`, the `file` a saved change is written to, `file_exists`, and `entries`. `list.get("providers.local.temperature")` looks one up.
+
+Each `SettingEntry` has:
+
+| Field | What it holds |
+| --- | --- |
+| `key` | The key in parts, as `SettingChange::set` and `unset` take it. |
+| `name`, `about`, `group` | What to call it, one sentence on what it does, and its heading: `Model`, `Safety`, `Context` or `Chat`. |
+| `value`, `shown` | The value in force as a `toml::Value`, and the same as text for a row. `value` is `None` when nothing sets it and the default has no spelling, and always for a key. |
+| `source` | Where the value came from: `File`, `ThisRun` for a change that was not saved, `Host` for what the program gave that the file does not hold, `Environment(name)`, `Because(why)` or `Default`. |
+| `kind` | What it takes: `Choice` of `SettingChoice { value, label, note }`, `Whole` or `Decimal` with `least` and `most`, `Dollars`, `Tokens`, `Text`, or `Fixed { why }` for one that is shown and not changed here. |
+| `when` | `AtOnce` when a running program can take the new value from `ConfigChanged`, `NextStart` when it is read at the start. |
+| `resets` | Whether the key can be taken out with `SettingChange::unset`, which puts the default back. |
+| `next` | What the next start will have, with its source, when that is not the value in force: after a change kept to this run, or an edit made to the file from outside. |
+| `loosens` | Whether some change to it is answered with `SettingsOutcome::Held` until the person types its word. |
+| `provider` | For a setting kept under a provider, its name and whether it is the one that answers when a prompt names none. |
+
+Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
+
+The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
+
+`settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
+
+An actor inside the system sends the keeper `ListSettings` or `CompareWithFile` and handles the `SettingsList` or `FileDifferences` reply as a message.
+
 #### `provider_count()`
 
 ```rust
