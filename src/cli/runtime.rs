@@ -297,6 +297,13 @@ impl CliRuntime {
         if let Some(folder) = crate::cli::chatgpt_dir() {
             builder = builder.keep_tools_out_of(folder);
         }
+        // What the person agreed to is theirs to say, and no file tool's.
+        if let Some(folder) = crate::agreements::shared_file()
+            .as_deref()
+            .and_then(std::path::Path::parent)
+        {
+            builder = builder.shield_from_tools(folder);
+        }
 
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
@@ -432,21 +439,12 @@ impl CliRuntime {
 
     /// One line for the person about each `AGENTS.md` file that is there and
     /// was not used, with the reason.
-    ///
-    /// A project chooses where its link leads, so the path is made safe to
-    /// print.
     #[must_use]
-    pub(crate) fn instructions_left_out(&self) -> Vec<String> {
+    fn instructions_left_out(&self) -> Vec<String> {
         self.instructions
             .iter()
             .flat_map(crate::instructions::AgentInstructions::left_out)
-            .map(|file| {
-                let said = format!("{} {}", file.path.display(), why_left_out(&file.reason));
-                format!(
-                    "Left out of the instructions: {}",
-                    crate::cli::chat_ui::printable(&said)
-                )
-            })
+            .map(crate::cli::chat_ui::left_out)
             .collect()
     }
 
@@ -562,7 +560,7 @@ impl CliRuntime {
 
 /// Why an instruction file was not used, as the end of a sentence that
 /// begins with its path.
-fn why_left_out(reason: &crate::instructions::LeftOutReason) -> String {
+pub(crate) fn why_left_out(reason: &crate::instructions::LeftOutReason) -> String {
     use crate::instructions::LeftOutReason;
 
     match reason {

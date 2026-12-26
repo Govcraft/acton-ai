@@ -1017,10 +1017,9 @@ fn person_who_changes_the_temperature_first(terminal: &OwnedFd) -> Vec<u8> {
     let mut chunk = [0_u8; 4096];
     // What is waited for, and what is typed when it has been drawn.
     let mut steps = [
-        (
-            &b"Message the model"[..],
-            &b"/settings temperature 0.3\r"[..],
-        ),
+        // The project's AGENTS.md is shown first.
+        (&b" yes, until it changes"[..], &b"y"[..]),
+        (b"used in chats here", b"/settings temperature 0.3\r"),
         (b"From your next message", b"tidy up\r"),
         (b"recorded ", b"/again 1\r"),
         (b"Start with", b"/again go\r"),
@@ -1041,6 +1040,10 @@ fn person_who_changes_the_temperature_first(terminal: &OwnedFd) -> Vec<u8> {
             told = asked;
         }
         if let Some((_, typed)) = steps.next_if(|(seen, _)| contains(&drawn, seen)) {
+            if typed == b"y" {
+                // A key pressed before the question is read is no answer.
+                std::thread::sleep(Duration::from_millis(1500));
+            }
             send(typed);
         }
     }

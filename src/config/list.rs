@@ -1100,7 +1100,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             group: SettingGroup::Chat,
             about: "Whether the workspace's AGENTS.md files are given to the model as \
                     instructions.",
-            kind: switch("read at the start of each chat", "ignored"),
+            kind: switch("used", "ignored"),
             when: SettingWhen::NextStart,
             resets: true,
         },
