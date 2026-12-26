@@ -5,24 +5,16 @@
 //! a provider and a model. Otherwise the error names the one command that
 //! fixes it, [`init`](crate::cli::commands::init).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use acton_reactive::prelude::ActorRuntime;
+
+use crate::actor_host::ActorHost;
 use crate::cli::chat_ui::{self, banner, setup};
-use crate::cli::commands::init::{self, Starter};
+use crate::cli::commands::init;
 use crate::cli::error::CliError;
-use crate::config::{ActonAIConfig, NamedProviderConfig};
-
-/// The model a zero-configuration run uses with an Anthropic key.
-pub(crate) const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-6";
-
-/// The environment variable each hosted provider's key is read from.
-pub(crate) const ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
-pub(crate) const OPENAI_KEY: &str = "OPENAI_API_KEY";
-
-/// Whether an environment variable holds something usable.
-pub(crate) fn is_set(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
-}
+use crate::config::ActonAIConfig;
+use crate::first_model::{key_is_set, FirstModel, Provider, Starter};
 
 /// Fills in a provider for a config that names none.
 ///
@@ -31,12 +23,15 @@ pub(crate) fn is_set(name: &str) -> bool {
 /// Returns [`CliError::no_provider`] when the environment does not settle
 /// both a provider and a model.
 pub(crate) fn provider_from_environment(config: &mut ActonAIConfig) -> Result<(), CliError> {
-    let chosen = choose(config, is_set)?;
+    let chosen = choose(config, key_is_set)?;
     // One line, once per run, because this decides who gets billed. Follows
     // `--quiet` by way of the log filter.
     if tracing::enabled!(tracing::Level::WARN) {
+        let variable = chosen.provider().key_variable().unwrap_or_default();
         eprintln!(
-            "note: no provider configured; using {chosen}. Run `{} init` to choose another.",
+            "note: no provider configured; using {} ({variable}) with {}. Run `{} init` to choose another.",
+            setup::title(chosen.provider()),
+            chosen.model(),
             crate::cli::program_name()
         );
     }
@@ -47,7 +42,9 @@ pub(crate) fn provider_from_environment(config: &mut ActonAIConfig) -> Result<()
 /// that only reports what a run would use. Returns the variable that
 /// settled it, and leaves the config alone when nothing does.
 pub(crate) fn provider_a_run_would_use(config: &mut ActonAIConfig) -> Option<&'static str> {
-    choose(config, is_set).ok().map(|_| ANTHROPIC_KEY)
+    choose(config, key_is_set)
+        .ok()
+        .and_then(|starter| starter.provider().key_variable())
 }
 
 /// Whether a run with this config can settle on a provider, without
@@ -59,12 +56,12 @@ pub(crate) fn provider_a_run_would_use(config: &mut ActonAIConfig) -> Option<&'s
 /// Returns [`CliError::no_provider`] exactly when
 /// [`provider_from_environment`] would.
 pub(crate) fn can_settle(config: &ActonAIConfig) -> Result<(), CliError> {
-    settles(config, is_set)
+    settles(config, key_is_set)
 }
 
-fn settles(config: &ActonAIConfig, is_set: impl Fn(&str) -> bool) -> Result<(), CliError> {
-    if config.providers.is_empty() && !is_set(ANTHROPIC_KEY) {
-        return Err(CliError::no_provider(is_set(OPENAI_KEY)));
+fn settles(config: &ActonAIConfig, has_key: impl Fn(&Provider) -> bool) -> Result<(), CliError> {
+    if config.providers.is_empty() && Starter::settled_by(&has_key).is_none() {
+        return Err(CliError::no_provider(has_key(&Provider::Openai)));
     }
     Ok(())
 }
@@ -106,24 +103,62 @@ pub(crate) async fn ask(
     let everywhere = init::target_path(true).ok().filter(|path| !path.exists());
     chat_ui::start_on_an_empty_window();
     banner::print_welcome();
-    let found = setup::look_around(everywhere.as_deref().map(banner::from_home)).await;
-    let chosen = match setup::run(found).await? {
-        setup::Outcome::Chosen(chosen) => chosen,
-        setup::Outcome::SignIn => return with_the_plan(output, source).await,
-        setup::Outcome::Left => {
+    let (_host, mut actors) = ActorHost::launch().await?;
+    let first_model = FirstModel::start(&mut actors).await;
+    let answer = choose_and_write(&mut actors, &first_model, everywhere).await;
+    let _ = actors.shutdown_all().await;
+    let (chosen, wrote) = match answer? {
+        Answer::Written(chosen, wrote) => (chosen, wrote),
+        Answer::SignIn => return with_the_plan(output, source).await,
+        Answer::Left => {
             banner::print_left(&crate::cli::program_name());
             return Ok(false);
         }
     };
-    let wrote = init::write_starter(&starter(&chosen), chosen.everywhere)?;
     // The chat draws on an empty window, with this line above its banner.
     chat_ui::start_on_an_empty_window();
     banner::print_chosen(
         &chosen.model,
-        chosen.provider.title(),
+        setup::title(&chosen.provider),
         &file_named(&wrote, chosen.everywhere),
     );
     Ok(true)
+}
+
+/// How the first question ended.
+enum Answer {
+    /// A model was chosen, and written to this file.
+    Written(setup::Chosen, PathBuf),
+    /// The person wants to sign in with ChatGPT.
+    SignIn,
+    /// They left without choosing.
+    Left,
+}
+
+/// Looks at the machine, asks, and writes the answer down.
+async fn choose_and_write(
+    actors: &mut ActorRuntime,
+    first_model: &FirstModel,
+    everywhere: Option<PathBuf>,
+) -> Result<Answer, CliError> {
+    let found = setup::Found {
+        machine: first_model.look_around().await?,
+        home: everywhere.as_deref().map(banner::from_home),
+    };
+    let chosen = match setup::run(actors, first_model, found).await? {
+        setup::Outcome::Chosen(chosen) => chosen,
+        setup::Outcome::SignIn => return Ok(Answer::SignIn),
+        setup::Outcome::Left => return Ok(Answer::Left),
+    };
+    let starter = Starter::new(chosen.provider.clone(), &chosen.model)
+        .ok_or_else(|| CliError::request("the model has no name"))?;
+    let file = init::target_path(chosen.everywhere)?;
+    let text = first_model
+        .create(&file, &starter, init::notes())
+        .await
+        .map_err(init::not_written)?;
+    init::agree(&file, &text);
+    Ok(Answer::Written(chosen, file))
 }
 
 /// The person chose their ChatGPT plan. The sign-in is `login chatgpt`'s,
@@ -158,66 +193,22 @@ fn file_named(wrote: &Path, everywhere: bool) -> String {
     }
 }
 
-/// The starter configuration for a choice. It names the environment
-/// variable a key is read from, never a key.
-fn starter(chosen: &setup::Chosen) -> Starter {
-    let model = chosen.model.clone();
-    match &chosen.provider {
-        setup::Provider::Ollama { address } => Starter {
-            name: "ollama",
-            kind: "ollama",
-            model,
-            key_variable: None,
-            // The address is the server's own: its client adds the path.
-            base_url: Some(address.clone()),
-            timeout_secs: Some(LOCAL_TIMEOUT_SECS),
-        },
-        setup::Provider::Anthropic => Starter {
-            name: "anthropic",
-            kind: "anthropic",
-            model,
-            key_variable: Some(ANTHROPIC_KEY),
-            base_url: None,
-            timeout_secs: None,
-        },
-        setup::Provider::Openai => Starter {
-            name: "openai",
-            kind: "openai",
-            model,
-            key_variable: Some(OPENAI_KEY),
-            base_url: None,
-            timeout_secs: None,
-        },
-        // The key in the environment is OpenAI's. A server of the
-        // person's own is not sent it unless they say so in the file.
-        setup::Provider::Server { address } => Starter {
-            name: "server",
-            kind: "openai-compatible",
-            model,
-            key_variable: None,
-            base_url: Some(address.clone()),
-            timeout_secs: Some(LOCAL_TIMEOUT_SECS),
-        },
-    }
-}
-
-/// How long a request to a server of the person's own may take: it may
-/// have to load its model first.
-const LOCAL_TIMEOUT_SECS: u32 = 300;
-
 /// The decision, with the environment passed in so it can be tested.
-fn choose(config: &mut ActonAIConfig, is_set: impl Fn(&str) -> bool) -> Result<String, CliError> {
-    if is_set(ANTHROPIC_KEY) {
-        config.providers.insert(
-            "anthropic".to_string(),
-            NamedProviderConfig::anthropic(DEFAULT_ANTHROPIC_MODEL),
-        );
-        config.default_provider = Some("anthropic".to_string());
-        return Ok(format!(
-            "Anthropic ({ANTHROPIC_KEY}) with {DEFAULT_ANTHROPIC_MODEL}"
-        ));
-    }
-    Err(CliError::no_provider(is_set(OPENAI_KEY)))
+fn choose(
+    config: &mut ActonAIConfig,
+    has_key: impl Fn(&Provider) -> bool,
+) -> Result<Starter, CliError> {
+    let Some(starter) = Starter::settled_by(&has_key) else {
+        return Err(CliError::no_provider(has_key(&Provider::Openai)));
+    };
+    let ActonAIConfig {
+        providers,
+        default_provider,
+        ..
+    } = starter.to_config();
+    config.providers.extend(providers);
+    config.default_provider = default_provider;
+    Ok(starter)
 }
 
 #[cfg(test)]
@@ -227,13 +218,13 @@ mod tests {
     #[test]
     fn an_anthropic_key_is_enough_to_run() {
         let mut config = ActonAIConfig::default();
-        let chosen = choose(&mut config, |name| name == ANTHROPIC_KEY).expect("a provider");
+        let chosen =
+            choose(&mut config, |provider| *provider == Provider::Anthropic).expect("a provider");
 
-        assert!(chosen.contains(DEFAULT_ANTHROPIC_MODEL));
         assert_eq!(config.default_provider.as_deref(), Some("anthropic"));
         let provider = &config.providers["anthropic"];
-        assert_eq!(provider.model, DEFAULT_ANTHROPIC_MODEL);
-        assert_eq!(provider.api_key_env.as_deref(), Some(ANTHROPIC_KEY));
+        assert_eq!(provider.model, chosen.model());
+        assert_eq!(provider.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
         assert_eq!(
             provider.api_key, None,
             "the key is never copied into config"
@@ -244,15 +235,15 @@ mod tests {
     fn whether_a_provider_can_be_settled_is_known_without_choosing_one() {
         let empty = ActonAIConfig::default();
         assert!(settles(&empty, |_| false).is_err());
-        assert!(settles(&empty, |name| name == OPENAI_KEY).is_err());
-        assert!(settles(&empty, |name| name == ANTHROPIC_KEY).is_ok());
+        assert!(settles(&empty, |provider| *provider == Provider::Openai).is_err());
+        assert!(settles(&empty, |provider| *provider == Provider::Anthropic).is_ok());
         assert!(empty.providers.is_empty(), "nothing was chosen");
 
         // The same answer as the choice itself gives.
         let mut chosen = ActonAIConfig::default();
         assert!(choose(&mut chosen, |_| false).is_err());
         assert!(settles(&chosen, |_| false).is_err());
-        assert!(choose(&mut chosen, |name| name == ANTHROPIC_KEY).is_ok());
+        assert!(choose(&mut chosen, |provider| *provider == Provider::Anthropic).is_ok());
         assert!(
             settles(&chosen, |_| false).is_ok(),
             "a provider is configured"
@@ -274,8 +265,10 @@ mod tests {
 
     #[test]
     fn an_openai_key_alone_asks_for_the_model_instead_of_guessing_one() {
-        let error =
-            choose(&mut ActonAIConfig::default(), |name| name == OPENAI_KEY).expect_err("no model");
+        let error = choose(&mut ActonAIConfig::default(), |provider| {
+            *provider == Provider::Openai
+        })
+        .expect_err("no model");
 
         let hint = error.hint().expect("a next step");
         assert!(
@@ -283,65 +276,6 @@ mod tests {
             "{hint}"
         );
     }
-    fn chosen(provider: setup::Provider) -> setup::Chosen {
-        setup::Chosen {
-            provider,
-            model: "a-model".to_string(),
-            everywhere: false,
-        }
-    }
-
-    /// The configuration a choice's starter file is read back as.
-    fn read_back(provider: setup::Provider) -> ActonAIConfig {
-        let written = init::render_starter(&starter(&chosen(provider)));
-        crate::config::from_str(&written).expect("the starter file is a configuration")
-    }
-
-    #[test]
-    fn a_choice_of_ollama_is_written_with_the_address_it_was_found_at() {
-        let config = read_back(setup::Provider::Ollama {
-            address: "http://localhost:11500".to_string(),
-        });
-        assert_eq!(config.default_provider.as_deref(), Some("ollama"));
-        let provider = &config.providers["ollama"];
-        assert_eq!(provider.provider_type, "ollama");
-        assert_eq!(provider.model, "a-model");
-        assert_eq!(provider.base_url.as_deref(), Some("http://localhost:11500"));
-        assert_eq!(provider.api_key_env, None);
-        assert!(settles(&config, |_| false).is_ok());
-    }
-
-    #[test]
-    fn a_hosted_choice_names_the_variable_its_key_is_in_and_no_key() {
-        for (provider, name, variable) in [
-            (setup::Provider::Anthropic, "anthropic", ANTHROPIC_KEY),
-            (setup::Provider::Openai, "openai", OPENAI_KEY),
-        ] {
-            let config = read_back(provider);
-            let provider = &config.providers[name];
-            assert_eq!(provider.provider_type, name);
-            assert_eq!(provider.api_key_env.as_deref(), Some(variable));
-            assert_eq!(provider.api_key, None);
-            assert_eq!(provider.base_url, None);
-        }
-    }
-
-    #[test]
-    fn a_server_of_ones_own_is_written_without_a_key() {
-        let config = read_back(setup::Provider::Server {
-            address: "http://127.0.0.1:18892/v1".to_string(),
-        });
-        assert_eq!(config.default_provider.as_deref(), Some("server"));
-        let provider = &config.providers["server"];
-        assert_eq!(provider.provider_type, "openai-compatible");
-        assert_eq!(
-            provider.base_url.as_deref(),
-            Some("http://127.0.0.1:18892/v1")
-        );
-        assert_eq!(provider.api_key_env, None);
-        assert_eq!(provider.api_key, None);
-    }
-
     #[test]
     fn the_file_is_named_as_the_person_would_find_it() {
         assert_eq!(

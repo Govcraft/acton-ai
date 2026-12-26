@@ -33,3 +33,7 @@ Facts about projects move out of the sessions database into a file of their own,
 - `PersistenceFileConfig` has a new field, `memory_path`.
 
 Also new: `Project::of_folder` finds the project of a folder a person picked, `config::session_database` says where the command line keeps its chats, and `SessionTurnNow` asks a `MemoryStore` which turn a chat is in.
+
+## Setting up a first model
+
+New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
