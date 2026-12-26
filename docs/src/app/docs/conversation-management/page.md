@@ -956,6 +956,28 @@ let kept = tokio::task::spawn_blocking(move || {
 - **What a test cannot repeat** is in `MadeCase` too: `images` the turn was sent, tools in `asks_first` that wait for a yes, and `origin.live_tools` whose answers change from day to day.
 - **`TakenId`** says what happens when the dataset has a case of that name: the new one gets a number after it, or nothing is kept.
 
+### Asking the model for the check
+
+Which fact makes an answer right takes judgment, so a model can propose the check. `Suggestions` is an actor that asks for it in a request of its own: it carries no tools, joins no history, and counts toward your spend and cap like any other turn.
+
+```rust
+use acton_ai::case::suggest::{SkipSuggestion, Suggest, SuggestionOutcome, Suggestions};
+
+let suggestions = Suggestions::start(&runtime).await;
+
+let suggest = Suggest::of(conversation, &record)?;
+let turn = suggest.turn.clone();
+let suggested = suggestions.ask(suggest).await?;
+if let SuggestionOutcome::Check(check) = suggested.outcome {
+    // Show the person `check.expect`, and keep the case when they agree.
+}
+```
+
+- **One actor serves every conversation** of the runtime. Several can wait at once, and each `Suggested` names the conversation it is for.
+- **`Suggest::of`** asks the provider that answered the turn. When the runtime no longer has it, the default provider is asked, and is sent the text of the turn. Clear or set `suggest.provider` to choose.
+- **To stop one,** send `SkipSuggestion::new(turn)`. Its asker is answered with `Skipped`.
+- **A proposal is only that.** Hold it against the turn's own answer with `Expect::failures`, and let the person decide.
+
 ---
 
 ## Next steps
