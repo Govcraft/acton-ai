@@ -95,6 +95,11 @@ impl FactStore {
 pub struct SaveFact {
     /// The fact, its project and who is saving it.
     pub fact: NewFact,
+    /// Whether a fact that says nearly the same in other words is a reason
+    /// not to save this one. The reply is then [`FactError::NearlySaved`].
+    /// It is for a model, which says one thing in many ways. A person who
+    /// words a fact means that wording.
+    pub refuse_nearly_the_same: bool,
 }
 
 /// Reply to [`SaveFact`].
@@ -236,6 +241,43 @@ impl Request for ListFactEvents {
     type Response = FactEventList;
 }
 
+/// How far in the history of the facts somebody has read. Comes from a
+/// [`ChangesFound`] and goes back in the next [`ChangesSince`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FactPosition(i64);
+
+/// Request for what was done to a project's facts since a position, by
+/// anyone: this process, another application, the `memory` command.
+#[acton_message]
+pub struct ChangesSince {
+    /// The project.
+    pub project: String,
+    /// Where the last reading ended. `None` to begin: the reply has no
+    /// changes, only where the history ends now.
+    pub position: Option<FactPosition>,
+}
+
+/// Reply to [`ChangesSince`].
+#[acton_message]
+pub struct ChangesFound {
+    /// The changes, or why they could not be read.
+    pub result: Result<FactChanges, FactError>,
+}
+
+/// What was done to a project's facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FactChanges {
+    /// The changes, oldest first.
+    pub events: Vec<FactEvent>,
+    /// Where the history ends with them.
+    pub position: FactPosition,
+}
+
+impl Request for ChangesSince {
+    type Response = ChangesFound;
+}
+
 /// Request for every project that has a fact.
 #[acton_message]
 pub struct ListFactProjects;
@@ -292,14 +334,19 @@ where
 /// Configures the handlers for a project's facts.
 fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
     builder.mutate_on::<SaveFact>(|actor, envelope| {
-        let new = envelope.message().fact.clone();
+        let request = envelope.message().clone();
         let now = actor.model.time.now();
         fact_operation(
             &actor.model,
             envelope.reply_envelope(),
             "save_fact",
             |result| FactSaved { result },
-            move |conn| Box::pin(async move { facts::save_fact(&conn, &new, now).await }),
+            move |conn| {
+                Box::pin(async move {
+                    facts::save_fact(&conn, &request.fact, request.refuse_nearly_the_same, now)
+                        .await
+                })
+            },
         )
     });
 
@@ -388,6 +435,26 @@ fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
         )
     });
 
+    builder.act_on::<ChangesSince>(|actor, envelope| {
+        let ChangesSince { project, position } = envelope.message().clone();
+        fact_operation(
+            &actor.model,
+            envelope.reply_envelope(),
+            "fact_changes_since",
+            |result| ChangesFound { result },
+            move |conn| {
+                Box::pin(async move {
+                    let position = position.map(|FactPosition(line)| line);
+                    let (events, line) = facts::changes_since(&conn, &project, position).await?;
+                    Ok(FactChanges {
+                        events,
+                        position: FactPosition(line),
+                    })
+                })
+            },
+        )
+    });
+
     builder.act_on::<ListFactEvents>(|actor, envelope| {
         let project = envelope.message().project.clone();
         fact_operation(
@@ -435,6 +502,10 @@ pub(super) fn refuse_fact_messages(builder: &mut ManagedActor<Idle, MemoryStore>
     builder.act_on::<ListFacts>(|_, envelope| {
         let result = Err(FactError::WrongStore);
         reply_now(envelope.reply_envelope(), FactList { result })
+    });
+    builder.act_on::<ChangesSince>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), ChangesFound { result })
     });
     builder.act_on::<ListFactEvents>(|_, envelope| {
         let result = Err(FactError::WrongStore);

@@ -153,7 +153,8 @@ timeout_secs = 300
 # Absent, a library runtime runs every tool the model asks for. The CLI is
 # stricter: without an `allow` list it asks before a tool that can change
 # something (see `[cli] approval`), and refuses it when nobody is there to
-# ask. An `allow` list is approval in writing: those tools never wait.
+# ask. An `allow` list is approval in writing: those tools don't wait.
+# `approval = "deny"` under [cli] comes before the list and refuses them too.
 # ---------------------------------------------------------------------------
 # [tool_policy]
 # allow = ["read_file", "glob", "grep", "mcp__docs__*"]
