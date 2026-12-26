@@ -126,7 +126,10 @@ pub async fn execute<'a>(
     // the approval desk once it is up.
     let interactive = args.message.is_none() && OutputWriter::stdin_is_tty();
 
-    let source = config_path.into();
+    let source: ConfigSource<'_> = config_path.into();
+    // What the folder's own file may decide is settled with the person
+    // before anything is launched from it.
+    let source = if interactive { source.asked()? } else { source };
     let (mut config, _, mut config_file) = CliRuntime::load_config(source)?;
     // A first run has no provider to chat with. Somebody at a terminal is
     // asked which to use, and the chat goes on with the file that answer
@@ -425,35 +428,6 @@ pub async fn execute<'a>(
         .as_ref()
         .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed, true));
 
-    // Build the Conversation. The exit tool is always enabled for the CLI
-    // because the interactive REPL below depends on the model being able to
-    // terminate the session via the `exit_conversation` tool.
-    // The project's AGENTS.md files are read fresh on every run and never
-    // stored with the session, so editing one takes effect on the next start.
-    let mut conv = rt
-        .ai
-        .conversation()
-        .system(system_prompt)
-        .sampling(sampling.clone())
-        .restore(history)
-        .with_exit_tool();
-    if let Some(memory) = &memory {
-        // The tools act for this project and this session and nothing
-        // else. Each call is a request to the store actor, and is checked,
-        // asked about and audited like any other tool call.
-        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
-            .install(conv)?;
-        // A question about forgetting or correcting a fact shows what
-        // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals() {
-            approvals.show_facts_of(&store, &memory.project);
-        }
-    }
-    let conv = conv.build().await;
-    if let Some(own) = &own_provider {
-        conv.set_provider(own.clone()).await?;
-    }
-
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
     // once: the approval desk and this conversation.
@@ -511,8 +485,10 @@ pub async fn execute<'a>(
             )?;
             let reach = Reach {
                 approvals: rt.approvals().cloned(),
-                conversation: Some(conv.clone()),
-                sampling,
+                // The conversation is built below, with a tool that asks
+                // this keeper, and is handed over once it exists.
+                conversation: None,
+                sampling: sampling.clone(),
                 turns: crate::cli::config_file::Turns::own(),
                 session: Some(keeper::Session {
                     store: store.clone(),
@@ -526,6 +502,47 @@ pub async fn execute<'a>(
         }
         None => None,
     };
+
+    // Build the Conversation. The exit tool is always enabled for the CLI
+    // because the interactive REPL below depends on the model being able to
+    // terminate the session via the `exit_conversation` tool.
+    // The project's AGENTS.md files are read fresh on every run and never
+    // stored with the session, so editing one takes effect on the next start.
+    let mut conv = rt
+        .ai
+        .conversation()
+        .system(system_prompt)
+        .sampling(sampling)
+        .restore(history)
+        .with_exit_tool();
+    if let Some(memory) = &memory {
+        // The tools act for this project and this session and nothing
+        // else. Each call is a request to the store actor, and is checked,
+        // asked about and audited like any other tool call.
+        conv = MemoryTools::new(store.clone(), memory.project.clone(), session_name.clone())
+            .install(conv)?;
+        // A question about forgetting or correcting a fact shows what
+        // the fact says, which the id the model gives does not.
+        if let Some(approvals) = rt.approvals() {
+            approvals.show_facts_of(&store, &memory.project);
+        }
+    }
+    if let Some(keeper) = &keeper {
+        // The model can look its own settings up instead of guessing at
+        // them from the files it happens to see.
+        conv = settings::tool::install(conv, keeper.clone())?;
+    }
+    let conv = conv.build().await;
+    if let Some(keeper) = &keeper {
+        keeper
+            .send(keeper::Attach {
+                conversation: conv.clone(),
+            })
+            .await;
+    }
+    if let Some(own) = &own_provider {
+        conv.set_provider(own.clone()).await?;
+    }
 
     match message {
         Some(msg) => {
@@ -710,22 +727,30 @@ pub async fn execute<'a>(
             };
 
             let started_at = std::time::Instant::now();
+            // Read from what launch settled, not from the mode: with an
+            // allowlist in force nobody is asked, whatever the mode says.
+            let allowlist =
+                rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
             let run_options = crate::cli::chat_ui::RunOptions {
                 history_path,
                 persist: Some(persist),
                 render_markdown: args.render,
                 approvals: rt.approvals().cloned(),
                 settings: keeper.clone().map(|keeper| {
-                    crate::cli::chat_ui::SettingsDesk::new(keeper, rt.ai.sandbox_config().is_some())
-                        .with_models(
-                            rt.ai
-                                .provider_names()
-                                .map(|name| {
-                                    let model = rt.ai.provider_model(name).unwrap_or(name);
-                                    (name.to_string(), model.to_string())
-                                })
-                                .collect(),
-                        )
+                    crate::cli::chat_ui::SettingsDesk::new(
+                        keeper,
+                        rt.ai.sandbox_config().is_some(),
+                        allowlist,
+                    )
+                    .with_models(
+                        rt.ai
+                            .provider_names()
+                            .map(|name| {
+                                let model = rt.ai.provider_model(name).unwrap_or(name);
+                                (name.to_string(), model.to_string())
+                            })
+                            .collect(),
+                    )
                 }),
                 facts: crate::cli::chat_ui::Facts {
                     session: session_name.clone(),
@@ -737,10 +762,12 @@ pub async fn execute<'a>(
                     safety: crate::cli::chat_ui::safety_summary(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
+                        allowlist,
                     ),
                     safety_short: crate::cli::chat_ui::safety_in_short(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
+                        allowlist,
                     ),
                     workspace: Some(trust.workspace.clone()),
                 },

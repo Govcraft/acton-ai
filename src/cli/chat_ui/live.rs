@@ -654,8 +654,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let Some(Ok(mode)) = changed.value.as_deref().map(str::parse) else {
             return;
         };
-        let safety = super::safety_summary(desk.sandboxed, mode);
-        let short = super::safety_in_short(desk.sandboxed, mode);
+        let safety = super::safety_summary(desk.sandboxed, mode, desk.allowlist);
+        let short = super::safety_in_short(desk.sandboxed, mode, desk.allowlist);
         actor.model.screen.safety_changed(safety, short);
         actor.model.settle();
     });
@@ -1017,6 +1017,11 @@ impl Chat<'_> {
                         Next::Go
                     }
                 }
+                slash::SlashAction::Context(rest) => {
+                    let lines = self.context(rest).await;
+                    self.say(lines).await;
+                    Next::Go
+                }
                 slash::SlashAction::Exit => Next::Leave,
                 slash::SlashAction::Unknown(name) => {
                     self.say(vec![Line::plain("  ")
@@ -1266,6 +1271,35 @@ impl Chat<'_> {
             None => flush_new_messages(self.conv, &self.persist, saved, sent.turn(&[])).await?,
         }
         Ok(if leaving { Next::Leave } else { Next::Go })
+    }
+
+    /// `/context`: what the last recorded turn's last request carried, led
+    /// by what the model no longer has. Read from the turn's record, so a
+    /// chat that was taken up again shows it too.
+    async fn context(&self, rest: &str) -> Vec<Line> {
+        let Some(records) = &self.records else {
+            return vec![Line::dim(
+                "  What the model was sent is read from a turn's record, and turns are not \
+                 recorded: record_chat is off under [cli] in your config.",
+            )];
+        };
+        let Some((turn, record, _)) = records.last_record().await else {
+            return vec![Line::dim(
+                "  No turn of this conversation is on record yet.",
+            )];
+        };
+        let Some(context) = super::context::Context::of(&turn, &record) else {
+            return vec![Line::dim(
+                "  The last turn asked no model, so nothing was sent.",
+            )];
+        };
+        match rest {
+            "" => context.lines(),
+            "summary" => context.summary_lines(),
+            other => vec![refused(format!(
+                "/context takes nothing or `summary`, not `{other}`."
+            ))],
+        }
     }
 
     /// `/case`: keeps the conversation's last recorded turn as a test

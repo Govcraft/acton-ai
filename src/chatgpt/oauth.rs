@@ -214,9 +214,12 @@ pub(crate) enum Registration {
     /// A saved registration signing in again.
     Returning {
         client_id: String,
-        /// The ID token kept from its last sign-in, which skips the account
-        /// chooser. Sent only to the authorization endpoint.
-        id_token_hint: Option<Secret>,
+        /// The account's email, which the sign-in page selects for the
+        /// person. OpenAI also takes the kept ID token as `id_token_hint`,
+        /// which skips the account chooser. It is not sent: the address is
+        /// handed to a browser opener and may be copied, and a token has
+        /// no place there. The cost is one click on the chooser. Whoever
+        /// signs in, the callback is refused unless it is this account.
         login_hint: Option<String>,
         /// Ask for consent again: the last sign-in did not include
         /// permission to use the plan, and the person is signing in to
@@ -262,16 +265,12 @@ pub(crate) fn authorize_url(
             }
             Registration::Returning {
                 client_id,
-                id_token_hint,
                 login_hint,
                 ask_consent,
             } => {
                 query.append_pair("client_id", client_id);
                 if *ask_consent {
                     query.append_pair("prompt", "consent");
-                }
-                if let Some(hint) = id_token_hint {
-                    query.append_pair("id_token_hint", hint.expose());
                 }
                 if let Some(email) = login_hint {
                     query.append_pair("login_hint", email);
@@ -616,7 +615,6 @@ mod tests {
         let url = |ask_consent| {
             let registration = Registration::Returning {
                 client_id: "oaiapp_test".into(),
-                id_token_hint: None,
                 login_hint: None,
                 ask_consent,
             };
@@ -740,7 +738,6 @@ mod tests {
     fn a_returning_sign_in_uses_the_saved_client_and_no_name_hint() {
         let registration = Registration::Returning {
             client_id: "oaiapp_saved".into(),
-            id_token_hint: Some(Secret::new("old.id.token")),
             login_hint: Some("person@example.com".into()),
             ask_consent: false,
         };
@@ -754,7 +751,10 @@ mod tests {
         let query = query(&url);
 
         assert_eq!(query["client_id"], "oaiapp_saved");
-        assert_eq!(query["id_token_hint"], "old.id.token");
+        assert!(
+            !query.contains_key("id_token_hint"),
+            "no token in the address"
+        );
         assert_eq!(query["login_hint"], "person@example.com");
         assert!(!query.contains_key("agent_name_hint"));
     }
@@ -777,7 +777,6 @@ mod tests {
     fn saved() -> Registration {
         Registration::Returning {
             client_id: "oaiapp_saved".into(),
-            id_token_hint: None,
             login_hint: None,
             ask_consent: false,
         }

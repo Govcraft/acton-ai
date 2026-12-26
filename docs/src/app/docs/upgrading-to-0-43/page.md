@@ -6,6 +6,30 @@ Acton AI 0.43.0 lets a message carry images and lets you plug in your own model 
 
 This page covers the message and client changes. The [changelog](https://github.com/Govcraft/acton-ai/blob/main/CHANGELOG.md) lists everything else in the release.
 
+## A project's `acton-ai.toml` needs your agreement
+
+**Breaking for the command line.** `./acton-ai.toml` in the current folder used to decide everything, also in a repository somebody else wrote. A project's file may now decide the model, sampling, limits, context sizes, prompts, jobs, tools to refuse and paths inside its own folder. Everything else is held back until you agree to the file:
+
+- a `[sandbox]` section, whatever it says
+- `[tool_policy] allow` and `[cli] approval = "auto"`
+- every MCP server
+- a provider or `[web_search]` with a `base_url` that isn't this machine or a private network
+- a provider or `[web_search]` that would send a key somewhere new: an `api_key_env` other than the usual one, an `api_key_file` outside the folder, or a `base_url` on a private network while the provider type's own key, such as `OPENAI_API_KEY`, is set
+- `[telemetry] otlp_endpoint` that isn't this machine
+- a path that leaves the folder: the audit record, run records, databases, the spend ledger, the control socket, skill folders and a job's files
+- `[introspection] socket_mode` that lets other accounts in
+
+The full list is in [A project's own file](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#a-projects-own-file). A file with none of these works as before. That includes the common one: a provider on `localhost` and paths inside the project.
+
+If your file has one of them:
+
+- **`acton-ai chat` in a terminal** lists them and asks once. Say yes and it is remembered for that file, until the file changes.
+- **`run-job`, `eval`, `heartbeat`, `serve` and `chat -m`** stop before anything runs, with exit code 4 (`configuration`). The message, also in the `--json` error, names each setting and how to accept it. Nothing is left out silently and no job runs with other settings than its file asks for.
+- **In CI or a script**, add `--trust-project-config` to the command, or set `ACTON_AI_TRUST_PROJECT_CONFIG=1` in the job's environment. Either accepts the file for that run.
+- **A file named with `--config`** and your own `~/.config/acton-ai/config.toml` are not affected.
+
+The library is unchanged: `from_config()` and `config::load()` apply the file as it is.
+
 ## Update Rust dependencies
 
 Run the command for each crate your project uses directly, and update them together.
@@ -255,6 +279,7 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.
 - The `acton-ai` binary runs its commands on a thread named `main` with an 8 MiB stack, on every platform.
+- `RoundRecord` has a new public field, `context`: the estimated size of the turn's history and its room before the request, and what a summary replaced or what was left out. Add `context: None` to any literal that lists every field. Records written by earlier versions read as before.
 - `CliFileConfig` has three new public fields, `record_chat`, `record_chat_max_mb` and `suggestions`. Add them to any literal that lists every field.
 
 - `LLMRequest::simple`, `LLMRequest::with_system`, `ActonAI::prompt` and `Conversation::send` accept `Content` as well as text. Calls that pass text are unchanged.

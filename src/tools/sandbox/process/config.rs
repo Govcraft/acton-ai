@@ -75,6 +75,11 @@ pub struct ProcessSandboxConfig {
     /// Empty by default, and subject to the same caveats as
     /// [`read_exec_paths`](Self::read_exec_paths).
     pub read_write_paths: Vec<PathBuf>,
+
+    /// Directories the hardened child may never reach, even inside a
+    /// directory it is otherwise given. See
+    /// [`acton_sandbox::ProcessSandboxConfig::kept_out_paths`].
+    pub kept_out_paths: Vec<PathBuf>,
 }
 
 impl Default for ProcessSandboxConfig {
@@ -94,6 +99,7 @@ impl From<ProcessConfig> for ProcessSandboxConfig {
             hardening: config.hardening,
             read_exec_paths: config.read_exec_paths,
             read_write_paths: config.read_write_paths,
+            kept_out_paths: config.kept_out_paths,
         }
     }
 }
@@ -109,6 +115,7 @@ impl From<ProcessSandboxConfig> for ProcessConfig {
             hardening: config.hardening,
             read_exec_paths: config.read_exec_paths,
             read_write_paths: config.read_write_paths,
+            kept_out_paths: config.kept_out_paths,
         }
     }
 }
@@ -178,6 +185,18 @@ impl ProcessSandboxConfig {
         P: Into<PathBuf>,
     {
         self.read_exec_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the directories the hardened child may never reach, even
+    /// inside one it is otherwise given. Paths must be absolute.
+    #[must_use]
+    pub fn with_kept_out_paths<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.kept_out_paths = paths.into_iter().map(Into::into).collect();
         self
     }
 

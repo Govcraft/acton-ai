@@ -80,24 +80,44 @@ pub fn supports(tool_name: &str) -> bool {
 /// the process edge rather than re-derived from wherever the child landed.
 fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExecutorTrait>> {
     let root = root.map(Path::to_path_buf);
+    // Landlock keeps the child out of these where it is enforced. The
+    // tools refuse them as well, for a kernel that enforces nothing.
+    let kept_out = kept_out_from_env();
     match tool_name {
         "bash" => Some(Box::new({
-            let bash = BashTool::new().in_callers_group();
+            let bash = BashTool::new().in_callers_group().with_kept_out(kept_out);
             match root {
                 Some(root) => bash.with_root(root),
                 None => bash,
             }
         }) as Box<dyn ToolExecutorTrait>),
-        "write_file" => Some(Box::new(match root {
-            Some(root) => WriteFileTool::new().with_root(root),
-            None => WriteFileTool::new(),
+        "write_file" => Some(Box::new({
+            let tool = WriteFileTool::new().with_kept_out(kept_out);
+            match root {
+                Some(root) => tool.with_root(root),
+                None => tool,
+            }
         }) as Box<dyn ToolExecutorTrait>),
-        "edit_file" => Some(Box::new(match root {
-            Some(root) => EditFileTool::new().with_root(root),
-            None => EditFileTool::new(),
+        "edit_file" => Some(Box::new({
+            let tool = EditFileTool::new().with_kept_out(kept_out);
+            match root {
+                Some(root) => tool.with_root(root),
+                None => tool,
+            }
         }) as Box<dyn ToolExecutorTrait>),
         _ => None,
     }
+}
+
+/// The folders the parent keeps this child out of.
+fn kept_out_from_env() -> Vec<PathBuf> {
+    std::env::var_os(env_vars::KEPT_OUT_PATHS)
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The directory the parent confined this child to, if any.

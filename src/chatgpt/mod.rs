@@ -309,7 +309,6 @@ impl ChatGpt {
         let registration = match &saved {
             Some(saved) => Registration::Returning {
                 client_id: saved.client_id.clone(),
-                id_token_hint: saved.id_token.clone(),
                 login_hint: saved.email.clone(),
                 // Signing in again without plan permission is the person
                 // choosing to allow it, so they are asked.
@@ -405,7 +404,7 @@ pub struct SignIn {
 impl SignIn {
     /// The address to open in the person's browser.
     ///
-    /// It can carry a token as a hint. Show it or open it, and do not log
+    /// It names the account by its email. Show it or open it, and do not log
     /// it.
     #[must_use]
     pub fn url(&self) -> &str {

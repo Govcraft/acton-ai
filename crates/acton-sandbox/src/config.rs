@@ -100,6 +100,22 @@ pub struct ProcessSandboxConfig {
     /// Empty by default, and subject to the same caveats as
     /// [`read_exec_paths`](Self::read_exec_paths).
     pub read_write_paths: Vec<PathBuf>,
+
+    /// Directories the hardened child may never reach, even inside a
+    /// directory it is otherwise given: a credential store under the
+    /// session root, say.
+    ///
+    /// Landlock can only allow, so a directory that contains one of these
+    /// is not granted whole. Its entries are granted one by one instead,
+    /// leaving out the one that leads here. The child therefore cannot
+    /// create an entry directly in a directory on the way down to a
+    /// kept-out one, and does not see an entry made there after it started.
+    ///
+    /// One that does not exist when the child starts is not kept out.
+    ///
+    /// Ignored when hardening is [`HardeningMode::Off`], and on platforms
+    /// without landlock: nothing keeps the child out there.
+    pub kept_out_paths: Vec<PathBuf>,
 }
 
 impl Default for ProcessSandboxConfig {
@@ -116,6 +132,7 @@ impl Default for ProcessSandboxConfig {
             hardening: HardeningMode::default(),
             read_exec_paths: Vec::new(),
             read_write_paths: Vec::new(),
+            kept_out_paths: Vec::new(),
         }
     }
 }
@@ -162,6 +179,7 @@ impl ProcessSandboxConfig {
         }
         validate_paths(&self.read_exec_paths, "read_exec_paths")?;
         validate_paths(&self.read_write_paths, "read_write_paths")?;
+        validate_paths(&self.kept_out_paths, "kept_out_paths")?;
         Ok(())
     }
 }
@@ -209,6 +227,23 @@ mod duration_secs {
         let secs = u64::deserialize(deserializer)?;
         Ok(Duration::from_secs(secs))
     }
+}
+
+/// Where `path` really is, also when its last parts do not exist yet: the
+/// nearest folder above it that does is resolved, and the rest is added.
+///
+/// A kept-out folder may be made after the child starts, by a sign-in in
+/// another window. Its place is kept out from the start.
+#[must_use]
+pub fn resolved(path: &std::path::Path) -> PathBuf {
+    for above in path.ancestors() {
+        if let Ok(real) = above.canonicalize() {
+            return path
+                .strip_prefix(above)
+                .map_or_else(|_| real.clone(), |rest| real.join(rest));
+        }
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use crate::messages::{
     TurnLifecycle, Usage,
 };
 use crate::policy::{ToolPolicy, TurnCounts};
+use crate::record::{ContextNote, LeftOut, Summarized};
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
@@ -84,9 +85,23 @@ impl TurnDriver {
         }
     }
 
+    /// Keeps a note about the turn's history with the run's record, when
+    /// one is kept. It reaches the recorder before the request it is about.
+    async fn note(&self, note: ContextNote) {
+        if let Some(recorder) = &self.recorder {
+            recorder.context_noted(self.turn_id.to_string(), note).await;
+        }
+    }
+
     async fn announce(&self, notice: Notice) {
         match notice {
             Notice::Compacted(outcome) => {
+                self.note(ContextNote::Summarized(Summarized {
+                    messages: outcome.messages_elided as u64,
+                    tokens_before: outcome.tokens_before as u64,
+                    tokens_after: outcome.tokens_after as u64,
+                }))
+                .await;
                 self.runtime
                     .runtime()
                     .broker()
@@ -102,6 +117,11 @@ impl TurnDriver {
                 history_tokens,
                 history_room,
             } => {
+                self.note(ContextNote::Measured {
+                    history_tokens: history_tokens as u64,
+                    history_room: history_room as u64,
+                })
+                .await;
                 self.runtime
                     .runtime()
                     .broker()
@@ -118,6 +138,13 @@ impl TurnDriver {
                 messages_before,
                 messages_after,
             } => {
+                self.note(ContextNote::LeftOut(LeftOut {
+                    messages_before: messages_before as u64,
+                    messages_after: messages_after as u64,
+                    tokens_before: tokens_before as u64,
+                    tokens_available: tokens_available as u64,
+                }))
+                .await;
                 self.runtime
                     .runtime()
                     .broker()
