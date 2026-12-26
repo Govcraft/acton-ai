@@ -265,6 +265,13 @@ impl Keeper {
             Ok(proposal) => proposal,
             // Kept to the chat because it loosens something, and the chat
             // cannot take it: saving it is for the person to ask for.
+            // Nothing can be saved from here, so `--save` is no way out.
+            Err(super::propose::Refusal::NeedsSaving { name }) if self.reach.config.is_none() => {
+                return Step::refused(format!(
+                    "{name} is read when a chat starts, so it cannot change in this one, \
+                     and nothing can be saved from here."
+                ))
+            }
             Err(super::propose::Refusal::NeedsSaving { name }) if change.keep.is_none() => {
                 return Step::refused(super::propose::Refusal::AskedToSave { name }.said())
             }

@@ -15,8 +15,13 @@ pub(crate) struct Context {
     pub(crate) unpriced: Vec<String>,
     /// Whether spending that cannot be priced is let through.
     pub(crate) allow_unpriced: bool,
-    /// Whether a spending cap is saved.
+    /// Whether the configuration file holds a spending cap, whatever
+    /// this run was started with.
     pub(crate) capped: bool,
+    /// The approval mode the configuration file holds, which every chat
+    /// without a flag starts with. A chat that is running may be on
+    /// another.
+    pub(crate) saved_approval: Option<String>,
     /// Whether commands run in the sandbox now.
     pub(crate) sandboxed: bool,
     /// Whether the next chat starts with the sandbox.
@@ -573,7 +578,27 @@ impl Sheet {
         if entry.id == Id::Provider {
             return self.moving(value?, keep);
         }
+        // A saved mode replaces the one in the file, so it is measured
+        // against that one: a chat put on `auto` for the session, over a
+        // file that says `deny`, loosens the file by saving `ask`.
+        let strictness = |mode: &str| match mode {
+            "deny" => 0,
+            "auto" => 2,
+            _ => 1,
+        };
+        let in_file = context.saved_approval.as_deref().unwrap_or("ask");
         let means = match (entry.id, value) {
+            (Id::Approval, Some(mode))
+                if mode != "auto"
+                    && keep == Keep::Saved
+                    && strictness(mode) > strictness(in_file) =>
+            {
+                vec![format!(
+                    "The configuration file has approval {in_file}, which refuses every tool \
+                     that can change something. Saved as {mode}, every new chat can let the \
+                     model change things once you say yes."
+                )]
+            }
             (Id::Approval, Some("auto")) => {
                 let sandbox = match (context.sandboxed, &context.workspace) {
                     (true, Some(workspace)) if cfg!(target_os = "linux") => format!(
@@ -691,6 +716,83 @@ mod tests {
             .expect("a valid change");
         sheet.accept(&own, Keep::ThisChat);
         assert_eq!(sheet.keeps("temperature", "default"), Keep::ThisChat);
+    }
+
+    /// The file refuses every tool that can change something. `ask` is
+    /// looser than that, so it stays with the chat unless the person asks
+    /// for it to be saved, and saving it waits for its word. The measure
+    /// is the file, not the chat: a session on `auto` over the same file
+    /// loosens the file just as much by saving `ask`.
+    #[test]
+    fn a_mode_looser_than_the_files_is_not_saved_without_being_asked() {
+        let strict = FILE.replace("approval = \"ask\"", "approval = \"deny\"");
+        let mut chat = running();
+        chat.approval = crate::config::ApprovalMode::Deny;
+        let mut sheet = sheet_of(&strict, Some(&chat));
+
+        assert_eq!(sheet.keeps("approval", "ask"), Keep::ThisChat);
+        let here = sheet
+            .propose("approval", "ask", Keep::ThisChat)
+            .expect("a valid change");
+        assert_eq!(here.loosens, None, "the chat only asks before it acts");
+        let saved = sheet
+            .propose("approval", "ask", Keep::Saved)
+            .expect("a valid change");
+        let loosens = saved.loosens.expect("the file is loosened");
+        assert_eq!(loosens.word, "ask");
+        assert!(loosens.means[0].contains("approval deny"), "{loosens:?}");
+
+        // The session goes to `auto`, and then back to `ask`.
+        let auto = sheet
+            .propose("approval", "auto", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&auto, Keep::ThisChat);
+        assert_eq!(sheet.keeps("approval", "ask"), Keep::ThisChat);
+        let back = sheet
+            .propose("approval", "ask", Keep::ThisChat)
+            .expect("a valid change");
+        assert_eq!(back.loosens, None);
+        assert!(sheet
+            .propose("approval", "ask", Keep::Saved)
+            .expect("a valid change")
+            .loosens
+            .is_some());
+        // What the file already says is saved freely.
+        assert_eq!(sheet.keeps("approval", "deny"), Keep::Saved);
+    }
+
+    /// The file holds a spend cap and this run was started without it,
+    /// with `--unset`. Taking the cap out of the file still loosens.
+    #[test]
+    fn taking_the_files_cap_away_loosens_whatever_this_run_started_with() {
+        use super::super::catalog::tests::origins;
+        use super::super::catalog::{sheet, Flags, Launch};
+        let capped = format!("{FILE}\n[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n");
+        let run = format!("{FILE}\n[budget]\nallow_unpriced = true\n");
+        let config = crate::config::from_str(&run).expect("a configuration");
+        let origins = origins(&capped, &[&["budget", "total_usd"]]);
+        let sheet = sheet(
+            Launch {
+                config: &config,
+                origins: &origins,
+                provider_flag: None,
+                approval_flag: None,
+                flags: Flags::default(),
+                provider_from: None,
+            },
+            Some(&running()),
+        )
+        .expect("a sheet");
+
+        assert_eq!(sheet.keeps("spend cap", "none"), Keep::ThisChat);
+        let gone = sheet
+            .propose("spend cap", "none", Keep::Saved)
+            .expect("a valid change");
+        assert!(gone.loosens.is_some(), "{gone:?}");
+        let higher = sheet
+            .propose("spend cap", "10", Keep::Saved)
+            .expect("a valid change");
+        assert!(higher.loosens.is_some(), "{higher:?}");
     }
 
     /// The chat was started with a temperature from the file. Saving the

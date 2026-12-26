@@ -358,6 +358,16 @@ impl Origins {
         table.contains_key(field)
     }
 
+    /// What the file itself gives `key`, before any override.
+    pub(super) fn in_file(&self, key: &[&str]) -> Option<&Value> {
+        let (field, parents) = key.split_last()?;
+        let mut table = &self.in_file;
+        for parent in parents {
+            table = table.get(*parent).and_then(Value::as_table)?;
+        }
+        table.get(*field)
+    }
+
     /// Whether `--set` or `--unset` named `key`, or a table it is in.
     pub(super) fn overrode(&self, key: &[String]) -> bool {
         self.overridden
