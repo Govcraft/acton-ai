@@ -907,6 +907,10 @@ pub(super) struct ToolStep {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// The agent running the turn and the call that delegated it, if any.
     pub(super) origin: Origin,
+    /// How often the turn has made this very call before, when the tool is
+    /// one that is told. Handed to the tool as it runs: the gate, the trail
+    /// and the record are given the call's arguments without it.
+    pub(super) sent_before: Option<usize>,
 }
 
 /// The part of a tool a single call needs.
@@ -1161,7 +1165,10 @@ impl ToolStep {
     /// is exactly what the gate exists to express.
     async fn execute(&self, arguments: serde_json::Value) -> Result<serde_json::Value, ToolError> {
         match &self.tool {
-            Some(tool) => tool.executor.call(arguments).await,
+            Some(tool) => match self.sent_before {
+                Some(before) => tool.executor.call_again(arguments, before).await,
+                None => tool.executor.call(arguments).await,
+            },
             None => Err(ToolError::not_found(&self.call.name)),
         }
     }
@@ -1530,6 +1537,7 @@ mod tests {
             started: Instant::now(),
             recorder: None,
             origin: Origin::default(),
+            sent_before: None,
         }
     }
 

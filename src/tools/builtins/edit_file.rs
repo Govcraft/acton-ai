@@ -5,6 +5,7 @@
 //! to act on; those answers are written in [`edit_feedback`](super::edit_feedback).
 
 use super::edit_feedback;
+use crate::messages::Message;
 use crate::tools::security::PathValidator;
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
@@ -43,6 +44,74 @@ struct EditFileArgs {
     /// Replace all occurrences (default: false)
     #[serde(default)]
     replace_all: bool,
+    /// Set by the prompt loop, never by the model: how often this very
+    /// call has been made before in the turn.
+    #[serde(rename = "_sent_before", default)]
+    sent_before: Option<u32>,
+}
+
+/// The tool's name, as the model calls it.
+pub(crate) const EDIT_FILE_TOOL: &str = "edit_file";
+
+/// The argument key the prompt loop counts an edit sent again under.
+///
+/// Underscore-prefixed so it reads as internal: the model never supplies it,
+/// and the input schema does not advertise it.
+pub(crate) const EDIT_SENT_BEFORE_ARG: &str = "_sent_before";
+
+/// The names of the tool's arguments, as a garbled call can leave them at
+/// the end of a text.
+const ARGUMENTS: [&str; 4] = ["old_string", "new_string", "replace_all", "path"];
+
+/// How often the turn has already made this very call to `tool`.
+///
+/// Pure. `messages` is the turn so far. The tool keeps nothing between
+/// calls, and the turn is what knows that an edit is a repeat: with the
+/// count the tool can answer a repeat differently from the first time. A
+/// count the model wrote into its own arguments is not part of the call.
+pub(crate) fn sent_before(tool: &str, arguments: &Value, messages: &[Message]) -> usize {
+    let wanted = with_sent_before(arguments.clone(), None);
+    messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter(|call| {
+            call.name == tool && with_sent_before(call.arguments.clone(), None) == wanted
+        })
+        .count()
+}
+
+/// The arguments the built-in tool is run with: the call's own, and the
+/// turn's count beside them.
+///
+/// Only the built-in `edit_file` and `write_file` are handed this, and only
+/// as they are run. The approval question, a hook, the policy, the audit
+/// trail and the run record all see the call the model made. The count is
+/// the prompt loop's alone: one that arrives in the model's own arguments is
+/// removed.
+///
+/// `None` is a call nobody counted, which is not the same as a first call:
+/// the tool then has no way to tell a repeat, and must not ask for one.
+pub(crate) fn with_sent_before(mut arguments: Value, before: Option<usize>) -> Value {
+    if let Value::Object(map) = &mut arguments {
+        map.remove(EDIT_SENT_BEFORE_ARG);
+        if let Some(before) = before {
+            map.insert(EDIT_SENT_BEFORE_ARG.to_string(), json!(before));
+        }
+    }
+    arguments
+}
+
+/// What the tool is run with when the turn so far is `messages`.
+#[cfg(test)]
+pub(crate) fn mark_sent_before(tool: &str, arguments: Value, messages: &[Message]) -> Value {
+    let before = sent_before(tool, &arguments, messages);
+    with_sent_before(arguments, Some(before))
+}
+
+#[cfg(test)]
+fn mark_repeated_edit(arguments: Value, messages: &[Message]) -> Value {
+    mark_sent_before(EDIT_FILE_TOOL, arguments, messages)
 }
 
 impl EditFileTool {
@@ -159,10 +228,28 @@ impl ToolExecutorTrait for EditFileTool {
             // Each refusal says what the file holds, not only that the edit
             // could not be made.
             if args.old_string == args.new_string {
-                return Err(ToolError::execution_failed(
-                    "edit_file",
-                    edit_feedback::identical(&content, &args.old_string),
-                ));
+                let answer = match args.sent_before.unwrap_or(0) {
+                    0 => edit_feedback::identical(&content, &args.old_string),
+                    before => edit_feedback::identical_again(&content, &args.old_string, before),
+                };
+                return Err(ToolError::execution_failed("edit_file", answer));
+            }
+
+            // A call that ran two arguments together would put its own
+            // syntax in the file. Text can really end that way, so it is
+            // refused once: not when the text it replaces ends the same
+            // way, and not when the model sends the call again. The answer
+            // promises that, so it is given only where the turn counts the
+            // calls. A call nobody counted is applied as it is: refused, it
+            // would be refused every time.
+            if args.sent_before == Some(0)
+                && edit_feedback::garbled_end("old_string", &args.old_string, &ARGUMENTS).is_none()
+            {
+                if let Some(why) =
+                    edit_feedback::garbled_end("new_string", &args.new_string, &ARGUMENTS)
+                {
+                    return Err(ToolError::execution_failed("edit_file", why));
+                }
             }
 
             // Count occurrences
@@ -369,6 +456,155 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn the_same_no_change_edit_again_is_answered_with_the_count_and_the_lines() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.txt");
+        fs::write(&path, "one\nhello world\nthree\n").unwrap();
+        let sent = json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "hello world",
+            "new_string": "hello world"
+        });
+        let call = |id: &str| crate::messages::ToolCall {
+            id: id.to_string(),
+            name: "edit_file".to_string(),
+            arguments: sent.clone(),
+        };
+        let tool = EditFileTool::new();
+
+        // The first time, nothing in the turn matches and nothing is marked.
+        assert_eq!(
+            mark_repeated_edit(sent.clone(), &[])[EDIT_SENT_BEFORE_ARG],
+            0
+        );
+        let first = tool.execute(sent.clone()).await.unwrap_err().to_string();
+        assert!(first.contains("would change nothing"), "{first}");
+
+        // Sent again, the turn holds the call once, then twice.
+        let mut turn = vec![Message::assistant_with_tools("", vec![call("1")])];
+        let marked = mark_repeated_edit(sent.clone(), &turn);
+        assert_eq!(marked[EDIT_SENT_BEFORE_ARG], 1);
+        let second = tool.execute(marked).await.unwrap_err().to_string();
+        assert!(second.contains("refused 2 times now"), "{second}");
+        assert!(second.contains("   2\thello world"), "{second}");
+
+        turn.push(Message::assistant_with_tools("", vec![call("2")]));
+        let third = tool
+            .execute(mark_repeated_edit(sent.clone(), &turn))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(third.contains("refused 3 times now"), "{third}");
+
+        // Another edit, or another tool with the same arguments, is no repeat.
+        let mut other = sent.clone();
+        other["new_string"] = json!("hello there");
+        assert_eq!(sent_before(EDIT_FILE_TOOL, &other, &turn), 0);
+        let read = crate::messages::ToolCall {
+            name: "read_file".to_string(),
+            ..call("3")
+        };
+        let turn = [Message::assistant_with_tools("", vec![read])];
+        assert_eq!(sent_before(EDIT_FILE_TOOL, &sent, &turn), 0);
+
+        // A model cannot set the count itself.
+        let mut claimed = sent.clone();
+        claimed[EDIT_SENT_BEFORE_ARG] = json!(9);
+        assert_eq!(
+            mark_repeated_edit(claimed.clone(), &[])[EDIT_SENT_BEFORE_ARG],
+            0
+        );
+        assert_eq!(with_sent_before(claimed, None), sent);
+    }
+
+    /// Called outside a turn that counts, by an application's own wrapper
+    /// or a turn that runs elsewhere, the tool is not told whether a call
+    /// is a repeat. It cannot ask for the call to be sent again, because
+    /// it would not know the second one from the first.
+    #[tokio::test]
+    async fn a_call_nobody_counted_is_applied_whatever_its_ending() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.html");
+        fs::write(&path, "<tr><td>plain</td></tr>\n").unwrap();
+        let sent = json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "<td>plain</td>",
+            "new_string": "<td>creative</td>,old_string:"
+        });
+
+        EditFileTool::new()
+            .execute(sent)
+            .await
+            .expect("applied the first time");
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("</td>,old_string:"));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ran_two_arguments_together_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.html");
+        let page = "<tr><td>plain</td></tr>\n";
+        fs::write(&path, page).unwrap();
+
+        let tool = EditFileTool::new();
+        let garbled = json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "<td>plain</td>",
+            "new_string": "<td>creative</td>,old_string:"
+        });
+        // In a turn, which counts its calls, this is the first.
+        let error = tool
+            .execute(mark_repeated_edit(garbled.clone(), &[]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ran two arguments together"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), page);
+
+        // Text can really end that way. Sent again, the edit is made.
+        let call = crate::messages::ToolCall {
+            id: "1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: garbled.clone(),
+        };
+        let turn = [Message::assistant_with_tools("", vec![call])];
+        assert!(
+            error.contains("send this same call again and it will be applied"),
+            "{error}"
+        );
+        tool.execute(mark_repeated_edit(garbled, &turn))
+            .await
+            .expect("the second time it is applied");
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("</td>,old_string:"));
+
+        // So is an edit of text that already ends that way: the first time.
+        fs::write(&path, "call(a, path:\n").unwrap();
+        tool.execute(json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "call(a, path:",
+            "new_string": "call(b, path:"
+        }))
+        .await
+        .expect("the edit is made");
+        fs::write(&path, page).unwrap();
+
+        // Code that names the tool's arguments is text like any other.
+        let code = "let edit = json!({\"path\": p, \"old_string\": a, \"new_string\": b});";
+        tool.execute(json!({
+            "path": path.to_str().unwrap(),
+            "old_string": "<td>plain</td>",
+            "new_string": code
+        }))
+        .await
+        .expect("the edit is made");
+        assert!(fs::read_to_string(&path).unwrap().contains(code));
     }
 
     #[tokio::test]

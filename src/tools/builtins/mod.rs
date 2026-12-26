@@ -96,6 +96,7 @@ pub use execution::BuiltinExecutor;
 pub use bash::BashTool;
 pub use calculate::CalculateTool;
 pub use edit_file::EditFileTool;
+pub(crate) use edit_file::{sent_before, with_sent_before, EDIT_FILE_TOOL};
 pub(crate) use get_context_remaining::inject_context_state;
 pub use get_context_remaining::{GetContextRemainingTool, GET_CONTEXT_REMAINING_TOOL};
 pub use glob::GlobTool;
@@ -109,6 +110,7 @@ pub use web_search::{
     SearchProvider, WebSearchTool, DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, WEB_SEARCH_TOOL,
 };
 pub use write_file::WriteFileTool;
+pub(crate) use write_file::WRITE_FILE_TOOL;
 
 pub use skill_activate::ActivateSkillTool;
 pub use skill_list::ListSkillsTool;
