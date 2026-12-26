@@ -24,7 +24,8 @@ Facts about projects move out of the sessions database into a file of their own,
 **Breaking**, for code that uses facts:
 
 - `FactStore` is a new actor, and it answers the messages about facts: `SaveFact`, `UpdateFact`, `ForgetFact`, `ListFacts`, `ListFactEvents`, `ListFactProjects` and `EraseFactHistory`. A `MemoryStore` answers them with `FactError::WrongStore`. Start one with `FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None))` for the person's own work, and with `FactStoreConfig::in_memory()` or `FactStoreConfig::at(file)` for a test or a trial.
-- `MemoryTools::new` takes the handle of a `FactStore`. Add `.in_app("your-app")`, so a fact says which application saved it, and `.counting_turns_in(memory_store)`, so it names the turn as before.
+- `MemoryTools::new` takes the handle of a `ProjectMemory`, a new actor described below. The project, the application, the session and the store that counts its turns go into the `ProjectMemoryConfig` it starts from.
+- `SaveFact` has `refuse_nearly_the_same`. `true` refuses a fact that is saved in slightly other words, with `FactError::NearlySaved`, which carries the one that is there. `false` is the earlier behaviour.
 - `UpdateFact` and `ForgetFact` have `expected_revision`. Give the revision the change was decided on, and it is refused with `FactError::ChangedSince`, which carries the fact as it is, when someone else was faster. `None` is the earlier behaviour.
 - `EraseFactHistory` has an `author`, and `FactHistoryErased.result` holds an `ErasedHistory`: how many lines lost their text, and which older databases still have it because they could not be reached.
 - `Fact`, `FactSource`, `FactAuthor`, `FactEvent` and `FactError` are `#[non_exhaustive]`, and the source, author and event have an `app`. Build an author with `FactAuthor::model` or `FactAuthor::person`.
@@ -33,3 +34,39 @@ Facts about projects move out of the sessions database into a file of their own,
 - `PersistenceFileConfig` has a new field, `memory_path`.
 
 Also new: `Project::of_folder` finds the project of a folder a person picked, `config::session_database` says where the command line keeps its chats, and `SessionTurnNow` asks a `MemoryStore` which turn a chat is in.
+
+### What one chat knows
+
+`ProjectMemory` is an actor for one chat. It remembers which facts the model was told, and in which wording:
+
+```rust
+let facts = FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None)).await?;
+let memory = ProjectMemory::start(
+    &mut runtime,
+    ProjectMemoryConfig::new(facts, project.key())
+        .in_app("your-app")
+        .for_session("api")
+        .counting_turns_in(sessions)
+        .within(ai.context_window_for("main")),
+)
+.await?;
+
+let told = memory.ask(WhatWasTold).await?;
+let prompt = told.after("Be brief.");
+let conversation = MemoryTools::new(memory.clone())
+    .install(ai.conversation().system(&prompt))?
+    .build()
+    .await;
+
+// Before each message the person sends:
+if let Some(news) = memory.ask(NewsForTurn).await?.result? {
+    conversation.note(news.text).await;
+}
+```
+
+- `WhatWasTold` gives the text for the system prompt, and the facts in it as data.
+- `NewsForTurn` gives what others changed since the model last heard. `MemoryNews` has the text for the model and lists of the facts that were saved, changed and forgotten, for your own words to the person.
+- When you open a saved conversation again, pass its history through `told.resume(history)`. News from last time then gives way to the list in the new prompt.
+- `LookUpCall` gives the fact that a call to `memory_update` or `memory_forget` names, to show when you ask the person about the call. If the error's `refuses_the_call()` is true, refuse the call with that error's text and ask nobody.
+- `ConversationCleared` says that the model has forgotten everything but its system prompt.
+- `FactWatch::start` sends a `ProjectMemoryChanged` with the project's facts to an actor of yours, at once and within about two seconds of a change, also one that another application made. Stop it when nobody looks.
