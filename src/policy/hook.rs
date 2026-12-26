@@ -4,7 +4,7 @@
 //! hook. It sees the tool name and the arguments the model proposed, and it
 //! may approve, approve a rewritten set of arguments, or refuse with a reason.
 
-use crate::types::{CorrelationId, TurnId};
+use crate::types::{ConversationId, CorrelationId, TurnId};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -34,6 +34,11 @@ pub struct ToolInvocation {
     pub correlation_id: CorrelationId,
     /// The turn the call belongs to.
     pub turn_id: TurnId,
+    /// The conversation the call came from, for an application that has
+    /// several open: ask in that one. A turn that a tool call delegated
+    /// has the conversation of the turn that delegated it. `None` for a
+    /// prompt that belongs to no conversation.
+    pub conversation: Option<ConversationId>,
     /// The [`Agent`](crate::agent::Agent) whose turn is asking, by the name
     /// in its config. `None` when no agent runs the turn.
     pub agent: Option<String>,
@@ -47,8 +52,9 @@ pub struct ToolInvocation {
 
 impl ToolInvocation {
     /// A call as a hook is shown it, for a turn no agent runs and nobody
-    /// delegated. Set [`agent`](Self::agent) and
-    /// [`delegated_by`](Self::delegated_by) on the value for the others.
+    /// delegated. Set [`conversation`](Self::conversation),
+    /// [`agent`](Self::agent) and [`delegated_by`](Self::delegated_by) on
+    /// the value for the others.
     ///
     /// For a test of your own hook: the library builds the value it hands
     /// to a hook itself.
@@ -66,6 +72,7 @@ impl ToolInvocation {
             tool_call_id: tool_call_id.into(),
             correlation_id,
             turn_id,
+            conversation: None,
             agent: None,
             delegated_by: None,
         }
@@ -159,6 +166,7 @@ mod tests {
             tool_call_id: "toolu_01".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            conversation: None,
             agent: None,
             delegated_by: None,
         }

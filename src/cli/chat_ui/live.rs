@@ -2440,6 +2440,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 correlation_id: CorrelationId::new(),
                 turn_id: TurnId::new(),
+                conversation: None,
                 agent: None,
                 delegated_by: None,
             },

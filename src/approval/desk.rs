@@ -1,19 +1,67 @@
 //! Who says yes to a tool call nobody approved in writing.
 //!
-//! One actor, the desk, makes every such decision for a run. It owns what
+//! One actor, the desk, makes every such decision for a runtime. It owns what
 //! the person has answered so far, and it puts one question in front of them
 //! at a time: calls that arrive while a question is open wait in its queue,
 //! and an "always" answers the queued calls for the same tool without
 //! asking again.
 //!
-//! The desk never reads the terminal itself. Whoever staffs it, the chat
-//! screen in an interactive session, receives each [`Question`] as a message
-//! and sends back an [`Answered`]. An unstaffed desk refuses instead of
-//! asking.
+//! The desk draws nothing itself. Whoever staffs it, such as a chat screen
+//! or a window, receives each [`Question`] as a message and sends back an
+//! [`Answered`]. A question names the conversation and the turn its call
+//! came from, so an application with several conversations open can show it
+//! in the right one. An unstaffed desk refuses instead of asking, and so
+//! does one whose staff has gone.
 //!
 //! The tool-approval hook is the one caller. It asks the desk and waits,
 //! which holds the tool call, and with it the turn, until the person
 //! answers.
+//!
+//! # Using it
+//!
+//! Make [`Approvals`], hand them to
+//! [`SafeDefaults::ask_through`](crate::safe_defaults::SafeDefaults::ask_through),
+//! and [staff](Approvals::staff_while) the desk once the runtime is up:
+//!
+//! ```rust,no_run
+//! use acton_ai::approval::desk::Approvals;
+//! use acton_ai::prelude::*;
+//! use acton_ai::safe_defaults::SafeDefaults;
+//!
+//! # async fn example(config: acton_ai::config::ActonAIConfig, window: ActorHandle)
+//! # -> Result<(), ActonAIError> {
+//! // The mode the configuration has, and never a change without asking.
+//! let approvals = Approvals::as_configured().never_unasked();
+//! let defaults = SafeDefaults::new("/work/project").ask_through(&approvals);
+//! let ai = ActonAI::builder()
+//!     .with_safe_defaults(config, defaults)?
+//!     .launch()
+//!     .await?;
+//! let (open, leash) = tokio::sync::watch::channel(());
+//! approvals.staff_while(&window, leash).await;
+//! // Dropping `open` says that nobody is there to answer any more.
+//! # drop((ai, open));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The mode
+//!
+//! `[cli] approval` in the configuration is the mode, also while the
+//! runtime runs: the desk takes a change made through
+//! [`ActonAI::change_settings`](crate::facade::ActonAI::change_settings)
+//! for the calls that come after it. An application can be stricter than
+//! the mode and never looser.
+//!
+//! There is one mode for a runtime. "Always" covers one tool in the whole
+//! runtime, and a mode that refuses everything takes back every "always".
+//!
+//! # Who decided
+//!
+//! After each decision, and before the call runs, the desk broadcasts a
+//! [`CallAnswered`]. A subscriber that must have heard of every answer to
+//! the calls of a turn asks the broker for a `FlushBroadcasts` once the
+//! turn is over.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -23,11 +71,13 @@ use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
 use crate::approval::{needs_approval, refusal};
-use crate::config::ApprovalMode;
+use crate::config::keeper::ConfigHeld;
+use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::memory::facts::find_fact;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{ListFacts, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
+use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
 ///
@@ -37,11 +87,34 @@ const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// The standing rules of one run.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ApprovalRules {
     /// What happens to a call nobody approved in writing.
     pub mode: ApprovalMode,
     /// Tool names the operator approved for this run.
     pub preapproved: Vec<String>,
+}
+
+impl ApprovalRules {
+    /// This mode, with nothing approved in writing.
+    #[must_use]
+    pub const fn new(mode: ApprovalMode) -> Self {
+        Self {
+            mode,
+            preapproved: Vec::new(),
+        }
+    }
+
+    /// Lets these tools run without a question. A name can end in `*`.
+    #[must_use]
+    pub fn preapprove<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.preapproved.extend(names.into_iter().map(Into::into));
+        self
+    }
 }
 
 impl Default for ApprovalRules {
@@ -66,10 +139,61 @@ pub enum Answer {
     No,
 }
 
+/// What decided a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecidedBy {
+    /// The tool changes nothing, so nobody was asked.
+    ReadOnly,
+    /// The approval mode, which let the call run or refused it.
+    Mode,
+    /// The operator named the tool in writing for this run.
+    Listed,
+    /// The person said yes to this call.
+    Person,
+    /// The person said "always" to this tool earlier.
+    PersonAlways,
+    /// The person said no to this call.
+    Declined,
+    /// Somebody had to be asked, and there was nobody, or they went away
+    /// before they answered.
+    Unanswered,
+    /// A `[tool_policy]` rule. Such a call never reaches the desk, so no
+    /// [`CallAnswered`] says this: a record of the turn does.
+    Rule,
+    /// The application's own approval hook, in a runtime without a desk.
+    /// No [`CallAnswered`] says this either.
+    Program,
+}
+
+/// What became of one call, broadcast by the desk before the call runs.
+///
+/// A call whose turn was cancelled while it waited has no answer, and
+/// nothing is broadcast for it.
+#[acton_message]
+#[non_exhaustive]
+pub struct CallAnswered {
+    /// The conversation the call came from, when it came from one.
+    pub conversation: Option<ConversationId>,
+    /// The turn the call belongs to.
+    pub turn: TurnId,
+    /// The call's ID, unique within its turn: the `tool_call_id` of its
+    /// [`ToolInvocation`].
+    pub call: String,
+    /// The tool the model asked for.
+    pub tool: String,
+    /// What decided it.
+    pub by: DecidedBy,
+    /// Whether the call may run.
+    pub ran: bool,
+}
+
 /// One call, put in front of whoever staffs the desk.
 ///
-/// Answer it by sending [`Answered`] through the reply envelope.
+/// Answer it by sending [`Answered`] through the reply envelope. The
+/// invocation says which conversation and which turn the call came from.
 #[acton_message]
+#[non_exhaustive]
 pub struct Question {
     /// Names the question in the answer.
     pub ticket: u64,
@@ -98,6 +222,11 @@ pub struct Answered {
 #[derive(Debug, Clone)]
 pub struct Approvals {
     rules: ApprovalRules,
+    /// Whether the mode is the configuration's to say, and not one the
+    /// program fixed when it made these.
+    as_configured: bool,
+    /// Whether a mode that asks nothing asks all the same.
+    never_unasked: bool,
     /// The desk's address, written once when it opens.
     desk: Arc<OnceLock<ActorHandle>>,
     /// Where a saved fact can be read, written once when a chat has memory.
@@ -127,10 +256,41 @@ const FACT_WILL_BE: &str = "fact will be";
 
 impl Approvals {
     /// Approvals under `rules`, with the desk not yet open.
+    ///
+    /// The mode is the program's, whatever the configuration says, and the
+    /// runtime's settings list it so. It can still be changed while the
+    /// runtime runs.
     #[must_use]
     pub fn new(rules: ApprovalRules) -> Self {
         Self {
+            as_configured: false,
+            ..Self::under(rules)
+        }
+    }
+
+    /// Approvals under the mode the configuration names in
+    /// `[cli] approval`, and under `ask` when it names none.
+    #[must_use]
+    pub fn as_configured() -> Self {
+        Self::under(ApprovalRules::new(UNSET))
+    }
+
+    /// Asks even where the mode would let every call run. `deny` still
+    /// refuses, and a tool approved in writing still runs.
+    ///
+    /// For an application that never changes anything without a question,
+    /// whatever a configuration file says.
+    #[must_use]
+    pub fn never_unasked(mut self) -> Self {
+        self.never_unasked = true;
+        self
+    }
+
+    fn under(rules: ApprovalRules) -> Self {
+        Self {
             rules,
+            as_configured: true,
+            never_unasked: false,
             desk: Arc::new(OnceLock::new()),
             facts: Arc::new(OnceLock::new()),
         }
@@ -159,7 +319,7 @@ impl Approvals {
         let names_a_fact =
             [MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL].contains(&invocation.tool_name.as_str());
         // Nobody is shown a call the rules decide alone.
-        if !names_a_fact || self.rules.mode != ApprovalMode::Ask {
+        if !names_a_fact || self.mode().await != Some(ApprovalMode::Ask) {
             return invocation;
         }
         // The names are the store's to use. An argument the model sent
@@ -213,30 +373,72 @@ impl Approvals {
         invocation
     }
 
-    /// Starts the desk. Until someone [staffs](Self::staff) it, a call that
-    /// would need asking about is refused.
-    pub async fn open(&self, runtime: &mut ActorRuntime) {
+    /// The mode the desk opens with in a runtime that has `config`.
+    pub(crate) fn mode_under(&self, config: &ActonAIConfig) -> ApprovalMode {
+        if self.as_configured {
+            mode_in(config)
+        } else {
+            self.rules.mode
+        }
+    }
+
+    /// Starts the desk under `mode`. Until someone [staffs](Self::staff)
+    /// it, a call that would need asking about is refused.
+    pub(crate) async fn open(&self, runtime: &mut ActorRuntime, mode: ApprovalMode) {
         if self.desk.get().is_some() {
             return;
         }
         let mut desk = runtime.new_actor_with_name::<Desk>("approval_desk".to_string());
         desk.model.rules = self.rules.clone();
+        desk.model.rules.mode = mode;
+        desk.model.never_unasked = self.never_unasked;
 
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
             let effects = actor.model.admit(invocation, leash, ctx.reply_envelope());
-            Reply::pending(deliver(actor.handle(), effects))
+            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
             let Answered { ticket, answer } = *ctx.message();
             let effects = actor.model.answered(ticket, answer);
-            Reply::pending(deliver(actor.handle(), effects))
+            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
-        desk.mutate_on_sync::<Staffed>(|actor, ctx| {
-            actor.model.person = Some(ctx.message().person.clone());
+        desk.mutate_on::<Staffed>(|actor, ctx| {
+            let Staffed { person, leash } = ctx.message().clone();
+            let effects = actor.model.staffed(person);
+            if let Some(mut leash) = leash {
+                let staffing = actor.model.staffing;
+                let me = actor.handle().clone();
+                let mut stopping = actor.model.stopping.subscribe();
+                actor.handle().tracker().spawn(async move {
+                    // The leash says nothing by its value, only by closing.
+                    // The desk's stop waits for this task, so the task ends
+                    // with the desk too.
+                    let gone = async { while leash.changed().await.is_ok() {} };
+                    tokio::select! {
+                        () = gone => me.send(Unstaffed { staffing }).await,
+                        _ = stopping.changed() => {}
+                    }
+                });
+            }
+            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+        });
+        desk.mutate_on::<Unstaffed>(|actor, ctx| {
+            let effects = actor.model.unstaffed(ctx.message().staffing);
+            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
             actor.model.set_mode(ctx.message().mode);
+        });
+        // The mode is the configuration's to change while the runtime
+        // runs, whoever gave the one it started with.
+        desk.mutate_on_sync::<ConfigHeld>(|actor, ctx| {
+            let held = ctx.message();
+            let (was, now) = (mode_in(&held.before), mode_in(&held.after));
+            if was != now {
+                tracing::info!(revision = held.revision, mode = %now, "the approval mode changed");
+                actor.model.set_mode(now);
+            }
         });
         desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
             actor.model.ask_each_time(&ctx.message().tool);
@@ -244,21 +446,47 @@ impl Approvals {
         // Answered in the mailbox's order, so it follows every change
         // sent before it.
         desk.mutate_on::<Mode>(|actor, ctx| {
-            let mode = ModeIs(actor.model.rules.mode);
+            let mode = ModeIs(actor.model.mode());
             let reply = ctx.reply_envelope();
             Reply::pending(async move { reply.send(mode).await })
         });
 
+        desk.before_stop(|actor| {
+            actor.model.stopping.send_replace(());
+            Reply::ready()
+        });
+        desk.handle().subscribe::<ConfigHeld>().await;
+
         let _ = self.desk.set(desk.start().await);
     }
 
-    /// Names the actor that answers questions from now on.
+    /// Names the actor that answers questions from now on, for as long as
+    /// the runtime runs.
     ///
-    /// It receives each [`Question`] and replies with an [`Answered`].
+    /// It receives each [`Question`] and replies with an [`Answered`]. A
+    /// question that was open is put to it again. Use
+    /// [`staff_while`](Self::staff_while) for a screen that can go away
+    /// before the runtime does.
     pub async fn staff(&self, person: &ActorHandle) {
+        self.send_staff(person, None).await;
+    }
+
+    /// Names the actor that answers questions until `leash` closes, which
+    /// it does when its sender is dropped.
+    ///
+    /// From then on nobody is there to answer: the open question and those
+    /// waiting behind it are refused, the model is told that nobody could
+    /// be asked, and so is every later call that needs a yes, until the
+    /// desk is staffed again.
+    pub async fn staff_while(&self, person: &ActorHandle, leash: watch::Receiver<()>) {
+        self.send_staff(person, Some(leash)).await;
+    }
+
+    async fn send_staff(&self, person: &ActorHandle, leash: Option<watch::Receiver<()>>) {
         if let Some(desk) = self.desk.get() {
             desk.send(Staffed {
                 person: person.clone(),
+                leash,
             })
             .await;
         }
@@ -270,7 +498,10 @@ impl Approvals {
     /// The desk owns the mode, so the change is a message to it like any
     /// other: a call already in front of the person keeps its question.
     /// Returns whether there is a desk to tell.
-    pub async fn set_mode(&self, mode: ApprovalMode) -> bool {
+    ///
+    /// For a chat with no configuration keeper to change the setting
+    /// through. The keeper does not hear of it.
+    pub(crate) async fn set_mode(&self, mode: ApprovalMode) -> bool {
         let Some(desk) = self.desk.get() else {
             return false;
         };
@@ -290,9 +521,10 @@ impl Approvals {
         }
     }
 
-    /// The mode the desk rules by now: the one it opened with, or the last
-    /// one [`set_mode`](Self::set_mode) gave it. `None` where no desk is
-    /// open or it does not answer.
+    /// The mode the desk rules by now. Under
+    /// [`never_unasked`](Self::never_unasked) that is `ask` where the
+    /// configuration says `auto`. `None` where no desk is open or it does
+    /// not answer.
     pub async fn mode(&self) -> Option<ApprovalMode> {
         let desk = self.desk.get()?;
         desk.ask(Mode).await.ok().map(|ModeIs(mode)| mode)
@@ -314,6 +546,18 @@ impl Approvals {
         drop(held);
         decision.unwrap_or_else(|error| unavailable(&tool, &error))
     }
+}
+
+/// The mode of a configuration that names none.
+const UNSET: ApprovalMode = ApprovalMode::Ask;
+
+/// The approval mode `config` gives.
+fn mode_in(config: &ActonAIConfig) -> ApprovalMode {
+    config
+        .cli
+        .as_ref()
+        .and_then(|cli| cli.approval)
+        .unwrap_or(UNSET)
 }
 
 /// Refuses a call the desk could not rule on. Nothing runs unapproved
@@ -338,6 +582,14 @@ impl Request for Decide {
 #[acton_message]
 struct Staffed {
     person: ActorHandle,
+    /// Closes when they go away. `None` for as long as the desk is open.
+    leash: Option<watch::Receiver<()>>,
+}
+
+/// The staff numbered `staffing` went away.
+#[acton_message]
+struct Unstaffed {
+    staffing: u64,
 }
 
 /// The mode changes for the calls that arrive from now on.
@@ -376,10 +628,30 @@ struct Open {
 /// Something the desk decided to send.
 #[derive(Debug)]
 enum Effect {
-    /// A ruling, to the hook that asked.
-    Decided(OutboundEnvelope, ApprovalDecision),
+    /// A ruling, to the hook that asked, and what to announce about it.
+    Decided(OutboundEnvelope, ApprovalDecision, Box<CallAnswered>),
     /// A question, to the person.
     Ask(Box<Asking>),
+}
+
+/// A ruling on `invocation` by `by`, which lets it run when `refusal` is
+/// `None`.
+fn decided(
+    invocation: ToolInvocation,
+    by: DecidedBy,
+    refusal: Option<String>,
+    reply: OutboundEnvelope,
+) -> Effect {
+    let answered = CallAnswered {
+        conversation: invocation.conversation,
+        turn: invocation.turn_id,
+        call: invocation.tool_call_id,
+        tool: invocation.tool_name,
+        by,
+        ran: refusal.is_none(),
+    };
+    let decision = refusal.map_or(ApprovalDecision::Approve, ApprovalDecision::deny);
+    Effect::Decided(reply, decision, Box::new(answered))
 }
 
 /// A question and who it goes to.
@@ -392,13 +664,20 @@ struct Asking {
 /// Sends what a step decided. The answers to questions come back to `desk`.
 fn deliver(
     desk: &ActorHandle,
+    broker: &ActorHandle,
     effects: Vec<Effect>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let desk = desk.clone();
+    let broker = broker.clone();
     async move {
         for effect in effects {
             match effect {
-                Effect::Decided(reply, decision) => reply.send(decision).await,
+                // Announced first: by the time the call runs, the broker
+                // has it for every listener.
+                Effect::Decided(reply, decision, answered) => {
+                    broker.broadcast(*answered).await;
+                    reply.send(decision).await;
+                }
                 Effect::Ask(asking) => {
                     let Asking { person, question } = *asking;
                     desk.create_envelope(Some(person.reply_address()))
@@ -413,8 +692,11 @@ fn deliver(
 /// How the rules read for one tool, before anyone is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ruling {
-    Approve,
+    Approve(DecidedBy),
+    /// The mode refuses it, whoever is there.
     Refuse,
+    /// It needs a yes, and nobody can give one.
+    Nobody,
     Ask,
 }
 
@@ -422,8 +704,15 @@ enum Ruling {
 #[acton_actor]
 struct Desk {
     rules: ApprovalRules,
+    /// Whether a mode that asks nothing asks all the same.
+    never_unasked: bool,
     /// Who answers questions, when anyone does.
     person: Option<ActorHandle>,
+    /// How many times the desk was staffed, which tells the leash of the
+    /// staff there is now from an earlier one's.
+    staffing: u64,
+    /// Tells the tasks that hold a leash that the desk is stopping.
+    stopping: watch::Sender<()>,
     /// Tools the person answered "always" for.
     remembered: BTreeSet<String>,
     /// Tools a person is asked about every time, with no "always" and no
@@ -446,23 +735,64 @@ impl Desk {
         self.each_time.insert(tool.to_owned());
     }
 
+    /// The mode in force: the configuration's, or stricter.
+    fn mode(&self) -> ApprovalMode {
+        match self.rules.mode {
+            ApprovalMode::Auto if self.never_unasked => ApprovalMode::Ask,
+            mode => mode,
+        }
+    }
+
+    /// Someone is there to answer. A question that was open was put to
+    /// whoever staffed the desk before, so it is asked again.
+    fn staffed(&mut self, person: ActorHandle) -> Vec<Effect> {
+        self.person = Some(person);
+        self.staffing += 1;
+        let mut effects = Vec::new();
+        if let Some(open) = self.asking.take() {
+            self.waiting.push_front(open);
+        }
+        self.advance(&mut effects);
+        effects
+    }
+
+    /// The staff numbered `staffing` went away. Unless somebody else has
+    /// taken over, whatever waits for an answer is refused.
+    fn unstaffed(&mut self, staffing: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if staffing != self.staffing {
+            return effects;
+        }
+        self.person = None;
+        if let Some(open) = self.asking.take() {
+            self.waiting.push_front(open);
+        }
+        self.advance(&mut effects);
+        effects
+    }
+
     fn rule_on(&self, tool: &str) -> Ruling {
         if self.each_time.contains(tool) {
             // Nothing but the person reading the command stands between
             // it and what it must not read. No mode and no list runs it
             // unasked, and with nobody to ask it does not run.
-            return match (self.rules.mode, &self.person) {
-                (ApprovalMode::Deny, _) | (_, None) => Ruling::Refuse,
+            return match (self.mode(), &self.person) {
+                (ApprovalMode::Deny, _) => Ruling::Refuse,
+                (_, None) => Ruling::Nobody,
                 (_, Some(_)) => Ruling::Ask,
             };
         }
-        if !needs_approval(tool) || self.is_preapproved(tool) {
-            return Ruling::Approve;
+        if !needs_approval(tool) {
+            return Ruling::Approve(DecidedBy::ReadOnly);
         }
-        match (self.rules.mode, &self.person) {
-            (ApprovalMode::Auto, _) => Ruling::Approve,
+        if let Some(by) = self.preapproved(tool) {
+            return Ruling::Approve(by);
+        }
+        match (self.mode(), &self.person) {
+            (ApprovalMode::Auto, _) => Ruling::Approve(DecidedBy::Mode),
             (ApprovalMode::Ask, Some(_)) => Ruling::Ask,
-            (ApprovalMode::Ask | ApprovalMode::Deny, _) => Ruling::Refuse,
+            (ApprovalMode::Ask, None) => Ruling::Nobody,
+            (ApprovalMode::Deny, _) => Ruling::Refuse,
         }
     }
 
@@ -476,17 +806,24 @@ impl Desk {
         }
     }
 
-    fn is_preapproved(&self, tool: &str) -> bool {
+    /// What lets `tool` run without a question, when something does.
+    fn preapproved(&self, tool: &str) -> Option<DecidedBy> {
         // Nothing in writing and no "always" covers a tool that is asked
         // about every time.
         if self.each_time.contains(tool) {
-            return false;
+            return None;
         }
-        self.rules
+        let listed = self
+            .rules
             .preapproved
             .iter()
-            .any(|pattern| name_matches(pattern, tool))
-            || self.remembered.contains(tool)
+            .any(|pattern| name_matches(pattern, tool));
+        if listed {
+            return Some(DecidedBy::Listed);
+        }
+        self.remembered
+            .contains(tool)
+            .then_some(DecidedBy::PersonAlways)
     }
 
     /// Takes one call: rules on it now, or queues it for the person.
@@ -498,10 +835,19 @@ impl Desk {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         match self.rule_on(&invocation.tool_name) {
-            Ruling::Approve => effects.push(Effect::Decided(reply, ApprovalDecision::Approve)),
+            Ruling::Approve(by) => effects.push(decided(invocation, by, None, reply)),
             Ruling::Refuse => {
                 let refusal = self.refuse(&invocation.tool_name);
-                effects.push(Effect::Decided(reply, refusal));
+                effects.push(decided(invocation, DecidedBy::Mode, Some(refusal), reply));
+            }
+            Ruling::Nobody => {
+                let refusal = self.nobody(&invocation.tool_name);
+                effects.push(decided(
+                    invocation,
+                    DecidedBy::Unanswered,
+                    Some(refusal),
+                    reply,
+                ));
             }
             Ruling::Ask => {
                 self.tickets += 1;
@@ -525,20 +871,20 @@ impl Desk {
         let Some(open) = self.asking.take_if(|open| open.ticket == ticket) else {
             return effects;
         };
-        let tool = open.invocation.tool_name;
-        let decision = match answer {
-            Answer::Yes => ApprovalDecision::Approve,
+        let tool = open.invocation.tool_name.clone();
+        let (by, refusal) = match answer {
+            Answer::Yes => (DecidedBy::Person, None),
             Answer::Always => {
                 // "Always" for a tool that is asked about every time is
                 // a yes to this call.
                 if !self.each_time.contains(&tool) {
                     self.remembered.insert(tool);
                 }
-                ApprovalDecision::Approve
+                (DecidedBy::Person, None)
             }
-            Answer::No => ApprovalDecision::deny(refusal::declined(&tool)),
+            Answer::No => (DecidedBy::Declined, Some(refusal::declined(&tool))),
         };
-        effects.push(Effect::Decided(open.reply, decision));
+        effects.push(decided(open.invocation, by, refusal, open.reply));
         self.advance(&mut effects);
         effects
     }
@@ -555,13 +901,18 @@ impl Desk {
                 continue;
             }
             // It waited behind an "always" for the same tool.
-            if self.is_preapproved(&open.invocation.tool_name) {
-                effects.push(Effect::Decided(open.reply, ApprovalDecision::Approve));
+            if let Some(by) = self.preapproved(&open.invocation.tool_name) {
+                effects.push(decided(open.invocation, by, None, open.reply));
                 continue;
             }
             let Some(person) = self.person.clone() else {
-                let refusal = self.refuse(&open.invocation.tool_name);
-                effects.push(Effect::Decided(open.reply, refusal));
+                let refusal = self.nobody(&open.invocation.tool_name);
+                effects.push(decided(
+                    open.invocation,
+                    DecidedBy::Unanswered,
+                    Some(refusal),
+                    open.reply,
+                ));
                 continue;
             };
             effects.push(Effect::Ask(Box::new(Asking {
@@ -577,16 +928,35 @@ impl Desk {
         }
     }
 
-    /// Refuses a call that nobody is available to approve, and says once on
-    /// stderr how to approve it next time.
-    fn refuse(&mut self, tool: &str) -> ApprovalDecision {
+    /// What the model is told about a call the mode refuses.
+    fn refuse(&mut self, tool: &str) -> String {
+        if self.staffing > 0 {
+            refusal::by_mode(tool)
+        } else {
+            self.unattended(tool)
+        }
+    }
+
+    /// What the model is told about a call that needs a yes nobody is
+    /// there to give.
+    fn nobody(&mut self, tool: &str) -> String {
+        if self.staffing > 0 {
+            refusal::unanswered(tool)
+        } else {
+            self.unattended(tool)
+        }
+    }
+
+    /// The same for a run that never had anyone to ask. Says once in the
+    /// log how to approve the tool next time.
+    fn unattended(&mut self, tool: &str) -> String {
         if self.warned.insert(tool.to_string()) {
             tracing::warn!(
                 "`{tool}` was refused: it can change things and this run has nobody to ask. \
                  Approve it with --approval auto, or name it under [tool_policy] allow."
             );
         }
-        ApprovalDecision::deny(refusal::not_approved(tool))
+        refusal::not_approved(tool)
     }
 }
 
@@ -604,6 +974,7 @@ mod tests {
             tool_call_id: "call_1".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            conversation: None,
             agent: None,
             delegated_by: None,
         }
@@ -673,7 +1044,12 @@ mod tests {
             mode,
             preapproved: named.iter().map(ToString::to_string).collect(),
         });
-        approvals.open(runtime).await;
+        approvals
+            .open(
+                runtime,
+                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+            )
+            .await;
         approvals
     }
 
@@ -1071,7 +1447,12 @@ mod tests {
             mode: ApprovalMode::Ask,
             preapproved: Vec::new(),
         });
-        approvals.open(&mut runtime).await;
+        approvals
+            .open(
+                &mut runtime,
+                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+            )
+            .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
 
         assert!(approvals.set_mode(ApprovalMode::Auto).await);
@@ -1120,7 +1501,7 @@ mod tests {
     fn approvals_in(effects: &[Effect]) -> usize {
         effects
             .iter()
-            .filter(|effect| matches!(effect, Effect::Decided(_, ApprovalDecision::Approve)))
+            .filter(|effect| matches!(effect, Effect::Decided(_, ApprovalDecision::Approve, _)))
             .count()
     }
 

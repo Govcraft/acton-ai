@@ -298,6 +298,17 @@ pub(crate) struct Session {
 /// change that keeper holds.
 type HeldElsewhere = (SettingsTicket, Unprinted<String>);
 
+/// A change with the runtime's configuration keeper.
+#[derive(Debug)]
+struct Saving {
+    proposal: Proposal,
+    keep: Keep,
+    reply: OutboundEnvelope,
+    /// The word the person has typed for this change already, when the
+    /// chat asked for one before sending it.
+    typed: Option<Unprinted<String>>,
+}
+
 /// The keeper's state. Every change to it arrives as a message.
 #[acton_actor]
 struct Keeper {
@@ -307,12 +318,10 @@ struct Keeper {
     /// With it, the ticket and the word of the runtime's configuration
     /// keeper when that is who holds the change.
     waiting: Option<(ChangeId, Proposal, Keep, Option<HeldElsewhere>)>,
-    /// The change the runtime's configuration keeper is writing to the
-    /// file, and who asked for it. Its answer comes back as a message, a
+    /// The change the runtime's configuration keeper is making, and who
+    /// asked for it. Its answer comes back as a message, a
     /// [`SettingsOutcome`], so this keeper goes on answering meanwhile.
-    /// With it, the word the person has typed for this change already,
-    /// when the chat asked for one before sending it.
-    saving: Option<(Proposal, OutboundEnvelope, Option<Unprinted<String>>)>,
+    saving: Option<Saving>,
     /// The change the store is asked to remember with the session: what
     /// to answer and announce once it has, and who asked.
     remembering: Option<(Outcome, Option<SettingChanged>, OutboundEnvelope)>,
@@ -364,11 +373,12 @@ struct Step {
     /// What to tell the chat's other actors.
     live: Option<Live>,
     announce: Option<SettingChanged>,
-    /// The change to write to the file before it counts as made.
-    save: Option<Proposal>,
+    /// The change for the configuration keeper to make before it counts
+    /// as made, and whether it writes it to the file.
+    save: Option<(Proposal, Keep)>,
     /// The change the configuration keeper holds, whose word the person
     /// has now typed.
-    confirm: Option<(Proposal, SettingsTicket, String)>,
+    confirm: Option<(Proposal, Keep, SettingsTicket, String)>,
     /// What the session is to remember from now on, when the change
     /// altered that. The inner `None` forgets everything.
     remember: Option<Option<String>>,
@@ -550,8 +560,8 @@ impl Keeper {
             return Step::refused(STILL_SAVING);
         }
         match self.waiting.take() {
-            Some((waiting, proposal, _, Some((held, word)))) if waiting == *ticket => Step {
-                confirm: Some((proposal, held, word.0)),
+            Some((waiting, proposal, keep, Some((held, word)))) if waiting == *ticket => Step {
+                confirm: Some((proposal, keep, held, word.0)),
                 ..Step::default()
             },
             Some((waiting, proposal, keep, None)) if waiting == *ticket => {
@@ -589,22 +599,25 @@ impl Keeper {
                 );
             }
         }
+        // The approval mode is the runtime's, also when nothing is saved:
+        // the desk takes it from the configuration keeper.
+        let the_runtimes = matches!(proposal.live, Some(Live::Approval(_)));
         match keep {
-            Keep::ThisChat => self.carry_out(&proposal, keep, None),
-            Keep::Saved => Step {
-                save: Some(proposal),
+            Keep::ThisChat if !(the_runtimes && self.reach.config.is_some()) => {
+                self.carry_out(&proposal, keep, None)
+            }
+            Keep::ThisChat | Keep::Saved => Step {
+                save: Some((proposal, keep)),
                 ..Step::default()
             },
         }
     }
 
     /// The runtime's configuration keeper has answered for the change
-    /// being saved.
-    fn wrote(&mut self, proposal: &Proposal, outcome: &SettingsOutcome) -> Step {
+    /// it was given.
+    fn wrote(&mut self, proposal: &Proposal, keep: Keep, outcome: &SettingsOutcome) -> Step {
         match outcome {
-            SettingsOutcome::Changed { note, .. } => {
-                self.carry_out(proposal, Keep::Saved, note.clone())
-            }
+            SettingsOutcome::Changed { note, .. } => self.carry_out(proposal, keep, note.clone()),
             SettingsOutcome::Refused { why } => Step::refused(why.clone()),
             // Handled before this is asked: see the handler.
             SettingsOutcome::Held { .. } => {
@@ -791,7 +804,7 @@ const STILL_SAVING: &str = "An earlier change is still being saved. Try again in
 /// [`Caller::Person`] says.
 fn save(
     actor: &mut ManagedActor<Started, Keeper>,
-    proposal: Proposal,
+    (proposal, keep): (Proposal, Keep),
     reply: OutboundEnvelope,
     by: Caller,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
@@ -820,17 +833,26 @@ fn save(
         .loosens
         .as_ref()
         .map(|loosens| loosens.word.clone());
-    actor.model.saving = Some((proposal, reply, typed));
+    actor.model.saving = Some(Saving {
+        proposal,
+        keep,
+        reply,
+        typed,
+    });
     actor.model.saving_for_model = by == Caller::Model;
     let request = actor.handle().create_envelope(Some(config.reply_address()));
-    Reply::pending(async move { request.send(ChangeSettings::saved(changes, by)).await })
+    let change = match keep {
+        Keep::Saved => ChangeSettings::saved(changes, by),
+        Keep::ThisChat => ChangeSettings::for_this_run(changes, by),
+    };
+    Reply::pending(async move { request.send(change).await })
 }
 
 /// Sends the configuration keeper the word a person typed for the change
 /// it holds. Its answer comes back as a message, like that of a save.
 fn confirm_held(
     actor: &mut ManagedActor<Started, Keeper>,
-    proposal: Proposal,
+    (proposal, keep): (Proposal, Keep),
     reply: OutboundEnvelope,
     ticket: SettingsTicket,
     word: String,
@@ -844,7 +866,12 @@ fn confirm_held(
                 .await;
         });
     };
-    actor.model.saving = Some((proposal, reply, None));
+    actor.model.saving = Some(Saving {
+        proposal,
+        keep,
+        reply,
+        typed: None,
+    });
     let request = actor.handle().create_envelope(Some(config.reply_address()));
     Reply::pending(async move { request.send(ConfirmChange { ticket, word }).await })
 }
@@ -856,7 +883,7 @@ fn settle(
     mut step: Step,
     reply: OutboundEnvelope,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
-    if let Some(proposal) = step.save.take() {
+    if let Some(change) = step.save.take() {
         // A change the person agreed to at a model's proposal is still
         // the model's: the configuration keeper holds it to the few keys
         // a model may ask about.
@@ -865,10 +892,10 @@ fn settle(
         } else {
             Caller::Person
         };
-        return save(actor, proposal, reply, by);
+        return save(actor, change, reply, by);
     }
-    if let Some((proposal, ticket, word)) = step.confirm.take() {
-        return confirm_held(actor, proposal, reply, ticket, word);
+    if let Some((proposal, keep, ticket, word)) = step.confirm.take() {
+        return confirm_held(actor, (proposal, keep), reply, ticket, word);
     }
     Reply::pending(finish(actor, step, reply))
 }
@@ -905,11 +932,20 @@ fn finish(
     };
     async move {
         match step.live {
-            Some(Live::Approval(mode)) => {
-                if let Some(approvals) = &reach.approvals {
+            Some(Live::Approval(mode)) => match (&reach.config, &reach.approvals) {
+                // The configuration keeper has announced it. Once the
+                // broker has passed that on, the desk rules on every later
+                // call by the new mode, and the person can be told so.
+                (Some(_), _) => {
+                    if let Err(error) = broker.ask(FlushBroadcasts).await {
+                        tracing::warn!("the approval desk may hear of its mode late: {error}");
+                    }
+                }
+                (None, Some(approvals)) => {
                     approvals.set_mode(mode).await;
                 }
-            }
+                (None, None) => {}
+            },
             Some(Live::Effort(_) | Live::Temperature(_)) => {
                 if let Some(conversation) = &reach.conversation {
                     conversation.set_sampling(reach.sampling.clone()).await;
@@ -970,9 +1006,15 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         settle(actor, step, ctx.reply_envelope())
     });
     keeper.mutate_on::<SettingsOutcome>(|actor, ctx| {
-        let Some((proposal, reply, typed)) = actor.model.saving.take() else {
+        let Some(saving) = actor.model.saving.take() else {
             return Reply::ready();
         };
+        let Saving {
+            proposal,
+            keep,
+            reply,
+            typed,
+        } = saving;
         let for_model = std::mem::take(&mut actor.model.saving_for_model);
         if let (true, SettingsOutcome::Held { ticket, .. }) = (for_model, ctx.message()) {
             // A word is the person's to type. A model's proposal never
@@ -1001,7 +1043,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             // when this keeper asked: it is passed on. Any other word is
             // for the person to type.
             if typed.as_deref().map(String::as_str) == Some(word.as_str()) {
-                return confirm_held(actor, proposal, reply, ticket.clone(), word.clone());
+                return confirm_held(actor, (proposal, keep), reply, ticket.clone(), word.clone());
             }
             let own = ChangeId::new();
             let pending = Pending {
@@ -1015,12 +1057,12 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             actor.model.waiting = Some((
                 own,
                 proposal,
-                Keep::Saved,
+                keep,
                 Some((ticket.clone(), word.clone().into())),
             ));
             return Reply::pending(async move { reply.send(Outcome::Pending(pending)).await });
         }
-        let step = actor.model.wrote(&proposal, ctx.message());
+        let step = actor.model.wrote(&proposal, keep, ctx.message());
         Reply::pending(finish(actor, step, reply))
     });
     keeper.mutate_on::<OperationCompleted>(|actor, ctx| {
@@ -1191,6 +1233,7 @@ pub(crate) mod tests {
             tool_call_id: "call_1".to_string(),
             correlation_id: CorrelationId::new(),
             turn_id: TurnId::new(),
+            conversation: None,
             agent: None,
             delegated_by: None,
         }
@@ -1213,7 +1256,12 @@ pub(crate) mod tests {
             mode: ApprovalMode::Deny,
             preapproved: Vec::new(),
         });
-        approvals.open(runtime).await;
+        approvals
+            .open(
+                runtime,
+                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+            )
+            .await;
         let reach = Reach {
             approvals: Some(approvals.clone()),
             conversation: None,
@@ -1262,7 +1310,12 @@ pub(crate) mod tests {
             mode: ApprovalMode::Auto,
             preapproved: vec![crate::approval::SETTINGS_TOOL.to_string()],
         });
-        approvals.open(runtime).await;
+        approvals
+            .open(
+                runtime,
+                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+            )
+            .await;
         let config = crate::config::from_str(&text).expect("a configuration");
         let kept = Kept {
             turns: Some(config_file::Turns::kept_in(&folder.join("locks"))),
@@ -1697,7 +1750,12 @@ pub(crate) mod tests {
             mode: ApprovalMode::Ask,
             preapproved: Vec::new(),
         });
-        approvals.open(runtime).await;
+        approvals
+            .open(
+                runtime,
+                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+            )
+            .await;
         let reach = Reach {
             approvals: Some(approvals),
             conversation: None,

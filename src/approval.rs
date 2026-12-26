@@ -120,6 +120,20 @@ pub mod refusal {
         format!("`{tool}`{NOT_APPROVED}")
     }
 
+    /// The approval mode refuses every call that could change something.
+    /// The person set it so, and can change it while the runtime runs.
+    #[must_use]
+    pub fn by_mode(tool: &str) -> String {
+        format!("`{tool}`{BY_MODE}")
+    }
+
+    /// The call needs a yes, and whoever gives it is not there now. That
+    /// is not a no: the person was not asked, or went away first.
+    #[must_use]
+    pub fn unanswered(tool: &str) -> String {
+        format!("`{tool}`{UNANSWERED}")
+    }
+
     /// Whatever decides approvals could not be reached. Nothing runs
     /// unapproved because the approval machinery broke.
     #[must_use]
@@ -134,9 +148,16 @@ pub mod refusal {
     /// another hook ("not on Fridays") gets the gate's own advice around it.
     #[must_use]
     pub fn is_whole_message(reason: &str) -> bool {
-        [DECLINED, DECLINED_ALREADY, NOT_APPROVED, UNAVAILABLE]
-            .iter()
-            .any(|rest| reason.ends_with(rest))
+        [
+            DECLINED,
+            DECLINED_ALREADY,
+            NOT_APPROVED,
+            BY_MODE,
+            UNANSWERED,
+            UNAVAILABLE,
+        ]
+        .iter()
+        .any(|rest| reason.ends_with(rest))
     }
 
     const DECLINED: &str = " call, so it did not run and changed nothing. Say that they \
@@ -152,6 +173,14 @@ pub mod refusal {
     const NOT_APPROVED: &str = " is not approved for this run and there is nobody to ask, so \
         it did not run and will not later in this run. Do not retry it. Continue without it, \
         or say what you could not do.";
+
+    const BY_MODE: &str = " did not run: the approval mode refuses every tool that can change \
+        something. Do not retry it while that is so. Continue without it, or say what you could \
+        not do.";
+
+    const UNANSWERED: &str = " needs a yes and nobody is there to give one, so it did not run. \
+        The person did not decline it. Do not retry it now. Continue without it, or say what \
+        you could not do.";
 
     const UNAVAILABLE: &str = " could not be approved, so it did not run. Do not retry it. \
         Continue without it, or say what you could not do.";

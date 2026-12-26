@@ -48,8 +48,6 @@ pub struct CliRuntime {
     /// The configuration the runtime was launched from, credentials
     /// removed. What a run record stores as the run's exact settings.
     effective: config::ActonAIConfig,
-    /// The run's approvals, when any call can be refused or asked about.
-    approvals: Option<crate::approval::desk::Approvals>,
     /// The API keys the providers are called with, so that a file the run
     /// writes can be checked for them.
     secrets: Vec<String>,
@@ -263,13 +261,7 @@ impl CliRuntime {
         );
         let mut defaults = SafeDefaults::new(&trust.workspace);
         defaults = match &approvals {
-            Some(approvals) => {
-                let approvals = approvals.clone();
-                defaults.ask(move |invocation| {
-                    let approvals = approvals.clone();
-                    async move { approvals.decide(invocation).await }
-                })
-            }
+            Some(approvals) => defaults.ask_through(approvals),
             // Approved in writing: by `--approval auto`, an allowlist in the
             // config, or a job's own list of tools.
             None => defaults.approve_everything(),
@@ -336,9 +328,7 @@ impl CliRuntime {
             }
         }
 
-        // The hook above reaches a desk that needs the runtime to live on.
-        if let Some(approvals) = &approvals {
-            approvals.open(&mut ai.runtime().clone()).await;
+        if let Some(approvals) = ai.approvals() {
             if ai.shell_needs_asking() {
                 approvals.ask_each_time("bash").await;
             }
@@ -389,7 +379,6 @@ impl CliRuntime {
             db_path,
             instructions: discover_instructions(trust),
             effective,
-            approvals,
             secrets,
         })
     }
@@ -398,8 +387,8 @@ impl CliRuntime {
     ///
     /// `None` when the run never refuses or asks.
     #[must_use]
-    pub const fn approvals(&self) -> Option<&crate::approval::desk::Approvals> {
-        self.approvals.as_ref()
+    pub fn approvals(&self) -> Option<&crate::approval::desk::Approvals> {
+        self.ai.approvals()
     }
 
     /// The configuration this runtime was launched from, with every
