@@ -2102,7 +2102,7 @@ impl Screen {
         } else if let Some(asking) = front {
             // The keys matter more than the name, which is also in the
             // lines above: a narrow terminal shortens the name first.
-            let keys_wide = "?   y yes   a always this session   n no".len();
+            let keys_wide = "?   y yes   a always this session   n no   tab say why".len();
             let always = if room >= 10 + 8 + keys_wide {
                 " always this session   "
             } else {
@@ -2530,6 +2530,8 @@ impl Screen {
         // With a question up, Esc answers it and the turn goes on.
         let esc = if self.asking.is_empty() {
             " · esc to stop"
+        } else if self.is_saying() {
+            " · esc goes back"
         } else {
             " · esc says no"
         };
@@ -4584,6 +4586,7 @@ mod tests {
             .iter()
             .any(|row| row.contains("What should the model do instead?")));
         assert!(rows.iter().any(|row| row.contains("✗ Not bash")));
+        assert!(status(&screen, later).contains("esc goes back"));
         assert!(!rows.iter().any(|row| row.contains("/help")), "{rows:?}");
         assert!(screen.frame(later).caret.is_some());
 

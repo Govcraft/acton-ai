@@ -173,7 +173,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 network, so /again says what will run before it starts\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
-     Tab               complete a command\n  \
+     Tab               complete a command. At a question about a call: say\n  \
+     \x20                 no, and what to do instead\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
      Ctrl+C            stop the answer in progress\n  \
      Ctrl+O            open the whole output of a command, or all of\n  \
