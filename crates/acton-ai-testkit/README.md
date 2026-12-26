@@ -38,6 +38,8 @@ The server answers one request with each `Round`, in order.
 | Round | What the agent sees |
 | --- | --- |
 | `Round::text` | An answer that ends the turn |
+| `Round::text_chunks`, `Round::text_by_word` | The same answer, streamed in pieces |
+| `.paced` | A wait before each stream event, so the answer arrives over time |
 | `Round::tool_call` | A request to run a tool |
 | `.with_tool_call` | Another tool call in the same round |
 | `.with_reasoning` | Reasoning before the answer |
@@ -49,6 +51,18 @@ The server answers one request with each `Round`, in order.
 
 A request past the end of the script gets HTTP 500, so an agent that loops
 fails instead of hanging.
+
+`MockServer::start_looping` starts the script again instead. Use it with
+`.paced` for a stand-in model behind an app you run by hand, or for a test
+that acts in the middle of an answer:
+
+```rust,ignore
+let server = MockServer::start_looping(vec![
+    Round::text_by_word("A slow answer, one word at a time.")
+        .paced(Duration::from_millis(40)),
+])
+.await;
+```
 
 ## Check what the agent did
 

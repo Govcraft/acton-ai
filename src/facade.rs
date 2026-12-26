@@ -661,8 +661,19 @@ impl ActonAI {
     }
 
     /// What each provider's tokens cost, as configured.
-    pub(crate) fn pricing(&self) -> &PricingTable {
+    ///
+    /// Fixed at launch. A provider with no entry has no price: its usage is
+    /// counted in tokens, and no cost can be shown for it.
+    #[must_use]
+    pub fn pricing(&self) -> &PricingTable {
         &self.inner.pricing
+    }
+
+    /// Whether the provider `name` has a price, so that what it costs can
+    /// be shown and counted against a cap.
+    #[must_use]
+    pub fn is_priced(&self, name: &str) -> bool {
+        self.inner.pricing.get(name).is_some()
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -709,6 +720,25 @@ impl ActonAI {
     #[must_use]
     pub fn audit_config(&self) -> Option<&crate::audit::AuditConfig> {
         self.inner.audit_config.as_ref()
+    }
+
+    /// Stops the turn `turn_id`, wherever it runs in this runtime.
+    ///
+    /// This only broadcasts [`CancelTurn`](crate::messages::CancelTurn), so
+    /// an actor may broadcast that itself instead. It returns once the
+    /// request is on its way, not once the turn has stopped: the turn's
+    /// caller hears of that as an error whose
+    /// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true, in a
+    /// [`TurnEnded`](crate::conversation::TurnEnded) when the turn reports
+    /// to an actor.
+    ///
+    /// A turn that has already ended is left as it ended.
+    pub async fn cancel_turn(&self, turn_id: &crate::types::TurnId) {
+        self.inner
+            .runtime
+            .broker()
+            .broadcast(crate::messages::CancelTurn::new(turn_id.clone()))
+            .await;
     }
 
     /// Where the audit trail's hash chain currently ends.
@@ -1076,6 +1106,10 @@ impl ActonAI {
     ///
     /// ```rust,ignore
     /// let usage = ai.usage().await?;
+    /// // Spent so far, and the cap it counts against when there is one.
+    /// if let Some(spend) = usage.spend() {
+    ///     println!("${:.2} of {:?}", spend.spent_usd(), spend.cap_usd());
+    /// }
     /// println!("{} requests, {} tokens", usage.requests, usage.totals.total_tokens());
     /// if let Some(usd) = usage.total_usd() {
     ///     println!("about ${usd:.4}");
@@ -3844,7 +3878,10 @@ impl ActonAIBuilder {
                 // Disabled, already installed, or journald unavailable — nothing to do.
             }
             Err(e) => {
-                eprintln!("Warning: journald logging initialization failed: {e}");
+                // Never printed: a library has no business writing to its
+                // host's stderr, which may be a terminal the host is
+                // drawing on. Whatever subscriber there is hears of it.
+                tracing::debug!(error = %e, "journald logging was not installed");
             }
         }
 

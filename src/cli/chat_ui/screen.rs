@@ -282,6 +282,8 @@ pub(crate) struct Screen {
     turn: Option<Turn>,
     /// The command of the person's own that is running.
     command: Option<Shelling>,
+    /// Whether the person has run a command of their own in this chat.
+    ran_own: bool,
     /// After a turn is stopped, what its stream still sends stays hidden
     /// until the next turn begins.
     muted: bool,
@@ -344,6 +346,10 @@ pub(crate) struct Screen {
     kept: Vec<Kept>,
     /// The view of one of them that covers the window, while it is open.
     viewer: Option<Viewer>,
+    /// The short form of the setup the chat's last turn was made with.
+    setup: Option<String>,
+    /// What is said under the line on what the turn took.
+    notes: Vec<Line>,
     effects: Vec<Effect>,
 }
 
@@ -359,6 +365,7 @@ impl Screen {
             busy: false,
             turn: None,
             command: None,
+            ran_own: false,
             muted: false,
             running: Vec::new(),
             summary: Summary::No,
@@ -387,6 +394,8 @@ impl Screen {
             spend: None,
             kept: Vec::new(),
             viewer: None,
+            setup: None,
+            notes: Vec::new(),
             effects: Vec::new(),
         }
     }
@@ -508,6 +517,20 @@ impl Screen {
         self.spend = spend;
     }
 
+    /// The setup the chat's turns are made with, in its short form, once
+    /// one is known: after the first turn, or from the last turn of a chat
+    /// that is taken up again.
+    pub(crate) fn set_up(&mut self, setup: Option<String>) {
+        self.setup = setup;
+    }
+
+    /// What to say under the line on what the turn that is ending took,
+    /// such as that its setup changed. Told before
+    /// [`turn_over`](Self::turn_over), which shows it.
+    pub(crate) fn noted(&mut self, lines: Vec<Line>) {
+        self.notes = lines;
+    }
+
     /// What the record of the turn that is ending adds to the line under
     /// it. Told before [`turn_over`](Self::turn_over).
     pub(crate) fn recorded(&mut self, brief: Brief) {
@@ -533,6 +556,7 @@ impl Screen {
         self.answered.clear();
         self.brief = None;
         self.failure.clear();
+        self.notes.clear();
         self.answer_rows = 0;
         self.blanks = 0;
         self.turn = Some(Turn {
@@ -581,6 +605,7 @@ impl Screen {
             self.print(Block::Note, line, 2);
         }
         let brief = self.brief.take();
+        let notes = std::mem::take(&mut self.notes);
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -614,6 +639,9 @@ impl Screen {
             }
             self.print(Block::Note, Line::of(Tone::Dim, format!("  {summary}")), 2);
         }
+        for line in notes {
+            self.print(Block::Note, line, 2);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -622,6 +650,7 @@ impl Screen {
 
     /// A command the person entered has started.
     pub(crate) fn command_began(&mut self, command: &str, now: Instant) {
+        self.ran_own = true;
         self.command = Some(Shelling {
             command: command.to_string(),
             began: now,
@@ -1283,10 +1312,14 @@ impl Screen {
     /// Covers the window with the newest output the chat showed part of.
     fn open_output(&mut self, at: Instant) {
         if self.kept.is_empty() {
-            self.notice = Some((
-                "Nothing to open yet: Ctrl+O shows the whole output of a command.".to_string(),
-                at + NOTICE,
-            ));
+            // After a long output of their own, "nothing yet" reads as a
+            // fault: say why there is nothing to open.
+            let said = if self.ran_own {
+                "Nothing to open: your own commands are already shown in full."
+            } else {
+                "Nothing to open yet: Ctrl+O shows the whole output of a command."
+            };
+            self.notice = Some((said.to_string(), at + NOTICE));
         } else {
             self.viewer = Some(Viewer::newest(&self.kept));
         }
@@ -1886,17 +1919,18 @@ impl Screen {
     ///
     /// A narrow window keeps the figures and shortens the words: first the
     /// pointer to `/help` goes, then the safety summary takes its short
-    /// form, then it goes too.
+    /// form, then it goes too, and the setup after it.
     fn idle_row(&self, room: usize) -> Line {
         let facts = &self.facts;
         let lefts = [
-            self.idle_status(&facts.safety),
-            self.idle_status(&facts.safety_short),
-            self.idle_status(""),
+            self.idle_status(&facts.safety, true),
+            self.idle_status(&facts.safety_short, true),
+            self.idle_status("", true),
+            self.idle_status("", false),
         ];
         let rights = [self.idle_gauge(true), self.idle_gauge(false)];
         let fits = |left: &Line, right: &Line| left.width() + 2 + right.width() <= room;
-        for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)] {
+        for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1), (3, 1)] {
             if fits(&lefts[left], &rights[right]) {
                 return spread(lefts[left].clone(), rights[right].clone(), room);
             }
@@ -1905,11 +1939,22 @@ impl Screen {
         full
     }
 
-    fn idle_status(&self, safety: &str) -> Line {
+    fn idle_status(&self, safety: &str, with_setup: bool) -> Line {
         // A session can be named anything. A long name keeps its start,
         // which is what the person typed to open it.
         let session = truncate(&self.facts.session, SESSION_NAME_COLUMNS);
-        let mut parts = vec![session.as_str(), self.facts.model.as_str(), safety];
+        let setup = self
+            .setup
+            .as_ref()
+            .filter(|_| with_setup)
+            .map(|setup| format!("setup {setup}"))
+            .unwrap_or_default();
+        let mut parts = vec![
+            session.as_str(),
+            self.facts.model.as_str(),
+            setup.as_str(),
+            safety,
+        ];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
@@ -3353,6 +3398,75 @@ mod tests {
     }
 
     #[test]
+    fn what_is_said_of_a_turns_setup_comes_under_what_it_took() {
+        let start = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(start);
+        screen.recorded(brief(Some(12_000)));
+        screen.noted(vec![Line::dim(
+            "  setup changed since the last turn: model · was …rtbpvd, now …9xk2aa",
+        )]);
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            [
+                "  1s · $0.01 · recorded …9edd1r",
+                "  setup changed since the last turn: model · was …rtbpvd, now …9xk2aa"
+            ]
+        );
+
+        // It is said of that turn and not of the next.
+        screen.turn_began(start);
+        screen.recorded(brief(Some(12_000)));
+        screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["  1s · $0.01 · recorded …9edd1r"]
+        );
+    }
+
+    #[test]
+    fn the_status_row_names_the_setup_once_a_turn_has_one() {
+        let now = Instant::now();
+        let mut screen = wide(100);
+        assert!(!status(&screen, now).contains("setup"));
+        screen.set_up(Some("rtbpvd".to_string()));
+        let row = status(&screen, now);
+        assert!(
+            row.starts_with(
+                "  claude-sonnet-5-6 · setup rtbpvd · sandbox on · asks before changes "
+            ),
+            "{row}"
+        );
+
+        // In a narrow window it goes after the safety words and before
+        // any figure.
+        let row_at = |columns: usize| {
+            let mut screen = wide(columns);
+            screen.context(4_100, 10_000);
+            screen.spent(Some(Spend {
+                spent_microusd: 310_000,
+                cap_microusd: Some(5_000_000),
+            }));
+            screen.set_up(Some("rtbpvd".to_string()));
+            status(&screen, now)
+        };
+        let row = row_at(62);
+        assert!(
+            row.starts_with("  claude-sonnet-5-6 · setup rtbpvd "),
+            "{row}"
+        );
+        assert!(!row.contains("sandbox"), "{row}");
+        let row = row_at(48);
+        assert!(row.starts_with("  claude-sonnet-5-6 "), "{row}");
+        assert!(!row.contains("setup"), "{row}");
+        assert!(row.ends_with("$0.31 of $5 · 41% context"), "{row}");
+        for columns in 30..=120 {
+            assert!(width(&row_at(columns)) < columns, "{columns}");
+        }
+    }
+
+    #[test]
     fn a_stopped_turn_still_names_its_record() {
         let start = Instant::now();
         let mut screen = screen();
@@ -4046,6 +4160,29 @@ mod tests {
         let mut screen = after_a_command(3, now);
         screen.key(control('o'), now);
         assert!(screen.cover().is_none());
+    }
+
+    #[test]
+    fn after_only_ones_own_commands_control_o_says_they_are_shown_in_full() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_none());
+        let rows = shown(&screen, now);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Nothing to open: your own commands are already shown")),
+            "{rows:?}"
+        );
+
+        // Once the model's command has left something to open, it opens.
+        let mut screen = after_a_command(30, now);
+        screen.command_began("make", now);
+        screen.command_ended(&Ending::Exited(Some(0)), Shared::default(), now);
+        screen.key(control('o'), now);
+        assert!(screen.cover().is_some());
     }
 
     #[test]

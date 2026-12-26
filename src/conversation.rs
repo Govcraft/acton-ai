@@ -47,7 +47,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 mod actor;
-use actor::{Dialogue, Operation, SendTurn, Settle, Settled};
+use actor::{Asker, Dialogue, Operation, SendTurn, Settle, Settled};
 
 /// Type alias for input mapper functions used in [`ChatConfig`].
 type InputMapperFn = Box<dyn FnMut(&str) -> String + Send>;
@@ -246,6 +246,7 @@ fn exit_tool_definition() -> ToolDefinition {
 #[derive(Clone, Debug, Default)]
 pub struct TurnOptions {
     token_target: Option<ActorHandle>,
+    report_to: Option<ActorHandle>,
     recorder: Option<RunRecorder>,
     turn_id: Option<TurnId>,
 }
@@ -263,6 +264,19 @@ impl TurnOptions {
     #[must_use]
     pub fn stream_to(mut self, handle: &ActorHandle) -> Self {
         self.token_target = Some(handle.clone());
+        self
+    }
+
+    /// Names the actor a turn begun with [`Conversation::start`] reports
+    /// to. It is sent a [`StreamToken`] for each token and one
+    /// [`TurnEnded`] when the turn is over, so it needs a handler for the
+    /// second and, to show the answer as it grows, for the first.
+    ///
+    /// The turn is for that actor. If it has stopped by the time a token is
+    /// due, the turn is cancelled rather than left to run unseen.
+    #[must_use]
+    pub fn report_to(mut self, handle: &ActorHandle) -> Self {
+        self.report_to = Some(handle.clone());
         self
     }
 
@@ -286,10 +300,25 @@ impl TurnOptions {
     }
 }
 
+/// Checks a message before it joins the history. An image that cannot be
+/// sent would otherwise stay there and fail every later send as well.
+fn sendable(content: Content) -> Result<Content, ActonAIError> {
+    for image in content.images() {
+        image
+            .validate()
+            .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+    }
+    Ok(content)
+}
+
 /// A streamed token message sent from the conversation to a user-provided actor.
 ///
 /// Register a handler for this message type on your actor to receive
 /// individual tokens as they are streamed from the LLM.
+///
+/// Every token names its turn. An actor that shows one turn at a time
+/// compares it with the turn it is showing, so a token of a turn that was
+/// cancelled a moment ago is never mistaken for the next turn's.
 ///
 /// # Example
 ///
@@ -302,10 +331,66 @@ impl TurnOptions {
 ///     Reply::ready()
 /// });
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamToken {
+    /// The turn this token is part of.
+    pub turn_id: TurnId,
     /// The token text.
     pub text: String,
+}
+
+impl StreamToken {
+    /// A token of the turn `turn_id`. For an actor's own tests: the library
+    /// makes the ones it sends.
+    #[must_use]
+    pub fn new(turn_id: TurnId, text: impl Into<String>) -> Self {
+        Self {
+            turn_id,
+            text: text.into(),
+        }
+    }
+}
+
+/// A turn that reports to an actor is over, and this is how it went.
+///
+/// Sent once, to the actor named with [`TurnOptions::report_to`] or
+/// [`PromptBuilder::report_to`], and to nobody else. It comes after the
+/// turn's last [`StreamToken`], with none after it, whether the turn
+/// answered, failed or was cancelled. A turn of a [`Conversation`] has
+/// joined the history by the time this arrives.
+///
+/// A cancelled turn's `result` is an error whose
+/// [`is_turn_cancelled`](ActonAIError::is_turn_cancelled) is true.
+///
+/// ```rust,ignore
+/// session.mutate_on_sync::<TurnEnded>(|actor, ctx| {
+///     let ended = ctx.message();
+///     match &ended.result {
+///         Ok(response) => actor.model.show_answer(&ended.turn_id, response),
+///         Err(error) if error.is_turn_cancelled() => actor.model.show_stopped(&ended.turn_id),
+///         Err(error) => actor.model.show_failure(&ended.turn_id, error),
+///     }
+/// });
+/// ```
+///
+/// [`PromptBuilder::report_to`]: crate::prompt::PromptBuilder::report_to
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TurnEnded {
+    /// The turn that ended.
+    pub turn_id: TurnId,
+    /// Its answer, or why there is none.
+    pub result: Result<CollectedResponse, ActonAIError>,
+}
+
+impl TurnEnded {
+    /// The end of the turn `turn_id`. For an actor's own tests: the library
+    /// makes the ones it sends.
+    #[must_use]
+    pub fn new(turn_id: TurnId, result: Result<CollectedResponse, ActonAIError>) -> Self {
+        Self { turn_id, result }
+    }
 }
 
 /// Actor used internally by [`Conversation::run_chat_with`] to print tokens to stdout.
@@ -508,19 +593,79 @@ impl Conversation {
         self.deliver(content.into(), options).await
     }
 
+    /// Sends a message and returns its turn's id at once, leaving the turn
+    /// to report to the actor named with [`TurnOptions::report_to`].
+    ///
+    /// For an actor, which cannot wait for an answer inside a handler. That
+    /// actor is sent a [`StreamToken`] for each token, then one
+    /// [`TurnEnded`] with the answer or the error. To stop the turn,
+    /// broadcast [`CancelTurn`](crate::messages::CancelTurn) with the id or
+    /// call [`ActonAI::cancel_turn`].
+    ///
+    /// ```rust,ignore
+    /// // In a handler of the `session` actor:
+    /// let turn_id = conv
+    ///     .start("Why does the build fail?", TurnOptions::new().report_to(&session))
+    ///     .await?;
+    /// // In a later one, when the user presses Esc:
+    /// runtime.cancel_turn(&turn_id).await;
+    /// ```
+    ///
+    /// What can be relied on:
+    ///
+    /// - **History.** The answer is in [`history`](Self::history) before
+    ///   `TurnEnded` is sent, so a message sent on hearing it carries the
+    ///   answer. A turn that failed or was cancelled leaves the user's
+    ///   message without an answer, as a `send` whose caller stopped
+    ///   waiting does, and the next message is sent as if it had not been
+    ///   asked.
+    /// - **One turn at a time.** A message started while another turn of
+    ///   this conversation runs waits in line behind it, as with
+    ///   [`send`](Self::send). It can be cancelled while it waits, and then
+    ///   never touches the history.
+    /// - **No lost cancel.** A cancel sent any time after this returns
+    ///   reaches the turn, whether it is waiting, starting or running.
+    /// - **Order.** `TurnEnded` follows the turn's last `StreamToken`, and
+    ///   no token of that turn follows it, also after a cancel.
+    /// - **Cost.** A cancelled turn settles what it spent and is recorded
+    ///   as interrupted, as when a caller stops waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options name no actor to report to, or an
+    /// image cannot be sent. Nothing has joined the history then, and no
+    /// `TurnEnded` follows.
+    pub async fn start(
+        &self,
+        content: impl Into<Content>,
+        options: TurnOptions,
+    ) -> Result<TurnId, ActonAIError> {
+        let Some(receiver) = options.report_to.clone() else {
+            return Err(ActonAIError::configuration(
+                "report_to",
+                "a started turn needs an actor to report to: set TurnOptions::report_to",
+            ));
+        };
+        let content = sendable(content.into())?;
+        let turn_id = options.turn_id.clone().unwrap_or_default();
+        self.handle
+            .send(Operation::Send(SendTurn {
+                content,
+                token_target: options.token_target,
+                recorder: options.recorder,
+                turn_id: Some(turn_id.clone()),
+                asker: Asker::Actor(receiver),
+            }))
+            .await;
+        Ok(turn_id)
+    }
+
     async fn deliver(
         &self,
         content: Content,
         options: TurnOptions,
     ) -> Result<CollectedResponse, ActonAIError> {
-        // Checked before the message joins the history. An image that
-        // cannot be sent would otherwise stay there and fail every later
-        // send as well.
-        for image in content.images() {
-            image
-                .validate()
-                .map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
-        }
+        let content = sendable(content)?;
 
         let (caller, mut answer) = mpsc::channel(1);
         self.handle
@@ -529,7 +674,7 @@ impl Conversation {
                 token_target: options.token_target,
                 recorder: options.recorder,
                 turn_id: options.turn_id,
-                caller,
+                asker: Asker::Waiting(caller),
             }))
             .await;
 
@@ -1298,6 +1443,7 @@ impl ConversationBuilder {
             exit_tool_enabled: exit_tool_enabled.clone(),
             waiting: VecDeque::new(),
             running: None,
+            reports: Vec::new(),
         })
         .await;
 

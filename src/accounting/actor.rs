@@ -49,7 +49,7 @@ use crate::accounting::budget::{
 };
 use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
-use crate::accounting::pricing::{CostBreakdown, PricingTable};
+use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, PricingTable};
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,52 @@ impl UsageSnapshot {
     #[must_use]
     pub fn total_usd(&self) -> Option<f64> {
         self.cost.map(|cost| cost.total_usd())
+    }
+
+    /// What to show for "spent so far", as the chat's status row does.
+    ///
+    /// Against a process-wide cap, it is what the cap counts, with the cap.
+    /// Without one, it is what the requests so far cost, once there are
+    /// any. `None` when there is nothing honest to show: no request yet and
+    /// no cap, or a provider that answered has no price.
+    #[must_use]
+    pub fn spend(&self) -> Option<SpendSoFar> {
+        if let Some(total) = self.budget.as_ref().and_then(|budget| budget.total) {
+            return Some(SpendSoFar {
+                spent_microusd: total.spent_microusd,
+                cap_microusd: Some(total.limit_microusd),
+            });
+        }
+        let cost = self.cost.filter(|_| self.requests > 0)?;
+        Some(SpendSoFar {
+            spent_microusd: cost.total_microusd,
+            cap_microusd: None,
+        })
+    }
+}
+
+/// What has been spent, and the cap it counts against when there is one.
+///
+/// Read it from [`UsageSnapshot::spend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendSoFar {
+    /// Spent so far, in micro-USD.
+    pub spent_microusd: u64,
+    /// The process-wide cap, in micro-USD, when one is set.
+    pub cap_microusd: Option<u64>,
+}
+
+impl SpendSoFar {
+    /// Spent so far, in dollars.
+    #[must_use]
+    pub fn spent_usd(&self) -> f64 {
+        microusd_to_usd(self.spent_microusd)
+    }
+
+    /// The process-wide cap in dollars, when one is set.
+    #[must_use]
+    pub fn cap_usd(&self) -> Option<f64> {
+        self.cap_microusd.map(microusd_to_usd)
     }
 }
 

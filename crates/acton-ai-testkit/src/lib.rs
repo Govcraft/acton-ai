@@ -1,12 +1,15 @@
 #![doc = include_str!("../README.md")]
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 // =============================================================================
 // Scripted responses
@@ -54,7 +57,10 @@ struct ScriptedFailure {
 /// as one that answers.
 #[derive(Clone, Debug, Default)]
 pub struct Round {
-    text: Option<String>,
+    /// The answer, in the pieces it arrives in. Empty means no text at all.
+    text: Vec<String>,
+    /// How long a stream waits before each event after its first.
+    pace: Option<Duration>,
     reasoning: Option<(String, u64)>,
     tool_calls: Vec<ScriptedToolCall>,
     usage: Option<ScriptedUsage>,
@@ -71,9 +77,49 @@ impl Round {
     /// A plain prose answer that ends the turn.
     pub fn text(text: &str) -> Self {
         Self {
-            text: Some(text.to_string()),
+            text: vec![text.to_string()],
             ..Self::default()
         }
+    }
+
+    /// A prose answer that arrives in the given pieces, one stream event
+    /// each, as a real model's does.
+    ///
+    /// The agent sees the pieces joined with nothing between them. A request
+    /// that did not ask for a stream gets the whole answer at once.
+    pub fn text_chunks<I>(chunks: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        Self {
+            text: chunks
+                .into_iter()
+                .map(|chunk| chunk.as_ref().to_string())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// A prose answer that arrives a word at a time.
+    ///
+    /// Each piece is a word with the whitespace before it, so the pieces
+    /// join back into exactly `text`.
+    pub fn text_by_word(text: &str) -> Self {
+        Self::text_chunks(words(text))
+    }
+
+    /// Makes a streamed round wait this long before every event after its
+    /// first, so the answer arrives over time instead of all at once.
+    ///
+    /// This is what lets a test act in the middle of an answer: cancel it,
+    /// draw it as it grows, or time out on it. The response starts at once;
+    /// only the events are spaced. A request that did not ask for a stream
+    /// is answered without waiting.
+    #[must_use]
+    pub fn paced(mut self, pause: Duration) -> Self {
+        self.pace = Some(pause);
+        self
     }
 
     /// A round whose only content is one tool call.
@@ -125,7 +171,7 @@ impl Round {
     /// with HTTP 500.
     pub fn mid_stream_error(text: &str, message: &str) -> Self {
         Self {
-            text: Some(text.to_string()),
+            text: vec![text.to_string()],
             mid_stream_error: Some(message.to_string()),
             ..Self::default()
         }
@@ -230,18 +276,19 @@ impl Round {
         })
     }
 
-    /// Renders the round as a server-sent event stream.
+    /// Renders the round as a server-sent event stream, in one piece.
+    fn to_sse(&self) -> String {
+        self.sse_events().concat()
+    }
+
+    /// The round as server-sent events, in the order they go out.
     ///
     /// Tool-call arguments travel as a JSON-encoded string. Clients emit the
     /// accumulated calls once they see a `finish_reason`, so every round that
     /// is not cut off ends with a finish chunk.
-    fn to_sse(&self) -> String {
-        let mut body = String::new();
-        let mut push = |chunk: Value| {
-            body.push_str("data: ");
-            body.push_str(&chunk.to_string());
-            body.push_str("\n\n");
-        };
+    fn sse_events(&self) -> Vec<String> {
+        let mut events = Vec::new();
+        let mut push = |chunk: Value| events.push(format!("data: {chunk}\n\n"));
 
         if let Some((text, _)) = &self.reasoning {
             push(json!({
@@ -250,10 +297,10 @@ impl Round {
             }));
         }
 
-        if let Some(ref text) = self.text {
+        for piece in &self.text {
             push(json!({
                 "id": "chatcmpl-mock",
-                "choices": [{"index": 0, "delta": {"content": text}}],
+                "choices": [{"index": 0, "delta": {"content": piece}}],
             }));
         }
 
@@ -280,7 +327,7 @@ impl Round {
         // the `[DONE]` sentinel — the error event is the last thing sent.
         if let Some(ref message) = self.mid_stream_error {
             push(error_json(message));
-            return body;
+            return events;
         }
 
         let finish_reason = self.finish_reason();
@@ -302,8 +349,13 @@ impl Round {
             }));
         }
 
-        body.push_str("data: [DONE]\n\n");
-        body
+        events.push("data: [DONE]\n\n".to_string());
+        events
+    }
+
+    /// The whole answer, or `None` for a round that scripted no text.
+    fn whole_text(&self) -> Option<String> {
+        (!self.text.is_empty()).then(|| self.text.concat())
     }
 
     /// The round as one body, for a request that did not ask for a stream.
@@ -328,7 +380,7 @@ impl Round {
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": self.text,
+                    "content": self.whole_text(),
                     "reasoning_content": self.reasoning.as_ref().map(|(text, _)| text),
                     "tool_calls": if tool_calls.is_empty() { Value::Null } else { json!(tool_calls) },
                 },
@@ -337,6 +389,47 @@ impl Round {
             "usage": self.usage.map(|usage| self.usage_json(usage)),
         })
     }
+}
+
+/// Splits text into words, each keeping the whitespace before it.
+fn words(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut in_word = false;
+    for (at, character) in text.char_indices() {
+        if character.is_whitespace() {
+            if in_word {
+                pieces.push(&text[start..at]);
+                start = at;
+            }
+            in_word = false;
+        } else {
+            in_word = true;
+        }
+    }
+    if start < text.len() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
+/// A response body that sends the events one at a time, waiting `pause`
+/// before each one after the first.
+///
+/// Nothing runs in the background: the wait happens when the connection asks
+/// for the next piece, so a client that hangs up ends it there.
+fn paced_body(events: Vec<String>, pause: Duration) -> Body {
+    let events = events.into_iter().enumerate();
+    Body::from_stream(futures_util::stream::unfold(
+        events,
+        move |mut events| async move {
+            let (index, event) = events.next()?;
+            if index > 0 {
+                tokio::time::sleep(pause).await;
+            }
+            Some((Ok::<_, Infallible>(event), events))
+        },
+    ))
 }
 
 fn error_json(message: &str) -> Value {
@@ -351,6 +444,8 @@ fn error_json(message: &str) -> Value {
 struct MockState {
     /// Rounds to serve, in order.
     script: Arc<[Round]>,
+    /// Whether a request past the last round starts the script again.
+    looping: bool,
     /// Every request body the server received, in order. The next round to
     /// serve is the length of this log.
     received: Arc<Mutex<Vec<Value>>>,
@@ -361,6 +456,14 @@ impl MockState {
         self.received
             .lock()
             .expect("request log must not be poisoned")
+    }
+
+    /// The round that answers request number `index`, counted from zero.
+    fn round(&self, index: usize) -> Option<&Round> {
+        if self.looping && !self.script.is_empty() {
+            return self.script.get(index % self.script.len());
+        }
+        self.script.get(index)
     }
 }
 
@@ -389,8 +492,29 @@ impl MockServer {
     ///
     /// Panics if no local port can be bound, or outside a Tokio runtime.
     pub async fn start(script: Vec<Round>) -> Self {
+        Self::serve(script, false).await
+    }
+
+    /// Starts a server that never runs out: the request after the last round
+    /// gets the first round again.
+    ///
+    /// For a model that has to keep answering for as long as something is
+    /// run by hand or shown, such as an app in a demo, where nobody can say
+    /// ahead of time how many questions will come. A test that knows its
+    /// script should use [`start`](Self::start), which fails an agent that
+    /// asks for more than was scripted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no local port can be bound, or outside a Tokio runtime.
+    pub async fn start_looping(script: Vec<Round>) -> Self {
+        Self::serve(script, true).await
+    }
+
+    async fn serve(script: Vec<Round>, looping: bool) -> Self {
         let state = MockState {
             script: script.into(),
+            looping,
             received: Arc::default(),
         };
 
@@ -439,7 +563,8 @@ impl MockServer {
 
     /// How many scripted rounds nobody has asked for yet.
     ///
-    /// Assert that this is zero to catch an agent that stopped early.
+    /// Assert that this is zero to catch an agent that stopped early. On a
+    /// looping server it counts the first pass through the script only.
     #[must_use]
     pub fn remaining_rounds(&self) -> usize {
         self.state.script.len().saturating_sub(self.request_count())
@@ -488,7 +613,7 @@ async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value
         received.push(body);
         received.len() - 1
     };
-    let Some(round) = state.script.get(index) else {
+    let Some(round) = state.round(index) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("mock server has no scripted round #{index}"),
@@ -509,11 +634,11 @@ async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value
     }
 
     if streams {
-        return (
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            round.to_sse(),
-        )
-            .into_response();
+        let body = match round.pace {
+            Some(pause) => paced_body(round.sse_events(), pause),
+            None => Body::from(round.to_sse()),
+        };
+        return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
     }
 
     match &round.mid_stream_error {

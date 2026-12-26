@@ -199,7 +199,16 @@ impl Recording {
             },
         };
         match record {
-            Ok(record) => Ok(Taken { record, keeper }),
+            Ok(mut record) => {
+                // What the run was made with, named by one id. It is read
+                // from the record itself, so it says what was sent.
+                let setups = crate::cli::setup::attach(&mut record);
+                Ok(Taken {
+                    record,
+                    setups,
+                    keeper,
+                })
+            }
             Err(error) => {
                 stop(&keeper).await;
                 Err(error)
@@ -217,6 +226,9 @@ fn chat_turn_file(directory: &Path, turn: &TurnId) -> PathBuf {
 pub(super) struct Taken {
     /// The record as it will be written.
     pub(super) record: RunRecord,
+    /// The setups the run was made with: the provider it first asked, then
+    /// any that took over. Empty when no request was sent.
+    pub(super) setups: Vec<crate::cli::setup::Setup>,
     keeper: ActorHandle,
 }
 
@@ -225,7 +237,7 @@ impl Taken {
     /// Gives up after `limit`: what the keeper wrote as the run went is
     /// then what is on disk.
     pub(super) async fn keep(self, limit: Duration) -> Result<Written, CliError> {
-        let Self { record, keeper } = self;
+        let Self { record, keeper, .. } = self;
         let kept = match keeper.ask_with_timeout(Keep { record }, limit).await {
             Ok(Kept { written }) => written.map_err(CliError::request),
             Err(error) => Err(CliError::request(format!(
@@ -419,6 +431,9 @@ fn write_next(actor: &mut ManagedActor<Started, Keeper>) {
 /// Writes the files that were asked for and says where they went.
 fn write_files(files: &Files, mut record: RunRecord) -> Result<Written, String> {
     scrub(&mut record);
+    // Every record that is written names what its run was made with, the
+    // one left by a run that was killed too.
+    crate::cli::setup::attach(&mut record);
 
     let mut written = Written::default();
     if let Some(path) = &files.record {
@@ -655,6 +670,10 @@ pub(super) struct Platform {
     arch: &'static str,
 }
 
+/// How many of a conversation's newest records are read for the setup of
+/// its last turn.
+const RECORDS_READ_FOR_A_SETUP: usize = 4;
+
 /// Keeps a record of each turn of an interactive chat.
 ///
 /// A turn of a chat is a run like any other: the same record, in a file of
@@ -704,6 +723,37 @@ impl ChatRecords<'_> {
     /// The file a turn's record is written to.
     pub(super) fn file(&self, turn: &TurnId) -> PathBuf {
         chat_turn_file(&self.directory, turn)
+    }
+
+    /// The setup the conversation's last recorded turn was made with, for
+    /// a chat that is taken up again.
+    ///
+    /// A turn's id sorts by when the turn began, so the last file by name
+    /// is the last turn. A turn that asked no model names no setup, so a
+    /// few files are looked at, and no more: a chat does not wait at its
+    /// start on a folder of records.
+    pub(super) async fn last_setup(&self) -> Option<crate::cli::setup::Setup> {
+        let mut files = Vec::new();
+        let mut entries = tokio::fs::read_dir(&self.directory).await.ok()?;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for file in files.iter().rev().take(RECORDS_READ_FOR_A_SETUP) {
+            let Ok(stored) = tokio::fs::read(file).await else {
+                continue;
+            };
+            if let Some(setup) = crate::cli::setup::read(&stored) {
+                return Some(setup);
+            }
+        }
+        None
     }
 
     /// What the record says of the turn, at whatever point it is written.

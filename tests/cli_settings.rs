@@ -353,6 +353,87 @@ mod in_a_chat {
         assert_eq!(config(dir.path()), before, "nothing was saved");
     }
 
+    /// A turn, then approval is loosened, then another turn. The second
+    /// turn's record states the new mode, so it names another setup than
+    /// the first, and the chat says under it that the safety part changed.
+    #[tokio::test]
+    async fn a_change_of_approval_gives_the_next_turn_another_setup() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "recorded ",
+                typed: &[b"/settings approval auto\r"],
+            },
+            Step {
+                after: "press Enter to confirm",
+                typed: &[b"auto", b"\r"],
+            },
+            Step {
+                after: "\u{b7} this chat",
+                typed: &[b"two\r"],
+            },
+            Step {
+                after: "setup changed since the last turn",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let server = MockServer::start(vec![
+            Round::text("first answer"),
+            Round::text("second answer"),
+        ])
+        .await;
+        let dir = project(&server);
+
+        let drawn = played(dir.path(), STEPS).await;
+
+        let turns = dir.path().join(".data").join("acton-ai").join("turns");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&turns)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|conversation| std::fs::read_dir(conversation.path()).ok())
+            .flat_map(|turns| turns.flatten().map(|turn| turn.path()))
+            .collect();
+        // A turn's id sorts by when the turn began.
+        files.sort();
+        let records: Vec<serde_json::Value> = files
+            .iter()
+            .map(|file| {
+                serde_json::from_str(&std::fs::read_to_string(file).expect("the record reads"))
+                    .expect("the record is JSON")
+            })
+            .collect();
+        assert_eq!(records.len(), 2, "{drawn}");
+        assert_eq!(records[0]["meta"]["settings"]["approval"], "ask");
+        assert_eq!(records[1]["meta"]["settings"]["approval"], "auto");
+        let setup = |record: &serde_json::Value| {
+            record["meta"]["setup"]["id"]
+                .as_str()
+                .expect("the record names its setup")
+                .to_string()
+        };
+        let (was, now) = (setup(&records[0]), setup(&records[1]));
+        assert_ne!(was, now);
+        // Only the safety part differs.
+        let parts = |record: &serde_json::Value| record["meta"]["setup"]["parts"].clone();
+        let (mut before, mut after) = (parts(&records[0]), parts(&records[1]));
+        assert_ne!(before["safety"], after["safety"]);
+        before["safety"] = serde_json::Value::Null;
+        after["safety"] = serde_json::Value::Null;
+        assert_eq!(before, after);
+        assert!(
+            drawn.contains(&format!(
+                "setup changed since the last turn: safety \u{b7} was \u{2026}{}, now \u{2026}{}",
+                &was[was.len() - 6..],
+                &now[now.len() - 6..]
+            )),
+            "{drawn}"
+        );
+    }
+
     /// The file gives the provider a temperature, and the provider sends
     /// it with every request that names no other. A reset to the default
     /// therefore cannot take effect in the running chat: for this chat it
