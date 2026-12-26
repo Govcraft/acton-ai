@@ -744,7 +744,7 @@ pub async fn execute<'a>(
             tracing::info!(mode = "interactive", "entering chat loop");
             // Drive the richer CLI REPL: reedline line editor, persistent
             // per-session history, slash commands, styled labels + spinner.
-            let history_path = crate::cli::chat_ui::history_path_for_session(&session_name);
+            let history_path = rt.typed(&conversation_id, &session_name).ready().await;
             let theme = crate::cli::chat_ui::style::Theme::resolve();
             let provider_name = provider.clone();
             let provider_count = rt.ai.provider_names().count();
