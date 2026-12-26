@@ -567,8 +567,8 @@ async fn a_request_cancelled_before_any_answer_is_settled_and_not_left_held() {
 #[tokio::test]
 async fn a_refused_connection_costs_nothing_and_holds_nothing() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    // Held for the whole test, so no other test's server can be given the
-    // port and answer in place of the refusal.
+    // A port no other test's server can be given, so nothing answers in
+    // place of the refusal.
     let down = mock_llm::RefusedAddress::hold();
     let closed = down.address();
     // Room for one request and not for two, so a hold that was kept or
@@ -597,19 +597,26 @@ async fn a_refused_connection_costs_nothing_and_holds_nothing() {
 }
 
 #[tokio::test]
-async fn a_held_address_refuses_connections_and_cannot_be_given_away() {
+async fn the_refusing_address_refuses_at_once_and_is_never_given_away() {
     let down = mock_llm::RefusedAddress::hold();
 
-    let error = tokio::net::TcpStream::connect(down.address())
+    // At once: a system that left the connection unanswered would have the
+    // client wait out its connect timeout, which is over a minute.
+    let attempt = tokio::net::TcpStream::connect(down.address());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), attempt)
         .await
-        .expect_err("nothing listens on a held address");
+        .expect("the connection must be refused, not left to time out")
+        .expect_err("nothing listens on the refusing address");
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 
-    let taken = tokio::net::TcpListener::bind(down.address()).await;
-    assert!(
-        taken.is_err(),
-        "the port must stay out of reach of a server"
-    );
+    // A server that asks for a free port is given one from the system's
+    // range for those, which starts far above the ports with fixed uses.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port");
+    let given = server.local_addr().expect("its address").port();
+    assert!(given >= 1024, "a free port is never a low one: {given}");
+    assert_ne!(given, down.address().port());
 }
 
 #[tokio::test]

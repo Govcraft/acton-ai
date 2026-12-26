@@ -146,7 +146,7 @@ impl AuditConfig {
             return Ok(());
         }
 
-        std::fs::create_dir_all(parent).map_err(|error| {
+        crate::owner_only::create_dir_all(parent).map_err(|error| {
             ActonAIError::configuration(
                 "audit.path",
                 format!(
@@ -184,7 +184,9 @@ impl AuditConfig {
     pub fn ensure_trail_exists(&self) -> Result<(), ActonAIError> {
         self.ensure_parent_dir()?;
 
-        std::fs::OpenOptions::new()
+        // A new trail is the owner's alone. One that exists keeps its mode:
+        // someone may let a log collector read it on purpose.
+        crate::owner_only::options()
             .append(true)
             .create(true)
             .open(&self.path)
@@ -369,5 +371,27 @@ mod tests {
 
         let bare = AuditConfig::new("audit.jsonl");
         assert_eq!(bare.trail_id_path(), PathBuf::from("audit.jsonl.trail"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_trail_is_the_owners_alone_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let new = dir.path().join("made").join("audit.jsonl");
+        AuditConfig::new(&new).ensure_trail_exists().expect("arms");
+        assert_eq!(mode(&new), 0o600);
+        assert_eq!(mode(new.parent().unwrap()), 0o700);
+
+        // Somebody lets a log collector read this one.
+        let shared = dir.path().join("shared.jsonl");
+        std::fs::write(&shared, "existing entry\n").expect("writes");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        AuditConfig::new(&shared)
+            .ensure_trail_exists()
+            .expect("arms");
+        assert_eq!(mode(&shared), 0o644);
     }
 }

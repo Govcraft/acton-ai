@@ -374,6 +374,7 @@ let runtime = ActonAI::builder()
 | `bash` | Execute shell commands |
 | `calculate` | Evaluate mathematical expressions |
 | `web_fetch` | Fetch content from URLs |
+| `web_search` | Search the web for titles, addresses and excerpts |
 | `get_context_remaining` | Estimate how much room remains in the context window |
 | `update_plan` | Record the task plan and its progress |
 

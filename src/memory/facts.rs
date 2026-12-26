@@ -18,6 +18,7 @@
 
 use crate::clock::EventTime;
 use crate::memory::error::PersistenceError;
+use crate::memory::persistence::failed;
 use crate::types::{AgentId, MemoryChangeId, MemoryId};
 use libsql::Connection;
 use serde::{Deserialize, Serialize};
@@ -710,10 +711,6 @@ pub fn facts_for_prompt(
 /// The columns of a fact, in the order [`parse_fact`] reads them.
 const FACT_COLUMNS: &str = "id, project, content, origin, session, turn, created_at, updated_at, \
                             updated_by, revision";
-
-fn failed(operation: &'static str) -> impl Fn(libsql::Error) -> PersistenceError {
-    move |error| PersistenceError::query_failed(operation, error.to_string())
-}
 
 fn unreadable(error: impl fmt::Display) -> PersistenceError {
     PersistenceError::deserialization_failed(error.to_string())

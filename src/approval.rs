@@ -38,6 +38,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     GET_CONTEXT_REMAINING_TOOL,
     EXIT_CONVERSATION_TOOL,
     STRUCTURED_OUTPUT_TOOL,
+    // A search reads, and can ask only the one service the operator's
+    // config names. `web_fetch` waits because it can POST to any address.
+    crate::tools::builtins::WEB_SEARCH_TOOL,
     // Looking a saved fact up changes nothing. Saving, correcting and
     // forgetting one change what every later chat is told, so they wait.
     MEMORY_SEARCH_TOOL,
@@ -55,10 +58,15 @@ pub fn needs_approval(tool_name: &str) -> bool {
 /// the model neither retries it nor reports work it did not do.
 pub mod refusal {
     /// The person was asked and said no.
+    ///
+    /// A model often announces a change before the question about it comes
+    /// up ("I've saved that"). After a no that sentence is on the screen and
+    /// false, so the refusal says nothing changed and asks for a correction.
     #[must_use]
     pub fn declined(tool: &str) -> String {
         format!(
-            "The user declined this `{tool}` call, so it did not run. Do not retry it \
+            "The user declined this `{tool}` call, so it did not run and changed \
+             nothing. If you said it was done, tell them it was not. Do not retry it \
              unless they ask. Continue another way, or ask them what to do instead."
         )
     }

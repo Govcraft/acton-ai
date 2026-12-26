@@ -76,7 +76,13 @@ async fn with_nobody_to_ask_a_change_is_refused_and_the_model_is_told_why() {
         .launch()
         .await
         .expect("launches");
-    assert_eq!(ai.workspace(), Some(folder.path()));
+    // The runtime names the folder by its real path, which on Windows and
+    // macOS is not how a temporary folder is first spelled.
+    let real = folder.path().canonicalize().expect("the folder exists");
+    assert_eq!(
+        ai.workspace().and_then(|path| path.canonicalize().ok()),
+        Some(real)
+    );
     assert_eq!(ai.approval_in_force(), ApprovalInForce::ChangesRefused);
     run(&ai).await;
 

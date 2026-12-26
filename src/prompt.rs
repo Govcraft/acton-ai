@@ -76,7 +76,7 @@ mod machine;
 mod origin;
 pub mod portable;
 mod progress;
-mod today;
+pub(crate) mod today;
 mod tool_call;
 mod turn;
 pub(crate) use background::BackgroundTurn;
