@@ -7,6 +7,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `/settings` in a chat lists the settings it runs with and where each value
+  came from: a flag, the environment, the configuration file or the default.
+  An API key is never shown. A setting is changed from the list or in one
+  line, such as `/settings temperature 0.2`, and every value is checked
+  first. Approval, reasoning effort and temperature change in the running
+  chat; the rest are read when a chat starts and can be saved for the next
+  one with `--save`. Saving keeps the file's comments and layout. Turning
+  approval to `auto`, the sandbox off, or the spend cap up waits for a typed
+  word. `acton-ai settings` lists the same from the shell, and `settings set
+  NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
+- `Conversation::set_sampling` replaces a conversation's sampling settings
+  from its next turn.
 - The interactive chat keeps a record of every turn and shows what the turn
   took. The line under a turn now reads `3 tool calls, 1 you approved · 38s ·
   $0.04 · recorded …9edd1r`: how many calls you allowed when asked, the cost
@@ -25,7 +37,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Conversation::send_with` sends a message with a `TurnOptions`: where the
   turn's tokens go, a `RunRecorder` to record it in, and the `TurnId` it
   takes. `send` and `send_streaming` are unchanged.
-
 - In the interactive chat, a line that starts with `!` runs a shell command
   as you: in your shell and the workspace, outside the sandbox and without
   the approval step, which are for the model's calls. Its output shows as it
@@ -479,6 +490,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In the interactive chat, a turn that fails at the provider is reported and
   the session stays open; `/retry` sends the message again. It used to end
   the session.
+- A line that names a command to run next, such as "Resume with:" when a
+  chat ends, names the program its user types when a launcher starts the
+  binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
+  script named `acton-ai-dev` that runs a binary called `acton-ai` was told
+  to resume with `acton-ai`, which is another install.
+- The note a first project chat prints about the earlier shared chat points
+  at the session of no project that was used last, whatever it is called.
+  It only looked for `main`, so someone who had set `default_session` and
+  removed it was told nothing. With several such sessions it names the
+  latest and says how to list the rest.
+- The memory tools tell the model two things a live model got wrong. A
+  habit or preference the user states, such as "I always test with cargo
+  nextest here", is worth saving. A correction replaces the whole fact, so
+  it has to keep every part that still holds, and one fact holds one thing.
+  The cost of memory per request is unchanged.
+- The approval question for `memory_forget` and `memory_update` shows what
+  the fact says now. It showed only the id the model gave, which does not
+  tell a person what they are agreeing to remove or replace.
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
@@ -679,7 +708,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     same way. The view is drawn on the terminal's other screen, so the
     chat's own lines, the terminal's scrolling and selecting text are not
     touched, and a turn that is running goes on underneath. A question
-    that needs an answer closes the view.
+    that needs an answer closes the view. Ctrl+O pressed right behind an
+    answer to a question takes the answer back, as any other key does. The
+    kept outputs share four megabytes of text: the oldest go first, and the
+    newest stays whatever its size.
+  - The prompt mark and the dot an answer opens with are the violet of
+    the name in the banner, on a terminal that says it has 256 colours.
+    On one with sixteen they stay cyan, and `NO_COLOR` turns both off.
+    Everything else keeps the terminal's own colours.
+  - A first run asks which model to use instead of refusing to start. With
+    no configuration file and no Anthropic key, `acton-ai chat` in a
+    terminal lists what the machine has (an Ollama server and its models,
+    and whether the Anthropic and OpenAI keys are set) and takes the address
+    of any other server that speaks OpenAI's API. The arrow keys choose,
+    Enter selects, Esc goes back or leaves. The answer is written to
+    `./acton-ai.toml` or, for every project, to the configuration
+    directory, and the chat starts with it. A key is never written, a file
+    that exists is never changed, and a server someone types the address
+    of is asked for its models without a key. An Ollama server that is not
+    running or has no models is said so on the question, and Enter looks
+    again. A run with nobody to ask (piped, `--message`, `--json`,
+    `--config`, `--provider`, the classic prompt) gets the same error as
+    before. See [First run](docs/reference/cli.md#first-run).
   - Colour codes a model writes into its answer are shown as colours, in a
     code block, a paragraph or a table cell, where they used to show as
     stray characters. They are read as a command's output is: colours and

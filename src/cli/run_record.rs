@@ -12,6 +12,7 @@
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
+use crate::config::ApprovalMode;
 use crate::config::CliFileConfig;
 use crate::messages::StopReason;
 use crate::record::{RecordChanged, RunRecord, RunRecorder};
@@ -682,10 +683,22 @@ impl ChatRecords<'_> {
     /// written as the turn goes, so a chat that is killed leaves it.
     pub(super) async fn begin(&self, message: &str) -> Recording {
         let recording = Recording::of_chat_turn(&self.directory, self.rt).await;
+        let approval = self.approval().await;
         recording
-            .keep_as_it_goes(&self.meta(&recording.id, message, None))
+            .keep_as_it_goes(&self.meta(&recording.id, message, None, approval))
             .await;
         recording
+    }
+
+    /// How calls are approved now. `/settings` can change it while the
+    /// chat runs, and a record states what its turn ran under, so the
+    /// desk that rules on the calls is asked, not what the chat started
+    /// with.
+    pub(super) async fn approval(&self) -> ApprovalMode {
+        match self.rt.approvals() {
+            Some(approvals) => approvals.mode().await.unwrap_or(self.trust.approval),
+            None => self.trust.approval,
+        }
     }
 
     /// The file a turn's record is written to.
@@ -699,6 +712,7 @@ impl ChatRecords<'_> {
         id: &TurnId,
         message: &'a str,
         end: Option<&ChatTurnEnd<'_>>,
+        approval: ApprovalMode,
     ) -> RunMeta<'a> {
         let (status, error, stop_reason, answer) = match end {
             None => (RunStatus::Running, None, None, None),
@@ -724,12 +738,15 @@ impl ChatRecords<'_> {
             stop_reason,
             answer,
             provider: ProviderMeta::of(self.rt, None),
-            settings: Settings::of(
-                self.rt,
-                self.trust,
-                self.rt.ai.default_max_tool_rounds(),
-                self.memory.clone(),
-            ),
+            settings: Settings {
+                approval,
+                ..Settings::of(
+                    self.rt,
+                    self.trust,
+                    self.rt.ai.default_max_tool_rounds(),
+                    self.memory.clone(),
+                )
+            },
             // The message is the turn's input, as a job's piped text is its
             // run's: `case` reads it from here.
             input: Input {

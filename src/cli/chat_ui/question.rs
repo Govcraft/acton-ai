@@ -76,6 +76,10 @@ const ROW_MAX_CHARS: usize = 400;
 /// How much of a cut row is taken from its end.
 const ROW_TAIL_CHARS: usize = 100;
 
+// The longest fact there can be fits a row, so a person who says yes to a
+// fact has read all of it. A limit raised past the row fails the build.
+const _: () = assert!(crate::memory::facts::MAX_FACT_CHARS <= ROW_MAX_CHARS);
+
 /// What the pinned chat shows before a question.
 pub(super) struct Shown {
     /// The call's arguments, with the change a file edit or a file write
@@ -444,6 +448,44 @@ mod tests {
         assert_eq!(rows[2].0[0].tone, Tone::Bad);
         assert_eq!(rows[3].0[0].tone, Tone::Good);
         assert!(whole_edit);
+    }
+
+    #[test]
+    fn a_fact_is_asked_about_whole_and_so_is_the_one_a_call_would_change() {
+        use crate::memory::facts::MAX_FACT_CHARS;
+        // The longest fact there can be fits a row.
+        let longest = "f".repeat(MAX_FACT_CHARS);
+        let save = rows(&call("memory_save", json!({ "content": longest })));
+        assert_eq!(texts(&save.rows), [format!("+ {longest}")]);
+
+        // What the desk adds to a call that names a fact by its id.
+        let forget = rows(&call(
+            "memory_forget",
+            json!({ "id": "k3x9qd", "the fact now reads": longest }),
+        ));
+        assert_eq!(
+            texts(&forget.rows),
+            [
+                "id: k3x9qd".to_string(),
+                format!("the fact now reads: {longest}")
+            ]
+        );
+        let update = rows(&call(
+            "memory_update",
+            json!({
+                "id": "k3x9qd",
+                "content": "The release is cut on Fridays",
+                "the fact now reads": "The release is cut on Tuesdays",
+            }),
+        ));
+        assert_eq!(
+            texts(&update.rows),
+            [
+                "id: k3x9qd",
+                "the fact now reads: The release is cut on Tuesdays",
+                "+ The release is cut on Fridays",
+            ]
+        );
     }
 
     #[test]
