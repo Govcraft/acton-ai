@@ -5,6 +5,7 @@ use super::error::CliError;
 use super::runtime::resolve_db_path;
 use crate::config::project_config::{self, Held};
 use crate::config::{self, ActonAIConfig};
+use crate::memory::FactStoreConfig;
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use serde::Deserialize;
 use std::fmt;
@@ -312,9 +313,21 @@ impl<'a> ConfigSource<'a> {
     /// Session recovery must still work if an unrelated provider or job has
     /// an invalid setting. Only read and validate the persistence table.
     pub(super) fn session_db(self) -> Result<String, CliError> {
+        Ok(resolve_db_path(self.explicit, &self.persistence()?))
+    }
+
+    /// Where project facts are kept, read with the same care.
+    pub(super) fn fact_store(self) -> Result<FactStoreConfig, CliError> {
+        let named = self.explicit.map(PathBuf::as_path);
+        Ok(FactStoreConfig::shared(&self.persistence()?, named))
+    }
+
+    /// The configuration's persistence table, and nothing else of it.
+    fn persistence(self) -> Result<ActonAIConfig, CliError> {
         if !self.overrides.session_only() {
             return Err(CliError::request(
-                "session supports --set and --unset only for persistence.db_path",
+                "this command supports --set and --unset only for persistence.db_path and \
+                 persistence.memory_path",
             ));
         }
         let resolved = self.resolve();
@@ -322,12 +335,20 @@ impl<'a> ConfigSource<'a> {
             // An explicit database path also permits recovery from broken TOML.
             Table::new()
         } else {
-            read_table(resolved.as_deref().filter(|p| p.exists()))?
+            let read = self.read(resolved.as_deref().filter(|p| p.exists()))?;
+            // A project does not move the person's chats or their memory
+            // unless they agreed to its file, here as in a chat.
+            let mut held = read.held;
+            held.retain(|item| item.key.starts_with("persistence."));
+            if !held.is_empty() {
+                return Err(CliError::configuration(project_config::refusal(&held)));
+            }
+            read.table
         };
         table.retain(|k, _| k == "persistence");
         let mut config = self.overrides.apply(table)?;
         resolve_persistence(&mut config, resolved.as_deref());
-        Ok(resolve_db_path(self.explicit, &config))
+        Ok(config)
     }
 }
 
@@ -382,16 +403,6 @@ fn resolve_persistence(config: &mut ActonAIConfig, path: Option<&Path>) {
     }
 }
 
-fn read_table(path: Option<&Path>) -> Result<Table, CliError> {
-    let Some(path) = path else {
-        return Ok(Table::new());
-    };
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        CliError::configuration(format!("cannot read config {}: {e}", path.display()))
-    })?;
-    parse_table(path, &text)
-}
-
 fn parse_table(path: &Path, text: &str) -> Result<Table, CliError> {
     toml::from_str(text).map_err(|e| {
         CliError::configuration(format!(
@@ -408,7 +419,11 @@ impl ConfigOverrides {
     }
 
     fn session_only(&self) -> bool {
-        let is_db = |key: &str| key_parts(key).is_ok_and(|p| p == ["persistence", "db_path"]);
+        let is_db = |key: &str| {
+            key_parts(key).is_ok_and(|p| {
+                p == ["persistence", "db_path"] || p == ["persistence", "memory_path"]
+            })
+        };
         self.set
             .iter()
             .all(|item| split_assignment(item).is_some_and(|(key, _)| is_db(key)))

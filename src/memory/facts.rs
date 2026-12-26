@@ -2,24 +2,25 @@
 //!
 //! A saved chat is a transcript: it grows, is summarized, and belongs to one
 //! session. A fact is a short statement worth knowing in every later chat
-//! about the same project, such as "the tests need nextest". Facts live in
-//! the `memories` table beside the sessions, each with where it came from:
-//! the session and turn it was saved in, when, by whom, and whether it was
-//! changed since. Beside them the `memory_changes` table keeps one row for
-//! every time a fact was saved, changed or forgotten, with the text as it
-//! stood, so nothing the model does to its own memory is lost from view.
+//! about the same project, such as "the tests need nextest". Facts have a
+//! database of their own, which every application on the machine shares, each
+//! with where it came from: the application, session and turn it was saved
+//! in, when, by whom, and whether it was changed since. Beside them the
+//! history keeps one line for every time a fact was saved, changed or
+//! forgotten, with the text as it stood, so nothing the model does to its own
+//! memory is lost from view.
 //!
 //! This module holds what a fact is and the rules about one, as plain
 //! functions: what text is accepted, how a short reference finds a fact, how
 //! a search ranks, and which facts fit in the part of a prompt set aside for
 //! them. The database functions at the end take a connection. Nothing here
-//! owns state: the [`MemoryStore`](super::MemoryStore) actor does, and is the
-//! one writer.
+//! owns state: the [`FactStore`](super::FactStore) actor does, and is the
+//! one writer in its process.
 
 use crate::clock::EventTime;
 use crate::memory::error::PersistenceError;
 use crate::memory::persistence::failed;
-use crate::types::{AgentId, MemoryChangeId, MemoryId};
+use crate::types::{MemoryChangeId, MemoryId};
 use libsql::Connection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -88,13 +89,21 @@ impl fmt::Display for FactOrigin {
 }
 
 /// Who is saving, changing or forgetting a fact, and from where.
+///
+/// Several applications share one memory, and two of them can each have a
+/// chat called `api`, so an author names its application too.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FactAuthor {
     /// The model or a person.
     pub origin: FactOrigin,
-    /// The session the change is made from, when it is made in a chat. The
-    /// store works the turn out from the session.
+    /// The application the change is made in, by the name it goes by.
+    pub app: Option<String>,
+    /// The session the change is made from, when it is made in a chat.
     pub session: Option<String>,
+    /// The turn of that session, counted from 1. See
+    /// [`SessionTurnNow`](crate::memory::SessionTurnNow).
+    pub turn: Option<u32>,
 }
 
 impl FactAuthor {
@@ -103,7 +112,9 @@ impl FactAuthor {
     pub fn model(session: impl Into<String>) -> Self {
         Self {
             origin: FactOrigin::Model,
+            app: None,
             session: Some(session.into()),
+            turn: None,
         }
     }
 
@@ -112,16 +123,37 @@ impl FactAuthor {
     pub const fn person() -> Self {
         Self {
             origin: FactOrigin::Person,
+            app: None,
             session: None,
+            turn: None,
         }
+    }
+
+    /// Names the application the change is made in.
+    #[must_use]
+    pub fn in_app(mut self, app: impl Into<String>) -> Self {
+        self.app = Some(app.into());
+        self
+    }
+
+    /// Names the turn of the session the change is made in.
+    #[must_use]
+    pub const fn at_turn(mut self, turn: Option<u32>) -> Self {
+        self.turn = turn;
+        self
     }
 }
 
 /// Where a fact came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactSource {
     /// Who saved it.
     pub origin: FactOrigin,
+    /// The application it was saved in. `None` for a fact from before
+    /// applications shared a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// The session it was saved in. `None` for a fact a person added outside
     /// any chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +165,7 @@ pub struct FactSource {
 
 /// One fact about a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Fact {
     /// The fact's ID.
     pub id: MemoryId,
@@ -263,6 +296,7 @@ impl fmt::Display for FactAction {
 /// a person can have the text taken out, with
 /// [`erase_fact_history`], and that too leaves a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FactEvent {
     /// The ID of this line.
     pub id: MemoryChangeId,
@@ -281,6 +315,9 @@ pub struct FactEvent {
     pub tags: Vec<String>,
     /// Who did it.
     pub by: FactOrigin,
+    /// The application it was done in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// The session it was done from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -295,6 +332,7 @@ pub struct FactEvent {
 
 /// Why a fact could not be saved, found or changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FactError {
     /// The text or a tag was not acceptable. The reason is written for
     /// whoever asked, model or person, to act on.
@@ -319,6 +357,15 @@ pub enum FactError {
         /// The limit.
         limit: usize,
     },
+    /// The fact reads otherwise than when the change was decided on: another
+    /// chat or application changed it since. Nothing was written.
+    ChangedSince {
+        /// The fact as it reads now.
+        now: Box<Fact>,
+    },
+    /// The message went to a [`MemoryStore`](super::MemoryStore). Facts are
+    /// kept by a [`FactStore`](super::FactStore).
+    WrongStore,
     /// The store could not do it.
     Store(PersistenceError),
 }
@@ -348,6 +395,15 @@ impl fmt::Display for FactError {
                 f,
                 "this project already holds {limit} facts, which is the limit; forget one that \
                  is out of date before saving another"
+            ),
+            Self::ChangedSince { now } => write!(
+                f,
+                "the fact [{}] was changed since and now reads: {}",
+                now.handle(),
+                now.content
+            ),
+            Self::WrongStore => f.write_str(
+                "the memory store does not keep facts; send the message to a fact store",
             ),
             Self::Store(error) => write!(f, "{error}"),
         }
@@ -382,10 +438,10 @@ impl From<PersistenceError> for FactError {
 /// [`MAX_FACT_CHARS`]. A long fact is refused and not cut: where to cut is
 /// a decision about meaning, and whoever wrote it should make it.
 pub fn fact_text(raw: &str) -> Result<String, FactError> {
-    if raw.chars().any(acts_on_a_terminal) {
+    if holds_what_is_not_seen(raw) {
         return Err(FactError::invalid(
-            "a fact is plain text: this one holds control characters or text-direction marks, \
-             which could change what a terminal shows; write it again without them",
+            "a fact is plain text: this one holds control characters or characters that are not \
+             seen, so it is not what a person would read; write it again without them",
         ));
     }
     let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -405,20 +461,23 @@ pub fn fact_text(raw: &str) -> Result<String, FactError> {
     Ok(text)
 }
 
-/// Whether a character could make a terminal show something other than the
-/// text it is part of: a control character that is not white space, such as
-/// the escape that starts a color code or a cursor move, or a Unicode mark
-/// that changes the direction text is drawn in.
+/// Whether a text says anything other than what a person sees when it is
+/// shown: an escape that starts a color code, a mark that changes the
+/// direction text is drawn in, or a character that draws nothing.
 ///
-/// A fact is read back in a terminal by the person checking what was
-/// saved, so one that holds any of these is refused by [`fact_text`].
-#[must_use]
-pub fn acts_on_a_terminal(c: char) -> bool {
-    (c.is_control() && !c.is_whitespace())
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
+/// A fact is read back by the person who checks what was saved, and by a
+/// model, which reads the characters that person does not see.
+fn holds_what_is_not_seen(text: &str) -> bool {
+    let safe = crate::approval::make_safe(text);
+    safe.chars().zip(text.chars()).any(|(shown, written)| {
+        shown != written && shown == char::REPLACEMENT_CHARACTER && !is_line_or_space(written)
+    })
+}
+
+/// The control characters that only part words, which tidying a fact makes
+/// spaces.
+fn is_line_or_space(c: char) -> bool {
+    c.is_control() && c.is_whitespace()
 }
 
 /// Tags as they are stored: lowercase, without duplicates, in order.
@@ -470,7 +529,7 @@ pub fn fact_tags(raw: &[String]) -> Result<Vec<String>, FactError> {
 }
 
 /// Whether two facts say the same thing, letter case aside.
-fn same_text(one: &str, other: &str) -> bool {
+pub(super) fn same_text(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 
@@ -786,13 +845,19 @@ pub fn facts_for_prompt(
 
 /// The columns of a fact, in the order [`parse_fact`] reads them.
 const FACT_COLUMNS: &str = "id, project, content, origin, session, turn, created_at, updated_at, \
-                            updated_by, revision";
+                            updated_by, revision, app";
 
-fn unreadable(error: impl fmt::Display) -> PersistenceError {
+/// The columns of a line of history, in the order [`parse_event`] reads
+/// them. The application is added by whoever asks: the session database,
+/// where facts were kept before, has no such column.
+pub(super) const EVENT_COLUMNS: &str = "project, action, content, tags, origin, session, turn, \
+                                        revision, created_at";
+
+pub(super) fn unreadable(error: impl fmt::Display) -> PersistenceError {
     PersistenceError::deserialization_failed(error.to_string())
 }
 
-fn parse_fact(row: &libsql::Row, tags: Vec<String>) -> Result<Fact, PersistenceError> {
+pub(super) fn parse_fact(row: &libsql::Row, tags: Vec<String>) -> Result<Fact, PersistenceError> {
     let id: String = row.get(0).map_err(unreadable)?;
     let origin: Option<String> = row.get(3).map_err(unreadable)?;
     let turn: Option<i64> = row.get(5).map_err(unreadable)?;
@@ -808,6 +873,7 @@ fn parse_fact(row: &libsql::Row, tags: Vec<String>) -> Result<Fact, PersistenceE
                 .as_deref()
                 .and_then(FactOrigin::parse)
                 .unwrap_or(FactOrigin::Model),
+            app: row.get(10).map_err(unreadable)?,
             session: row.get(4).map_err(unreadable)?,
             turn: turn.and_then(|turn| u32::try_from(turn).ok()),
         },
@@ -821,7 +887,7 @@ fn parse_fact(row: &libsql::Row, tags: Vec<String>) -> Result<Fact, PersistenceE
 async fn tags_of(conn: &Connection, id: &str) -> Result<Vec<String>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag",
+            "SELECT tag FROM fact_tags WHERE fact_id = ?1 ORDER BY tag",
             [id.to_string()],
         )
         .await
@@ -841,9 +907,9 @@ async fn tags_of(conn: &Connection, id: &str) -> Result<Vec<String>, Persistence
 pub async fn list_facts(conn: &Connection, project: &str) -> Result<Vec<Fact>, PersistenceError> {
     let mut rows = conn
         .query(
-            // In the order they were saved. The row number says so exactly,
-            // where two IDs made in one millisecond may not.
-            &format!("SELECT {FACT_COLUMNS} FROM memories WHERE project = ?1 ORDER BY rowid"),
+            // In the order they were saved, which the IDs of two processes
+            // with clocks of their own do not say.
+            &format!("SELECT {FACT_COLUMNS} FROM facts WHERE project = ?1 ORDER BY seq"),
             [project.to_string()],
         )
         .await
@@ -867,8 +933,7 @@ pub async fn list_fact_projects(
 ) -> Result<Vec<(String, usize)>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT project, COUNT(*) FROM memories WHERE project IS NOT NULL
-             GROUP BY project ORDER BY project",
+            "SELECT project, COUNT(*) FROM facts GROUP BY project ORDER BY project",
             (),
         )
         .await
@@ -882,43 +947,17 @@ pub async fn list_fact_projects(
     Ok(projects)
 }
 
-/// The turn a session is in: one more than the user messages it has kept.
-///
-/// A chat keeps a turn's messages when the turn ends, so while a turn is
-/// running the session holds the turns before it. A row that stands for a
-/// summary of earlier messages is not a turn.
-async fn turn_of(conn: &Connection, session: &str) -> Result<Option<u32>, PersistenceError> {
-    let mut rows = conn
-        .query(
-            "SELECT COUNT(m.id) FROM sessions s
-             LEFT JOIN messages m ON m.conversation_id = s.conversation_id
-                  AND m.role = 'user' AND m.elided_prefix IS NULL
-             WHERE s.name = ?1 GROUP BY s.name",
-            [session.to_string()],
-        )
-        .await
-        .map_err(failed("fact_turn"))?;
-    let Some(row) = rows.next().await.map_err(failed("fact_turn"))? else {
-        return Ok(None);
-    };
-    let kept: i64 = row.get(0).map_err(unreadable)?;
-    Ok(u32::try_from(kept.saturating_add(1)).ok())
-}
-
-async fn replace_tags(
+pub(super) async fn replace_tags(
     conn: &Connection,
     id: &str,
     tags: &[String],
 ) -> Result<(), PersistenceError> {
-    conn.execute(
-        "DELETE FROM memory_tags WHERE memory_id = ?1",
-        [id.to_string()],
-    )
-    .await
-    .map_err(failed("fact_tags"))?;
+    conn.execute("DELETE FROM fact_tags WHERE fact_id = ?1", [id.to_string()])
+        .await
+        .map_err(failed("fact_tags"))?;
     for tag in tags {
         conn.execute(
-            "INSERT OR IGNORE INTO memory_tags (memory_id, tag) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO fact_tags (fact_id, tag) VALUES (?1, ?2)",
             [id.to_string(), tag.clone()],
         )
         .await
@@ -927,37 +966,64 @@ async fn replace_tags(
     Ok(())
 }
 
-/// The agent a fact is filed under: the agent of the session it is saved
-/// from, and a new one for a fact saved outside any session.
-///
-/// The `memories` table is keyed by agent for embedders that keep an
-/// agent's own memories there. A project's fact is found by its project,
-/// and carries an agent so that both kinds of row are whole.
-async fn author_agent(conn: &Connection, author: &FactAuthor) -> Result<String, PersistenceError> {
-    if let Some(session) = &author.session {
-        let mut rows = conn
-            .query(
-                "SELECT agent_id FROM sessions WHERE name = ?1",
-                [session.clone()],
-            )
-            .await
-            .map_err(failed("fact_agent"))?;
-        if let Some(row) = rows.next().await.map_err(failed("fact_agent"))? {
-            return row.get(0).map_err(unreadable);
-        }
-    }
-    Ok(AgentId::new().to_string())
+/// Writes a fact's row, as it stands.
+pub(super) async fn insert_fact(conn: &Connection, fact: &Fact) -> Result<(), PersistenceError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO facts ({FACT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        ),
+        libsql::params![
+            fact.id.to_string(),
+            fact.project.clone(),
+            fact.content.clone(),
+            fact.source.origin.as_str(),
+            fact.source.session.clone(),
+            fact.source.turn.map(i64::from),
+            fact.created_at.clone(),
+            fact.updated_at.clone(),
+            fact.updated_by.map(FactOrigin::as_str),
+            i64::from(fact.revision),
+            fact.source.app.clone(),
+        ],
+    )
+    .await
+    .map_err(failed("save_fact"))?;
+    replace_tags(conn, &fact.id.to_string(), &fact.tags).await
 }
 
-/// The turn an author's session is in, when the author is in one.
-async fn author_turn(
-    conn: &Connection,
-    author: &FactAuthor,
-) -> Result<Option<u32>, PersistenceError> {
-    match &author.session {
-        Some(session) => turn_of(conn, session).await,
-        None => Ok(None),
+/// Writes what a fact reads now over what it read before.
+pub(super) async fn overwrite_fact(conn: &Connection, fact: &Fact) -> Result<(), PersistenceError> {
+    conn.execute(
+        "UPDATE facts SET content = ?2, updated_at = ?3, updated_by = ?4, revision = ?5
+         WHERE id = ?1",
+        libsql::params![
+            fact.id.to_string(),
+            fact.content.clone(),
+            fact.updated_at.clone(),
+            fact.updated_by.map(FactOrigin::as_str),
+            i64::from(fact.revision),
+        ],
+    )
+    .await
+    .map_err(failed("update_fact"))?;
+    replace_tags(conn, &fact.id.to_string(), &fact.tags).await
+}
+
+/// Takes a fact's row and its tags away. Its history stays.
+///
+/// The tags are removed here and not left to a cascade, which SQLite
+/// applies only where foreign keys are switched on.
+pub(super) async fn delete_fact(conn: &Connection, id: &str) -> Result<(), PersistenceError> {
+    for statement in [
+        "DELETE FROM fact_tags WHERE fact_id = ?1",
+        "DELETE FROM facts WHERE id = ?1",
+    ] {
+        conn.execute(statement, [id.to_string()])
+            .await
+            .map_err(failed("forget_fact"))?;
     }
+    Ok(())
 }
 
 /// Adds a line to a fact's history. `fact` is the fact as the change left
@@ -967,27 +1033,59 @@ async fn record_change(
     fact: &Fact,
     action: FactAction,
     author: &FactAuthor,
-    turn: Option<u32>,
     now: EventTime,
 ) -> Result<(), PersistenceError> {
-    let tags = serde_json::to_string(&fact.tags)
+    let kept = action != FactAction::Erased;
+    let event = FactEvent {
+        id: MemoryChangeId::new(),
+        fact: fact.id.clone(),
+        project: fact.project.clone(),
+        action,
+        content: kept.then(|| fact.content.clone()),
+        tags: if kept { fact.tags.clone() } else { Vec::new() },
+        by: author.origin,
+        app: author.app.clone(),
+        session: author.session.clone(),
+        turn: author.turn,
+        revision: fact.revision,
+        at: now.to_sql(),
+    };
+    insert_event(conn, &event, false).await
+}
+
+/// Adds a line of history. `imported` says that it was made in a session
+/// database, where facts were kept before.
+pub(super) async fn insert_event(
+    conn: &Connection,
+    event: &FactEvent,
+    imported: bool,
+) -> Result<(), PersistenceError> {
+    // A line without a text has no tags to speak of either.
+    let tags = event
+        .content
+        .is_some()
+        .then(|| serde_json::to_string(&event.tags))
+        .transpose()
         .map_err(|e| PersistenceError::serialization_failed(e.to_string()))?;
     conn.execute(
-        "INSERT INTO memory_changes (id, memory_id, project, action, content, tags, origin,
-                                     session, turn, revision, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        &format!(
+            "INSERT OR IGNORE INTO fact_changes (id, fact_id, {EVENT_COLUMNS}, app, imported)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        ),
         libsql::params![
-            MemoryChangeId::new().to_string(),
-            fact.id.to_string(),
-            fact.project.clone(),
-            action.as_str(),
-            (action != FactAction::Erased).then(|| fact.content.clone()),
-            (action != FactAction::Erased).then_some(tags),
-            author.origin.as_str(),
-            author.session.clone(),
-            turn.map(i64::from),
-            i64::from(fact.revision),
-            now.to_sql(),
+            event.id.to_string(),
+            event.fact.to_string(),
+            event.project.clone(),
+            event.action.as_str(),
+            event.content.clone(),
+            tags,
+            event.by.as_str(),
+            event.session.clone(),
+            event.turn.map(i64::from),
+            i64::from(event.revision),
+            event.at.clone(),
+            event.app.clone(),
+            i64::from(imported),
         ],
     )
     .await
@@ -995,7 +1093,7 @@ async fn record_change(
     Ok(())
 }
 
-fn parse_event(row: &libsql::Row) -> Result<FactEvent, PersistenceError> {
+pub(super) fn parse_event(row: &libsql::Row) -> Result<FactEvent, PersistenceError> {
     let id: String = row.get(0).map_err(unreadable)?;
     let fact: String = row.get(1).map_err(unreadable)?;
     let action: String = row.get(3).map_err(unreadable)?;
@@ -1018,6 +1116,7 @@ fn parse_event(row: &libsql::Row) -> Result<FactEvent, PersistenceError> {
             .unwrap_or_default(),
         by: FactOrigin::parse(&origin)
             .ok_or_else(|| unreadable(format!("unknown fact origin '{origin}'")))?,
+        app: row.get(11).map_err(unreadable)?,
         session: row.get(7).map_err(unreadable)?,
         turn: turn.and_then(|turn| u32::try_from(turn).ok()),
         revision: u32::try_from(revision).unwrap_or(1),
@@ -1037,9 +1136,10 @@ pub async fn list_fact_events(
 ) -> Result<Vec<FactEvent>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT id, memory_id, project, action, content, tags, origin, session, turn,
-                    revision, created_at
-             FROM memory_changes WHERE project = ?1 ORDER BY rowid",
+            &format!(
+                "SELECT id, fact_id, {EVENT_COLUMNS}, app FROM fact_changes
+                 WHERE project = ?1 ORDER BY seq"
+            ),
             [project.to_string()],
         )
         .await
@@ -1058,7 +1158,7 @@ pub async fn list_fact_events(
 /// should not sit there readable, least of all one that was erased because
 /// it held a secret. The setting belongs to the connection and stays on for
 /// it: later deletes on it cost one more write each.
-async fn overwrite_what_is_removed(conn: &Connection) -> Result<(), PersistenceError> {
+pub(super) async fn overwrite_what_is_removed(conn: &Connection) -> Result<(), PersistenceError> {
     let mut answer = conn
         .query("PRAGMA secure_delete = ON", ())
         .await
@@ -1079,7 +1179,7 @@ async fn overwrite_what_is_removed(conn: &Connection) -> Result<(), PersistenceE
 /// As much as can be done at once: another process reading the database
 /// can hold part of the log back, and it is emptied when that process is
 /// done. A failure here is not a failure of the erase, which is committed.
-async fn empty_the_log(conn: &Connection) {
+pub(super) async fn empty_the_log(conn: &Connection) {
     match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
         Ok(mut answer) => while let Ok(Some(_)) = answer.next().await {},
         Err(error) => tracing::debug!(%error, "the write-ahead log was not emptied"),
@@ -1126,8 +1226,6 @@ pub async fn save_fact(
         });
     }
 
-    let turn = author_turn(&work, &new.author).await?;
-    let agent = author_agent(&work, &new.author).await?;
     let fact = Fact {
         id: MemoryId::new(),
         project: new.project.clone(),
@@ -1135,33 +1233,17 @@ pub async fn save_fact(
         tags,
         source: FactSource {
             origin: new.author.origin,
+            app: new.author.app.clone(),
             session: new.author.session.clone(),
-            turn,
+            turn: new.author.turn,
         },
         created_at: now.to_sql(),
         updated_at: None,
         updated_by: None,
         revision: 1,
     };
-    work.execute(
-        "INSERT INTO memories (id, agent_id, content, created_at, project, origin, session, turn,
-                               revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-        libsql::params![
-            fact.id.to_string(),
-            agent,
-            fact.content.clone(),
-            fact.created_at.clone(),
-            fact.project.clone(),
-            fact.source.origin.as_str(),
-            fact.source.session.clone(),
-            fact.source.turn.map(i64::from),
-        ],
-    )
-    .await
-    .map_err(failed("save_fact"))?;
-    replace_tags(&work, &fact.id.to_string(), &fact.tags).await?;
-    record_change(&work, &fact, FactAction::Saved, &new.author, turn, now).await?;
+    insert_fact(&work, &fact).await?;
+    record_change(&work, &fact, FactAction::Saved, &new.author, now).await?;
     work.commit().await.map_err(failed("save_fact"))?;
 
     Ok(SavedFact {
@@ -1186,6 +1268,7 @@ pub async fn update_fact(
     project: &str,
     reference: &str,
     change: &FactChange,
+    expected_revision: Option<u32>,
     author: &FactAuthor,
     now: EventTime,
 ) -> Result<Fact, FactError> {
@@ -1205,6 +1288,7 @@ pub async fn update_fact(
 
     let held = list_facts(&work, project).await?;
     let current = find_fact(&held, reference)?;
+    unchanged_since(current, expected_revision)?;
     let content = content.unwrap_or_else(|| current.content.clone());
     let tags = tags.unwrap_or_else(|| current.tags.clone());
     if content == current.content && tags == current.tags {
@@ -1228,25 +1312,24 @@ pub async fn update_fact(
         revision: current.revision.saturating_add(1),
         ..current.clone()
     };
-    work.execute(
-        "UPDATE memories SET content = ?2, updated_at = ?3, updated_by = ?4, revision = ?5
-         WHERE id = ?1",
-        libsql::params![
-            updated.id.to_string(),
-            updated.content.clone(),
-            updated.updated_at.clone(),
-            author.origin.as_str(),
-            i64::from(updated.revision),
-        ],
-    )
-    .await
-    .map_err(failed("update_fact"))?;
-    replace_tags(&work, &updated.id.to_string(), &updated.tags).await?;
-    let turn = author_turn(&work, author).await?;
-    record_change(&work, &updated, FactAction::Updated, author, turn, now).await?;
+    overwrite_fact(&work, &updated).await?;
+    record_change(&work, &updated, FactAction::Updated, author, now).await?;
     work.commit().await.map_err(failed("update_fact"))?;
 
     Ok(updated)
+}
+
+/// Refuses a change that was made from an earlier wording of `fact`.
+///
+/// Asked inside the transaction that makes the change, so nothing can come
+/// between the question and the write.
+fn unchanged_since(fact: &Fact, expected_revision: Option<u32>) -> Result<(), FactError> {
+    match expected_revision {
+        Some(expected) if expected != fact.revision => Err(FactError::ChangedSince {
+            now: Box::new(fact.clone()),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Removes a fact, stamped `now`, and returns it as it last read.
@@ -1263,6 +1346,7 @@ pub async fn forget_fact(
     conn: &Connection,
     project: &str,
     reference: &str,
+    expected_revision: Option<u32>,
     author: &FactAuthor,
     now: EventTime,
 ) -> Result<Fact, FactError> {
@@ -1274,21 +1358,9 @@ pub async fn forget_fact(
 
     let held = list_facts(&work, project).await?;
     let fact = find_fact(&held, reference)?.clone();
-    let id = fact.id.to_string();
-    // The tags and relations name the fact by its ID. They are removed here
-    // and not left to a cascade, which SQLite applies only where foreign
-    // keys are switched on.
-    for statement in [
-        "DELETE FROM memory_tags WHERE memory_id = ?1",
-        "DELETE FROM memory_relations WHERE source_id = ?1 OR target_id = ?1",
-        "DELETE FROM memories WHERE id = ?1",
-    ] {
-        work.execute(statement, [id.clone()])
-            .await
-            .map_err(failed("forget_fact"))?;
-    }
-    let turn = author_turn(&work, author).await?;
-    record_change(&work, &fact, FactAction::Forgotten, author, turn, now).await?;
+    unchanged_since(&fact, expected_revision)?;
+    delete_fact(&work, &fact.id.to_string()).await?;
+    record_change(&work, &fact, FactAction::Forgotten, author, now).await?;
     work.commit().await.map_err(failed("forget_fact"))?;
 
     Ok(fact)
@@ -1315,6 +1387,7 @@ pub async fn erase_fact_history(
     conn: &Connection,
     project: &str,
     reference: &str,
+    author: &FactAuthor,
     now: EventTime,
 ) -> Result<usize, FactError> {
     overwrite_what_is_removed(conn).await?;
@@ -1343,6 +1416,7 @@ pub async fn erase_fact_history(
                 tags: event.tags.clone(),
                 source: FactSource {
                     origin: event.by,
+                    app: event.app.clone(),
                     session: event.session.clone(),
                     turn: event.turn,
                 },
@@ -1357,22 +1431,18 @@ pub async fn erase_fact_history(
 
     let erased = work
         .execute(
-            "UPDATE memory_changes SET content = NULL, tags = NULL
-             WHERE memory_id = ?1 AND content IS NOT NULL",
+            "UPDATE fact_changes SET content = NULL, tags = NULL
+             WHERE fact_id = ?1 AND content IS NOT NULL",
             [fact.id.to_string()],
         )
         .await
         .map_err(failed("erase_fact_history"))?;
     if erased > 0 {
-        record_change(
-            &work,
-            &fact,
-            FactAction::Erased,
-            &FactAuthor::person(),
-            None,
-            now,
-        )
-        .await?;
+        record_change(&work, &fact, FactAction::Erased, author, now).await?;
+        // The text may also be where facts were kept before. Said here, in
+        // the transaction that erases it, so that a stop in between leaves
+        // the rest to be done and not forgotten.
+        super::fact_file::note_unfinished_erase(&work, &fact.id).await?;
     }
     work.commit().await.map_err(failed("erase_fact_history"))?;
     if erased > 0 {
@@ -1385,8 +1455,7 @@ pub async fn erase_fact_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::persistence::{connect, create_session, PersistenceConfig};
-    use crate::messages::Message;
+    use crate::memory::fact_file::{self, FactStoreConfig};
 
     fn at(time: &str) -> EventTime {
         EventTime::parse_rfc3339(time).expect("a valid time")
@@ -1400,6 +1469,7 @@ mod tests {
             tags: tags.iter().map(ToString::to_string).collect(),
             source: FactSource {
                 origin: FactOrigin::Model,
+                app: None,
                 session: Some("api".to_string()),
                 turn: Some(1),
             },
@@ -1415,10 +1485,7 @@ mod tests {
             project: "/work/api".to_string(),
             content: content.to_string(),
             tags: tags.iter().map(ToString::to_string).collect(),
-            author: FactAuthor {
-                origin: FactOrigin::Model,
-                session: None,
-            },
+            author: FactAuthor::model("api"),
         }
     }
 
@@ -1731,33 +1798,17 @@ mod tests {
             .ends_with("(1 older fact is saved and not shown here.)"));
     }
 
-    async fn database() -> (libsql::Database, Connection) {
-        connect(&PersistenceConfig::in_memory())
+    async fn database() -> Connection {
+        fact_file::open(&FactStoreConfig::in_memory())
             .await
-            .expect("an in-memory database opens")
+            .expect("a store in memory opens")
     }
 
     #[tokio::test]
     async fn a_saved_fact_reads_back_with_where_it_came_from() {
-        let (_db, conn) = database().await;
-        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
-            .await
-            .unwrap();
-        // Two turns the session has kept, so the fact is saved in the third.
-        for text in ["first", "second"] {
-            crate::memory::persistence::save_message(&conn, &conversation, &Message::user(text))
-                .await
-                .unwrap();
-            crate::memory::persistence::save_message(
-                &conn,
-                &conversation,
-                &Message::assistant("ok"),
-            )
-            .await
-            .unwrap();
-        }
+        let conn = database().await;
         let mut new = new_fact("Tests need  cargo nextest.", &["Testing"]);
-        new.author = FactAuthor::model("api");
+        new.author = FactAuthor::model("api").in_app("desk").at_turn(Some(3));
 
         let saved = save_fact(&conn, &new, at("2026-12-25T21:00:00Z"))
             .await
@@ -1770,6 +1821,7 @@ mod tests {
             saved.fact.source,
             FactSource {
                 origin: FactOrigin::Model,
+                app: Some("desk".to_string()),
                 session: Some("api".to_string()),
                 turn: Some(3),
             }
@@ -1841,7 +1893,7 @@ mod tests {
 
     #[tokio::test]
     async fn saving_what_is_already_saved_writes_nothing() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let first = save_fact(
             &conn,
             &new_fact("Tests need nextest", &[]),
@@ -1865,7 +1917,7 @@ mod tests {
 
     #[tokio::test]
     async fn facts_belong_to_their_project() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
             .await
@@ -1888,6 +1940,7 @@ mod tests {
             &conn,
             "/work/api",
             &other.fact.handle(),
+            None,
             &FactAuthor::person(),
             now,
         )
@@ -1898,7 +1951,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_fact_says_when_and_by_whom_and_counts_the_change() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let saved = save_fact(
             &conn,
             &new_fact("Tests need cargo test", &["testing"]),
@@ -1916,6 +1969,7 @@ mod tests {
                 content: Some("Tests need cargo nextest".to_string()),
                 tags: None,
             },
+            None,
             &FactAuthor::person(),
             at("2026-12-26T08:30:00Z"),
         )
@@ -1936,7 +1990,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_that_changes_nothing_is_not_a_revision() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let saved = save_fact(
             &conn,
             &new_fact("Tests need nextest", &["testing"]),
@@ -1955,6 +2009,7 @@ mod tests {
             "/work/api",
             &saved.handle(),
             &same,
+            None,
             &FactAuthor::model("api"),
             at("2026-12-26T08:30:00Z"),
         )
@@ -1967,6 +2022,7 @@ mod tests {
             "/work/api",
             &saved.handle(),
             &FactChange::default(),
+            None,
             &FactAuthor::model("api"),
             at("2026-12-26T08:30:00Z"),
         )
@@ -1980,7 +2036,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fact_cannot_be_changed_into_a_copy_of_another() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let one = save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
             .await
@@ -1999,6 +2055,7 @@ mod tests {
                 content: Some("tests need nextest".to_string()),
                 tags: None,
             },
+            None,
             &FactAuthor::model("api"),
             now,
         )
@@ -2010,7 +2067,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_forgotten_fact_is_gone_with_its_tags() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let saved = save_fact(&conn, &new_fact("Tests need nextest", &["testing"]), now)
             .await
@@ -2018,33 +2075,30 @@ mod tests {
             .fact;
 
         let person = FactAuthor::person();
-        let forgotten = forget_fact(&conn, "/work/api", &saved.handle(), &person, now)
+        let forgotten = forget_fact(&conn, "/work/api", &saved.handle(), None, &person, now)
             .await
             .expect("the fact is forgotten");
 
         assert_eq!(forgotten, saved);
         assert!(list_facts(&conn, "/work/api").await.unwrap().is_empty());
         let mut tags = conn
-            .query("SELECT COUNT(*) FROM memory_tags", ())
+            .query("SELECT COUNT(*) FROM fact_tags", ())
             .await
             .unwrap();
         let left: i64 = tags.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(left, 0);
         // Forgetting it again finds nothing to forget.
         assert!(matches!(
-            forget_fact(&conn, "/work/api", &saved.handle(), &person, now).await,
+            forget_fact(&conn, "/work/api", &saved.handle(), None, &person, now).await,
             Err(FactError::NotFound { .. })
         ));
     }
 
     #[tokio::test]
     async fn every_change_to_a_fact_is_kept_with_what_it_said() {
-        let (_db, conn) = database().await;
-        create_session(&conn, "api", &AgentId::new(), None, None)
-            .await
-            .unwrap();
+        let conn = database().await;
         let mut new = new_fact("Deploys go out on Fridays", &["release"]);
-        new.author = FactAuthor::model("api");
+        new.author = FactAuthor::model("api").in_app("desk").at_turn(Some(1));
         let saved = save_fact(&conn, &new, at("2026-12-25T21:00:00Z"))
             .await
             .unwrap()
@@ -2057,6 +2111,7 @@ mod tests {
                 content: Some("Deploys go out on Tuesdays".to_string()),
                 tags: None,
             },
+            None,
             &FactAuthor::model("api"),
             at("2026-12-26T08:30:00Z"),
         )
@@ -2066,6 +2121,7 @@ mod tests {
             &conn,
             "/work/api",
             &saved.handle(),
+            None,
             &FactAuthor::person(),
             at("2026-12-27T10:00:00Z"),
         )
@@ -2103,6 +2159,7 @@ mod tests {
         );
         assert!(events.iter().all(|e| e.fact == saved.id));
         assert_eq!(events[0].session.as_deref(), Some("api"));
+        assert_eq!(events[0].app.as_deref(), Some("desk"));
         assert_eq!(events[0].turn, Some(1));
         assert_eq!(events[0].tags, ["release"]);
         assert_eq!(events[1].at, "2026-12-26 08:30:00");
@@ -2113,7 +2170,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_writes_nothing_adds_no_line_to_the_history() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let saved = save_fact(&conn, &new_fact("Tests need nextest", &[]), now)
             .await
@@ -2131,6 +2188,7 @@ mod tests {
                 content: Some("Tests need nextest".to_string()),
                 tags: None,
             },
+            None,
             &FactAuthor::person(),
             now,
         )
@@ -2143,7 +2201,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_person_can_have_a_forgotten_facts_text_erased() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let person = FactAuthor::person();
         let secret = save_fact(&conn, &new_fact("The token is hunter2", &["auth"]), now)
@@ -2156,18 +2214,19 @@ mod tests {
             .fact;
 
         // Not while it is still in use.
-        let early = erase_fact_history(&conn, "/work/api", &secret.handle(), now)
+        let early = erase_fact_history(&conn, "/work/api", &secret.handle(), &person, now)
             .await
             .unwrap_err();
         assert!(early.to_string().contains("forget it first"), "{early}");
 
-        forget_fact(&conn, "/work/api", &secret.handle(), &person, now)
+        forget_fact(&conn, "/work/api", &secret.handle(), None, &person, now)
             .await
             .unwrap();
         let erased = erase_fact_history(
             &conn,
             "/work/api",
             &secret.handle(),
+            &person,
             at("2026-12-25T21:05:00Z"),
         )
         .await
@@ -2186,8 +2245,8 @@ mod tests {
         // Nothing of it is left anywhere in the database.
         let mut rows = conn
             .query(
-                "SELECT (SELECT COUNT(*) FROM memories WHERE content LIKE '%hunter2%')
-                      + (SELECT COUNT(*) FROM memory_changes WHERE content LIKE '%hunter2%')",
+                "SELECT (SELECT COUNT(*) FROM facts WHERE content LIKE '%hunter2%')
+                      + (SELECT COUNT(*) FROM fact_changes WHERE content LIKE '%hunter2%')",
                 (),
             )
             .await
@@ -2199,7 +2258,7 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e.fact == other.id && e.content.is_some()));
-        let again = erase_fact_history(&conn, "/work/api", &secret.handle(), now)
+        let again = erase_fact_history(&conn, "/work/api", &secret.handle(), &person, now)
             .await
             .unwrap();
         assert_eq!(again, 0);
@@ -2207,7 +2266,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_project_refuses_another_fact_until_one_is_forgotten() {
-        let (_db, conn) = database().await;
+        let conn = database().await;
         let now = at("2026-12-25T21:00:00Z");
         let mut first = None;
         for n in 0..MAX_FACTS_PER_PROJECT {
@@ -2235,6 +2294,7 @@ mod tests {
             &conn,
             "/work/api",
             &first.unwrap().handle(),
+            None,
             &FactAuthor::person(),
             now,
         )
@@ -2249,14 +2309,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_memory_saved_through_the_older_api_is_not_a_projects_fact() {
-        let (_db, conn) = database().await;
-        let memory = crate::memory::Memory::new(AgentId::new(), "an embedder's own memory");
-        crate::memory::persistence::save_memory(&conn, &memory)
+    async fn a_change_decided_on_what_a_fact_no_longer_says_is_refused() {
+        let conn = database().await;
+        let now = at("2026-12-25T21:00:00Z");
+        let saved = save_fact(&conn, &new_fact("Deploys go out on Fridays", &[]), now)
             .await
-            .unwrap();
+            .unwrap()
+            .fact;
+        let id = saved.handle();
+        let person = FactAuthor::person();
+        let to = |text: &str| FactChange {
+            content: Some(text.to_string()),
+            tags: None,
+        };
 
-        assert!(list_fact_projects(&conn).await.unwrap().is_empty());
-        assert!(list_facts(&conn, "").await.unwrap().is_empty());
+        // Both decided while the fact was at its first revision.
+        let first = update_fact(
+            &conn,
+            "/work/api",
+            &id,
+            &to("Deploys go out on Tuesdays"),
+            Some(1),
+            &person,
+            now,
+        )
+        .await
+        .expect("nobody changed it before");
+        let second = update_fact(
+            &conn,
+            "/work/api",
+            &id,
+            &to("Deploys go out on Mondays"),
+            Some(1),
+            &person,
+            now,
+        )
+        .await
+        .unwrap_err();
+        let forgotten = forget_fact(&conn, "/work/api", &id, Some(1), &person, now)
+            .await
+            .unwrap_err();
+
+        // The refusal carries what the fact says, so that whoever asked can
+        // decide again without another question.
+        assert!(
+            matches!(&second, FactError::ChangedSince { now } if **now == first),
+            "{second:?}"
+        );
+        assert!(second.to_string().contains("Tuesdays"), "{second}");
+        assert_eq!(forgotten, second);
+        assert_eq!(list_facts(&conn, "/work/api").await.unwrap(), [first]);
+        assert_eq!(list_fact_events(&conn, "/work/api").await.unwrap().len(), 2);
+
+        // Decided on what it says now, both go through.
+        forget_fact(&conn, "/work/api", &id, Some(2), &person, now)
+            .await
+            .expect("the fact is as expected");
     }
 }

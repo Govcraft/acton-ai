@@ -91,6 +91,7 @@ These are held back:
 | A `chatgpt` provider with a `base_url` | Send your saved sign-in to that address |
 | `[telemetry] otlp_endpoint` that isn't this machine | Send a record of each run to the address |
 | A path that leaves the folder, links followed: `[audit] path`, `[cli] record`, `[persistence] db_path`, `[checkpoint] db_path`, `[budget] ledger`, `[introspection] socket_path`, `[skills] paths`, and a job's `system_prompt_file`, `output_schema` and `proposal_tools` | Write there, or read from there and send it to the model |
+| `[persistence] memory_path`, wherever it points | Tell the model facts you never saved |
 | `[introspection] socket_mode` with bits for anyone but you | Let other accounts on the machine pause and resume your runs |
 | A key this version doesn't know | Nothing yet, so it is held until you have seen it |
 
@@ -454,7 +455,7 @@ acton-ai settings unset temperature     # back to the default
 
 ## Project memory
 
-A chat keeps facts about the project it is started in, and every later chat there is told them. A fact is one sentence worth knowing next time, such as "Tests need cargo nextest". The model saves one with the `memory_save` tool, looks one up with `memory_search`, corrects one with `memory_update` and removes one with `memory_forget`. Facts live in the sessions database, next to the chats.
+A chat keeps facts about the project it is started in, and every later chat there is told them. A fact is one sentence worth knowing next time, such as "Tests need cargo nextest". The model saves one with the `memory_save` tool, looks one up with `memory_search`, corrects one with `memory_update` and removes one with `memory_forget`. Facts live in a file of their own, `project-memory.db`, which other applications of yours can share. See [Where facts are kept](#where-facts-are-kept).
 
 ```bash
 acton-ai chat                      # "Remember that we cut releases on Tuesdays."
@@ -473,14 +474,31 @@ acton-ai memory export -o memory.json
 **What you control.**
 
 - Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says before it is forgotten, or its old and new text before it is corrected. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
-- `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that was changed says when and by whom.
+- `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that another application saved says which, such as `model api:3 in acton-ai-desktop`. A fact that was changed says when and by whom.
 - Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach a chat transcript in which the same words were typed.
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
 - `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
 
-**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character or a text-direction mark in it is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. When the model saves what a fact already says in other words ("We always test with cargo nextest" beside "The user always tests with cargo nextest"), nothing is saved and it is shown the fact that is there, to correct if the new wording is better. Only a rewording counts: the same words of substance in the same order, with little added. A fact that replaces a word, turns two around ("spaces over tabs"), or differs in a number or a "not" is a different fact and is saved. `memory add` saves what you type as you typed it. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
+**What a fact may be.** One line of plain text, at most 400 characters, with up to five tags. A fact with a control character, a text-direction mark or a character that draws nothing is refused, so what `memory list` prints is what was saved. A project holds at most 200 facts; forget one to save another. Saving a fact that is already saved changes nothing. When the model saves what a fact already says in other words ("We always test with cargo nextest" beside "The user always tests with cargo nextest"), nothing is saved and it is shown the fact that is there, to correct if the new wording is better. Only a rewording counts: the same words of substance in the same order, with little added. A fact that replaces a word, turns two around ("spaces over tabs"), or differs in a number or a "not" is a different fact and is saved. `memory add` saves what you type as you typed it. Facts belong to one project, the same one the [project's chat](#chat) belongs to, and there are no facts for all projects: write what is true everywhere in `~/.agents/AGENTS.md`, which you edit yourself. Search matches words in the text and tags, not meaning.
 
 **Jobs and evals.** `run-job` and `eval` are told no facts, so a run doesn't change with what has been saved. Pass `--memory` to tell a job the project's facts. It can read them and has no tool to change them, and a [run record](#record-a-run) names the facts and a hash of their text under `meta.settings.memory`.
+
+### Where facts are kept
+
+In `project-memory.db`, beside the sessions database: `~/.local/share/acton-ai/` on Linux, or beside the file you named with `--config`, or beside `[persistence] db_path`. To keep it somewhere else:
+
+```toml
+[persistence]
+memory_path = "~/notes/project-memory.db"
+```
+
+An application built on Acton AI finds the same file from the same configuration, so a fact you save in one is there in the other. It is read when a chat starts. Two programs that write at the same time wait for each other, and nothing either saves is lost.
+
+Up to 0.43, facts were in the sessions database. They are copied with their whole history the first time this version uses memory. The old copy stays where it is, for a 0.43 that still uses it. What such a version saves, corrects or forgets there later is brought over the next time memory is used here. If the same fact was changed in both places, it keeps what it says here, and the other text is a line in `memory log`. Nothing is copied back.
+
+`memory forget ID --erase` erases the text from the old copy too. If that database can't be reached at that moment, the command says so, and the text is erased there the next time memory is used.
+
+A project's own `acton-ai.toml` can't set `memory_path` without your agreement, wherever it points: the file could bring facts you never saved.
 
 `memory list --all` lists every project that has facts. Add `--json` to any `memory` command for JSON.
 
