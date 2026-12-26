@@ -425,7 +425,7 @@ impl What {
             (Self::AgentsMd, None) => Some(true.into()),
             (Self::ToolRounds, None) => Some(
                 i64::try_from(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
-                    .map_or_else(|_| toml::Value::Integer(i64::MAX), toml::Value::Integer),
+                    .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             _ => None,
         }
