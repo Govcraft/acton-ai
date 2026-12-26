@@ -411,8 +411,11 @@ enum Current {
 /// and a model that is given it reports it as today's. English only and
 /// narrow, like [`asks_for_newest`]: "news" alone is in too many names.
 fn asks_for_now(query: &str) -> Option<Current> {
-    const NEWS_WORDS: [&str; 3] = ["headlines", "headline", "breaking"];
-    const NEWS_PHRASES: [&str; 6] = [
+    const NEWS_WORDS: [&str; 1] = ["headlines"];
+    // Not "breaking" or "headline" alone: "breaking changes in tokio 2"
+    // and "css headline font" are not the news.
+    const NEWS_PHRASES: [&str; 7] = [
+        "breaking news",
         "latest news",
         "news today",
         "today's news",
@@ -1750,7 +1753,7 @@ mod tests {
         for news in [
             "top headlines",
             "Headlines today",
-            "breaking: storm",
+            "breaking news storm",
             "latest news on the election",
             "what is in the news",
             "today's news",
@@ -1771,6 +1774,9 @@ mod tests {
             "news aggregator in rust",
             "latest tokio version",
             "headliners at glastonbury 1997",
+            "breaking changes in tokio 2",
+            "axum 0.9 breaking change",
+            "css headline font",
         ] {
             assert_eq!(asks_for_now(neither), None, "{neither}");
         }

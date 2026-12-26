@@ -536,7 +536,7 @@ date is not a recent page: a page published last week can still name an
 older version.
 
 **News and today.** A search for the news ("headlines", "latest news",
-"breaking") or for today ("today", "tonight", "yesterday", "this week") is
+"breaking news") or for today ("today", "tonight", "yesterday", "this week") is
 limited to the last week unless the model set `recency` itself, because a
 service asked for today's headlines otherwise ranks last year's story of
 the same date first. For the news, Tavily's news index is asked, and a
