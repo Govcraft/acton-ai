@@ -8,6 +8,9 @@
 
 use unicode_width::UnicodeWidthChar;
 
+pub(crate) use crate::shell::output::printable;
+pub(crate) use crate::shell::{Color, Paint};
+
 /// What a piece of text is for. The painter turns it into colours, or into
 /// nothing when colours are off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,30 +53,6 @@ pub(crate) enum Tone {
     Name,
     /// Text a command printed, in the colours the command gave it.
     Shown(Paint),
-}
-
-/// One of a terminal's colours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Color {
-    /// A colour of the terminal's own palette. The first sixteen follow the
-    /// person's theme.
-    Indexed(u8),
-    /// A colour given as red, green and blue.
-    Rgb(u8, u8, u8),
-}
-
-/// How a command asked for a run of its text to look. This is all a command
-/// can ask of the chat's terminal: colours and a few ways to stress text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Paint {
-    pub ink: Option<Color>,
-    pub ground: Option<Color>,
-    pub bold: bool,
-    pub faint: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub inverse: bool,
-    pub struck: bool,
 }
 
 impl Paint {
@@ -342,28 +321,6 @@ pub(crate) fn width(text: &str) -> usize {
 
 fn width_of(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
-/// Text with nothing in it a terminal would act on.
-///
-/// What is shown here comes from the model and from tools, and a carriage
-/// return or an escape sequence in it could redraw a line to show a command
-/// other than the one that ran. Control characters and the Unicode
-/// direction overrides become U+FFFD; a tab becomes spaces, since its width
-/// depends on where it lands.
-pub(crate) fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\t' => out.push_str("    "),
-            c if c.is_control() => out.push(char::REPLACEMENT_CHARACTER),
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                out.push(char::REPLACEMENT_CHARACTER);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Shortens `text` to at most `max` columns, ending in an ellipsis when

@@ -177,6 +177,51 @@ What you can rely on:
 
 Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.
 
+### Let the person run a command
+
+A chat often lets the person run a command of their own from where they type, as `!git status` does in the CLI. `acton_ai::shell` runs it for any front end. Start one shell for each chat, and hand it what the person entered:
+
+```rust
+use acton_ai::shell::*;
+
+let shell = Shell::start(&mut runtime, ShellOptions::new().dir(workspace)).await;
+
+if let Some(command) = command_in(&entered) {
+    shell.send(RunCommand::new(command, &window)).await;
+}
+```
+
+The actor you name, here `window`, is sent a `CommandStarted`, a `CommandPrinted` for each batch of output, and one `CommandEnded`:
+
+```rust
+window.mutate_on::<CommandPrinted>(|actor, ctx| {
+    let printed = ctx.message();
+    actor.model.draw(&printed.lines, printed.partial.as_ref());
+    let shown = OutputShown { id: printed.id.clone() };
+    let shell = ctx.reply_envelope();
+    Reply::pending(async move { shell.send(shown).await })
+});
+window.mutate_on::<CommandEnded>(|actor, ctx| {
+    let conv = actor.model.conv.clone();
+    let note = ctx.message().note.clone();
+    Reply::pending(async move {
+        if let Some(note) = note {
+            conv.note(note).await;
+        }
+    })
+});
+```
+
+What you can rely on:
+
+- **One end for each command.** Every `RunCommand` gets exactly one `CommandEnded`, last. A command that could not start gets only that. One sent while another runs ends as `Ending::Busy`, under its own id, and the first runs on.
+- **Output is data.** Lines are text with colours. No other instruction the command wrote for a terminal is passed on.
+- **You set the pace.** The next batch is sent when you answer `OutputShown`. A command that prints without end is slowed to that.
+- **It never outlives its front end.** `StopCommand`, the end of the actor you named and the end of the shell each stop the command and everything it started.
+- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model.
+
+The command runs as the person, outside the sandbox and without approval. Send `RunCommand` only for what they entered, never for text a model or a tool wrote. It gets your application's environment: an app started from the Dock on macOS can have a shorter `PATH` than a terminal does.
+
 ---
 
 ## History management

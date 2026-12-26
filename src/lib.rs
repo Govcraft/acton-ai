@@ -100,6 +100,7 @@ pub mod prompt;
 pub mod providers;
 pub mod record;
 pub mod safe_defaults;
+pub mod shell;
 pub use prompt::portable;
 pub mod stream;
 pub mod telemetry;
@@ -241,8 +242,8 @@ pub mod prelude {
     #[cfg(feature = "derive")]
     pub use crate::tool;
     pub use crate::types::{
-        AgentId, CheckpointId, ConversationId, CorrelationId, InvalidTaskId, MemoryId, MessageId,
-        SetupId, TaskId, ToolName, TrailId, TurnId,
+        AgentId, CheckpointId, CommandId, ConversationId, CorrelationId, InvalidTaskId, MemoryId,
+        MessageId, SetupId, TaskId, ToolName, TrailId, TurnId,
     };
 
     // Re-export acton-reactive prelude
